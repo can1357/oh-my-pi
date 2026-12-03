@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -217,7 +218,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
 	readonly label = "Eval";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
@@ -347,6 +347,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
+		// kernel runs one foreground cell at a time in the order the model wrote them.
+		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		if (!this.session) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.

@@ -1013,12 +1013,21 @@ export declare class TouchOwner {
 
 /**
  * Tracks pre-write touches and committed splices for an eval cell. `flush()`
- * (a mid-cell sync) or `close()` (the cell's end) returns the changes git
- * would track, as `ShellFilesystem.onFileChange` reports a command's changes.
+ * (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
+ * as `ShellFilesystem.onFileChange` reports a command's changes. Only small
+ * non-ignored host text files inside a destination Git worktree qualify;
+ * new and unindexed files are eligible.
  */
 export declare class TouchSession {
   /** Registers the eval collector for a daemon-assigned touch route. */
-  static open(id: string): TouchSession
+  static open(id: string, privacy?: FileChangePrivacy | undefined | null): TouchSession
+  /** Snapshot a path before a host-side write, without registering a route. */
+  static snapshot(path: string, privacy?: FileChangePrivacy | undefined | null): Promise<TouchSession>
+  /**
+   * Snapshot one write independently, sharing this cell's destination
+   * worktree and privacy policy without draining its pending changes.
+   */
+  beforeWrite(path: string): Promise<TouchSession>
   /**
    * Returns tracked changes so far without closing the route. A path
    * reported again is snapshotted afresh.
@@ -2677,6 +2686,19 @@ export interface ExtractSegmentsResult {
   afterWidth: number
 }
 
+/**
+ * Host storage excluded from automatic shell and eval snapshots, including
+ * relocated session files.
+ */
+export interface FileChangePrivacy {
+  /** Private state directories, except for strictly nested work roots. */
+  stateRoots: Array<string>
+  /** Managed work directories which may live inside private state or a cache. */
+  workRoots: Array<string>
+  /** Always private, including descendants. Overrides a work root. */
+  privatePaths: Array<string>
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -3164,6 +3186,9 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/** Shared credential basename policy for host change tracking and jfind. */
+export declare function isCredentialFileName(name: string): boolean
 
 /** Kind enum of the backend selected by default for this build target. */
 export declare function isoBackend(): IsoBackendKind
@@ -4318,12 +4343,6 @@ export interface ReplayPlan {
 export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
- * Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
- * and ignored directory writes without syscalls.
- */
-export declare function resolveTouchScope(cwd: string): TouchScope | null
-
-/**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
  * stdin is no longer a console or refuses the mode; always false off Windows.
  */
@@ -4507,11 +4526,13 @@ export interface ShellFilesystem {
    * injected filesystem and receives every path, host paths included.
    */
   nativeLocalPaths?: boolean
+  /** Host-private files and state directories excluded from change reports. */
+  changePrivacy?: FileChangePrivacy
   /**
    * Called for each host text file a command changed itself: a builtin's
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-   * target of a redirection, once the command is done with it. Only files
-   * git would track are reported (in a work tree, not ignored), at most
+   * target of a redirection, once the command is done with it. Eligible
+   * non-ignored host text files in Git worktrees are reported, at most
    * 4 MiB each. Spawned programs report writes through Linux syscall
    * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
    * exposed to interpreter hooks and cooperative commands such as ovnfs.
@@ -5248,23 +5269,6 @@ export declare enum ThinkingReplay {
    * for the rest.
    */
   SignatureGated = 4,
-}
-
-/**
- * Repository root(s) and provably gitignored directory basenames for
- * fast-path hook filtering.
- */
-export interface TouchScope {
-  /**
-   * Absolute root path(s) of the git worktree (canonical root, plus
-   * logical root if `cwd` uses a symlinked prefix).
-   */
-  roots: Array<string>
-  /**
-   * Directory basenames git ignores with no conflicting `!` whitelist
-   * rules.
-   */
-  skip: Array<string>
 }
 
 /** A tool call with its result and the reasoning before it. */

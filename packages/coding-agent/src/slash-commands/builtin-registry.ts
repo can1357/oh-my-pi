@@ -13,7 +13,7 @@ import {
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
-	buildModelSelectorCompletions,
+	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
@@ -71,6 +71,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
 			return command.description;
@@ -107,8 +108,8 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.name === "switch"
-						? buildModelSelectorCompletions(runtime)
+					: runtime && cmd.modelArgument
+						? buildModelRoleCompletions(runtime)
 						: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
@@ -158,7 +159,12 @@ export async function executeBuiltinSlashCommand(
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {
-			restoreDetachedDraft(runtime.ctx.composer, parsed.text, runtime.input?.images, runtime.input?.imageLinks);
+			restoreDetachedDraft(
+				runtime.ctx.composer,
+				runtime.input?.richText ?? parsed.text,
+				runtime.input?.images,
+				runtime.input?.imageLinks,
+			);
 		} else {
 			clearSubmittedText(runtime);
 		}

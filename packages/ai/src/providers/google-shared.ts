@@ -1003,11 +1003,16 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	const contents = convertMessages(model, context);
 
 	const generationConfig: GenerateContentConfig = {};
-	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
 	if (options.maxTokens !== undefined) generationConfig.maxOutputTokens = options.maxTokens;
-	if (options.topP !== undefined) generationConfig.topP = options.topP;
-	if (options.topK !== undefined) generationConfig.topK = options.topK;
-	if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	if (model.compat.supportsSamplingParams !== false) {
+		const allowed = model.compat.samplingParameters;
+		if (options.temperature !== undefined && allowed?.includes("temperature") !== false) {
+			generationConfig.temperature = options.temperature;
+		}
+		if (options.topP !== undefined && allowed?.includes("top_p") !== false) generationConfig.topP = options.topP;
+		if (options.topK !== undefined && allowed?.includes("top_k") !== false) generationConfig.topK = options.topK;
+		if (options.presencePenalty !== undefined) generationConfig.presencePenalty = options.presencePenalty;
+	}
 
 	const config: GenerateContentConfig = {
 		...(Object.keys(generationConfig).length > 0 && generationConfig),

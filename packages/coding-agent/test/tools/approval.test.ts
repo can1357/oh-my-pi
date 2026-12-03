@@ -225,7 +225,7 @@ describe("approval prompt formatting", () => {
 		const { ui, prompts } = recordingUi();
 		const write = tool("mcp__server__write", undefined, () => ["Path: /tmp/out", "Content:\nsecret\nbody"]);
 		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"], broker: null };
-		expect(await requestApproval(ui, write, {}, options)).toBe("once");
+		expect((await requestApproval(ui, write, {}, options)).answer).toBe("once");
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",

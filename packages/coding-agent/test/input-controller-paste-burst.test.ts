@@ -120,7 +120,7 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		expect(ctx.composer.attachmentProgress(chip!)).toBeNull();
 
 		term.type("hi");
-		expect(ctx.composer.text()).toBe(`${chip!.label} hi`);
+		expect(ctx.composer.richText()).toEqual([expect.objectContaining({ type: "image", n: 1 }), " hi"]);
 		enter(false);
 		term.type("x");
 		expect(submitted).toEqual([]);

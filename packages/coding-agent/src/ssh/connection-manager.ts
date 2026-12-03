@@ -444,14 +444,6 @@ async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostI
 	}
 }
 
-async function loadHostInfoFromDiskByName(hostName: string): Promise<SSHHostInfo | undefined> {
-	try {
-		return parseHostInfo(JSON.parse(await fs.promises.readFile(getHostInfoPath(hostName), "utf-8"))) ?? undefined;
-	} catch (err) {
-		return hostInfoLoadFailed(hostName, err);
-	}
-}
-
 async function persistHostInfo(host: SSHConnectionTarget, info: SSHHostInfo): Promise<void> {
 	try {
 		const path = getHostInfoPath(host.name);
@@ -646,12 +638,6 @@ async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	hostInfoCache.set(host.name, info);
 	await persistHostInfo(host, info);
 	return info;
-}
-
-export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undefined> {
-	const cached = hostInfoCache.get(hostName);
-	if (cached) return cached;
-	return loadHostInfoFromDiskByName(hostName);
 }
 
 export async function ensureHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {

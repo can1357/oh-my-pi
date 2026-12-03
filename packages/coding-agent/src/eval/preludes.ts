@@ -30,10 +30,29 @@ export interface EvalPreludeContext {
 	/** Progress receiver shared with the active eval call. */
 	onUpdate?: AgentToolUpdateCallback<unknown>;
 	/**
+	 * Write `text` into the calling cell's output now, ahead of the call's own result: a call that later fails,
+	 * times out or loses its kernel keeps it. Absent when the call comes from no cell.
+	 */
+	print?: (text: string) => void;
+	/**
 	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
 	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
 	 */
 	syncFileChanges?: () => Promise<void>;
+}
+
+/** One host call of a prelude, as {@link EvalPreludeDefinition.describeCall} names and bounds it. */
+export interface EvalPreludeCallInfo {
+	/** The call as the cell wrote it (`tab.waitForDownload() on tab "main"`), for its stall error and a stopped cell's notice. */
+	call: string;
+	/**
+	 * The call's own budget in ms. The eval bridge stops waiting once the call has run this long plus
+	 * {@link cleanupMs}: it aborts the call and fails it inside the cell with a named error, the runtime left running.
+	 * Absent: the bridge never gives up on the call.
+	 */
+	budgetMs?: number;
+	/** How long the call may take past its budget to report and clean up after its own timeout. */
+	cleanupMs?: number;
 }
 
 /**
@@ -93,6 +112,11 @@ export interface EvalPreludeDefinition {
 	 * bridge regardless.
 	 */
 	status?(parameters: unknown, result: AgentToolResult<unknown>): string | undefined;
+	/**
+	 * Name and budget of one host call before it runs. `cellTimeoutMs` is the calling cell's
+	 * ({@link EvalPreludeContext.cellTimeoutMs}). Omitted: calls are named after the prelude and never bounded by the bridge.
+	 */
+	describeCall?(parameters: unknown, cellTimeoutMs: number | undefined): EvalPreludeCallInfo;
 }
 
 /** A prelude whose snippets call back into its own host handler through `__omp_prelude__`. */
@@ -185,7 +209,7 @@ async function approvePreludeInvocation(
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	const answer = await untilAborted(context.signal, () =>
+	const { answer, by } = await untilAborted(context.signal, () =>
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
 			signal: context.signal,
@@ -213,7 +237,9 @@ async function approvePreludeInvocation(
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	if (answer === "deny") throw new Error(`Eval prelude call denied by user: ${definition.name}`);
+	if (answer === "deny") {
+		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	}
 }
 
 /**

@@ -318,8 +318,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		);
 
 		expect(bodies.map(body => [body.reasoning_effort, body.chat_template_kwargs])).toEqual([
-			[undefined, { preserve_thinking: true, enable_thinking: true, reasoning_effort: "medium" }],
-			["medium", { preserve_thinking: true, enable_thinking: true }],
+			[undefined, { preserve_thinking: true, thinking: true, enable_thinking: true, reasoning_effort: "medium" }],
+			["medium", { preserve_thinking: true, thinking: true, enable_thinking: true }],
 		]);
 	});
 

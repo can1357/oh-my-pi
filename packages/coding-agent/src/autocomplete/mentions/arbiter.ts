@@ -40,6 +40,7 @@ const NAMESPACE_DETAILS: Readonly<Record<MentionNamespace, string>> = {
 	git: "Tag a diff, branch, commit, tag, PR, or issue (or #123)",
 	mcp: "Tag an MCP resource",
 	ssh: "Tag an SSH host",
+	s: "Tag a saved secret",
 };
 
 /** Universal right-aligned fact columns shared by all mention categories in Tern. */
@@ -151,10 +152,10 @@ export function arbitrateMentions(
 					r.category !== "files" &&
 					r.available &&
 					r.items.length > 0 &&
-					(r.bestTier <= MATCH_TIER.Strong || (query.modelEffortSuffix !== undefined && r.category === "models")),
+					(r.bestTier <= MATCH_TIER.Strong || (query.modelSuffix !== undefined && r.category === "models")),
 			)
 			.sort((a, b) => {
-				if (query.modelEffortSuffix !== undefined) {
+				if (query.modelSuffix !== undefined) {
 					if (a.category === "models" && b.category !== "models") return -1;
 					if (b.category === "models" && a.category !== "models") return 1;
 				}
@@ -167,14 +168,16 @@ export function arbitrateMentions(
 			const namespace = scope.namespace;
 			if (!namespace?.startsWith(lower)) continue;
 			const res = byId.get(scope.category);
-			if (res) matchingShortcuts.push(makeNamespaceShortcutItem(scope, namespace, res.total));
+			if (res && (scope.category !== "secrets" || res.available)) {
+				matchingShortcuts.push(makeNamespaceShortcutItem(scope, namespace, res.total));
+			}
 		}
 
-		// Case 1: Model `:effort` suffix typed or Files has no strong match while one non-file category clearly wins.
+		// Case 1: Model `:effort`/`:speed` suffix typed or Files has no strong match while one non-file category clearly wins.
 		const topOther = nonFileStrong[0];
 		const nonFileClearWinner =
 			topOther !== undefined &&
-			((query.modelEffortSuffix !== undefined && topOther.category === "models") ||
+			((query.modelSuffix !== undefined && topOther.category === "models") ||
 				(!filesHasStrong &&
 					(nonFileStrong.length === 1 ||
 						(nonFileStrong[1] !== undefined && nonFileStrong[1].bestTier >= topOther.bestTier + 2))));
@@ -274,7 +277,9 @@ export function arbitrateMentions(
 	const scopes: MentionScopeView[] = [];
 	for (const def of MENTION_SCOPES) {
 		if (!metaById.has(def.category)) continue;
-		const count = shownCount(byId.get(def.category)?.total ?? 0);
+		const result = byId.get(def.category);
+		if (def.category === "secrets" && result?.available === false) continue;
+		const count = shownCount(result?.total ?? 0);
 		scopes.push({ id: def.id, label: def.label, icon: def.icon, ...(count !== undefined ? { count } : {}) });
 	}
 	const scopeId = mentionScopeOf(query);

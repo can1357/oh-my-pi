@@ -60,11 +60,6 @@ export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	}
 }
 
-export async function readDir(dirPath: string): Promise<string[]> {
-	const entries = await readDirEntries(dirPath);
-	return entries.map(entry => entry.name);
-}
-
 /**
  * Walk up from startDir looking for a `.git` entry (file or directory).
  * Returns the directory containing `.git` (the repo root), or null if not in a git repo.

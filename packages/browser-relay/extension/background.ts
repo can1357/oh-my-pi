@@ -22,7 +22,7 @@ import {
 import { activeTabContext, installPanelHandlers } from "./worker/panel-handlers";
 import { PanelHub } from "./worker/panel-hub";
 import { connectRelay, relayStatus, setBusy, setRelayHandlers } from "./worker/relay";
-import { installRelayEvents } from "./worker/relay-events";
+import { installRelayEvents, setDownloadNaming } from "./worker/relay-events";
 import { runRelayRpc } from "./worker/relay-rpc";
 import { RPC_ABORT_LINE, RpcSessions } from "./worker/rpc-sessions";
 import { installSchedules } from "./worker/schedules";
@@ -63,6 +63,8 @@ setRelayHandlers({
 	input: relayInput,
 	status: status => hub.emit({ event: "relay", status }),
 	disconnected: () => {
+		// No relay is left to name a download, so none may wait for one.
+		setDownloadNaming(false);
 		void restoreRelayGroups();
 		void unmountAll();
 	},
