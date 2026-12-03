@@ -26,9 +26,8 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import * as path from "node:path";
-import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { EditTool } from "../../edit";
+import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -567,41 +566,35 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						const editLocations = editTargets?.length
 							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
 							: [];
-						let editTitle: string | undefined;
-						if (editTargets?.length && editLocations.length) {
-							const call = context?.toolCall;
-							const matchingIntent = call?.toolCalls[call.index]?.id === toolCallId ? call.intent : undefined;
-							const args = effectiveParams as Record<string, unknown>;
-							const intent =
-								matchingIntent?.trim() ||
-								(typeof args[INTENT_FIELD] === "string" ? (args[INTENT_FIELD] as string).trim() : "");
-							const subject = [args.path, args.command, args.pattern, args.query].find(
-								value => typeof value === "string" && value.length > 0,
-							);
-							const publishedTitle = intent
-								? toolIntentLabel(intent)
-								: typeof subject === "string"
-									? subject
-									: "";
-							const normalizedTitle = publishedTitle.replaceAll("\\", "/");
-							const includesTargets = editTargets.every(target => {
-								const normalizedTarget = target.replaceAll("\\", "/");
-								const relative = path.isAbsolute(target)
-									? path.relative(this.runner.cwd, target).replaceAll("\\", "/")
-									: normalizedTarget;
-								return (
-									normalizedTitle.includes(normalizedTarget) ||
-									(!!relative && normalizedTitle.includes(relative))
-								);
-							});
-							if (!includesTargets) editTitle = `edit: ${editTargets.join(", ")}`;
-						}
+						const call = context?.toolCall;
+						const published = call?.toolCalls[call.index]?.id === toolCallId;
+						const fallback = published
+							? undefined
+							: buildToolCallStartUpdate({
+									toolCallId,
+									toolName: this.tool.name,
+									args: effectiveParams,
+									cwd: this.runner.cwd,
+								});
+						const fallbackMetadata =
+							fallback?.sessionUpdate === "tool_call"
+								? {
+										title: fallback.title,
+										kind: fallback.kind,
+										...(fallback.locations?.length ? { locations: fallback.locations } : {}),
+									}
+								: {};
+						const editTitle =
+							editTargets?.length && !(published && call?.intent?.trim())
+								? `edit: ${editTargets.join(", ")}`
+								: undefined;
 						const request = (steeringSignal: AbortSignal | undefined) =>
 							bridge.requestPermission!(
 								{
 									toolCallId,
 									status: "pending",
 									rawInput: effectiveParams,
+									...fallbackMetadata,
 									...(editLocations.length ? { locations: editLocations } : {}),
 									...(editTitle !== undefined ? { title: editTitle } : {}),
 								},
