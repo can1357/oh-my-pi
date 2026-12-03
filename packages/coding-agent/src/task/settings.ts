@@ -523,6 +523,20 @@ export const cfgTaskCrossInstance = register({
 	},
 });
 
+/** Let subagents message other agents; off, they get no peer roster and `write agent://` sends fail. */
+export const cfgTaskPeerMessaging = register({
+	id: "task.peerMessaging",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Messaging",
+		description:
+			"Let subagents message peers and the main agent. Off, subagents get no peer roster and can only report through their final result",
+	},
+});
+
 export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],

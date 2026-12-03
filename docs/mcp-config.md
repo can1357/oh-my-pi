@@ -514,6 +514,18 @@ omp --only-mcp cauldron,project
 
 The list matches server names after discovery, so a same-named entry from a higher-priority source still wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply to the named servers. A name no source defines is skipped silently. Mounted servers (`o2ctl mcp mount`) are not affected, and servers added with `/mcp add` during a scoped session load only if their name is listed.
 
+## On-disk servers in ACP sessions
+
+`omp acp` sessions load only the MCP servers the ACP host passes in `session/new.mcpServers`; on-disk configs are not discovered. To use on-disk servers with a host that cannot pass them, name them in `mcp.acpServers`, for example in a `--config` overlay the host's launch command passes:
+
+```yaml
+# acp-mcp.yml, used as: omp acp --config acp-mcp.yml
+mcp:
+  acpServers: [linear, github]
+```
+
+Each ACP session then also loads those servers from the on-disk configs. A host server with the same name wins. `disabledServers`, `enabled: false`, and `mcp.enableProjectConfig: false` still apply, and servers not named in the list do not start.
+
 ## `/mcp add` vs editing JSON directly
 
 Use `/mcp add` when you want guided setup.

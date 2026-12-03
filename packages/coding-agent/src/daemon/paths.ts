@@ -44,6 +44,11 @@ export function daemonHandoverPath(): string {
 	return path.join(daemonDir(), "handover.json");
 }
 
+/** Shared claim of the client currently launching the daemon (`launch.ts`); its mtime dates the launch. */
+export function daemonLaunchClaimPath(): string {
+	return path.join(daemonDir(), "launch.claim");
+}
+
 /** Last failed daemon start, read by clients to back off spawning (`start-failure.ts`). */
 export function daemonStartFailurePath(): string {
 	return path.join(daemonDir(), "start-failure.json");

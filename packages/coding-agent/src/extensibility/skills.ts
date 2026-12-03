@@ -68,6 +68,24 @@ export interface Skill {
 	_source?: SourceMeta;
 }
 
+/**
+ * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
+ * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).
+ * Hidden skills stay reachable through `skill://<name>` and `/skill:<name>`.
+ */
+export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefined): boolean {
+	return skill.hide !== true && hidden?.has(skill.name) !== true;
+}
+
+/**
+ * A frozen copy of `skill`, its source metadata included, for extension contexts: an extension can read it
+ * but never edit the records `skill://` and the provenance checks resolve.
+ */
+export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
+	const source = skill._source && Object.freeze({ ...skill._source });
+	return Object.freeze({ ...skill, _source: source });
+}
+
 export interface SkillWarning {
 	skillPath: string;
 	message: string;
