@@ -168,7 +168,11 @@ describe("AgentSession tool-call loop guard", () => {
 	};
 	const emptyPoll: AgentTool = {
 		...mockTool("vibe_wait", "No turns in flight to wait for."),
-		execute: async () => ({ content: [{ type: "text", text: "No turns in flight to wait for." }], useless: true, noop: true }),
+		execute: async () => ({
+			content: [{ type: "text", text: "No turns in flight to wait for." }],
+			useless: true,
+			noop: true,
+		}),
 	};
 	const times = (n: number, step: Call): Call[] => Array.from({ length: n }, () => step);
 	const lookupCall: Call = ["lookup", { op: "done", task: "no such task" }];
@@ -180,17 +184,110 @@ describe("AgentSession tool-call loop guard", () => {
 	};
 
 	const cellCases: CellCase[] = [
-		{ scenario: "redirects a call that a cell repeats through the eval bridge", steps: times(5, lookupCall), threshold: 5, exempt: ["wait"], models: 2, marker: true, text: "lookup", redirects: 1 },
-		{ scenario: "counts an empty vibe_wait poll a cell makes, though vibe_wait is exempt by default (issue #18871)", steps: times(3, ["vibe_wait", { sessions: ["worker"], timeout: 600 }]), tools: [emptyPoll], threshold: 2, models: 2, marker: true },
-		{ scenario: "redirects a cell loop whose repeats span model turns", steps: times(2, lookupCall), turns: 2, threshold: 3, exempt: ["wait"], models: 3, marker: true, redirects: 1 },
-		{ scenario: "keeps cyclic cell arguments with different other keys apart in the loop guard", steps: [0, 1, 2].map(id => ["echo", { value: cyclic(id) }] as Call), tools: [echoTool], tolerant: true, threshold: 3, models: 2, marker: false },
-		{ scenario: "redirects a cell whose calls name tools that do not exist as a streak of unresolved calls", steps: [["wri", { path: "a.txt" }], ["ed", { path: "a.txt" }], ["pach", { path: "a.txt" }]], tools: [], tolerant: true, threshold: 3, models: 2, text: "tools that do not exist" },
-		{ scenario: "counts a cell call that names no tool", steps: times(3, ["nosuch", { op: "done" }]), tools: [], tolerant: true, threshold: 3, models: 2, marker: true },
-		{ scenario: "does not redirect a repeat a cell made outside a model turn", steps: times(5, lookupCall), threshold: 5, idle: true, models: 1, redirects: 0 },
-		{ scenario: "applies a threshold changed mid-turn to the cell's next call", steps: [lookupCall, lookupCall, { threshold: 2 }, lookupCall, lookupCall], threshold: 5, exempt: ["wait"], models: 2, marker: true },
-		{ scenario: "redirects a cell repeat made after its model turn ended", steps: times(5, lookupCall), threshold: 3, exempt: ["wait"], background: true, models: 2, redirects: 1 },
-		{ scenario: "reports a cyclic cell argument as the tool's refusal and still counts the repeats", steps: times(3, ["echo", { value: cyclic() }]), tools: [echoTool], tolerant: true, threshold: 3, models: 2, marker: true, refusals: 3, omit: "cyclic" },
-		{ scenario: "runs a cell call whose arguments are not JSON once, without failing it", steps: times(3, ["echo", { value: 5n }]), tools: [echoTool], threshold: 3, models: 2, marker: true, executions: 3 },
+		{
+			scenario: "redirects a call that a cell repeats through the eval bridge",
+			steps: times(5, lookupCall),
+			threshold: 5,
+			exempt: ["wait"],
+			models: 2,
+			marker: true,
+			text: "lookup",
+			redirects: 1,
+		},
+		{
+			scenario: "counts an empty vibe_wait poll a cell makes, though vibe_wait is exempt by default (issue #18871)",
+			steps: times(3, ["vibe_wait", { sessions: ["worker"], timeout: 600 }]),
+			tools: [emptyPoll],
+			threshold: 2,
+			models: 2,
+			marker: true,
+		},
+		{
+			scenario: "redirects a cell loop whose repeats span model turns",
+			steps: times(2, lookupCall),
+			turns: 2,
+			threshold: 3,
+			exempt: ["wait"],
+			models: 3,
+			marker: true,
+			redirects: 1,
+		},
+		{
+			scenario: "keeps cyclic cell arguments with different other keys apart in the loop guard",
+			steps: [0, 1, 2].map(id => ["echo", { value: cyclic(id) }] as Call),
+			tools: [echoTool],
+			tolerant: true,
+			threshold: 3,
+			models: 2,
+			marker: false,
+		},
+		{
+			scenario: "redirects a cell whose calls name tools that do not exist as a streak of unresolved calls",
+			steps: [
+				["wri", { path: "a.txt" }],
+				["ed", { path: "a.txt" }],
+				["pach", { path: "a.txt" }],
+			],
+			tools: [],
+			tolerant: true,
+			threshold: 3,
+			models: 2,
+			text: "tools that do not exist",
+		},
+		{
+			scenario: "counts a cell call that names no tool",
+			steps: times(3, ["nosuch", { op: "done" }]),
+			tools: [],
+			tolerant: true,
+			threshold: 3,
+			models: 2,
+			marker: true,
+		},
+		{
+			scenario: "does not redirect a repeat a cell made outside a model turn",
+			steps: times(5, lookupCall),
+			threshold: 5,
+			idle: true,
+			models: 1,
+			redirects: 0,
+		},
+		{
+			scenario: "applies a threshold changed mid-turn to the cell's next call",
+			steps: [lookupCall, lookupCall, { threshold: 2 }, lookupCall, lookupCall],
+			threshold: 5,
+			exempt: ["wait"],
+			models: 2,
+			marker: true,
+		},
+		{
+			scenario: "redirects a cell repeat made after its model turn ended",
+			steps: times(5, lookupCall),
+			threshold: 3,
+			exempt: ["wait"],
+			background: true,
+			models: 2,
+			redirects: 1,
+		},
+		{
+			scenario: "reports a cyclic cell argument as the tool's refusal and still counts the repeats",
+			steps: times(3, ["echo", { value: cyclic() }]),
+			tools: [echoTool],
+			tolerant: true,
+			threshold: 3,
+			models: 2,
+			marker: true,
+			refusals: 3,
+			omit: "cyclic",
+		},
+		{
+			scenario: "runs a cell call whose arguments are not JSON once, without failing it",
+			steps: times(3, ["echo", { value: 5n }]),
+			tools: [echoTool],
+			threshold: 3,
+			models: 2,
+			marker: true,
+			executions: 3,
+		},
 	];
 
 	async function runCell(row: CellCase) {
@@ -204,7 +301,8 @@ describe("AgentSession tool-call loop guard", () => {
 		}));
 		const cellSession = {
 			getToolByName: (name: string) => tools.find(tool => tool.name === name),
-			recordCellToolCall: (...args: Parameters<AgentSession["recordCellToolCall"]>) => current!.recordCellToolCall(...args),
+			recordCellToolCall: (...args: Parameters<AgentSession["recordCellToolCall"]>) =>
+				current!.recordCellToolCall(...args),
 		} as unknown as ToolSession;
 		const refusals: string[] = [];
 		const bridge = async () => {
@@ -215,7 +313,8 @@ describe("AgentSession tool-call loop guard", () => {
 				}
 				const options = { session: cellSession, ...(!row.idle && { parentToolCallId: "tc-cell" }) };
 				const call = callSessionTool(step[0], step[1], options);
-				if (row.tolerant) await call.catch(error => refusals.push(error instanceof Error ? error.message : String(error)));
+				if (row.tolerant)
+					await call.catch(error => refusals.push(error instanceof Error ? error.message : String(error)));
 				else await call;
 			}
 		};
