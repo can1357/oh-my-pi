@@ -1,8 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type OAuthCredentials, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { runAuthBrokerCommand } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { getAgentDbPath, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
@@ -18,8 +20,12 @@ const oauth = (email: string, refresh: string) => ({
 });
 
 /** Stores one OAuth account of `provider` per `email: refresh-token` pair. */
-async function seed(provider: string, accounts: Readonly<Record<string, string>>): Promise<void> {
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+async function seed(
+	provider: string,
+	accounts: Readonly<Record<string, string>>,
+	options: { encrypt?: boolean } = {},
+): Promise<void> {
+	const store = await SqliteAuthCredentialStore.open(getAgentDbPath(), options);
 	try {
 		for (const [email, refresh] of Object.entries(accounts)) {
 			await store.upsertAuthCredential(provider, oauth(email, refresh));
@@ -38,6 +44,15 @@ async function storedRefreshTokens(provider: string): Promise<string[]> {
 	} finally {
 		store.close();
 	}
+}
+
+/** `provider`'s rows as written to disk: `salt` is set on sealed rows. */
+function rawRows(provider: string): Array<{ data: string; salt: string | null }> {
+	using db = new Database(getAgentDbPath(), { readonly: true });
+	return db.query("SELECT data, salt FROM auth_credentials WHERE provider = ? ORDER BY id").all(provider) as Array<{
+		data: string;
+		salt: string | null;
+	}>;
 }
 
 /** Replaces `provider`'s token exchange for the test; restored by `mockRestore`. */
@@ -106,5 +121,29 @@ describe("auth-broker refresh", () => {
 		expect(output).toContain("token endpoint unavailable");
 		expect(process.exitCode).toBe(1);
 		expect(await storedRefreshTokens("anthropic")).toEqual(["r-alice"]);
+	});
+
+	test("keeps refreshed credentials sealed in an encrypted store", async () => {
+		// Tests never reach the OS vault; stand in a fixed master key for it.
+		restores.push(
+			spyOn(vault, "loadCredentialCipher").mockResolvedValue(new vault.CredentialCipher(new Uint8Array(32).fill(7))),
+		);
+		await seed("anthropic", { "alice@example.com": "r-alice" }, { encrypt: true });
+		restores.push(
+			stubRefresh("anthropic", credentials => ({
+				...credentials,
+				access: `access-${credentials.refresh}-2`,
+				refresh: `${credentials.refresh}-2`,
+				expires: Date.now() + 7_200_000,
+			})),
+		);
+
+		const output = JSON.parse(await runRefresh("anthropic", true));
+
+		expect(output.ok).toBe(true);
+		expect(await storedRefreshTokens("anthropic")).toEqual(["r-alice-2"]);
+		const [row] = rawRows("anthropic");
+		expect(row!.salt).not.toBeNull();
+		expect(row!.data).not.toContain("r-alice-2");
 	});
 });

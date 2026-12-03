@@ -753,7 +753,8 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 }
 
 async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	applyUnpausedProviders(await resolveEffectiveSettings());
+	const store = await openLocalAuthCredentialStore();
 	// Broker storage, not the default local one: the vault also holds managed
 	// MCP OAuth rows, which only this refresher knows how to re-mint.
 	const storage = createBrokerAuthStorage(store);
