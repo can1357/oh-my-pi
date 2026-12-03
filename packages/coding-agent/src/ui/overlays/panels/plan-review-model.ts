@@ -772,6 +772,7 @@ export class PlanReviewModel {
 		this.#setSections(plan);
 		this.#restore(state);
 		this.progress = 0;
+		this.#noteRow = undefined;
 		this.tocCursor = 0;
 		this.deleted = [];
 		this.#undo = [];
@@ -952,11 +953,7 @@ export class PlanReviewModel {
 		}
 		if (isDownKey(id, text)) {
 			const frame = this.reference();
-			// A plan that fits the view has no rows to walk; past its last page the cursor walks down to the final row first.
-			const atEnd =
-				this.offsetIn(frame) >= frame.maxOffset &&
-				(frame.maxOffset === 0 || this.#cursorRow(frame) >= frame.body.anchors.length - 1);
-			if (atEnd) this.#setFocus("actions");
+			if (this.offsetIn(frame) >= frame.maxOffset) this.#setFocus("actions");
 			else this.#moveBody(1);
 			return;
 		}
