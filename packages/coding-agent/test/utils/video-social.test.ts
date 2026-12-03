@@ -4,15 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { FetchImpl } from "@oh-my-pi/pi-coding-agent/blob-broker/uploader-runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { runYtDlp } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { askVideoQuestion, splitVideoUrlQuestionTarget } from "@oh-my-pi/pi-coding-agent/utils/video-question";
-import {
-	resolveSocialVideo,
-	type SocialVideoDeps,
-	type SocialVideoPost,
-} from "@oh-my-pi/pi-coding-agent/utils/video-social";
+import { resolveSocialVideo, type SocialVideoPost } from "@oh-my-pi/pi-coding-agent/utils/video-social";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const MP4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
@@ -21,11 +19,11 @@ const MAX = 1024;
 /** A fetch stand-in serving `routes` by exact URL; every request is recorded, unknown URLs answer 404. */
 function routes(table: Record<string, () => Response>) {
 	const requests: string[] = [];
-	const fetchImpl = (async (input: string | URL | Request) => {
+	const fetchImpl: FetchImpl = async input => {
 		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 		requests.push(url);
 		return table[url]?.() ?? new Response("not found", { status: 404 });
-	}) as SocialVideoDeps["fetchImpl"];
+	};
 	return { requests, fetchImpl };
 }
 
@@ -129,6 +127,13 @@ describe("splitVideoUrlQuestionTarget on social posts", () => {
 			"https://www.reddit.com/comments/1abcde/.json?q=.[0]",
 		]) {
 			expect(splitVideoUrlQuestionTarget(url)).toBeNull();
+		}
+	});
+
+	it("claims only the documented hosts, never inherited object keys", () => {
+		for (const host of ["constructor", "__proto__"]) {
+			expect(splitVideoUrlQuestionTarget(`https://${host}/@nasa/video/7676868860749827342?q=x`)).toBeNull();
+			expect(splitVideoUrlQuestionTarget(`https://${host}/comments/1abcde?q=x`)).toBeNull();
 		}
 	});
 });
@@ -277,6 +282,99 @@ describe("resolveSocialVideo", () => {
 		).rejects.toThrow("video question limit; refusing to download it");
 		expect(yt.calls).toHaveLength(0);
 		expect(await fs.readdir(dir)).toEqual([]);
+	});
+
+	it("downloads media only over https from the platform's own media host, also after redirects", async () => {
+		const ffmpegCalls: string[][] = [];
+		const noFfmpeg = async (args: string[]) => {
+			ffmpegCalls.push(args);
+		};
+		for (const hls_url of ["file:///etc/passwd", "https://169.254.169.254/latest.m3u8", "http://v.redd.it/a.m3u8"]) {
+			const net = routes({ [redditJson]: redditVideo({ hls_url }) });
+			const error = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+				fetchImpl: net.fetchImpl,
+				findYtDlp: () => null,
+				runFfmpeg: noFfmpeg,
+			}).catch((e: unknown) => String(e));
+			expect(error).toContain("outside v.redd.it");
+		}
+		expect(ffmpegCalls).toHaveLength(0);
+
+		const offHost = routes({
+			[fxApi]: json(tweet([{ url: "https://10.0.0.1/high.mp4", bitrate: 1, content_type: "video/mp4" }])),
+		});
+		const refused = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			fetchImpl: offHost.fetchImpl,
+			findYtDlp: () => null,
+		}).catch((e: unknown) => String(e));
+		expect(refused).toContain("outside video.twimg.com");
+		expect(offHost.requests).toEqual([fxApi]);
+
+		const redirected = routes({
+			[fxApi]: json(tweet([{ url: "https://video.twimg.com/high.mp4", bitrate: 1, content_type: "video/mp4" }])),
+			"https://video.twimg.com/high.mp4": () => {
+				const response = bytes(MP4)();
+				Object.defineProperty(response, "url", { value: "http://127.0.0.1/secret.mp4" });
+				return response;
+			},
+		});
+		const error = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			fetchImpl: redirected.fetchImpl,
+			findYtDlp: () => null,
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("outside video.twimg.com");
+		expect(await fs.readdir(dir)).toEqual([]);
+	});
+
+	it("passes ffmpeg only the network protocols an HLS playlist needs", async () => {
+		const ffmpegCalls: string[][] = [];
+		const net = routes({ [redditJson]: redditVideo({ hls_url: "https://v.redd.it/abc/HLSPlaylist.m3u8" }) });
+		await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async args => {
+				ffmpegCalls.push(args);
+				await Bun.write(args.at(-1)!, MP4);
+			},
+		});
+		const args = ffmpegCalls[0]!;
+		expect(args[args.indexOf("-protocol_whitelist") + 1]).toBe("https,tls,tcp,crypto");
+		expect(args.indexOf("-protocol_whitelist")).toBeLessThan(args.indexOf("-i"));
+	});
+
+	it("stops yt-dlp once its files outgrow the budget, before it finishes", async () => {
+		const error = await resolveSocialVideo(post("https://vm.tiktok.com/ZMabc123/"), dir, MAX, undefined, {
+			findYtDlp: () => "/usr/bin/yt-dlp",
+			// Two tracks, each under the per-file limit, together over it; the stand-in only ends when stopped.
+			runYtDlp: async (_binary, _args, signal) => {
+				await Bun.write(path.join(dir, "yt-dlp.f1.mp4.part"), new Uint8Array(MAX - 10));
+				await Bun.write(path.join(dir, "yt-dlp.f2.m4a.part"), new Uint8Array(MAX - 10));
+				const { promise, reject } = Promise.withResolvers<string>();
+				signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+				return promise;
+			},
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("video question limit; refusing to download it");
+	});
+});
+
+describe.skipIf(process.platform === "win32")("runYtDlp", () => {
+	it("stops the whole process tree on abort and waits until it is gone", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "yt-dlp-tree-"));
+		try {
+			const pidFile = path.join(dir, "child.pid");
+			const controller = new AbortController();
+			// Stands in for yt-dlp running ffmpeg: a child that would outlive its parent's kill.
+			const run = runYtDlp("/bin/sh", ["-c", `sleep 30 & echo $! > ${pidFile}; wait`], controller.signal);
+			// A real shell writes the pid; no event announces it, so the file is polled.
+			while (!(await fs.exists(pidFile))) await Bun.sleep(10);
+			const pid = Number((await fs.readFile(pidFile, "utf8")).trim());
+			controller.abort();
+			await expect(run).rejects.toThrow("Video operation aborted.");
+			expect(() => process.kill(pid, 0)).toThrow();
+		} finally {
+			await removeWithRetries(dir);
+		}
 	});
 });
 

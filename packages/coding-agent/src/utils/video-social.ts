@@ -35,7 +35,8 @@ export interface SocialVideoDeps {
 }
 
 const API_TIMEOUT_MS = 30_000;
-const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
+/** How often the yt-dlp download directory is measured against the size budget. */
+const YT_DLP_BUDGET_POLL_MS = 250;
 /** ffmpeg `-rw_timeout`: microseconds a stalled HLS read may wait before failing. */
 const HLS_STALL_TIMEOUT_US = "30000000";
 const YT_DLP_INSTALL_HINT = "`pipx install yt-dlp`, `brew install yt-dlp` or `winget install yt-dlp`";
@@ -49,6 +50,12 @@ const REDDIT_HOSTS: Record<string, true> = {
 	"old.reddit.com": true,
 	"new.reddit.com": true,
 	"m.reddit.com": true,
+};
+/** Hosts each platform serves post video from; TikTok goes through yt-dlp only. */
+const MEDIA_HOSTS: Record<SocialVideoPlatform, Record<string, true>> = {
+	x: { "video.twimg.com": true },
+	reddit: { "v.redd.it": true },
+	tiktok: {},
 };
 const NUMERIC_ID = /^\d{1,24}$/;
 const SHORT_CODE = /^[A-Za-z0-9_-]{4,32}$/;
@@ -64,7 +71,7 @@ export function socialVideoPost(url: URL): SocialVideoPost | null {
 		const handle = xHandle(segments[0]) ?? "i";
 		return { platform: "x", url: `https://x.com/${handle}/status/${x.id}`, id: x.id };
 	}
-	if (TIKTOK_HOSTS[host]) {
+	if (Object.hasOwn(TIKTOK_HOSTS, host)) {
 		// `/@user/video/<id>`, `m.tiktok.com/v/<id>.html`, `/t/<code>` share links
 		if (segments[0]?.startsWith("@") && segments[1] === "video" && NUMERIC_ID.test(segments[2] ?? "")) {
 			return {
@@ -80,13 +87,13 @@ export function socialVideoPost(url: URL): SocialVideoPost | null {
 		}
 		return null;
 	}
-	if (TIKTOK_SHORT_HOSTS[host]) {
+	if (Object.hasOwn(TIKTOK_SHORT_HOSTS, host)) {
 		const [code] = segments;
 		if (segments.length !== 1 || !code || !SHORT_CODE.test(code)) return null;
 		return { platform: "tiktok", url: `https://${host}/${code}/`, id: code };
 	}
 	let redditId: string | undefined;
-	if (REDDIT_HOSTS[host]) {
+	if (Object.hasOwn(REDDIT_HOSTS, host)) {
 		// `/r/<sub>/comments/<id>/<slug>/` or `/comments/<id>`; a `.json` path is the post's API
 		// listing, which `?q=` filters with jq.
 		if (segments.at(-1)?.endsWith(".json")) return null;
@@ -131,6 +138,24 @@ function tooLarge(post: SocialVideoPost, maxBytes: number): VideoTooLargeError {
 	);
 }
 
+/**
+ * `raw` as a media URL `post`'s platform serves: https on its own media host. Resolver metadata comes from the network,
+ * so it never chooses a local file, a private address or another site.
+ */
+function mediaUrl(post: SocialVideoPost, raw: string): string {
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new Error(`the post names an invalid media URL: ${raw}`);
+	}
+	const hosts = MEDIA_HOSTS[post.platform];
+	if (url.protocol !== "https:" || !Object.hasOwn(hosts, url.hostname.toLowerCase())) {
+		throw new Error(`the post names media outside ${Object.keys(hosts).join(", ")}: ${url.host}`);
+	}
+	return url.href;
+}
+
 async function download(
 	post: SocialVideoPost,
 	url: string,
@@ -139,8 +164,23 @@ async function download(
 	signal: AbortSignal | undefined,
 	deps: SocialVideoDeps,
 ): Promise<void> {
+	const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+	// A redirect may leave the media host; the final URL must stay on it like the first.
+	const fetchMedia: FetchImpl = async (input, init) => {
+		const response = await fetchImpl(input, init);
+		if (response.url && response.url !== url) {
+			try {
+				mediaUrl(post, response.url);
+			} catch (error) {
+				await response.body?.cancel().catch(() => undefined);
+				throw error;
+			}
+		}
+		return response;
+	};
 	try {
-		await downloadFile(url, dest, { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS, maxBytes, fetch: deps.fetchImpl });
+		// No timeout of its own: the question's deadline (`read.videoQuestionTimeoutMs`) bounds the download.
+		await downloadFile(url, dest, { signal, timeoutMs: 0, maxBytes, fetch: fetchMedia });
 	} catch (error) {
 		if (error instanceof DownloadTooLargeError) throw tooLarge(post, maxBytes);
 		throw error;
@@ -235,15 +275,30 @@ async function downloadRedditVideo(
 	const video = await redditVideo(post, signal, deps);
 	const dest = path.join(dir, "reddit.mp4");
 	if (video.hls_url) {
+		// Only Reddit's own media host serves the playlist, over https, so remote metadata never picks a local file or
+		// another host; the protocol whitelist keeps the playlist's own entries off `file:` and other schemes.
+		const playlist = mediaUrl(post, video.hls_url);
 		// `-fs` stops one byte past the limit, so an oversized video is detected without writing all of it.
 		await (deps.runFfmpeg ?? runFfmpeg)(
-			["-rw_timeout", HLS_STALL_TIMEOUT_US, "-i", video.hls_url, "-c", "copy", "-fs", String(maxBytes + 1), dest],
+			[
+				"-protocol_whitelist",
+				"https,tls,tcp,crypto",
+				"-rw_timeout",
+				HLS_STALL_TIMEOUT_US,
+				"-i",
+				playlist,
+				"-c",
+				"copy",
+				"-fs",
+				String(maxBytes + 1),
+				dest,
+			],
 			signal,
 		);
 		if ((await fs.stat(dest)).size > maxBytes) throw tooLarge(post, maxBytes);
 		return dest;
 	}
-	await download(post, video.fallback_url!, dest, maxBytes, signal, deps);
+	await download(post, mediaUrl(post, video.fallback_url!), dest, maxBytes, signal, deps);
 	return dest;
 }
 
@@ -256,30 +311,53 @@ async function downloadWithYtDlp(
 	signal: AbortSignal | undefined,
 	deps: SocialVideoDeps,
 ): Promise<string> {
-	const stdout = await (deps.runYtDlp ?? runYtDlp)(
-		binary,
-		[
-			"--no-playlist",
-			"--no-progress",
-			"--no-warnings",
-			"--socket-timeout",
-			"30",
-			"--max-filesize",
-			String(maxBytes),
-			"-f",
-			"b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
-			"--merge-output-format",
-			"mp4",
-			"--no-simulate",
-			"--print",
-			"after_move:filepath",
-			"-o",
-			path.join(dir, "yt-dlp.%(ext)s"),
-			"--",
-			post.url,
-		],
-		signal,
-	);
+	// `--max-filesize` trusts `Content-Length` and bounds each track alone, so the directory is measured while
+	// yt-dlp and its ffmpeg write, partial files and the merge output included, and the tree is stopped past the budget.
+	const budget = new AbortController();
+	const watch = setInterval(async () => {
+		const names = await fs.readdir(dir).catch(() => [] as string[]);
+		const sizes = await Promise.all(
+			names.map(name =>
+				fs.stat(path.join(dir, name)).then(
+					stat => stat.size,
+					() => 0,
+				),
+			),
+		);
+		if (sizes.reduce((sum, size) => sum + size, 0) > maxBytes) budget.abort();
+	}, YT_DLP_BUDGET_POLL_MS);
+	let stdout: string;
+	try {
+		stdout = await (deps.runYtDlp ?? runYtDlp)(
+			binary,
+			[
+				"--no-playlist",
+				"--no-progress",
+				"--no-warnings",
+				"--socket-timeout",
+				"30",
+				"--max-filesize",
+				String(maxBytes),
+				"-f",
+				"b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+				"--merge-output-format",
+				"mp4",
+				"--no-simulate",
+				"--print",
+				"after_move:filepath",
+				"-o",
+				path.join(dir, "yt-dlp.%(ext)s"),
+				"--",
+				post.url,
+			],
+			signal ? AbortSignal.any([signal, budget.signal]) : budget.signal,
+		);
+	} catch (error) {
+		if (budget.signal.aborted && !signal?.aborted) throw tooLarge(post, maxBytes);
+		throw error;
+	} finally {
+		clearInterval(watch);
+	}
 	const file = stdout.trim().split("\n").at(-1)?.trim();
 	// yt-dlp skips a download over `--max-filesize` and exits 0 without a file.
 	const size = file
@@ -323,7 +401,7 @@ export async function resolveSocialVideo(
 	if (post.platform === "x") {
 		const file = await attempt("FxTwitter", async () => {
 			const dest = path.join(dir, "x.mp4");
-			await download(post, await xVideoUrl(post, signal, deps), dest, maxBytes, signal, deps);
+			await download(post, mediaUrl(post, await xVideoUrl(post, signal, deps)), dest, maxBytes, signal, deps);
 			return dest;
 		});
 		if (file) return file;

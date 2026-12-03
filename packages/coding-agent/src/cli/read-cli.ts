@@ -22,6 +22,7 @@ import { parseReadUrlTarget } from "../tools/fetch";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { expandFileUrlTarget, ReadTool, splitImageQuestionTarget } from "../tools/read";
 import { splitVideoUrlQuestionTarget } from "../utils/video-question";
+import { cfgFetchEnabled } from "../tools/settings";
 import { renderError } from "../tools/tool-errors";
 import { parseXUrl } from "../web/x";
 
@@ -102,8 +103,10 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 		const urlTarget = parseReadUrlTarget(cmd.path);
 		if (
 			splitImageQuestionTarget(expandFileUrlTarget(cmd.path)).question ||
-			splitVideoUrlQuestionTarget(cmd.path) ||
-			(urlTarget && parseXUrl(urlTarget.path))
+			// URL questions and X reads need the network; with URL reads off the read tool refuses them,
+			// so loading the registry (which may refresh provider catalogs) would only make requests.
+			(cfgFetchEnabled.get(settings) &&
+				(splitVideoUrlQuestionTarget(cmd.path) || (urlTarget && parseXUrl(urlTarget.path))))
 		) {
 			authStorage ??= await discoverAuthStorage(undefined, { settings });
 			const modelRegistry = new ModelRegistry(authStorage);

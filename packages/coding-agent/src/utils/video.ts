@@ -10,6 +10,7 @@
 import * as path from "node:path";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { isVideoPath } from "./video-preview";
+import { ptree } from "@oh-my-pi/pi-utils";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $which } from "@oh-my-pi/pi-utils/which";
@@ -395,11 +396,15 @@ export function findYtDlp(): string | null {
 	return ytDlpBinary;
 }
 
-/** Run yt-dlp with abort-aware process cleanup; resolves its stdout, throws a `VideoError` on failure. */
+/**
+ * Run yt-dlp; resolves its stdout, throws a `VideoError` on failure. yt-dlp starts ffmpeg to merge tracks, so an
+ * abort stops its whole process tree and waits until it is gone, leaving no writer in the download directory.
+ */
 export async function runYtDlp(binary: string, args: string[], signal?: AbortSignal): Promise<string> {
 	if (signal?.aborted) throw new VideoError("Video operation aborted.");
-	const child = Bun.spawn([binary, ...args], { stdout: "pipe", stderr: "pipe" });
-	const [stdout, stderr, exitCode] = await waitForMediaProcess(child, signal);
+	const child = ptree.spawn([binary, ...args], { signal, detached: true });
+	const { stdout, stderr, exitCode, exitError } = await child.wait({ allowAbort: true, allowNonZero: true });
+	if (exitError?.aborted) throw new VideoError("Video operation aborted.");
 	if (exitCode !== 0) throw new VideoError(`yt-dlp failed (exit ${exitCode}): ${stderr.trim().slice(-300)}`);
 	return stdout;
 }
