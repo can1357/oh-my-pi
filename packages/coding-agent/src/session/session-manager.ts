@@ -151,7 +151,12 @@ import {
 	normalizeSessionWorkspace,
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
-import { recordSessionRecap, recordSessionTitle } from "./session-index";
+import {
+	recordPredictionAcceptance,
+	recordPredictionOffers,
+	recordSessionRecap,
+	recordSessionTitle,
+} from "./session-index";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
@@ -873,6 +878,14 @@ export class SessionEntryIndex {
 		// so hand out a copy. Explicit fromId walks (rare) bypass the cache.
 		if (id === undefined || id === this.#leaf) return this.branchView().slice();
 		return this.#walk(id);
+	}
+
+	/** Assistant reply ending the turn at `leafId`, skipping any later side-channel entries. */
+	predictionTurnId(leafId: string): string | undefined {
+		const leaf = this.#entriesById.get(leafId);
+		if (leaf?.type === "message" && leaf.message.role === "assistant") return leaf.id;
+		const branch = leafId === this.#leaf ? this.branchView() : this.#walk(leafId);
+		return branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.id;
 	}
 
 	/** The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. */
@@ -3883,6 +3896,23 @@ export class SessionManager {
 		if (this.#persist && !(this.#storage instanceof MemorySessionStorage)) {
 			recordSessionRecap(this.#sessionId, this.#cwd, recap);
 		}
+	}
+
+	/**
+	 * Journal alternatives offered for the turn at `leafId`, returning the history IDs in rank order.
+	 * In-memory sessions leave no prediction history.
+	 */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined {
+		if (!this.#persist || !this.#sessionFile || this.#storage instanceof MemorySessionStorage) return undefined;
+		const turnId = this.#index.predictionTurnId(leafId);
+		return turnId === undefined
+			? undefined
+			: recordPredictionOffers(this.#sessionFile, this.#sessionId, turnId, choices);
+	}
+
+	/** Record that the user inserted the composer prediction identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void {
+		recordPredictionAcceptance(offerId);
 	}
 
 	/**
