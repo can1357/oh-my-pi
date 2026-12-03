@@ -46,7 +46,6 @@ import {
 	type TspOverlayProps,
 	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
-import type { UiEvent } from "../events";
 import type { CanvasProps, UiNode } from "../node";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
@@ -137,12 +136,6 @@ interface Rec {
 export interface NativeFrame {
 	readonly ops: TspOp[];
 	readonly blobs: ReadonlySet<string>;
-}
-
-/** A terminal event resolved to its node: the path from its top-level node, and the {@link UiEvent} it means. */
-export interface ResolvedEvent {
-	readonly path: readonly UiNode[];
-	readonly event: UiEvent;
 }
 
 function escapeSegment(segment: string): string {

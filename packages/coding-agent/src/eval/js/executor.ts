@@ -9,7 +9,7 @@ import {
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
 import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
-import { executeInVmContext, hasLiveVmContext } from "./context-manager";
+import { executeInVmContext, hasLiveVmContext, JsRunStoppedError } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
@@ -71,11 +71,17 @@ function isTimeoutReason(reason: unknown): boolean {
 
 const JS_PACKAGE_INSTALL_TIMEOUT_MS = 10 * 60_000;
 
-function formatJsTimeoutAnnotation(timeoutMs: number | undefined): string {
-	// Timeout cancellation force-kills the worker (the only way to interrupt
-	// synchronous user code), which discards the persistent VM state. Say so,
-	// or the model will keep referencing variables that no longer exist.
-	return `${formatTimeoutNotice(timeoutMs)}; JS worker killed, state gone`;
+/**
+ * Notice for a cancelled cell that had started running: `cancellation` (`timed out after 30s`, `interrupted`), the
+ * host call it was waiting on, and whether its state survived. A run stuck in its own code is stopped by killing the
+ * worker (the only way to interrupt synchronous code), which discards every global; one only waiting on host calls
+ * unwinds with its state kept. Say which, or the model keeps referencing variables that no longer exist or rebuilds
+ * ones that do.
+ */
+function formatJsStopAnnotation(cancellation: string, error: unknown): string {
+	const stopped = error instanceof JsRunStoppedError ? error : undefined;
+	const during = stopped?.during ? ` while ${stopped.during} ran` : "";
+	return `${cancellation}${during}; ${stopped?.workerKilled === false ? "JS state kept" : "JS worker killed, state gone"}`;
 }
 
 function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean): string {
@@ -112,7 +118,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
 	// What the cell's own file I/O writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options.session, options.onFileChange, cwd, options.parentToolCallId);
+	const touchLog = await openCellTouchLog(options.session, options.onFileChange, options.parentToolCallId);
 
 	try {
 		const installOptions = {
@@ -166,14 +172,12 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				sock: touchLog.sock,
 				id: touchLog.id,
 				hook: await touchHookDir(),
-				roots: touchLog.scope?.roots,
-				skip: touchLog.scope?.skip,
 			},
 			runState: {
 				signal,
 				onReply: options.onReply,
 				onFileChange: options.onFileChange,
-				syncFileChanges: touchLog?.sync,
+				touchLog,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
@@ -211,14 +215,17 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			const timedOut = packageWorkComplete
 				? Boolean(timeoutSignal?.aborted) || isTimeoutReason(options.signal?.reason)
 				: isTimeoutReason(packageSignal?.reason);
-			if (timedOut) {
-				const annotation = runtimeEntered
-					? formatJsTimeoutAnnotation(runtimeTimeoutMs ?? options.idleTimeoutMs)
+			const annotation = runtimeEntered
+				? formatJsStopAnnotation(
+						timedOut ? formatTimeoutNotice(runtimeTimeoutMs ?? options.idleTimeoutMs) : "interrupted",
+						error,
+					)
+				: !timedOut
+					? undefined
 					: packageWorkComplete
 						? "timed out before JS ran; JS state kept"
 						: formatPackageInstallTimeoutAnnotation(packageTimeoutSignal?.aborted === true);
-				outputSink.push(`[${annotation}]`);
-			}
+			if (annotation) outputSink.push(`[${annotation}]`);
 			const summary = await outputSink.dump();
 			return {
 				output: summary.output,

@@ -187,10 +187,6 @@ export class UsageCache {
 		return this.#epoch;
 	}
 
-	bumpEpoch(): void {
-		this.#epoch += 1;
-	}
-
 	/** Identifies confirmed recoveries that supersede an in-flight failed probe. */
 	recoveryEpoch(provider: Provider): number {
 		return this.#recoveryEpochs.get(provider) ?? 0;

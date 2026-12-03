@@ -1132,16 +1132,3 @@ export function compileAllows(ir: IR): (value: unknown) => value is unknown {
 	}
 	return validator;
 }
-
-/** Generated source for inspection/debugging. */
-export function compileToSource(ir: IR): string {
-	const root = resolvedRoot(ir);
-	const builder = new Builder();
-	if (hasMorph(root)) {
-		builder.push("let o;");
-		builder.emitCollectProduce(root, "v", [], "o", "e", "L0");
-		return `function(v){/* refs elided */return o}`;
-	}
-	builder.emitCollectCheck(root, "v", [], "e");
-	return `function(v){/* refs elided */return v}`;
-}

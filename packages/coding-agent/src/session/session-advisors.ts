@@ -1019,16 +1019,6 @@ export class SessionAdvisors {
 		for (const advisor of this.#advisors) advisor.runtime.rebaseDeliveredPrefix(reason);
 	}
 
-	/** Whether live runtimes still match the resolved advisor configuration. */
-	runtimeMatchesCurrentConfig(): boolean {
-		return this.#advisorRuntimeMatchesCurrentConfig();
-	}
-
-	/** Whether concern/blocker delivery is inside the post-interrupt immunity window. */
-	isInterruptImmuneTurnActive(): boolean {
-		return this.#isAdvisorInterruptImmuneTurnActive();
-	}
-
 	/** Latest aggregate recorder-close barrier. */
 	recorderClosed(): Promise<void> {
 		return this.#advisorRecorderClosed;

@@ -58,9 +58,6 @@ export interface PrefsRun {
 	readonly last: number;
 }
 
-/** Most choices drawn as a popup menu; longer choice lists open as a picker the program shows. */
-export const PREFS_MENU_MAX = 12;
-
 /** A node's `prefs` props. */
 export function prefsProps(node: UiNode): TspPrefsProps & { role?: string; term?: PrefsTerm } {
 	return node.props() as TspPrefsProps & { role?: string; term?: PrefsTerm };

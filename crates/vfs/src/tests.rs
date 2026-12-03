@@ -1392,6 +1392,42 @@ fn touch_splice_mismatches_and_nontext_are_opaque_until_flush() {
 }
 
 #[test]
+fn recursive_touches_do_not_visit_refused_directories() {
+	struct Pruned(ChangeLog);
+	impl ChangeSink for Pruned {
+		fn wants_directory(&self, path: &Path) -> bool {
+			path.file_name().is_none_or(|name| name != "store")
+		}
+
+		fn wants(&self, path: &Path) -> bool {
+			assert_ne!(path.file_name().unwrap(), "must-not-inspect");
+			true
+		}
+
+		fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+			self.0.changed(path, before, after);
+		}
+	}
+	let temp = TempDir::new("touch-prune-dir");
+	let dir = temp.0.join("tree");
+	let sink = Arc::new(Pruned(ChangeLog::default()));
+	let collector = Fs::native()
+		.with_change_sink(sink.clone())
+		.change_collector()
+		.unwrap();
+	collector.touch(&dir);
+	std::fs::create_dir_all(dir.join("store")).unwrap();
+	std::fs::write(dir.join("store/must-not-inspect"), "private").unwrap();
+	std::fs::write(dir.join("keep"), "text").unwrap();
+	collector.flush();
+	assert_eq!(*sink.0.0.lock(), ["keep: - -> text"]);
+	collector.touch(&dir);
+	std::fs::remove_dir_all(&dir).unwrap();
+	collector.flush();
+	assert_eq!(*sink.0.0.lock(), ["keep: - -> text", "keep: text -> -"]);
+}
+
+#[test]
 fn disk_snapshots_require_whole_utf8_without_nuls() {
 	let dir = TempDir::new("touch-disk-text");
 	let mut bytes = vec![b'x'; 8191];
