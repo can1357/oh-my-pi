@@ -608,6 +608,131 @@ export declare class NativeOAuthCallback {
   dispose(): Promise<undefined>
 }
 
+/**
+ * Native stateful permissions runtime backed by `omp-permissions`
+ * (`regorus` + `omp-shell` + `redb`).
+ */
+export declare class NativePermissionRuntime {
+  /**
+   * Create a permissions runtime storing persistent grants at
+   * `<agentDir>/permissions.redb`.
+   */
+  constructor(agentDir: string)
+  /**
+   * Single-crossing evaluation: parses JSON request and config snapshot,
+   * runs in-process bash analysis + layered Rego evaluation + combiner +
+   * invariants, and returns the serialized `PermissionDecision` JSON.
+   *
+   * # Errors
+   * Returns `InvalidArg` if `requestJson` or `snapshotJson` is malformed
+   * JSON.
+   */
+  evaluate(requestJson: string, snapshotJson: string): string
+  /**
+   * Evaluate and return detailed operator/project trace diagnostics as JSON.
+   *
+   * # Errors
+   * Returns `InvalidArg` if `requestJson` or `snapshotJson` is malformed
+   * JSON.
+   */
+  explain(requestJson: string, snapshotJson: string): string
+  /**
+   * Async single-crossing evaluation on a background worker thread so policy
+   * discovery, compilation, and `redb` I/O never block the JS/TUI event loop.
+   */
+  evaluateAsync(requestJson: string, snapshotJson: string): Promise<string>
+  /** Async variant of `explain` running on a background worker thread. */
+  explainAsync(requestJson: string, snapshotJson: string): Promise<string>
+  /**
+   * Merge async LLM judge verdicts into a prior decision JSON using the
+   * same Rust precedence and nudge loop-breaker invariants.
+   *
+   * # Errors
+   * Returns `InvalidArg` if `decisionJson` or `verdictsJson` is malformed
+   * JSON.
+   */
+  applyJudgeResults(decisionJson: string, verdictsJson: string, hasProviderSafetyChecks: boolean, sessionId: string, subjectName: string, argsJson: string, privateApproval?: boolean | undefined | null): string
+  /**
+   * Evaluate per-clause status for compound `&&` bash approval prompt
+   * display. Returns `null` when the command is not a displayable `&&` chain.
+   *
+   * # Errors
+   * Returns `InvalidArg` if `snapshotJson` is malformed JSON.
+   */
+  evaluateBashSegments(command: string, shell: string | undefined | null, snapshotJson: string): string | null
+  /**
+   * Record a session or persistent (`redb`) grant.
+   *
+   * # Errors
+   * Returns `InvalidArg` on bad JSON or `GenericFailure` on `redb` write
+   * error.
+   */
+  recordGrant(sessionId: string, grantJson: string): void
+  /** Async variant of `recordGrant` running `redb` writes off the JS thread. */
+  recordGrantAsync(sessionId: string, grantJson: string): Promise<void>
+  /**
+   * Revoke a single grant by `scope` (`"session"` or `"persistent"`), `key`,
+   * and optional `issuer` (`"user"` | `"project"`) / `workspaceCwd`,
+   * returning `true` if a grant was removed.
+   *
+   * # Errors
+   * Returns `InvalidArg` for an unknown scope or issuer, or `GenericFailure`
+   * on `redb` error.
+   */
+  revokeGrant(sessionId: string, scope: string, key: string, issuer?: string | undefined | null, workspaceCwd?: string | undefined | null): boolean
+  /** Async variant of `revokeGrant` running `redb` writes off the JS thread. */
+  revokeGrantAsync(sessionId: string, scope: string, key: string, issuer?: string | undefined | null, workspaceCwd?: string | undefined | null): Promise<boolean>
+  /**
+   * Import legacy grants at most once per `permissions.redb` (marker set in
+   * the same transaction; `clearAllGrants` also sets it). Returns `false` if
+   * already done.
+   *
+   * # Errors
+   * Returns `InvalidArg` on bad JSON or `GenericFailure` on `redb` write
+   * error.
+   */
+  importLegacyGrantsOnce(grantsJson: string): boolean
+  /** Async variant of `importLegacyGrantsOnce` running off the JS thread. */
+  importLegacyGrantsOnceAsync(grantsJson: string): Promise<boolean>
+  /**
+   * Check which keys in `keys` are currently present in persistent or
+   * session grants without serializing the full grant table.
+   */
+  hasGrants(sessionId: string, keys: Array<string>): Array<string>
+  /**
+   * List active grants (persistent + session) for `sessionId` as JSON.
+   *
+   * # Errors
+   * Returns `GenericFailure` if serialization fails.
+   */
+  listGrants(sessionId: string): string
+  /**
+   * Record a nudge key as shown in `sessionId`, optionally scoped to
+   * `"project"` or `"user"`.
+   */
+  recordNudge(sessionId: string, nudgeKey: string, scope?: string | undefined | null): void
+  /** Reset all nudges for `sessionId` on compaction. */
+  resetNudgesOnCompaction(sessionId: string): void
+  /** Clear session-scoped grants and nudges for `sessionId`. */
+  clearSession(sessionId: string): void
+  /** Clear only session-scoped grants whose `key` starts with `prefix`. */
+  clearSessionGrantsByPrefix(sessionId: string, prefix: string): void
+  /**
+   * Clear all persistent (`redb`) and session grants (`/forget-approvals`).
+   *
+   * # Errors
+   * Returns `GenericFailure` on `redb` error.
+   */
+  clearAllGrants(): void
+  /**
+   * Async variant of `clearAllGrants` running `redb` writes off the JS
+   * thread.
+   */
+  clearAllGrantsAsync(): Promise<void>
+  /** Invalidate the compiled policy engine cache. */
+  invalidateCache(): void
+}
+
 /** One loaded Phonon checkpoint, English normalization, CPU inference. */
 export declare class PhononTts {
   /**
@@ -1795,6 +1920,17 @@ export interface CaptureRegion {
   width: number
   height: number
 }
+
+/**
+ * Statically validate a Rego policy's `input.*` and `data.*` references
+ * against the bundled JSON Schemas (and optional plugin manifest context).
+ * Returns a JSON array of `PolicyDiagnostic` objects.
+ *
+ * # Errors
+ * Returns `InvalidArg` if the policy fails to parse or `plugin_context_json`
+ * is invalid JSON.
+ */
+export declare function checkRegoPolicySchema(path: string, source: string, pluginContextJson?: string | undefined | null): string
 
 /**
  * Chrome's device id for preference authenticators
@@ -3360,6 +3496,9 @@ export declare function isoStart(kind: IsoBackendKind | undefined | null, lower:
 /** Tear down a previously started backend at `merged`. */
 export declare function isoStop(kind: IsoBackendKind | undefined | null, merged: string): Promise<void>
 
+/** Whether a readable URL's host is public (non-intranet, non-private IP). */
+export declare function isPermissionPublicUrl(url: string): boolean
+
 /** Event types from Kitty keyboard protocol (flag 2). */
 export declare enum KeyEventType {
   /** Key press event. */
@@ -3755,6 +3894,9 @@ export interface NodeSpan {
   /** Tree-sitter grammar node kind (e.g. `attribute_item`, `function_item`). */
   kind: string
 }
+
+/** Normalize a filesystem path into a canonical permission/grant key. */
+export declare function normalizePermissionPath(path: string, throughMissing?: boolean | undefined | null): string
 
 /**
  * Truncate and clamp dimensions to the same limits used by PTY start and
@@ -5623,6 +5765,14 @@ export declare function truncateToTokens(input: string, maxTokens: number): numb
  * Pads with spaces when requested.
  */
 export declare function truncateToWidth(text: string, maxWidth: number, ellipsisKind: Ellipsis | undefined | null, pad: boolean | undefined | null, tabWidth: number): string
+
+/**
+ * Validate a Rego policy module's syntax and return its package name.
+ *
+ * # Errors
+ * Returns `InvalidArg` if the policy fails to parse.
+ */
+export declare function validateRegoPolicy(path: string, source: string): string
 
 /** Patch application options. */
 export interface VcsApplyOptions {

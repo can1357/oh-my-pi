@@ -49,6 +49,7 @@ omp-diff.workspace = true
 omp-edit.workspace = true
 omp-xfs.workspace = true
 omp-iso.workspace = true
+omp-permissions.workspace = true
 omp-predict.workspace = true
 omp-shell.workspace = true
 omp-vfs.workspace = true

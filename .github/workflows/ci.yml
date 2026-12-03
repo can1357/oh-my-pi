@@ -230,6 +230,44 @@ jobs:
            run: bun run ci:check:full
          - name: Build collab web
            run: bun run collab:web:build
+         - name: Cache OPA CLI (1.23.0)
+           if: github.event_name == 'pull_request'
+           uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: ~/.local/bin/opa
+              key: opa-1.23.0-${{ runner.os }}-${{ runner.arch }}-5a3fe2ae
+         - name: Check Rego policies (opa check --strict)
+           env:
+              GH_TOKEN: ${{ github.token }}
+           run: |
+              # Pinned OPA static release binary verified against digests pinned here
+              # (same pattern as cargo-deny above). vmon's omp-ci template bakes
+              # /usr/local/bin/opa; PR runs restore ~/.local/bin/opa from actions/cache
+              # and only hit GitHub Releases on cache miss. Bump ver and both digests
+              # together with infra/vmon/omp_ci_template.py and MODULE.bazel.
+              ver=1.23.0
+              case "$(uname -m)" in
+                x86_64) arch=amd64 sha=5a3fe2aee94c370a5cdf59acca2101e2a48ae17d2cf911d45f0af6cdd3fe4e6a ;;
+                aarch64|arm64) arch=arm64 sha=488a597d39a09eb2909663f75d6ab918bcf38cd31a67c4475eb73313938fbd6b ;;
+                *) echo "::error::unsupported arch $(uname -m)"; exit 1 ;;
+              esac
+              export PATH="$HOME/.local/bin:$PATH"
+              if opa version 2>/dev/null | grep -q "^Version: ${ver}$"; then
+                echo "opa ${ver} already installed"
+              else
+                asset="opa_linux_${arch}_static"
+                gh release download "v${ver}" -R open-policy-agent/opa --pattern "$asset" --dir "$RUNNER_TEMP" --clobber
+                echo "$sha  $RUNNER_TEMP/$asset" | sha256sum -c -
+                mkdir -p "$HOME/.local/bin"
+                install -m 0755 "$RUNNER_TEMP/$asset" "$HOME/.local/bin/opa"
+              fi
+              tmp="$(mktemp -d)"
+              mkdir -p "$tmp/schemas"
+              cp crates/permissions/schemas/input.schema.json "$tmp/schemas/input.json"
+              opa capabilities --current | jq --slurpfile extra crates/permissions/schemas/omp-capabilities.json '.builtins += $extra[0].builtins' > "$tmp/capabilities.json"
+              opa check --strict --schema "$tmp/schemas" --capabilities "$tmp/capabilities.json" crates/permissions/policies
+         - name: Check generated permissions schema docs
+           run: bun run gen:permissions-docs --check
 
    # MODULE.bazel.lock caches the crate_universe (@crates) extension result,
    # keyed by Cargo.toml/Cargo.lock/member-manifest hashes. While current, a
@@ -288,11 +326,11 @@ jobs:
          # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
          - name: Clippy (workspace lint policy on opted-in crates)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
+             bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/permissions/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-strict --
          - name: Clippy (default lints elsewhere)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...) - //crates/builtins/...)" \
+             bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/permissions/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...) - //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy --
          - name: Clippy (manifest allows on ported omp-builtins)
            run: |
