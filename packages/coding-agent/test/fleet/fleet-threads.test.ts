@@ -589,6 +589,48 @@ describe("receipts", () => {
 		expect(open).toContain("lint clean");
 	});
 
+	it("point a cut report's card at the agent's full output", () => {
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Digest", status, { type: "task", agentId: "Digest", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Digest" agent="task" status="completed" duration="3s">\n<meta lines="900" size="40000" />\n<preview full-output="agent://Digest">\nCollected the logs.\n- line 1\n</preview>\n</task-result>`,
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details.summary).toBe("Collected the logs.");
+		expect(details.report).toContain("Collected the logs.");
+		expect(details.report).toContain("agent://Digest");
+	});
+
+	it("lead an accepted output that failed its schema with the validation error", () => {
+		const data = { verdict: "clean" };
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data, null, 2)}\n</output>\n</task-result>`,
+				structured: {
+					source: "caller",
+					mode: "permissive",
+					status: "invalid",
+					data,
+					error: "missing required field findings",
+				},
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details.status).toBe("done");
+		expect(details.summary).toContain("missing required field findings");
+		expect(details.report).toBe(JSON.stringify(data, null, 2));
+	});
+
 	it("draw an agent's receipt as its result card: head facts, summary, the report folded, Show kept", () => {
 		const details: Receipt = {
 			ref: "Verdict",

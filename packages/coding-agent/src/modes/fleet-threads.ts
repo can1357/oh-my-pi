@@ -93,6 +93,9 @@ function settledStatus(job: AsyncJob): Receipt["status"] {
 /** A markdown heading (`## Files changed`): a section's name, not what was done. */
 const HEADING_LINE = /^\s{0,3}#{1,6}\s/;
 
+/** Where a task result cut to its preview keeps the whole output (`<preview full-output="agent://…">`). */
+const FULL_OUTPUT = /<preview\b[^>]*\bfull-output="([^"]+)"/;
+
 /**
  * The lines inside the first of `tags` that holds text in a task result's
  * envelope (`<output>`, `<preview>`, `<error>`: `task-summary.md`); none when
@@ -441,15 +444,29 @@ export class FleetThreads implements FleetView {
 		// Structured output reads as JSON: the summary names its fields, the card pretty-prints it.
 		const data = job.structured?.data;
 		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
+		// A permissive yield accepted against its schema leads with what the check found.
+		const check = job.structured;
+		const checkNote =
+			check?.error && check.status !== "valid"
+				? check.status === "invalid"
+					? `Output does not match its schema: ${check.error}`
+					: check.error
+				: "";
 		const summary =
 			status === "failed"
 				? why || summaryLine(error) || summaryLine(report) || summaryLine(text.split("\n"))
-				: (structured ? structuredSummary(structured) : summaryLine(report)) ||
+				: checkNote ||
+					(structured ? structuredSummary(structured) : summaryLine(report)) ||
 					plainLine(session?.progress?.recentOutput ?? []) ||
 					summaryLine(text.split("\n"));
+		// A report cut to its preview points at the agent's full output.
+		const fullOutput = FULL_OUTPUT.exec(text)?.[1];
+		const textBody = (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
 		const body = structured
 			? JSON.stringify(structured, null, 2)
-			: (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
+			: fullOutput
+				? `${textBody}\n\n…\n\nFull output: \`${fullOutput}\``
+				: textBody;
 		const model = session?.progress?.resolvedModelIdentity ?? session?.progress?.resolvedModel;
 		const details: Receipt = {
 			ref: agent,
