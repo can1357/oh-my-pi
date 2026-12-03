@@ -31,7 +31,7 @@ import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import { FleetReceipt, receiptLine } from "../../fleet/thread";
-import type { Receipt } from "../../fleet/types";
+import { jobRunKey, type Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
@@ -65,8 +65,8 @@ function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boo
 export interface AsyncResultJob {
 	readonly jobId?: string;
 	readonly type?: string;
-	/** A subagent job's agent id (its receipt's ref); the job id when absent. */
-	readonly agentId?: string;
+	/** When its run settled (epoch ms): with `jobId`, the run a receipt names ({@link jobRunKey}). */
+	readonly endTime?: number;
 	/** How it ended (`completed`, `failed`, `cancelled`); older sessions did not record it. */
 	readonly status?: string;
 	readonly label?: string;
@@ -131,18 +131,20 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 };
 
 /**
- * Rows of an `async-result` message; `indent` pads them (default 1). A subagent whose receipt is in
- * the transcript (`receipted`: its result card) draws no rows here.
+ * Rows of an `async-result` message; `indent` pads them (default 1). A job run whose receipt is in
+ * the transcript (`receipted`, by {@link jobRunKey}: a subagent's result card) draws no rows here.
  */
 export function asyncResultRows(
 	details: AsyncResultDetails | undefined,
 	indent?: number,
-	receipted?: (agentId: string) => boolean,
+	receipted?: (run: string) => boolean,
 ): StatusRow[] {
 	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
-		if (receipted && job.type === "task" && receipted(job.agentId ?? job.jobId ?? "")) continue;
+		if (receipted && job.jobId !== undefined && job.endTime !== undefined) {
+			if (receipted(jobRunKey(job.jobId, job.endTime))) continue;
+		}
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
@@ -191,14 +193,14 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
  * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
  * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden. The terminal skips a subagent whose
+ * draws nothing; a delivery with nothing else is hidden. The terminal skips a job run whose
  * receipt is in the transcript as well: that receipt is its one result card.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
 	indent?: number;
 	visible: Reactive<boolean>;
-	receipted?: (agentId: string) => boolean;
+	receipted?: (run: string) => boolean;
 }): JSXNode {
 	const { details, indent } = props;
 	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
@@ -228,8 +230,8 @@ export interface AsyncResultProps {
 	/** The extension renderer registered for `async-result`: it owns the card. */
 	readonly renderer?: FrameRenderer;
 	readonly onToggle?: (expanded: boolean) => void;
-	/** Whether a subagent's receipt (its result card) is in the transcript. */
-	readonly receipted?: (agentId: string) => boolean;
+	/** Whether a job run's receipt ({@link jobRunKey}: a subagent's result card) is in the transcript. */
+	readonly receipted?: (run: string) => boolean;
 }
 
 /**

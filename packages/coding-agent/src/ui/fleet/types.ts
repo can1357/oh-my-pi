@@ -40,10 +40,15 @@ export interface FleetView {
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */
 	job(id: string): JobRun | undefined;
-	/** Whether agent `id`'s last run left a receipt in this transcript (its result card). */
-	receipted(id: string): boolean;
-	/** A replayed transcript holds agent `id`'s receipt. */
-	noteReceipt(id: string): void;
+	/** Whether job run `run` ({@link jobRunKey}) left a receipt in this transcript (its result card). */
+	receipted(run: string): boolean;
+	/** The transcript holds the receipt of job run `run`: met as it is drawn or replayed. */
+	noteReceipt(run: string): void;
+}
+
+/** A background job's run, as its receipt and its `async-result` delivery name it: its id and when it settled. */
+export function jobRunKey(jobId: string, endTime: number): string {
+	return `${jobId}@${endTime}`;
 }
 
 /** The custom message type of a finished item's receipt (display only, never in context). */
@@ -80,6 +85,8 @@ export interface Receipt {
 	 * result card shows its summary and folds the rest. Absent on receipts recorded before.
 	 */
 	readonly report?: string;
+	/** The job run it settled ({@link jobRunKey}); absent on receipts recorded before, and on runs with no end time. */
+	readonly run?: string;
 }
 
 /** What a sent row shows (`omp.fleet.sent`). */

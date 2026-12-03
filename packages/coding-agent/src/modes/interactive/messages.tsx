@@ -155,7 +155,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 					{...(fold ?? { expanded: env.expanded })}
 					visible={env.activityVisible}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
-					{...(env.fleet ? { receipted: (id: string) => env.fleet!.receipted(id) } : {})}
+					{...(env.fleet ? { receipted: (run: string) => env.fleet!.receipted(run) } : {})}
 				/>
 			),
 			presented: message,
@@ -230,7 +230,7 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
 		if (details?.kind !== "agent") return undefined;
-		env.fleet?.noteReceipt(details.ref);
+		if (details.run) env.fleet?.noteReceipt(details.run);
 		return { face: fold => <FleetReceipt details={details} {...(fold ?? { expanded: env.expanded })} /> };
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {

@@ -28,6 +28,7 @@ import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
 	type FleetSentDetails,
+	jobRunKey,
 	type Receipt,
 	type FleetView,
 	type JobRun,
@@ -177,7 +178,7 @@ export class FleetThreads implements FleetView {
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
-	/** Agents with a receipt in this transcript: recorded here, or met while a transcript replays. */
+	/** Job runs ({@link jobRunKey}) whose receipt this transcript draws: noted as each is drawn, cleared before a replay. */
 	readonly #receipted = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
@@ -245,12 +246,17 @@ export class FleetThreads implements FleetView {
 		this.#host.act("fleet.open", ref);
 	}
 
-	receipted(id: string): boolean {
-		return this.#receipted.has(id);
+	receipted(run: string): boolean {
+		return this.#receipted.has(run);
 	}
 
-	noteReceipt(id: string): void {
-		this.#receipted.add(id);
+	noteReceipt(run: string): void {
+		this.#receipted.add(run);
+	}
+
+	/** Forget every receipt noted: the transcript is about to be replayed, which notes the ones it draws again. */
+	forgetReceipts(): void {
+		this.#receipted.clear();
 	}
 
 	job(id: string): JobRun | undefined {
@@ -456,13 +462,13 @@ export class FleetThreads implements FleetView {
 			summary: receiptLine(summary),
 			...(model ? { model } : {}),
 			...(body ? { report: body } : {}),
+			...(job.endTime !== undefined ? { run: jobRunKey(job.id, job.endTime) } : {}),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {
 			tally.added = 0;
 			tally.removed = 0;
 		}
-		this.#receipted.add(agent);
 		this.#host.record({ customType: FLEET_RECEIPT_MESSAGE_TYPE, content: receiptText(details), details });
 	}
 }

@@ -371,6 +371,32 @@ describe("mention marks", () => {
 	});
 });
 
+/** What message faces read: the fleet `threads`, everything else inert. */
+function faceEnv(threads: FleetView): MessageFaceEnv {
+	return {
+		expanded: () => false,
+		activityVisible: () => true,
+		advisorCollapsedLines: () => 0,
+		renderer: () => undefined,
+		onRenderError: (_customType, error) => {
+			throw error;
+		},
+		imageLinks: () => undefined,
+		skillPath: () => undefined,
+		actions: () => false,
+		hour12: () => undefined,
+		promptZones: () => false,
+		magicKeywords: () => [],
+		onUserAction: () => {},
+		fleet: threads,
+	};
+}
+
+/** A displayed custom message of `customType`. */
+function customMessage(customType: string, details: unknown): AgentMessage {
+	return { role: "custom", customType, content: "", display: true, details, timestamp: 1 } as AgentMessage;
+}
+
 describe("receipts", () => {
 	it("record one receipt when a main-owned background agent settles, none for plain jobs or others", () => {
 		const jobs = jobManager([
@@ -417,6 +443,7 @@ describe("receipts", () => {
 				durationMs: 720_000,
 				cost: 0.58,
 				summary: "Added the Files & Editor settings page",
+				run: "task-1@721000",
 			},
 		]);
 		// Settled already: a later change records nothing more.
@@ -521,6 +548,7 @@ describe("receipts", () => {
 				summary: "verdict: clean · reviewed_head: abc1234 · findings: 0 · The check passed.",
 				model: "anthropic/claude-opus-5-5",
 				report: JSON.stringify(data, null, 2),
+				run: "Verdict@4000",
 			},
 		]);
 	});
@@ -588,25 +616,7 @@ describe("receipts", () => {
 
 	it("draw a replayed subagent's result once: its receipt card, not the delivery's rows under it", () => {
 		const { threads } = fleet();
-		const env: MessageFaceEnv = {
-			expanded: () => false,
-			activityVisible: () => true,
-			advisorCollapsedLines: () => 0,
-			renderer: () => undefined,
-			onRenderError: (_customType, error) => {
-				throw error;
-			},
-			imageLinks: () => undefined,
-			skillPath: () => undefined,
-			actions: () => false,
-			hour12: () => undefined,
-			promptZones: () => false,
-			magicKeywords: () => [],
-			onUserAction: () => {},
-			fleet: threads,
-		};
-		const custom = (customType: string, details: unknown): AgentMessage =>
-			({ role: "custom", customType, content: "", display: true, details, timestamp: 1 }) as AgentMessage;
+		const env = faceEnv(threads);
 		const receipt: Receipt = {
 			ref: "UxCharts",
 			kind: "agent",
@@ -615,15 +625,16 @@ describe("receipts", () => {
 			summary: "Charts render.",
 			model: "anthropic/claude-opus-5-5",
 			report: "Charts render.\n\n- axis labels fixed",
+			run: "UxCharts@5000",
 		};
 		const jobs: AsyncResultJob[] = [
-			{ jobId: "UxCharts", agentId: "UxCharts", type: "task", status: "completed", durationMs: 1000 },
-			{ jobId: "UxDialogs", agentId: "UxDialogs", type: "task", status: "completed", durationMs: 1000 },
-			{ jobId: "bg_7", type: "bash", status: "completed", durationMs: 1000 },
+			{ jobId: "UxCharts", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 },
+			{ jobId: "UxDialogs", type: "task", status: "completed", durationMs: 1000, endTime: 5_000 },
+			{ jobId: "bg_7", type: "bash", status: "completed", durationMs: 1000, endTime: 5_000 },
 		];
 		// Replay order: the receipt was recorded when its agent settled, the delivery after.
-		const faces = [custom(FLEET_RECEIPT_MESSAGE_TYPE, receipt), custom("async-result", { jobs })].map(message =>
-			messageFace(message, env)!,
+		const faces = [customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt), customMessage("async-result", { jobs })].map(
+			message => messageFace(message, env)!,
 		);
 		const text = Bun.stripANSI(printRows(() => faces.map(face => face.face()), 140).join("\n"));
 		expect(text.match(/UxCharts/g)).toHaveLength(1);
@@ -631,6 +642,33 @@ describe("receipts", () => {
 		// An agent without a receipt, and a command job, keep their delivery rows.
 		expect(text).toContain("UxDialogs");
 		expect(text).toContain("bg_7");
+	});
+
+	it("hide a delivery's row only for the run whose receipt the transcript draws", () => {
+		const { threads } = fleet();
+		const env = faceEnv(threads);
+		const receipt: Receipt = {
+			ref: "Verdict",
+			kind: "agent",
+			name: "Verdict",
+			status: "done",
+			summary: "Clean.",
+			report: "Clean.",
+			run: "Verdict@5000",
+		};
+		const delivery = (endTime: number) =>
+			customMessage("async-result", {
+				jobs: [{ jobId: "Verdict", type: "task", status: "completed", durationMs: 1000, endTime }],
+			});
+		const draw = (message: AgentMessage) =>
+			Bun.stripANSI(printRows(() => messageFace(message, env)!.face(), 140).join("\n"));
+		draw(customMessage(FLEET_RECEIPT_MESSAGE_TYPE, receipt));
+		expect(draw(delivery(5_000))).not.toContain("Verdict");
+		// A later run of the same agent left no receipt (the tray was not drawn): its row stays.
+		expect(draw(delivery(9_000))).toContain("Background job completed [task] Verdict");
+		// A replay forgets the receipts it does not draw again (another session's transcript).
+		threads.forgetReceipts();
+		expect(draw(delivery(5_000))).toContain("Background job completed [task] Verdict");
 	});
 });
 
