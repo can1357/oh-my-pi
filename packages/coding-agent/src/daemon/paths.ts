@@ -49,6 +49,15 @@ export function daemonStartFailurePath(): string {
 	return path.join(daemonDir(), "start-failure.json");
 }
 
+/**
+ * Written by a client just before it spawns a daemon candidate: `{ pid, at }`.
+ * Other clients hold off their own spawn while a live one is fresh, so a
+ * daemon exit brings up one candidate instead of one per attached session.
+ */
+export function daemonSpawnClaimPath(): string {
+	return path.join(daemonDir(), "spawn-claim.json");
+}
+
 /** Output logs of one unit. */
 export function unitLogDir(id: string): string {
 	return path.join(daemonDir(), "units", id);

@@ -11,10 +11,18 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
-import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, isPidAlive, isRecord, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
-import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
+import {
+	canonicalProjectDir,
+	daemonDir,
+	daemonEndpoint,
+	daemonHandoverPath,
+	daemonSpawnClaimPath,
+	daemonTcpAddress,
+	daemonTokenPath,
+} from "./paths";
 import {
 	compareDaemonBuilds,
 	DAEMON_DIR_ENV,
@@ -207,6 +215,70 @@ function spawnDaemon(): void {
 
 function abortError(op: DaemonOp["op"]): Error {
 	return new Error(`Daemon ${op} request aborted`);
+}
+
+/** A launch claim (`spawn-claim.json`): the client process that spawned a daemon candidate. */
+interface SpawnClaim {
+	pid: number;
+	at: number;
+}
+
+/**
+ * Read the shared spawn claim; undefined when absent or unreadable. A torn or
+ * foreign file holds no claim; the next spawn overwrites it.
+ */
+async function readSpawnClaim(): Promise<SpawnClaim | undefined> {
+	try {
+		const value: unknown = JSON.parse(await fs.readFile(daemonSpawnClaimPath(), "utf8"));
+		if (isRecord(value) && typeof value.pid === "number" && typeof value.at === "number") {
+			return { pid: value.pid, at: value.at };
+		}
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Unreadable daemon spawn claim", { error: toError(error).message });
+	}
+	return undefined;
+}
+
+/**
+ * Whether another live client claimed a launch recently enough that this
+ * client should wait for its candidate instead of spawning its own. A claim
+ * by a dead process is stale and this client may take over.
+ */
+async function isSpawnClaimed(): Promise<boolean> {
+	const claim = await readSpawnClaim();
+	return (
+		claim !== undefined &&
+		claim.pid !== process.pid &&
+		isPidAlive(claim.pid) &&
+		Date.now() - claim.at < RESPAWN_MS
+	);
+}
+
+/** Record this process as the current launcher (best-effort; a failure only loses the dedup). */
+async function claimSpawn(): Promise<void> {
+	try {
+		await Bun.write(daemonSpawnClaimPath(), JSON.stringify({ pid: process.pid, at: Date.now() } satisfies SpawnClaim));
+	} catch (error) {
+		logger.debug("Could not record the daemon spawn claim", { error: toError(error).message });
+	}
+}
+
+/**
+ * Whether a daemon is re-exec'ing in place: a fresh handover record names a
+ * live successor pid. While that holds, clients wait for the same process to
+ * listen again instead of launching candidates that lose the lock (issue #21595).
+ */
+async function isReexecHandover(): Promise<boolean> {
+	try {
+		const value: unknown = JSON.parse(await fs.readFile(daemonHandoverPath(), "utf8"));
+		if (isRecord(value) && typeof value.pid === "number" && typeof value.at === "number") {
+			// Matches the daemon's own handover max age (server.ts); the successor keeps the pid.
+			return Date.now() - value.at < 60_000 && isPidAlive(value.pid);
+		}
+	} catch (error) {
+		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: toError(error).message });
+	}
+	return false;
 }
 
 /** Settle with `promise`, or reject with the abort error of `op` as soon as `signal` fires. */
@@ -712,8 +784,17 @@ class DaemonConnection implements DaemonClient {
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					spawnDaemon();
-					spawnedAt = Date.now();
+					// A daemon re-exec'ing in place will listen again on the same pid; spawning
+					// now only adds candidates that lose its lock (issue #21595).
+					if (await isReexecHandover()) {
+						lastError ??= new DaemonTransientError("The omp daemon is re-executing");
+					} else if (await isSpawnClaimed()) {
+						// Another live client just launched a candidate; converge on it.
+					} else {
+						await claimSpawn();
+						spawnDaemon();
+						spawnedAt = Date.now();
+					}
 				}
 			}
 			if (conn) {
