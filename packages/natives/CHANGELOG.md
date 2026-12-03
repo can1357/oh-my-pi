@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- Fixed SIXEL images with a transparent top edge (such as table charts) drawing nothing inside Zellij: `encodeSixel` now gives an empty first band an explicit full-width run ([#21524](https://github.com/can1357/oh-my-pi/issues/21524))
 - Commits made by the commit helper take their identity and run their hooks from the file `GIT_CONFIG_GLOBAL` names, as `git commit` does ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Hooks the commit helper runs itself now see `GIT_EXEC_PATH` and the Git exec directory first on `PATH`, as under `git commit`, so formatters that detect hook mode by `GIT_EXEC_PATH` no longer stage unselected files into a selective commit ([#21464](https://github.com/can1357/oh-my-pi/issues/21464))
 - Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
