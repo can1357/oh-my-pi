@@ -748,8 +748,31 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					}
 					this.#db.run("UPDATE auth_credentials SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
 				}
+				if (this.#hasUserSecretsTable()) {
+					const secretRows = this.#db
+						.query<{ id: string; data: string; salt: string }, []>(
+							"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
+						)
+						.all();
+					for (const row of secretRows) {
+						let data: string;
+						try {
+							data = cipher.open(row);
+						} catch {
+							continue;
+						}
+						this.#db.run("UPDATE user_secrets SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
+					}
+				}
 			})
 			.immediate();
+	}
+
+	#hasUserSecretsTable(): boolean {
+		return (
+			this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_secrets' LIMIT 1").get() !==
+			null
+		);
 	}
 
 	/**
@@ -789,6 +812,34 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					row.id,
 				]);
 				resealed++;
+			}
+			if (this.#hasUserSecretsTable()) {
+				const secretRows = this.#db
+					.query<{ id: string; data: string; salt: string }, []>(
+						"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
+					)
+					.all();
+				for (const row of secretRows) {
+					let plaintext: string | undefined;
+					for (const cipher of [this.#cipher, next]) {
+						if (!cipher || plaintext !== undefined) continue;
+						try {
+							plaintext = cipher.open(row);
+						} catch {}
+					}
+					if (plaintext === undefined) {
+						throw new Error(
+							`Named secret ${row.id} is sealed under a key that is neither the current nor the new one`,
+						);
+					}
+					const sealed = next.seal(plaintext);
+					this.#db.run("UPDATE user_secrets SET data = ?, salt = ? WHERE id = ?", [
+						sealed.data,
+						sealed.salt,
+						row.id,
+					]);
+					resealed++;
+				}
 			}
 			this.#cipher = await storeCredentialMasterKey(masterKey);
 			this.#db.run("COMMIT");

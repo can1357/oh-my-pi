@@ -72,12 +72,17 @@ import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import type { RichText, RichTextNode } from "@oh-my-pi/pi-wire";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 
 type AnyFn = (...args: never[]) => unknown;
 
-/** Partial at every depth; function members keep their exact signature. */
-export type Deep<T> = T extends AnyFn ? T : T extends object ? { [K in keyof T]?: Deep<T[K]> } : T;
+/** Partial at every object depth; functions and recursive RichText payloads remain intact. */
+export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
+	? T
+	: T extends object
+		? { [K in keyof T]?: Deep<T[K]> }
+		: T;
 
 export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
 export type SessionOverrides = Deep<AgentSession>;
@@ -139,6 +144,7 @@ export function createSessionStub(
 		isTtsrAbortPending: false,
 		retryAttempt: 0,
 		messages: [],
+		modelMentions: [],
 		model: undefined,
 		sessionFile: undefined,
 		skills: [],
@@ -293,7 +299,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		return block;
 	};
 	let editorAreaDialog: OverlayHandle | undefined;
-	const ctx = {
+	const ctx: ContextOverrides = {
 		shell,
 		composer: frame.composer,
 		hud: frame.hud,
@@ -448,6 +454,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		showPinnedError: vi.fn(),
 		clearPinnedError: vi.fn(),
 		showHookInput: vi.fn(async () => undefined),
+		invalidateSecretsAutocomplete: vi.fn(),
 		showHookSelector: vi.fn(async () => undefined),
 		addMessageToChat: vi.fn(() => []),
 		showCommandReport: vi.fn(),
@@ -474,7 +481,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		flushPendingModelSwitch: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
-	} satisfies ContextOverrides;
+	};
 	layer(ctx, overrides, RESOLVED_AHEAD);
 	displays.set(ctx, display);
 	inputs.set(ctx, input);
