@@ -208,7 +208,7 @@ export class Transcript {
 			// reinsert into the shown blocks, so the retargeting comes first (while staged, edits
 			// would land in the staged list). After it every edit is the commit's own.
 			this.#target.set(this.#shown);
-			for (const block of this.#shown.entries()) if (!block.head) this.unfoldBeforeDrop(block);
+			this.#unfoldBeforeDropping(block => !block.head);
 		}
 		const shown = this.#shown.take();
 		const built = staged.take();
@@ -226,7 +226,7 @@ export class Transcript {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
 		// A fold group in the staged list hands its members back first, so the drop takes them too.
-		for (const block of staged.entries()) this.unfoldBeforeDrop(block);
+		this.#unfoldBeforeDropping(() => true);
 		this.#target.set(this.#shown);
 		staged.clear();
 	}
@@ -271,7 +271,7 @@ export class Transcript {
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
-		for (const block of this.#blocks.peek()) if (!keep.has(block)) this.unfoldBeforeDrop(block);
+		this.#unfoldBeforeDropping(block => !keep.has(block));
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#blocks.retain(block => keep.has(block));
@@ -305,6 +305,21 @@ export class Transcript {
 	 */
 	unfoldBeforeDrop(block: TranscriptBlock): void {
 		this.#dropHandler?.(block);
+	}
+
+	/**
+	 * {@link unfoldBeforeDrop} every listed block `drops` selects. The list is read again
+	 * after each one: a group stowed among another group's members (a span row inside
+	 * `Earlier work`) returns right under that row, so the walk reaches it and it hands
+	 * back its own members in turn.
+	 */
+	#unfoldBeforeDropping(drops: (block: TranscriptBlock, index: number) => boolean): void {
+		const handler = this.#dropHandler;
+		if (handler === undefined) return;
+		for (let i = 0; i < this.#blocks.length; i++) {
+			const block = this.#blocks.peek()[i]!;
+			if (drops(block, i)) handler(block);
+		}
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -371,7 +386,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
-		for (const entry of this.#blocks.peek().slice(index)) this.unfoldBeforeDrop(entry);
+		this.#unfoldBeforeDropping((_, at) => at >= index);
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
 		return true;
@@ -391,7 +406,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
-		for (const block of this.#blocks.peek()) this.unfoldBeforeDrop(block);
+		this.#unfoldBeforeDropping(() => true);
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();

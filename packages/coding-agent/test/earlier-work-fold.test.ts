@@ -223,6 +223,31 @@ describe("earlier work", () => {
 		expect(at("prompt-two")).toBeGreaterThan(at("out-one-line-0"));
 	});
 
+	it.each([
+		["a rebuild", (ctx: InteractiveModeContext) => ctx.shell.transcript.retain(new Set())],
+		["a session clear", (ctx: InteractiveModeContext) => ctx.shell.transcript.clear()],
+		["a rewind", (ctx: InteractiveModeContext) => ctx.shell.transcript.truncate(ctx.shell.transcript.blocks()[0]!)],
+		[
+			"a staged replay",
+			(ctx: InteractiveModeContext) => {
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit();
+			},
+		],
+	])("%s drops the span rows the row stows along with it", (_name, drop) => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		ctx.presentMessage(prompt("prompt-two"));
+		expect(earlierRows(ctx)).toHaveLength(1);
+
+		drop(ctx);
+		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+		// Nothing the dropped row stood for comes back when Ctrl+O opens what is left.
+		ctx.toolOutputExpanded = true;
+		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+		expect(shows(ctx, "out-one-line-0")).toBe(false);
+	});
+
 	it("reaches Tern as one collapsed fold card standing for the turns", async () => {
 		const ctx = autoCtx(1);
 		turn(ctx, "one");
