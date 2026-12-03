@@ -27,9 +27,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { resolveWriteTarget } from "../../tools/write";
-import { extractUriScheme } from "../../internal-urls/parse";
 import { resolveToCwd } from "../../tools/path-utils";
-import { unwrapHashlineHeaderPath } from "../../tools/hashline-header-path";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -573,10 +571,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						if (this.tool.name === "write") {
 							locations = [];
 							const input = effectiveParams as { path?: unknown };
-							if (
-								typeof input?.path === "string" &&
-								!extractUriScheme(unwrapHashlineHeaderPath(input.path).trim())
-							) {
+							if (typeof input?.path === "string") {
 								try {
 									const target = await resolveWriteTarget(input.path, async path =>
 										resolveToCwd(path, this.runner.cwd),

@@ -491,6 +491,8 @@ it("uses container locations for compound write approval targets", async () => {
 		"text.sqlite:table:key",
 		"[hashline.txt#ABCD]",
 		"plain-new.txt",
+		"urn:example:document",
+		"local://scratch.txt",
 		"https://example.com/file",
 		" https://example.com/file",
 	])
@@ -501,6 +503,8 @@ it("uses container locations for compound write approval targets", async () => {
 		[],
 		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
+		[{ path: tempDir.join("urn:example:document") }],
+		[],
 		[],
 		[],
 	]);
@@ -510,6 +514,8 @@ it("uses container locations for compound write approval targets", async () => {
 		{ path: "text.sqlite:table:key", content: "hello" },
 		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
+		{ path: "urn:example:document", content: "hello" },
+		{ path: "local://scratch.txt", content: "hello" },
 		{ path: "https://example.com/file", content: "hello" },
 		{ path: " https://example.com/file", content: "hello" },
 	]);
