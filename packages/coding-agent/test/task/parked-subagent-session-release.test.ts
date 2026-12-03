@@ -4,7 +4,9 @@
  * the run's reviver closure for as long as the agent stays adopted, so anything
  * that closure keeps reachable is retained for the life of the process; a
  * reviver that pins the disposed session leaks one full session graph per
- * spawned subagent.
+ * spawned subagent. Likewise the parent's settings must stop forwarding its
+ * changes into a parked subagent's overlay, or each spawn leaves one forwarder
+ * in the parent for the life of the process.
  */
 import { expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -21,6 +23,7 @@ import { localSession } from "../helpers/local-session";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const AGENT_ID = "ParkedRelease";
+const LIVE_AGENT_ID = "LiveRelease";
 const MOCK_API_SOURCE = "test/parked-subagent-session-release";
 
 const workspace = useMockWorkspace("@omp-parked-release-", MOCK_API_SOURCE);
@@ -39,8 +42,27 @@ function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 	return new WeakRef(session.settings);
 }
 
-/** Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings. */
-async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void }> {
+/** Logs each `contextPromotion.enabled` change the subagent's settings overlay is told about; returns the overlay. */
+function logSettingsChanges(id: string, seen: string[]): Settings {
+	const settings = localSession(AgentRegistry.global().get(id)?.session).settings;
+	cfgContextPromotionEnabled.listen(settings, value => void seen.push(`${id}=${value}`));
+	return settings;
+}
+
+/** Settings a kept-alive run's parent runs on: no idle parking, no async jobs or todos, the mock model by default. */
+function keptAliveParentSettings(): Settings {
+	return quietWorkerSettings({
+		"async.enabled": false,
+		"todo.enabled": false,
+		modelRoles: { default: "mock/mock-model" },
+	});
+}
+
+/** Runs `id` under `settings` to a finished keep-alive state; `release` drops the mock's session-bound recordings. */
+async function runKeptAliveSubagent(
+	id = AGENT_ID,
+	settings = keptAliveParentSettings(),
+): Promise<{ release(): void; close(): void }> {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
 
@@ -64,15 +86,11 @@ async function runKeptAliveSubagent(): Promise<{ release(): void; close(): void 
 			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
 			task: "report done",
 			index: 0,
-			id: AGENT_ID,
+			id,
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
-			settings: quietWorkerSettings({
-				"async.enabled": false,
-				"todo.enabled": false,
-				modelRoles: { default: "mock/mock-model" },
-			}),
+			settings,
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
@@ -125,5 +143,32 @@ it("parks without retaining the run's settings overlay and revives with the sett
 		expect(cfgContextPromotionEnabled.get(revived)).toBe(true);
 	} finally {
 		run.close();
+	}
+}, 30_000);
+
+it("stops forwarding parent setting changes into a parked subagent's settings while a live subagent still gets them", async () => {
+	const parentSettings = keptAliveParentSettings();
+	const parked = await runKeptAliveSubagent(AGENT_ID, parentSettings);
+	try {
+		const live = await runKeptAliveSubagent(LIVE_AGENT_ID, parentSettings);
+		try {
+			const seen: string[] = [];
+			const parkedSettings = logSettingsChanges(AGENT_ID, seen);
+			logSettingsChanges(LIVE_AGENT_ID, seen);
+			await AgentLifecycleManager.global().park(AGENT_ID);
+
+			cfgContextPromotionEnabled.set(parentSettings, true);
+			// Listeners run one microtask after the write.
+			await Promise.resolve();
+			// The parent kept a forwarder into the parked subagent's overlay, one per spawn, for the
+			// life of the process; only the live subagent still needs parent changes pushed to it.
+			expect(seen).toEqual([`${LIVE_AGENT_ID}=true`]);
+			// Reads of the parked overlay still fall through to the parent.
+			expect(cfgContextPromotionEnabled.get(parkedSettings)).toBe(true);
+		} finally {
+			live.close();
+		}
+	} finally {
+		parked.close();
 	}
 }, 30_000);

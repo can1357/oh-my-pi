@@ -24,6 +24,7 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { cfgTemperature } from "../../src/session/settings";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
@@ -263,7 +264,7 @@ beforeEach(async () => {
 		worker: { initTimeoutMs: 60_000 },
 	});
 	setSubagentWorkerPoolForTests(pool);
-});
+}, 120_000);
 
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -281,7 +282,7 @@ afterEach(async () => {
 	for (const key of ENV_KEYS) setEnv(key, savedEnv[key]);
 	__resetDirsFromEnvForTests();
 	await removeWithRetries(root);
-});
+}, 120_000);
 
 function runOptions(id: string, task: string, extra: Partial<ExecutorOptions> = {}): ExecutorOptions {
 	return {
@@ -320,6 +321,13 @@ function rootSession(): AgentSession {
 	});
 	cleanups.push(() => session.dispose());
 	return session;
+}
+
+/** The instance an overlay chain reads through to at its root. */
+function overlayRoot(view: Settings): Settings {
+	let root = view;
+	for (let parent = view.overlayParent(); parent; parent = parent.overlayParent()) root = parent;
+	return root;
 }
 
 describe("subagent runs routed into pooled workers", () => {
@@ -439,6 +447,92 @@ describe("subagent runs routed into pooled workers", () => {
 		// Let the wake turn settle before teardown.
 		await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
 	});
+
+	it("stops forwarding main's setting changes to a worker-homed child's settings view once the child parks", async () => {
+		const result = await runSubprocess(runOptions("Viewed", "ping"));
+		expect(result.output).toBe("pong");
+		const mirror = mirrorOf(AgentRegistry.global().get("Viewed")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		// A watch (what a TUI focus opens) brings the view state; a settings read then rebuilds the
+		// child's settings on main as overlays of main's instance.
+		cleanups.push(mirror.subscribe(() => {}));
+		await waitFor(() => overlayRoot(mirror.settings) === settings);
+		const view = mirror.settings;
+		const seen: number[] = [];
+		cleanups.push(cfgTemperature.listen(view, value => void seen.push(value)));
+		cfgTemperature.override(settings, 0.7);
+		// Listeners run one microtask after the write.
+		await Promise.resolve();
+		expect(seen).toEqual([0.7]);
+
+		await AgentLifecycleManager.global().park("Viewed");
+		await waitFor(() => mirror.closed);
+		cfgTemperature.override(settings, 0.8);
+		await Promise.resolve();
+		// Main's settings kept a forwarder into the closed view, one per watched child, until they
+		// changed again after the view was collected.
+		expect(seen).toEqual([0.7]);
+		// Reads of the closed view still fall through to main's settings.
+		expect(cfgTemperature.get(view)).toBe(0.8);
+	}, 180_000);
+
+	it("stops forwarding main's setting changes to each settings view a watched worker-homed child rebuilt, once it parks", async () => {
+		const result = await runSubprocess(runOptions("Refocused", "ping"));
+		expect(result.output).toBe("pong");
+		const mirror = mirrorOf(AgentRegistry.global().get("Refocused")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		const unwatch = mirror.subscribe(() => {});
+		cleanups.push(unwatch);
+		await waitFor(() => overlayRoot(mirror.settings) === settings);
+		const first = mirror.settings;
+		const seen: number[] = [];
+		cleanups.push(cfgTemperature.listen(first, value => void seen.push(value)));
+		cfgTemperature.override(settings, 0.7);
+		// Listeners run one microtask after the write.
+		await Promise.resolve();
+		expect(seen).toEqual([0.7]);
+
+		// A watch restart (the focus leaves and comes back) re-sends the view, and the next read
+		// rebuilds the child's settings as a second chain over main's instance.
+		unwatch();
+		cleanups.push(mirror.subscribe(() => {}));
+		await waitFor(() => mirror.settings !== first);
+		expect(overlayRoot(mirror.settings)).toBe(settings);
+
+		await AgentLifecycleManager.global().park("Refocused");
+		await waitFor(() => mirror.closed);
+		cfgTemperature.override(settings, 0.8);
+		await Promise.resolve();
+		// The first chain, dropped at the restart, kept its forwarder in main's settings.
+		expect(seen).toEqual([0.7]);
+	}, 180_000);
+
+	it("keeps no forwarder for a settings view a parked worker-homed child's mirror rebuilds after it closed", async () => {
+		const model = modelRegistry.find("fake", "fake-model");
+		if (!model) throw new Error("fake model missing from the main registry");
+		const result = await runSubprocess(runOptions("ReadLate", "ping"));
+		expect(result.output).toBe("pong");
+		const mirror = mirrorOf(AgentRegistry.global().get("ReadLate")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		// The watch brings the view state; nothing reads the child's settings before it parks.
+		cleanups.push(mirror.subscribe(() => {}));
+		await waitFor(() => mirror.systemPrompt.length > 0);
+		await AgentLifecycleManager.global().park("ReadLate");
+		await waitFor(() => mirror.closed);
+
+		// A viewer of the parked agent (its card, `/model`) reads through the closed mirror.
+		mirror.effectiveServiceTier(model);
+		const view = mirror.settings;
+		expect(overlayRoot(view)).toBe(settings);
+		const seen: number[] = [];
+		cleanups.push(cfgTemperature.listen(view, value => void seen.push(value)));
+		cfgTemperature.override(settings, 0.7);
+		// Listeners run one microtask after the write.
+		await Promise.resolve();
+		expect(seen).toEqual([]);
+		// Reads of the view still fall through to main's settings.
+		expect(cfgTemperature.get(view)).toBe(0.7);
+	}, 180_000);
 
 	it("fails a first run whose worker dies mid-run instead of hanging, naming the worker", async () => {
 		const running = runSubprocess(runOptions("Lost", HANG_TASK));
