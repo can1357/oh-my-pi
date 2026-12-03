@@ -19,7 +19,7 @@ export type SignInTerm = {
 
 const LIST_LEAD = "Pick a provider to sign in — you can connect more than one.";
 
-/** Login dialog rows kept above a cut: top border, spacer, first link row. */
+/** Login dialog rows kept above a cut: top border, spacer, open hint (the link rows close the dialog). */
 const DIALOG_HEAD_ROWS = 3;
 
 defineRolePainter("col", "omp.setup.sign-in", (node, cx): Block => {
