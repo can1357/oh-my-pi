@@ -186,13 +186,14 @@ export type LoopGuardLevel = "off" | "exact" | "semantic";
 
 /**
  * Loop-guard level for a model stream. `PI_NO_THINKING_LOOP_GUARD=1` and
- * `loopGuard.enabled: false` turn it off; otherwise the model line's
- * `thinking-loop-guard` catalog axis decides, and unassigned lines get `exact`.
+ * `loopGuard.enabled: false` turn it off. The model line's catalog policy
+ * decides otherwise; `loopGuard.exactOnly` can downgrade `semantic` to `exact`.
  */
 export function loopGuardLevel(model: Model<Api>, options?: StreamOptions): LoopGuardLevel {
 	if (process.env.PI_NO_THINKING_LOOP_GUARD === "1" || options?.loopGuard?.enabled === false) return "off";
 	const level = resolveCatalogPolicy(model).thinkingLoopGuard;
-	return level === "off" || level === "semantic" ? level : "exact";
+	if (level === "off") return "off";
+	return level === "semantic" && !options?.loopGuard?.exactOnly ? "semantic" : "exact";
 }
 
 /**
@@ -565,9 +566,7 @@ export function guardThinkingLoopStream(
  * upstream, then wraps the returned stream. Bounding result-path re-samples
  * lives in the result-awaiting caller.
  */
-export function withThinkingLoopGuard<
-	O extends { signal?: AbortSignal; loopGuard?: { enabled?: boolean; checkAssistantContent?: boolean } },
->(
+export function withThinkingLoopGuard<O extends Pick<StreamOptions, "signal" | "loopGuard">>(
 	model: Model<Api>,
 	options: O | undefined,
 	dispatch: (options: O | undefined) => AssistantMessageEventStream,
