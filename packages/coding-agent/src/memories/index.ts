@@ -333,7 +333,9 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = cachedLearned ?? baseline?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	if (snapshot && (cached?.snapshot?.summary !== snapshot.summary || cached?.snapshot?.learned !== snapshot.learned)) {
+	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
+	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
 		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
 	}
 	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);

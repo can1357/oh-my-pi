@@ -28,11 +28,11 @@ const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
 /**
- * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase, UPPERCASE, or camel/Pascal-case
- * word (each capitalized part has 2+ lowercase letters), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
- * mixed-case groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase or UPPERCASE word, a mixed-case
+ * word of 4+ letters (`getUserId`, `XMLHttpRequest`), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
+ * mixed-case or letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
  */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
+const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-zA-Z]{4,}|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
 // A readable name has at least one part with lowercase words in it.
 const NAME_WORD_RE = /[a-z]{3}/;
 const NAME_SEPARATOR_RE = /[-_.]+/;
