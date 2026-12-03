@@ -579,6 +579,9 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 			finishStream(stream, output, doneReason, startTime, firstTokenTime);
 		} catch (error) {
 			logger.error("devin: stream failed", { error: String(error) });
+			// Devin states a per-model cap only in prose ("rate limit for this model").
+			if (error instanceof Error && AIError.isModelScopedLimitText(error.message))
+				AIError.markModelScopedLimit(error);
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
 			failStream(stream, output, result, startTime, firstTokenTime);
 		}
