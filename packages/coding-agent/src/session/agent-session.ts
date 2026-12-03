@@ -2783,7 +2783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			configuredThinkingLevel: () => this.configuredThinkingLevel(),
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
-			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
+			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
@@ -17105,6 +17105,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const provider = this.model?.provider;
 		if (!provider || this.isStreaming) return false;
 		return this.#modelRegistry.authStorage.sessions.pin(provider, this.sessionId, credentialId);
+	}
+
+	/**
+	 * Drop this session's explicit OAuth account pin for the current model provider,
+	 * so the next request re-ranks the provider's accounts. Automatic warm-cache
+	 * affinity is left alone. Returns false while streaming or when no account is pinned.
+	 */
+	unpinCurrentProviderOAuthAccount(): boolean {
+		const provider = this.model?.provider;
+		if (!provider || this.isStreaming) return false;
+		const sessions = this.#modelRegistry.authStorage.sessions;
+		// Seams without the read-only sticky view cannot tell a pin from warm affinity; release whatever is held.
+		if (sessions.sticky && sessions.sticky(provider, this.sessionId)?.explicit !== true) return false;
+		return sessions.release(provider, this.sessionId);
 	}
 
 	/**
