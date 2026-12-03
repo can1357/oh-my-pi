@@ -904,16 +904,6 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		return entries;
 	}
 
-	invalidateDirCache(dir?: string): void {
-		if (dir) {
-			this.#dirCache.delete(dir);
-			this.#scopedBaseCache.delete(dir);
-		} else {
-			this.#dirCache.clear();
-			this.#scopedBaseCache.clear();
-		}
-	}
-
 	// Get file/directory suggestions for a given path prefix
 	async #getFileSuggestions(prefix: string): Promise<AutocompleteItem[]> {
 		try {

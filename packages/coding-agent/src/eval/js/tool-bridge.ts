@@ -37,6 +37,7 @@ import {
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
 import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
+import type { CellTouchLog } from "../touch-log";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	isEvalNamespaceTool,
@@ -69,8 +70,8 @@ export interface ToolBridgeOptions {
 	onText?: (chunk: string) => void;
 	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
 	onFileChange?: (change: FileChange) => void;
-	/** Journal the cell's deferred file changes so far ({@link EvalPreludeContext.syncFileChanges}). */
-	syncFileChanges?: () => Promise<void>;
+	/** Share one directory policy across bridged writes and mid-cell journal reads. */
+	touchLog?: CellTouchLog;
 }
 
 type ToolValue =
@@ -305,7 +306,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 						signal,
 						cellTimeoutMs: options.cellTimeoutMs,
 						context: options.session.getToolContext?.(),
-						syncFileChanges: options.syncFileChanges,
+						syncFileChanges: options.touchLog?.sync,
 						print: options.onText,
 					}),
 				),

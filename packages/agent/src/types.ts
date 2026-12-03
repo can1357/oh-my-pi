@@ -276,6 +276,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 *   `steeringSignal` for other running tools (default)
 	 * - "wait" = let non-interruptible tools finish undisturbed; interruptible
 	 *   waits are still cut short, since they have no work to complete
+	 *
+	 * Governs steering only: a peer IRC (see {@link hasIrcInterrupts}) behaves
+	 * as "immediate" in either mode.
 	 */
 	interruptMode?: "immediate" | "wait";
 
@@ -424,11 +427,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
 
 	/**
-	 * Peeks whether IRC messages should interrupt an interruptible waiting tool.
+	 * Peeks whether a queued IRC message should interrupt the running batch.
 	 *
-	 * Uses the same delivery rules as steering: the poll is non-consuming, only
-	 * runs for interruptible tools, and cuts them short even when interruptMode
-	 * is "wait".
+	 * Non-consuming. A hit cuts interruptible waits short and raises
+	 * {@link ToolCallContext.steeringSignal} so cooperative tools (auto-background
+	 * bash/eval) step aside, whatever {@link interruptMode} says: the sender is
+	 * usually blocked on the reply.
 	 * The host owns message injection at the next boundary.
 	 */
 	hasIrcInterrupts?: () => boolean | Promise<boolean>;

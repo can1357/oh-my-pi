@@ -72,21 +72,6 @@ export function sparkline(values: readonly (number | null | undefined)[], option
 	return out;
 }
 
-/** `values` squeezed into at most `width` cells: each cell the mean of its share of the values. */
-export function fitSparkValues(values: readonly number[], width: number): number[] {
-	const cells = Math.max(0, Math.floor(width));
-	if (values.length <= cells) return [...values];
-	const out: number[] = [];
-	for (let cell = 0; cell < cells; cell++) {
-		const start = Math.floor((cell * values.length) / cells);
-		const end = Math.max(start + 1, Math.floor(((cell + 1) * values.length) / cells));
-		let sum = 0;
-		for (let i = start; i < end; i++) sum += values[i]!;
-		out.push(sum / (end - start));
-	}
-	return out;
-}
-
 /** A timed sample. */
 export interface SparkPoint {
 	readonly at: number;

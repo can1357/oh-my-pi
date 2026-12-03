@@ -40,7 +40,7 @@ import {
 	PythonKernel,
 	type PythonPreludeSource,
 } from "./kernel";
-import { openCellTouchLog } from "../touch-log";
+import { type CellTouchLog, openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
 import { resolveExplicitPythonRuntime } from "./runtime";
 import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
@@ -137,10 +137,8 @@ export interface PythonExecutorOptions {
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
 	bridge?: { url: string; token: string };
-	/** @internal Shared endpoint and cell route (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`). */
-	touchRoute?: { sock: string; id: string };
-	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
-	syncFileChanges?: () => Promise<void>;
+	/** @internal Host collector and writer route for this Python cell. */
+	touchLog?: CellTouchLog;
 }
 
 export interface PythonKernelExecutor {
@@ -580,8 +578,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 		...options,
 		cwd,
 		deadlineMs,
-		touchRoute: touchLog,
-		syncFileChanges: touchLog?.sync,
+		touchLog,
 	};
 
 	try {

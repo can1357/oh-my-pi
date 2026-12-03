@@ -95,16 +95,10 @@ export type ForegroundKey = (typeof FOREGROUND_KEYS)[number];
 export type BackgroundKey = (typeof BACKGROUND_KEYS)[number];
 
 const FOREGROUND_KEY_SET: ReadonlySet<string> = new Set(FOREGROUND_KEYS);
-const BACKGROUND_KEY_SET: ReadonlySet<string> = new Set(BACKGROUND_KEYS);
 
 /** Whether `key` names a foreground color (config values that pick a theme color, e.g. a role's badge color). */
 export function isForegroundKey(key: string): key is ForegroundKey {
 	return FOREGROUND_KEY_SET.has(key);
-}
-
-/** Whether `key` names a background color. */
-export function isBackgroundKey(key: string): key is BackgroundKey {
-	return BACKGROUND_KEY_SET.has(key);
 }
 
 /**

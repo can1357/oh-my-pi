@@ -641,21 +641,10 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 }
 
 /**
- * Set the terminal title through the native Win32 API or OSC 0.
- *
- * Repeating the same sanitized title is a no-op on every platform, unless
- * another process replaced the Windows console title in between.
- */
-export function setTerminalTitle(title: string): void {
-	writeTerminalTitle(title);
-}
-
-/**
- * The sink every title write funnels through — and it is exported via
- * {@link setTerminalTitle}, so the teardown latch belongs HERE, not only on
- * the composed-state path: a direct importer firing from a delayed callback
- * after `disposeTerminalTitleState()` would otherwise write straight into the
- * parent shell's tab whose title teardown just restored.
+ * The sink every title write funnels through, so the teardown latch lives
+ * here: a write firing from a delayed callback after
+ * `disposeTerminalTitleState()` would otherwise land in the parent shell's tab
+ * whose title teardown just restored.
  *
  * When `recomposeStaticOnFailure` is set (only the composed working title
  * passes it), a native-path failure on Windows re-composes the title with the

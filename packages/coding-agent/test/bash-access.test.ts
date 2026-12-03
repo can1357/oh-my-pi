@@ -7,6 +7,7 @@ import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/u
 import { BashRunAccess } from "@oh-my-pi/pi-coding-agent/tools/bash-access";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+import { trackedFilesPrefix } from "./helpers/tracked-files";
 
 /**
  * Run `script` in the embedded shell at `cwd` and fold what its filesystem reports into a
@@ -75,7 +76,7 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 	});
 
 	it("shows a changed file as an edit and a created one as a write", async () => {
-		const root = await tempDir("omp-bash-access-repo-");
+		const root = await tempDir(trackedFilesPrefix("omp-bash-access-repo-"));
 		await initRepo(root);
 		await commitFiles(root, { "notes.md": "one\ntwo\n" });
 
