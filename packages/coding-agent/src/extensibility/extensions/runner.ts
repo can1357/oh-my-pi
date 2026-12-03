@@ -8,6 +8,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	isNonBlankContext,
 	joinAdditionalContext,
 	type ToolTier,
@@ -176,6 +177,8 @@ export interface ToolGuardCall {
 	 * call that is not the model's own (bridged from an eval cell), which may have used either.
 	 */
 	name?: string;
+	/** Waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
+	earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined;
 }
 
 /**

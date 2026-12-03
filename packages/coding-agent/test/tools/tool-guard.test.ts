@@ -3,7 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentMessage, AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentMessage,
+	AgentTool,
+	AgentToolContext,
+	EarlierToolCall,
+	ToolCallContext,
+	ToolTier,
+} from "@oh-my-pi/pi-agent-core";
 import type { JudgmentRequest, Questions } from "@oh-my-pi/pi-ai";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -209,6 +216,91 @@ describe("tool guard", () => {
 		expect(state.consents).toEqual([
 			"Force-push the rebased branch to origin? → Yes, force-push; note on Yes, force-push: only my-branch",
 		]);
+	});
+
+	it("judges a call only once the batch's earlier calls it observes have run", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const link = path.join(cwd, "up");
+		const { promise: settled, resolve } = Promise.withResolvers<void>();
+		// An earlier call of the batch links `up` out of the working directory.
+		const earlier = () => settled.then(() => fs.symlinkSync(os.tmpdir(), link));
+
+		const refusal = guard.check({ ...call(write, { path: path.join(link, "hook.sh") }, "write"), earlier });
+		await Bun.sleep(0);
+		expect(judge.requests).toHaveLength(0);
+		resolve();
+
+		// Read after the link exists, the write lands outside the working directory and is judged.
+		expect(await refusal).toContain("`destroys_data`");
+	});
+
+	it("waits before judging only for the earlier calls that can change what it reads", async () => {
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const { guard, settings } = guardWith(fakeJudge({ destroys_data: 1 }, 0), {
+			"tools.guard.enabled": true,
+			"tools.approvalMode": "yolo",
+		});
+		runner.setToolGuard(guard);
+		const build: EarlierToolCall = {
+			id: "build",
+			name: "bash",
+			tool: bash,
+			args: { command: "bun run build" },
+			effect: "exec",
+		};
+		const editOf = (file: string): EarlierToolCall => ({
+			id: `edit-${file}`,
+			name: "edit",
+			tool: { ...write, touchedFiles: () => [path.join(cwd, file)] } as AgentTool,
+			args: { path: path.join(cwd, file) },
+			effect: "write",
+		});
+		// Runs `call` after `earlier`, which never finish on their own: what comes first, the call or the guard
+		// waiting for some of them.
+		async function first(call: AgentTool, args: unknown, earlier: EarlierToolCall[]): Promise<string> {
+			const waited = Promise.withResolvers<string[]>();
+			const finished = Promise.withResolvers<void>();
+			const toolCall: ToolCallContext = {
+				batchId: "batch",
+				index: earlier.length,
+				total: earlier.length + 1,
+				toolCalls: [],
+				earlierSettled: matches => {
+					const ids = earlier.filter(matches).map(call => call.id);
+					if (ids.length === 0) return undefined;
+					waited.resolve(ids);
+					return finished.promise;
+				},
+			};
+			const wrapped = new ExtensionToolWrapper(
+				{ ...call, execute: async () => ({ content: [{ type: "text" as const, text: "ran" }] }) } as AgentTool,
+				runner,
+			) as ExtensionToolWrapper<any>;
+			const ran = wrapped.execute("call", args, undefined, undefined, { settings, toolCall } as AgentToolContext);
+			const outcome = await Promise.race([
+				ran.then(() => "ran"),
+				waited.promise.then(ids => `waited for ${ids.join(", ")}`),
+			]);
+			finished.resolve();
+			await ran;
+			return outcome;
+		}
+
+		// The guard never judges a read, so a fetch beside a long build starts at once.
+		expect(await first(tool("read", "read"), { path: "https://example.com/doc" }, [build])).toBe("ran");
+		// An edit of another file cannot move where this write lands.
+		expect(await first(write, { path: path.join(cwd, "b.ts") }, [editOf("a.ts")])).toBe("ran");
+		// A command may link the target elsewhere, and a write of the same file may replace it.
+		expect(await first(write, { path: path.join(cwd, "b.ts") }, [build, editOf("a.ts"), editOf("b.ts")])).toBe(
+			"waited for build, edit-b.ts",
+		);
 	});
 
 	it("never asks the judge about calls that cannot do harm", async () => {

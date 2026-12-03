@@ -937,7 +937,6 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return inspection;
 	}
 
-	/** Every path the payload writes: section targets plus move/rename destinations. */
 	/**
 	 * Open a native session whose internal-URL targets resolve through the router
 	 * with one {@link ResolveContext} built for the session's lifetime.

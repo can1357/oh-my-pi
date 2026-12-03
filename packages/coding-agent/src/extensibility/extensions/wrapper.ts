@@ -24,6 +24,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { earlierCalls } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -598,6 +599,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					tier: resolved.tier,
 					prompted: userApproved,
 					name: calledName,
+					// The calls of one message start together: the guard judges this one only once the earlier calls
+					// that can change what it reads for it have run.
+					earlier: matches => earlierCalls(context, signal, matches),
 				},
 				signal,
 			);
