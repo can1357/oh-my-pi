@@ -14,6 +14,9 @@ const PLAN = [
 	...Array.from({ length: STEPS }, (_, i) => `- step ${String(i + 1).padStart(2, "0")}`),
 ].join("\n");
 
+/** Six steps: at 14 rows the whole plan fits, and one more footer row makes the body scroll. */
+const FIT_PLAN = ["# Plan", "", ...Array.from({ length: 6 }, (_, i) => `- step 0${i + 1}`)].join("\n");
+
 const SHORT_PLAN = ["# Plan", "", "- step 01", "- step 02", "- step 03"].join("\n");
 
 const RAW: Record<string, string> = {
@@ -207,6 +210,23 @@ describe("plan review body annotation reaches the tail", () => {
 		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
 		press(model, "a");
 		type(model, "after shrink");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(contextOf(annotations[0])).toBe(top);
+	});
+
+	it("a save notice that shrinks the body puts the annotation on the top visible row, not the walked-to line", () => {
+		const model = openReview(FIT_PLAN, () => ({ columns: 80, rows: 14 }));
+		press(model, "up"); // Actions → body
+		while (model.focus === "body") press(model, "down");
+		press(model, "up");
+		model.setSaveNotice("Saved plan");
+		const frame = model.reference();
+		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
+		press(model, "a");
+		type(model, "after save");
 		press(model, "enter");
 
 		const annotations = model.annotationState().annotations;
