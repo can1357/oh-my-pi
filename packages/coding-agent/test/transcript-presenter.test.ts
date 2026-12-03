@@ -1087,5 +1087,21 @@ describe("extension transcript presenters", () => {
 			await term.waitFor(() => screen().includes("ROW-call3"));
 			expect(summaries()).toEqual(["Ran 2 commands", "Ran 2 commands"]);
 		});
+
+		it("keeps one run over a message an extension presenter hides", async () => {
+			await installExtensions(
+				presenter(block => (block.type === "message" && block.message.role === "custom" ? "hidden" : undefined)),
+			);
+			await start();
+			mode.toolActivity = "grouped";
+			appendToolCall("call1", 10);
+			appendToolCall("call2", 20);
+			appendCustom("advisor", { notes: [] }, 30);
+			appendToolCall("call3", 40);
+			appendReply("Answer here.", 100);
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("Answer here."));
+			expect(summaries()).toEqual(["Ran 3 commands"]);
+		});
 	});
 });

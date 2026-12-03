@@ -240,6 +240,11 @@ export class TranscriptPresenter {
 			},
 			{ equals: sameRuns },
 		);
+		// Runs opened in Tern fold again whenever the mode changes, even when the expand state does not.
+		effect(() => {
+			host.display.toolActivity();
+			untrack(() => this.#closeRuns());
+		});
 	}
 
 	/** How a call no extension presenter answered for draws in the current mode. */
@@ -268,6 +273,7 @@ export class TranscriptPresenter {
 		return run.length > 1 && !run.some(member => opened.has(member));
 	}
 
+	/** Ctrl+O or a mode switch: every run folds again. */
 	#closeRuns(): void {
 		if (this.#openedRuns.peek().size > 0) this.#openedRuns.set(new Set());
 	}
@@ -277,14 +283,14 @@ export class TranscriptPresenter {
 		const { display, shell } = this.#host;
 		const mark: UsageMark = { usage: true };
 		let last = false;
-		const hidden = computed(() => {
-			if (display.toolActivity() !== "grouped" || display.toolOutputExpanded()) return false;
-			const run = this.#runs().get(mark);
-			// As for a call: a staged rebuild lists only its own blocks.
-			last = run ? this.#folded(run) : shell.transcript.staged && last;
-			return last;
-		});
 		const block = this.#mount(() => {
+			const hidden = computed(() => {
+				if (display.toolActivity() !== "grouped" || display.toolOutputExpanded()) return false;
+				const run = this.#runs().get(mark);
+				// As for a call: a staged rebuild lists only its own blocks.
+				last = run ? this.#folded(run) : shell.transcript.staged && last;
+				return last;
+			});
 			this.#watchGrouped(() => block, hidden);
 			return (
 				<col hidden={() => hidden() || undefined}>
@@ -567,10 +573,12 @@ export class TranscriptPresenter {
 		if (face.reaction) this.#reactionTarget = face.reaction;
 		const presented = face.presented;
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = presented
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
+					runItem = () => presentedRunItem(presentation());
 					this.#watchPresentation(() => block, presentation);
 					return (
 						<PresentedBlockNode
@@ -593,6 +601,7 @@ export class TranscriptPresenter {
 			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
 			...(compact ? { compact } : {}),
 		});
+		if (presented) this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.register(block, { kind: "message", message });
 		if (!options?.live) this.#settle(block);
 		return block;
@@ -610,9 +619,11 @@ export class TranscriptPresenter {
 		const id = `${untrack(event).type}:${++nextEventId}`;
 		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
 			const presentation = computed(() => this.presentationOf(presented()));
+			runItem = () => presentedRunItem(presentation());
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
 			return (
@@ -629,6 +640,7 @@ export class TranscriptPresenter {
 			);
 		};
 		const block = this.#mount(factory, { compact: packed });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.#settle(block);
 		return block;
 	}
@@ -685,24 +697,8 @@ export class TranscriptPresenter {
 			status: call.status,
 			...(derived ? { derived } : {}),
 		};
-		const answer = computed(() => {
-			const result = call.facts.result();
-			return this.presentationOf({
-				type: "toolCall",
-				id: presentedId(),
-				toolName: call.name,
-				args: call.facts.args(),
-				...(result ? { result } : {}),
-				isError: result?.isError === true,
-				// What omp's own card draws: a viewport-only Bash card shows its job frames as static
-				// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
-				isPartial: result === undefined || call.facts.partial(),
-			});
-		});
-		const runItem = computed(() => callRunItem(answer(), member));
-		const shown = computed(() => toolPresentation(answer(), () => this.#stockPresentation(member)), {
-			equals: samePresentation,
-		});
+		// Built in the factory, so the block's owner disposes them with it.
+		let runItem: Accessor<RunItem> | undefined;
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
@@ -712,6 +708,25 @@ export class TranscriptPresenter {
 		const factory = () => {
 			// The call is made outside the block's scope: it goes when the block does.
 			onCleanup(() => call.dispose());
+			const answer = computed(() => {
+				const result = call.facts.result();
+				return this.presentationOf({
+					type: "toolCall",
+					id: presentedId(),
+					toolName: call.name,
+					args: call.facts.args(),
+					...(result ? { result } : {}),
+					isError: result?.isError === true,
+					// What omp's own card draws: a viewport-only Bash card shows its job frames as static
+					// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
+					isPartial: result === undefined || call.facts.partial(),
+				});
+			});
+			// A card opened by itself draws in full, so it ends its run (as an opened read does).
+			runItem = computed(() => (call.facts.fold() === false ? "break" : callRunItem(answer(), member)));
+			const shown = computed(() => toolPresentation(answer(), () => this.#stockPresentation(member)), {
+				equals: samePresentation,
+			});
 			if (striking) {
 				const facts = call.facts;
 				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
@@ -746,7 +761,7 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
-		this.#joinRuns(block, runItem);
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
 			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
@@ -888,18 +903,7 @@ export class TranscriptPresenter {
 			members.set(id, member);
 			return member;
 		};
-		const runItem = computed(
-			(): RunItem => {
-				// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
-				const opened = !display.toolOutputExpanded() && group.entries().some(entry => entry.expanded);
-				if (opened) return "break";
-				const items = group
-					.entries()
-					.map(entry => callRunItem(this.presentationOf(readBlock(entry)), memberOf(entry.id)));
-				return items.includes("break") ? "break" : items.flatMap(item => (Array.isArray(item) ? item : []));
-			},
-			{ equals: sameRunItem },
-		);
+		let runItem: Accessor<RunItem> | undefined;
 		group.setPresenter(read => {
 			const answer = this.presentationOf(read);
 			const key = JSON.stringify(answer ?? null);
@@ -910,6 +914,18 @@ export class TranscriptPresenter {
 			return toolPresentation(answer, () => this.#stockPresentation(memberOf(read.id)));
 		});
 		const factory = () => {
+			runItem = computed(
+				(): RunItem => {
+					// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
+					const opened = !display.toolOutputExpanded() && group.entries().some(entry => entry.expanded);
+					if (opened) return "break";
+					const items = group
+						.entries()
+						.map(entry => callRunItem(this.presentationOf(readBlock(entry)), memberOf(entry.id)));
+					return items.includes("break") ? "break" : items.flatMap(item => (Array.isArray(item) ? item : []));
+				},
+				{ equals: sameRunItem },
+			);
 			effect(() => {
 				const value = display.toolOutputExpanded();
 				untrack(() => {
@@ -935,7 +951,7 @@ export class TranscriptPresenter {
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
-		this.#joinRuns(block, runItem);
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		const pending: PendingTool = {
 			block,
 			group,
@@ -1001,13 +1017,23 @@ export class TranscriptPresenter {
 
 	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = () => {
 			effect(() => {
 				if (run.status() !== "running") this.#settleSoon(() => block);
 			});
-			return this.#runFace(run, message, () => block, packed);
+			return this.#runFace(
+				run,
+				message,
+				() => block,
+				packed,
+				presentation => {
+					runItem = () => presentedRunItem(presentation());
+				},
+			);
 		};
 		const block = this.#mount(factory, { compact: packed });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.register(block, { kind: "exec", run });
 		return block;
 	}
@@ -1021,6 +1047,7 @@ export class TranscriptPresenter {
 		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
 		block: () => TranscriptBlock | undefined,
 		packed?: Signal<boolean>,
+		onPresentation?: (presentation: Accessor<TranscriptPresentation>) => void,
 	): JSXNode {
 		const { display } = this.#host;
 		effect(() => {
@@ -1029,6 +1056,7 @@ export class TranscriptPresenter {
 		});
 		const presented = computed(() => messageBlock(message()));
 		const presentation = computed(() => this.presentationOf(presented()));
+		onPresentation?.(presentation);
 		this.#watchPresentation(block, presentation);
 		return (
 			<PresentedBlockNode
@@ -1125,6 +1153,11 @@ function eventFace(
 /** Rows compare by what they draw; a run row's `onOpen` does the same for any of its makes. */
 function samePresentation(a: ToolPresentation, b: ToolPresentation): boolean {
 	return a === b || (typeof a === "object" && JSON.stringify(a) === JSON.stringify(b));
+}
+
+/** A presented block (a message, an event, a `!` run) between calls: nothing drawn when hidden. */
+function presentedRunItem(answer: TranscriptPresentation): RunItem {
+	return answer === "hidden" ? "gap" : "break";
 }
 
 /** What a call is to the tool runs around it, given the extension presenters' `answer`. */

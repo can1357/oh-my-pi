@@ -88,8 +88,8 @@ export interface ReadEntry {
 	readonly timestamp: number;
 }
 
-/** How extension presenters draw a read (`undefined`: in full). */
-export type ReadPresenter = (block: {
+/** The transcript block presenters are asked about for a read. */
+export interface ReadPresenterBlock {
 	readonly type: "toolCall";
 	readonly id: string;
 	readonly toolName: "read";
@@ -97,10 +97,12 @@ export type ReadPresenter = (block: {
 	readonly result: ReadEntry["result"];
 	readonly isError: boolean;
 	readonly isPartial: boolean;
-}) => ToolPresentation | undefined;
+}
 
-/** The transcript block presenters are asked about for a read. */
-export function readBlock(entry: ReadEntry): Parameters<ReadPresenter>[0] {
+/** How extension presenters draw a read (`undefined`: in full). */
+export type ReadPresenter = (block: ReadPresenterBlock) => ToolPresentation | undefined;
+
+export function readBlock(entry: ReadEntry): ReadPresenterBlock {
 	return {
 		type: "toolCall",
 		id: entry.id,
