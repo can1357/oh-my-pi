@@ -843,6 +843,11 @@ export declare class RunTrace {
    * roundtrip.
    */
   present(options: ShellVizOptions): string
+  /**
+   * Render a finished run off the UI thread. Callers polling snapshots of a
+   * running command use `present` so a poll never waits behind this work.
+   */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** Persistent embedded bash engine shell session. */
@@ -939,7 +944,11 @@ export declare class ShellDeadline {
  */
 export declare class ShellVisualization {
   constructor(snapshot: string)
+  /** Decode a persisted trace without blocking the UI thread. */
+  static restore(snapshot: string): Promise<ShellVisualization>
   present(options: ShellVizOptions): string
+  /** Reduce and render the stored trace off the UI thread. */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** One word-completion engine running on its own thread. */
@@ -5046,6 +5055,8 @@ export interface ShellVizOptions {
   speed: number
   selectedNode?: string
   expandedNodes: Array<string>
+  /** The caller supplies live output separately. */
+  omitOutput?: boolean
   /**
    * The script is a command still streaming in, not yet run: its
    * unfinished end is drawn as it will most likely continue.
