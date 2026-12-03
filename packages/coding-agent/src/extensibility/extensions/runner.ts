@@ -2467,10 +2467,12 @@ export class ExtensionRunner {
 						// preserveData: shallow-merged by key, later handlers win on a colliding key.
 						const context =
 							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
+						const prompt = next.prompt ?? prior?.prompt;
 						result = {
 							...prior,
 							...next,
 							...(context ? { context } : {}),
+							...(prompt !== undefined ? { prompt } : {}),
 							...(prior?.preserveData || next.preserveData
 								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
 								: {}),
