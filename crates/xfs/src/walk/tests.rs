@@ -1857,21 +1857,31 @@ async fn a_warm_walk_opens_a_cached_directory_only_for_its_subdirectories() {
 /// keeping directory handles: `sub` is swapped for a symlink to a directory
 /// outside the root between its parent's listing and its own open, which is
 /// below the root's handle. The traversal does not descend into the link.
+/// One worker opens `sub` on the traversal itself; four open it on a
+/// read-ahead worker (on a host with more than one CPU). A swap runs once,
+/// so each pass builds its own tree.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn tree_past_the_open_directory_limit_refuses_a_swapped_directory() {
-	let tree = SwapTree::new("tree-deep-a", tree::MAX_OPEN_DIRS, Outside::OtherName);
-	tree.swap_dir_before_open(&tree.sub_name);
-	let (seen, _errors) = tree_events(&Fs::native(), &tree.root, &TreeOptions::default()).await;
-	assert_eq!(tree.swapped(), Some(Open::Beneath), "sub did not open below the root");
-	assert!(
-		!seen.iter().any(|path| path.contains("secret")),
-		"descended into the swapped link: {:?}",
-		seen
-			.iter()
-			.filter(|path| path.contains("sub-"))
-			.collect::<Vec<_>>()
-	);
+	for workers in [1, 4] {
+		let tree = SwapTree::new("tree-deep-a", tree::MAX_OPEN_DIRS, Outside::OtherName);
+		tree.swap_dir_before_open(&tree.sub_name);
+		let opts = TreeOptions { workers: Some(workers), ..TreeOptions::default() };
+		let (seen, _errors) = tree_events(&Fs::native(), &tree.root, &opts).await;
+		assert_eq!(
+			tree.swapped(),
+			Some(Open::Beneath),
+			"sub did not open below the root with {workers} workers"
+		);
+		assert!(
+			!seen.iter().any(|path| path.contains("secret")),
+			"descended into the swapped link with {workers} workers: {:?}",
+			seen
+				.iter()
+				.filter(|path| path.contains("sub-"))
+				.collect::<Vec<_>>()
+		);
+	}
 }
 
 /// A `.gitignore` that is a symlink is not read by a walk that does not
