@@ -54,6 +54,7 @@ export async function transcribeOpenAIChat(
 		contextWindow: null,
 		maxTokens: null,
 		...(model.headers && { headers: model.headers }),
+		...(model.resolveHeaders && { resolveHeaders: model.resolveHeaders }),
 	});
 	const hints = [
 		request.language && `The spoken language is most likely ${request.language}.`,

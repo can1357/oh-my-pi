@@ -88,6 +88,27 @@ describe("openai-chat-transcribe runner", () => {
 		expect(instruction.text).toContain("omp");
 	});
 
+	it("sends headers configured through the row's header resolver", async () => {
+		const sent: Headers[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			sent.push(new Headers(init?.headers));
+			return sse("hello");
+		};
+		const model = {
+			...getBundledModel("kilo", "nemotron-omni-transcribe"),
+			headers: undefined,
+			resolveHeaders: async () => ({ "X-Org-Id": "abc" }),
+		};
+		const result = await transcribeAudio(
+			model,
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+			{ apiKey: "kilo-key", fetch },
+		);
+		expect(result.text).toBe("hello");
+		expect(sent).toHaveLength(1);
+		expect(sent[0].get("x-org-id")).toBe("abc");
+	});
+
 	it("surfaces an HTTP failure as a TranscriptionApiError with its status", async () => {
 		const { fetch } = upstream(() =>
 			Response.json({ error: { message: "Add credits to continue", code: 402 } }, { status: 402 }),
