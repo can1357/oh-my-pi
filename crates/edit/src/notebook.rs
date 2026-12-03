@@ -11,6 +11,7 @@ use std::{
 };
 
 use serde_json::{Map, Value};
+use uuid::Uuid;
 use xutf::{GeneralCategory, Ucd};
 
 /// Notebook decode/encode failure. `Display` is the exact model-facing text.
@@ -291,8 +292,7 @@ pub fn apply_notebook_editable_text(
 			.get("nbformat_minor")
 			.and_then(Value::as_u64)
 			.is_some_and(|minor| minor >= 5);
-	let mut original_ids = None;
-	let mut next_id = 0;
+	let mut used_cell_ids = None;
 	let mut used_original_cells = HashSet::new();
 	let mut next_cells = Vec::with_capacity(parsed_cells.len());
 
@@ -328,17 +328,18 @@ pub fn apply_notebook_editable_text(
 		} else {
 			let mut cell = create_notebook_cell(parsed.cell_type, &parsed.source);
 			if needs_cell_ids {
-				let original_ids = original_ids.get_or_insert_with(|| {
+				let used_cell_ids = used_cell_ids.get_or_insert_with(|| {
 					original_cells
 						.iter()
-						.filter_map(|cell| cell.get("id")?.as_str())
+						.filter_map(|cell| Uuid::try_parse(cell.get("id")?.as_str()?).ok())
 						.collect::<HashSet<_>>()
 				});
 				let id = loop {
-					let candidate = format!("omp-{next_id}");
-					next_id += 1;
-					if !original_ids.contains(candidate.as_str()) {
-						break candidate;
+					// A new identity is needed even after an unrelated cell was
+					// deleted in an earlier save.
+					let candidate = Uuid::new_v4();
+					if used_cell_ids.insert(candidate) {
+						break candidate.simple().to_string();
 					}
 				};
 				cell["id"] = Value::String(id);
@@ -637,6 +638,21 @@ mod tests {
 			assert_eq!(cell["metadata"], serde_json::json!({}));
 			assert_eq!(cell["source"], serde_json::json!([source]));
 		}
+	}
+
+	#[test]
+	fn inserting_after_a_deleted_cell_save_uses_a_different_id() {
+		let display = "notes.ipynb";
+		let first = serialize_edited_notebook_text(None, "# %% [markdown]\nfirst", display).unwrap();
+		let deleted = serialize_edited_notebook_text(Some(&first), "", display).unwrap();
+		let second =
+			serialize_edited_notebook_text(Some(&deleted), "# %% [markdown]\nsecond", display)
+				.unwrap();
+		let first: Value = serde_json::from_str(&first).unwrap();
+		let deleted: Value = serde_json::from_str(&deleted).unwrap();
+		let second: Value = serde_json::from_str(&second).unwrap();
+		assert_eq!(deleted["cells"], serde_json::json!([]));
+		assert_ne!(cell_id(&first["cells"][0]), cell_id(&second["cells"][0]));
 	}
 
 	#[test]

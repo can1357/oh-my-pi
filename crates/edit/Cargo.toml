@@ -16,9 +16,10 @@ parking_lot.workspace = true
 omp-ast.workspace = true
 omp-diff.workspace = true
 omp-xfs.workspace = true
-# Saving a notebook must not round numbers in otherwise untouched fields.
+# Parse notebook metadata decimals without losing precision to double rounding.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }
 xutf.workspace = true
 xxhash-rust.workspace = true
 
