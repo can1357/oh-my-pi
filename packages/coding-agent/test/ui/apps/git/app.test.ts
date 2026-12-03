@@ -228,6 +228,32 @@ it("routes bracketed paste to the active Git field only", () =>
 		expect(app.model.staged).toEqual([]);
 	}));
 
+it("takes dictation into the commit summary and description, drawing the mic at the caret", () =>
+	withGitScreen(async (term, app) => {
+		const shell = term.frame.shell;
+		const dictate = async (kind: "input" | "editor", phrase: string) => {
+			const field = shell.editableField();
+			expect(field?.node.kind).toBe(kind);
+			expect(field!.replace(field!.text().length, field!.text().length, phrase)).toBe(true);
+			field!.setCaretGlyph("◉");
+			let glyphRows = 0;
+			await term.waitFor(screen => {
+				glyphRows = screen.filter(row => row.includes("◉")).length;
+				return screen.some(row => row.includes(`${phrase}◉`));
+			});
+			expect(glyphRows).toBe(1);
+			field!.setCaretGlyph(undefined);
+			await term.waitFor(screen => !screen.some(row => row.includes("◉")));
+		};
+		term.feed("c");
+		await dictate("input", "fix the bug");
+		expect(app.sidebar.summary().text).toBe("fix the bug");
+		term.press("enter");
+		await term.waitFor(() => app.sidebar.editing() === "description");
+		await dictate("editor", "details here");
+		expect(app.sidebar.description().text).toBe("details here");
+	}));
+
 it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();

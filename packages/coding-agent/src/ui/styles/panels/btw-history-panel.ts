@@ -7,7 +7,7 @@
  * in its last column when it overflows); the list scrolls to keep the
  * selection in view. Short or narrow terminals drop the frame.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { caretGlyphOf, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -162,7 +162,7 @@ function readerWindow(theme: Theme, model: BtwHistoryModel, lines: readonly stri
 
 /**
  * The follow-up line: the accent prompt, the draft (scrolled to keep the caret in view) and an inverse caret;
- * `caretGlyph` (push-to-talk's mic) takes the caret's cell at the end of the draft.
+ * `caretGlyph` (push-to-talk's mic, held or toggled) takes the caret's cell at the end of the draft.
  */
 function composerLine(theme: Theme, text: string, cursor: number, width: number, caretGlyph?: string): string {
 	const prompt = "Follow up: ";
@@ -236,7 +236,9 @@ defineRolePainter("col", "omp.btw.sheet", (node, cx): Block => {
 			);
 		if (composer.notice && available >= 3)
 			composerLines.push(theme.fg(model.followUpPending ? "dim" : "warning", truncate(composer.notice, inner)));
-		composerLines.push(composerLine(theme, composer.draft.text, composer.draft.cursor, inner, caretGlyph));
+		composerLines.push(
+			composerLine(theme, composer.draft.text, composer.draft.cursor, inner, caretGlyph ?? caretGlyphOf()),
+		);
 	}
 	let bodyHeight = Math.max(composer ? 0 : 1, height - chrome - composerLines.length);
 	const showDetail = wide || model.focus === "answer";

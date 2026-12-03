@@ -590,6 +590,8 @@ export class InputController {
 			this.ctx.interceptInput(event => this.#stagePendingPaste(event)),
 			// Newest interceptor first: a tag letter typed in link-hint mode reaches nothing else.
 			this.ctx.interceptInput(event => this.#handleLinkHintInput(event)),
+			// Dictation and copy-prompt act on whichever text field holds the typing, not only the composer.
+			this.ctx.interceptInput(event => this.#handleFieldShortcut(event)),
 			// Input arriving while an image paste lands waits for it, ahead of every other hook.
 			this.ctx.interceptInput(this.#holdInput),
 			composer.addActionHandler(act => this.#onComposerAction(act)),
@@ -732,10 +734,6 @@ export class InputController {
 			this.handleDequeue();
 			return true;
 		}
-		if (km.matches(key, "app.clipboard.copyPrompt")) {
-			this.handleCopyPrompt();
-			return true;
-		}
 		// Custom bindings keep precedence over retry so the default Alt+R does not steal them.
 		const custom = this.#customKeyHandler(key);
 		if (custom) {
@@ -759,7 +757,6 @@ export class InputController {
 			["app.session.fork", () => void this.ctx.showUserMessageSelector()],
 			["app.session.resume", () => this.ctx.showSessionSelector()],
 			["app.message.followUp", () => void this.handleFollowUp()],
-			["app.stt.toggle", () => void this.ctx.handleSTTToggle()],
 			["app.live.toggle", () => void this.ctx.handleLiveCommand()],
 			["app.clipboard.copyLine", () => this.handleCopyCurrentLine()],
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
@@ -805,6 +802,23 @@ export class InputController {
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * The speech-to-text toggle and copy-prompt keys, from any focused text field (the composer, an
+	 * ask's answer, a plan note, …) or from the approval prompt that hands typing to the composer.
+	 * Copy-prompt passes through when no text field has the typing.
+	 */
+	#handleFieldShortcut(event: InputEvent): boolean {
+		if (event.type !== "key" || event.key.kind === "release") return false;
+		const km = this.ctx.keybindings;
+		if (km.matches(event.key, "app.stt.toggle")) {
+			void this.ctx.handleSTTToggle();
+			return true;
+		}
+		if (!km.matches(event.key, "app.clipboard.copyPrompt") || !this.ctx.focusedField()) return false;
+		this.handleCopyPrompt();
+		return true;
 	}
 
 	/**
@@ -3581,9 +3595,16 @@ export class InputController {
 		void this.#copyWithPreview(this.ctx.composer.sliceRichText(start, end), "Copied line");
 	}
 
-	/** Copy current prompt text to system clipboard. */
+	/** Copy the text of the focused text field (the composer's draft unless another field has the typing) to the system clipboard. */
 	handleCopyPrompt(): void {
-		void this.#copyWithPreview(this.ctx.composer.richText(), "Copied");
+		const composer = this.ctx.composer;
+		const field = this.ctx.focusedField();
+		if (!field || field.node === composer.field) {
+			void this.#copyWithPreview(composer.richText(), "Copied");
+			return;
+		}
+		const text = field.text();
+		void this.#copyWithPreview(text ? [text] : [], "Copied");
 	}
 
 	/** Preview only the plain, masked clipboard projection. */

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Surface.editableField()`, the text field the focused node types into, and `caretGlyphOf()`, the glyph (the dictation mic) drawn in place of its caret
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

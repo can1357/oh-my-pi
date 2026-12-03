@@ -2,6 +2,7 @@
  * Pieces the picker screen looks share: a query field with its caret, key
  * hint rows, search-hit highlighting.
  */
+import { caretGlyphOf } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { renderInline } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import { lexInline } from "@oh-my-pi/pi-tui/text/markdown/lexer";
@@ -13,7 +14,8 @@ import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 
 /**
  * A single-line field: `prompt` then `text` with the caret cell inverted (a
- * space past the end), scrolled so the caret stays within `width`.
+ * space past the end, where the dictation mic stands when one is showing),
+ * scrolled so the caret stays within `width`.
  */
 export function caretField(theme: Theme, prompt: string, text: string, cursor: number, width: number): string {
 	const room = width - visibleWidth(prompt);
@@ -21,7 +23,8 @@ export function caretField(theme: Theme, prompt: string, text: string, cursor: n
 	const at = Math.max(0, Math.min(cursor, text.length));
 	const display = at >= text.length ? `${text} ` : text;
 	const before = display.slice(0, at);
-	const caret = segmentGraphemes(display.slice(at)).containing(0)?.segment ?? " ";
+	const mic = at >= text.length ? caretGlyphOf() : undefined;
+	const caret = mic ?? segmentGraphemes(display.slice(at)).containing(0)?.segment ?? " ";
 	const after = display.slice(at + caret.length);
 	let head = before;
 	const caretWidth = visibleWidth(caret);
@@ -32,7 +35,7 @@ export function caretField(theme: Theme, prompt: string, text: string, cursor: n
 	}
 	const tailRoom = Math.max(0, room - visibleWidth(head) - caretWidth);
 	const tail = sliceCells(after, 0, tailRoom).text;
-	return `${prompt}${head}${theme.style("inverse", caret)}${tail}`;
+	return `${prompt}${head}${mic === undefined ? theme.style("inverse", caret) : caret}${tail}`;
 }
 
 /** One key hint: the keycaps and what they do. */

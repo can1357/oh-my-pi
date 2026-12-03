@@ -7,7 +7,7 @@
  * - hook editor: the text in a rounded composer box, or after `> ` in the
  *   prompt style.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { caretGlyphOf, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -42,8 +42,9 @@ defineRolePainter("col", "omp.overlay.hook-input", (node, cx): Block => {
 
 /**
  * The editor's text rows (with a thin caret unless the terminal draws its
- * own), `visible` of them around the caret's row. A line wider than the
- * field wraps without its indentation.
+ * own; the dictation mic stands in for it while the editor is dictated into),
+ * `visible` of them around the caret's row. A line wider than the field wraps
+ * without its indentation.
  */
 function editorRows(editor: UiNode | undefined, width: number, caret: boolean, visible: number): string[] {
 	if (!editor) return [""];
@@ -62,7 +63,8 @@ function editorRows(editor: UiNode | undefined, width: number, caret: boolean, v
 		rows.findIndex(row => row.includes("\u0000")),
 	);
 	const start = Math.max(0, Math.min(rows.length - visible, at));
-	return rows.slice(start, start + visible).map(row => row.replace("\u0000", caret ? "▏" : ""));
+	const mic = caretGlyphOf(editor);
+	return rows.slice(start, start + visible).map(row => row.replace("\u0000", mic ?? (caret ? "▏" : "")));
 }
 
 defineRolePainter("col", "omp.overlay.hook-editor", (node, cx): Block => {

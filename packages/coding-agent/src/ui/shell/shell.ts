@@ -20,6 +20,7 @@ import {
 	type Accessor,
 	createRoot,
 	createSurface,
+	type EditableField,
 	effect,
 	type Host,
 	type HostOptions,
@@ -332,6 +333,11 @@ export class Shell {
 		const target = node ?? this.#home;
 		if (this.#native()) this.surface.focus(target);
 		else this.overlays.focusTerminal(target);
+	}
+
+	/** The editable field the keys sent to `from` (default: the focused node) type into, or null (see {@link Surface.editableField}). */
+	editableField(from?: UiNode | null): EditableField | null {
+		return this.surface.editableField(from);
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */

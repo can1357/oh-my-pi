@@ -139,6 +139,7 @@ export class NativeSurfaces {
 			}),
 			focused: surface.focused,
 			focus: node => surface.focus(node),
+			editableField: from => surface.editableField(from),
 			dispose: () => {},
 		};
 	}

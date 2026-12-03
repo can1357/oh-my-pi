@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Speech-to-text and copy-prompt now act on the focused text field (an ask's answer, a plan note, a dialog input…), not only the prompt; the mic follows the focus ([#13169](https://github.com/can1357/oh-my-pi/pull/13169) by [@kml93](https://github.com/kml93))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

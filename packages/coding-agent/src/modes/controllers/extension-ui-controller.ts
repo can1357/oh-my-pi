@@ -640,7 +640,7 @@ export class ExtensionUiController {
 												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
 												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
 													void this.ctx.handleImagePaste();
-												else if (!composer.handleDraftKey(key))
+												else if (!composer.holdKey(key) && !composer.handleDraftKey(key))
 													widgetFor(field)?.key?.(field, key, fieldContext());
 											},
 											handlePaste: paste => {
