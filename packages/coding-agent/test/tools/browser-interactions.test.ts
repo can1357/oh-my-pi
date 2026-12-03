@@ -887,6 +887,35 @@ return {
 		});
 	}, 30_000);
 
+	test("matches text/ ignoring case and whitespace kind only when the exact text matches nothing, on puppeteer and Tern", async () => {
+		const html = `<!doctype html><script>window.clicked = [];</script>
+<button id="nbsp" onclick="clicked.push(this.id)">Save&nbsp;and&nbsp;Continue</button>
+<button id="upper" style="text-transform:uppercase" onclick="clicked.push(this.id)">Verify Now</button>
+<button id="cased" onclick="clicked.push(this.id)">NEXT STEP</button>
+<span id="exact" onclick="clicked.push(this.id)">Next step</span>`;
+		const selectors = ["text/Save and Continue", "text/VERIFY NOW", "text/Next step"];
+		const code = `const counts = [];
+for (const selector of ${JSON.stringify(selectors)}) {
+	counts.push(await tab.count(selector));
+	await tab.click(selector);
+}
+${INSTALL_TERN_KIT}
+const tern = await tab.evaluate(selectors => selectors.map(selector => {
+	const sel = { engine: "text", query: selector.slice(5) };
+	return [globalThis.__ompTernKit.read(sel, "attr", "id"), globalThis.__ompTernKit.count(sel)];
+}), ${JSON.stringify(selectors)});
+return { clicked: await tab.evaluate(() => window.clicked), counts, tern };`;
+		expect(await runInTab(html, code)).toEqual({
+			clicked: ["nbsp", "upper", "exact"],
+			counts: [1, 1, 1],
+			tern: [
+				["nbsp", 1],
+				["upper", 1],
+				["exact", 1],
+			],
+		});
+	}, 30_000);
+
 	test("presses key combos on the tab, an element and a frame", async () => {
 		const code = `const selection = async (frame, selector) => frame.evaluate(selector => { const t = document.querySelector(selector); return [t.selectionStart, t.selectionEnd]; }, selector);
 await tab.press("${SHORTCUT}+a", { selector: "#area" });
