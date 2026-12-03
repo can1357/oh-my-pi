@@ -163,13 +163,17 @@ function parseShakeMode(args: string): ShakeMode | { error: string } {
 	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
 }
 
+/** The session's workspace directories, the working directory first and marked as such. */
+function workspaceDirectoryLines(runtime: SlashCommandRuntime): string[] {
+	return [
+		`${runtime.sessionManager.getCwd()} (working directory)`,
+		...runtime.sessionManager.getAdditionalDirectories(),
+	];
+}
+
 /** Format the session's workspace directories (cwd + additional) for display. */
 function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string): string {
-	const lines = [
-		"Workspace directories:",
-		`  ${runtime.sessionManager.getCwd()} (working directory)`,
-		...runtime.sessionManager.getAdditionalDirectories().map(d => `  ${d}`),
-	];
+	const lines = ["Workspace directories:", ...workspaceDirectoryLines(runtime).map(d => `  ${d}`)];
 	return note ? `${note}\n${lines.join("\n")}` : lines.join("\n");
 }
 
@@ -789,7 +793,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
-			await runtime.output(formatWorkspaceDirectories(runtime));
+			if (runtime.report) runtime.report("Workspace Directories", workspaceDirectoryLines(runtime).join("\n"));
+			else await runtime.output(formatWorkspaceDirectories(runtime));
 		},
 	},
 	{
