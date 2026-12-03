@@ -161,7 +161,7 @@ describe("annotating an image chip", () => {
 			expect(card()?.c?.[0]?.p).toMatchObject({ actions: { click: "annotate" }, title: "Annotate" });
 			change({ type: "change", key: "", value: { ...value, data: ANNOTATED } });
 
-			const marker = `[Image #1, ${value.w}x${value.h}]`;
+			const marker = `<IMG id="1" size="${value.w}x${value.h}"/>`;
 			const annotated = { data: ANNOTATED, mimeType: value.mime };
 			expect(composer.richText()[0]).toMatchObject({ type: "image", n: 1, dims: { w: value.w, h: value.h } });
 			const [picture, caption] = card()?.c ?? [];

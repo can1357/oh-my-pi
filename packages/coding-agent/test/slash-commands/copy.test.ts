@@ -59,7 +59,7 @@ describe("/copy slash command", () => {
 		expect(h.copied).toHaveBeenCalledWith(copied);
 		expect(h.showStatus).toHaveBeenCalledWith(status);
 		expect(h.showCopySelector).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it("copies from the focused subagent's transcript, not the main session", async () => {
@@ -91,7 +91,7 @@ describe("/copy slash command", () => {
 		expect(await h.run("/copy")).toBe(true);
 		expect(h.showCopySelector).toHaveBeenCalledTimes(1);
 		expect(h.copied).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });
 
@@ -105,7 +105,7 @@ describe("/open slash command", () => {
 		expect(await h.run("/open")).toBe(true);
 		expect(h.opened).toHaveBeenCalledWith(pr);
 		expect(h.showStatus).toHaveBeenCalledWith(`Opening ${pr}`);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it("reports when there is no link and rejects unknown arguments", async () => {

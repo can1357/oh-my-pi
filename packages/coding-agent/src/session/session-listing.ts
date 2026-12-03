@@ -1929,36 +1929,25 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
- * Whether a session file is named for exactly `sessionId` (a lowercase UUID): only in `sessionDir`, listed through
- * `storage`, when given, else under every project directory. Reads no file, so a launch that opens the session when
- * it exists and starts it otherwise decides cheaply.
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
-export async function hasSessionFile(
+export async function resolveExplicitSessionId(
 	sessionId: string,
-	sessionDir?: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
 	storage: SessionStorage = new FileSessionStorage(),
-): Promise<boolean> {
-	if (sessionDir !== undefined) return storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0;
-	return (await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
-}
-
-/**
- * Fail unless `sessionId` can name a new session: a lowercase UUID that no session file carries, in `sessionDir`
- * (listed through `storage`) or under any project directory, and whose ownership lease no live process holds.
- * Resume-by-id, the title index and the lease key on the id, so two sessions must never share one.
- * @throws SessionIdError naming the malformed or taken id.
- */
-export async function assertSessionIdAvailable(
-	sessionId: string,
-	sessionDir?: string,
-	storage: SessionStorage = new FileSessionStorage(),
-): Promise<void> {
+): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
-	const taken =
-		isSessionLeaseHeld(sessionId) === true ||
-		(sessionDir !== undefined && (await hasSessionFile(sessionId, sessionDir, storage))) ||
-		(await hasSessionFile(sessionId));
-	if (taken) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+		if (resume !== "never") return "resume";
+	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**
