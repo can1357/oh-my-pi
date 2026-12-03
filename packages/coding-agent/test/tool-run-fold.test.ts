@@ -1,6 +1,6 @@
 /**
  * Tool runs: back-to-back `wait` polls and IRC sends fold under one row
- * (`Waiting ×3 · 2m`, `IRC ×3 · Main, Reviewer`) while the run's newest call
+ * (`Waited for 2m 00s · 3 calls`, `Sent 3 messages · Main, Reviewer`) while the run's newest call
  * stays drawn. Prose between calls, a failed call, a call still running and a
  * call already in scrollback end the run; a later span fold takes the row in
  * like the calls it stands for.
@@ -14,6 +14,7 @@ import { resetSettingsForTest, Settings } from "../src/config/settings";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
 import type { SessionContext } from "../src/session/session-context";
+import { termOf } from "../src/ui/styles/messages/fill";
 import { initTheme } from "../src/ui/theme/service";
 import { type FoldGroupTerm, foldGroupLabel } from "../src/ui/transcript/fold-group";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -112,14 +113,20 @@ function rows(ctx: InteractiveModeContext, text: string): string[] {
 	return renderTranscript(ctx).filter(row => row.includes(text));
 }
 
-/** Open (`false`) or fold (`true`) the fold row whose head starts with `head`, as its own toggle does. */
+/** Open (`false`) or fold (`true`) the fold row whose head and detail (`Waited for 2m 00s · 3 calls`) contain `head`, as its own toggle does. */
 function toggleRow(ctx: InteractiveModeContext, head: string, collapsed: boolean): void {
 	for (const block of ctx.shell.transcript.blocks()) {
 		const stack = [block.node];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
-			const props = node.props() as { role?: unknown; term?: FoldGroupTerm };
-			if (props.role === "omp.fold-group" && props.term && foldGroupLabel(props.term).startsWith(head)) {
+			const props = node.props() as { role?: unknown };
+			if (props.role === "omp.fold-group") {
+				const term = termOf<FoldGroupTerm>(node) as FoldGroupTerm;
+				const text = term.detail !== undefined ? `${foldGroupLabel(term)} · ${term.detail}` : foldGroupLabel(term);
+				if (!text.includes(head)) {
+					stack.push(...node.children());
+					continue;
+				}
 				node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
 				return;
 			}
@@ -167,9 +174,9 @@ describe("tool run folds", () => {
 		expect(drawn(ctx, first)).toBe(false);
 		expect(drawn(ctx, second)).toBe(false);
 		expect(drawn(ctx, third)).toBe(true);
-		const folded = rows(ctx, "Waiting ×");
+		const folded = rows(ctx, "Waited for");
 		expect(folded).toHaveLength(1);
-		expect(folded[0]).toContain("Waiting ×3 · 19m");
+		expect(folded[0]).toContain("Waited for 19m 00s · 3 calls");
 	});
 
 	it("folds IRC sends under one row naming each recipient once", () => {
@@ -182,9 +189,9 @@ describe("tool run folds", () => {
 		expect(drawn(ctx, first)).toBe(false);
 		expect(drawn(ctx, second)).toBe(false);
 		expect(drawn(ctx, latest)).toBe(true);
-		const folded = rows(ctx, "IRC ×");
+		const folded = rows(ctx, "Sent ");
 		expect(folded).toHaveLength(1);
-		expect(folded[0]).toContain("IRC ×3 · Main, Reviewer");
+		expect(folded[0]).toContain("Sent 3 messages · Main, Reviewer");
 	});
 
 	it("keeps prose, failures and running calls out of a run", () => {
@@ -198,13 +205,13 @@ describe("tool run folds", () => {
 		expect(drawn(ctx, beforeProse)).toBe(true);
 		expect(drawn(ctx, failed)).toBe(true);
 		expect(drawn(ctx, afterFailure)).toBe(true);
-		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		expect(rows(ctx, "Sent ")).toHaveLength(0);
 
 		const running = poll(ctx, "a", 0, false);
 		const next = poll(ctx, "b", 1);
 		expect(drawn(ctx, running)).toBe(true);
 		expect(drawn(ctx, next)).toBe(true);
-		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
+		expect(rows(ctx, "Waited for")).toHaveLength(0);
 	});
 
 	it("leaves a wait loop next to IRC sends as two runs", () => {
@@ -215,8 +222,8 @@ describe("tool run folds", () => {
 		poll(ctx, "a", 0);
 		poll(ctx, "b", 2);
 
-		expect(rows(ctx, "IRC ×2 · Main")).toHaveLength(1);
-		expect(rows(ctx, "Waiting ×2 · 2m")).toHaveLength(1);
+		expect(rows(ctx, "Sent 2 messages · Main")).toHaveLength(1);
+		expect(rows(ctx, "Waited for 2m 00s · 2 calls")).toHaveLength(1);
 	});
 
 	it("opens under its row and is taken into a later span fold with its calls counted", () => {
@@ -235,10 +242,10 @@ describe("tool run folds", () => {
 		ctx.collapseOlderToolActivity();
 		expect(drawn(ctx, first)).toBe(false);
 		expect(drawn(ctx, third)).toBe(false);
-		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
+		expect(rows(ctx, "Waited for")).toHaveLength(0);
 		const span = rows(ctx, "Worked for");
 		expect(span).toHaveLength(1);
-		expect(span[0]).toContain("Wait ×3");
+		expect(span[0]).toContain(" · 3 steps");
 
 		ctx.toolOutputExpanded = true;
 		expect(drawn(ctx, first)).toBe(true);
@@ -273,7 +280,7 @@ describe("tool run folds", () => {
 		expect(drawn(ctx, latest)).toBe(true);
 		const shown = [...term.history().map(stripEscapes), ...term.screen()].join("\n");
 		expect(shown).toContain("label-a");
-		expect(shown).toContain("Waiting ×3 · 7m");
+		expect(shown).toContain("Waited for 7m 00s · 3 calls");
 	});
 });
 
@@ -302,7 +309,7 @@ describe("tool run boundaries", () => {
 
 		expect(drawn(ctx, landed)).toBe(true);
 		expect(drawn(ctx, failed)).toBe(true);
-		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		expect(rows(ctx, "Sent ")).toHaveLength(0);
 	});
 
 	it("names a recipient by the session title its send's result resolves", () => {
@@ -319,7 +326,7 @@ describe("tool run boundaries", () => {
 			"s2",
 		);
 
-		expect(rows(ctx, "IRC ×2 · Main, Reviewer")).toHaveLength(1);
+		expect(rows(ctx, "Sent 2 messages · Main, Reviewer")).toHaveLength(1);
 		expect(rows(ctx, "4242")).toHaveLength(0);
 	});
 
@@ -329,15 +336,15 @@ describe("tool run boundaries", () => {
 		const first = poll(ctx, "a", 0);
 		const second = poll(ctx, "b", 1);
 		const failing = poll(ctx, "c", 2, false);
-		expect(rows(ctx, "Waiting ×3")).toHaveLength(1);
+		expect(rows(ctx, " · 3 calls")).toHaveLength(1);
 
 		failing.updateResult(
 			{ content: [{ type: "text", text: "no such job" }], details: {}, isError: true },
 			false,
 			"c",
 		);
-		expect(rows(ctx, "Waiting ×3")).toHaveLength(0);
-		expect(rows(ctx, "Waiting ×2 · 1m")).toHaveLength(1);
+		expect(rows(ctx, " · 3 calls")).toHaveLength(0);
+		expect(rows(ctx, "Waited for 1m 00s · 2 calls")).toHaveLength(1);
 		expect(drawn(ctx, first)).toBe(false);
 		expect(drawn(ctx, second)).toBe(true);
 		expect(drawn(ctx, failing)).toBe(true);
@@ -350,11 +357,11 @@ describe("tool runs and their span", () => {
 		ctx.presentMessage(prompt("relay"));
 		const first = send(ctx, "s1", "Main");
 		send(ctx, "s2", "Main");
-		expect(rows(ctx, "IRC ×2 · Main")).toHaveLength(1);
+		expect(rows(ctx, "Sent 2 messages · Main")).toHaveLength(1);
 		ctx.presentMessage(prompt("next"));
 		ctx.collapseOlderToolActivity();
 		expect(rows(ctx, "Worked for")).toHaveLength(1);
-		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		expect(rows(ctx, "Sent ")).toHaveLength(0);
 		return first;
 	}
 
@@ -387,7 +394,7 @@ describe("tool runs and their span", () => {
 		ctx.collapseOlderToolActivity();
 
 		toggleRow(ctx, "Worked for", false);
-		toggleRow(ctx, "Waiting ×3", false);
+		toggleRow(ctx, " · 3 calls", false);
 		expect(drawn(ctx, first)).toBe(true);
 		toggleRow(ctx, "Worked for", true);
 		expect(drawn(ctx, first)).toBe(false);
@@ -396,7 +403,7 @@ describe("tool runs and their span", () => {
 
 		// Opened again, the span shows the run folded under its own row.
 		toggleRow(ctx, "Worked for", false);
-		expect(rows(ctx, "Waiting ×3")).toHaveLength(1);
+		expect(rows(ctx, " · 3 calls")).toHaveLength(1);
 		expect(drawn(ctx, first)).toBe(false);
 		expect(drawn(ctx, latest)).toBe(true);
 	});
@@ -407,11 +414,11 @@ describe("tool runs and their span", () => {
 		const older = poll(ctx, "a", 0);
 		poll(ctx, "b", 1);
 		poll(ctx, "c", 2);
-		toggleRow(ctx, "Waiting ×3", false);
+		toggleRow(ctx, " · 3 calls", false);
 		ctx.presentMessage(prompt("second"));
 		const current = poll(ctx, "d", 3);
 		poll(ctx, "e", 4);
-		toggleRow(ctx, "Waiting ×2", false);
+		toggleRow(ctx, " · 2 calls", false);
 		expect(drawn(ctx, older)).toBe(true);
 		expect(drawn(ctx, current)).toBe(true);
 
@@ -439,12 +446,12 @@ describe("tool runs with tool activity hidden", () => {
 		send(ctx, "s1", "Main");
 		send(ctx, "s2", "Reviewer");
 
-		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
-		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		expect(rows(ctx, "Waited")).toHaveLength(0);
+		expect(rows(ctx, "Sent ")).toHaveLength(0);
 		expect(rows(ctx, "Reviewer")).toHaveLength(0);
 		ctx.toolActivity = "detailed";
-		expect(rows(ctx, "Waiting ×2 · 5m")).toHaveLength(1);
-		expect(rows(ctx, "IRC ×2 · Main, Reviewer")).toHaveLength(1);
+		expect(rows(ctx, "Waited for 5m 00s · 2 calls")).toHaveLength(1);
+		expect(rows(ctx, "Sent 2 messages · Main, Reviewer")).toHaveLength(1);
 	});
 
 	it("draws no run row in a transcript rebuilt while hidden", () => {
@@ -476,8 +483,8 @@ describe("tool runs with tool activity hidden", () => {
 			mode: "none",
 		} as unknown as SessionContext);
 
-		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
+		expect(rows(ctx, "Waited")).toHaveLength(0);
 		ctx.toolActivity = "detailed";
-		expect(rows(ctx, "Waiting ×3 · 2m")).toHaveLength(1);
+		expect(rows(ctx, "Waited for 2m 00s · 3 calls")).toHaveLength(1);
 	});
 });

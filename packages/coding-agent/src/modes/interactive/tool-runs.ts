@@ -1,12 +1,12 @@
 /**
  * Tool runs: back-to-back calls of one polling or messaging tool (`wait` polls, IRC
  * sends through `write agent://…`). The settled calls before the latest one fold into
- * one row (`Waiting ×3 · 19m`, `IRC ×4 · Main, Reviewer`) while the latest stays drawn.
+ * one row (`Waited for 19m 00s · 3 calls`, `Sent 4 messages · Main, Reviewer`) while the latest stays drawn.
  * Only replies with no prose may sit between two calls of a run; anything else ends it.
  * A call that failed or ended without a result ends it on both sides, a call still running
  * never folds, and an IRC send joins only once its result shows it landed.
  */
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, formatElapsed, isRecord } from "@oh-my-pi/pi-utils";
 import { messageRecipient, messageTarget } from "../../ui/tools/write";
 
 /** The tools whose consecutive calls fold into one run row. */
@@ -85,9 +85,13 @@ export function toolRunRowAbove(anchor: number, link: (index: number) => ToolRun
 	return undefined;
 }
 
-/** `Waiting ×3`, `IRC ×4`: the row's head, counting the latest call it stands above. */
-export function toolRunTitle(kind: ToolRunKind, calls: number): string {
-	return kind === "wait" ? `Waiting ×${calls}` : `IRC ×${calls}`;
+/**
+ * `Waited for 19m 00s`, `Sent 4 messages`: the row's head in Tern's own verbs, counting the latest call it
+ * stands above; `waitedMs` is a wait loop's wall time (`Waited` when unknown).
+ */
+export function toolRunTitle(kind: ToolRunKind, calls: number, waitedMs?: number): string {
+	if (kind === "irc") return `Sent ${formatCount("message", calls)}`;
+	return waitedMs !== undefined ? `Waited for ${formatElapsed(waitedMs)}` : "Waited";
 }
 
 /** Who an IRC send went to: the recipient's session title, its id, or `broadcast`. */

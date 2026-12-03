@@ -11,10 +11,8 @@
  * and Tern receives a bare folding card. The members stay mounted while stowed
  * (detached, never disposed), so unfolding returns them exactly as they were.
  */
-import { type Accessor, type JSXNode, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { formatCount, formatElapsed } from "@oh-my-pi/pi-utils";
 import type { Transcript, TranscriptBlock } from "../shell";
 
 /** Every lifetime a folded member reports: its block's mount to its settle. */
@@ -29,41 +27,27 @@ export interface FoldMemberTime {
 export interface FoldMember {
 	readonly block: TranscriptBlock;
 	readonly time?: FoldMemberTime;
-	/** The member's kind label (the tool's name, `read`, `eval`), for the row's breakdown. */
+	/** The member's kind label (the tool's name, `read`, `eval`): a step the row counts. */
 	readonly label?: string;
-	/** The run's own reply (a request drawing no prose): stowed and timed, but no activity the breakdown counts. */
-	readonly reply?: true;
 	/** How many calls of `label` the member stands for (a tool run's row); 1 when absent. */
 	readonly count?: number;
 }
-
 /** Terminal-only facts of a fold group row (`term`). */
-export interface FoldGroupTerm {
+export type FoldGroupTerm = {
 	readonly look: "fold-group";
 	readonly count: number;
 	/** The span's true wall time: the first member's start to the last member's settle. */
 	readonly elapsedMs?: number;
-	/** Per-kind member counts, `Bash ×3 · Read ×1` shaped, Tern's own fold idiom (a tool run's detail instead); undefined when nothing is labeled. */
-	readonly kinds?: string;
-	/** Members without a label, `+N more` shaped; undefined when everything is labeled. */
-	readonly rest?: string;
-	/** A tool run's head (`Waiting ×3`, `IRC ×4`), in place of the span's `Worked for`. */
+	/** `5 steps` (Tern's own count), or a tool run's own detail; undefined when nothing counts. */
+	readonly detail?: string;
+	/** A tool run's head (`Waited for 19m 00s`, `Sent 4 messages`), in place of the span's `Worked for`. */
 	readonly title?: string;
-	readonly [fact: string]: unknown;
-}
+};
 
-/** `Worked for 9.3s`: the head, Tern's own fold idiom; a tool run's own title; `Folded` when nothing carries a time. */
-export function foldGroupLabel(term: FoldGroupTerm): string {
+/** `Worked for 9.3s`: the head, Tern's own fold idiom; a tool run's own title; `Worked` when nothing carries a time, as Tern reads an untimed run. */
+export function foldGroupLabel(term: Pick<FoldGroupTerm, "elapsedMs" | "title">): string {
 	if (term.title !== undefined) return term.title;
-	return term.elapsedMs !== undefined ? `Worked for ${formatDuration(term.elapsedMs)}` : "Folded";
-}
-
-/** `Bash ×5 · 1 read · +2 more`: the muted meta after the head, Tern's own fold idiom. */
-export function foldGroupMeta(term: FoldGroupTerm): string | undefined {
-	const parts: string[] = [];
-	if (term.kinds !== undefined) parts.push(term.kinds);
-	if (term.rest !== undefined) parts.push(term.rest);
-	return parts.length > 0 ? parts.join(" · ") : undefined;
+	return term.elapsedMs !== undefined ? `Worked for ${formatElapsed(term.elapsedMs)}` : "Worked";
 }
 
 /** A fold group's display state: its row's facts and the fold toggle. */
@@ -82,8 +66,8 @@ export interface FoldGroupDisplay {
 function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 	const term = display.term;
 	// No text child: the terminal row is the painter's alone, and natively the
-	// head and meta already carry the summary — a child repeating it painted a
-	// second, dotted line inside the card.
+	// head and meta already carry the summary (a child repeating it painted a
+	// second, dotted line inside the card).
 	// A tool run's row sits inside a turn's work: as a note, Tern folds it into the
 	// work run around it instead of splitting that run.
 	return (
@@ -94,40 +78,39 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 			collapsible
 			collapsed={display.folded}
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
-			meta={() => foldGroupMeta(term())}
+			meta={() => term().detail}
 			onToggle={collapsed => display.toggle(collapsed)}
 			{...(display.hidden ? { hidden: display.hidden } : {})}
-			term={term()}
+			term={term}
 		/>
 	);
 }
 
-/** The display state and node factory of one fold group row. */
-export function foldGroupFactory(
-	count: number,
+/** The display state and node factory of one fold group row; its facts follow `members`. */
+function foldGroupFactory(
+	members: Accessor<readonly FoldMember[]>,
 	elapsedMs: number | undefined,
 	folded: Signal<boolean>,
-	facts?: {
-		readonly kinds?: string;
-		readonly rest?: string;
-		readonly title?: string;
-		readonly hidden?: Accessor<boolean>;
-	},
+	summary?: FoldGroupSummary,
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
 } {
+	const term = computed((): FoldGroupTerm => {
+		const current = members();
+		const detail = summary ? summary.detail : stepCount(current);
+		return {
+			look: "fold-group",
+			count: current.length,
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+			...(detail !== undefined ? { detail } : {}),
+			...(summary ? { title: summary.title } : {}),
+		};
+	});
 	const display: FoldGroupDisplay = {
 		folded,
-		term: () => ({
-			look: "fold-group",
-			count,
-			...(elapsedMs !== undefined ? { elapsedMs } : {}),
-			...(facts?.kinds !== undefined ? { kinds: facts.kinds } : {}),
-			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
-			...(facts?.title !== undefined ? { title: facts.title } : {}),
-		}),
-		...(facts?.hidden ? { hidden: facts.hidden } : {}),
+		term,
+		...(summary?.hidden ? { hidden: summary.hidden } : {}),
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -139,23 +122,18 @@ export function foldGroupFactory(
 	};
 }
 
-/** `Bash ×3 · Read ×1` shaped breakdown of the members' labels, Tern's own fold idiom. */
-function kindBreakdown(members: readonly FoldMember[]): string | undefined {
-	const counts = new Map<string, number>();
-	for (const member of members) {
-		if (member.label === undefined) continue;
-		counts.set(member.label, (counts.get(member.label) ?? 0) + (member.count ?? 1));
-	}
-	if (counts.size === 0) return undefined;
-	return [...counts.entries()]
-		.map(([label, count]) => `${label.charAt(0).toUpperCase()}${label.slice(1)} ×${count}`)
-		.join(" · ");
+/** A tool run's row: its own head and detail in place of the span's step count, hidden while `hidden` says so. */
+export interface FoldGroupSummary {
+	readonly title: string;
+	readonly detail?: string;
+	readonly hidden?: Accessor<boolean>;
 }
 
-/** `+N more` for the members no label covers; undefined when everything is labeled. */
-function restCount(members: readonly FoldMember[]): string | undefined {
-	const unlabeled = members.filter(member => member.label === undefined && !member.reply).length;
-	return unlabeled > 0 ? `+${unlabeled} more` : undefined;
+/** `5 steps`: the members' calls (a tool run's row counting each), Tern's own count; undefined when none is labeled. */
+function stepCount(members: readonly FoldMember[]): string | undefined {
+	let steps = 0;
+	for (const member of members) if (member.label !== undefined) steps += member.count ?? 1;
+	return steps > 0 ? formatCount("step", steps) : undefined;
 }
 
 /**
@@ -168,7 +146,7 @@ function restCount(members: readonly FoldMember[]): string | undefined {
 export interface FoldGroupHandle {
 	readonly block: TranscriptBlock;
 	readonly display: FoldGroupDisplay;
-	/** The group's members, in transcript order. */
+	/** The group's members, in transcript order (a released one is no longer among them). */
 	readonly members: readonly FoldMember[];
 	/** The members stowed while folded; drawn under the row while expanded. */
 	readonly folded: Accessor<boolean>;
@@ -181,6 +159,12 @@ export interface FoldGroupHandle {
 	 * takes them too, expanded ones are already in it. The group ends either way.
 	 */
 	dissolve(): void;
+	/**
+	 * Member `block` is about to be removed: it leaves the group (the row's facts follow). A stowed
+	 * one first returns to the list right under the row, so the removal finds and disposes it; a
+	 * group left with nothing stowed goes. Returns whether `block` was a member.
+	 */
+	release(block: TranscriptBlock): boolean;
 	/** Whether the group still stands (its row live in the transcript). */
 	readonly live: Accessor<boolean>;
 }
@@ -198,21 +182,15 @@ export function foldGroupBlock(
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
 	/** A tool run's row: its own head and detail in place of the span's breakdown, hidden while `hidden` says so. */
-	summary?: { readonly title: string; readonly detail?: string; readonly hidden?: Accessor<boolean> },
+	summary?: FoldGroupSummary,
 ): FoldGroupHandle {
 	const folded = signal(true);
-	const kinds = summary ? summary.detail : kindBreakdown(members);
-	const rest = summary ? undefined : restCount(members);
-	const { display, factory } = foldGroupFactory(members.length, elapsedMs, folded, {
-		...(kinds !== undefined ? { kinds } : {}),
-		...(rest !== undefined ? { rest } : {}),
-		...(summary ? { title: summary.title } : {}),
-		...(summary?.hidden ? { hidden: summary.hidden } : {}),
-	});
+	const current = signal(members);
+	const { display, factory } = foldGroupFactory(current, elapsedMs, folded, summary);
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);
 	const replayIfRetired = (): void => {
-		if (members.some(member => transcript.retired(member.block))) onListChange?.();
+		if (current.peek().some(member => transcript.retired(member.block))) onListChange?.();
 	};
 
 	const reinsert = (): void => {
@@ -220,7 +198,7 @@ export function foldGroupBlock(
 		// lifecycle restore) is left where it is.
 		let at = transcript.indexOf(block);
 		at = at < 0 ? transcript.blocks().length : at + 1;
-		for (const member of members) {
+		for (const member of current.peek()) {
 			if (transcript.indexOf(member.block) >= 0) continue;
 			transcript.insertAt(at, member.block);
 			at++;
@@ -229,10 +207,15 @@ export function foldGroupBlock(
 	const stow = (): void => {
 		// Members dropped while the group stood open (a rewind, a rebuild) are
 		// gone for good: nothing stows a dead or missing block.
-		for (const member of members) {
+		for (const member of current.peek()) {
 			if (member.block.node.disposed) continue;
 			if (transcript.indexOf(member.block) >= 0) transcript.detach(member.block);
 		}
+	};
+	/** The group goes: its row leaves the transcript. */
+	const end = (): void => {
+		live.set(false);
+		transcript.remove(block);
 	};
 	const expand = (): void => {
 		if (!live() || !folded.peek()) return;
@@ -244,10 +227,9 @@ export function foldGroupBlock(
 		if (!live() || folded.peek()) return;
 		// A group every member of which was dropped while open has nothing left
 		// to stand for: it goes quietly instead of toggling an empty span.
-		const remaining = members.filter(member => !member.block.node.disposed);
+		const remaining = current.peek().filter(member => !member.block.node.disposed);
 		if (remaining.length === 0) {
-			live.set(false);
-			transcript.remove(block);
+			end();
 			return;
 		}
 		stow();
@@ -259,36 +241,44 @@ export function foldGroupBlock(
 		live.set(false);
 		if (folded.peek()) reinsert();
 	};
+	const release = (target: TranscriptBlock): boolean => {
+		const list = current.peek();
+		const at = list.findIndex(member => member.block === target);
+		if (!live() || at < 0) return false;
+		const remaining = list.toSpliced(at, 1);
+		current.set(remaining);
+		// An open group's members are listed (shown, even while a rebuild is staged): the
+		// removal finds the member there, and the open row stays the span's toggle. A stowed
+		// one returns under the row for the removal to dispose; a group left with nothing goes.
+		if (folded.peek()) {
+			const row = transcript.indexOf(block);
+			transcript.insertAt(row < 0 ? transcript.blocks().length : row + 1, target);
+			if (remaining.every(member => member.block.node.disposed)) {
+				end();
+				return true;
+			}
+		}
+		// The row's facts changed: a row already in scrollback is drawn there again.
+		if (transcript.retired(block)) onListChange?.();
+		return true;
+	};
 
 	transcript.insertAt(index, block);
 	for (const member of members) transcript.detach(member.block);
 	// The row stands for finished work: it settles at once, so it retires to scrollback
 	// like the blocks it replaces. Its members keep their own settle state.
 	transcript.settle(block);
-	return { block, display, members, folded, expand, refold, dissolve, live };
+	return {
+		block,
+		display,
+		get members() {
+			return current.peek();
+		},
+		folded,
+		expand,
+		refold,
+		dissolve,
+		release,
+		live,
+	};
 }
-
-/** The terminal row of `omp.fold-group`: the dim bullet and summary tucked cards share. */
-function paintFoldGroup(node: UiNode, cx: PaintContext): Block {
-	const theme = cx.theme;
-	const term = readTerm(node);
-	const label = theme.fg("muted", foldGroupLabel(term ?? { look: "fold-group", count: 0 }));
-	const meta = term !== undefined ? foldGroupMeta(term) : undefined;
-	const rest = meta !== undefined ? theme.fg("dim", ` · ${meta}`) : "";
-	return { rows: [truncate(`${theme.fg("dim", "•")} ${label}${rest}`, cx.width)] };
-}
-
-/** The `term` prop the row carries for the terminal painter (stripped from the wire). */
-function readTerm(node: UiNode): FoldGroupTerm | undefined {
-	const own = node.props() as { term?: unknown };
-	if (own.term && typeof own.term === "object" && (own.term as FoldGroupTerm).look === "fold-group")
-		return own.term as FoldGroupTerm;
-	for (const child of node.children()) {
-		const props = child.props() as { term?: unknown };
-		if (props.term && typeof props.term === "object" && (props.term as FoldGroupTerm).look === "fold-group")
-			return props.term as FoldGroupTerm;
-	}
-	return undefined;
-}
-
-defineRolePainter("card", "omp.fold-group", paintFoldGroup);

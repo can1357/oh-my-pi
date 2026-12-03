@@ -6,14 +6,16 @@
  * fold control and Ctrl+O return the members under it, folding it again stows
  * them back, and a second collapse never nests a group into another.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
 import type { SessionContext } from "../src/session/session-context";
 import { nativeShell } from "./helpers/native-shell";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
+import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { ToolCall } from "../src/ui/transcript/tool-block";
 import {
@@ -109,7 +111,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		const rows = foldRows(ctx);
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toContain("Bash ×2");
+		expect(rows[0]).toContain(" · 3 steps");
 		// The prompts and the current turn's card stay; the folded output is gone.
 		expect(shows(ctx, "first")).toBe(true);
 		expect(shows(ctx, "second")).toBe(true);
@@ -183,7 +185,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		// Two rows, one per run of activity around the reply; the reply's prose shows.
 		expect(foldRows(ctx)).toHaveLength(2);
-		expect(foldRows(ctx).every(row => row.includes("Bash ×1"))).toBe(true);
+		expect(foldRows(ctx).every(row => row.includes(" · 1 step"))).toBe(true);
 		expect(shows(ctx, "the answer")).toBe(true);
 	});
 
@@ -202,7 +204,7 @@ describe("fold groups", () => {
 
 		ctx.collapseOlderToolActivity();
 		expect(foldRows(ctx)).toHaveLength(1);
-		expect(foldRows(ctx)[0]).toMatch(/^• Worked for \d+(\.\d)?m?s · Bash ×3$/);
+		expect(foldRows(ctx)[0]).toMatch(/^• Worked for (\d+\.\ds|\d+m \d\ds) · 3 steps$/);
 		expect(shows(ctx, "all done")).toBe(true);
 	});
 
@@ -235,7 +237,7 @@ describe("fold groups", () => {
 		ctx.presentMessage(prompt("second"));
 
 		ctx.collapseOlderToolActivity();
-		// The running card stays visible — its block is still drawn, not stowed —
+		// The running card stays visible (its block is still drawn, not stowed),
 		// and no group row claims it; what folds goes behind one row per run.
 		expect(ctx.shell.transcript.indexOf(running.block)).toBeGreaterThanOrEqual(0);
 		const rows = foldRows(ctx);
@@ -280,8 +282,7 @@ describe("fold groups", () => {
 		ctx.presentMessage(prompt("second"));
 		const rows = foldRows(ctx);
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toContain("Bash ×2");
-		expect(rows[0]).toContain("IRC ×1");
+		expect(rows[0]).toContain(" · 3 steps");
 	});
 
 	it("does not nest groups on a second collapse", () => {
@@ -298,7 +299,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		// Same rows, same count: no group swallowed another.
 		expect(foldRows(ctx)).toHaveLength(2);
-		expect(foldRows(ctx)[0]).toContain("Bash ×1");
+		expect(foldRows(ctx)[0]).toContain(" · 1 step");
 	});
 
 	it("keeps a card the user opened visible under the automatic rule", () => {
@@ -387,6 +388,75 @@ describe("fold group lifecycle", () => {
 		expect(card.block.node.disposed).toBe(false);
 		expect(foldRows(ctx)).toHaveLength(1);
 	});
+
+	it("removing a stowed member disposes it and drops it from the group", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const stale = bash(ctx, "stale");
+		bash(ctx, "kept");
+		ctx.presentMessage(prompt("second"));
+		ctx.collapseOlderToolActivity();
+		// A displaced snapshot (a superseded todo, a finished wait poll) goes while stowed.
+		ctx.shell.transcript.remove(stale.block);
+		expect(stale.block.node.disposed).toBe(true);
+		expect(foldRows(ctx)).toEqual([expect.stringContaining(" · 1 step")]);
+		ctx.toolOutputExpanded = true;
+		expect(shows(ctx, "out-stale-line-0")).toBe(false);
+		expect(shows(ctx, "out-kept-line-0")).toBe(true);
+	});
+
+	it("removing the only stowed member ends its group", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const only = bash(ctx, "only");
+		ctx.presentMessage(prompt("second"));
+		ctx.collapseOlderToolActivity();
+		ctx.shell.transcript.remove(only.block);
+		expect(only.block.node.disposed).toBe(true);
+		expect(foldRows(ctx)).toHaveLength(0);
+	});
+
+	it("removing a member of an open group while a rebuild is staged takes it off the shown list", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const gone = bash(ctx, "gone");
+		bash(ctx, "kept");
+		ctx.presentMessage(prompt("second"));
+		ctx.collapseOlderToolActivity();
+		ctx.toolOutputExpanded = true;
+		ctx.shell.transcript.stage();
+		ctx.shell.transcript.remove(gone.block);
+		ctx.shell.transcript.commit({ preserve: true });
+		expect(gone.block.node.disposed).toBe(true);
+		expect(drawn(ctx, gone)).toBe(false);
+	});
+
+	it("removing a stowed member redraws a row already in scrollback with the new breakdown", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const stale = bash(ctx, "stale");
+		bash(ctx, "kept");
+		ctx.presentMessage(prompt("second"));
+		ctx.collapseOlderToolActivity();
+		const row = foldRow(ctx).block;
+		// Only the row reached scrollback; the stowed member has no rows there.
+		let replays = 0;
+		const host = {
+			retired: (node: UiNode) => node === row.node,
+			contentInHistory: (node: UiNode) => node === row.node,
+			replayHistory: () => replays++,
+			redescribe: () => {},
+		};
+		ctx.shell.transcript.attach(host);
+		Object.defineProperty(ctx.shell, "host", { value: host, configurable: true });
+		try {
+			ctx.shell.transcript.remove(stale.block);
+			expect(foldRows(ctx)).toEqual([expect.stringContaining(" · 1 step")]);
+			expect(replays).toBe(1);
+		} finally {
+			ctx.shell.transcript.attach(undefined);
+		}
+	});
 });
 
 describe("streaming into a folded span", () => {
@@ -455,8 +525,8 @@ describe("the fold row over Tern", () => {
 	});
 });
 
-describe("the row's breakdown", () => {
-	it("names the kinds with counts in Tern's own fold idiom", () => {
+describe("the row's step count", () => {
+	it("counts the steps in Tern's own idiom", () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		bash(ctx, "one");
@@ -468,11 +538,10 @@ describe("the row's breakdown", () => {
 		ctx.collapseOlderToolActivity();
 		const row = foldRows(ctx)[0]!;
 		expect(row).toContain("Worked for");
-		expect(row).toContain("Bash ×2");
-		expect(row).toContain("Read ×1");
+		expect(row).toContain(" · 3 steps");
 	});
 
-	it("sends the breakdown as the card meta over Tern", async () => {
+	it("sends the step count as the card meta over Tern", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		bash(ctx, "one");
@@ -486,8 +555,7 @@ describe("the row's breakdown", () => {
 			for (const node of doc.nodes.values())
 				if ((node.p as { role?: string }).role === "omp.fold-group") row = node as { p: Record<string, unknown> };
 		expect(row).toBeDefined();
-		expect(String(row!.p.meta)).toContain("Bash ×1");
-		expect(String(row!.p.meta)).toContain("Read ×1");
+		expect(row!.p.meta).toBe("2 steps");
 	});
 });
 
@@ -624,75 +692,45 @@ describe("honest elapsed times", () => {
 		expect(pending.call?.state().elapsedMs).toBeLessThan(20_000);
 	});
 
-	it("the group label reports first member start to last member settle", async () => {
+	it("the span wall time runs from the first member's mount to the last member's settle", () => {
 		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		bash(ctx, "one");
-		// Real time passes before the second card settles: the span's wall time covers it.
-		await Bun.sleep(15);
-		bash(ctx, "two");
-		ctx.presentMessage(prompt("second"));
-		ctx.collapseOlderToolActivity();
-		const rows = foldRows(ctx);
-		expect(rows).toHaveLength(1);
-		expect(rows[0]).toMatch(/Worked for \d/);
-	});
-
-	it("the span wall time ends at the last member's settle, not the collapse", async () => {
-		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		bash(ctx, "one");
-		ctx.presentMessage(prompt("second"));
-		ctx.collapseOlderToolActivity();
-		// Everything settled within one millisecond: no meaningful duration shows.
-		const rows = foldRows(ctx);
-		expect(rows).toHaveLength(1);
-	});
-
-	it("a rebuilt span keeps its original wall time through the wire timestamps", () => {
-		const ctx = createInteractiveModeContext();
-		const hour = 3_600_000;
-		ctx.presentMessage(prompt("first"));
-		// A replayed call carries the original wire times: the card stamped an hour ago,
-		// its result half an hour later.
-		const start = Date.now() - hour;
-		const pending = ctx.presentToolCall({
-			name: "bash",
-			args: { command: "echo replayed" },
-			tool: undefined,
-			id: "replayed",
-			cwd: "/",
-			timestamp: start,
-		});
-		pending.setArgsComplete("replayed");
-		pending.setExecutionStarted("replayed");
-		pending.updateResult(
-			{ content: [{ type: "text", text: OUTPUT }], details: {}, timestamp: start + hour / 2 },
-			false,
-			"replayed",
-		);
-		ctx.presentMessage(prompt("second"));
-		ctx.collapseOlderToolActivity();
-		// 30 minutes of original wall time, not the milliseconds the rebuild took.
-		expect(foldRows(ctx)[0]).toContain("30m");
+		try {
+			setSystemTime(new Date(1_000_000));
+			ctx.presentMessage(prompt("first"));
+			const one = bash(ctx, "one", false);
+			setSystemTime(new Date(1_004_000));
+			one.updateResult({ content: [{ type: "text", text: outputOf("one") }], details: {} }, false, "one");
+			const two = bash(ctx, "two", false);
+			setSystemTime(new Date(1_009_000));
+			two.updateResult({ content: [{ type: "text", text: outputOf("two") }], details: {} }, false, "two");
+			// The collapse comes a minute after the last settle: none of that wait counts.
+			setSystemTime(new Date(1_069_000));
+			ctx.presentMessage(prompt("second"));
+			ctx.collapseOlderToolActivity();
+			expect(foldRows(ctx)).toEqual([expect.stringContaining("Worked for 9.0s · 2 steps")]);
+		} finally {
+			setSystemTime();
+		}
 	});
 });
 
-/** Toggle the transcript's fold group row the way its own fold control would (`collapsed` the new state). */
-function toggleFoldRow(ctx: InteractiveModeContext, collapsed: boolean): void {
+/** The transcript's fold group row: its block and the `omp.fold-group` card node inside it. */
+function foldRow(ctx: InteractiveModeContext): { readonly block: TranscriptBlock; readonly node: UiNode } {
 	for (const block of ctx.shell.transcript.blocks()) {
 		const stack = [block.node];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
 			const props = node.props();
-			if ("role" in props && props.role === "omp.fold-group") {
-				node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
-				return;
-			}
+			if ("role" in props && props.role === "omp.fold-group") return { block, node };
 			stack.push(...node.children());
 		}
 	}
 	throw new Error("no fold group row");
+}
+
+/** Toggle the transcript's fold group row the way its own fold control would (`collapsed` the new state). */
+function toggleFoldRow(ctx: InteractiveModeContext, collapsed: boolean): void {
+	foldRow(ctx).node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
 }
 
 describe("span times across a transcript replay", () => {
@@ -738,7 +776,7 @@ describe("span times across a transcript replay", () => {
 			mode: "none",
 		} as unknown as SessionContext);
 		ctx.collapseOlderToolActivity();
-		return renderTranscript(ctx).filter(row => /Worked for|Folded/.test(row));
+		return renderTranscript(ctx).filter(row => row.startsWith("• Worked"));
 	}
 
 	it("one agent run of tool-only requests folds into one row spanning the whole run", () => {
@@ -751,7 +789,7 @@ describe("span times across a transcript replay", () => {
 			result("b3", "bash", T + 181_000),
 		]);
 		// The tool-only requests ride in the row unseen: they are no activity of their own.
-		expect(rows).toEqual(["• Worked for 3m · Bash ×3"]);
+		expect(rows).toEqual(["• Worked for 3m 00s · 3 steps"]);
 	});
 
 	it("a replayed read group ends at its last result, not at the rebuild", () => {
@@ -759,7 +797,7 @@ describe("span times across a transcript replay", () => {
 			turn([call("r1", "read", { path: "/a.ts" })], T + 1_000),
 			result("r1", "read", T + 61_000),
 		]);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m · Read ×1")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 00s · 1 step")]);
 	});
 
 	it("a replayed `!` run in the span ends at its recorded time, not at the rebuild", () => {
@@ -776,7 +814,18 @@ describe("span times across a transcript replay", () => {
 				timestamp: T + 90_000,
 			} as AgentMessage,
 		]);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m29s")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 29s")]);
+	});
+
+	it("a replayed read the turn's error answered ends with that turn, not at the rebuild", () => {
+		const rows = replayFold([
+			{
+				...turn([call("r1", "read", { path: "/a.ts" })], T + 1_000, "error"),
+				errorMessage: "overloaded",
+				duration: 4_000,
+			} as AssistantMessage,
+		]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 4.0s · 1 step")]);
 	});
 
 	it("a replayed call the turn's error answered ends with that turn, not at the rebuild", () => {
@@ -811,6 +860,6 @@ describe("span times across a transcript replay", () => {
 				},
 			},
 		);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m · Bash ×1")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 00s · 1 step")]);
 	});
 });

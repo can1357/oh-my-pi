@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, formatElapsed, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
@@ -53,8 +53,8 @@ import "../../ui/tools";
 import "../../ui/styles/messages";
 import "../../ui/styles/tools";
 import "../../ui/styles/transcript/exec-run";
+import "../../ui/styles/transcript/fold-group";
 import "../../ui/styles/transcript/read-group";
-import "../../ui/transcript/fold-group";
 import { defaultPresenter } from "../../ui/tools/default";
 import { toolEditMode } from "../../ui/tools/edit";
 import { legacyPresenter, type LegacyToolRenderer } from "../../ui/tools/legacy";
@@ -199,7 +199,7 @@ export class TranscriptPresenter {
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	/** The fold groups standing in the transcript, in formation order. */
 	readonly #foldGroups: FoldGroupHandle[] = [];
-	/** The tool-run rows among {@link #foldGroups} (`Waiting ×3`, `IRC ×4`), by row block. */
+	/** The tool-run rows among {@link #foldGroups} (`Waited for 19m 00s`, `Sent 4 messages`), by row block. */
 	readonly #toolRuns = new Map<TranscriptBlock, ToolRunRow>();
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
@@ -209,10 +209,12 @@ export class TranscriptPresenter {
 		this.#host = host;
 		// Anything about to drop a group row (a rebuild, a rewind, a session clear) first hands
 		// its folded members back to the list, so they drop or stay with the transcript instead
-		// of leaking; the group ends either way.
+		// of leaking; the group ends either way. A member about to go (a displaced todo or wait
+		// card, even stowed) leaves its group, so the removal disposes it.
 		host.shell.transcript.setDropHandler(block => {
 			const group = this.#foldGroups.find(candidate => candidate.block === block);
 			if (group) this.#dissolveGroup(group);
+			else for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
 		});
 	}
 
@@ -381,7 +383,7 @@ export class TranscriptPresenter {
 		// Position in the drawn list: runs partition in one pass over it. Prompts, rows already
 		// grouped and blocks still visible break a run; everything else of the span joins it.
 		// Members of a group still standing never join a new run: expanded ones draw under their
-		// row, folded ones are stowed out of this list anyway — the span belongs to its toggle.
+		// row, folded ones are stowed out of this list anyway: the span belongs to its toggle.
 		const shown = transcript.blocks();
 		const olderSet = new Set<TranscriptBlock>(older);
 		const groupedRows = new Set<TranscriptBlock>();
@@ -472,7 +474,6 @@ export class TranscriptPresenter {
 					: {}),
 				...(summary?.label !== undefined ? { label: summary.label } : {}),
 				...(summary?.count !== undefined ? { count: summary.count } : {}),
-				...(this.transcriptEntry(block)?.kind === "assistant" ? { reply: true as const } : {}),
 			};
 		});
 		// The span's true wall time: the earliest member start to the latest member settle
@@ -624,11 +625,13 @@ export class TranscriptPresenter {
 			});
 			const start = (blocks[0] as EntryTagged)[kSpan]?.mountedAt;
 			const settles = members.flatMap(member => (member.time ? [member.time.settledAt] : []));
+			let waitedMs: number | undefined;
 			let detail: string | undefined;
 			if (kind === "wait") {
 				// The loop's wall time so far: the first poll to the newest one's start.
 				const end = (latest as EntryTagged)[kSpan]?.mountedAt;
-				if (start !== undefined && end !== undefined) detail = formatDuration(Math.max(0, end - start));
+				if (start !== undefined && end !== undefined) waitedMs = Math.max(0, end - start);
+				detail = formatCount("call", calls.length + 1);
 			} else {
 				const recipients = new Set<string>();
 				for (const call of latestCall ? [...calls, latestCall] : calls) {
@@ -638,7 +641,7 @@ export class TranscriptPresenter {
 				if (recipients.size > 0) detail = [...recipients].join(", ");
 			}
 			const group = foldGroupBlock(transcript, index, members, undefined, () => this.#oweReplay(), {
-				title: toolRunTitle(kind, calls.length + 1),
+				title: toolRunTitle(kind, calls.length + 1, waitedMs),
 				...(detail !== undefined ? { detail } : {}),
 				// Like the calls it stands for, the row goes with the tool activity setting.
 				hidden: () => this.#host.display.toolActivity() === "hidden",
