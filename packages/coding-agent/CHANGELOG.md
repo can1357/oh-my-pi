@@ -10,6 +10,7 @@
 
 ### Added
 
+- ACP `tool_call` updates carry the call's intent label as `_meta.intent` (live and on session load), so clients can show it beside command and eval titles that otherwise hide it
 - Bash and eval now report small text edits in sibling worktrees, ovnfs checkouts, and plain folders, not just the starting repository. Commit drafts stay repo-scoped; ignored files, known credentials, private omp state, binary files and files over 4 MiB are not recorded.
 - `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
 - `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
