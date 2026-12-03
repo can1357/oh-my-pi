@@ -31,7 +31,7 @@ import {
 } from "../config/model-resolver";
 import { isKindRole } from "../config/model-roles";
 import type { Settings } from "../config/settings";
-import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
+import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow, perCallModelOffered } from "./settings";
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {
@@ -331,10 +331,36 @@ type AdvertisedGrants = Omit<PerCallModelAdvertisement, "parentModelWithheld"> &
 	resolution?: GrantResolution;
 };
 
-/** Whether startup prompt metadata must resolve a bare operator-granted model against the catalog. */
+/** Whether an allowlist names a configured role, whose expansion reads the catalog. */
+function allowlistsExpandRoles(allowlists: string[][], authority: Settings): boolean {
+	return allowlists.some(allow =>
+		allow.some(
+			entry => entry.trim().startsWith("@") && resolveExplicitModelRole(entry.trim(), authority) !== undefined,
+		),
+	);
+}
+
+/**
+ * Whether advertising a role value reads the catalog: a bare value names no provider, and a
+ * level-suffixed provider-qualified value may itself be a catalog literal. Globs are never advertised.
+ */
+function grantAdvertisementReadsCatalog(pattern: string): boolean {
+	if (/[*?]/.test(pattern)) return false;
+	return !pattern.includes("/") || splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base !== pattern;
+}
+
+/**
+ * Whether startup prompt metadata reads the catalog: only while a per-call `model` is offered, for an
+ * advertised role value that {@link grantAdvertisementReadsCatalog} or an allowlist that expands a role.
+ */
 export function modelGrantAdvertisementNeedsCatalog(settings: Settings): boolean {
-	return configuredRoleGrantPatterns(settings.grantAuthority()).some(({ patterns }) =>
-		patterns.some(pattern => !/[*?]/.test(pattern) && !pattern.includes("/")),
+	if (!perCallModelOffered(settings)) return false;
+	const authority = settings.grantAuthority();
+	return (
+		allowlistsExpandRoles(perCallAllowlists(settings), authority) ||
+		configuredRoleGrantPatterns(authority).some(
+			({ role, patterns }) => role !== "default" && patterns.some(grantAdvertisementReadsCatalog),
+		)
 	);
 }
 
@@ -360,13 +386,8 @@ function advertisedGrants(
 			catalog: registry?.getAll() ?? [],
 			matchPreferences: getModelMatchPreferences(authority),
 		});
-	const needsRoleResolution = allowlists.some(allow =>
-		allow.some(
-			entry => entry.trim().startsWith("@") && resolveExplicitModelRole(entry.trim(), authority) !== undefined,
-		),
-	);
 	// Even fully-qualified advertisements depend on the catalog when an allowlist expands a role.
-	if (registry && needsRoleResolution) grantResolution();
+	if (registry && allowlistsExpandRoles(allowlists, authority)) grantResolution();
 	const admitted = (identity: string): boolean => allowlistsAdmitIdentity(allowlists, identity, authority, resolution);
 	const advertise = (pattern: string): string | undefined => {
 		if (/[*?]/.test(pattern)) return undefined;

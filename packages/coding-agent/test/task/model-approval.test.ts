@@ -21,7 +21,9 @@ import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import {
 	assertPerCallModelApproved,
 	getPerCallModelAdvertisement,
+	modelGrantAdvertisementNeedsCatalog,
 	parentModelGrantPattern,
+	type PerCallModelAdvertisement,
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "@oh-my-pi/pi-coding-agent/task/model-approval";
@@ -218,6 +220,45 @@ const rows: Array<[string, boolean, Row?]> = [
 	],
 ];
 
+/** A minimal session host whose prompt surface reads `settings` and `modelRegistry`. */
+function sessionToolsHost(settings: Settings, modelRegistry: typeof registry): SessionToolsHost {
+	return {
+		agent: {
+			state: { tools: [], messages: [], systemPrompt: [] },
+			setSystemPrompt: () => {},
+			setTools: () => {},
+			setStandbyTools: () => {},
+		} as unknown as Agent,
+		sessionManager: SessionManager.inMemory(),
+		settings,
+		effectiveExtensionRoots: () => ({}) as never,
+		modelRegistry: modelRegistry as never,
+		extensionRunner: () => undefined,
+		clientBridge: () => undefined,
+		agentKind: () => "main",
+		isDisposed: () => false,
+		isStreaming: () => false,
+		steeringArrivalSignal: () => new AbortController().signal,
+		steeringArrivalSeq: () => 0,
+		steeringArrivalAdmitted: () => undefined,
+		steeringArrivalRelease: () => {},
+		queuedMessageCount: () => 0,
+		planModeEnabled: () => false,
+		model: () => undefined,
+		memoryBackendSession: () => ({}) as never,
+		clearInheritedProviderPromptCacheKey: () => {},
+		clearMemoryPromotionSnapshot: () => {},
+		captureMemoryPromotionSnapshot: () => {},
+		emitNotice: () => {},
+		mcpStartupMount: () => false,
+		notifyCommandMetadataChanged: () => {},
+		localProtocolOptions: () => ({}),
+		evalPreludes: () => [],
+		sessionAgents: () => [],
+		waitForUser: dialog => dialog(),
+	};
+}
+
 describe("per-call model advertisement", () => {
 	it("advertises no built-in role defaults", () => {
 		expect(getPerCallModelAdvertisement(Settings.isolated())).toEqual({
@@ -347,47 +388,32 @@ describe("per-call model advertisement", () => {
 		});
 	});
 
+	it.each<{ mode: string; advertised: PerCallModelAdvertisement["roles"] | undefined }>([
+		{ mode: "off", advertised: undefined },
+		{ mode: "eval", advertised: [{ role: "slow", patterns: ["mock/target:high"] }] },
+	])(
+		"reads the catalog for a suffixed provider-qualified role value only while task.perCallModel is $mode",
+		({ mode, advertised }) => {
+			const settings = Settings.isolated({ "task.perCallModel": mode, modelRoles: { slow: "mock/target:high" } });
+			const getAll = vi.fn(registry.getAll);
+			const surface = new SessionTools(sessionToolsHost(settings, { ...registry, getAll }), {
+				baseSystemPrompt: [],
+			});
+			expect(surface.advertisedPerCallModel?.roles).toEqual(advertised);
+			const readsCatalog = mode !== "off";
+			expect(getAll.mock.calls.length > 0).toBe(readsCatalog);
+			// Startup defers the catalog only when the prompt surface will not read it synchronously.
+			expect(modelGrantAdvertisementNeedsCatalog(settings)).toBe(readsCatalog);
+		},
+	);
+
 	it("keeps the rendered task and eval descriptions byte-stable across a role edit", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const settings = Settings.isolated({
 			"task.perCallModel": "on",
 			modelRoles: { review: "mock/target", slow: "mock/other" },
 		});
-		const host: SessionToolsHost = {
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-			} as unknown as Agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			effectiveExtensionRoots: () => ({}) as never,
-			modelRegistry: registry as never,
-			extensionRunner: () => undefined,
-			clientBridge: () => undefined,
-			agentKind: () => "main",
-			isDisposed: () => false,
-			isStreaming: () => false,
-			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalSeq: () => 0,
-			steeringArrivalAdmitted: () => undefined,
-			steeringArrivalRelease: () => {},
-			queuedMessageCount: () => 0,
-			planModeEnabled: () => false,
-			model: () => undefined,
-			memoryBackendSession: () => ({}) as never,
-			clearInheritedProviderPromptCacheKey: () => {},
-			clearMemoryPromotionSnapshot: () => {},
-			captureMemoryPromotionSnapshot: () => {},
-			emitNotice: () => {},
-			mcpStartupMount: () => false,
-			notifyCommandMetadataChanged: () => {},
-			localProtocolOptions: () => ({}),
-			evalPreludes: () => [],
-			sessionAgents: () => [],
-			waitForUser: dialog => dialog(),
-		};
+		const host = sessionToolsHost(settings, registry);
 		const surface = new SessionTools(host, {
 			baseSystemPrompt: [],
 			rebuildSystemPrompt: async () => ({ systemPrompt: ["base"] }),
@@ -409,7 +435,7 @@ describe("per-call model advertisement", () => {
 		await surface.applyActiveToolsByName(surface.getActiveToolNames());
 
 		const frozen = surface.advertisedPerCallModel;
-		expect(frozen.roles).toEqual([
+		expect(frozen?.roles).toEqual([
 			{ role: "review", patterns: ["mock/target"] },
 			{ role: "slow", patterns: ["mock/other"] },
 		]);
@@ -438,7 +464,7 @@ describe("per-call model advertisement", () => {
 
 		// A real base-prompt rebuild is what absorbs the edit.
 		await surface.refreshBaseSystemPrompt();
-		expect(surface.advertisedPerCallModel.roles).toEqual([
+		expect(surface.advertisedPerCallModel?.roles).toEqual([
 			{ role: "review", patterns: ["mock/edited"] },
 			{ role: "slow", patterns: ["mock/other"] },
 		]);

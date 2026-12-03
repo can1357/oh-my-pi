@@ -403,6 +403,11 @@ export function perCallModelEnabled(settings: Settings, invocationKind: "task" |
 	});
 }
 
+/** Whether the task or eval description advertises per-call model grants. */
+export function perCallModelOffered(settings: Settings): boolean {
+	return perCallModelEnabled(settings, "task") || perCallModelEnabled(settings, "eval");
+}
+
 /**
  * Validates `task.perCallModelAllow`: exact model ids, configured role selectors, or scoped globs.
  * A non-string entry fails load and writes instead of reaching approval as an entry that matches nothing.
