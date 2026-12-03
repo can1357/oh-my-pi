@@ -145,6 +145,7 @@ const validSamples: Record<SchemaName, unknown> = {
 	credentialRefreshResponseSchema: { entry: CREDENTIAL_ENTRY },
 	credentialDisableRequestSchema: {},
 	credentialDisableResponseSchema: { ok: true },
+	credentialDisableIfMatchesRequestSchema: { cause: "refresh failed", expectedData: '{"access":"a"}' },
 	disabledCredentialSummarySchema: {
 		id: 7,
 		provider: "anthropic",
@@ -229,6 +230,8 @@ describe("auth-broker public wire schemas", () => {
 		["credentialBlockDeleteRequestSchema", { ...BLOCK }],
 		["credentialDisableRequestSchema", { cause: 1 }],
 		["credentialDisableRequestSchema", { extra: true }],
+		["credentialDisableIfMatchesRequestSchema", { cause: "refresh failed" }],
+		["credentialDisableIfMatchesRequestSchema", { expectedData: "{}", extra: true }],
 		["snapshotResponseSchema", { ...SNAPSHOT, generation: 1.5 }],
 		["snapshotEntrySchema", { ...SNAPSHOT_ENTRY, id: 1.5 }],
 		["snapshotStreamEventSchema", { ...STREAM_ENTRY, kind: "snapshot" }],
