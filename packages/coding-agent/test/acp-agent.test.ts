@@ -173,10 +173,6 @@ class FakeAgentSession {
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
 	promptCalls: string[] = [];
-	builtinToolNames = new Set<string>();
-	hasBuiltInTool(name: string): boolean {
-		return this.builtinToolNames.has(name);
-	}
 	steerCalls: QueuedText[] = [];
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
@@ -1355,44 +1351,6 @@ describe("ACP agent", () => {
 			}
 		}
 	});
-
-	it.each([{ native: false }, { native: true }])(
-		"uses registered tool provenance for live write locations: $native",
-		async ({ native }) => {
-			const { harness, sessionId, session } = await openSession();
-			if (native) session.builtinToolNames.add("write");
-			const args = { path: "urn:example:document", content: "data" };
-			scriptPrompt(session, () => {
-				session.emit({ type: "tool_execution_start", toolCallId: "provenance", toolName: "write", args });
-				// A registry change during the call must not change its captured identity.
-				if (native) session.builtinToolNames.delete("write");
-				else session.builtinToolNames.add("write");
-				session.emit({
-					type: "tool_execution_update",
-					toolCallId: "provenance",
-					toolName: "write",
-					args,
-					partialResult: { content: [], details: {} },
-				});
-				session.finishTurn();
-			});
-			await promptText(harness, sessionId, "write target");
-			const updates = harness.updates
-				.map(n => n.update)
-				.filter(
-					update =>
-						(update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") &&
-						update.toolCallId === "provenance",
-				);
-			expect(updates).toHaveLength(2);
-			for (const update of updates) {
-				if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")
-					throw new Error("unexpected update");
-				if (native) expect(update.locations).toEqual([{ path: path.join(harness.cwdA, args.path) }]);
-				else expect(update.locations).toBeUndefined();
-			}
-		},
-	);
 
 	it("loads a session stored under a legacy/hashed project directory (#7779)", async () => {
 		const harness = await createHarness();

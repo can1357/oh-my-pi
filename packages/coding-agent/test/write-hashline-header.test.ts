@@ -60,12 +60,6 @@ describe("write tool hashline header", () => {
 		expect(await Bun.file(filePath).text()).toBe("export const value = 43;\nexport const flag = true;\n");
 	});
 
-	it("writes a hashline-wrapped local target to the unwrapped file", async () => {
-		const file = path.join(tmpDir, "target.ts");
-		await write("[target.ts#ABCD]", "export const value = 7;\n");
-		expect(await Bun.file(file).text()).toBe("export const value = 7;\n");
-	});
-
 	it("names a local:// write by its URL, and the header round-trips through edit and write", async () => {
 		const backingPath = path.join(tmpDir, "artifacts", "local", "notes.ts");
 		const content = "export const enabled = false;\n";

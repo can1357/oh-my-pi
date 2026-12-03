@@ -9,7 +9,7 @@ import * as vaultProtocol from "@oh-my-pi/pi-coding-agent/internal-urls/vault-pr
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { resolveWriteTarget, WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const VERDICT = "verdict: REJECT\n";
@@ -53,22 +53,11 @@ afterEach(async () => {
 });
 
 describe("write to file-backed internal URLs", () => {
-	it("rejects a whitespace-prefixed unknown URL during resolution and execution", async () => {
-		const target = " https://example.com/file";
-		await expect(resolveWriteTarget(target, async value => path.resolve(tmpDir, value))).rejects.toThrow(
-			"Unknown URI-like write target",
-		);
-		await expect(new WriteTool(session).execute("write", { path: target, content: "data" })).rejects.toThrow(
-			"Unknown URI-like write target",
-		);
-	});
-
 	it("writes vault:// through the file pipeline at write tier, creating parents and naming the URL", async () => {
 		const tool = new WriteTool(session);
 		const args = { path: "vault://Work/new/deep/note.md", content: "# Note\n" };
 
 		expect(tool.approval(args)).toBe("write");
-		expect(await tool.permissionLocations(args)).toEqual([{ path: path.join(vaultRoot, "new", "deep", "note.md") }]);
 		const text = resultText(await tool.execute("vault-write", args));
 
 		expect(await Bun.file(path.join(vaultRoot, "new", "deep", "note.md")).text()).toBe("# Note\n");
@@ -88,7 +77,6 @@ describe("write to file-backed internal URLs", () => {
 		await fs.mkdir(path.join(artifactsDir, "local", "drafts"), { recursive: true });
 
 		for (const url of ["vault://Work/Folder", "local://drafts"]) {
-			expect(await new WriteTool(session).permissionLocations({ path: url, content: "x\n" })).toEqual([]);
 			const scheme = url.slice(0, url.indexOf(":"));
 			await expect(new WriteTool(session).execute("dir", { path: url, content: "x\n" })).rejects.toThrow(
 				`${scheme}:// URL must resolve to a file`,

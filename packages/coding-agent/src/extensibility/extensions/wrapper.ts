@@ -26,7 +26,9 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import { WriteTool } from "../../tools/write";
+import * as path from "node:path";
+import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
+import { EditTool } from "../../edit";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -34,8 +36,7 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
-import { PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
-import { buildToolTitle, extractToolLocations, mapToolKind } from "../../modes/acp/acp-event-mapper";
+import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -556,38 +557,50 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						).map(option =>
 							option.kind === "allow_always" ? { ...option, name: "Always allow in this session" } : option,
 						);
-						const callContext = context?.toolCall;
-						const intent =
-							callContext?.toolCalls[callContext.index]?.id === toolCallId ? callContext.intent : undefined;
-						// The edit tool inspects free-form patches to find every affected path.
+						// The upstream mapper cannot inspect the free-form edit payload. Add its
+						// native locations and supply a title only when needed to name the targets.
 						const editTargets =
-							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
-						const isNative =
-							this.tool instanceof WriteTool || this.runner.isNativeToolInstance?.(this.tool) === true;
-						let locations = (
-							editTargets?.length
-								? editTargets.flatMap(path =>
-										extractToolLocations({ path }, this.runner.cwd, this.tool.name, isNative),
-									)
-								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name, isNative)
-						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
-						if (this.tool instanceof WriteTool) {
-							locations = await this.tool.permissionLocations(effectiveParams, signal);
+							this.tool instanceof EditTool &&
+							typeof (effectiveParams as { input?: unknown })?.input === "string"
+								? this.tool.approvalCacheTargets?.(resolvedArgs)
+								: undefined;
+						const editLocations = editTargets?.length
+							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
+							: [];
+						let editTitle: string | undefined;
+						if (editTargets?.length && editLocations.length) {
+							const call = context?.toolCall;
+							const matchingIntent = call?.toolCalls[call.index]?.id === toolCallId ? call.intent : undefined;
+							const args = effectiveParams as Record<string, unknown>;
+							const intent =
+								matchingIntent?.trim() ||
+								(typeof args[INTENT_FIELD] === "string" ? (args[INTENT_FIELD] as string).trim() : "");
+							const subject = [args.path, args.command, args.pattern, args.query].find(
+								value => typeof value === "string" && value.length > 0,
+							);
+							const publishedTitle = intent
+								? toolIntentLabel(intent)
+								: typeof subject === "string"
+									? subject
+									: "";
+							const normalizedTitle = publishedTitle.replaceAll("\\", "/");
+							const includesTargets = editTargets.every(target => {
+								const relative = path.relative(this.runner.cwd, target).replaceAll("\\", "/");
+								return (
+									normalizedTitle.includes(target.replaceAll("\\", "/")) ||
+									(!!relative && normalizedTitle.includes(relative))
+								);
+							});
+							if (!includesTargets) editTitle = `edit: ${editTargets.join(", ")}`;
 						}
 						const request = (steeringSignal: AbortSignal | undefined) =>
 							bridge.requestPermission!(
 								{
 									toolCallId,
-									toolName: this.tool.name,
-									title: intent
-										? buildToolTitle(this.tool.name, effectiveParams, intent, isNative)
-										: editTargets?.length
-											? `edit: ${editTargets.join(", ")}`
-											: buildToolTitle(this.tool.name, effectiveParams, undefined, isNative),
-									kind: mapToolKind(this.tool.name, effectiveParams, isNative),
 									status: "pending",
 									rawInput: effectiveParams,
-									locations,
+									...(editLocations.length ? { locations: editLocations } : {}),
+									...(editTitle !== undefined ? { title: editTitle } : {}),
 								},
 								options,
 								signal,

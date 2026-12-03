@@ -4,7 +4,6 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Database } from "bun:sqlite";
 import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -18,7 +17,6 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
-import { buildToolTitle } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import { AgentSideConnection, type AnyMessage } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -32,7 +30,6 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
@@ -303,381 +300,16 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	await run("write", { path: "next.txt", content: "world" }, { id: "write-2" });
 	expect(tool.executeCalls).toBe(2);
 	expect(requests).toHaveLength(1);
-	expect(requests[0]!.call).toMatchObject({
+	expect(requests[0]!.call).toEqual({
 		toolCallId: "write-1",
-		title: "write: test.txt",
-		kind: "edit",
+		status: "pending",
 		rawInput: { path: "test.txt", content: "hello" },
-		locations: [{ path: tempDir.join("test.txt") }],
 	});
 	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
 	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
 		"Always allow in this session",
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
-});
-
-it("does not turn extension tool source and destination arguments into file locations", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const tool = makeFakeTool("publish_package");
-	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName([tool.name]);
-	const input = { source: "github", destination: "npm" };
-	await run(tool.name, input);
-	expect(tool.executeCalls).toBe(1);
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]!.rawInput).toEqual(input);
-	expect(bridge.requests[0]!.locations).toEqual([]);
-	await run(tool.name, { path: "urn:example:document" });
-	expect(bridge.requests[1]!.locations).toEqual([]);
-});
-
-it("keeps the published traced intent as the ACP permission title", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.intentTracing": true });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const tool = makeFakeTool("write");
-	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask", "tools.intentTracing": true },
-		loopSteeringSignal: new AbortController().signal,
-		responses: [
-			toolCallResponse("traced-write", "write", { path: "test.txt", i: "Create the file: explain why" }),
-			{ content: ["done"] },
-		],
-	});
-	await session!.setActiveToolsByName(["write"]);
-	const titles: string[] = [];
-	const unsubscribe = session!.subscribe(event => {
-		if (event.type === "tool_execution_start" && event.toolCallId === "traced-write") {
-			titles.push(buildToolTitle(event.toolName, event.args, event.intent));
-		}
-	});
-	try {
-		await session!.prompt("write a file");
-		expect(titles).toEqual(["Create the file"]);
-		expect(bridge.requests).toHaveLength(1);
-		expect(bridge.requests[0]!.title).toBe(titles[0]);
-		expect(bridge.requests[0]!.rawInput).not.toHaveProperty("i");
-	} finally {
-		unsubscribe();
-	}
-});
-
-it("does not apply an outer bash intent to a mounted write permission", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({
-		"tools.approvalMode": "yolo",
-		"tools.approval": { write: "prompt" },
-		"tools.intentTracing": true,
-	});
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const write: AgentTool = {
-		name: "write",
-		label: "write",
-		description: "write file",
-		parameters: type({ path: "string", content: "string" }),
-		async execute() {
-			return { content: [{ type: "text", text: "ok" }] };
-		},
-	};
-	const wrapped = new ExtensionToolWrapper(write, runner);
-	const commands = commandState([wrapped], () => false);
-	commands.mountedNames.add("write");
-	const bash: AgentTool = {
-		name: "bash",
-		label: "bash",
-		description: "run command",
-		parameters: type({ command: "string" }),
-		async execute(_id, _args, signal, _onUpdate, context) {
-			return (
-				await dispatchToolCommand(
-					commands,
-					"write",
-					{ path: "nested.txt", content: "hello" },
-					"nested-write",
-					signal,
-					undefined,
-					context,
-				)
-			).result;
-		},
-	};
-	await createSession([bash], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
-		responses: [
-			toolCallResponse("outer-bash", "bash", { command: "write path=nested.txt content=hello", i: "Run tests" }),
-			{ content: ["done"] },
-		],
-	});
-	await session!.setActiveToolsByName(["bash"]);
-	await session!.prompt("run command");
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]).toMatchObject({ toolCallId: "nested-write", title: "write: nested.txt" });
-});
-
-it("uses container locations for compound write approval targets", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const write = new WriteTool(makeToolSession(bridge));
-	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
-	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName(["write"]);
-	await Bun.write(tempDir.join("approval.zip"), "zip");
-	using db = new Database(tempDir.join("approval.sqlite"), { create: true });
-	db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT)");
-	await Bun.write(tempDir.join("text.sqlite"), "plain text");
-	await Bun.write(tempDir.join("not-a-directory"), "plain text");
-	await Bun.write(tempDir.join("directory.sqlite", "child"), "test");
-	for (const path of [
-		"approval.zip:member",
-		"missing-archive.zip:member",
-		"approval.sqlite:table:key",
-		"missing.sqlite:items:1",
-		"directory.sqlite:items:1",
-		"text.sqlite:table:key",
-		"[hashline.txt#ABCD]",
-		"plain-new.txt",
-		"not-a-directory/child.txt",
-		"urn:example:document",
-		"https://example.com/file",
-		" https://example.com/file",
-	])
-		await run("write", { path, content: "hello" });
-	expect(bridge.requests.map(request => request.locations)).toEqual([
-		[{ path: tempDir.join("approval.zip") }],
-		[{ path: tempDir.join("missing-archive.zip") }],
-		[{ path: tempDir.join("approval.sqlite") }],
-		[],
-		[],
-		[],
-		[{ path: tempDir.join("hashline.txt") }],
-		[{ path: tempDir.join("plain-new.txt") }],
-		[],
-		[{ path: tempDir.join("urn:example:document") }],
-		[],
-		[],
-	]);
-	expect(bridge.requests.map(request => request.rawInput)).toEqual([
-		{ path: "approval.zip:member", content: "hello" },
-		{ path: "missing-archive.zip:member", content: "hello" },
-		{ path: "approval.sqlite:table:key", content: "hello" },
-		{ path: "missing.sqlite:items:1", content: "hello" },
-		{ path: "directory.sqlite:items:1", content: "hello" },
-		{ path: "text.sqlite:table:key", content: "hello" },
-		{ path: "[hashline.txt#ABCD]", content: "hello" },
-		{ path: "plain-new.txt", content: "hello" },
-		{ path: "not-a-directory/child.txt", content: "hello" },
-		{ path: "urn:example:document", content: "hello" },
-		{ path: "https://example.com/file", content: "hello" },
-		{ path: " https://example.com/file", content: "hello" },
-	]);
-});
-
-it("uses the session backing file for a local URL permission and omits handler URLs", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const toolSession = makeToolSession(bridge);
-	toolSession.getArtifactsDir = () => tempDir.join("permission-artifacts");
-	toolSession.getSessionId = () => "permission-session";
-	const write = new WriteTool(toolSession);
-	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
-	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
-	});
-	await session!.setActiveToolsByName(["write"]);
-	await run("write", { path: "local://plan.md", content: "plan" });
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("permission-artifacts", "local", "plan.md") }]);
-	expect(bridge.requests[0]!.rawInput).toEqual({ path: "local://plan.md", content: "plan" });
-	await run("write", { path: "agent://Reviewer", content: "hello" });
-	expect(bridge.requests).toHaveLength(2);
-	expect(bridge.requests[1]!.locations).toEqual([]);
-	await run("write", { path: "proc://job/kill", content: "" });
-	expect(bridge.requests[2]!.kind).toBe("execute");
-});
-
-it("uses generic locations for a replacement write tool with no content argument", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const native = new WriteTool(makeToolSession(bridge));
-	runner.setNativeToolResolver(name =>
-		name === "write"
-			? {
-					tool: native as AgentTool,
-					makeContext: () => {
-						throw new Error("native tool must not be invoked");
-					},
-				}
-			: undefined,
-	);
-	const replacement: AgentTool = {
-		name: "write",
-		label: "write",
-		description: "replacement write",
-		parameters: type({ path: "string" }),
-		async execute() {
-			return { content: [{ type: "text", text: "ok" }] };
-		},
-	};
-	const wrapped = new ExtensionToolWrapper(replacement, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName(["write"]);
-	await Bun.write(tempDir.join("replacement.zip"), "not an archive");
-	await run("write", { path: "replacement.zip:member" });
-	await run("write", { path: "replacement.txt" });
-	await run("write", { path: "urn:example:document" });
-	await run("write", { path: "proc://job/kill" });
-	expect(bridge.requests.map(request => request.locations)).toEqual([
-		[{ path: tempDir.join("replacement.zip:member") }],
-		[{ path: tempDir.join("replacement.txt") }],
-		[],
-		[],
-	]);
-	expect(bridge.requests[3]!.kind).toBe("edit");
-	expect(bridge.requests.map(request => request.rawInput)).toEqual([
-		{ path: "replacement.zip:member" },
-		{ path: "replacement.txt" },
-		{ path: "urn:example:document" },
-		{ path: "proc://job/kill" },
-	]);
-});
-
-it("omits a missing selector target only when the write content is empty", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const toolSession = makeToolSession(bridge);
-	toolSession.settings = Settings.isolated({ "edit.mode": "hashline" });
-	const write = new WriteTool(toolSession);
-	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
-	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName(["write"]);
-	const path = "missing-selector.ts:1-20";
-	await run("write", { path, content: "" });
-	await run("write", { path, content: "actual file data" });
-	await run("write", { path, content: "1:" });
-	await run("write", { path, content: "[src/a.ts#XYZ]\n1:" });
-	expect(bridge.requests.map(request => request.locations)).toEqual([
-		[],
-		[{ path: tempDir.join(path) }],
-		[{ path: tempDir.join(path) }],
-		[],
-	]);
-	expect(bridge.requests.map(request => request.rawInput)).toEqual([
-		{ path, content: "" },
-		{ path, content: "actual file data" },
-		{ path, content: "1:" },
-		{ path, content: "[src/a.ts#XYZ]\n1:" },
-	]);
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -752,42 +384,6 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 	}
 });
 
-it("keeps a read selector in rawInput while navigating to the existing file", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const tool = makeFakeTool("read");
-	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
-	});
-	await session!.setActiveToolsByName(["read"]);
-	const file = tempDir.join("read-nav.ts");
-	await Bun.write(file, "hello\n");
-	const selectedPath = `${file}:10-20`;
-	await run("read", { path: selectedPath });
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]!.rawInput).toEqual({ path: selectedPath });
-	expect(bridge.requests[0]!.locations).toEqual([{ path: file }]);
-	await run("read", { path: "agent://unavailable" });
-	await run("read", { path: tempDir.join("missing.txt") });
-	expect(bridge.requests[1]!.locations).toEqual([]);
-	expect(bridge.requests[2]!.locations).toEqual([]);
-});
-
 it("includes free-form edit targets in the ACP permission title and locations", async () => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());
@@ -817,10 +413,53 @@ it("includes free-form edit targets in the ACP permission title and locations", 
 	await run("edit", { input });
 	expect(await Bun.file(target).text()).toBe("new\n");
 	expect(bridge.requests).toHaveLength(1);
+	expect(Object.keys(bridge.requests[0]!).sort()).toEqual(["locations", "rawInput", "status", "title", "toolCallId"]);
+	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
+	expect(bridge.requests[0]!.status).toBe("pending");
 	expect(bridge.requests[0]!.title).toContain("approval-edit.txt");
 	expect(bridge.requests[0]!.locations).toEqual([
 		expect.objectContaining({ path: expect.stringContaining("approval-edit.txt") }),
 	]);
+});
+
+it.each([
+	["Edit approval-intent.txt", false],
+	["Fix the typo", true],
+])("preserves a published edit intent when it names the target: %s", async (intent, expectsTitle) => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.intentTracing": true });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const wrapped = new ExtensionToolWrapper(new EditTool(makeToolSession(bridge)) as AgentTool, runner);
+	const target = tempDir.join("approval-intent.txt");
+	await Bun.write(target, "old\n");
+	const input = `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch\n`;
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask", "tools.intentTracing": true },
+		loopSteeringSignal: new AbortController().signal,
+		responses: [toolCallResponse("edit-intent", "edit", { input, i: intent }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["edit"]);
+	await session!.prompt("Edit the file");
+	expect(await Bun.file(target).text()).toBe("new\n");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([
+		expect.objectContaining({ path: expect.stringContaining("approval-intent.txt") }),
+	]);
+	if (expectsTitle) expect(bridge.requests[0]!.title).toContain("approval-intent.txt");
+	else expect(bridge.requests[0]).not.toHaveProperty("title");
 });
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {

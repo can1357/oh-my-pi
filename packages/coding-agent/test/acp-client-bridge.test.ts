@@ -61,4 +61,7 @@ it("cancels an ACP permission request on steer and preserves the pending tool-ca
 
 	answer = { outcome: { outcome: "selected", optionId: "allow_once" } };
 	await expect(ask()).resolves.toEqual({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
+	const sparse = { toolCallId: "write-1", status: "pending" as const, rawInput: { path: "test.txt" } };
+	await requestPermission(sparse, options);
+	expect(requests.at(-1)?.toolCall).toEqual(sparse);
 });

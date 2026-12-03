@@ -77,21 +77,12 @@ describe.skipIf(process.platform === "win32")("write on non-regular files", () =
 	});
 
 	it("rejects an existing FIFO before a main-thread file open can block", async () => {
-		const tool = new WriteTool(createSession(testDir));
-		expect(await tool.permissionLocations({ path: fifo, content: "blocked\n" })).toEqual([]);
 		const result = await writeInChild(fifo, testDir);
 
 		expect(result.signal).toBeNull();
 		expect(result.code).toBe(1);
 		expect(result.output).toContain("it is a FIFO");
 	}, 30_000);
-
-	it("does not offer an archive FIFO as an editor location", async () => {
-		const archive = path.join(testDir, "pipe.zip");
-		fs.renameSync(fifo, archive);
-		const tool = new WriteTool(createSession(testDir));
-		expect(await tool.permissionLocations({ path: `${archive}:member`, content: "data" })).toEqual([]);
-	});
 
 	it("rejects a FIFO used as a SQLite database without sniffing its header", async () => {
 		const sqlitePath = path.join(testDir, "database.db");

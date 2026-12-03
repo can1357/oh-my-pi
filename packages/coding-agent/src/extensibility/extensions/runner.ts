@@ -875,11 +875,6 @@ export class ExtensionRunner {
 		return this.#nativeToolResolver?.(name) !== undefined;
 	}
 
-	/** True only for the actual native instance, not a same-name replacement. */
-	isNativeToolInstance(tool: AgentTool): boolean {
-		return this.#nativeToolResolver?.(tool.name)?.tool === tool;
-	}
-
 	/** Guidance a same-name replacement inherits from the native `name` tool it can delegate to. */
 	getNativeDelegationGuidance(name: string): string {
 		return this.#nativeToolResolver?.(name)?.tool.delegationGuidance ?? "";

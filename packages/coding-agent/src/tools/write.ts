@@ -119,17 +119,8 @@ async function assertNotEmptySelectorWrite(
  * Fail closed when a missing local target is a mis-dispatched read expression: a `;`-joined selector
  * list (issue #6809, any content) or an empty selector write. An existing or `"unknown"` path passes.
  */
-export async function assertNotReadSelectorMisfire(
-	target: string,
-	content: string,
-	cwd: string,
-	requireKnown = false,
-): Promise<void> {
-	const isMissing = async () => {
-		const state = await probeLiteralPathExists(target, cwd);
-		if (requireKnown && state === "unknown") throw new ToolError(`Cannot determine whether '${target}' exists`);
-		return state === "missing";
-	};
+async function assertNotReadSelectorMisfire(target: string, content: string, cwd: string): Promise<void> {
+	const isMissing = async () => (await probeLiteralPathExists(target, cwd)) === "missing";
 	const segments = target.split(";").map(segment => segment.trim());
 	const selectorList =
 		segments.length > 1 && segments.every(s => s.length > 0 && splitPathAndSel(s).sel !== undefined);
@@ -394,77 +385,6 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 	return updated > 0 ? `Updated row '${key}' in ${table}` : `No row updated in ${table} for key '${key}'`;
 }
 
-/** First `archive:member` split whose archive exists as a file, else the last split as a new archive. */
-async function resolveArchiveWritePath(
-	writePath: string,
-	resolvePath: (path: string) => Promise<string>,
-): Promise<ResolvedArchiveWritePath | null> {
-	const candidates = parseArchivePathCandidates(writePath).filter(candidate => candidate.archivePath !== writePath);
-	const last = candidates.at(-1);
-	if (!last) return null;
-	const fallback: ResolvedArchiveWritePath = {
-		absolutePath: await resolvePath(last.archivePath),
-		archivePath: last.archivePath,
-		archiveSubPath: normalizeArchiveWriteSubPath(last.subPath),
-		exists: false,
-	};
-	for (const { archivePath, subPath } of candidates) {
-		const absolutePath = await resolvePath(archivePath);
-		const stat = await statIfExists(absolutePath);
-		if (stat && !stat.isDirectory()) {
-			return { absolutePath, archivePath, archiveSubPath: normalizeArchiveWriteSubPath(subPath), exists: true };
-		}
-	}
-	return fallback;
-}
-
-/** First `db:table[:key]` split whose database is a SQLite file, else the last as missing; `null` if none. */
-async function resolveSqliteWritePath(
-	writePath: string,
-	resolvePath: (path: string) => Promise<string>,
-): Promise<ResolvedSqliteWritePath | null> {
-	const candidates = parseSqlitePathCandidates(writePath).filter(candidate => candidate.sqlitePath !== writePath);
-	const last = candidates.at(-1);
-	if (!last) return null;
-	const fallback: ResolvedSqliteWritePath = {
-		absolutePath: await resolvePath(last.sqlitePath),
-		sqlitePath: last.sqlitePath,
-		...parseSqliteWriteTarget(last.subPath, last.queryString),
-		exists: false,
-	};
-	let sawExistingNonSqlite = false;
-	for (const { sqlitePath, subPath, queryString } of candidates) {
-		const target = parseSqliteWriteTarget(subPath, queryString);
-		const absolutePath = await resolvePath(sqlitePath);
-		const stat = await statIfExists(absolutePath);
-		if (!stat || stat.isDirectory()) continue;
-		const kind = specialFileKind(stat);
-		if (kind) {
-			throw new ToolError(`Cannot write '${sqlitePath}': it is a ${kind}, not a regular file or directory.`);
-		}
-		if (await isSqliteFile(absolutePath)) return { absolutePath, sqlitePath, ...target, exists: true };
-		sawExistingNonSqlite = true;
-	}
-	return sawExistingNonSqlite ? null : fallback;
-}
-
-/** Resolve a write target with the same container precedence used by WriteTool. */
-export async function resolveWriteTarget(rawPath: string, resolvePath: (path: string) => Promise<string>) {
-	const router = InternalUrlRouter.instance();
-	const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
-	const path = recovered.path;
-	assertWriteTargetAddressable(path, router);
-	const archive = await resolveArchiveWritePath(path, resolvePath);
-	if (archive) return { kind: "archive" as const, path, archive };
-	const sqlite = await resolveSqliteWritePath(path, resolvePath);
-	if (sqlite) return { kind: "sqlite" as const, path, sqlite };
-	return {
-		kind: "file" as const,
-		path,
-		sqliteFallback: parseSqlitePathCandidates(path).some(candidate => candidate.sqlitePath !== path),
-	};
-}
-
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
 export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails> {
 	readonly name = "write";
@@ -507,61 +427,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		this.#deferredDiagnostics = session.queueDeferredDiagnostics ? new DeferredDiagnostics(session) : undefined;
 	}
 
-	/** Normalize content with this tool's session settings and read-snapshot evidence. */
-	#normalizeFileContent(content: string, targetPath: string | undefined): { text: string; stripped: boolean } {
-		return stripWriteContent(this.session, content, {
-			targetPath: targetPath === undefined ? undefined : resolveToCwd(targetPath, this.session.cwd),
-		});
-	}
-
-	/** Resolve an editor location using the same session and target routing as execution. */
-	async permissionLocations(args: unknown, signal?: AbortSignal): Promise<Array<{ path: string }>> {
-		const rawPath = stringArg(args, "path");
-		const content = stringArg(args, "content");
-		if (rawPath === undefined || content === undefined) return [];
-		try {
-			const target = await resolveWriteTarget(rawPath, path => resolvePlanPath(this.session, path, signal));
-			const route = InternalUrlRouter.instance().writeTarget(target.path);
-			if (route && route.spec.write?.via !== "file") return [];
-			if (target.kind === "archive") {
-				const existing = await statIfExists(target.archive.absolutePath);
-				return existing && !existing.isFile() ? [] : [{ path: target.archive.absolutePath }];
-			}
-			if (target.kind === "sqlite") return target.sqlite.exists ? [{ path: target.sqlite.absolutePath }] : [];
-			const cleanContent =
-				route?.spec.write?.payload === "verbatim"
-					? content
-					: this.#normalizeFileContent(content, route ? undefined : target.path).text;
-			await assertNotReadSelectorMisfire(target.path, cleanContent, this.session.cwd, true);
-			const resolvedPath = await resolvePlanPath(this.session, target.path, signal);
-			const existing = await fs.stat(resolvedPath).catch(error => {
-				if (isEnoent(error)) return undefined;
-				throw error;
-			});
-			if (existing && !existing.isFile()) return [];
-			if (target.sqliteFallback && !existing) return [];
-			if (!existing) {
-				// A missing file is creatable only if its nearest existing parent is a directory.
-				let parent = path.dirname(resolvedPath);
-				for (;;) {
-					try {
-						if (!(await fs.stat(parent)).isDirectory()) return [];
-						break;
-					} catch (error) {
-						if (!isEnoent(error)) return [];
-						const next = path.dirname(parent);
-						if (next === parent) return [];
-						parent = next;
-					}
-				}
-			}
-			return [{ path: resolvedPath }];
-		} catch {
-			// Unknown, inaccessible, or non-file-backed targets are not editor locations.
-			return [];
-		}
-	}
-
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
 	#lspWritethrough(): { writethrough: WritethroughCallback; deferred: DeferredDiagnostics | undefined } {
 		const { settings } = this.session;
@@ -579,6 +444,27 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
 		});
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
+	}
+
+	/** First `archive:member` split whose archive exists as a file, else the last split as a new archive. */
+	async #resolveArchiveWritePath(writePath: string, signal?: AbortSignal): Promise<ResolvedArchiveWritePath | null> {
+		const candidates = parseArchivePathCandidates(writePath).filter(candidate => candidate.archivePath !== writePath);
+		const last = candidates.at(-1);
+		if (!last) return null;
+		const fallback: ResolvedArchiveWritePath = {
+			absolutePath: await resolvePlanPath(this.session, last.archivePath, signal),
+			archivePath: last.archivePath,
+			archiveSubPath: normalizeArchiveWriteSubPath(last.subPath),
+			exists: false,
+		};
+		for (const { archivePath, subPath } of candidates) {
+			const absolutePath = await resolvePlanPath(this.session, archivePath, signal);
+			const stat = await statIfExists(absolutePath);
+			if (stat && !stat.isDirectory()) {
+				return { absolutePath, archivePath, archiveSubPath: normalizeArchiveWriteSubPath(subPath), exists: true };
+			}
+		}
+		return fallback;
 	}
 
 	async #writeArchiveEntry(
@@ -647,6 +533,33 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		);
 	}
 
+	/** First `db:table[:key]` split whose database is a SQLite file, else the last as missing; `null` if none. */
+	async #resolveSqliteWritePath(writePath: string, signal?: AbortSignal): Promise<ResolvedSqliteWritePath | null> {
+		const candidates = parseSqlitePathCandidates(writePath).filter(candidate => candidate.sqlitePath !== writePath);
+		const last = candidates.at(-1);
+		if (!last) return null;
+		const fallback: ResolvedSqliteWritePath = {
+			absolutePath: await resolvePlanPath(this.session, last.sqlitePath, signal),
+			sqlitePath: last.sqlitePath,
+			...parseSqliteWriteTarget(last.subPath, last.queryString),
+			exists: false,
+		};
+		let sawExistingNonSqlite = false;
+		for (const { sqlitePath, subPath, queryString } of candidates) {
+			const target = parseSqliteWriteTarget(subPath, queryString);
+			const absolutePath = await resolvePlanPath(this.session, sqlitePath, signal);
+			const stat = await statIfExists(absolutePath);
+			if (!stat || stat.isDirectory()) continue;
+			const kind = specialFileKind(stat);
+			if (kind) {
+				throw new ToolError(`Cannot write '${sqlitePath}': it is a ${kind}, not a regular file or directory.`);
+			}
+			if (await isSqliteFile(absolutePath)) return { absolutePath, sqlitePath, ...target, exists: true };
+			sawExistingNonSqlite = true;
+		}
+		return sawExistingNonSqlite ? null : fallback;
+	}
+
 	async #writeSqliteRow(
 		displayPath: string,
 		content: string,
@@ -699,7 +612,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const verbatim = policy?.payload === "verbatim";
 			const { text: cleanContent, stripped } = verbatim
 				? { text: content, stripped: false }
-				: this.#normalizeFileContent(content, target ? undefined : path);
+				: stripWriteContent(this.session, content, {
+						targetPath: target ? undefined : resolveToCwd(path, this.session.cwd),
+					});
 			const cleanBytes = Buffer.byteLength(cleanContent, "utf8");
 			assertWriteTargetAddressable(path, router);
 			if (target) {
@@ -749,11 +664,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				if (!policy) await router.write(path, cleanContent);
 			}
 
-			const resolved = await resolveWriteTarget(rawPath, targetPath =>
-				resolvePlanPath(this.session, targetPath, signal),
-			);
-			if (resolved.kind === "archive") {
-				const archive = resolved.archive;
+			const archive = await this.#resolveArchiveWritePath(path, signal);
+			if (archive) {
 				const op = archive.exists ? "update" : "create";
 				await enforcePlanModeWrite(this.session, archive.archivePath, { op, signal });
 				const displayPath = `${formatPathRelativeToCwd(archive.absolutePath, this.session.cwd)}:${archive.archiveSubPath}`;
@@ -770,8 +682,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				return result;
 			}
 
-			if (resolved.kind === "sqlite") {
-				const sqlite = resolved.sqlite;
+			const sqlite = await this.#resolveSqliteWritePath(path, signal);
+			if (sqlite) {
 				await enforcePlanModeWrite(this.session, sqlite.sqlitePath, { op: "update", signal });
 				emitWriteProgress(cleanBytes, path, sqlite.absolutePath);
 				const result = await this.#writeSqliteRow(path, cleanContent, sqlite);

@@ -22,10 +22,6 @@ interface MessageProgress {
 }
 
 export interface AcpEventMapperOptions {
-	/** Identifies the current registry's native tool rather than a same-named replacement. */
-	isBuiltinTool?: (name: string) => boolean;
-	/** Replay lacks historical provenance; keep possible native coordination private. */
-	suppressUnknownCoordination?: boolean;
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -142,8 +138,8 @@ interface TextMessageLike {
 const ACP_TEXT_LIMIT = 4_000;
 
 /** Declared spec of the registered scheme a `write` call targets; undefined for file paths and other tools. */
-function writeTargetSpec(toolName: string, args: unknown, isNative: boolean): SchemeSpec | undefined {
-	if (!isNative || toolName !== "write") return undefined;
+function writeTargetSpec(toolName: string, args: unknown): SchemeSpec | undefined {
+	if (toolName !== "write") return undefined;
 	const path = extractStringProperty<PathContainer>(args, "path");
 	if (!path) return undefined;
 	const router = InternalUrlRouter.instance();
@@ -152,16 +148,16 @@ function writeTargetSpec(toolName: string, args: unknown, isNative: boolean): Sc
 }
 
 /** Peer-to-peer messages (coordination-scoped writes) stay off the external ACP session stream. */
-function isInternalAgentMessageTool(toolName: string, args: unknown, isNative: boolean): boolean {
-	return writeTargetSpec(toolName, args, isNative)?.write?.scope === "coordination";
+function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
+	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
 }
 
-export function mapToolKind(toolName: string, args?: unknown, isNative = false): ToolKind {
+export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 	// A write to a device-backed URL (proc:// control, out:// replies) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
 	// stay "read": fetching a URL's content is discovery.
-	if (writeTargetSpec(toolName, args, isNative)?.backing === "device") return "execute";
+	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
 			return "read";
@@ -201,33 +197,18 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		case "message_end":
 			return mapAssistantMessageEnd(event, sessionId, options);
 		case "tool_execution_start": {
-			if (
-				isInternalAgentMessageTool(
-					event.toolName,
-					event.args,
-					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
-				)
-			)
-				return [];
+			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
 			const update = buildToolCallStartUpdate({
 				toolCallId: event.toolCallId,
 				toolName: event.toolName,
 				args: event.args,
 				intent: event.intent,
 				cwd: options.cwd,
-				isNative: options.isBuiltinTool?.(event.toolName) === true,
 			});
 			return [toSessionNotification(sessionId, update)];
 		}
 		case "tool_execution_update": {
-			if (
-				isInternalAgentMessageTool(
-					event.toolName,
-					event.args,
-					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
-				)
-			)
-				return [];
+			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
 			const content = mergeToolUpdateContent(
 				buildToolStartContent(event.toolName, event.args),
 				extractToolCallContent(event.partialResult, options),
@@ -241,12 +222,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocations(
-				event.args,
-				options.cwd,
-				event.toolName,
-				options.isBuiltinTool?.(event.toolName) === true,
-			);
+			const locations = extractToolLocations(event.args, options.cwd, event.toolName);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -254,14 +230,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "tool_execution_end": {
 			const args = getToolExecutionEndArgs(event, options);
-			if (
-				isInternalAgentMessageTool(
-					event.toolName,
-					args,
-					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
-				)
-			)
-				return [];
+			if (isInternalAgentMessageTool(event.toolName, args)) return [];
 			const resultContent = [
 				...extractDiffToolCallContent(event.result),
 				...extractToolCallContent(event.result, options),
@@ -276,12 +245,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocationsFromResult(
-				event.result,
-				options.cwd,
-				event.toolName,
-				options.isBuiltinTool?.(event.toolName) === true,
-			);
+			const locations = extractToolLocationsFromResult(event.result, options.cwd);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -500,15 +464,14 @@ export function buildToolCallStartUpdate(input: {
 	args: unknown;
 	intent?: string;
 	cwd?: string;
-	isNative?: boolean;
 	status?: "pending" | "completed";
 }): SessionUpdate {
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, input.intent, input.isNative),
-		kind: mapToolKind(input.toolName, input.args, input.isNative),
+		title: buildToolTitle(input.toolName, input.args, input.intent),
+		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
@@ -516,7 +479,7 @@ export function buildToolCallStartUpdate(input: {
 	if (content.length > 0) {
 		update.content = content;
 	}
-	const locations = extractToolLocations(input.args, input.cwd, input.toolName, input.isNative);
+	const locations = extractToolLocations(input.args, input.cwd, input.toolName);
 	if (locations.length > 0) {
 		update.locations = locations;
 	}
@@ -608,34 +571,11 @@ function mergeToolUpdateContent(startContent: ToolCallContent[], resultContent: 
 	return merged;
 }
 
-// These built-ins interpret opaque names as local paths, even when they resemble URI schemes.
-const LOCAL_PATH_TOOLS = new Set([
-	"read",
-	"write",
-	"edit",
-	"ast_edit",
-	"ast_grep",
-	"grep",
-	"glob",
-	"find",
-	"lsp",
-	"delete",
-	"move",
-]);
-const HIERARCHICAL_URI = /^[a-z][a-z0-9+.-]*:\/\//i;
-
-function isNonFileUri(subject: string, toolName: string | undefined, isNative = false): boolean {
-	return isNative && toolName && LOCAL_PATH_TOOLS.has(toolName)
-		? HIERARCHICAL_URI.test(subject)
-		: extractUriScheme(subject) !== undefined;
-}
-
 function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-/** Formats the title used in ACP tool-call updates and permission requests. */
-export function buildToolTitle(toolName: string, args: unknown, intent: string | undefined, isNative = false): string {
+function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
@@ -658,7 +598,7 @@ export function buildToolTitle(toolName: string, args: unknown, intent: string |
 	if (subject) {
 		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
-		if (isNonFileUri(subject, toolName, isNative)) return subject;
+		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
 	}
 
@@ -680,13 +620,15 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 	}
 }
 
-function existingFileLocationPath(
-	raw: string | undefined,
-	cwd?: string,
-	toolName?: string,
-	isNative = false,
-): string | undefined {
-	if (!raw || isNonFileUri(raw, toolName, isNative)) return undefined;
+/**
+ * Scheme-qualified subjects (`skill://`, `agent://`, `https://`, …) are not
+ * local files: resolving them against cwd fabricates paths like
+ * `/repo/skill:/react` and makes editors focus nonexistent files.
+ */
+const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+function existingFileLocationPath(raw: string | undefined, cwd?: string): string | undefined {
+	if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
 	const resolved = toAcpLocationPath(raw, cwd);
 	try {
 		return fs.statSync(resolved).isFile() ? resolved : undefined;
@@ -707,33 +649,26 @@ function readLocationBasePath(
 	raw: string | undefined,
 	cwd: string | undefined,
 	toolName: string | undefined,
-	isNative: boolean,
 ): string | undefined {
 	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || isNonFileUri(raw, toolName, isNative)) return undefined;
+	if (!cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
 
 	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
-	return existingFileLocationPath(candidate, cwd, toolName, isNative);
+	return existingFileLocationPath(candidate, cwd);
 }
 
-/** Resolve ACP navigation locations from tool arguments, including read selectors. */
-export function extractToolLocations(
-	args: unknown,
-	cwd?: string,
-	toolName?: string,
-	isNative = false,
-): ToolCallLocation[] {
+function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
 	const pushPath = (raw: string | undefined) => {
-		if (!raw || isNonFileUri(raw, toolName, isNative)) return;
+		if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return;
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) return;
 		seen.add(path);
 		locations.push({ path });
 	};
 
-	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName, isNative));
+	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName));
 	pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
 	pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
 
@@ -741,21 +676,14 @@ export function extractToolLocations(
 }
 
 /** Pull locations from a tool result's details (e.g. EditToolDetails.perFileResults[].path). */
-function extractToolLocationsFromResult(
-	result: unknown,
-	cwd?: string,
-	toolName?: string,
-	isNative = false,
-): ToolCallLocation[] {
+function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCallLocation[] {
 	if (typeof result !== "object" || result === null) return [];
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
-	const direct = extractToolLocations(details, cwd, toolName, isNative);
+	const direct = extractToolLocations(details, cwd);
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
-		toolName,
-		isNative,
 	);
 	if (resolvedFile && !direct.some(location => location.path === resolvedFile)) {
 		direct.push({ path: resolvedFile });
@@ -768,7 +696,7 @@ function extractToolLocationsFromResult(
 	const locations = [...direct];
 	for (const entry of perFile) {
 		const raw = extractStringProperty<PathContainer>(entry, "path");
-		if (!raw || isNonFileUri(raw, toolName, isNative)) continue;
+		if (!raw) continue;
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);

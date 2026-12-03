@@ -22,8 +22,8 @@ export interface ClientBridgeCapabilities {
 
 export interface ClientBridgePermissionToolCall {
 	toolCallId: string;
-	toolName: string;
-	title: string;
+	toolName?: string;
+	title?: string;
 	kind?: string;
 	status?: "pending" | "in_progress" | "completed" | "failed";
 	rawInput?: unknown;
