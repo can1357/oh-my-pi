@@ -28,14 +28,16 @@ interface ProbeReport {
 	portsBeforeAlarm?: number;
 	tabMessages?: Array<{ tabId: number; message: Record<string, unknown> }>;
 	injected?: Array<{ tabId: number; files: string[] }>;
+	filenameHeld?: unknown[];
+	filenameSuggested?: unknown[];
 }
 
-function runProbe(env: { downloads?: boolean; findDownload?: boolean; scenario?: string } = {}): ProbeReport {
+function runProbe(env: { downloads?: boolean; downloadEvents?: boolean; scenario?: string } = {}): ProbeReport {
 	const proc = Bun.spawnSync([process.execPath, PROBE], {
 		env: {
 			...Bun.env,
 			PROBE_DOWNLOADS: env.downloads ? "1" : "0",
-			PROBE_FIND_DOWNLOAD: env.findDownload ? "1" : "0",
+			PROBE_DOWNLOAD_EVENTS: env.downloadEvents ? "1" : "0",
 			PROBE_SCENARIO: env.scenario ?? "",
 		},
 	});
@@ -62,7 +64,7 @@ it("links the native host with its extension id, says hello only once linked, an
 	const { linkRequests, postedBeforeLinked, sent } = runProbe({ downloads: true });
 	expect(linkRequests).toEqual([{ host: "sh.omp.browser", first: { t: "link", extensionId: EXTENSION_ID } }]);
 	expect(postedBeforeLinked).toEqual([{ t: "link", extensionId: EXTENSION_ID }]);
-	expect(sent[0]).toMatchObject({ t: "hello", downloadsProtocol: 1, overlayProtocol: 1, panelProtocol: 1 });
+	expect(sent[0]).toMatchObject({ t: "hello", downloadsProtocol: 2, overlayProtocol: 1, panelProtocol: 1 });
 });
 
 it("survives a browser that never exposed chrome.downloads: still links the relay and forwards tab and debugger events", () => {
@@ -76,12 +78,33 @@ it("survives a browser that never exposed chrome.downloads: still links the rela
 	expect(sent.find(frame => frame.t === "cdpEvent")).toMatchObject({ tabId: 5, method: "Page.loadEventFired" });
 });
 
-it("answers a findDownload RPC without touching the missing downloads API", () => {
-	const { sent, searchCalls } = runProbe({ findDownload: true });
-	// The search-call assertion is the guard's own: the null result alone also holds without it, since
-	// nothing can pair a download id while the API (and its onCreated listener) is absent.
-	expect(searchCalls).toEqual([]);
-	expect(rpcResults(sent)).toEqual([{ t: "rpcResult", id: 1, ok: true, result: null }]);
+it("forwards a driven tab's download with the tab that reported it, and never holds Chrome's filename choice unasked", () => {
+	const { sent, filenameHeld, filenameSuggested } = runProbe({ downloads: true, downloadEvents: true });
+	// No contentSettings API in this browser: the setting is unknown, and nothing throws.
+	expect(rpcResults(sent)).toEqual([
+		{ t: "rpcResult", id: 1, ok: true, result: { origin: "https://example.com", setting: null, changed: false } },
+	]);
+	const downloads = sent.filter(frame => frame.t === "download");
+	expect(downloads).toEqual([
+		{
+			t: "download",
+			tabId: 5,
+			download: expect.objectContaining({ id: 7, state: "in_progress", mime: "application/pdf" }),
+		},
+		{
+			t: "download",
+			download: expect.objectContaining({
+				id: 7,
+				state: "complete",
+				filename: "/tmp/report.pdf",
+				suggestedFilename: "report.pdf",
+				fileSize: 4,
+			}),
+		},
+	]);
+	// The listener returned nothing (JSON shows it as null): Chrome names the file itself at once.
+	expect(filenameHeld).toEqual([null]);
+	expect(filenameSuggested).toEqual([]);
 });
 
 it("forwards panel calls to the relay, answers them by id with the tab's page target, and fails them when the relay unlinks", () => {
@@ -163,14 +186,14 @@ it("forwards panel calls to the relay, answers them by id with the tab's page ta
 it("drops an RPC's answer once the link epoch it came in on ended", () => {
 	const { sent } = runProbe({ scenario: "epoch" });
 	expect(sent.filter(frame => frame.t === "hello")).toHaveLength(2);
-	expect(rpcResults(sent)).toEqual([{ t: "rpcResult", id: 2, ok: true, result: null }]);
+	expect(rpcResults(sent)).toEqual([{ t: "rpcResult", id: 2, ok: true, result: {} }]);
 });
 
 it("reassembles relay lines the host split into chunks", () => {
 	const { sent } = runProbe({ scenario: "chunk" });
 	expect(rpcResults(sent).sort((a, b) => Number(a.id) - Number(b.id))).toEqual([
-		{ t: "rpcResult", id: 1, ok: true, result: null },
-		{ t: "rpcResult", id: 2, ok: true, result: null },
+		{ t: "rpcResult", id: 1, ok: true, result: {} },
+		{ t: "rpcResult", id: 2, ok: true, result: {} },
 	]);
 });
 

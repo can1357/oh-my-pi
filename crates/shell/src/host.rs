@@ -716,16 +716,10 @@ impl crate::bash::Host for PiHost {
 			vfs.filesystem()
 				.note_access(omp_vfs::FileAccess::Execute, None);
 		}
-		let (log, env) = self
+		let log = self
 			.vfs
 			.as_ref()
-			.and_then(|vfs| touch::TouchLog::start(&spec, vfs.filesystem(), &self.touch_active))
-			.unzip();
-		let env = env.flatten();
-		let spec = match &env {
-			Some(env) => SpawnSpec { env, ..spec },
-			None => spec,
-		};
+			.and_then(|vfs| touch::TouchLog::start(spec.env, vfs.filesystem(), &self.touch_active));
 		// Use one baseline when a pipeline mixes syscalls and daemon-reported
 		// writes. The ovnfs CLI can auto-start a daemon that would inherit
 		// seccomp for its lifetime; its worktree mutations come through the touch
