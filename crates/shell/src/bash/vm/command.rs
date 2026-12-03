@@ -5340,8 +5340,8 @@ fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {
 
 /// The environment of a command: exported variables as the vproc sees them
 /// (prefix assignments are in its innermost scope), plus exported
-/// functions as `BASH_FUNC_name%%` and the bash 4.2 `BASH_FUNC_name()`
-/// spelling. Built per external (and nested shell or tool call): only the
+/// functions as `BASH_FUNC_name%%` and `BASH_FUNC_name()` spellings.
+/// Built per external (and nested shell or tool call): only the
 /// exported entries are read and copied.
 fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreError> {
 	let mut pairs: Vec<(BString, BString)> = Vec::new();
@@ -5370,8 +5370,7 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 		value.extend_from_slice(body);
 		let mut prefix = BString::from("BASH_FUNC_");
 		prefix.extend_from_slice(name.as_slice());
-		// Bash 4.3+ imports `BASH_FUNC_name%%`; 4.2 imports `BASH_FUNC_name()`.
-		// Each version ignores the other spelling, so emit both.
+		// Readers differ in which spelling they import, so emit both.
 		for suffix in [b"%%".as_slice(), b"()".as_slice()] {
 			let mut key = prefix.clone();
 			key.extend_from_slice(suffix);

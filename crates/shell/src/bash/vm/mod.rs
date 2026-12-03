@@ -1600,8 +1600,18 @@ impl Shell {
 		} else {
 			init.cwd.clone()
 		};
+		// Both spellings can carry one function; prefer `%%` regardless of order.
+		let modern_funcs: Vec<&[u8]> = init
+			.env
+			.iter()
+			.filter(|(name, _)| name.ends_with(b"%%"))
+			.filter_map(|(name, _)| exported_function_name(name))
+			.collect();
 		for (name, value) in &init.env {
 			if let Some(func) = exported_function_name(name) {
+				if name.ends_with(b"()") && modern_funcs.contains(&func) {
+					continue;
+				}
 				import_function(&mut k, cx.store, func, value);
 			} else if is_ident(name) {
 				let value = if zsh_on_windows && name == "HOME" {
@@ -2827,8 +2837,8 @@ impl Shell {
 	}
 }
 
-/// The function name an exported-function environment entry names: bash 4.3+
-/// spells it `BASH_FUNC_name%%`, bash 4.2 `BASH_FUNC_name()`.
+/// The function name an exported-function environment entry names, spelled
+/// `BASH_FUNC_name%%` or `BASH_FUNC_name()`.
 pub(crate) fn exported_function_name(name: &[u8]) -> Option<&[u8]> {
 	let rest = name.strip_prefix(b"BASH_FUNC_")?;
 	rest
