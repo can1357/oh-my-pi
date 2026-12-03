@@ -374,6 +374,34 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 	expect(tool.executeCalls).toBe(1);
 });
 
+// tools.acpAskAll: allow rules never skip the client's permission prompt.
+it.each([true, false])("tools.acpAskAll=%p under yolo, a user policy, and an allow pattern", async askAll => {
+	const settingsOverrides = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { bash: "allow", delete: "allow" },
+		"bash.patterns": [{ match: "gh *", approval: "allow" }],
+		"tools.acpAskAll": askAll,
+	};
+	const settings = Settings.isolated(settingsOverrides);
+	const bridge = makeBridge(selected("reject_once"));
+	const bashTool = makeFakeTool("bash");
+	bashTool.approval = new BashTool({ ...makeToolSession(bridge), settings }).approval;
+	const deleteTool = makeFakeTool("delete");
+	await gate([wrapWithoutUi(bashTool), deleteTool], bridge, settingsOverrides);
+	const ctx = { settings } as never;
+	for (const [name, input] of [
+		["bash", { command: "gh pr merge 1" }],
+		["delete", { path: "a.txt" }],
+	] as const) {
+		const call = run(name, input, { ctx });
+		if (askAll) await expect(call).rejects.toThrow(/rejected by user/);
+		else await call;
+	}
+	expect(bridge.requests).toHaveLength(askAll ? 2 : 0);
+	expect(bashTool.executeCalls).toBe(askAll ? 0 : 1);
+	expect(deleteTool.executeCalls).toBe(askAll ? 0 : 1);
+});
+
 it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
 	const events: Array<{ type: string; approved?: boolean }> = [];
 	const requestedHeld = Promise.withResolvers<void>();

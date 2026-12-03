@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -9,6 +9,7 @@ import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { type CustomTool, createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -97,5 +98,55 @@ describe("--no-tools", () => {
 	it("rejects explicit extensions, which a --no-tools session would not load", () => {
 		expect(() => parseArgs(["--no-tools", "-e", "./ext.ts"])).toThrow(CliUsageError);
 		expect(() => parseArgs(["--no-tools", "--hook", "./hook.ts"])).toThrow(CliUsageError);
+	});
+
+	it("keeps a named bash and, with tools.acpAskAll, asks the ACP client before running it", async () => {
+		// A locked-down ACP run: explicit yolo and a user allow for bash would skip the client without acpAskAll.
+		const settings = Settings.isolated({
+			"tools.approvalMode": "yolo",
+			"tools.approval": { bash: "allow" },
+			"tools.acpAskAll": true,
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-acp.yml"));
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const options = await buildSessionOptions(
+			parseArgs(["--no-tools", "--tools", "read,bash"]),
+			[],
+			sessionManager,
+			modelRegistry,
+			settings,
+		);
+		await session?.dispose();
+		({ session } = await createAgentSession({
+			...options,
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry,
+			sessionManager,
+			settings,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			skipPythonPreflight: true,
+		}));
+		const bridge: ClientBridge = {
+			capabilities: { requestPermission: true },
+			async requestPermission() {
+				return { outcome: "selected", optionId: "reject_once", kind: "reject_once" };
+			},
+		};
+		const permissionSpy = spyOn(bridge, "requestPermission");
+		session.setClientBridge(bridge);
+
+		expect(session.getEnabledToolNames().toSorted()).toEqual(["bash", "read"]);
+		const bash = session.agent.state.tools.find(tool => tool.name === "bash")!;
+		await expect(
+			bash.execute("call-1", { command: "echo ran" }, undefined, undefined as never, { settings } as never),
+		).rejects.toThrow(/rejected by user/);
+		expect(permissionSpy).toHaveBeenCalledTimes(1);
 	});
 });

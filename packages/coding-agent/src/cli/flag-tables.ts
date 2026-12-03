@@ -111,6 +111,7 @@ const BOOLEAN_FIELDS = {
 	"--no-ui": "noUi",
 	"--auto-approve": "autoApprove",
 	"--yolo": "autoApprove",
+	"--acp-ask-all": "acpAskAll",
 } as const;
 
 type FieldsOf<T extends Record<string, string>, V> = { [K in T[keyof T]]?: V };
