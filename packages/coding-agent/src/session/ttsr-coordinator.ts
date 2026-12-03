@@ -81,7 +81,10 @@ export interface TtsrCoordinatorHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
+	schedulePostPromptTask(
+		task: (signal: AbortSignal) => Promise<void>,
+		options?: { delayMs?: number; onSkip?: () => void },
+	): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
@@ -889,7 +892,8 @@ export class TtsrCoordinator {
 					onError: () => this.#cancelRewind(),
 				});
 			},
-			{ delayMs: 50 },
+			// An abort before the task starts (during its delay) ends the rewind without a rerun too.
+			{ delayMs: 50, onSkip: () => this.#cancelRewind() },
 		);
 		return true;
 	}

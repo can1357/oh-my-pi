@@ -37,7 +37,9 @@ interface CoordinatorHostBundle {
 	appendMessage: Mock<(message: AgentMessage) => void>;
 	replaceMessages: Mock<(messages: AgentMessage[]) => void>;
 	waitForIdle: Mock<() => Promise<void>>;
-	schedulePostPromptTask: Mock<(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }) => void>;
+	schedulePostPromptTask: Mock<
+		(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number; onSkip?: () => void }) => void
+	>;
 }
 
 function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
@@ -51,7 +53,8 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 	});
 	const waitForIdle = vi.fn(async () => undefined);
 	const schedulePostPromptTask = vi.fn(
-		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number }) => undefined,
+		(_task: (signal: AbortSignal) => Promise<void>, _options?: { delayMs?: number; onSkip?: () => void }) =>
+			undefined,
 	);
 	const scheduleAgentContinue = vi.fn(
 		(_options: Parameters<TtsrCoordinatorHost["scheduleAgentContinue"]>[0]) => undefined,
@@ -599,6 +602,11 @@ describe("TTSR interrupt retry", () => {
 		await dropped.task(AbortSignal.abort());
 		expect(dropped.scheduleAgentContinue).not.toHaveBeenCalled();
 		expect(dropped.cancelled()).toBe(1);
+
+		// An abort during the retry task's delay skips the task before it runs.
+		const abortedInDelay = await setup();
+		abortedInDelay.schedulePostPromptTask.mock.calls[0]?.[1]?.onSkip?.();
+		expect(abortedInDelay.cancelled()).toBe(1);
 	});
 
 	it("appends the injection only after the interrupted run settles its aborted tail", async () => {
