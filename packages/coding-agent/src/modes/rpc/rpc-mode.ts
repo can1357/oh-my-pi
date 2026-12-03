@@ -827,7 +827,8 @@ export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
  * subagents through the same path as the Agent Hub / collab `kill` command.
  * Aborting the live turn and releasing the registry ref as an `aborted`
  * tombstone settles the owning `task` call (foreground or background) with an
- * aborted result, and disposing the session cancels its nested children.
+ * aborted result, and disposing the session cancels its nested children and
+ * its own async jobs.
  *
  * Reaches a subagent this session lists as running or pending whose ref is
  * `running`, or `idle` between two turns of a run still being driven, as a
