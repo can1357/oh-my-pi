@@ -207,6 +207,7 @@ import { renderSkillDescriptions } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import {
 	type BuiltSkillPromptMessage,
+	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
 	renderSkillPromptMessage,
@@ -11075,6 +11076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return this.#extensionRunner.createCommandContext();
 		}
 
+		const getSkills = () => this.skills;
 		return {
 			ui: noOpUIContext,
 			mode: "print",
@@ -11142,6 +11144,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.reload();
 			},
 			getSystemPrompt: () => this.systemPrompt,
+			get skills() {
+				return getSkills();
+			},
+			hideSkill: name => this.setSkillHidden(name, true),
+			unhideSkill: name => this.setSkillHidden(name, false),
 			runEphemeralTurn: args => this.runEphemeralTurn(args),
 			// The SDK always builds a runner (which receives the annotations factory); this runner-less
 			// context only exists for directly constructed sessions, which have no `/annotate` wiring.
@@ -12828,6 +12835,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.promptSkills;
 	}
 
+	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
+	get hiddenSkillNames(): ReadonlySet<string> {
+		return this.#tools.hiddenSkillNames;
+	}
+
+	/** Hide (`hidden`) or show skill `name` in the listing, for this session only (`ctx.hideSkill`). */
+	setSkillHidden(name: string, hidden: boolean): Promise<void> {
+		return this.#tools.setSkillHidden(name, hidden);
+	}
+
 	/**
 	 * Load a user-invoked skill and authorize model tags in its arguments. A stale skill (its plugin
 	 * install was replaced or deleted) is read from this session's rediscovered same-named skill.
@@ -14449,7 +14466,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// which the model can still reach a reader.
 			const hasSkillReader = this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)));
 			const renderedSkills = renderSkillDescriptions(
-				hasSkillReader ? this.skills.filter(skill => skill.hide !== true) : [],
+				hasSkillReader ? this.skills.filter(skill => isSkillListed(skill, this.hiddenSkillNames)) : [],
 			);
 			// Hidden-only sessions have no catalog rows, but the notice template
 			// still carries the `skill://<name>` syntax the model needs: hidden

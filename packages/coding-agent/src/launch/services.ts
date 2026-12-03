@@ -25,7 +25,7 @@ import { isUrlPath } from "../internal-urls/url-filesystem";
 import type { ToolSession } from "../tools";
 import { isSharedBrowserUnit } from "../tools/browser/shared-daemon";
 import { resolveToCwd } from "../tools/path-utils";
-import { cfgLaunchEnabled, cfgLaunchPersist } from "../tools/settings";
+import { cfgLaunchEnabled, cfgLaunchOwnerNotifications, cfgLaunchPersist } from "../tools/settings";
 
 /** Unit kind of every named service. */
 const SERVICE_KIND = "proc";
@@ -123,6 +123,16 @@ export function waitForOwnedServiceCompletion(session: ToolSession, signal?: Abo
 
 function serviceOwner(session: ToolSession): string | null | undefined {
 	return session.getSessionId?.() ?? session.getAgentId?.();
+}
+
+/**
+ * Owner recorded on a unit this session starts or adopts: none when the project opts out of
+ * owner notifications (`launch.ownerNotifications: false`), unless an explicit `notify` regex
+ * needs an owner to report to.
+ */
+function openOwner(session: ToolSession, notify?: string): string | undefined {
+	if (notify === undefined && !cfgLaunchOwnerNotifications.get(session.settings)) return undefined;
+	return serviceOwner(session) ?? undefined;
 }
 
 function track(session: ToolSession, unit: UnitSnapshot): void {
@@ -401,7 +411,7 @@ export async function startService(
 			label: params.name,
 			proc,
 			policy,
-			owner: serviceOwner(session) ?? undefined,
+			owner: openOwner(session, params.notify),
 			replace: true,
 			awaitReady: readyInterrupt === undefined,
 			lease: !persist,
@@ -471,7 +481,7 @@ export async function adoptService(
 			adopt: pid,
 			// Held like a started service: on this process's lease, or until stopped.
 			policy: persist ? { hold: "persist" } : { hold: "leases", idleMs: 0, onIdle: "stop" },
-			owner: serviceOwner(session) ?? undefined,
+			owner: openOwner(session),
 			awaitReady: false,
 			lease: !persist,
 		},

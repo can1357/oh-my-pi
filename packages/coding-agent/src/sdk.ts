@@ -2828,6 +2828,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			get skills() {
 				return session?.skills ?? skills;
 			},
+			get hiddenSkillNames() {
+				return session?.hiddenSkillNames;
+			},
 			refreshSkills: () => session.reloadSkills(),
 			skillRediscoveryHost: () => session.skillRediscoveryHost(),
 			rules: allRules,
@@ -4805,6 +4808,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
+				hiddenSkills: session?.hiddenSkillNames,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -5591,6 +5595,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Live, not the spread's copy: a rediscovery after a plugin upgrade replaces the primary's list.
 			get skills() {
 				return toolSession.skills;
+			},
+			get hiddenSkillNames() {
+				return toolSession.hiddenSkillNames;
 			},
 			hasEditTool: true,
 			requireYieldTool: false,

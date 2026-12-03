@@ -68,6 +68,15 @@ export interface Skill {
 	_source?: SourceMeta;
 }
 
+/**
+ * Whether the `<skills>` listing and the skill notices show `skill`: not hidden by its frontmatter or
+ * `skills.manualSkills` (`hide`), nor by name in `hidden` (the session's extension-hidden set).
+ * Hidden skills stay reachable through `skill://<name>` and `/skill:<name>`.
+ */
+export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefined): boolean {
+	return skill.hide !== true && hidden?.has(skill.name) !== true;
+}
+
 export interface SkillWarning {
 	skillPath: string;
 	message: string;

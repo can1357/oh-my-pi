@@ -73,6 +73,7 @@ function isCachedAgent(entry: unknown, filePath: string): entry is CachedAgent {
 		(agent.blocking === undefined || typeof agent.blocking === "boolean") &&
 		(agent.structured === undefined || typeof agent.structured === "boolean") &&
 		(agent.readSummarize === undefined || typeof agent.readSummarize === "boolean") &&
+		(agent.memory === undefined || typeof agent.memory === "boolean") &&
 		(agent.prewalk === undefined || typeof agent.prewalk === "boolean" || typeof agent.prewalk === "string") &&
 		(agent.advisor === undefined || typeof agent.advisor === "boolean" || typeof agent.advisor === "string")
 	);
