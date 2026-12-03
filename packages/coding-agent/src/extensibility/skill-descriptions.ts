@@ -237,7 +237,8 @@ export function sharedSkillDescriptionStore(): SkillDescriptionStore | undefined
  * Store under an SDK session's own `agentDir` when it differs from the process
  * agent dir; the caller closes it with the session. `undefined` under the test
  * runner (same isolation as {@link sharedSkillDescriptionStore}) or when it
- * cannot be opened (logged; the catalog then uses the shared store).
+ * cannot be opened (logged; the caller decides the fallback, e.g. the SDK uses
+ * {@link sharedSkillDescriptionStore}).
  */
 export function openSessionSkillDescriptionStore(agentDir: string): SkillDescriptionStore | undefined {
 	if (isBunTestRuntime()) return undefined;
@@ -296,7 +297,7 @@ function adoptLegacyDatabase(legacyPath: string, dbPath: string): void {
 }
 
 /**
- * SQLite store of routing hints (compressed skill descriptions, MCP namespace hints), keyed by a hash
+ * SQLite store of routing hints (MCP namespace hints), keyed by a hash
  * of the prompt and the content it condenses. A `<key>:v<revision>:<provider/id>` row records that
  * model's unusable answer, so it is not asked again while new models and validation revisions still are.
  */
@@ -424,8 +425,12 @@ export type RoutingHintLock = (job: string) => Promise<() => void>;
 
 /** Store, compressor, deferral and lock shared by every {@link RoutingHintCatalog}. */
 export interface RoutingHintCatalogOptions {
-	/** Defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep placeholders. */
-	store?: SkillDescriptionStore;
+	/**
+	 * Defaults to {@link sharedSkillDescriptionStore}; without one, prompts keep placeholders. A function
+	 * is called once, when the catalog first has a hint to look up, so a catalog that never serves a
+	 * hint opens (and creates) no database.
+	 */
+	store?: SkillDescriptionStore | (() => SkillDescriptionStore | undefined);
 	compress?: SkillDescriptionCompressor;
 	/**
 	 * Hold model work until {@link RoutingHintCatalog.startCompression}: until the owning session's
@@ -443,7 +448,9 @@ export interface RoutingHintCatalogOptions {
  * (`mcp/eval-namespaces.ts`) use it.
  */
 export class RoutingHintCatalog {
-	readonly #store: SkillDescriptionStore | undefined;
+	/** Pending store source; `undefined` once resolved into {@link #store}. */
+	#openStore: (() => SkillDescriptionStore | undefined) | undefined;
+	#store: SkillDescriptionStore | undefined;
 	readonly #compress?: SkillDescriptionCompressor;
 	readonly #lock: RoutingHintLock | undefined;
 	readonly #snapshot = new Map<string, string>();
@@ -451,7 +458,9 @@ export class RoutingHintCatalog {
 	#deferred: Map<string, RoutingHintRequest> | undefined;
 
 	constructor(options: RoutingHintCatalogOptions = {}) {
-		this.#store = options.store ?? sharedSkillDescriptionStore();
+		const store = options.store ?? sharedSkillDescriptionStore;
+		if (typeof store === "function") this.#openStore = store;
+		else this.#store = store;
 		this.#compress = options.compress;
 		this.#lock = options.lock;
 		if (options.deferCompression) this.#deferred = new Map();
@@ -467,7 +476,8 @@ export class RoutingHintCatalog {
 	 * Misses schedule one compression batch (held while compression is deferred).
 	 */
 	hints(requests: readonly RoutingHintRequest[]): string[] {
-		const store = this.#store;
+		if (requests.length === 0) return [];
+		const store = this.#resolveStore();
 		const misses = new Map<string, RoutingHintRequest>();
 		const rendered = requests.map(request => {
 			let hint = this.#snapshot.get(request.key);
@@ -504,6 +514,15 @@ export class RoutingHintCatalog {
 	async waitForPending(): Promise<void> {
 		if (!this.#store) return;
 		await Promise.all(pendingForStore(this.#store));
+	}
+
+	#resolveStore(): SkillDescriptionStore | undefined {
+		const open = this.#openStore;
+		if (open) {
+			this.#openStore = undefined;
+			this.#store = open();
+		}
+		return this.#store;
 	}
 
 	#schedule(store: SkillDescriptionStore, misses: ReadonlyMap<string, RoutingHintRequest>): void {

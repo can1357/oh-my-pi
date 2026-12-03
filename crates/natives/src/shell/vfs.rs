@@ -459,12 +459,9 @@ pub struct ShellFilesystem {
 	/// write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
 	/// target of a redirection, once the command is done with it. Only files
 	/// git would track are reported (in a work tree, not ignored), at most
-	/// 4 MiB each. What a spawned program writes on its own is not, except
-	/// while the environment names a touch channel (`PI_TOUCH_SOCK`: a Unix
-	/// socket, or a named pipe on Windows) with the coding agent's hooks
-	/// preloaded: then what any Python, Node or Bun in its process tree
-	/// changed (`python3`, `uv run`, `bun x.ts`, `npm run`) is reported once
-	/// it exits.
+	/// 4 MiB each. Spawned programs report writes through Linux syscall
+	/// tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+	/// exposed to interpreter hooks and cooperative commands such as ovnfs.
 	#[napi(ts_type = "(error: Error | null, change: ShellFileChange) => void")]
 	pub on_file_change:     Option<ShellFileChangeHandler>,
 	/// Called each time the run's work escalates: first `read` (a file read
