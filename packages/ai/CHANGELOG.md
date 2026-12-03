@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - Replace the MCP concurrency classifier in `CursorExecHandlers` with `mcpEffect(call)`. Return the call’s `ToolEffect`, or `undefined` if the call does not execute anything.
+- OpenAI-compatible requests omit `top_k` unless the route advertises it or `compat.samplingParameters` explicitly includes it.
 
 ### Added
 

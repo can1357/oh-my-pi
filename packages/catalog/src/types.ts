@@ -330,8 +330,17 @@ export type OpenAIReasoningDisableMode =
 
 export type OpenAIStreamMarkupHealingPattern = "kimi" | "dsml" | "qwen" | "thinking";
 
+/** Sampling knobs whose availability can vary independently on a model or API. */
+export const SAMPLING_PARAMETER_NAMES = ["temperature", "top_p", "top_k"] as const;
+
+/** Wire name of a configurable sampling knob. */
+export type SamplingParameterName = (typeof SAMPLING_PARAMETER_NAMES)[number];
+
+/** Sampling knobs in the standard OpenAI API, without compatible-server extensions. */
+export const STANDARD_SAMPLING_PARAMETERS: readonly SamplingParameterName[] = ["temperature", "top_p"];
+
 /**
- * Compatibility settings for openai-completions API.
+ * Compatibility settings for OpenAI-compatible endpoints.
  * Use this to override URL-based auto-detection for custom providers.
  */
 export interface OpenAICompat {
@@ -585,6 +594,8 @@ export interface OpenAICompat {
 	 * model id. Default: true. Issue #5606.
 	 */
 	supportsSamplingParams?: boolean;
+	/** Which sampling knobs the route accepts when sampling is supported. Defaults to temperature and top_p. */
+	samplingParameters?: readonly SamplingParameterName[];
 	/**
 	 * Whether presence/frequency penalties and stop sequences may be sent.
 	 * First-party xAI `/v1/responses` rejects penalty fields for every model.
@@ -1017,6 +1028,7 @@ export interface ResolvedOpenAISharedCompat {
 	reasoningEffortMap: Partial<Record<Effort, string>>;
 	supportsReasoningParams: boolean;
 	supportsSamplingParams: boolean;
+	samplingParameters: readonly SamplingParameterName[];
 	supportsPenaltyAndStopParams: boolean;
 	thinkingFormat: OpenAIReasoningFormat;
 	/** Kimi Code transport selected by live per-model protocol metadata. */
@@ -1115,6 +1127,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsReasoningSummary"
 			| "statefulResponses"
 			| "supportsSamplingParams"
+			| "samplingParameters"
 			| "supportsPenaltyAndStopParams"
 			| "thinkingFormat"
 			| "kimiApiFormat"
@@ -1436,6 +1449,8 @@ export interface GoogleCompat {
 	maxImagePayloadBytes?: number;
 	/** See {@link BedrockCompat.supportsSamplingParams}. */
 	supportsSamplingParams?: boolean;
+	/** Sampling knobs reported by discovery, when known. */
+	samplingParameters?: readonly SamplingParameterName[];
 }
 
 /** Fully-resolved google-API compat view, materialized once by `buildModel`. */
@@ -1445,6 +1460,7 @@ export type ResolvedGoogleCompat = Required<
 		| "streamFirstEventTimeoutMs"
 		| "streamIdleTimeoutMs"
 		| "supportsSamplingParams"
+		| "samplingParameters"
 		| "base64SkipThoughtSignature"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
@@ -1453,6 +1469,7 @@ export type ResolvedGoogleCompat = Required<
 	streamFirstEventTimeoutMs?: number;
 	streamIdleTimeoutMs?: number;
 	supportsSamplingParams?: boolean;
+	samplingParameters?: readonly SamplingParameterName[];
 	base64SkipThoughtSignature?: boolean;
 	maxImageDimension?: number;
 	maxImagePayloadBytes?: number;
@@ -1462,9 +1479,12 @@ export type ResolvedGoogleCompat = Required<
 export interface OllamaCompat {
 	/** Omit assistant thinking when the deployment rejects it in history. */
 	stripThinkingHistory?: boolean;
+	/** See {@link BedrockCompat.supportsSamplingParams}. */
+	supportsSamplingParams?: boolean;
 }
 
-export type ResolvedOllamaCompat = Required<OllamaCompat>;
+export type ResolvedOllamaCompat = Required<Pick<OllamaCompat, "stripThinkingHistory">> &
+	Pick<OllamaCompat, "supportsSamplingParams">;
 
 /** Sparse, user-authored compat overrides for a given API (models.json / config vocabulary). */
 export type CompatConfigOf<TApi extends Api> = TApi extends

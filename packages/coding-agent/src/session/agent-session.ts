@@ -544,7 +544,14 @@ import {
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
-import type { BranchSummaryEntry, NewSessionOptions, PersistedSessionInit, SessionEntry } from "./session-entries";
+import type {
+	BranchSummaryEntry,
+	NewSessionOptions,
+	PersistedSessionInit,
+	SamplingOverrides,
+	SamplingParameter,
+	SessionEntry,
+} from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
@@ -1127,6 +1134,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settings: Settings;
+	#samplingOverrides: SamplingOverrides | undefined;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
 	readonly restrictToolNames: boolean;
 	/** Restricted session that admits its bound extensions' tools; revived restricted subagents inherit it. */
@@ -2497,6 +2505,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.settings = config.settings;
+		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.#mcpNamespaces = config.mcpNamespaces;
@@ -3734,9 +3743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		cfgFollowUpMode.listen(this, mode => this.agent.setFollowUpMode(mode));
 		cfgInterruptMode.listen(this, mode => this.agent.setInterruptMode(mode));
 		cfgSampling.listen(this, sampling => {
-			this.agent.temperature = sampling.temperature;
-			this.agent.topP = sampling.topP;
-			this.agent.topK = sampling.topK;
+			this.#applySamplingOverrides(sampling);
 			this.agent.minP = sampling.minP;
 			this.agent.presencePenalty = sampling.presencePenalty;
 			this.agent.repetitionPenalty = sampling.repetitionPenalty;
@@ -8206,6 +8213,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.removeEventListener("abort", onAbort);
 			this.#usagePreflightAbortControllers.delete(controller);
 		}
+	}
+
+	/** Set or clear one session's sampling override without changing global settings. */
+	async setSamplingOverride(parameter: SamplingParameter, value: number | undefined): Promise<void> {
+		if (this.#samplingOverrides?.[parameter] === value) return;
+		const sampling = { ...this.#samplingOverrides };
+		if (value === undefined) delete sampling[parameter];
+		else sampling[parameter] = value;
+		const manager = this.sessionManager;
+		manager.appendSamplingChange(sampling);
+		this.#samplingOverrides = sampling;
+		this.#applySamplingOverrides();
+		await manager.ensureOnDisk();
+	}
+
+	#restoreSamplingOverrides(): void {
+		const sampling = this.sessionManager.getSamplingOverrides();
+		if (sampling === this.#samplingOverrides) return;
+		this.#samplingOverrides = sampling;
+		this.#applySamplingOverrides();
+	}
+
+	#applySamplingOverrides(defaults = cfgSampling.get(this.settings)): void {
+		this.agent.temperature = this.#samplingOverrides?.temperature ?? defaults.temperature;
+		this.agent.topP = this.#samplingOverrides?.topP ?? defaults.topP;
+		this.agent.topK = this.#samplingOverrides?.topK ?? defaults.topK;
 	}
 
 	/** Effective thinking level applied to the agent (the resolved level when `auto`). */
@@ -13583,6 +13616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -15653,6 +15687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
+			this.#restoreSamplingOverrides();
 
 			if (switchingToDifferentSession) {
 				await this.#memory.resetContextForNewTranscript();
@@ -15715,6 +15750,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
+			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
 			this.#memory.rekeyForCurrentSessionId();
@@ -15946,6 +15982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							this.sessionManager.getHeader() ?? undefined,
 						),
 					});
+					this.#restoreSamplingOverrides();
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
 				} else {
 					const previousSessionId = this.sessionManager.getSessionId();

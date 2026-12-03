@@ -20,6 +20,7 @@ import {
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
+import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
@@ -753,11 +754,8 @@ type SamplingOptions = Pick<
 >;
 
 /**
- * Drop explicit sampling parameters before any provider builds its payload
- * when the model's resolved `compat.supportsSamplingParams` is `false`. The
- * catalog's class rules assign that per model lineage on every compat record,
- * and an explicit compat override still wins, so this one check covers every
- * provider.
+ * Strip unsupported sampling options before dispatching to an adapter or gateway.
+ * The model can reject all sampling overrides, or its route can allow only particular knobs.
  */
 function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api>, options: T): T {
 	if (
@@ -772,15 +770,30 @@ function withSupportedSamplingParams<T extends SamplingOptions>(model: Model<Api
 		return options;
 	}
 	const compat = model.compat;
-	if (!compat || !("supportsSamplingParams" in compat) || compat.supportsSamplingParams !== false) return options;
+	if (!compat) return options;
+	if ("supportsSamplingParams" in compat && compat.supportsSamplingParams === false) {
+		const supported = { ...options };
+		delete supported.temperature;
+		delete supported.topP;
+		delete supported.topK;
+		delete supported.minP;
+		delete supported.presencePenalty;
+		delete supported.repetitionPenalty;
+		delete supported.frequencyPenalty;
+		return supported;
+	}
+
+	if (options.temperature === undefined && options.topP === undefined && options.topK === undefined) return options;
+	const allowed = resolveSamplingParameters(model);
+	if (!allowed) return options;
+	const dropTemperature = options.temperature !== undefined && !allowed.includes("temperature");
+	const dropTopP = options.topP !== undefined && !allowed.includes("top_p");
+	const dropTopK = options.topK !== undefined && !allowed.includes("top_k");
+	if (!dropTemperature && !dropTopP && !dropTopK) return options;
 	const supported = { ...options };
-	delete supported.temperature;
-	delete supported.topP;
-	delete supported.topK;
-	delete supported.minP;
-	delete supported.presencePenalty;
-	delete supported.repetitionPenalty;
-	delete supported.frequencyPenalty;
+	if (dropTemperature) delete supported.temperature;
+	if (dropTopP) delete supported.topP;
+	if (dropTopK) delete supported.topK;
 	return supported;
 }
 
