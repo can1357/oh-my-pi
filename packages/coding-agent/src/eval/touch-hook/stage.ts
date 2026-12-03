@@ -8,12 +8,11 @@
  * `_omp_preload.cjs`, which installs `_omp_touch.cjs` (wrapped `node:fs` and `Bun` writes). Hosts:
  *
  * - The embedded shell: `executeBash` gives runs whose filesystem reports file changes the hook's
- *   environment and a touch channel of its own, so any Python, Node or Bun in its process tree
- *   (`python3`, `uv run`, `bun x.ts`, `npm run`) reports to it, and the run's `onFileChange` gets
- *   the changes once the program exits.
- * - The Python eval kernel runs with the hook, and the JS eval worker loads `_omp_touch.cjs` itself;
- *   each cell has its own touch channel (`PI_TOUCH_SOCK`: a Unix socket, or a named pipe on Windows),
- *   and the programs a cell starts inherit both.
+ *   environment and the run's touch route, so any Python, Node or Bun in its process tree
+ *   (`python3`, `uv run`, `bun x.ts`, `npm run`) can report changes to the run's `onFileChange`.
+ * - The Python eval kernel runs with the hook, and the JS eval worker loads `_omp_touch.cjs` itself.
+ *   Each cell has its own route ID (`PI_TOUCH_ID`); the programs a cell starts inherit it and the
+ *   shared daemon endpoint (`PI_TOUCH_SOCK`).
  *
  * The files live under the agent's cache directory, not the OS temp directory: a long-lived program
  * keeps the preload path in its environment, and a temp sweeper must not delete it underneath.
