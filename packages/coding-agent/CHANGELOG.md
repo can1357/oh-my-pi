@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Fixed the edit tool sending the model back to a plain re-read when an edit anchored lines a read never displayed; it now asks for the exact range (`:raw` when a line was cut). A malformed op header at the top of a section (`PUT 184*=192:`) is now reported as one, with the valid op shapes, instead of as a body row with no hunk header
 - Fixed todo "Task not found" errors to explain tasks are named by exact text and list open task labels ([#20822](https://github.com/can1357/oh-my-pi/issues/20822))
 - Fixed omp crashing on startup on Windows when a junction-linked plugin is refused (e.g. inside Tern or over SSH); the plugin is now skipped with a warning ([#14315](https://github.com/can1357/oh-my-pi/issues/14315))
 - Fixed Cursor sessions growing by megabytes per turn: server records are stored once in the session blob store ([#15816](https://github.com/can1357/oh-my-pi/issues/15816))

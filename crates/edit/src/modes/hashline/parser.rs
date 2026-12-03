@@ -375,7 +375,7 @@ impl Executor {
 				return fail_at(line_num, message);
 			}
 			if is_header_shaped(text) {
-				return fail_at(line_num, &messages::malformed_header_row_message(text));
+				return fail_at(line_num, &messages::malformed_header_row_message(text, true));
 			}
 			let minus = text.trim_start().starts_with('-');
 			if !minus {
@@ -413,11 +413,14 @@ impl Executor {
 			self.warn_once(SNAPSHOT_ROWS_AUTO_PUT_WARNING);
 			return Ok(());
 		}
+		if is_header_shaped(text) {
+			return fail_at(line_num, &messages::malformed_header_row_message(text, false));
+		}
 		fail_at(
 			line_num,
 			&format!(
-				"payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT \
-				 <N:`/`PUT >N:` above the body. Got {}.",
+				"payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, `CUT N.=M`, \
+				 or `PUT <N:`/`PUT >N:` above the body. Got {}.",
 				messages::json_quote(text)
 			),
 		)
