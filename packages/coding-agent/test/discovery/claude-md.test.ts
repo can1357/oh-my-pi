@@ -20,6 +20,24 @@ describe("standalone CLAUDE.md discovery", () => {
 		["home", "ws/svc", "ws/svc/src", ["ws/svc", "ws"], ["ws/svc"]],
 		// Skips CLAUDE.md inside a hidden owner directory.
 		["home", "home/repo", "home/repo/.hidden/svc", ["home/repo/.hidden", "home/repo"], ["home/repo"]],
+		// Loads CLAUDE.md at a repository root whose name starts with a dot.
+		[
+			"home",
+			"home/.dotfiles",
+			"home/.dotfiles/nvim",
+			["home/.dotfiles/nvim", "home/.dotfiles"],
+			["home/.dotfiles/nvim", "home/.dotfiles"],
+		],
+		// Without a repository root, loads CLAUDE.md in a dot-named cwd but not in a dot-named ancestor.
+		["home", null, "home/.cfg/.hidden", ["home/.cfg/.hidden", "home/.cfg", "home"], ["home/.cfg/.hidden", "home"]],
+		// Still skips another tool's home config directory above a repository nested in it.
+		[
+			"home",
+			"home/.claude/skills/repo",
+			"home/.claude/skills/repo",
+			["home/.claude/skills/repo", "home/.claude"],
+			["home/.claude/skills/repo"],
+		],
 		// Loads the repository-root CLAUDE.md when the repository root is home.
 		["home", "home", "home/project", ["home"], ["home"]],
 	])("home=%p repoRoot=%p cwd=%p", async (home, repoRoot, cwd, dirs, expected) => {
