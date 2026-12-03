@@ -2074,12 +2074,15 @@ describe("ModelRegistry runtime discovery", () => {
 			defaultLevel: Effort.High,
 			effortMap: { minimal: "high", medium: "high", xhigh: "max" },
 			requiresEffort: true,
+			// The listing advertises the ladder, not which request fields the untyped gateway honors.
+			dialectUnverified: true,
 		});
 		expect(optional?.thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High],
 			defaultLevel: Effort.Low,
 			requiresEffort: false,
+			dialectUnverified: true,
 		});
 		expect(registry.find("gw", "acme-locked-thinking")?.thinking?.requiresEffort).toBe(true);
 		expect(registry.find("gw", "acme-unlocked-thinking")?.thinking?.requiresEffort).toBe(false);

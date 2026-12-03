@@ -36,6 +36,7 @@ import {
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
 	clampCodexContextWindow,
 	clampsContextOverride,
@@ -177,6 +178,8 @@ import {
 	type ProviderValidationModel,
 	validateProviderConfiguration,
 } from "./models-config";
+import { probeEndpointType } from "./endpoint-type-probe";
+import { endpointTypeProbeBaseUrl, resolveProviderApi, resolveProviderEndpointType } from "./provider-endpoint-type";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
 import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
@@ -557,6 +560,15 @@ function selectProviderModels<T extends { provider: string }>(models: T[], provi
  * `!command` helpers. Pass `refreshCommandCredentials` only for explicit user
  * refresh (`omp models refresh`, TUI F5).
  */
+/** A provider whose endpoint type may be fingerprinted (see {@link endpointTypeProbeBaseUrl}). */
+interface EndpointProbeTarget {
+	baseUrl: string;
+	/** Raw configured headers (`!command` values intact), resolved per probe like discovery's. */
+	headers: Record<string, string> | undefined;
+	/** The provider config {@link resolveProviderEndpointType} reads. */
+	config: { type?: string; discovery?: { type: string } };
+}
+
 export interface ModelRegistryRefreshOptions {
 	refreshCommandCredentials?: boolean;
 	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
@@ -613,6 +625,14 @@ export class ModelRegistry {
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
+	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
+	/** Runtime-registered providers likewise; they survive static reloads. */
+	#runtimeEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
+	/** Cached detections of probe targets: the last fallback of {@link resolveProviderEndpointType}. */
+	#detectedEndpointTypes: Map<string, string> = new Map();
+	/** The in-flight probe pass, shared by overlapping refreshes; resolves whether a type changed. */
+	#endpointProbePass: Promise<boolean> | undefined;
 	/**
 	 * Local providers registered without a models.yml entry (ollama, llama.cpp,
 	 * lm-studio, apple). Their models sort after every other provider's, so a
@@ -751,7 +771,7 @@ export class ModelRegistry {
 		let learned = models;
 		for (let index = 0; index < models.length; index++) {
 			const model = models[index];
-			if (!model.thinking?.unverified) continue;
+			if (!model.thinking?.unverified && !model.thinking?.dialectUnverified) continue;
 			const projected = withThinkingCapability(model, this.#cacheDbPath);
 			if (projected === model) continue;
 			if (learned === models) learned = models.slice();
@@ -1200,7 +1220,97 @@ export class ModelRegistry {
 		this.#reloadStaticModelsForRefresh(options);
 		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
 		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
+		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(strategy);
+		// New detections re-type static overlays; discovered rows re-type at projection.
+		if (probes && (await probes)) this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
+	}
+
+	/** Fingerprint every probe target without a fresh cached detection. */
+	#probeEndpointTypes(): Promise<boolean> {
+		this.#endpointProbePass ??= this.#runEndpointProbes().finally(() => {
+			this.#endpointProbePass = undefined;
+		});
+		return this.#endpointProbePass;
+	}
+
+	async #runEndpointProbes(): Promise<boolean> {
+		const pending: Promise<boolean>[] = [];
+		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
+			for (const [provider, target] of targets) {
+				if (this.#isProviderDisabled(provider)) continue;
+				if (readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)) continue;
+				pending.push(this.#probeEndpointType(provider, target));
+			}
+		}
+		if (pending.length === 0) return false;
+		return (await Promise.all(pending)).includes(true);
+	}
+
+	/** Probe one target with discovery's request auth and cache the outcome; resolves whether its type changed. */
+	async #probeEndpointType(provider: string, target: EndpointProbeTarget): Promise<boolean> {
+		try {
+			const headers: Record<string, string> = { ...(await resolveConfigHeaders(target.headers)) };
+			const apiKey = await this.getApiKeyForProvider(provider);
+			if (isDiscoveryBearerApiKey(apiKey)) headers.Authorization = `Bearer ${apiKey}`;
+			const detection = await probeEndpointType(this.#fetch, target.baseUrl, headers);
+			if (!detection) return false;
+			writeEndpointTypeDetection(provider, target.baseUrl, detection, this.#cacheDbPath);
+			if (detection.type === undefined) return false;
+			logger.debug("detected provider endpoint type", {
+				provider,
+				type: detection.type,
+				evidence: detection.evidence,
+			});
+			return this.#detectedEndpointTypes.get(provider) !== detection.type;
+		} catch (error) {
+			logger.debug("provider endpoint type probe failed", { provider, error: String(error) });
+			return false;
+		}
+	}
+
+	/**
+	 * Read every probe target's cached detection, then re-type the overlays of
+	 * those providers; static reloads call this so a mirror learns detections too.
+	 */
+	#loadDetectedEndpointTypes(): void {
+		this.#detectedEndpointTypes.clear();
+		for (const targets of [this.#configEndpointProbes, this.#runtimeEndpointProbes]) {
+			for (const [provider, target] of targets) {
+				const type = readEndpointTypeDetection(provider, target.baseUrl, this.#cacheDbPath)?.type;
+				if (type !== undefined) this.#detectedEndpointTypes.set(provider, type);
+			}
+		}
+		this.#customModelOverlays = this.#withDetectedEndpointTypes(
+			this.#customModelOverlays,
+			this.#configEndpointProbes,
+		);
+		this.#runtimeModelOverlays = this.#withDetectedEndpointTypes(
+			this.#runtimeModelOverlays,
+			this.#runtimeEndpointProbes,
+		);
+	}
+
+	#withDetectedEndpointTypes(
+		overlays: CustomModelOverlay[],
+		targets: ReadonlyMap<string, EndpointProbeTarget>,
+	): CustomModelOverlay[] {
+		if (targets.size === 0) return overlays;
+		let typed = overlays;
+		for (let index = 0; index < overlays.length; index++) {
+			const overlay = overlays[index];
+			const target = targets.get(overlay.provider);
+			if (!target) continue;
+			const providerType = resolveProviderEndpointType(
+				overlay.provider,
+				target.config,
+				this.#detectedEndpointTypes.get(overlay.provider),
+			);
+			if (overlay.providerType === providerType) continue;
+			if (typed === overlays) typed = overlays.slice();
+			typed[index] = { ...overlay, providerType };
+		}
+		return typed;
 	}
 
 	/**
@@ -1865,6 +1975,7 @@ export class ModelRegistry {
 		this.#cachedDiscoverableModels = logger.time("modelRegistry:loadDiscoverableModels", () =>
 			this.#applyHardcodedModelPolicies(this.#loadCachedDiscoverableModels()),
 		);
+		this.#loadDetectedEndpointTypes();
 		this.#lastStaticLoadMtime = this.#modelsConfigFile.getMtimeMs();
 		this.#syncLiteLLMUsage();
 	}
@@ -2376,6 +2487,7 @@ export class ModelRegistry {
 							...existingModel,
 							id: customModel.id,
 							provider: customModel.provider,
+							providerType: customModel.providerType ?? existingModel.providerType,
 							api: customModel.api,
 							baseUrl: customModel.baseUrl,
 						},
@@ -2859,6 +2971,7 @@ export class ModelRegistry {
 	}
 
 	#loadCustomModels(): CustomModelsResult {
+		this.#configEndpointProbes = new Map();
 		// Gateway mode: serve bundled + broker-discovered catalog metadata only.
 		// Local models.yml provider overrides (baseUrl/apiKey/headers/transport),
 		// custom models, custom discovery, and config API keys are all client-side
@@ -2928,14 +3041,15 @@ export class ModelRegistry {
 			}
 			// Scope: effective APIs of models inheriting the provider URL; a
 			// provider-level api covers the override-only case; none is wide.
+			const providerApi = resolveProviderApi(providerConfig);
 			const baseUrlApis = new Set<Api>();
 			for (const modelDef of providerConfig.models ?? []) {
 				if (modelDef.baseUrl) continue;
-				const modelApi = modelDef.api ?? providerConfig.api;
+				const modelApi = modelDef.api ?? providerApi;
 				if (modelApi) baseUrlApis.add(modelApi);
 			}
-			if (providerConfig.api && (providerConfig.models?.length ?? 0) === 0) {
-				baseUrlApis.add(providerConfig.api);
+			if (providerApi && (providerConfig.models?.length ?? 0) === 0) {
+				baseUrlApis.add(providerApi);
 			}
 			const baseUrlScope = baseUrlApis.size > 0 ? [...baseUrlApis] : undefined;
 			// Always set overrides when baseUrl/headers/apiKey/authHeader/compat/disableStrictTools/guardrail*/transport are present
@@ -2979,19 +3093,32 @@ export class ModelRegistry {
 				keylessProviders.add(providerName);
 			}
 
-			if (providerConfig.discovery && (providerConfig.api || providerConfig.discovery.type === "proxy")) {
+			const probeBaseUrl =
+				providerConfig.models?.length || providerConfig.discovery
+					? endpointTypeProbeBaseUrl(providerName, providerConfig)
+					: undefined;
+			if (probeBaseUrl) {
+				this.#configEndpointProbes.set(providerName, {
+					baseUrl: probeBaseUrl,
+					headers: providerConfig.headers,
+					config: providerConfig,
+				});
+			}
+
+			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
 					// Proxy discovery derives per-model api from /v1/models's
 					// supported_endpoint_types; the provider-level api is only a
 					// fallback for entries that don't advertise one.
-					api: (providerConfig.api ?? "openai-completions") as Api,
+					api: providerApi ?? "openai-completions",
 					baseUrl: providerConfig.baseUrl,
 					headers: providerConfig.headers,
 					compat: mergeCompat(providerConfig.compat, disableStrictCompat),
 					remoteCompaction: providerConfig.remoteCompaction,
 					discovery: providerConfig.discovery,
+					type: providerConfig.type,
 					optional: false,
 				});
 			}
@@ -4124,14 +4251,28 @@ export class ModelRegistry {
 	// Reapply backend policy after cache/config merges so discovery roots do not
 	// overwrite the URLs required by each transport.
 	#applyDiscoveryPolicies(models: Model<Api>[]): Model<Api>[] {
-		const providers = new Map(this.#discoverableProviders.map(config => [config.provider, config.discovery.type]));
+		const providers = new Map<string, { providerType: string; llamaCpp: boolean }>();
+		for (const config of this.#discoverableProviders) {
+			const providerType = resolveProviderEndpointType(
+				config.provider,
+				config,
+				this.#detectedEndpointTypes.get(config.provider),
+			);
+			if (providerType === undefined) continue;
+			providers.set(config.provider, { providerType, llamaCpp: config.discovery.type === "llama.cpp" });
+		}
+		// Detected types also re-type rows fetched or cached before the detection (e.g. `fetchDynamicModels`).
+		for (const [provider, providerType] of this.#detectedEndpointTypes) {
+			if (!providers.has(provider)) providers.set(provider, { providerType, llamaCpp: false });
+		}
+		if (providers.size === 0) return models;
 		return models.map(model => {
-			const providerType = providers.get(model.provider);
-			if ((providerType === "litellm" || providerType === "openrouter") && model.providerType !== providerType) {
-				return buildDiscoveredModel(toModelSpec(model), providerType);
-			}
-			if (providerType !== "llama.cpp") return model;
-			return buildLlamaCppModel(toModelSpec(model));
+			const policy = providers.get(model.provider);
+			if (!policy) return model;
+			// llama.cpp discovery also owns its request URL shape, so it rebuilds every time.
+			if (policy.llamaCpp) return buildLlamaCppModel(toModelSpec(model));
+			if (model.providerType === policy.providerType) return model;
+			return buildDiscoveredModel(toModelSpec(model), policy.providerType);
 		});
 	}
 
@@ -4526,7 +4667,7 @@ export class ModelRegistry {
 				const model = buildCustomModelOverlay(
 					providerName,
 					providerConfig.baseUrl!,
-					providerConfig.api as Api | undefined,
+					resolveProviderApi(providerConfig),
 					providerConfig.headers,
 					providerConfig.apiKey,
 					providerConfig.authHeader,
@@ -4534,6 +4675,7 @@ export class ModelRegistry {
 					(providerConfig.auth as ProviderAuthMode | undefined) ?? undefined,
 					providerConfig.remoteCompaction,
 					modelDef as CustomModelDefinitionLike,
+					resolveProviderEndpointType(providerName, providerConfig),
 				);
 				if (!model) continue;
 				models.push(model);
@@ -5336,6 +5478,8 @@ export class ModelRegistry {
 		this.#independentRuntimeRoutes.delete(providerName);
 		this.#runtimeCommandConfigsByProvider.delete(providerName);
 		this.#runtimeModelOverlays = this.#runtimeModelOverlays.filter(overlay => overlay.provider !== providerName);
+		this.#runtimeEndpointProbes.delete(providerName);
+		if (!this.#configEndpointProbes.has(providerName)) this.#detectedEndpointTypes.delete(providerName);
 		this.#runtimeModelManagers.delete(providerName);
 		this.#runtimeModelModifiers.delete(providerName);
 		this.#lastModelModifierWarnings.delete(providerName);
@@ -5482,6 +5626,7 @@ export class ModelRegistry {
 				headers: config.headers,
 				apiKey: config.apiKey,
 				api: config.api,
+				type: config.type,
 				oauthConfigured: Boolean(config.oauth),
 				models: (config.models ?? []) as ProviderValidationModel[],
 			},
@@ -5555,6 +5700,15 @@ export class ModelRegistry {
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
 		}
 		this.#recordRuntimeCommandConfigs(providerName, config);
+		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);
+		if (probeBaseUrl) {
+			this.#runtimeEndpointProbes.set(providerName, { baseUrl: probeBaseUrl, headers: config.headers, config });
+			const detected = readEndpointTypeDetection(providerName, probeBaseUrl, this.#cacheDbPath)?.type;
+			if (detected === undefined) this.#detectedEndpointTypes.delete(providerName);
+			else this.#detectedEndpointTypes.set(providerName, detected);
+		} else if (this.#runtimeEndpointProbes.delete(providerName) && !this.#configEndpointProbes.has(providerName)) {
+			this.#detectedEndpointTypes.delete(providerName);
+		}
 		let { baseUrl, transport } = config;
 		const independent = this.#independentRuntimeRoutes.get(providerName);
 		if (config.models?.length) {
@@ -5597,7 +5751,7 @@ export class ModelRegistry {
 				const overlay = buildCustomModelOverlay(
 					providerName,
 					config.baseUrl!,
-					config.api,
+					resolveProviderApi(config),
 					config.headers,
 					config.apiKey,
 					config.authHeader,
@@ -5605,6 +5759,7 @@ export class ModelRegistry {
 					undefined,
 					config.remoteCompaction,
 					modelDef as CustomModelDefinitionLike,
+					resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
 				);
 				if (!overlay) {
 					throw new Error(`Provider ${providerName}, model ${modelDef.id}: no "api" specified.`);
@@ -5670,7 +5825,7 @@ export class ModelRegistry {
 		if (config.fetchDynamicModels) {
 			const fetcher = config.fetchDynamicModels;
 			const providerBaseUrl = config.baseUrl ?? "";
-			const providerApi = config.api;
+			const providerApi = resolveProviderApi(config);
 			const providerCompat = config.compat;
 			const managerOptions: ModelManagerOptions<Api> = {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
@@ -5704,6 +5859,7 @@ export class ModelRegistry {
 							undefined,
 							config.remoteCompaction,
 							modelDef as CustomModelDefinitionLike,
+							resolveProviderEndpointType(providerName, config, this.#detectedEndpointTypes.get(providerName)),
 						);
 						if (!overlay) continue;
 						// Static registrations fail validation on this mismatch; a live row is dropped instead.
@@ -5980,6 +6136,8 @@ export interface ProviderConfigInput {
 	baseUrl?: string;
 	apiKey?: string;
 	api?: Api;
+	/** Serving engine or gateway whose catalog rules this provider's models resolve; `api` defaults to `openai-completions`. */
+	type?: string;
 	streamSimple?: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
