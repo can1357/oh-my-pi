@@ -2005,6 +2005,20 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 			});
 
+			it("still runs the tool guard on a call an extension approved, but not on one the user approved", async () => {
+				const { seen, runner, executed, run } = await setup();
+				const guard = vi.spyOn(runner, "runToolGuard").mockResolvedValue("refused by the tool guard");
+				seen.inHandler = "once";
+				await expect(run("call-ext-approved")).rejects.toThrow("refused by the tool guard");
+				expect(guard).toHaveBeenCalledTimes(1);
+				expect(executed).not.toHaveBeenCalled();
+
+				seen.inHandler = undefined;
+				await run("call-user-approved");
+				expect(guard).toHaveBeenCalledTimes(1);
+				expect(executed).toHaveBeenCalledTimes(1);
+			});
+
 			it("an extension's deny fails the call as denied by the extension, and the journal says who answered", async () => {
 				const { seen, executed, run } = await setup();
 				seen.inHandler = "deny";

@@ -521,6 +521,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		// Only the user's own answer in a prompt shows the call was asked for; an extension's answer does not.
+		let userApproved = false;
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
@@ -595,6 +597,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						`  3. Use an interactive UI to approve the tool call`,
 				);
 			}
+			userApproved = outcome.by !== "extension";
 
 			const { answer, by } = outcome;
 			if (answer === "deny") {
@@ -614,11 +617,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		// 3. The tool guard screens calls the approval gate let through on its own. A call the user just
-		// approved in a prompt (here, or in this call's ACP permission dialog for the input that runs) was asked
-		// for and skips it; a tool command run inside `bash` passes its own approval above, so only its own
-		// prompt counts.
-		if (!approvalCheck.required && !(acpBypass && context?.acpPrompted === true)) {
+		// 3. The tool guard screens calls the user did not approve themselves. A call the user just approved in
+		// a prompt (here, or in this call's ACP permission dialog for the input that runs) was asked for and skips
+		// it; one an extension's approval handler answered is still judged. A tool command run inside `bash`
+		// passes its own approval above, so only its own prompt counts.
+		if (!userApproved && !(acpBypass && context?.acpPrompted === true)) {
 			let refusal: string | undefined;
 			try {
 				// The calls of one message start together: the guard judges this one only once the earlier calls

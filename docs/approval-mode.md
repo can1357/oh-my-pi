@@ -137,7 +137,7 @@ Tool approval does not authorize the underlying real-world action. On-screen tex
 
 ## Tool guard
 
-`tools.guard.enabled` (off by default) adds a judge-backed check after approval allows a call. It is meant for `yolo` and headless subagents, where otherwise only critical bash patterns and `bash.patterns` stop anything. A call the user just approved in a prompt skips it. A tool command run inside `bash` is checked on its own, like a direct call, and skips it only when its own prompt was approved.
+`tools.guard.enabled` (off by default) adds a judge-backed check after approval allows a call. It is meant for `yolo` and headless subagents, where otherwise only critical bash patterns and `bash.patterns` stop anything. A call the user just approved in a prompt skips it; one an extension's approval handler answered is still judged. A tool command run inside `bash` is checked on its own, like a direct call, and skips it only when its own prompt was approved.
 
 The guard asks the `judge` role (see [models](./models.md)) only about calls that can do harm. These never reach the judge:
 
