@@ -124,7 +124,7 @@ import { fileToUri, uriToFile } from "./uri";
 import { runWorkspaceDiagnostics } from "./workspace-diagnostics";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
-import { cfgLspRequestTimeout, cfgOperatorLspWorkspaceDiagnostics } from "./settings";
+import { cfgLspRequestTimeout, cfgOperatorLspSources, cfgOperatorLspWorkspaceDiagnostics } from "./settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
@@ -437,7 +437,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			throw new ToolAbortError();
 		};
 
-		const config = getConfig(this.session.cwd);
+		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
+		const config = getConfig(this.session.cwd, sourcePolicy);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -1431,7 +1432,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// otherwise `getConfig` returns the first observation for the rest of
 			// the process lifetime (#3546).
 			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd);
+			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
 			reconcileIdleChecker();
 			const servers = getLspServers(refreshedConfig);
 			// Identity-aware client keys make a changed server resolve to a fresh

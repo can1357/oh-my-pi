@@ -381,7 +381,7 @@ export class InputController {
 	 * the dialog is open.
 	 */
 	#confirmTurnStop(confirmed: boolean, stop: () => void): void {
-		if (confirmed || !cfgConfirmInterrupt.get(settings)) {
+		if (confirmed || !cfgConfirmInterrupt.get(this.ctx.settings)) {
 			stop();
 			return;
 		}
@@ -2087,7 +2087,7 @@ export class InputController {
 	 * clear-then-exit ladder.
 	 */
 	#gateClear(now: number): boolean {
-		const mode = cfgConfirmClear.get(settings);
+		const mode = cfgConfirmClear.get(this.ctx.settings);
 		if (mode === "off") return false;
 		const composer = this.ctx.composer;
 		if (!composer.text().trim() && composer.pendingImages.length === 0) return false;
@@ -2128,7 +2128,7 @@ export class InputController {
 	 */
 	#gateExit(): boolean {
 		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
-		const mode = cfgConfirmExit.get(settings);
+		const mode = cfgConfirmExit.get(this.ctx.settings);
 		if (mode === "off") return false;
 		if (mode === "double") {
 			const now = Date.now();

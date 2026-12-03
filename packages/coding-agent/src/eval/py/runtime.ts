@@ -8,6 +8,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../../config/settings";
+import { evalEnvPassthrough } from "../settings";
 import { systemPythonCandidates } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
@@ -178,6 +180,17 @@ export function filterEnv(
 		}
 	}
 	return filtered;
+}
+
+/** Base environment for Python subprocesses run for `settings`' session: its shell env, filtered with its `eval.envPassthrough.*`. */
+export function settingsPythonEnv(settings: Settings): Record<string, string | undefined> {
+	return filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
+}
+
+/** Cache-key fragment for `settings`' `eval.envPassthrough.*`, so runtimes resolved under one passthrough never serve another. */
+export function envPassthroughKey(settings: Settings): string {
+	const { names, prefixes } = evalEnvPassthrough(settings);
+	return `${names?.join("\x01") ?? ""}\x02${prefixes?.join("\x01") ?? ""}`;
 }
 
 /**

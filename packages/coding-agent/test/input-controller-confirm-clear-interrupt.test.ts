@@ -15,7 +15,7 @@ afterEach(() => {
 
 describe("InputController confirmClear", () => {
 	it("off (default): the first press clears and a second quits", () => {
-		const t = createInputContext();
+		const t = createInputContext({ ctx: { settings: Settings.instance } });
 		t.editor.setText("draft");
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlC();
@@ -26,7 +26,7 @@ describe("InputController confirmClear", () => {
 
 	it("double: hints first, clears on the second press, and that clear does not arm the exit", () => {
 		cfgConfirmClear.set(Settings.instance, "double");
-		const t = createInputContext();
+		const t = createInputContext({ ctx: { settings: Settings.instance } });
 		t.editor.setText("draft");
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlC();
@@ -39,7 +39,7 @@ describe("InputController confirmClear", () => {
 
 	it("double: an empty draft keeps the clear-then-exit ladder", () => {
 		cfgConfirmClear.set(Settings.instance, "double");
-		const t = createInputContext();
+		const t = createInputContext({ ctx: { settings: Settings.instance } });
 		const controller = new InputController(t.ctx);
 		controller.handleCtrlC();
 		controller.handleCtrlC();
@@ -50,7 +50,7 @@ describe("InputController confirmClear", () => {
 	it.each([true, false])("confirm: clears only on yes (answer %p)", async answer => {
 		cfgConfirmClear.set(Settings.instance, "confirm");
 		const confirm = vi.fn(() => Promise.resolve(answer));
-		const t = createInputContext({ ctx: { showHookConfirm: confirm } });
+		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm } });
 		t.editor.setText("draft");
 		new InputController(t.ctx).handleCtrlC();
 		expect(t.fn.clearEditor).not.toHaveBeenCalled();
@@ -63,7 +63,7 @@ describe("InputController confirmClear", () => {
 
 describe("InputController confirmInterrupt", () => {
 	it("off (default): Esc aborts a streaming turn at once", () => {
-		const t = createInputContext({ session: { isStreaming: true } });
+		const t = createInputContext({ ctx: { settings: Settings.instance }, session: { isStreaming: true } });
 		new InputController(t.ctx).handleInterrupt();
 		expect(t.session.abort).toHaveBeenCalledTimes(1);
 	});
@@ -71,7 +71,10 @@ describe("InputController confirmInterrupt", () => {
 	it.each([true, false])("on: Esc aborts a streaming turn only on yes (answer %p)", async answer => {
 		cfgConfirmInterrupt.set(Settings.instance, true);
 		const confirm = vi.fn(() => Promise.resolve(answer));
-		const t = createInputContext({ ctx: { showHookConfirm: confirm }, session: { isStreaming: true } });
+		const t = createInputContext({
+			ctx: { settings: Settings.instance, showHookConfirm: confirm },
+			session: { isStreaming: true },
+		});
 		new InputController(t.ctx).handleInterrupt();
 		expect(t.session.abort).not.toHaveBeenCalled();
 		expect(confirm).toHaveBeenCalledTimes(1);
@@ -82,7 +85,7 @@ describe("InputController confirmInterrupt", () => {
 	it("on: guards the working-turn abort and skips the dialog for the stop control", async () => {
 		cfgConfirmInterrupt.set(Settings.instance, true);
 		const confirm = vi.fn(() => Promise.resolve(false));
-		const t = createInputContext({ ctx: { showHookConfirm: confirm, working: "turn" } });
+		const t = createInputContext({ ctx: { settings: Settings.instance, showHookConfirm: confirm, working: "turn" } });
 		const controller = new InputController(t.ctx);
 		controller.handleInterrupt();
 		expect(confirm).toHaveBeenCalledTimes(1);

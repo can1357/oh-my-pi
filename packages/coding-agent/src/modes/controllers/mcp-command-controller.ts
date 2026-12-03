@@ -66,7 +66,7 @@ import { parseCommandArgs } from "../../utils/command-args";
 import type { InteractiveModeContext } from "../types";
 import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
 import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
-import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../mcp/settings";
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
@@ -1073,6 +1073,7 @@ export class MCPCommandController {
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		const config = configs[name];
 		if (!config) {
@@ -1111,6 +1112,7 @@ export class MCPCommandController {
 				evalActive: session.getActiveToolNames().includes("eval"),
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}

@@ -1,30 +1,21 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
-import { cfgMcpAllowedServers } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { useMcpConfigFixture } from "./helpers/Ucodingagen29";
 
 const OTHER_PLATFORM: NodeJS.Platform = process.platform === "win32" ? "linux" : "win32";
 
 describe("MCP discovery scope", () => {
 	const dirs = useMcpConfigFixture();
-	let release: (() => void) | undefined;
-
-	afterEach(() => {
-		release?.();
-		release = undefined;
-	});
 
 	async function writeJson(file: string, value: unknown): Promise<void> {
 		clearFsCache();
 		await Bun.write(file, JSON.stringify(value, null, 2));
 	}
 
-	async function load(activate?: string) {
-		const result = await loadAllMCPConfigs(dirs.project, { filterExa: false, activate });
+	async function load(activate?: string, allowedServers?: readonly string[]) {
+		const result = await loadAllMCPConfigs(dirs.project, { filterExa: false, activate, allowedServers });
 		return { connected: Object.keys(result.configs).sort(), result };
 	}
 
@@ -62,10 +53,8 @@ describe("MCP discovery scope", () => {
 		expect(result.dropped).toBeUndefined();
 	});
 
-	test("mcp.allowedServers loads only the named servers from every source", async () => {
-		const settings = Settings.isolated();
-		release = initializeWithSettings(settings);
-		cfgMcpAllowedServers.override(settings, ["alpha", "project"]);
+	test("allowedServers loads only the named servers from every source", async () => {
+		const allowed = ["alpha", "project"];
 		await writeJson(path.join(dirs.agent, "mcp.json"), {
 			mcpServers: { alpha: { command: "alpha-mcp" }, beta: { command: "beta-mcp" } },
 		});
@@ -73,11 +62,11 @@ describe("MCP discovery scope", () => {
 			mcpServers: { project: { command: "project-mcp" }, other: { command: "other-mcp" } },
 		});
 
-		expect((await load()).connected).toEqual(["alpha", "project"]);
+		expect((await load(undefined, allowed)).connected).toEqual(["alpha", "project"]);
 		// An explicit activation by name still reaches a server outside the list.
-		expect((await load("beta")).connected).toEqual(["alpha", "beta", "project"]);
+		expect((await load("beta", allowed)).connected).toEqual(["alpha", "beta", "project"]);
 
-		cfgMcpAllowedServers.override(settings, []);
+		expect((await load(undefined, [])).connected).toEqual(["alpha", "beta", "other", "project"]);
 		expect((await load()).connected).toEqual(["alpha", "beta", "other", "project"]);
 	});
 });

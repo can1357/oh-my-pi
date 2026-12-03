@@ -5,13 +5,11 @@
  */
 
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
-import { boundSettings } from "../capability";
 import { mcpCapability } from "../capability/mcp";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
 import { readMCPConfigFile } from "./config-writer";
-import { cfgMcpAllowedServers } from "./settings";
 import { builtinDropFor, type MCPDroppedServer, type MCPTransformContext } from "./transforms";
 import type { MCPConfigFile, MCPServerConfig } from "./types";
 
@@ -32,6 +30,11 @@ export interface LoadMCPConfigsOptions {
 	builtinTransforms?: MCPTransformContext;
 	/** Server to load even while inactive (`enabled: false`, user `disabledServers`, built-in drop); config is not changed. */
 	activate?: string;
+	/**
+	 * The owning session's allow-list (`mcp.allowedServers`, `--only-mcp`): when non-empty, every
+	 * other server name is dropped. Omitted or empty: no allow-list applies.
+	 */
+	allowedServers?: readonly string[];
 }
 
 /** Result of loading MCP configs */
@@ -170,9 +173,8 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	// config disabled, a project entry must not shadow anything.
 	// The session allow-list (`mcp.allowedServers`, `--only-mcp`) drops every other name
 	// outright: an excluded server is not part of this session at all.
-	const settings = boundSettings();
-	const allowedServers = settings ? cfgMcpAllowedServers.get(settings) : [];
-	const allowed = allowedServers.length > 0 ? new Set(allowedServers) : undefined;
+	const allowedServers = options?.allowedServers;
+	const allowed = allowedServers && allowedServers.length > 0 ? new Set(allowedServers) : undefined;
 	const includeServer = (server: MCPServer & { _source: SourceMeta }): boolean =>
 		(enableProjectConfig || server._source.level !== "project") &&
 		(!allowed || allowed.has(server.name) || server.name === options?.activate);

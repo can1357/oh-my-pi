@@ -3,6 +3,7 @@ import * as path from "node:path";
 
 import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ArtifactAllocator } from "../../tools/streaming-output";
+import type { Settings } from "../../config/settings";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
@@ -93,6 +94,8 @@ export interface PythonExecutorOptions {
 	 * session's settings). Skips automatic runtime discovery when set.
 	 */
 	interpreter?: string;
+	/** The calling session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
+	settings?: Settings;
 	/** Restart the kernel before executing */
 	reset?: boolean;
 	/** Session file path for accessing task outputs */
@@ -251,6 +254,7 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
+		settings: options.settings,
 		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
 }
@@ -391,7 +395,7 @@ async function executeWithKernel(
 
 async function ensureKernelAvailable(cwd: string, options: PythonExecutorOptions): Promise<void> {
 	const availability = await waitForPromiseWithCancellation(
-		checkPythonKernelAvailability(cwd, options.interpreter),
+		checkPythonKernelAvailability(cwd, options.interpreter, { settings: options.settings }),
 		options,
 		PythonExecutionCancelledError,
 	);
