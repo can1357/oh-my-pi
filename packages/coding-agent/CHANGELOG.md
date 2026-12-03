@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Typing in the `/marketplace` plugin picker filters the plugin list to the names you type, including plugins below the first page ([#21395](https://github.com/can1357/oh-my-pi/issues/21395))
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
