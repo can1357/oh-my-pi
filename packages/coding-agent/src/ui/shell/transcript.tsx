@@ -412,7 +412,9 @@ export class Transcript {
 	 * The main region as Tern receives it: runs of two or more consecutive
 	 * compact blocks wrapped in one gapless `col` (reactive). A wrapper is
 	 * reused while its run starts with the same block and settles with its
-	 * last member.
+	 * last member. A call never goes into a wrapper: Tern's work fold reads
+	 * only main's own children (it never folds a nested tool), so a compact
+	 * call (tucked, or a one-row presentation) stays one of them.
 	 */
 	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
 		const out: UiNode[] = [];
@@ -424,10 +426,19 @@ export class Transcript {
 			run = [];
 		};
 		for (const block of this.#shown.entries()) {
-			if (block.compact()) run.push(block);
+			const native = block.native();
+			// A call: a `tool` node, or a block in a call's role (`omp.tool.read`, a read group's column).
+			const call = native.some(node => {
+				const props: object = node.props();
+				return (
+					node.kind === "tool" ||
+					("role" in props && typeof props.role === "string" && props.role.startsWith("omp.tool."))
+				);
+			});
+			if (block.compact() && !call) run.push(block);
 			else {
 				flush();
-				out.push(...block.native());
+				out.push(...native);
 			}
 		}
 		flush();
