@@ -343,6 +343,15 @@ function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: R
 			if (mapped !== cwd) update.run(mapped, cwd);
 		}
 	}
+	if (tableExists("history", "composer_prediction_offers")) {
+		const update = db.query("UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?");
+		for (const { session_path } of db
+			.query<{ session_path: string }, []>("SELECT DISTINCT session_path FROM history.composer_prediction_offers")
+			.all()) {
+			const mapped = moveFile(session_path);
+			if (mapped !== session_path) update.run(mapped, session_path);
+		}
+	}
 	if (tableExists("transcripts", "files")) {
 		const update = db.query(
 			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?",

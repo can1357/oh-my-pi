@@ -2,7 +2,7 @@ import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
-import { isModelScopedLimitText, isUsageLimitOutcome } from "../error/rate-limit";
+import { isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
@@ -403,10 +403,7 @@ export class RateLimits implements LimitsApi {
 
 		// A limit stated for the requested model alone blocks only that model; the
 		// account keeps serving its other models and must not read as depleted.
-		const modelLimitScope =
-			options?.errorMessage !== undefined && isModelScopedLimitText(options.errorMessage)
-				? modelUsageLimitBlockScope(options.modelId)
-				: undefined;
+		const modelLimitScope = options?.modelScoped ? modelUsageLimitBlockScope(options.modelId) : undefined;
 		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId, modelLimitScope);
 		const now = Date.now();
 		const requestedBlockedUntilMs = now + (options?.retryAfterMs ?? DEFAULT_BLOCK_MS);
@@ -611,7 +608,7 @@ export class RateLimits implements LimitsApi {
 			const mark = await this.markReached(provider, sessionId, {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,
-				errorMessage: message,
+				modelScoped: AIError.isModelScopedLimit(error),
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
 				apiKey: options?.apiKey,

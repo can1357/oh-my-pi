@@ -21,7 +21,6 @@ function createTool(name: string, execute: AgentTool["execute"], parameters: unk
 		label: name,
 		description: `${name} tool`,
 		parameters,
-		concurrency: "parallel",
 		execute,
 	} as unknown as AgentTool;
 }
