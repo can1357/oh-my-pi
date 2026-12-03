@@ -1,5 +1,6 @@
 import * as url from "node:url";
 import { isFullyQualifiedPath } from "@oh-my-pi/pi-utils";
+import { SHELL_ESCAPED_PATH_CHAR_REGEX } from "../../../tools/path-utils";
 import { isVideoPath } from "../../../utils/video-preview";
 
 /** Live composer state the TSP layout shows; the interactive host wires {@link CustomEditor.composerState}. */
@@ -38,12 +39,6 @@ export interface ComposerNativeState {
 }
 
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
-
-/**
- * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
- * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
- */
-const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
 
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
@@ -111,10 +106,10 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
-	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`): every `\` is a separator, even after a
-	// `/` root (`C:/Photos\#2026\shot.png`), so the path stays literal. Unless shell-escaped: `printf %q`
-	// doubles every `\` (`C:\\Photos\\My\ Shot.png`), and a literal path never holds `\\` past its root.
-	if (isFullyQualifiedPath(unquoted, "win32") && !unquoted.includes("\\\\", 2)) return unquoted;
+	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`): `\` may be a separator even after a `/`
+	// root (`C:/Photos\#2026\shot.png`), so the path stays literal; `resolveReadPath` tries the literal path
+	// first and its shell-unescaped form (`C:\\Photos\\My\ Shot.png`) only when the literal one is missing.
+	if (isFullyQualifiedPath(unquoted, "win32")) return unquoted;
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 

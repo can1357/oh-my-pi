@@ -56,9 +56,20 @@ function tryCurlyQuoteVariant(filePath: string): string {
 	return filePath.replace(/'/g, "\u2019");
 }
 
+/**
+ * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
+ * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
+ */
+export const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
+
+/**
+ * Shell-unescaped form of a path, tried only after the literal one. `\` is a Windows separator, so a path
+ * is unescaped only when it holds a `/` or a doubled `\\` past a UNC root (`printf %q` turns
+ * `C:\Photos\My Shot.png` into `C:\\Photos\\My\ Shot.png`).
+ */
 function tryShellEscapedPath(filePath: string): string {
-	if (!filePath.includes("\\") || !filePath.includes("/")) return filePath;
-	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
+	if (!filePath.includes("\\") || (!filePath.includes("/") && !filePath.includes("\\\\", 1))) return filePath;
+	return filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 
 function fileExistsSync(filePath: string): boolean {

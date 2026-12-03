@@ -242,7 +242,8 @@ describe("InputController keybinding setup", () => {
 			["C:/Photos\\#2026\\shot.png", "C:/Photos\\#2026\\shot.png"],
 			["\\\\server\\share\\(old)\\shot.png", "\\\\server\\share\\(old)\\shot.png"],
 			["//server/share\\#2026\\shot.png", "//server/share\\#2026\\shot.png"],
-			["C:\\\\Photos\\\\My\\ Shot.png", "C:\\Photos\\My Shot.png"],
+			["C:\\\\Photos\\\\My\\ Shot.png", "C:\\\\Photos\\\\My\\ Shot.png"],
+			["C:\\\\Photos\\#2026\\shot.png", "C:\\\\Photos\\#2026\\shot.png"],
 			["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\server\\share\\My Shot.png"],
 		]) {
 			const t = createContext();
@@ -570,13 +571,18 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		await new InputController(byPath.ctx).handleImagePathPaste(imagePath);
 		expect(byPath.attachedSource()).toBe(imagePath);
 
+		const commaPath = await writePng("Shot 2026-12-02, at 1.28.04 PM.png");
+		const byEscapedPath = createPrompt({ acceptImages: true });
+		await new InputController(byEscapedPath.ctx).handleImagePathPaste(commaPath.replace(/[ ,]/g, "\\$&"));
+		expect(byEscapedPath.attachedSource()).toBe(commaPath);
+
 		const enhanced = createPrompt({ acceptImages: true });
 		const attached = nextCall(enhanced.attachImage);
 		new InputController(enhanced.ctx).setupKeyHandlers();
 		enhancedImagePaste(enhanced);
 		await attached;
 
-		for (const t of [clip, byPath, enhanced]) {
+		for (const t of [clip, byPath, byEscapedPath, enhanced]) {
 			expect(t.editor.pendingImages).toHaveLength(0);
 			expect(t.editor.text()).toBe("");
 		}
