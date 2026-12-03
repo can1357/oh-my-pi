@@ -496,11 +496,6 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return this.#closed !== undefined;
 	}
 
-	/** Whether this end can make {@link callSync} calls (worker ends only). */
-	get canCallSync(): boolean {
-		return this.#sync !== undefined;
-	}
-
 	/** Serve `method` for {@link call} and {@link callSync} from the other side. */
 	handle<K extends keyof Local & string>(
 		method: K,

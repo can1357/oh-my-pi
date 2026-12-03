@@ -180,17 +180,6 @@ function normalizeKgArray(items: unknown): ExtractedKgTriple[] {
 	return out;
 }
 
-/** Flatten extracted string categories for legacy fact callers. */
-export function flattenExtractedFactCategories(extracted: ExtractedFactCategories): string[] {
-	const out: string[] = [];
-	for (const category of STRING_CATEGORY_KEYS) {
-		for (const item of extracted[category]) {
-			out.push(item);
-		}
-	}
-	return out;
-}
-
 /** Count string facts plus KG triples in a category-preserving extraction result. */
 export function countExtractedFactCategories(extracted: ExtractedFactCategories): number {
 	return (
@@ -258,10 +247,6 @@ export function parseExtractedFactCategories(rawOutput: string | null | undefine
 	});
 }
 
-/** Parse extractor output into the legacy flat string fact list. */
-export function parseFacts(rawOutput: string | null | undefined): string[] {
-	return flattenExtractedFactCategories(parseExtractedFactCategories(rawOutput)).slice(0, FLAT_FACT_LIMIT);
-}
 function sentenceCase(value: string): string {
 	const trimmed = value.trim().replace(/[.!?]+$/, "");
 	return trimmed === "" ? "" : `${trimmed[0]?.toUpperCase() ?? ""}${trimmed.slice(1)}`;
@@ -450,12 +435,6 @@ export async function extractFactCategories(
 	return localFallback(prompt, input, diag);
 }
 
-/** Extract legacy flat fact strings from text. */
-export async function extractFacts(text: string | null | undefined, options: RemoteLlmOptions = {}): Promise<string[]> {
-	const extracted = await extractFactCategories(text, options);
-	return flattenExtractedFactCategories(extracted).slice(0, FLAT_FACT_LIMIT);
-}
-
 /** Safely extract category-preserving facts, swallowing best-effort failures. */
 export async function extractFactCategoriesSafe(text: string | null | undefined): Promise<ExtractedFactCategories> {
 	try {
@@ -467,10 +446,4 @@ export async function extractFactCategoriesSafe(text: string | null | undefined)
 		console.warn(`extractFactsSafe: extractFacts() raised: ${safeForLog(exc)}`);
 		return emptyFactCategories();
 	}
-}
-
-/** Safely extract legacy flat fact strings, swallowing best-effort failures. */
-export async function extractFactsSafe(text: string | null | undefined): Promise<string[]> {
-	const extracted = await extractFactCategoriesSafe(text);
-	return flattenExtractedFactCategories(extracted).slice(0, FLAT_FACT_LIMIT);
 }
