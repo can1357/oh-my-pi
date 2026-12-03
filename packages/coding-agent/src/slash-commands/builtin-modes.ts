@@ -145,6 +145,13 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const ultra = name === "ultrafast";
+			const enabled = ultra
+				? runtime.ctx.session.isUltrafastModeEnabled()
+				: !runtime.ctx.session.isUltrafastModeEnabled() && runtime.ctx.session.isFastModeEnabled();
+			return `${ultra ? "Ultrafast" : "Fast"}: ${enabled ? "on" : "off"}`;
+		},
 		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
 			const arg = args.toLowerCase();
 			const legacyUltra = name === "fast" && arg === "ultra";
