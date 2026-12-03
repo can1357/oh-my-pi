@@ -6,6 +6,7 @@
  */
 import { computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
+import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import "../../styles/settings/plugin-selector";
@@ -80,6 +81,8 @@ export function PluginSelector(props: {
 		if (key.kind === "release") return false;
 		// The configured cancel key reaches the sheet, which closes; it never lands in the query.
 		if (matchesSelectCancel(key)) return false;
+		// The configured confirm key reaches the picker's confirm action, even when it is a printable key.
+		if (getKeybindings().matches(key, "tui.select.confirm")) return false;
 		// Typed text filters even when it collides with a navigation binding; other picker keys stay with the picker.
 		const typed = key.text !== undefined && key.text.length > 0;
 		if (!typed && (PICKER_KEYS.has(key.id) || PICKER_KEYS.has(selectKeyId(key)))) return false;
