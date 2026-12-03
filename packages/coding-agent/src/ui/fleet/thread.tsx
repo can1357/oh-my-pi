@@ -11,7 +11,7 @@
  * transcript's action handler, which routes it to the tray feed or the composer.
  */
 import type { JSXNode, Reactive } from "@oh-my-pi/pi-tui";
-import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatElapsed, sanitizeText } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import { TRAY_GLYPHS } from "../dock/tray";
 import { ResultCard } from "../transcript/messages/result-card";
@@ -107,17 +107,17 @@ export function receiptLine(text: string): string {
 	return line.length > RECEIPT_LINE_MAX ? `${line.slice(0, RECEIPT_LINE_MAX - 1)}…` : line;
 }
 
-/** What a receipt's head adds after the verb (`+184 −41`, `12m`, `exit 1`, `$0.58`); none when nothing is known. */
+/** What a receipt's head adds after the verb (`+184 −41`, `12m 05s`, `exit 1`, `$0.58`); none when nothing is known. */
 function receiptFacts(details: Receipt): string[] {
 	const parts: string[] = [];
 	if (details.added || details.removed) parts.push(`+${details.added ?? 0} −${details.removed ?? 0}`);
-	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatDuration(details.durationMs));
+	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatElapsed(details.durationMs));
 	if (details.exitCode) parts.push(`exit ${details.exitCode}`);
 	if (details.cost !== undefined && details.cost > 0) parts.push(formatCost(details.cost));
 	return parts;
 }
 
-/** `+184 −41 · 12m · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
+/** `+184 −41 · 12m 05s · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
 export function receiptMeta(details: Receipt): string {
 	return receiptFacts(details).join(" · ");
 }
