@@ -123,6 +123,7 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	// Warp: images via iTerm2 protocol — its Kitty renderer ignores source
 	// rectangles (warpdotdev/warp#16424), squashing sliced placements into
 	// full-image strips. No OSC 8; sync output left to the DECRQM probe.
+	// Linux Warp paints Compatibility Jamo one cell wide; macOS paints two.
 	warp: profile("warp", "iterm", true, false, false, "osc9", { jamoWidth: 1 }),
 	orca: profile("orca", null, true, false, false, "bell", { jamoWidth: 2 }),
 	otty: profile("otty", "kitty", true, true, false, "osc99"),
@@ -210,12 +211,20 @@ export function isParadevEmbedder(env: Env): boolean {
 }
 
 /**
- * Hangul Compatibility Jamo width for terminal `id`, with embedder carve-outs.
- * Inside a multiplexer the multiplexer owns the cell grid, so the embedder's
- * width does not apply there.
+ * Hangul Compatibility Jamo width for terminal `id`, with embedder and host
+ * platform carve-outs. Inside a multiplexer the multiplexer owns the cell
+ * grid, so the embedder's width does not apply there.
+ *
+ * macOS Warp paints Compatibility Jamo two cells wide (measured with DSR/CPR
+ * on Warp 0.2026.11.18); Linux Warp paints one.
  */
-export function resolveJamoWidth(id: TerminalId, env: Env): JamoWidth {
+export function resolveJamoWidth(
+	id: TerminalId,
+	env: Env,
+	platform: NodeJS.Platform = process.platform,
+): JamoWidth {
 	if (isParadevEmbedder(env) && !insideMultiplexer(env)) return 2;
+	if (id === "warp" && platform === "darwin") return 2;
 	return TERMINAL_PROFILES[id].jamoWidth;
 }
 

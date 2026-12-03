@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { createRoot, type KeyEvent, signal, type UiEvent, type UiNode } from "../../src";
 import { type EditorProps, lastLayout, layoutText, rowOf } from "../../src/term/painters/editor";
 import { paintNode, staticEnvironment } from "../../src/term/paint";
@@ -8,8 +8,33 @@ import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
+import { detectTerminalId, resolveJamoWidth } from "../../src/driver/caps/identity";
+import { setJamoWidth } from "../../src/text/width";
 
 const theme = loadThemeSync("dark");
+afterEach(() => {
+	setJamoWidth("platform");
+});
+
+test("Warp's measured jamo width keeps the caret after the rendered cells", () => {
+	const env = { TERM_PROGRAM: "WarpTerminal" };
+	setJamoWidth(resolveJamoWidth(detectTerminalId(env), env, "darwin"));
+
+	const f = field("editor", "ㄱㅁㅂㅇ");
+	f.rows(20);
+	expect(f.text()).toBe("ㄱㅁㅂㅇ");
+	const block = paintNode(staticEnvironment(theme, { focus: f.node }), f.node, 20);
+	expect(block.cursor).toEqual({ row: 0, col: 8 });
+	for (let i = 0; i < 4; i++) f.press("backspace");
+	expect(f.text()).toBe("");
+	const empty = paintNode(staticEnvironment(theme, { focus: f.node }), f.node, 20);
+	expect(empty.cursor).toEqual({ row: 0, col: 0 });
+});
+
+test("jamo width profile follows the measured Warp cell width", () => {
+	const env = { TERM_PROGRAM: "WarpTerminal" };
+	expect(resolveJamoWidth(detectTerminalId(env), env, "darwin")).toBe(2);
+});
 
 interface Field {
 	node: UiNode;

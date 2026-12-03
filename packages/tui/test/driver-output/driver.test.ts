@@ -198,7 +198,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			await (await setup({ id: "ghostty" })).driver.stop();
 			expect(jamoWidth()).toBe(2);
 			await (await setup({ id: "warp" })).driver.stop();
-			expect(jamoWidth()).toBe(1);
+			expect(jamoWidth()).toBe(process.platform === "darwin" ? 2 : 1);
 			// Paradev drops TERM_PROGRAM but draws jamo at two cells (xterm.js, Unicode 11).
 			await (await setup({ id: "trueColor" }, {}, { SUPERSET_TERMINAL_ID: "term-1" })).driver.stop();
 			expect(jamoWidth()).toBe(2);

@@ -15,6 +15,7 @@
 - A reactive value or effect that was disposed while it was mid-refresh (for example, when a `For`/`Index` list entry is removed) no longer runs its function or refreshes its remaining sources ([#21248](https://github.com/can1357/oh-my-pi/pull/21248) by [@eggpeat](https://github.com/eggpeat))
 - Rex now receives desktop notification text instead of a terminal bell and shows colored curly underlines on typos ([#21313](https://github.com/can1357/oh-my-pi/pull/21313) by [@paulodearaujo](https://github.com/paulodearaujo)).
 - Inline images in Warp are no longer squashed into strips: Warp now uses the iTerm2 image protocol ([#21109](https://github.com/can1357/oh-my-pi/issues/21109), [#21238](https://github.com/can1357/oh-my-pi/pull/21238) by [@koeria](https://github.com/koeria))
+- Fixed Korean IME cursor drift in macOS Warp: Compatibility Jamo now use the terminal's measured two-cell width instead of one cell, so the hardware cursor and IME preedit anchor stay on the rendered text.
 
 ## [19.4.1] - 2026-12-01
 

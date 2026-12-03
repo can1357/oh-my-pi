@@ -85,6 +85,14 @@ describe("terminal identity", () => {
 		expect(resolveJamoWidth(detectTerminalId(plain), plain)).toBe("platform");
 		expect(resolveJamoWidth("ghostty", {})).toBe(2);
 	});
+
+	it("matches the host platform's Warp Hangul Compatibility Jamo width", () => {
+		const env = { TERM_PROGRAM: "WarpTerminal" };
+		expect(detectTerminalId(env)).toBe("warp");
+		expect(resolveJamoWidth("warp", env, "darwin")).toBe(2);
+		expect(resolveJamoWidth("warp", env, "linux")).toBe(1);
+		expect(resolveJamoWidth("warp", env, "win32")).toBe(1);
+	});
 });
 
 describe("emoji support", () => {

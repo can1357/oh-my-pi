@@ -376,7 +376,7 @@ export function createTerminalDriver(
 			}
 			await terminal.start();
 			if (!running) return;
-			setJamoWidth(resolveJamoWidth(terminal.identity.id, env));
+			setJamoWidth(resolveJamoWidth(terminal.identity.id, env, options.platform ?? process.platform));
 			let kittyHold: Promise<void> | undefined;
 			if (terminal.identity.id === "ghostty" && terminal.capabilities.images === "kitty") {
 				const { promise, resolve } = Promise.withResolvers<void>();
