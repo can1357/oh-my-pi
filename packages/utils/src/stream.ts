@@ -15,7 +15,8 @@ const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
  * Split a byte stream on LF boundaries.
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
- * advances or drains. Line terminators are excluded.
+ * advances or drains. Line terminators are excluded. Aborting stops iteration
+ * without yielding any remaining buffered lines.
  */
 export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
 	const buffer = new ConcatSink();
@@ -23,10 +24,11 @@ export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: Ab
 	try {
 		for await (const chunk of source) {
 			for (const line of buffer.appendAndFlushLines(chunk)) {
+				if (signal?.aborted) return;
 				yield line;
 			}
 		}
-		if (!buffer.isEmpty) {
+		if (!signal?.aborted && !buffer.isEmpty) {
 			const tail = buffer.flush();
 			if (tail) {
 				buffer.clear();

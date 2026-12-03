@@ -55,19 +55,26 @@ describe("readLines", () => {
 		expect(await lines(chunks)).toEqual(expected);
 	});
 
-	it("cancels the source with the abort reason and stops yielding when aborted mid-stream", async () => {
-		const cancelled: unknown[] = [];
-		const controller = new AbortController();
-		const iter = readLines(
-			streamOf(["alpha\n"], false, reason => cancelled.push(reason)),
-			controller.signal,
-		)[Symbol.asyncIterator]();
-		const first = await iter.next();
-		expect(decoder.decode(first.value as Uint8Array)).toBe("alpha");
-		controller.abort("timeout");
-		expect((await iter.next()).done).toBe(true);
-		expect(cancelled).toEqual(["timeout"]);
-	});
+	it.each(["alpha\n", "alpha\nbeta\n", "alpha\nbeta"])(
+		"cancels the source and drops any lines buffered in %j after abort",
+		async chunk => {
+			const cancelled: unknown[] = [];
+			const controller = new AbortController();
+			const iter = readLines(
+				streamOf([chunk], false, reason => cancelled.push(reason)),
+				controller.signal,
+			);
+			try {
+				const first = await iter.next();
+				expect(decoder.decode(first.value as Uint8Array)).toBe("alpha");
+				controller.abort("timeout");
+				expect((await iter.next()).done).toBe(true);
+				expect(cancelled).toEqual(["timeout"]);
+			} finally {
+				await iter.return(undefined);
+			}
+		},
+	);
 
 	it("cancels the still-open source when the consumer breaks early", async () => {
 		let cancelled = false;
