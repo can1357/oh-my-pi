@@ -53,6 +53,7 @@ describe("delimited path expansion", () => {
 		["missing.txt packages/b.txt", null],
 		["apps/**/*deep research*.txt", null],
 		["apps/*.txt packages/*.txt", ["apps/*.txt", "packages/*.txt"]],
+		["*.ts *.md", ["*.ts", "*.md"]],
 	])("splits path list %s only at applicable delimiters", async (input, expected) => {
 		expect(await splitDelimitedPathEntry(input, tempDir)).toEqual(expected);
 	});
