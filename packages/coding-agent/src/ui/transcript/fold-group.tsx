@@ -14,7 +14,7 @@
 import { type Accessor, type JSXNode, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatCount, formatElapsed } from "@oh-my-pi/pi-utils";
 import type { Transcript, TranscriptBlock } from "../shell";
 
 /** Every lifetime a folded member reports: its block's mount to its settle. */
@@ -29,10 +29,8 @@ export interface FoldMemberTime {
 export interface FoldMember {
 	readonly block: TranscriptBlock;
 	readonly time?: FoldMemberTime;
-	/** The member's kind label (the tool's name, `read`, `eval`), for the row's breakdown. */
+	/** The member's kind label (the tool's name, `read`, `eval`): a step the row counts. */
 	readonly label?: string;
-	/** The run's own reply (a request drawing no prose): stowed and timed, but no activity the breakdown counts. */
-	readonly reply?: true;
 }
 
 /** Terminal-only facts of a fold group row (`term`). */
@@ -41,24 +39,14 @@ export interface FoldGroupTerm {
 	readonly count: number;
 	/** The span's true wall time: the first member's start to the last member's settle. */
 	readonly elapsedMs?: number;
-	/** Per-kind member counts, `Bash ×3 · Read ×1` shaped, Tern's own fold idiom; undefined when nothing is labeled. */
-	readonly kinds?: string;
-	/** Members without a label, `+N more` shaped; undefined when everything is labeled. */
-	readonly rest?: string;
+	/** `5 steps`, Tern's own count; undefined when nothing counts. */
+	readonly detail?: string;
 	readonly [fact: string]: unknown;
 }
 
-/** `Worked for 9.3s`: the head, Tern's own fold idiom; `Folded` when nothing carries a time. */
+/** `Worked for 9.3s`: the head, Tern's own fold idiom; `Worked` when nothing carries a time, as Tern reads an untimed run. */
 export function foldGroupLabel(term: FoldGroupTerm): string {
-	return term.elapsedMs !== undefined ? `Worked for ${formatDuration(term.elapsedMs)}` : "Folded";
-}
-
-/** `Bash ×5 · 1 read · +2 more`: the muted meta after the head, Tern's own fold idiom. */
-export function foldGroupMeta(term: FoldGroupTerm): string | undefined {
-	const parts: string[] = [];
-	if (term.kinds !== undefined) parts.push(term.kinds);
-	if (term.rest !== undefined) parts.push(term.rest);
-	return parts.length > 0 ? parts.join(" · ") : undefined;
+	return term.elapsedMs !== undefined ? `Worked for ${formatElapsed(term.elapsedMs)}` : "Worked";
 }
 
 /** A fold group's display state: its row's facts and the fold toggle. */
@@ -84,7 +72,7 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 			collapsible
 			collapsed={display.folded}
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
-			meta={() => foldGroupMeta(term())}
+			meta={() => term().detail}
 			onToggle={collapsed => display.toggle(collapsed)}
 			term={term()}
 		/>
@@ -96,7 +84,7 @@ export function foldGroupFactory(
 	count: number,
 	elapsedMs: number | undefined,
 	folded: Signal<boolean>,
-	facts?: { readonly kinds?: string; readonly rest?: string },
+	facts?: { readonly detail?: string },
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
@@ -107,8 +95,7 @@ export function foldGroupFactory(
 			look: "fold-group",
 			count,
 			...(elapsedMs !== undefined ? { elapsedMs } : {}),
-			...(facts?.kinds !== undefined ? { kinds: facts.kinds } : {}),
-			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
+			...(facts?.detail !== undefined ? { detail: facts.detail } : {}),
 		}),
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
@@ -121,23 +108,10 @@ export function foldGroupFactory(
 	};
 }
 
-/** `Bash ×3 · Read ×1` shaped breakdown of the members' labels, Tern's own fold idiom. */
-function kindBreakdown(members: readonly FoldMember[]): string | undefined {
-	const counts = new Map<string, number>();
-	for (const member of members) {
-		if (member.label === undefined) continue;
-		counts.set(member.label, (counts.get(member.label) ?? 0) + 1);
-	}
-	if (counts.size === 0) return undefined;
-	return [...counts.entries()]
-		.map(([label, count]) => `${label.charAt(0).toUpperCase()}${label.slice(1)} ×${count}`)
-		.join(" · ");
-}
-
-/** `+N more` for the members no label covers; undefined when everything is labeled. */
-function restCount(members: readonly FoldMember[]): string | undefined {
-	const unlabeled = members.filter(member => member.label === undefined && !member.reply).length;
-	return unlabeled > 0 ? `+${unlabeled} more` : undefined;
+/** `5 steps`: the members Tern counts as steps (the labeled ones), Tern's own count; undefined when none is labeled. */
+function stepCount(members: readonly FoldMember[]): string | undefined {
+	const steps = members.filter(member => member.label !== undefined).length;
+	return steps > 0 ? formatCount("step", steps) : undefined;
 }
 
 /**
@@ -181,11 +155,9 @@ export function foldGroupBlock(
 	onListChange?: () => void,
 ): FoldGroupHandle {
 	const folded = signal(true);
-	const kinds = kindBreakdown(members);
-	const rest = restCount(members);
+	const detail = stepCount(members);
 	const { display, factory } = foldGroupFactory(members.length, elapsedMs, folded, {
-		...(kinds !== undefined ? { kinds } : {}),
-		...(rest !== undefined ? { rest } : {}),
+		...(detail !== undefined ? { detail } : {}),
 	});
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);
@@ -251,7 +223,7 @@ function paintFoldGroup(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const term = readTerm(node);
 	const label = theme.fg("muted", foldGroupLabel(term ?? { look: "fold-group", count: 0 }));
-	const meta = term !== undefined ? foldGroupMeta(term) : undefined;
+	const meta = term?.detail;
 	const rest = meta !== undefined ? theme.fg("dim", ` · ${meta}`) : "";
 	return { rows: [truncate(`${theme.fg("dim", "•")} ${label}${rest}`, cx.width)] };
 }
