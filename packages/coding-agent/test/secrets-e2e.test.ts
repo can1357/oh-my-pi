@@ -308,7 +308,8 @@ describe("session secret boundaries", () => {
 			reasoning: false,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		});
-		let removed: string | undefined;
+		// Assigned after the session opens; the request hook reads it at request time.
+		let removed: string | undefined = undefined;
 		const target = await openSession(model, {}, ["bash"], undefined, [
 			api => {
 				api.on("before_provider_request", ({ payload }) => {
