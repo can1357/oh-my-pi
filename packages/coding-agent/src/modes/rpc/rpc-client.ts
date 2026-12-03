@@ -1245,14 +1245,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Switch to a different session file, optionally with `model` instead of its saved one.
+	 * Switch to another session, named by its file or its id (resolved as `--resume <id>` resolves it), optionally
+	 * with `model` instead of its saved one.
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
+	 * @throws when no session matches `sessionId`
 	 */
 	async switchSession(
-		sessionPath: string,
+		target: { sessionPath: string } | { sessionId: string },
 		model?: { provider: string; modelId: string },
 	): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "switch_session", sessionPath, ...model });
+		const response = await this.#send({ type: "switch_session", ...target, ...model });
 		return this.#getData(response);
 	}
 

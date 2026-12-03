@@ -65,7 +65,11 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
-import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
+import {
+	findMostRecentNonEmptySession,
+	findRecentSessionContinuation,
+	resolveResumeTarget,
+} from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -250,10 +254,10 @@ type RpcOutput = (
 		| object,
 ) => void;
 
-export type RpcSessionChangeCommand = Extract<
-	RpcCommand,
-	{ type: "new_session" } | { type: "switch_session" } | { type: "branch" } | { type: "fork" }
->;
+/** A session-changing command, with `switch_session` resolved to the file it opens. */
+export type RpcSessionChangeCommand =
+	| Extract<RpcCommand, { type: "new_session" } | { type: "branch" } | { type: "fork" }>
+	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
 
 export type RpcQueueModeCommand = Extract<
 	RpcCommand,
@@ -1002,6 +1006,34 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
 	if (model) return model;
 	await session.modelRegistry.awaitBackgroundRefresh();
 	return find();
+}
+
+/**
+ * The session file `switch_session` opens: `sessionPath` as given, or the session `sessionId` names, resolved as
+ * `--resume <id>` resolves it — in this session's directory first, then every project's — and followed to the copy
+ * its conversation went on in.
+ * @throws Error unless exactly one of `sessionPath` and `sessionId` is given, or when no session matches `sessionId`.
+ */
+async function resolveRpcSessionPath(
+	sessionManager: Pick<AgentSession["sessionManager"], "getCwd" | "getSessionDir">,
+	command: { sessionPath?: string; sessionId?: string },
+): Promise<string> {
+	const { sessionPath, sessionId } = command;
+	if (sessionPath !== undefined) {
+		if (sessionId !== undefined) throw new Error("Give sessionPath or sessionId, not both");
+		return sessionPath;
+	}
+	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
+	const target = await resolveResumeTarget(
+		sessionId,
+		sessionManager.getCwd(),
+		sessionManager.getSessionDir() || undefined,
+		{
+			allowGlobalFallback: true,
+		},
+	);
+	if (!target) throw new Error(`Session ${JSON.stringify(sessionId)} not found`);
+	return target.session.path;
 }
 
 /** The optional `provider`/`modelId` pair of `open_session` or `switch_session`, validated like `set_model`. */
@@ -2394,13 +2426,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				const requestedModel =
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
+				const change: RpcSessionChangeCommand =
+					command.type === "switch_session"
+						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						: command;
 				// Validation first: a refused change must not cancel the running side question.
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
 				let result: RpcSessionChangeResult | undefined;
 				try {
-					result = await handleRpcSessionChange(session, command, subagentRegistry, requestedModel);
+					result = await handleRpcSessionChange(session, change, subagentRegistry, requestedModel);
 				} catch (err) {
 					// fork() refuses when work started while its transition awaited.
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");

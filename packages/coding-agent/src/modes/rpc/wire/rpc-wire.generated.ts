@@ -1935,7 +1935,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
