@@ -20,13 +20,27 @@
  *
  * Credential values are always redacted.
  */
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import type { Judge } from "@oh-my-pi/pi-ai";
+import { isRecord, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import { fuzzyFilter } from "../utils/fuzzy";
-import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
+import { replaceTabs } from "../utils/text-width";
+import {
+	createAiPermissionJudge,
+	isReservedDenyLabel,
+	type PermissionDecision,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	type PermissionPromptOption,
+	type PolicyScope,
+	permissionService,
+	sanitizeSingleLineLabel,
+} from "../permissions";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
 import { type AnySetting, all } from "../config/registry";
 import type { SettingProvenance, Settings } from "../config/settings";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
+import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
 import cfgApprovalTimeoutTemplate from "../prompts/tools/cfg-approval-timeout.md" with { type: "text" };
 import cfgEntryConfiguredTemplate from "../prompts/tools/cfg-entry-configured.md" with { type: "text" };
@@ -85,8 +99,17 @@ export interface CfgChangeRequest {
 	save: boolean;
 	/** Higher layer that will keep a `/save` from taking effect here (e.g. `project config`); absent when it applies. */
 	shadowedBy?: string;
+	/** False when a permission policy forbids session-wide approval for this write. */
+	allowSession?: boolean;
+	/** Optional extra policy-supplied prompt options (beyond built-in session/once). */
+	policyOptions?: Array<{ id: string; label: string; alwaysLabel?: string }>;
+	/** Optional policy-supplied override for the approve-once label. */
+	onceLabel?: string;
+	/** Optional policy-supplied timeout ceiling (ms). */
+	timeoutMs?: number;
+	/** Optional policy-supplied reason displayed alongside the prompt. */
+	reason?: string;
 }
-
 /** An approved change that took effect on one {@link Settings} instance. */
 export interface CfgAppliedChange {
 	path: string;
@@ -103,7 +126,7 @@ export interface CfgAppliedChange {
  * from a `/save` prompt covers saves and session changes), `deny` declines, and `timeout`
  * means nobody answered, so the write fails and the agent carries on without it.
  */
-export type CfgApproval = "once" | "session" | "deny" | "timeout";
+export type CfgApproval = "once" | "session" | "deny" | "timeout" | { kind: "option"; id: string; always?: boolean };
 
 /** Host UI that approves `cfg://` writes, plus the disk-backed settings `/save` persists to. */
 export interface CfgApprovalHost {
@@ -116,13 +139,22 @@ export interface CfgApprovalHost {
 	 */
 	applied(change: CfgAppliedChange): void;
 	persistentSettings: Settings;
+	/** Optional LLM judge resolver for custom Rego `judge_checks` on `cfg://` writes. */
+	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
 let approvalHost: CfgApprovalHost | null = null;
 /** Tail of the approval chain; concurrent writes prompt one at a time. */
 let approvalQueue: Promise<unknown> = Promise.resolve();
-/** "Always for this session" answer: which session it covers and whether it extends to `/save`. */
-let sessionGrant: { sessionId: string; save: boolean } | undefined;
+interface RecordedCfgGrant {
+	sessionId: string;
+	agentDir: string;
+	key: string;
+	issuer: PolicyScope;
+	workspaceCwd?: string;
+}
+/** Exact session-scoped grants recorded by this host; revoked in their originating runtime when the host resets. */
+const cfgRecordedGrants = new Map<string, RecordedCfgGrant>();
 
 /**
  * Register the process-global approval host for `cfg://` writes. `/save`
@@ -132,21 +164,147 @@ let sessionGrant: { sessionId: string; save: boolean } | undefined;
  */
 export function setCfgApprovalHost(host: CfgApprovalHost | null): void {
 	approvalHost = host;
-	sessionGrant = undefined;
+	for (const entry of cfgRecordedGrants.values()) {
+		permissionService.revokeGrant(entry.sessionId, "session", entry.key, {
+			issuer: entry.issuer,
+			workspaceCwd: entry.workspaceCwd,
+			agentDir: entry.agentDir,
+		});
+	}
+	cfgRecordedGrants.clear();
+	permissionService.clearSession("__cfg_anonymous__");
 }
 
-/** Answers from the session grant when it covers this write; otherwise asks the host and records a new grant. */
+/** Evaluates `cfg://` policy (including session grants) via `PermissionService`, prompting the host when required. */
 async function decide(
 	host: CfgApprovalHost,
 	request: CfgChangeRequest,
 	sessionId: string | undefined,
+	settings: Settings,
+	cwd: string,
 	signal?: AbortSignal,
 ): Promise<CfgApproval> {
-	const grant = sessionId !== undefined && sessionGrant?.sessionId === sessionId ? sessionGrant : undefined;
-	if (grant && (grant.save || !request.save)) return "once";
-	const answer = await host.approve(request, { signal });
-	if (answer === "session" && sessionId !== undefined) {
-		sessionGrant = { sessionId, save: request.save || (grant?.save ?? false) };
+	if (signal?.aborted || approvalHost !== host) return "deny";
+	const effectiveSessionId = sessionId ?? "__cfg_anonymous__";
+	const agentDir = permissionService.resolveAgentDir(settings);
+	const judge = host.getJudge
+		? createAiPermissionJudge(
+				() => host.getJudge?.("tool-interceptor", settings),
+				"cfg",
+				{ path: request.path, value: request.value, save: request.save },
+				{
+					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+					warnScope: settings,
+				},
+			)
+		: undefined;
+	let decision: PermissionDecision;
+	try {
+		decision = await untilAborted(signal, () =>
+			permissionService.evaluate(
+				{
+					session_id: effectiveSessionId,
+					channel: "cfg",
+					subject: {
+						kind: "cfg",
+						name: "cfg",
+						tier: "write",
+						save: request.save,
+						cfg_key: request.path,
+					},
+					args: {
+						path: request.path,
+						previous: request.previous,
+						value: request.value,
+						save: request.save,
+					},
+					targets: [],
+					restriction_paths: [],
+					available_tools: [],
+					provider_safety_checks: [],
+					has_ui: true,
+					auto_approve: false,
+					acp_bypass: false,
+				},
+				{ settings, agentDir, cwd, judge, signal },
+			),
+		);
+	} catch (error) {
+		if (signal?.aborted) return "deny";
+		throw error;
+	}
+	if (signal?.aborted || approvalHost !== host) return "deny";
+	if (decision.action === "approve") return "once";
+	if (decision.action === "deny") throw new PermissionDeniedError(decision, "cfg");
+	if (decision.action === "nudge") {
+		const key = permissionService.recordDecisionNudge(effectiveSessionId, decision, "cfg", settings, agentDir);
+		throw new PermissionNudgeError(decision, key);
+	}
+	const acceptedOptionsById = new Map<string, { option: PermissionPromptOption; hasAlwaysLabel: boolean }>();
+	const extraPolicyOptions: Array<{ id: string; label: string; alwaysLabel?: string }> = [];
+	let sessionOpt: PermissionPromptOption | undefined;
+	const isBuiltinPrompt = decision.rule_id === "builtin.cfg_prompt";
+	for (const opt of decision.prompt?.options ?? []) {
+		const id = opt.id.trim();
+		const label = sanitizeSingleLineLabel(opt.label);
+		if (!id || !label || acceptedOptionsById.has(id) || isReservedDenyLabel(label)) continue;
+		const rawAlwaysLabel = opt.always_label ? sanitizeSingleLineLabel(opt.always_label) : "";
+		const alwaysLabel =
+			rawAlwaysLabel && !isReservedDenyLabel(rawAlwaysLabel) && rawAlwaysLabel !== label
+				? rawAlwaysLabel
+				: undefined;
+		if (!sessionOpt && isBuiltinPrompt && id === "cfg_session" && !alwaysLabel) {
+			sessionOpt = opt;
+			acceptedOptionsById.set(id, { option: opt, hasAlwaysLabel: false });
+		} else {
+			acceptedOptionsById.set(id, { option: opt, hasAlwaysLabel: alwaysLabel !== undefined });
+			extraPolicyOptions.push({ id, label, ...(alwaysLabel ? { alwaysLabel } : {}) });
+		}
+	}
+	const rawOnceLabel = decision.prompt?.once_label ? sanitizeSingleLineLabel(decision.prompt.once_label) : "";
+	const safeOnceLabel = rawOnceLabel && !isReservedDenyLabel(rawOnceLabel) ? rawOnceLabel : undefined;
+	const safeReason = decision.reason ? replaceTabs(sanitizeText(decision.reason)).trim() : "";
+	const promptRequest: CfgChangeRequest = {
+		...request,
+		...(!sessionOpt ? { allowSession: false } : {}),
+		...(extraPolicyOptions.length > 0 ? { policyOptions: extraPolicyOptions } : {}),
+		...(safeOnceLabel ? { onceLabel: safeOnceLabel } : {}),
+		...(decision.prompt?.timeout_ms !== undefined ? { timeoutMs: decision.prompt.timeout_ms } : {}),
+		...(safeReason ? { reason: safeReason } : {}),
+	};
+	const answer = await host.approve(promptRequest, { signal });
+	if (signal?.aborted || approvalHost !== host) return "deny";
+	const recordOptionGrants = (opt: PermissionPromptOption, always: boolean): void => {
+		const sourceGrants = always && opt.always_grants?.length ? opt.always_grants : opt.grants;
+		if (!sourceGrants?.length) return;
+		const grantsToRecord =
+			sessionId !== undefined ? sourceGrants : sourceGrants.filter(grant => grant.scope === "persistent");
+		if (grantsToRecord.length === 0) return;
+		permissionService.recordGrants(effectiveSessionId, grantsToRecord, settings, agentDir);
+		if (sessionId === undefined) return;
+		for (const grant of grantsToRecord) {
+			if (grant.scope !== "session" && grant.issuer !== "project") continue;
+			const issuer: PolicyScope = grant.issuer === "project" ? "project" : "user";
+			const workspaceCwd = issuer === "project" ? grant.workspace_cwd : undefined;
+			const recordId = `${agentDir}\0${sessionId}\0${issuer}\0${workspaceCwd ?? ""}\0${grant.key}`;
+			cfgRecordedGrants.set(recordId, {
+				sessionId,
+				agentDir,
+				key: grant.key,
+				issuer,
+				workspaceCwd,
+			});
+		}
+	};
+	if (typeof answer === "object" && answer.kind === "option") {
+		const matched = acceptedOptionsById.get(answer.id);
+		if (!matched) return "deny";
+		recordOptionGrants(matched.option, Boolean(answer.always && matched.hasAlwaysLabel));
+		return "once";
+	}
+	if (answer === "session") {
+		if (!sessionOpt) return "deny";
+		recordOptionGrants(sessionOpt, false);
 	}
 	return answer;
 }
@@ -515,17 +673,20 @@ export class CfgProtocolHandler implements ProtocolHandler {
 					layer === "env" && leaf.envName ? `environment variable ${leaf.envName}` : PROVENANCE_LABELS[layer];
 			}
 		}
-		const sessionId = callerSession(context).getSessionId?.() ?? undefined;
-		const decision = approvalQueue.then(() => decide(host, request, sessionId, context?.signal));
+		const session = callerSession(context);
+		const sessionId = session.getSessionId?.() ?? undefined;
+		const decision = approvalQueue.then(() =>
+			decide(host, request, sessionId, settings, session.cwd, context?.signal),
+		);
 		approvalQueue = decision.catch(() => undefined);
 		const answer = await decision;
+		if (context?.signal?.aborted || approvalHost !== host) return finish("declined");
 		if (answer === "timeout") {
 			throw new Error(
 				prompt.render(cfgApprovalTimeoutTemplate, { path: leaf.id, previous: request.previous }).trim(),
 			);
 		}
 		if (answer === "deny") return finish("declined");
-
 		if (!save) {
 			leaf.override(settings, value);
 			host.applied({ path: leaf.id, value: leaf.get(settings), settings, save });

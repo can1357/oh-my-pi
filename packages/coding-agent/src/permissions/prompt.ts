@@ -371,7 +371,7 @@ export async function buildToolApprovalPromptText(
 	return { full, compact };
 }
 
-function sanitizeSingleLineLabel(text: string): string {
+export function sanitizeSingleLineLabel(text: string): string {
 	return sanitizeText(text.replace(/[\r\n\t]+/g, " ")).trim();
 }
 
@@ -572,19 +572,7 @@ export async function requestPermissionPrompt(
 	},
 ): Promise<PermissionPromptOutcome> {
 	const prepared = preparePermissionPrompt(promptSpec, fallback);
-	const dialogOptions =
-		fallback.signal !== undefined || prepared.timeoutMs !== undefined
-			? {
-					...(fallback.signal !== undefined ? { signal: fallback.signal } : {}),
-					...(prepared.timeoutMs !== undefined ? { timeout: prepared.timeoutMs } : {}),
-				}
-			: undefined;
-	const answer = ui.approve
-		? await ui.approve(prepared.approvalPrompt, dialogOptions)
-		: approvalAnswerForChoice(
-				prepared.approvalPrompt,
-				await ui.select(prepared.approvalPrompt.full, approvalChoiceLabels(prepared.approvalPrompt), dialogOptions),
-			);
+	const answer = await presentApproval(ui, prepared.approvalPrompt, fallback.signal, prepared.timeoutMs);
 	return resolvePermissionPromptOutcome(prepared, answer);
 }
 
@@ -636,18 +624,20 @@ export async function presentApproval(
 	timeoutMs?: number,
 ): Promise<ExtensionApprovalAnswer> {
 	const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+	let timedOut = false;
 	const dialogOptions =
 		signal !== undefined || hasTimeout
 			? {
 					...(signal !== undefined ? { signal } : {}),
-					...(hasTimeout ? { timeout: timeoutMs } : {}),
+					...(hasTimeout ? { timeout: timeoutMs, onTimeout: () => (timedOut = true) } : {}),
 				}
 			: undefined;
 	if (ui.approve) {
-		return acceptedApprovalAnswer(promptSpec, await ui.approve(promptSpec, dialogOptions)) ?? { kind: "deny" };
+		const rawAnswer = await ui.approve(promptSpec, dialogOptions);
+		if (timedOut) return { kind: "timeout" };
+		return acceptedApprovalAnswer(promptSpec, rawAnswer) ?? { kind: "deny" };
 	}
-	return approvalAnswerForChoice(
-		promptSpec,
-		await ui.select(promptSpec.full, approvalChoiceLabels(promptSpec), dialogOptions),
-	);
+	const choice = await ui.select(promptSpec.full, approvalChoiceLabels(promptSpec), dialogOptions);
+	if (timedOut) return { kind: "timeout" };
+	return approvalAnswerForChoice(promptSpec, choice);
 }

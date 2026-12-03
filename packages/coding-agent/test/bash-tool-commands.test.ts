@@ -18,6 +18,8 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
@@ -482,9 +484,10 @@ describe("eval sh() bash interceptor (#20033)", () => {
 		await Bun.write(path.join(cwd, "f.txt"), "content");
 	});
 	function interceptedSession(enabled: boolean): ToolSession {
+		const settings = Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled });
 		return bashSession([], {
-			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled }),
-			getToolContext: () => ({ toolNames: ["bash", "read"] }) as unknown as AgentToolContext,
+			settings,
+			getToolContext: () => ({ settings, toolNames: ["bash", "read"] }) as unknown as AgentToolContext,
 		});
 	}
 
@@ -501,5 +504,231 @@ describe("eval sh() bash interceptor (#20033)", () => {
 		expect(ok).toEqual({ output: "hi\n", exitCode: 0 });
 		const off = await runEvalShell({ command: "cat f.txt" }, { session: interceptedSession(false) });
 		expect(off).toEqual({ output: "content", exitCode: 0 });
+	});
+});
+
+describe("eval sh() permission gates, redaction, broker, and anonymous grants", () => {
+	it("redacts secrets in judge/prompt/status, routes through approvalBroker, formats nudge, and reports distinct block reasons", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-eval-shell-perm-"));
+		const policyPath = path.join(agentDir, "eval-shell.rego");
+		try {
+			await Bun.write(
+				policyPath,
+				`package omp.permissions
+import rego.v1
+
+nudge contains {
+	"rule_id": "test.nudge_cmd",
+	"nudge_key": "eval_sh_nudge",
+	"reason": "Review command first",
+	"directions": "Use a safer alternative.",
+} if {
+	input.subject.kind == "bash"
+	contains(input.subject.command, "NUDGE_CMD")
+}
+
+judge_checks contains {
+	"id": "test.judge_cmd",
+	"question": "Is this command risky?",
+	"threshold": 0.5,
+	"on_match": {
+		"action": "prompt",
+		"reason": "Judge flagged secret-bearing command",
+		"prompt": {
+			"cacheable": true,
+			"options": [{
+				"id": "allow_session",
+				"label": "Allow for session",
+				"grant": {
+					"scope": "session",
+					"key": "sh_secret_grant",
+					"fact": {"kind": "sh_secret"}
+				}
+			}]
+		}
+	}
+} if {
+	input.subject.kind == "bash"
+	contains(input.subject.command, "JUDGE_CMD")
+}
+
+approve contains {"rule_id": "test.sh_granted"} if {
+	some g in input.grants
+	g.key == "sh_secret_grant"
+}
+`,
+			);
+			const settings = Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"permissions.policies": [policyPath],
+			});
+			settings.getAgentDir = () => agentDir;
+
+			const judgeStates: unknown[] = [];
+			const prompts: Array<{ full: string; compact: string }> = [];
+			const statuses: JsStatusEvent[] = [];
+			const journal = SessionManager.inMemory();
+			const events: Array<{ type: string; reason?: string; answerable?: boolean }> = [];
+			const broker = new ApprovalBroker({
+				hasHandlers: () => true,
+				emit: async event => {
+					events.push(event);
+				},
+				records: () => journal,
+			});
+			let nextAnswer: "deny" | "timeout" = "deny";
+			const context = {
+				settings,
+				hasUI: true,
+				ui: {
+					approve: async (prompt: { full: string; compact: string }) => {
+						prompts.push(prompt);
+						return { kind: nextAnswer };
+					},
+					select: async () => undefined,
+				},
+				approvalBroker: broker,
+				toolSecrets: {
+					prepareArguments: (a: Record<string, unknown>) => a,
+					sanitizeArguments: (a: Record<string, unknown>) => a,
+					transformResult: <T>(r: T) => r,
+					sanitizeText: (t: string) => t.replaceAll("RAW_SECRET_TOKEN", "<redacted>"),
+				},
+			} as unknown as AgentToolContext;
+
+			const session = bashSession([], {
+				settings,
+				getSessionId: () => "eval-sh-sess",
+				getToolContext: () => context,
+				getJudge: () =>
+					({
+						label: "test-judge",
+						judge: async (req: { state: unknown; questions: Record<string, unknown> }) => {
+							judgeStates.push(req.state);
+							const answers: Record<string, { noul: number }> = {};
+							for (const key of Object.keys(req.questions)) answers[key] = { noul: 0.9 };
+							return { answers };
+						},
+					}) as never,
+			});
+
+			// 1. Nudge uses PermissionNudgeError formatting.
+			const nudged = await runEvalShell(
+				{ command: "echo NUDGE_CMD" },
+				{ session, emitStatus: event => statuses.push(event) },
+			);
+			expect(nudged.exitCode).toBe(1);
+			expect(nudged.output).toContain("[Permission nudge] Review command first");
+			expect(nudged.output).toContain("Alternative approach: Use a safer alternative.");
+
+			// 2. Secret in command is redacted before judge, prompt, and status emission, and routes via approvalBroker.
+			const denied = await runEvalShell(
+				{ command: "echo JUDGE_CMD RAW_SECRET_TOKEN" },
+				{ session, emitStatus: event => statuses.push(event) },
+			);
+			expect(denied.exitCode).toBe(1);
+			expect(denied.output).toContain("denied by user");
+			expect(JSON.stringify(judgeStates)).not.toContain("RAW_SECRET_TOKEN");
+			expect(JSON.stringify(judgeStates)).toContain("<redacted>");
+			expect(prompts[0]?.full).not.toContain("RAW_SECRET_TOKEN");
+			expect(prompts[0]?.compact).toContain("Reason: Judge flagged secret-bearing command");
+			expect(JSON.stringify(statuses)).not.toContain("RAW_SECRET_TOKEN");
+			expect(events.some(e => e.type === "tool_approval_requested")).toBe(true);
+
+			// 3. Timeout reports distinct timeout message.
+			nextAnswer = "timeout";
+			const timedOut = await runEvalShell({ command: "echo JUDGE_CMD" }, { session });
+			expect(timedOut.exitCode).toBe(1);
+			expect(timedOut.output).toBe("Blocked: Command approval timed out");
+
+			// 4. Missing UI reports distinct no-UI message.
+			const noUiSettings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			const noUiSession = bashSession([], {
+				settings: noUiSettings,
+				getSessionId: () => "eval-sh-no-ui",
+				getToolContext: () => ({ hasUI: false, settings: noUiSettings }) as unknown as AgentToolContext,
+			});
+			const noUi = await runEvalShell({ command: "echo hi" }, { session: noUiSession });
+			expect(noUi.exitCode).toBe(1);
+			expect(noUi.output).toContain("no interactive UI is available");
+		} finally {
+			permissionService.clearSession("eval-sh-sess");
+			permissionService.clearSession("eval-sh-no-ui");
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not persist session-scoped grants under __eval_shell__ when realSessionId is undefined", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-eval-shell-anon-"));
+		const policyPath = path.join(agentDir, "anon.rego");
+		try {
+			await Bun.write(
+				policyPath,
+				`package omp.permissions
+import rego.v1
+
+approve contains {"rule_id": "test.granted"} if {
+	some g in input.grants
+	g.key == "anon_sh_grant"
+}
+
+prompt contains {
+	"rule_id": "test.ask_sh",
+	"reason": "Ask every time for anonymous session",
+	"prompt": {
+		"cacheable": true,
+		"options": [{
+			"id": "sess",
+			"label": "Allow for session",
+			"grant": {"scope": "session", "key": "anon_sh_grant", "fact": {"kind": "anon_sh"}}
+		}]
+	}
+} if {
+	input.subject.kind == "bash"
+}
+`,
+			);
+			const settings = Settings.isolated({ "permissions.policies": [policyPath] });
+			settings.getAgentDir = () => agentDir;
+			let promptCount = 0;
+			const context = {
+				settings,
+				hasUI: true,
+				ui: {
+					approve: async () => {
+						promptCount++;
+						return { kind: "option", id: "sess", always: false } as const;
+					},
+					select: async () => undefined,
+				},
+			} as unknown as AgentToolContext;
+			const session = bashSession([], {
+				settings,
+				getSessionId: () => null,
+				getToolContext: () => context,
+			});
+			const first = await runEvalShell({ command: "echo first" }, { session });
+			const second = await runEvalShell({ command: "echo second" }, { session });
+			expect(first.exitCode).toBe(0);
+			expect(second.exitCode).toBe(0);
+			expect(promptCount).toBe(2);
+			expect(permissionService.listGrants("__eval_shell__", settings, agentDir)).toEqual([]);
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	it("fails closed without automatic approvals when toolContext omits settings", async () => {
+		const settings = Settings.isolated({
+			"bash.autoBackground.enabled": false,
+			"tools.approvalMode": "yolo",
+		});
+		const session = bashSession([], {
+			settings,
+			getToolContext: () => ({ toolNames: ["bash"] }) as unknown as AgentToolContext,
+		});
+		const result = await runEvalShell({ command: "echo hi" }, { session });
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toContain("Command requires approval, but no interactive UI is available");
 	});
 });

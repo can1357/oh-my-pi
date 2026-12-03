@@ -22,6 +22,7 @@ import { cfgPermissionsPolicies } from "./settings";
 import type {
 	ApprovalMode,
 	BashSegmentStatus,
+	GrantScope,
 	InlinePolicyModule,
 	PermissionDecision,
 	PermissionExplainResult,
@@ -415,7 +416,7 @@ export class PermissionService {
 	/** Revoke grants matching `(scope, key)`, optionally constrained by `issuer` and canonical `workspaceCwd`. */
 	revokeGrant(
 		sessionId: string,
-		scope: "session" | "persistent",
+		scope: GrantScope,
 		key: string,
 		options?: {
 			issuer?: PolicyScope;

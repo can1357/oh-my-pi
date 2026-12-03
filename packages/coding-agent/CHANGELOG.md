@@ -23,6 +23,7 @@
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
 - Core tool execution, `bash`, and compaction nudge resets now evaluate approvals, `bash.patterns`, `bashInterceptor`, `toolInterceptor`, and `tools.restrictedFolders` through the embedded Rego permissions engine ([#22297](https://github.com/can1357/oh-my-pi/pull/22297) by [@asuffield](https://github.com/asuffield))
+- `cfg://` writes, `computer.control`, eval preludes, and `eval`'s `sh()` helper now evaluate approvals through the embedded Rego permissions engine; `sh()` inherits bash approval modes and can require an interactive UI under stricter modes ([#22295](https://github.com/can1357/oh-my-pi/pull/22295) by [@asuffield](https://github.com/asuffield))
 
 ### Fixed
 

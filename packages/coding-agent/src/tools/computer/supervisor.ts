@@ -6,8 +6,16 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
-import type { ApprovalPolicy } from "../../permissions";
-import { type ApprovalContextSource, resolveApproval, resolveApprovalFromContext } from "../approval";
+import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
+import {
+	createAiPermissionJudge,
+	executeTimeApprovalSettings,
+	type PermissionDecision,
+	PermissionNudgeError,
+	type PermissionRequest,
+	permissionService,
+	requestPermissionPrompt,
+} from "../../permissions";
 import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
@@ -34,15 +42,6 @@ const SMOKE_TIMEOUT_MS = 5_000;
 // the first ensure may load the desktop addon, so it shares the start budget.
 const CAPABILITIES_TIMEOUT_MS = 10_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
-
-/**
- * The user's `tools.approval["computer.control"]` policy. The approval mode never decides it: the default `yolo`
- * would hand the user's foreground to every headless run, so without an explicit entry the user is asked.
- */
-function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
-	const { userPolicies } = resolveApprovalFromContext(context);
-	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
-}
 
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
@@ -447,39 +446,182 @@ export class ComputerSupervisor implements ComputerController {
 		pending: PendingRun,
 		controller: AbortController,
 	): Promise<ControlVerdict> {
+		const hasPositiveBudget = message.timeoutMs > 0;
+		const deadlineAt = Date.now() + Math.max(0, message.timeoutMs);
+		const answerDeadline = hasPositiveBudget ? AbortSignal.timeout(message.timeoutMs) : undefined;
+		const evalSignal = answerDeadline ? AbortSignal.any([controller.signal, answerDeadline]) : controller.signal;
 		const context = pending.context ?? this.#session.getToolContext?.();
-		const policy = controlPolicy(context ?? { settings: this.#session.settings });
+		const approvalOptions = executeTimeApprovalSettings(context, this.#session.settings);
+		const approvalSettings = approvalOptions.settings;
+		const sanitizeText = context?.toolSecrets?.sanitizeText;
+		const displayReason = sanitizeText ? sanitizeText(message.reason) : message.reason;
+		const privateApproval = displayReason !== message.reason;
+		const configuredJudgeTimeoutMs = approvalSettings ? cfgJudgmentAttemptTimeoutMs.get(approvalSettings) : undefined;
+		const judgeTimeoutMs =
+			hasPositiveBudget && configuredJudgeTimeoutMs !== undefined
+				? Math.min(configuredJudgeTimeoutMs, message.timeoutMs)
+				: hasPositiveBudget
+					? message.timeoutMs
+					: configuredJudgeTimeoutMs;
+		const judge = this.#session.getJudge
+			? createAiPermissionJudge(
+					() => this.#session.getJudge?.("tool-interceptor", approvalSettings),
+					"computer.control",
+					{ reason: displayReason },
+					{
+						timeoutMs: judgeTimeoutMs,
+						warnScope: approvalSettings,
+						...(sanitizeText ? { sanitizeText } : {}),
+					},
+				)
+			: undefined;
+		const realSessionId =
+			(context?.sessionManager?.getSessionId?.() ?? this.#session.getSessionId?.() ?? undefined) || undefined;
+		const permissionSessionId = realSessionId ?? "__computer__";
+		const request: PermissionRequest = {
+			session_id: permissionSessionId,
+			channel: "computer",
+			subject: { kind: "capability", name: "computer.control", tier: "exec" },
+			args: { reason: message.reason },
+			targets: [],
+			restriction_paths: [],
+			available_tools: context?.toolNames ?? [],
+			provider_safety_checks: [],
+			has_ui: Boolean(context?.ui) && context?.hasUI !== false,
+			auto_approve: context?.autoApprove === true,
+			acp_bypass: false,
+			...(privateApproval ? { private_approval: true, project_args: { reason: displayReason } } : {}),
+		};
+		let decision: PermissionDecision;
+		try {
+			if (!hasPositiveBudget) {
+				const cachedDiscovery = permissionService.getCachedPluginDiscovery(this.#session.cwd);
+				if (!cachedDiscovery) {
+					return controller.signal.aborted || this.#pending.get(message.runId) !== pending
+						? "denied"
+						: "unanswered";
+				}
+				decision = permissionService.evaluateSync(request, {
+					...approvalOptions,
+					cwd: this.#session.cwd,
+					pluginDiscovery: cachedDiscovery,
+				});
+				if (decision.judge_checks && decision.judge_checks.length > 0 && decision.action !== "deny") {
+					return controller.signal.aborted || this.#pending.get(message.runId) !== pending
+						? "denied"
+						: "unanswered";
+				}
+			} else {
+				decision = await untilAborted(evalSignal, () =>
+					permissionService.evaluate(request, {
+						...approvalOptions,
+						cwd: this.#session.cwd,
+						judge,
+						signal: evalSignal,
+						...(sanitizeText ? { sanitizeText } : {}),
+					}),
+				);
+			}
+		} catch (error) {
+			if (answerDeadline?.aborted && !controller.signal.aborted) {
+				return this.#pending.get(message.runId) !== pending ? "denied" : "unanswered";
+			}
+			throw error;
+		}
 		let verdict: ControlVerdict;
-		if (policy === "allow") {
+		if (decision.action === "approve") {
 			verdict = "approved";
-		} else if (policy === "deny") {
+		} else if (decision.action === "deny") {
 			verdict = "denied";
+		} else if (decision.action === "nudge") {
+			const nudgeKey = permissionService.recordDecisionNudge(
+				permissionSessionId,
+				decision,
+				"computer.control",
+				approvalSettings,
+			);
+			throw new PermissionNudgeError(decision, nudgeKey);
 		} else if (!context?.ui || context.hasUI === false) {
 			verdict = "no-ui";
-		} else if (message.timeoutMs <= 0) {
-			// The run has no time left to wait in; a prompt would close before anyone could answer it.
-			verdict = "unanswered";
 		} else {
-			// The prompt closes before the run's deadline, so the script hears that nobody answered. The deadline
-			// aborts the dialog rather than riding its `timeout` option: a timed-out TUI confirm picks its
-			// highlighted option, which is Yes.
-			const deadline = AbortSignal.timeout(message.timeoutMs);
-			const signal = AbortSignal.any([controller.signal, deadline]);
-			let approved = false;
-			try {
-				approved =
-					!signal.aborted &&
-					(await untilAborted(signal, () =>
-						context.ui!.confirm(
-							"Allow foreground computer control?",
-							`${message.reason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
-							{ signal },
-						),
-					)) === true;
-			} catch (error) {
-				if (!deadline.aborted || controller.signal.aborted) throw error;
+			const remainingMs = deadlineAt - Date.now();
+			if (!hasPositiveBudget || answerDeadline?.aborted || remainingMs <= 0) {
+				// The run has no time left to wait in; a prompt would close before anyone could answer it.
+				verdict = "unanswered";
+			} else {
+				// The prompt closes before the run's deadline, so the script hears that nobody answered.
+				const effectiveMs =
+					decision.prompt?.timeout_ms !== undefined && decision.prompt.timeout_ms > 0
+						? Math.min(remainingMs, decision.prompt.timeout_ms)
+						: remainingMs;
+				const promptDeadline = AbortSignal.timeout(effectiveMs);
+				const signal = answerDeadline
+					? AbortSignal.any([controller.signal, answerDeadline, promptDeadline])
+					: AbortSignal.any([controller.signal, promptDeadline]);
+				let approved = false;
+				// A custom prompt's own timeout can close the dialog before `deadline` fires; nobody answered either way.
+				let timedOut = false;
+				try {
+					const hasCustomPrompt = Boolean(
+						decision.prompt?.options?.length ||
+						decision.prompt?.title ||
+						decision.prompt?.details?.length ||
+						decision.prompt?.once_label ||
+						decision.reason,
+					);
+					if (!signal.aborted && hasCustomPrompt) {
+						const title = "Allow foreground computer control?";
+						const sanitizedReason = decision.reason
+							? sanitizeText
+								? sanitizeText(decision.reason)
+								: decision.reason
+							: "";
+						const reasonLine = sanitizedReason ? `\nReason: ${sanitizedReason}` : "";
+						const body = `${displayReason}${reasonLine}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`;
+						const outcome = await untilAborted(signal, () =>
+							requestPermissionPrompt(
+								context.ui!,
+								{
+									...decision.prompt,
+									timeout_ms: effectiveMs,
+								},
+								{
+									full: `${title}\n${body}`,
+									compact: `${title}\n${displayReason}${reasonLine}`,
+									signal,
+									...(sanitizeText ? { sanitizeText } : {}),
+								},
+							),
+						);
+						approved = outcome.approved;
+						timedOut = outcome.timedOut;
+						const grantsToRecord = privateApproval
+							? []
+							: realSessionId !== undefined
+								? outcome.grantsToRecord
+								: outcome.grantsToRecord.filter(g => g.scope === "persistent");
+						if (outcome.approved && grantsToRecord.length > 0) {
+							permissionService.recordGrants(permissionSessionId, grantsToRecord, approvalSettings);
+						}
+					} else if (!signal.aborted) {
+						approved =
+							(await untilAborted(signal, () =>
+								context.ui!.confirm(
+									"Allow foreground computer control?",
+									`${displayReason}\n\nFor this task only. Use the host interrupt to stop and revoke control. This does not authorize external side effects.`,
+									{ signal },
+								),
+							)) === true;
+					}
+				} catch (error) {
+					if ((!promptDeadline.aborted && !answerDeadline?.aborted) || controller.signal.aborted) throw error;
+				}
+				verdict = approved
+					? "approved"
+					: promptDeadline.aborted || answerDeadline?.aborted || timedOut
+						? "unanswered"
+						: "denied";
 			}
-			verdict = approved ? "approved" : deadline.aborted ? "unanswered" : "denied";
 		}
 		return controller.signal.aborted || this.#pending.get(message.runId) !== pending ? "denied" : verdict;
 	}

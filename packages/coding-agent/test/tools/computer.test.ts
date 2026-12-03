@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inspect } from "node:util";
@@ -8,6 +9,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
@@ -2296,6 +2298,207 @@ describe("expanded computer APIs", () => {
 		expect(native.acquireCount).toBe(0);
 	});
 
+	it("answers unanswered when a custom prompt times out on its own before the run's deadline", async () => {
+		// A policy prompt's `timeout_ms` can close the dialog while the run's deadline is still open.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-computer-prompt-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const policy = path.join(dir, "computer.rego");
+		await Bun.write(
+			policy,
+			[
+				"package omp.permissions",
+				"import rego.v1",
+				'prompt contains {"rule_id": "test.computer_prompt", "reason": "Policy asks", "prompt": {"timeout_ms": 1000, "options": []}} if {',
+				'\tinput.subject.kind == "capability"',
+				'\tinput.subject.name == "computer.control"',
+				"}",
+			].join("\n"),
+		);
+		const native = new FakeNativeSession();
+		const session = toolSession({ "permissions.policies": [policy] });
+		const host = supervisor(() => liveWorker(native), { session });
+		const approve = vi.fn(async () => ({ kind: "timeout" }) as const);
+		const context = {
+			hasUI: true,
+			ui: { approve, confirm: async () => true },
+			settings: session.settings,
+		} as unknown as AgentToolContext;
+		const result = await host.run(acquire("Timed out"), 60_000, snapshot(), undefined, context);
+		expect(approve).toHaveBeenCalledTimes(1);
+		expect(result.returnValue).toEqual({ active: false, reason: "unanswered" });
+		expect(native.acquireCount).toBe(0);
+	});
+
+	it("falls back to deadline unanswered when custom prompt runs on ui.select without ui.approve, redacts reasonLine in compact, skips anonymous session grants, and throws PermissionNudgeError on nudge", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-computer-fixes-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const policy = path.join(dir, "computer.rego");
+		await Bun.write(
+			policy,
+			`package omp.permissions
+import rego.v1
+
+nudge contains {
+	"rule_id": "test.computer_nudge",
+	"nudge_key": "comp_nudge",
+	"reason": "Prefer window input",
+	"directions": "Use win.click instead.",
+} if {
+	input.subject.kind == "capability"
+	input.subject.name == "computer.control"
+	input.args.reason == "Nudge me"
+}
+
+prompt contains {
+	"rule_id": "test.computer_select_timeout",
+	"reason": "Policy asks SECRET_CTRL",
+	"prompt": {
+		"timeout_ms": 100,
+		"options": [{
+			"id": "sess",
+			"label": "Allow for session",
+			"grant": {"scope": "session", "key": "comp_anon", "fact": {"kind": "comp"}}
+		}]
+	}
+} if {
+	input.subject.kind == "capability"
+	input.subject.name == "computer.control"
+	input.args.reason != "Nudge me"
+}
+`,
+		);
+		const native = new FakeNativeSession();
+		const session = toolSession({ "permissions.policies": [policy] });
+		session.settings.getAgentDir = () => dir;
+		const host = supervisor(() => liveWorker(native), { session });
+
+		// 1. Nudge surfaces PermissionNudgeError message back to the model.
+		await expect(
+			host.run(acquire("Nudge me"), 5_000, snapshot(), undefined, {
+				hasUI: true,
+				ui: { confirm: async () => true },
+				settings: session.settings,
+			} as unknown as AgentToolContext),
+		).rejects.toThrow(/\[Permission nudge\] Prefer window input[\s\S]*Use win\.click instead\./);
+
+		// 2. ui.select without ui.approve receives effectiveMs + onTimeout so even returning the highlighted Approve label on expiry resolves "unanswered".
+		const seenSelectTimeouts: Array<number | undefined> = [];
+		const selectResult = await host.run(acquire("Select timeout"), 5_000, snapshot(), undefined, {
+			hasUI: true,
+			ui: {
+				select: async (
+					_title: string,
+					opts: string[],
+					dialogOpts?: { timeout?: number; onTimeout?: () => void; signal?: AbortSignal },
+				) => {
+					seenSelectTimeouts.push(dialogOpts?.timeout);
+					dialogOpts?.onTimeout?.();
+					return opts[0];
+				},
+			},
+			settings: session.settings,
+		} as unknown as AgentToolContext);
+		expect(seenSelectTimeouts).toEqual([100]);
+		expect(selectResult.returnValue).toEqual({ active: false, reason: "unanswered" });
+
+		// 3. ui.approve gets clamped effectiveMs, compact includes redacted reasonLine, privateApproval strips options, and anonymous session grants are skipped.
+		const seenPrompts: Array<{ compact: string; options?: unknown; timeout?: number }> = [];
+		const approveResult = await host.run(acquire("Approve SECRET_CTRL"), 5_000, snapshot(), undefined, {
+			hasUI: true,
+			ui: {
+				approve: async (prompt: { compact: string; options?: unknown }, dialogOpts?: { timeout?: number }) => {
+					seenPrompts.push({ compact: prompt.compact, options: prompt.options, timeout: dialogOpts?.timeout });
+					return { kind: "once" } as const;
+				},
+			},
+			toolSecrets: {
+				prepareArguments: (a: Record<string, unknown>) => a,
+				sanitizeArguments: (a: Record<string, unknown>) => a,
+				transformResult: <T>(r: T) => r,
+				sanitizeText: (t: string) => t.replaceAll("SECRET_CTRL", "<redacted>"),
+			},
+			settings: session.settings,
+		} as unknown as AgentToolContext);
+		expect(approveResult.returnValue).toEqual({ active: true });
+		expect(seenPrompts[0]?.timeout).toBe(100);
+		expect(seenPrompts[0]?.options).toBeUndefined();
+		expect(seenPrompts[0]?.compact).toContain("Reason: Policy asks <redacted>");
+		expect(seenPrompts[0]?.compact).not.toContain("SECRET_CTRL");
+
+		await host.revokeControl();
+		const anonGrantResult = await host.run(acquire("Approve normal"), 5_000, snapshot(), undefined, {
+			hasUI: true,
+			ui: {
+				approve: async () => ({ kind: "option", id: "sess", always: false }) as const,
+			},
+			settings: session.settings,
+		} as unknown as AgentToolContext);
+		expect(anonGrantResult.returnValue).toEqual({ active: true });
+		expect(permissionService.listGrants("__computer__", session.settings, dir)).toEqual([]);
+	});
+
+	it("bounds computer.control policy evaluation by the worker answer budget and clamps later prompts to the remaining time", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-computer-budget-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const native = new FakeNativeSession();
+		const session = toolSession();
+		session.settings.getAgentDir = () => dir;
+		const host = supervisor(() => liveWorker(native), { session });
+
+		// 1. Slow evaluation exceeding the worker's answer budget aborts and returns `{ active: false, reason: "unanswered" }` instead of timing out the whole run.
+		const evalSpy = vi.spyOn(permissionService, "evaluate").mockImplementation((_req, opts) => {
+			const { promise, reject } = Promise.withResolvers<never>();
+			opts.signal?.addEventListener("abort", () => reject(opts.signal?.reason ?? new Error("aborted")), {
+				once: true,
+			});
+			return promise;
+		});
+		try {
+			const overrunResult = await host.run(
+				acquire("Slow judge"),
+				1_200,
+				snapshot(),
+				undefined,
+				confirmationContext(async () => true),
+			);
+			expect(overrunResult.returnValue).toEqual({ active: false, reason: "unanswered" });
+			expect(native.acquireCount).toBe(0);
+		} finally {
+			evalSpy.mockRestore();
+		}
+
+		// 2. Partial delay during evaluation reduces the timeout passed to a subsequent prompt to the remaining budget.
+		const partialSpy = vi.spyOn(permissionService, "evaluate").mockImplementation(async () => {
+			await Bun.sleep(250);
+			return {
+				action: "prompt",
+				source: "user",
+				rule_id: "test.slow_prompt",
+				reason: "Slow policy",
+				prompt: { timeout_ms: 5_000, options: [] },
+			};
+		});
+		try {
+			const seenPromptTimeouts: Array<number | undefined> = [];
+			const partialResult = await host.run(acquire("Delayed prompt"), 1_200, snapshot(), undefined, {
+				hasUI: true,
+				ui: {
+					approve: async (_prompt: unknown, dialogOpts?: { timeout?: number }) => {
+						seenPromptTimeouts.push(dialogOpts?.timeout);
+						return { kind: "deny" } as const;
+					},
+				},
+				settings: session.settings,
+			} as unknown as AgentToolContext);
+			expect(partialResult.returnValue).toEqual({ active: false, reason: "denied" });
+			expect(seenPromptTimeouts).toHaveLength(1);
+			// Worker reserves 300ms (quarter of 1200ms) -> 900ms budget; minus 250ms eval delay -> <= 700ms remaining.
+			expect(seenPromptTimeouts[0]!).toBeGreaterThan(0);
+			expect(seenPromptTimeouts[0]!).toBeLessThanOrEqual(700);
+		} finally {
+			partialSpy.mockRestore();
+		}
+	});
 	it("revokes an acquired grant on worker error and disposal", async () => {
 		const native = new FakeNativeSession();
 		const host = supervisor(() => liveWorker(native));

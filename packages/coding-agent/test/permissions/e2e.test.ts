@@ -21,6 +21,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -30,6 +31,7 @@ import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { loadTrustedSessionExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/session-discovery";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
@@ -57,6 +59,7 @@ beforeAll(() => {
 });
 
 afterEach(async () => {
+	setCfgApprovalHost(null);
 	vi.restoreAllMocks();
 	for (const session of openSessions.splice(0)) {
 		await session.dispose();
@@ -765,6 +768,67 @@ judge_checks contains {
 		const [allowed] = await runToolTurn(session2, [{ name: "bash", arguments: { command: cmd } }]);
 		expect(allowed!.isError).toBe(false);
 		expect(fs.readFileSync(outFile, "utf8")).toBe("JUDGE_TARGET");
+	}, 30_000);
+
+	it("gates real cfg:// writes through WriteTool inside AgentSession with custom Rego deny + session approval grant", async () => {
+		const ws = makeWorkspace();
+		fs.writeFileSync(path.join(ws.agentDir, "config.yml"), "tools:\n  approvalMode: yolo\n");
+		fs.writeFileSync(
+			path.join(ws.agentDir, "policies", "cfg-guard.rego"),
+			`package omp.permissions
+import rego.v1
+
+deny contains {
+	"rule_id": "op.lock_approval_mode",
+	"reason": "Changing tools.approvalMode via cfg:// is locked by policy.",
+	"directions": "Edit ~/.omp/agent/config.yml manually instead.",
+} if {
+	input.subject.kind == "cfg"
+	input.subject.cfg_key == "tools.approvalMode"
+}
+`,
+		);
+
+		const { uiContext } = makeUiContext(() => ({ kind: "deny" }));
+		const { session } = await openSession({
+			ws,
+			uiContext,
+			toolNames: ["write", "read"],
+			settingsApproval: true,
+		});
+
+		const cfgPrompts: string[] = [];
+		setCfgApprovalHost({
+			approve: async req => {
+				cfgPrompts.push(req.path);
+				return "session";
+			},
+			applied: () => {},
+			persistentSettings: session.settings,
+		});
+
+		// 1. Locked setting is denied by Rego without prompting the user.
+		const [lockedRes] = await runToolTurn(session, [
+			{ name: "write", arguments: { path: "cfg://tools/approvalMode", content: '"always-ask"' } },
+		]);
+		expect(lockedRes!.isError).toBe(true);
+		expect(resultText(lockedRes!)).toContain("Changing tools.approvalMode via cfg:// is locked by policy.");
+		expect(cfgPrompts).toEqual([]);
+
+		// 2. Unlocked setting prompts once, applies the change, and remembers the session grant for a second write.
+		const [firstCfg] = await runToolTurn(session, [
+			{ name: "write", arguments: { path: "cfg://advisor/enabled", content: "true" } },
+		]);
+		expect(firstCfg!.isError).toBe(false);
+		expect(cfgAdvisorEnabled.get(session.settings)).toBe(true);
+		expect(cfgPrompts).toEqual(["advisor.enabled"]);
+
+		const [secondCfg] = await runToolTurn(session, [
+			{ name: "write", arguments: { path: "cfg://advisor/enabled", content: "false" } },
+		]);
+		expect(secondCfg!.isError).toBe(false);
+		expect(cfgAdvisorEnabled.get(session.settings)).toBe(false);
+		expect(cfgPrompts).toEqual(["advisor.enabled"]);
 	}, 30_000);
 
 	it("enforces restricted folders through symlinks, fails closed without UI, and re-gates extension tool_call input rewrites", async () => {
