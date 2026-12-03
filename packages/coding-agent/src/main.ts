@@ -121,12 +121,14 @@ import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
+	assertSessionIdAvailable,
 	findSessionContinuation,
 	type PickerListing,
 	readSessionInfo,
 	resolveResumeTarget,
 	resolveResumableSession,
 	type SessionContinuation,
+	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
@@ -956,7 +958,7 @@ async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promis
 }
 
 function resolveForeignSessionSource(
-	parsed: Pick<Args, "continue" | "fork" | "fromClaude" | "fromCodex" | "noSession" | "resume">,
+	parsed: Pick<Args, "continue" | "fork" | "fromClaude" | "fromCodex" | "noSession" | "resume" | "sessionId">,
 ): ForeignSessionSource | undefined {
 	if (parsed.fromClaude && parsed.fromCodex) {
 		throw new SessionResolutionError("--from-claude and --from-codex cannot be used together");
@@ -966,8 +968,10 @@ function resolveForeignSessionSource(
 	if (parsed.noSession) {
 		throw new SessionResolutionError(`--from-${source} requires session persistence`);
 	}
-	if (parsed.continue || parsed.resume || parsed.fork) {
-		throw new SessionResolutionError(`--from-${source} cannot be combined with --continue, --resume, or --fork`);
+	if (parsed.continue || parsed.resume || parsed.fork || parsed.sessionId !== undefined) {
+		throw new SessionResolutionError(
+			`--from-${source} cannot be combined with --continue, --resume, --fork, or --session-id`,
+		);
 	}
 	return source;
 }
@@ -986,6 +990,30 @@ const SESSION_NOT_FOUND_HINT =
 
 function sessionNotFound(sessionArg: string): SessionResolutionError {
 	return new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);
+}
+
+const SESSION_ID_HINT = "--session-id starts a new session; resume an existing one with `omp --resume <id>`.";
+
+/**
+ * Refuses `--session-id` beside a flag that resumes a session, or naming an id that is not a lowercase UUID or
+ * that a session already carries.
+ */
+async function assertSessionIdArg(
+	parsed: Pick<Args, "continue" | "noSession" | "resume" | "sessionDir">,
+	sessionId: string,
+): Promise<void> {
+	if (parsed.continue || parsed.resume !== undefined) {
+		throw new SessionResolutionError(
+			"--session-id cannot be combined with --continue, --resume, or --restore",
+			SESSION_ID_HINT,
+		);
+	}
+	try {
+		await assertSessionIdAvailable(sessionId, parsed.noSession ? undefined : parsed.sessionDir);
+	} catch (err) {
+		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
+		throw err;
+	}
 }
 
 /**
@@ -1251,7 +1279,8 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
 }
 
 /**
- * Resolves CLI session flags into an existing, forked, in-memory, or cancelled session manager.
+ * Resolves CLI session flags into an existing, forked, in-memory, new (named by `--session-id`), or cancelled
+ * session manager.
  * `"preliminary"` flag ownership is the startup parse, before extensions may claim a built-in-named flag;
  * `onSessionContinuation` hears when the chosen session's conversation went on in a newer file.
  */
@@ -1265,7 +1294,8 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
-	const { sessionDir } = parsed;
+	const { sessionDir, sessionId } = parsed;
+	if (sessionId !== undefined) await assertSessionIdArg(parsed, sessionId);
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
 		const forkSource = parsed.fork;
@@ -1275,6 +1305,7 @@ export async function createSessionManager(
 		try {
 			return await SessionManager.forkFrom(match?.session.path ?? forkSource, cwd, sessionDir, undefined, {
 				repairInterruptedTail: true,
+				sessionId,
 			});
 		} catch (err) {
 			if (!(err instanceof ForkSourceNotFoundError)) throw err;
@@ -1285,7 +1316,7 @@ export async function createSessionManager(
 	normalizeContinueSessionArgs(parsed);
 	if (parsed.noSession) {
 		if (options.nativeFlagOwnership !== "preliminary") validateSessionPersistenceArgs(parsed);
-		return SessionManager.inMemory();
+		return SessionManager.inMemory(undefined, undefined, { sessionId });
 	}
 
 	if (typeof parsed.resume === "string") {
@@ -1325,7 +1356,15 @@ export async function createSessionManager(
 		if (manager.getEntries().length === 0) parsed.continue = false;
 		return manager;
 	}
-	if (sessionDir) return SessionManager.create(cwd, sessionDir);
+	// A named session is new: it never auto-resumes.
+	if (sessionDir || sessionId !== undefined) {
+		return SessionManager.create(
+			cwd,
+			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
+			undefined,
+			{ sessionId },
+		);
+	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
 	// an explicit startup goal starts fresh.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {

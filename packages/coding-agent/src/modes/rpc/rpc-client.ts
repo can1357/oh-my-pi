@@ -845,12 +845,13 @@ export class RpcClient {
 	}
 
 	/**
-	 * Start a new session, optionally with parent tracking.
-	 * @param parentSession - Optional parent session path for lineage tracking
+	 * Start a new session: `parentSession` records the parent's path for lineage, `sessionId` names it in place
+	 * of a minted id.
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
+	 * @throws when `sessionId` is not a lowercase UUID or another session carries it
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "new_session", parentSession });
+	async newSession(options?: { parentSession?: string; sessionId?: string }): Promise<{ cancelled: boolean }> {
+		const response = await this.#send({ type: "new_session", ...options });
 		return this.#getData(response);
 	}
 

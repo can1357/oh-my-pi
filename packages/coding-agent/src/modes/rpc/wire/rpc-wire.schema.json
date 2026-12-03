@@ -132,7 +132,7 @@
 			},
 			{
 				"name": "new_session",
-				"doc": "Start a new session.",
+				"doc": "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
 				"params": "NewSessionParams",
 				"result": "CancellationResult",
 				"nullable": false,
@@ -6604,6 +6604,9 @@
 			"type": "object",
 			"properties": {
 				"parentSession": {
+					"type": "string"
+				},
+				"sessionId": {
 					"type": "string"
 				}
 			}

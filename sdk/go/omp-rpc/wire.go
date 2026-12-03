@@ -8245,9 +8245,10 @@ func (c Commands) Resume(ctx context.Context) error {
 // NewSessionCommand holds the parameters of "new_session".
 type NewSessionCommand struct {
 	ParentSession *string `json:"parentSession,omitempty"`
+	SessionID     *string `json:"sessionId,omitempty"`
 }
 
-// NewSession sends "new_session": Start a new session.
+// NewSession sends "new_session": Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.
 func (c Commands) NewSession(ctx context.Context, p NewSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "new_session", p, 0, &out)
