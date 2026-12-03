@@ -41,6 +41,7 @@
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
 - Native frontends preview an image a read returned when the pointer rests on its row in a read group (or on a single read's line), as the read gallery does, so pictures still preview when the gallery is folded away
+- `openai-models-list` discovery now names a model from the row's `metadata.display_name`, then top-level `display_name`, then `name` (each ignored when equal to the id), instead of only `metadata.display_name`; rows that send none of them keep the bundled catalog name ([#19566](https://github.com/can1357/oh-my-pi/pull/19566) by [@journeyWorker](https://github.com/journeyWorker))
 
 ### Fixed
 

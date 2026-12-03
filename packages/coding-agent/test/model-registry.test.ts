@@ -1912,7 +1912,7 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache("cached-compact-proxy:openai-models-list-context-v9", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("cached-compact-proxy:openai-models-list-context-v10", Date.now(), [cached], true, "", cacheDb);
 			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
 			const registry = create({ "cached-compact-proxy": provider });
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
