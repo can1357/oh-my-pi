@@ -430,6 +430,8 @@ impl Layer {
 		}
 	}
 
+	/// Pre-size for about `n` writes, capped at the layer's extent; `n` is only
+	/// a hint.
 	pub(super) fn reserve(&mut self, n: usize) {
 		self
 			.cells

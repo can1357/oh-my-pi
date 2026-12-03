@@ -73,6 +73,10 @@ struct SearchBounds {
 	max_x:           i32,
 	min_y:           i32,
 	max_y:           i32,
+	/// Columns in the box.
+	width:           i64,
+	/// Cells in the box: sizes the expansion budget and the dense store.
+	area:            i64,
 	expansion_limit: usize,
 }
 
@@ -108,21 +112,17 @@ fn search_bounds_for<S: ::std::hash::BuildHasher>(
 	let width = i64::from(max_x) - i64::from(min_x) + 1;
 	let height = i64::from(max_y) - i64::from(min_y) + 1;
 	let margin = i64::from(MIN_ROUTING_MARGIN).max((width.max(height) + 1) / 2);
-	let bounded_min_x = i64::from(min_x).saturating_sub(margin).max(0);
-	let bounded_max_x = i64::from(max_x).saturating_add(margin);
-	let bounded_min_y = i64::from(min_y).saturating_sub(margin).max(0);
-	let bounded_max_y = i64::from(max_y).saturating_add(margin);
-	let area = (bounded_max_x - bounded_min_x + 1) * (bounded_max_y - bounded_min_y + 1);
+	let clamp = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+	let min_x = clamp(i64::from(min_x).saturating_sub(margin).max(0));
+	let max_x = clamp(i64::from(max_x).saturating_add(margin));
+	let min_y = clamp(i64::from(min_y).saturating_sub(margin).max(0));
+	let max_y = clamp(i64::from(max_y).saturating_add(margin));
+	let width = i64::from(max_x) - i64::from(min_x) + 1;
+	let area = width.saturating_mul(i64::from(max_y) - i64::from(min_y) + 1);
 	let expansion_limit =
 		MAX_EXPANSION_BUDGET.min(MIN_EXPANSION_BUDGET.max(area.saturating_mul(4))) as usize;
 
-	SearchBounds {
-		min_x: bounded_min_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-		max_x: bounded_max_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-		min_y: bounded_min_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-		max_y: bounded_max_y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-		expansion_limit,
-	}
+	SearchBounds { min_x, max_x, min_y, max_y, width, area, expansion_limit }
 }
 
 const fn inside_bounds(coord: GridCoord, bounds: SearchBounds) -> bool {
@@ -172,9 +172,7 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 	// A dense store costs its whole area up front, so a search moves to one
 	// only once it has expanded a share of that area. The budget bounds its
 	// memory, and the store needs the source inside the clipped box.
-	let width = i64::from(bounds.max_x) - i64::from(bounds.min_x) + 1;
-	let height = i64::from(bounds.max_y) - i64::from(bounds.min_y) + 1;
-	let area = width.saturating_mul(height);
+	let area = bounds.area;
 	let pause = if inside_bounds(from, bounds) && area <= MAX_EXPANSION_BUDGET {
 		(area / DENSE_SHARE) as usize
 	} else {
@@ -186,7 +184,8 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 		return path;
 	}
 	let blank = Cell { cost: i32::MAX, step: None, blocked: false, avoided: false };
-	let mut dense = Dense { cells: vec![blank; area as usize], bounds, width: width as usize };
+	let mut dense =
+		Dense { cells: vec![blank; area as usize], bounds, width: bounds.width as usize };
 	for &at in grid.keys() {
 		if inside_bounds(at, bounds) {
 			dense.at(at).blocked = true;
@@ -204,26 +203,38 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 		.break_value()
 		.flatten()
 }
+
+/// The per-cell state one search runs over.
 trait Cells {
 	fn at(&mut self, at: GridCoord) -> &mut Cell;
 }
+
+/// A flat vector over the whole box, with `blocked` and `avoided` filled in
+/// up front. Unlike [`Sparse`], it marks blocked cells `avoided` too: harmless,
+/// since [`search`] skips a blocked cell other than the target before it reads
+/// `avoided`.
 struct Dense {
 	cells:  Vec<Cell>,
 	bounds: SearchBounds,
 	width:  usize,
 }
+
 impl Cells for Dense {
 	fn at(&mut self, at: GridCoord) -> &mut Cell {
 		&mut self.cells
 			[(at.y - self.bounds.min_y) as usize * self.width + (at.x - self.bounds.min_x) as usize]
 	}
 }
+
+/// A map of the cells probed so far, each looking up `grid` and `avoid` the
+/// first time it is reached.
 struct Sparse<'a, S, A> {
 	cells: HashMap<GridCoord, Cell, Fx>,
 	grid:  &'a HashMap<GridCoord, NodeId, S>,
 	avoid: &'a HashSet<GridCoord, A>,
 	to:    GridCoord,
 }
+
 impl<S: std::hash::BuildHasher, A: std::hash::BuildHasher> Cells for Sparse<'_, S, A> {
 	fn at(&mut self, next: GridCoord) -> &mut Cell {
 		self.cells.entry(next).or_insert_with(|| {
@@ -237,6 +248,7 @@ impl<S: std::hash::BuildHasher, A: std::hash::BuildHasher> Cells for Sparse<'_, 
 		})
 	}
 }
+
 /// Run A* until it finishes, or pause once it has made `pause` expansions so
 /// the caller can move its cells to another store and resume.
 fn search(
