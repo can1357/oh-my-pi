@@ -916,7 +916,9 @@ export interface ExtensionContext {
 	 * grant answers apply exactly as from the dialog (session approval, `always-ask-cached` grants).
 	 * First answer wins: false when the call is not pending (unknown, already answered, aborted, or not
 	 * `answerable`) or the prompt does not offer `answer` (no `session` label, or a grant scope it does not list).
-	 * An answer given while the call's turn is being aborted is discarded and the call fails closed.
+	 * An answer given while the call's turn is being aborted is discarded and the call fails closed, even when
+	 * this returned true. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite
+	 * it: `approved` reports the answer, and the call's tool result shows the abort.
 	 */
 	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
 	/**
@@ -1553,6 +1555,7 @@ export interface ToolApprovalResolvedEvent {
 	approvalId: string;
 	toolCallId: string;
 	toolName: string;
+	/** The answer: true when approved. A call aborted after an approval still reports `true`; its tool result shows the abort. */
 	approved: boolean;
 	reason?: string;
 	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */

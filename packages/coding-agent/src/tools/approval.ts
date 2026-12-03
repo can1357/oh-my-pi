@@ -1029,11 +1029,12 @@ export class ApprovalBroker {
 
 	/**
 	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
-	 * handlers; when it throws or the call aborts while it renders, nothing is requested or recorded. Then
-	 * `tool_approval_requested` handlers run (one may answer at once), and the dialog opens unless something
-	 * answered. Without `ui` nobody but an extension could answer, and none may: the request settles `deny`.
-	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort or while
-	 * `tool_approval_resolved` handlers run.
+	 * handlers. The journal's requested record is written first, so every request gets exactly one resolved
+	 * record, also when the prompt throws or the call aborts while it renders. Then `tool_approval_requested`
+	 * handlers run (one may answer at once), and the dialog opens unless something answered; `tool_approval_resolved`
+	 * follows only a request that was announced. Without `ui` nobody but an extension could answer, and none may:
+	 * the request settles `deny`. Rejects when the call is aborted, also when an answer lands in the same tick as
+	 * the abort or while `tool_approval_resolved` handlers run; in that last case the answer is already recorded.
 	 */
 	async request(
 		ui: ApprovalUI | undefined,
@@ -1045,7 +1046,6 @@ export class ApprovalBroker {
 		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
 		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
-		const prompt = ui || requestedHandlers || resolvedHandlers ? await untilAborted(signal, buildPrompt) : undefined;
 		await recordToolApprovalRequested(reporting.records(), {
 			toolCallId: subject.toolCallId,
 			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
@@ -1053,6 +1053,7 @@ export class ApprovalBroker {
 			approvalMode: subject.approvalMode,
 			...(subject.reason ? { reason: subject.reason } : {}),
 		});
+		let announced = false;
 		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
 			await recordToolApprovalResolved(reporting.records(), {
@@ -1062,7 +1063,8 @@ export class ApprovalBroker {
 				...(reason ? { reason } : {}),
 				by,
 			});
-			if (!resolvedHandlers) return;
+			// Handlers hear the resolution only of a request that was announced to them.
+			if (!resolvedHandlers || !announced) return;
 			// Handlers are awaited, but an aborted call does not wait on them: they finish in the background
 			// while the call takes its abort path.
 			await untilAborted(
@@ -1083,10 +1085,18 @@ export class ApprovalBroker {
 		};
 		let outcome: ApprovalOutcome;
 		try {
-			// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
-			outcome = prompt
-				? await this.#settle(ui, prompt, options, requestedHandlers)
-				: { answer: "deny", by: "local" };
+			const prompt =
+				ui || requestedHandlers || resolvedHandlers ? await untilAborted(signal, buildPrompt) : undefined;
+			if (prompt) {
+				// An abort can land between the render and here. Past this check `#settle` emits
+				// `tool_approval_requested` without awaiting first, so `announced` matches what handlers saw.
+				if (signal?.aborted) throw new AbortError(signal);
+				announced = true;
+				outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+			} else {
+				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
+				outcome = { answer: "deny", by: "local" };
+			}
 		} catch (error) {
 			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
 			throw error;
@@ -1107,7 +1117,6 @@ export class ApprovalBroker {
 		requestedHandlers: boolean,
 	): Promise<ApprovalOutcome> {
 		const { subject, signal } = options;
-		if (signal?.aborted) throw new AbortError(signal);
 		const answerable = options.answerable && ui !== undefined;
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
