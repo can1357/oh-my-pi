@@ -957,7 +957,7 @@ export interface ResolvedBedrockCompat {
 	/** See {@link BedrockCompat.streamRevision}. */
 	streamRevision?: BedrockCompat["streamRevision"];
 	/** See {@link BedrockCompat.supportsReasoningSummary}. */
-	supportsReasoningSummary: boolean;
+	supportsReasoningSummary?: BedrockCompat["supportsReasoningSummary"];
 	supportsLongPromptCacheRetention: boolean;
 	promptCacheMinimumTokens: number;
 	promptCacheMaximumCheckpoints: number;
