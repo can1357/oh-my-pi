@@ -27,7 +27,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
-const IDENTIFIER_RE = /^[a-z]+(?:[-_][a-z]+)*$/i;
+/** One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a word, number, or short tag such as `v2`, `x86`, `1080p`. */
+const NAME_SEGMENT_RE = /^(?:[a-z]+|\d+|[a-z]{1,3}\d+|\d+[a-z]{1,3})$/i;
+/** Trailing file extension (`.mp4`, `.JPG`, `.tar.gz`); credentials do not end in one. */
+const FILE_EXTENSION_RE = /\.[a-z][a-z0-9]{0,4}$/i;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
@@ -95,7 +98,8 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		((length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value)) ||
-		IDENTIFIER_RE.test(value)
+		FILE_EXTENSION_RE.test(value) ||
+		value.split(/[-_.]+/).every(segment => segment === "" || NAME_SEGMENT_RE.test(segment))
 	) {
 		return;
 	}

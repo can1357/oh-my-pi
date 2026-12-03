@@ -53,6 +53,10 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 2, end: 2 + highEntropy.length },
 	]);
 	expect(detectPastedSecrets(`unstructured text ${highEntropy}`)).toEqual([]);
+	const separated = "Xk3pQ9aZ_m2Rt7Lw-8vNc4Hy";
+	expect(detectPastedSecrets(separated).map(({ kind, value }) => [kind, value])).toEqual([
+		["high-entropy", separated],
+	]);
 });
 
 test.each([
@@ -66,6 +70,10 @@ test.each([
 	"camelCaseLongIdentifierName",
 	"a-long-but-readable-kebab-identifier",
 	"a_long_but_readable_snake_identifier",
+	"PrayStation_POEM_6_DOME_v2.mp4",
+	"PrayStation_POEM_6_DOME_v2",
+	"Screenshot_2026-12-03_11-49-51.png",
+	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
 	"API_KEY=changeme",
