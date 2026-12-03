@@ -920,10 +920,14 @@ describe("tool guard", () => {
 			await guard.check(bash, { command: "git log -p" }, "exec");
 			await guard.check(bash, { command: "git reflog -p" }, "exec");
 			git("config", "--unset", "diff.lock.textconv");
-			// A submodule's own config can name drivers that git status runs inside it.
-			git("config", "submodule.lib.url", "../lib");
+			// A gitlink's own repository can name drivers that git status runs inside it, with no submodule config.
+			git("init", "-q", "lib");
+			git("-C", "lib", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x");
+			git("add", "lib");
+			fs.mkdirSync(path.join(cwd, "docs"));
 			await guard.check(bash, { command: "git status" }, "exec");
-			expect(judge.requests).toHaveLength(5);
+			await guard.check(bash, { command: "git -C docs status" }, "exec");
+			expect(judge.requests).toHaveLength(6);
 		});
 	});
 

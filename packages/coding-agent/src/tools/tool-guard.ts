@@ -755,57 +755,107 @@ async function readScript(file: string): Promise<string> {
  * smudge and process filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`,
  * `git log -p`), an fsmonitor hook, and a signature verifier (`gpg.program`, `gpg.<format>.program`), with the
  * config that makes a commit log verify signatures on its own (`log.showSignature`, a `%G` placeholder in
- * `format.pretty` or a `pretty.<name>` alias). An initialized submodule (`submodule.<name>.url`) counts too: `git
- * status` and `git diff` recurse into it and run the drivers its own config names, which this probe does not read.
+ * `format.pretty` or a `pretty.<name>` alias).
  */
 const GIT_PROGRAM_CONFIG =
 	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor|" +
-	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+|submodule\\..+\\.url)$";
+	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+)$";
 /** Driver values that run no program of the repository's choosing: git-lfs, and fsmonitor's built-in daemon or none. */
 const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
 /** Git's false booleans; a key with no value is true. */
 const GIT_FALSE = /^(?:false|no|off|0|)$/i;
-/** How long the config probe may take; a probe that times out counts as a program that runs. */
+/** How long the probes of a read may take together; a probe that does not finish counts as a program that runs. */
 const GIT_PROBE_TIMEOUT_MS = 5_000;
+/** How `git ls-files -s -z` lists a gitlink: its mode starts an entry, after the NUL that ends the entry before. */
+const GITLINK_ENTRY = Buffer.from("\x00160000 ");
+
+/** Runs git with the read's global options, so it finds the repository the read works in. */
+function probeGit(
+	read: GitRead,
+	dir: string,
+	stop: AbortSignal,
+	args: string[],
+): Bun.Subprocess<"ignore", "pipe", "ignore"> {
+	return Bun.spawn(["git", ...read.globals, ...args], {
+		cwd: dir,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "ignore",
+		signal: stop,
+		killSignal: "SIGKILL",
+	});
+}
 
 /**
- * Whether `read`, run in `dir`, runs a program its repository's config names; any error counts as one. The probe
- * ends at the call's abort or {@link GIT_PROBE_TIMEOUT_MS}, so a stalled `git config` cannot hold the call.
+ * Whether `read`, run in `dir`, runs a program its repository names; any error counts as one. Its config may name
+ * one, and a gitlink in its index (a submodule or a nested repository) is a repository whose own config `git status`
+ * and `git diff` run once they recurse into it. The probes end at the call's abort or {@link GIT_PROBE_TIMEOUT_MS},
+ * so a stalled git cannot hold the call.
  */
 async function gitReadRunsPrograms(read: GitRead, dir: string, signal?: AbortSignal): Promise<boolean> {
+	const deadline = AbortSignal.timeout(GIT_PROBE_TIMEOUT_MS);
+	const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
 	try {
-		const child = Bun.spawn(["git", ...read.globals, "config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG], {
-			cwd: dir,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: GIT_PROBE_TIMEOUT_MS,
-			killSignal: "SIGKILL",
-			...(signal && { signal }),
-		});
-		const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-		if (code === 1) return false; // no such key
-		if (code !== 0) return true;
-		let verifier = false;
-		let showSignature = false;
-		let prettyVerifies = false;
-		// `-z` ends each entry with NUL and puts a newline between key and value; a key with no value has none.
-		for (const entry of output.split("\0")) {
-			if (entry === "") continue;
-			const newline = entry.indexOf("\n");
-			const key = newline === -1 ? entry : entry.slice(0, newline);
-			const value = newline === -1 ? undefined : entry.slice(newline + 1);
-			if (key.startsWith("submodule.")) return true;
-			if (key.startsWith("gpg.")) verifier = true;
-			else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
-			else if (key === "format.pretty" || key.startsWith("pretty."))
-				prettyVerifies ||= value?.includes("%G") === true;
-			else if (value === undefined || !SAFE_GIT_DRIVER.test(value.trim())) return true;
-		}
-		return verifier && (read.asksSignatures || (read.formatsCommits && (showSignature || prettyVerifies)));
+		return (await gitConfigRunsPrograms(read, dir, stop)) || (await gitIndexHasGitlink(read, dir, stop));
 	} catch {
 		return true;
 	}
+}
+
+/** Whether the config `read` sees names a program that it runs. */
+async function gitConfigRunsPrograms(read: GitRead, dir: string, stop: AbortSignal): Promise<boolean> {
+	const child = probeGit(read, dir, stop, ["config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG]);
+	const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+	if (code === 1) return false; // no such key
+	if (code !== 0) return true;
+	let verifier = false;
+	let showSignature = false;
+	let prettyVerifies = false;
+	// `-z` ends each entry with NUL and puts a newline between key and value; a key with no value has none.
+	for (const entry of output.split("\0")) {
+		if (entry === "") continue;
+		const newline = entry.indexOf("\n");
+		const key = newline === -1 ? entry : entry.slice(0, newline);
+		const value = newline === -1 ? undefined : entry.slice(newline + 1);
+		if (key.startsWith("gpg.")) verifier = true;
+		else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
+		else if (key === "format.pretty" || key.startsWith("pretty.")) prettyVerifies ||= value?.includes("%G") === true;
+		else if (value === undefined || !SAFE_GIT_DRIVER.test(value.trim())) return true;
+	}
+	return verifier && (read.asksSignatures || (read.formatsCommits && (showSignature || prettyVerifies)));
+}
+
+/** Whether the index of the repository `read` works in holds a gitlink; a failure to list it counts as one. */
+async function gitIndexHasGitlink(read: GitRead, dir: string, stop: AbortSignal): Promise<boolean> {
+	// `:/` lists the whole index from a subdirectory, and stays magic under `--literal-pathspecs`; the listing must
+	// not run an fsmonitor hook itself.
+	const child = probeGit(read, dir, stop, [
+		"--no-literal-pathspecs",
+		"-c",
+		"core.fsmonitor=false",
+		"ls-files",
+		"-s",
+		"-z",
+		"--",
+		":/",
+	]);
+	// A gitlink's entry may straddle two chunks, so each chunk's start is also searched after the end of the output
+	// before it, which starts as the NUL the first entry lacks.
+	const keep = GITLINK_ENTRY.length - 1;
+	let carry: Uint8Array = GITLINK_ENTRY.subarray(0, 1);
+	for await (const chunk of child.stdout) {
+		const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+		const seam = Buffer.concat([carry, bytes.subarray(0, keep)]);
+		if (seam.includes(GITLINK_ENTRY) || bytes.includes(GITLINK_ENTRY)) {
+			child.kill("SIGKILL");
+			return true;
+		}
+		carry = bytes.length >= keep ? bytes.subarray(-keep) : seam.subarray(-keep);
+	}
+	if ((await child.exited) === 0) return false;
+	// With no repository there the read fails too, before it reads any work tree; git that finds one but cannot
+	// list its index may still recurse for the read.
+	return (await probeGit(read, dir, stop, ["rev-parse", "--git-dir"]).exited) === 0;
 }
 
 /** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
