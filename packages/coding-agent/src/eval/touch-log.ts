@@ -36,6 +36,8 @@ export interface CellTouchLog {
 	/** Shared daemon touch endpoint and capability for this cell. */
 	sock: string;
 	id: string;
+	/** Snapshot one host-side helper write using this cell's destination-directory cache. */
+	beforeWrite(path: string): Promise<TouchSession>;
 	/**
 	 * Record what the cell changed so far, as {@link record} does, and keep logging from a fresh
 	 * baseline. For a call that reads the change journal while the cell runs (`commit.draft()`). Never throws.
@@ -79,6 +81,7 @@ export async function openCellTouchLog(
 	return {
 		sock: route.sock,
 		id: route.id,
+		beforeWrite: path => live.beforeWrite(path),
 		sync: () => drain("Eval touch channel not synced", () => live.flush()),
 		record: () => {
 			route.close();

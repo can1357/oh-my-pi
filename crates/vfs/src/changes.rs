@@ -83,6 +83,13 @@ pub trait ChangeSink: Send + Sync {
 		self.wants(path)
 	}
 
+	/// Whether external file writers may skip touches directly in this
+	/// canonical directory for this route. A rejection of one filename,
+	/// or a snapshot budget limit, is not a directory exclusion.
+	fn skip_touch_parent(&self, _parent: &Path) -> bool {
+		false
+	}
+
 	/// Explicitly public subtrees of a private state directory. A walk can
 	/// visit these directly without listing the private directory itself.
 	fn public_subtrees(&self, _path: &Path, _visit: &mut dyn FnMut(&Path)) {}
@@ -455,15 +462,42 @@ impl ChangeScope {
 	/// Remembers what host `path` holds before it changes; for a directory,
 	/// what every file below it holds (it is about to be removed or renamed).
 	pub(crate) fn touch(&self, path: &Path) {
-		let Some(resolved) = self.sink.resolve_path(path) else {
+		self.touch_path(path, false);
+	}
+
+	fn touch_path(&self, requested: &Path, filtered: bool) -> TouchDisposition {
+		let Some(resolved) = self.sink.resolve_path(requested) else {
 			self
 				.sink
-				.public_subtrees(path, &mut |work| self.touch(work));
-			return;
+				.public_subtrees(requested, &mut |work| self.touch(work));
+			return TouchDisposition::Handled;
 		};
 		let path = resolved.as_path();
-		if !self.accepts(path) {
-			return;
+		let entry = std::fs::symlink_metadata(path);
+		if !self.accepts(path, &entry) {
+			// Only a declined ordinary leaf can speak for siblings. Don't
+			// cache an alias spelling, a directory operation or a missing
+			// parent (change_path can resolve just the nearest ancestor).
+			if filtered
+				&& requested.as_os_str() == path.as_os_str()
+				&& path.file_name().is_some_and(|name| {
+					path
+						.as_os_str()
+						.as_encoded_bytes()
+						.ends_with(name.as_encoded_bytes())
+				})
+				&& match &entry {
+					Ok(meta) => meta.is_file(),
+					Err(err) => err.kind() == io::ErrorKind::NotFound,
+				}
+				&& let Some(parent) = path.parent()
+				&& canonical_host_path(parent).is_ok_and(|real| real.as_os_str() == parent.as_os_str())
+				&& (entry.is_ok() || std::fs::metadata(parent).is_ok_and(|m| m.is_dir()))
+				&& self.sink.skip_touch_parent(parent)
+			{
+				return TouchDisposition::SkipParent;
+			}
+			return TouchDisposition::Handled;
 		}
 		let mut touched = self.touched.lock();
 		touched.invalidate(path);
@@ -473,10 +507,11 @@ impl ChangeScope {
 				touched.paths.len() < MAX_SCOPE_FILES
 			});
 		}
+		TouchDisposition::Handled
 	}
 
-	fn accepts(&self, path: &Path) -> bool {
-		if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+	fn accepts(&self, path: &Path, entry: &io::Result<std::fs::Metadata>) -> bool {
+		if entry.as_ref().is_ok_and(|m| m.is_dir()) {
 			self.sink.wants_directory(path)
 		} else {
 			self.sink.wants(path)
@@ -493,7 +528,9 @@ impl Drop for ChangeScope {
 impl ChangeScope {
 	/// Recheck the key after disk I/O, immediately before sending content.
 	fn report(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
-		if self.sink.resolve_path(&path).is_some_and(|p| p == path) && self.accepts(&path) {
+		if self.sink.resolve_path(&path).is_some_and(|p| p == path)
+			&& self.accepts(&path, &std::fs::symlink_metadata(&path))
+		{
 			self.sink.changed(path, before, after);
 		}
 	}
@@ -511,7 +548,7 @@ impl ChangeScope {
 					.sink
 					.resolve_path(&path)
 					.is_none_or(|p| p != path.as_ref())
-				|| !self.accepts(&path)
+				|| !self.accepts(&path, &std::fs::symlink_metadata(&path))
 			{
 				continue;
 			}
@@ -763,16 +800,10 @@ impl Drop for TouchRoute {
 	}
 }
 
-fn with_route(id: &str, send: impl FnOnce(&ChangeCollector)) -> bool {
-	let Some(route) = TOUCH_ROUTES.lock().get(id).cloned() else {
-		return false;
-	};
+fn with_route<T>(id: &str, send: impl FnOnce(&ChangeCollector) -> T) -> Option<T> {
+	let route = TOUCH_ROUTES.lock().get(id).cloned()?;
 	let active = route.active.lock();
-	if !*active {
-		return false;
-	}
-	send(&route.collector);
-	true
+	active.then(|| send(&route.collector))
 }
 
 /// Borrow a touch frame's host path: raw bytes on Unix, UTF-8 on Windows.
@@ -795,7 +826,27 @@ fn valid_path(path: &Path) -> bool {
 
 /// Records an absolute host path before its writer resumes.
 pub fn report_touch(id: &str, path: &Path) -> bool {
-	valid_path(path) && with_route(id, |collector| collector.touch(path))
+	valid_path(path) && with_route(id, |collector| collector.touch(path)).is_some()
+}
+
+/// Result of a pre-write touch whose writer opted into directory exclusions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TouchDisposition {
+	/// Invalid path or no active route; not a cacheable policy decision.
+	Refused,
+	/// Snapshot processing completed, including an ineligible individual file.
+	Handled,
+	/// The file was not captured and its entire immediate parent is excluded.
+	SkipParent,
+}
+
+/// Like [`report_touch`], also return confirmed exclusions of whole parents.
+pub fn report_filtered_touch(id: &str, path: &Path) -> TouchDisposition {
+	if !valid_path(path) {
+		return TouchDisposition::Refused;
+	}
+	with_route(id, |collector| collector.scope.touch_path(path, true))
+		.unwrap_or(TouchDisposition::Refused)
 }
 
 /// Records a committed splice. A missing route or malformed path/splice is
@@ -810,6 +861,7 @@ pub fn report_splice(id: &str, path: &Path, splice: TouchSplice<'_>) -> bool {
 				.lock()
 				.splice(path, splice, &*collector.scope.sink);
 		})
+		.is_some()
 }
 
 /// Decode a Changes body (not the frame header) and record it on `id`.
@@ -835,6 +887,7 @@ pub fn report_touch_changes(id: &str, records: &[u8]) -> bool {
 			touched.splice(path, splice, &*collector.scope.sink);
 		}
 	})
+	.is_some()
 }
 
 fn next_record<'a>(input: &mut &'a [u8]) -> Option<(&'a Path, TouchSplice<'a>)> {
