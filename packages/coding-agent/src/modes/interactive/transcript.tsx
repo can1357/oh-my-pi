@@ -1074,10 +1074,6 @@ export class TranscriptPresenter {
 		this.#host.pendingShellRuns.clear();
 	}
 
-	get hasPendingExecRuns(): boolean {
-		return this.#pendingRuns.length > 0;
-	}
-
 	#mountRun(
 		run: ExecRun,
 		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
