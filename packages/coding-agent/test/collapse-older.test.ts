@@ -140,7 +140,7 @@ describe("collapse older tool activity over Tern", () => {
 		throw new Error(`no card ${id}`);
 	}
 
-	it("stows a settled card behind the span's fold row, and Ctrl+O returns it", async () => {
+	it("leaves a settled card in the document for Tern's own work fold, and Ctrl+O opens it", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		const old = bash(ctx, "old");
@@ -150,9 +150,9 @@ describe("collapse older tool activity over Tern", () => {
 		expect(card(ui, "old").p.collapsed).toBe(false);
 
 		ctx.collapseOlderToolActivity();
-		ui.surface();
-		// The card leaves the native document; the span's fold row stands in its place.
-		expect([...(ui.tern.docs.get(ui.sf)?.nodes.values() ?? [])].some(node => node.k === "tool")).toBe(false);
+		// No fold row of omp's: the card stays, folded, for Tern to group with its run.
+		expect(card(ui, "old").p.collapsed).toBe(true);
+		expect(ui.surface().main.some(node => node.p.role === "omp.fold-group")).toBe(false);
 
 		ctx.toolOutputExpanded = true;
 		ui.surface();
