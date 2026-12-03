@@ -1,5 +1,6 @@
 //! Embedded bash engine shell execution exported via N-API.
 
+mod change_privacy;
 mod changes;
 pub mod commands;
 pub mod speech;
