@@ -5,7 +5,6 @@
 ### Added
 
 - Added `tools.approvalKeys: strict` so approval prompts ignore Enter and the arrow keys and answer only to a click, the approve key (Ctrl+Enter) or Esc ([#21419](https://github.com/can1357/oh-my-pi/issues/21419))
-- Added opt-in `task.isolation.reclaimAfterDays`: interactive launches reclaim task-isolation sandboxes in `~/.omp/wt` left by crashed or killed sessions after that many days, never touching live or retained ones ([#13202](https://github.com/can1357/oh-my-pi/issues/13202))
 - Added `agent://peers` details (cwd, session file and ID, last activity) and `agent://peers?json` ([#21567](https://github.com/can1357/oh-my-pi/issues/21567))
 - Added `--agent-name <name>` to set the agent name that rule `agents` scoping matches in `--mode rpc` / `-p` sessions ([#21415](https://github.com/can1357/oh-my-pi/issues/21415))
 - Added a per-pool `freshAgents` option to eval `workpool()` (Python `fresh_agents`) that overrides `eval.workpool.freshAgents` ([#16699](https://github.com/can1357/oh-my-pi/issues/16699))

@@ -155,7 +155,6 @@ import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
-import type * as IsolationReclaim from "./worktree/isolation-reclaim";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
@@ -206,7 +205,7 @@ import {
 	cfgSessionWorktreeScope,
 } from "./session/settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
-import { cfgTaskAgentIdleTtlMs, cfgTaskIsolationReclaimAfterDays, cfgTaskMaxRecursionDepth } from "./task/settings";
+import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
@@ -2554,13 +2553,6 @@ export async function runRootCommand(
 				const { scheduleGcAutoCompress } = require("./cli/gc-auto-compress") as typeof GcAutoCompress;
 				void scheduleGcAutoCompress(getAgentDir()).catch(error =>
 					logger.warn("Background session compression failed to start", { error: String(error) }),
-				);
-			}
-			const reclaimAfterDays = cfgTaskIsolationReclaimAfterDays.get(settingsInstance);
-			if (reclaimAfterDays > 0) {
-				const { scheduleIsolationReclaim } = require("./worktree/isolation-reclaim") as typeof IsolationReclaim;
-				void scheduleIsolationReclaim(reclaimAfterDays * 24 * 60 * 60 * 1000).catch(error =>
-					logger.warn("Reclaiming abandoned task isolations failed", { error: String(error) }),
 				);
 			}
 		};
