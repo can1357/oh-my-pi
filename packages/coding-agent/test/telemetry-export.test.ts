@@ -22,6 +22,12 @@ const OTEL_KEYS = [
 	"OTEL_TRACES_EXPORTER",
 	"OTEL_LOGS_EXPORTER",
 	"OTEL_METRICS_EXPORTER",
+	"TRACEPARENT",
+	"TRACESTATE",
+	"OMP_TRACE_AGENT_NAME",
+	"OMP_TRACE_METADATA",
+	"OMP_TRACE_TAGS",
+	"OMP_TRACE_USER_ID",
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -109,6 +115,27 @@ it("exports traces, logs, metrics and merged resource attributes", async () => {
 	expect(results).toEqual([0, 0, 0]);
 }, 20_000);
 
+it.each(["unsampled", "malformed"])(
+	"honors %s startup trace context",
+	async scenario => {
+		const env = await cleanProbeEnv();
+		expect((await runProbe("./otel-export-probe.ts", { ...env, OMP_TEST_TRACE_SCENARIO: scenario })).code).toBe(0);
+	},
+	10_000,
+);
+
+it.each(["rpc", "rpc-no-content"])(
+	"exports a launcher-parented trace for a real headless RPC turn (%s)",
+	async scenario => {
+		const env = await cleanProbeEnv();
+		expect(await runProbe("./otel-export-probe.ts", { ...env, OMP_TEST_TRACE_SCENARIO: scenario }, true)).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
+	},
+	15_000,
+);
+
 it("exits promptly when the collector accepts logs but never responds", async () => {
 	expect((await runProbe("./fixtures/otel-shutdown-probe.ts", { ...process.env })).code).toBe(0);
 }, 15_000);
@@ -139,19 +166,19 @@ describe("estimateProviderCost", () => {
 			(providerId, modelId) => providerId === "openai-codex" && modelId === "requested-model",
 		);
 
-		expect(result).toEqual({ usd: 1.1, inputUsd: 0.2, outputUsd: 0.8 });
+		expect(result).toEqual({ usd: 1.1, inputUsd: 0.2, outputUsd: 0.8, cacheReadUsd: 0.04, cacheWriteUsd: 0.06 });
 	});
-	it("preserves a provider-reported charge while distinguishing unpriced zero from a free priced request", () => {
+	it.each(["openrouter", "cline-pass"])("reports only the total for an unpriced %s charge", providerId => {
 		const providerReported: CostEstimatorContext = {
 			...context,
+			provider: providerId,
+			providerId,
 			usageCost: { input: 0.42, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.42 },
 		};
-		expect(estimateProviderCost(providerReported, () => false)).toEqual({
-			usd: 0.42,
-			inputUsd: 0.42,
-			outputUsd: 0,
-		});
+		expect(estimateProviderCost(providerReported, () => false)).toEqual({ usd: 0.42 });
+	});
 
+	it("distinguishes unpriced zero from a free priced request", () => {
 		const unpricedZero: CostEstimatorContext = {
 			...context,
 			usageCost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -161,6 +188,8 @@ describe("estimateProviderCost", () => {
 			usd: 0,
 			inputUsd: 0,
 			outputUsd: 0,
+			cacheReadUsd: 0,
+			cacheWriteUsd: 0,
 		});
 	});
 });

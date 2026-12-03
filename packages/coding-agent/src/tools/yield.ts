@@ -328,7 +328,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#schemaStrict = true;
 	#schemaValidationFailures = 0;
 	#emptyResultFailures = 0;
-	#hasIncrementalSections = false;
+	#hasSubmittedSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
@@ -449,7 +449,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * {@link #workPoolItems}.
 	 */
 	resetTurnState(): void {
-		this.#hasIncrementalSections = false;
+		this.#hasSubmittedSections = false;
 		this.#schemaValidationFailures = 0;
 		this.#emptyResultFailures = 0;
 	}
@@ -524,7 +524,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			data === undefined &&
 			yieldType !== undefined &&
 			!isIncremental &&
-			this.#hasIncrementalSections;
+			this.#hasSubmittedSections;
 		if (errorMessage === undefined && data === undefined && !finalizesSections) {
 			this.#emptyResultFailures++;
 			if (this.#emptyResultFailures > MAX_EMPTY_RESULT_RETRIES) {
@@ -647,7 +647,6 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		}
 
 		this.#emptyResultFailures = 0;
-		if (status === "success" && isIncremental) this.#hasIncrementalSections = true;
 		let workPoolComplete = false;
 		let submittedWorkPoolItem: WorkPoolYieldItem | undefined;
 		let remainingWorkPoolItems: readonly WorkPoolYieldItem[] = [];
@@ -667,17 +666,16 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					: schemaValidationOverridden
 						? `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
 						: "Result submitted.";
-		return {
-			content: [{ type: "text", text: responseText }],
-			details: {
-				data,
-				status,
-				error: errorMessage,
-				type: yieldType,
-				complete: workPoolComplete || undefined,
-				schemaOverridden: schemaValidationOverridden || undefined,
-			},
+		const details: YieldDetails = {
+			data,
+			status,
+			error: errorMessage,
+			type: yieldType,
+			complete: workPoolComplete || undefined,
+			schemaOverridden: schemaValidationOverridden || undefined,
 		};
+		if (status === "success" && isIncremental) this.#hasSubmittedSections = true;
+		return { content: [{ type: "text", text: responseText }], details };
 	}
 
 	/**

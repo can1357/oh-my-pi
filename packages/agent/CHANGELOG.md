@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Agent and tool spans include input and output when content capture is enabled. Agent and model spans report explicit run status and estimated cost, and agents can inherit a trace context supplied by their host ([#21485](https://github.com/can1357/oh-my-pi/pull/21485) by [@paulodearaujo](https://github.com/paulodearaujo)).
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))

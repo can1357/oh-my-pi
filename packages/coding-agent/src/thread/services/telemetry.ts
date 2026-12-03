@@ -41,6 +41,7 @@ import {
 import { logger } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
 import type { Context, Span, SpanOptions, SpanStatusCode, Tracer } from "@opentelemetry/api";
+import type * as OtelCore from "@opentelemetry/core";
 
 // Lazy loader: keeps @opentelemetry/api off startup unless subagent telemetry bridging runs.
 let otelApiCache: typeof OtelApi | undefined;
@@ -173,16 +174,27 @@ function syncSerializer(serializer: TelemetryContentSerializer): TelemetryConten
  * inside the OTEL context the subagent's spans should nest under.
  */
 export function toWorkerTelemetryConfig(config: AgentTelemetryConfig): AgentTelemetryConfig {
-	const { context, trace } = otelApi();
+	const { context, isSpanContextValid, trace } = otelApi();
 	const target =
 		config.tracer instanceof BridgedTracer
 			? config.tracer.target
 			: (config.tracer ?? trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME));
-	const tracer = new BridgedTracer(target, context.active());
-	const { onTelemetryWarning, onChatUsage } = config;
+	const { parentContext: fallback, onTelemetryWarning, onChatUsage, ...workerConfig } = config;
+	const active = context.active();
+	const activeSpan = trace.getSpanContext(active);
+	let parent = active;
+	if (fallback && (!activeSpan || !isSpanContextValid(activeSpan))) {
+		const fallbackSpan = trace.getSpanContext(fallback);
+		if (fallbackSpan && isSpanContextValid(fallbackSpan)) {
+			parent = trace.setSpanContext(active, fallbackSpan);
+		}
+		const { isTracingSuppressed, suppressTracing } = require("@opentelemetry/core") as typeof OtelCore;
+		if (isTracingSuppressed(fallback)) parent = suppressTracing(parent);
+	}
+	const tracer = new BridgedTracer(target, parent);
 	const report = warningReporter(onTelemetryWarning);
 	const bridged: AgentTelemetryConfig = {
-		...config,
+		...workerConfig,
 		tracer,
 		resolveAttributes: syncHook(config.resolveAttributes),
 		costEstimator: syncHook(config.costEstimator),

@@ -19,6 +19,7 @@
 - Local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2): 21 languages including Russian, Kazakh, Uzbek and Tatar, with punctuated output ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
+- OpenTelemetry traces now show the agent's prompt and final reply when content capture is enabled, plus span status and estimated cost. RPC runs honor the launcher's trace context, keep Advisor reviews in the same trace, and flush spans on exit ([#21485](https://github.com/can1357/oh-my-pi/pull/21485) by [@paulodearaujo](https://github.com/paulodearaujo))
 
 ### Fixed
 
