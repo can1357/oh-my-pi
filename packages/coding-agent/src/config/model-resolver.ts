@@ -2084,10 +2084,12 @@ export async function resolveModelOverrideWithAuthFallback(
 			enabledPatterns,
 			settings,
 		);
-		const lookupModels =
-			options?.allowedProvider === undefined
-				? enabledModels
-				: enabledModels.filter(model => model.provider === options.allowedProvider);
+		let lookupModels = enabledModels;
+		if (options?.allowedProvider !== undefined) {
+			lookupModels = enabledModels.filter(model => model.provider === options.allowedProvider);
+			// Keep the scope's allow-list marker so pinned routes are not re-pinned by the lookup.
+			if (isAllowList(enabledModels)) markAllowList(lookupModels);
+		}
 		lookupRegistry = { getAvailable: () => lookupModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModel, getUpstreamPin } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -179,6 +179,27 @@ test.each([
 		upstream => parseModelPattern(`openrouter/z-ai/glm-4.7@${upstream}`, [row]).model!,
 	);
 	expect(routes.map(route => inScope?.(route))).toEqual([...expected]);
+});
+
+test("keeps a pinned enabledModels route when an offline child is limited to its parent's provider", async () => {
+	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+	if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");
+	const lookup = { getAvailable: () => [row], getApiKey: async () => "openrouter-key" };
+	const pinned = Settings.isolated({ enabledModels: ["openrouter/z-ai/glm-4.7@cerebras"] });
+	const resolve = (allowedProvider?: string) =>
+		resolveModelOverrideWithAuthFallback(
+			["openrouter/z-ai/glm-4.7@sambanova"],
+			undefined,
+			lookup,
+			pinned,
+			undefined,
+			{
+				allowedProvider,
+			},
+		);
+	const limited = await resolve("openrouter");
+	expect(limited.model?.compat).toEqual((await resolve()).model?.compat);
+	expect(limited.model && getUpstreamPin(limited.model)).not.toBe("sambanova");
 });
 
 test.each([
