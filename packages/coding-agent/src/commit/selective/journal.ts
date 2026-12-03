@@ -20,12 +20,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
 import { changedRegionsWithin, fromLines, toLines } from "./attribution";
 
-/** Journal file name inside the artifacts directory. */
-const JOURNAL_FILE = "changes.jsonl";
-/** Blob directory name inside the artifacts directory. */
-const BLOB_DIR = "blobs";
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
 const MAX_SNAPSHOT_CHARS = 8 * 1024 * 1024;
 /** Deltas whose JSON is longer go to the blob store instead of the journal line. */
@@ -246,7 +243,7 @@ export class ChangeJournal {
 		await this.flush();
 		let text: string;
 		try {
-			text = await Bun.file(path.join(this.dir, JOURNAL_FILE)).text();
+			text = await Bun.file(path.join(this.dir, CHANGE_JOURNAL_FILE)).text();
 		} catch (error) {
 			if (isEnoent(error)) return [];
 			throw error;
@@ -310,12 +307,12 @@ export class ChangeJournal {
 
 	async #append(record: ChangeRecord): Promise<void> {
 		await this.#ensureDir();
-		await fs.appendFile(path.join(this.dir, JOURNAL_FILE), `${JSON.stringify(record)}\n`);
+		await fs.appendFile(path.join(this.dir, CHANGE_JOURNAL_FILE), `${JSON.stringify(record)}\n`);
 	}
 
 	async #ensureDir(): Promise<void> {
 		if (this.#dirReady) return;
-		await fs.mkdir(path.join(this.dir, BLOB_DIR), { recursive: true });
+		await fs.mkdir(path.join(this.dir, CHANGE_BLOBS_DIR), { recursive: true });
 		this.#dirReady = true;
 	}
 
@@ -359,7 +356,7 @@ export class ChangeJournal {
 		const key = `${bytes.byteLength.toString(36)}-${Bun.hash(bytes).toString(36)}`;
 		if (this.#storedBlobs.has(key)) return key;
 		await this.#ensureDir();
-		await Bun.write(path.join(this.dir, BLOB_DIR, key), Bun.gzipSync(bytes));
+		await Bun.write(path.join(this.dir, CHANGE_BLOBS_DIR, key), Bun.gzipSync(bytes));
 		this.#storedBlobs.add(key);
 		return key;
 	}
@@ -367,7 +364,7 @@ export class ChangeJournal {
 	/** Content of a blob; `undefined` when it is missing. */
 	async #loadBlob(key: string): Promise<string | undefined> {
 		try {
-			const bytes = await fs.readFile(path.join(this.dir, BLOB_DIR, key));
+			const bytes = await fs.readFile(path.join(this.dir, CHANGE_BLOBS_DIR, key));
 			return UTF8.decode(Bun.gunzipSync(bytes));
 		} catch (error) {
 			if (isEnoent(error)) return undefined;

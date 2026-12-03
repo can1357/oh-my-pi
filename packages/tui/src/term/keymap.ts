@@ -89,11 +89,6 @@ export function widgetKeyMatches(key: KeyEvent, action: WidgetAction): boolean {
 	return key.kind !== "release" && keymap.get(action)!.has(key.id);
 }
 
-/** Whether the key id `id` is bound to `action`. */
-export function widgetKeyBound(id: string, action: WidgetAction): boolean {
-	return keymap.get(action)!.has(id);
-}
-
 /** The first of `actions` whose keys hold `id`. */
 export function widgetActionOf<A extends WidgetAction>(id: string, actions: readonly A[]): A | undefined {
 	for (const action of actions) if (keymap.get(action)!.has(id)) return action;
