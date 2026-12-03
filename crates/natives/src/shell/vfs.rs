@@ -459,7 +459,9 @@ pub struct ShellFilesystem {
 	/// write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
 	/// target of a redirection, once the command is done with it. Only files
 	/// git would track are reported (in a work tree, not ignored), at most
-	/// 4 MiB each; what a spawned program writes on its own is not.
+	/// 4 MiB each. Spawned programs report writes through Linux syscall
+	/// tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+	/// exposed to interpreter hooks and cooperative commands such as ovnfs.
 	#[napi(ts_type = "(error: Error | null, change: ShellFileChange) => void")]
 	pub on_file_change:     Option<ShellFileChangeHandler>,
 	/// Called each time the run's work escalates: first `read` (a file read

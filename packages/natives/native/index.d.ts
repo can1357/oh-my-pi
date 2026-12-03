@@ -924,7 +924,10 @@ export declare class ShellDeadline {
   constructor(timeoutMs: number)
   /** Stop the clock until the matching `resume()`. */
   pause(): void
-  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
   resume(): void
   /** Milliseconds left before the deadline elapses; `null` while paused. */
   remainingMs(): number | null
@@ -984,6 +987,45 @@ export declare class TextPredictor {
    * Rejects when the engine failed to load or the state cannot be written.
    */
   persist(): Promise<void>
+}
+
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
+/**
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns the changes git
+ * would track, as `ShellFilesystem.onFileChange` reports a command's changes.
+ */
+export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string): TouchSession
+  /**
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
+   */
+  flush(): Promise<Array<ShellFileChange>>
+  /** Unregisters the route and returns tracked changes since the last flush. */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /**
@@ -2972,6 +3014,13 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
+ * Whether the embedded shell traces external writes through Linux
+ * `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
+ * hook injection for bash runs.
+ */
+export declare function hasSeccompTracking(): boolean
+
+/**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
  *
@@ -4260,10 +4309,19 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
+
+/**
+ * Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
+ * and ignored directory writes without syscalls.
+ */
+export declare function resolveTouchScope(cwd: string): TouchScope | null
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
@@ -4454,7 +4512,9 @@ export interface ShellFilesystem {
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
    * target of a redirection, once the command is done with it. Only files
    * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each; what a spawned program writes on its own is not.
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**
@@ -5188,6 +5248,23 @@ export declare enum ThinkingReplay {
    * for the rest.
    */
   SignatureGated = 4,
+}
+
+/**
+ * Repository root(s) and provably gitignored directory basenames for
+ * fast-path hook filtering.
+ */
+export interface TouchScope {
+  /**
+   * Absolute root path(s) of the git worktree (canonical root, plus
+   * logical root if `cwd` uses a symlinked prefix).
+   */
+  roots: Array<string>
+  /**
+   * Directory basenames git ignores with no conflicting `!` whitelist
+   * rules.
+   */
+  skip: Array<string>
 }
 
 /** A tool call with its result and the reasoning before it. */

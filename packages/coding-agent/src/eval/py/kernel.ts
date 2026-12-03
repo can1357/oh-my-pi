@@ -3,12 +3,13 @@
  *
  * Speaks NDJSON with `runner.py` over stdin/stdout. One subprocess per kernel
  * instance; sessions reuse a single subprocess across executions. Cancellation
- * writes `{"type":"interrupt","id":…}` naming the execution, then sends
- * `kill("SIGINT")`, which interrupts that cell with a `KeyboardInterrupt`.
- * Shutdown writes `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on
- * timeout.
+ * writes `{"type":"interrupt","id":…}` naming the execution, then interrupts
+ * that cell with a `KeyboardInterrupt`: `kill("SIGINT")` on POSIX, a named
+ * event on Windows (see `windows-interrupt.ts`). Shutdown writes
+ * `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on timeout.
  */
 import * as path from "node:path";
+import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
 import { registerOnBoard } from "../../daemon/client";
@@ -24,6 +25,8 @@ import { stageRunnerScript } from "../runner-cache";
 import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
+import { touchHookEnv } from "../touch-hook/env";
+import { touchHookDir } from "../touch-hook/stage";
 import {
 	enumeratePythonRuntimes,
 	filterEnv,
@@ -33,6 +36,7 @@ import {
 } from "./runtime";
 import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
 import type { PythonToolRequest } from "./executor";
+import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "./windows-interrupt";
 
 export type {
 	KernelExecuteOptions,
@@ -109,6 +113,7 @@ function availabilityKey(cwd: string, interpreter?: string): string {
 		path.resolve(cwd),
 		interpreter ?? "",
 		$env.PATH,
+		$env.PROTO_HOME,
 		$env.VIRTUAL_ENV,
 		$env.CONDA_PREFIX,
 		$env.HOME,
@@ -235,6 +240,7 @@ export class PythonKernel extends BaseKernel {
 	#uses = 0;
 	/** Cells submitted via {@link execute} that have not settled; see {@link invokeTool} for why Windows needs it. */
 	#runningCells = 0;
+	#interruptEvent: WindowsInterruptEvent | null = null;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
 	private constructor(
@@ -321,6 +327,15 @@ export class PythonKernel extends BaseKernel {
 		return parseMemoryReply(result.reply);
 	}
 
+	/**
+	 * On Windows, sets the runner's interrupt event: `kill("SIGINT")` terminates the process there.
+	 * Without the event the interrupt is skipped, and the caller's escalation ends the kernel.
+	 */
+	override async interrupt(): Promise<void> {
+		if (process.platform !== "win32") return await super.interrupt();
+		if (this.isAlive()) this.#interruptEvent?.set();
+	}
+
 	/** Synchronize enabled capability snippets before the next user cell. */
 	async syncPreludes(
 		preludes: readonly PythonPreludeSource[],
@@ -388,6 +403,9 @@ export class PythonKernel extends BaseKernel {
 		for (const [key, value] of Object.entries(options.env ?? {})) {
 			if (typeof value === "string") spawnEnv[key] = value;
 		}
+		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
+		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
+		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
@@ -399,20 +417,32 @@ export class PythonKernel extends BaseKernel {
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
 		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
+		const interruptEvent =
+			process.platform === "win32"
+				? WindowsInterruptEvent.create(`Local\\omp-python-interrupt-${process.pid}-${kernel.id}`)
+				: null;
+		if (interruptEvent) spawnEnv[PYTHON_INTERRUPT_EVENT_ENV] = interruptEvent.name;
+		kernel.#interruptEvent = interruptEvent;
 
-		const proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-			// See probePythonKernelAvailability: survive a removed session cwd.
-			cwd: getSafeProjectCwd(options.cwd),
-			detached: shouldDetachKernel(process.platform),
-			env: spawnEnv,
-			stdin: "pipe",
-			stdout: "pipe",
-			stderr: "pipe",
-			windowsHide: shouldHideKernelWindow({
-				platform: process.platform,
-				hostHasInheritableConsole: hostHasInheritableConsole(),
-			}),
-		});
+		let proc: Subprocess<"pipe", "pipe", "pipe">;
+		try {
+			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
+				// See probePythonKernelAvailability: survive a removed session cwd.
+				cwd: getSafeProjectCwd(options.cwd),
+				detached: shouldDetachKernel(process.platform),
+				env: spawnEnv,
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				windowsHide: shouldHideKernelWindow({
+					platform: process.platform,
+					hostHasInheritableConsole: hostHasInheritableConsole(),
+				}),
+			});
+		} catch (err) {
+			interruptEvent?.close();
+			throw err;
+		}
 
 		kernel.setProcess(proc);
 		const board = registerOnBoard({
@@ -423,7 +453,10 @@ export class PythonKernel extends BaseKernel {
 			pid: proc.pid,
 		});
 		// Exit covers every teardown path: shutdown, kill, and crashes.
-		void proc.exited.finally(() => board.dispose());
+		void proc.exited.finally(() => {
+			board.dispose();
+			interruptEvent?.close();
+		});
 
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
 		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);

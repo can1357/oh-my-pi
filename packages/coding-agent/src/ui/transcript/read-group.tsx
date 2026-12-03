@@ -3,7 +3,7 @@
  * A run of consecutive `read` calls shown as one transcript block.
  *
  * One file reads `Read src/a.ts:1-20`; several read `Read (N)` (natively
- * `Read N files`) over one row per file. Reads of one file in one request
+ * `Read a.ts, b.rs`) over one row per file. Reads of one file in one request
  * share a row with their selectors merged (`src/a.ts:1-20,40-50`); a row's
  * status is its worst read's (error over warning over pending). A request's
  * usage hangs under the last row its reads land on. With content previews on,
@@ -25,7 +25,7 @@ import type { TspCardStatus, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
-import { fileHref } from "../tools/file-common";
+import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
@@ -870,7 +870,7 @@ interface GroupNodeProps {
 
 /**
  * The reads as one inline `tool`: one file heads `Read path:13-36` (a
- * failure's message after it); several `Read N files` over a row per file
+ * failure's message after it); several `Read a.ts, b.rs` over a row per file
  * and a section per previewed read.
  */
 function GroupNode(props: GroupNodeProps): JSXNode {
@@ -931,7 +931,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			body.push(<UsageText usage={usage} nodeKey={`u${i}`} />);
 		});
 	} else {
-		head = { target: `${rows.length} files`, targetKind: "text" };
+		head = { target: fileNames(rows.map(row => shortenPath(rowSplit(row).path))), targetKind: "text" };
 		const listed = group.rows(entries.filter(entry => !previews.includes(entry)));
 		const usage = group.usageFor(listed);
 		listed.forEach((row, index) => {
