@@ -3,9 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getTerminalSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAcpConnection, type AcpSessionFactory } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ndJsonStream } from "@oh-my-pi/pi-utils/acp";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
@@ -123,6 +125,34 @@ describe("C14 ACP session/delete (#19864)", () => {
 			expect(fs.existsSync(transcript!)).toBe(false);
 		} finally {
 			await peer.close();
+		}
+	});
+
+	it("session/delete of a stored transcript leaves no terminal breadcrumb naming it", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const stored = await SessionManager.create(cwd);
+		await stored.ensureOnDisk();
+		await stored.appendMessage({ role: "user", content: "hello", timestamp: Date.now() } as never);
+		await stored.flush();
+		const transcript = stored.getSessionFile()!;
+		const sessionId = (stored.getHeader() as { id: string }).id;
+		const previousPane = process.env.TMUX_PANE;
+		process.env.TMUX_PANE = "%c14-stored-delete";
+		const crumb = path.join(getTerminalSessionsDir(), "tmux-%c14-stored-delete");
+		await fs.promises.rm(crumb, { force: true });
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId });
+			expect(deleted.error).toBeUndefined();
+			expect(fs.existsSync(transcript)).toBe(false);
+			const breadcrumb = fs.existsSync(crumb) ? fs.readFileSync(crumb, "utf8") : "";
+			expect(breadcrumb).not.toContain(transcript);
+		} finally {
+			await peer.close();
+			if (previousPane === undefined) delete process.env.TMUX_PANE;
+			else process.env.TMUX_PANE = previousPane;
 		}
 	});
 });
