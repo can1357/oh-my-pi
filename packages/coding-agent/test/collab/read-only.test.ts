@@ -142,6 +142,46 @@ describe("collab read-only links", () => {
 		}
 	});
 
+	it("keeps agents an extension runs elsewhere away from guests", async () => {
+		const id = `external-${crypto.randomUUID()}`;
+		const reads: number[] = [];
+		const steers: string[] = [];
+		const registry = AgentRegistry.global();
+		const ref = registry.register({
+			id,
+			displayName: "remote worker",
+			kind: "external",
+			session: null,
+			status: "running",
+			external: {
+				readTranscript: async fromByte => {
+					reads.push(fromByte);
+					return { text: "", newSize: fromByte };
+				},
+				steer: async text => void steers.push(text),
+			},
+		});
+		defer(() => registry.unregister(id, ref));
+
+		const guest = await joinRawGuest(host.link, { name: "writer-external" });
+		const welcome = await guest.expect("welcome");
+		expect(welcome.agents.map(agent => agent.id)).not.toContain(id);
+
+		for (const cmd of ["chat", "kill", "revive"] as const) {
+			guest.send({ t: "agent-cmd", cmd, agentId: id, text: "hello" });
+			expect((await guest.expect("error")).message).toBe(`agent ${id}: it runs outside this session`);
+		}
+		guest.send({ t: "fetch-transcript", reqId: 7, agentId: id, fromByte: 0 });
+		expect(await guest.expect("transcript")).toMatchObject({
+			reqId: 7,
+			text: "",
+			error: "no transcript available",
+		});
+		expect(registry.get(id)?.status).toBe("running");
+		expect(steers).toEqual([]);
+		expect(reads).toEqual([]);
+	});
+
 	it("routes host UI to writers and acknowledges a late or duplicate response only to its sender", async () => {
 		const answerer = await joinWelcomed(host.link, { name: "writer-answer" });
 		const pending = host.requestGuestUi({ kind: "select", title: "Settle once?", options: ["Yes"] });

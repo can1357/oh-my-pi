@@ -192,7 +192,9 @@ export function agentSlot(agentId: string): number {
 		const arrived = new Map<string, number>();
 		for (const registry of pending) {
 			for (const ref of registry.list()) {
-				if (ref.kind === "sub" && !slots.has(ref.id)) arrived.set(ref.id, ref.createdAt);
+				if ((ref.kind === "sub" || ref.kind === "external") && !slots.has(ref.id)) {
+					arrived.set(ref.id, ref.createdAt);
+				}
 			}
 		}
 		pending.clear();

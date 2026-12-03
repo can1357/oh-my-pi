@@ -91,6 +91,7 @@ export class RemoteAgentRegistry
 		attachSession: "callSync",
 		detachSession: "callSync",
 		unregister: "callSync",
+		closeExternal: "callSync",
 		get: "callSync",
 		list: "callSync",
 		listVisibleTo: "callSync",
