@@ -115,11 +115,7 @@ export class MnemopiEmbedClient {
 			const { key, connection } = this.#ensureConnection(model, cacheDir);
 			this.#pending.set(id, { kind: "init", key, resolve });
 			connection.send({ type: "init", id, model, cacheDir });
-			return await withTimeout(
-				promise,
-				timeoutMs,
-				`mnemopi embed worker did not finish init within ${timeoutMs}ms`,
-			);
+			return await withTimeout(promise, timeoutMs, `mnemopi embed worker did not finish init within ${timeoutMs}ms`);
 		} catch (error) {
 			return error instanceof Error ? error.message : String(error);
 		} finally {
