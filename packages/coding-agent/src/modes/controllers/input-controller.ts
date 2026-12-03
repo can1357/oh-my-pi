@@ -377,8 +377,8 @@ export class InputController {
 	/**
 	 * The opt-in `input.confirmInterrupt` gate in front of a main-turn stop: runs `stop` at once
 	 * when the setting is off or the press came from the stop control (`confirmed`), else only
-	 * after the dialog answers yes. `stop` re-checks its own state, since the turn may end while
-	 * the dialog is open.
+	 * after the dialog answers yes. The dialog belongs to the turn that opened it: that turn's
+	 * `agent_end` dismisses it, so a late yes can never stop a turn started after it (loop mode).
 	 */
 	#confirmTurnStop(confirmed: boolean, stop: () => void): void {
 		if (confirmed || !cfgConfirmInterrupt.get(this.ctx.settings)) {
@@ -386,12 +386,21 @@ export class InputController {
 			return;
 		}
 		const session = this.ctx.session;
-		this.ctx.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.").then(
-			yes => {
-				if (yes && this.ctx.session === session) stop();
-			},
-			error => logger.warn("Stop confirmation failed; the turn keeps running", { error: String(error) }),
-		);
+		const turnEnded = new AbortController();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") turnEnded.abort();
+		});
+		this.ctx
+			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
+				signal: turnEnded.signal,
+			})
+			.then(
+				yes => {
+					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
+				},
+				error => logger.warn("Stop confirmation failed; the turn keeps running", { error: String(error) }),
+			)
+			.finally(unsubscribe);
 	}
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */

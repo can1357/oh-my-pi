@@ -6,23 +6,14 @@
  * it. `omp worktree clear` consults the marker so it can distinguish a live
  * subagent's sandbox from a crashed run's leftover instead of deleting both.
  */
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
-import { getWorktreesDir, withFileLock } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
 const { IsoBackendKind } = natives;
 
 /** Marker file written into a task-isolation base dir identifying its owner. */
 export const ISOLATION_OWNER_FILE = ".omp-isolation-owner.json";
-
-/**
- * Infix of a task-isolation base dir moved out of its deterministic slot and
- * kept on purpose (`<baseDir>.retained-<unique>`): its changes could not be
- * captured, so it is never reclaimed automatically.
- */
-export const RETAINED_ISOLATION_INFIX = ".retained-";
 
 /** Recorded owner of a task-isolation sandbox. */
 export interface IsolationOwner {
@@ -86,36 +77,6 @@ export async function writeIsolationOwner(baseDir: string, id: string): Promise<
 	await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
 }
 
-/** Lock target in the worktrees dir serializing slot claims with automatic reclamation. */
-const ISOLATION_SLOT_LOCK = ".omp-isolation-slots";
-
-/**
- * Run `fn` holding the lock that makes a deterministic slot's claim (old dir
- * out, new owner marker in) atomic with respect to automatic reclamation's
- * final check-and-move of that slot, so a sandbox claimed after the reclaimer
- * classified the slot abandoned is never removed. Holders keep it briefly.
- */
-export async function withIsolationSlotLock<T>(fn: () => Promise<T>): Promise<T> {
-	const root = getWorktreesDir();
-	await fs.mkdir(root, { recursive: true });
-	return withFileLock(path.join(root, ISOLATION_SLOT_LOCK), fn);
-}
-
-/**
- * Empty task-isolation slot `baseDir` and claim it for run `id`: the dir is
- * recreated with this process's owner marker. The bulk of a previous run's
- * leftover is removed before taking {@link withIsolationSlotLock}, so the lock
- * covers only the final, cheap swap.
- */
-export async function claimIsolationSlot(baseDir: string, id: string): Promise<void> {
-	await fs.rm(baseDir, { recursive: true, force: true });
-	await withIsolationSlotLock(async () => {
-		await fs.rm(baseDir, { recursive: true, force: true });
-		await fs.mkdir(baseDir, { recursive: true });
-		await writeIsolationOwner(baseDir, id);
-	});
-}
-
 /**
  * Whether a live omp process still owns the sandbox at `baseDir`.
  *
@@ -128,52 +89,29 @@ export async function claimIsolationSlot(baseDir: string, id: string): Promise<v
  * longer matches is a recycled pid — a different process — and counts as dead.
  */
 export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
-	const owner = await readIsolationOwner(baseDir);
-	return owner !== undefined && (await isIsolationOwnerAlive(owner));
-}
-
-/** The owner recorded in `baseDir`'s marker, or `undefined` when the marker is missing or malformed. */
-export async function readIsolationOwner(baseDir: string): Promise<IsolationOwner | undefined> {
 	let decoded: unknown;
 	try {
 		decoded = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).json();
 	} catch {
-		return undefined;
+		return false;
 	}
-	if (typeof decoded !== "object" || decoded === null || !("pid" in decoded)) return undefined;
+	if (typeof decoded !== "object" || decoded === null || !("pid" in decoded)) return false;
 	const pid = decoded.pid;
-	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return undefined;
-	const id = "id" in decoded && typeof decoded.id === "string" ? decoded.id : "";
-	const startToken =
-		"startToken" in decoded && typeof decoded.startToken === "string" && decoded.startToken.length > 0
-			? decoded.startToken
-			: undefined;
-	return { pid, id, ...(startToken ? { startToken } : {}) };
-}
-
-/** Whether `owner` is still running; see {@link hasLiveIsolationOwner} for the liveness rules. */
-export async function isIsolationOwnerAlive(owner: IsolationOwner): Promise<boolean> {
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
 	try {
-		process.kill(owner.pid, 0);
+		process.kill(pid, 0);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
 	}
 	// The pid is live (or unknowable via EPERM). Reject a recycled pid: if the
 	// marker pinned the owner's start-time token, the process wearing that pid
 	// now must still present the same token.
-	if (owner.startToken !== undefined) {
-		const current = await processStartToken(owner.pid);
-		if (current !== null && current !== owner.startToken) return false;
+	if ("startToken" in decoded && typeof decoded.startToken === "string" && decoded.startToken.length > 0) {
+		const current = await processStartToken(pid);
+		if (current !== null && current !== decoded.startToken) return false;
 	}
 	return true;
 }
-
-/**
- * Marker left in a task-isolation base dir that had to be retained but could not
- * leave its deterministic slot (the `.retained-` move kept failing): automatic
- * reclamation must skip it like a moved retained workspace.
- */
-export const RETAINED_IN_PLACE_FILE = ".omp-retained-in-place";
 
 /** Sidecar recording the native-teardown backend of a retained workspace. */
 export const RETAINED_BACKEND_FILE = ".omp-retained-backend.json";

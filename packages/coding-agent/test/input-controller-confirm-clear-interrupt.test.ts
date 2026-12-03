@@ -82,6 +82,28 @@ describe("InputController confirmInterrupt", () => {
 		expect(t.session.abort).toHaveBeenCalledTimes(answer ? 1 : 0);
 	});
 
+	it("on: a yes given after its turn ended does not stop the next turn", async () => {
+		cfgConfirmInterrupt.set(Settings.instance, true);
+		const answer = Promise.withResolvers<boolean>();
+		let dialogSignal: AbortSignal | undefined;
+		const confirm = vi.fn((_title: string, _message: string, options?: { signal?: AbortSignal }) => {
+			dialogSignal = options?.signal;
+			return answer.promise;
+		});
+		const t = createInputContext({
+			ctx: { settings: Settings.instance, showHookConfirm: confirm },
+			session: { isStreaming: true },
+		});
+		new InputController(t.ctx).handleInterrupt();
+		// The turn that opened the dialog ends; loop mode starts another one, still streaming.
+		for (const [listener] of t.session.subscribe.mock.calls) listener({ type: "agent_end" });
+		expect(dialogSignal?.aborted).toBe(true);
+		answer.resolve(true);
+		// The controller's handler was attached first, so it has run once this await resumes.
+		await answer.promise;
+		expect(t.session.abort).not.toHaveBeenCalled();
+	});
+
 	it("on: guards the working-turn abort and skips the dialog for the stop control", async () => {
 		cfgConfirmInterrupt.set(Settings.instance, true);
 		const confirm = vi.fn(() => Promise.resolve(false));
