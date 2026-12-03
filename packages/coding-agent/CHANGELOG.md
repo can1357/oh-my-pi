@@ -19,6 +19,13 @@
 - Added `lsp.projectConfig`, `lsp.localBinaries` and `lsp.workspaceDiagnostics` (user config only) to stop a project from supplying LSP config, server binaries, or workspace diagnostic commands ([#18204](https://github.com/can1357/oh-my-pi/issues/18204))
 - Added `task.maxEffortByModel` to cap subagent thinking effort per model, including retry fallbacks ([#16728](https://github.com/can1357/oh-my-pi/issues/16728))
 - The AutoQA consent prompt now shows the report it would send before you allow sharing ([#17217](https://github.com/can1357/oh-my-pi/issues/17217))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- Back-to-back `wait` polls fold under one `Waited for 19m 00s · N calls` row and back-to-back IRC sends under one `Sent N messages` row naming the recipients, the newest call shown under it, in the terminal; Tern keeps each call for its own work fold ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
+- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Worked for 44m 50s · N turns` row in the terminal when `display.autoCollapseToolActivity` is on; Tern keeps the turns for its own work fold ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -38,6 +45,7 @@
 - Fixed saved bash traces keeping expanded arguments and assignment values ([#18709](https://github.com/can1357/oh-my-pi/issues/18709))
 - Fixed bash runs silently losing their output tail when the native output stream stopped early; the result now carries an `[output incomplete …]` notice ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
 - In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
+- In Tern, compact tool calls (tucked by `Alt+Z`, or drawn as one row) are no longer packed with their compact neighbours into one column, so Tern's own work fold can fold them ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

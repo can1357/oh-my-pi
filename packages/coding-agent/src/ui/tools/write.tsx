@@ -13,7 +13,7 @@ import * as path from "node:path";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatDuration } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import type {
 	ToolActivity,
 	ToolFigure,
@@ -115,7 +115,10 @@ function splitScheme(raw: string): { scheme: string; rest: string } | undefined 
 }
 
 /** The URL card a write to `raw` shows (result details name it before the scheme does). */
-function urlCard(raw: string, details?: WriteDetails): { kind: CardKind; target: string } | undefined {
+function urlCard(
+	raw: string,
+	details?: { readonly message?: unknown; readonly proc?: unknown; readonly cfg?: unknown },
+): { kind: CardKind; target: string } | undefined {
 	const url = splitScheme(raw);
 	const target = url?.rest ?? "";
 	if (details) {
@@ -125,6 +128,24 @@ function urlCard(raw: string, details?: WriteDetails): { kind: CardKind; target:
 	}
 	if (!url || !Object.hasOwn(CARD_SCHEMES, url.scheme)) return undefined;
 	return { kind: CARD_SCHEMES[url.scheme]!, target };
+}
+
+/**
+ * The peer a write's message goes to: the target of its `agent://` path, or of any path once
+ * the result names a message. Undefined for every other write. Takes args and details as
+ * stored (a persisted session, an extension's result), unchecked.
+ */
+export function messageTarget(args: unknown, details?: unknown): string | undefined {
+	const card = urlCard(rawPathOf(isRecord(args) ? args : undefined), isRecord(details) ? details : undefined);
+	return card?.kind === "message" ? card.target : undefined;
+}
+
+/** Who a message went to: the recipient's session title, its id, or else `target` (`all` for a broadcast). */
+export function messageRecipient(target: string, message: unknown): string {
+	const { toLabel, to }: Record<string, unknown> = isRecord(message) ? message : {};
+	if (typeof toLabel === "string" && toLabel !== "") return cleanText(toLabel);
+	if (typeof to === "string" && to !== "") return cleanText(to);
+	return cleanText(target);
 }
 
 /** Whether a streaming path is, or could still become, a card URL. */
@@ -166,7 +187,7 @@ const RECEIPT_TONE: Record<string, TspTone> = {
 
 function messageView(target: string, body: string, result: ToolResult<WriteDetails> | undefined): ToolView {
 	const details = result?.details?.message;
-	const recipient = cleanText(details?.toLabel || details?.to || target || "…");
+	const recipient = messageRecipient(target || "…", details);
 	const receipts = details?.receipts ?? [];
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed").length;
 	const failed = receipts.length - delivered;
@@ -194,6 +215,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	if (result?.isError && receipts.length === 0) {
 		return {
 			label,
+			intent: recipient,
 			tone: "error",
 			body: <ErrorText message={resultText(result) || "Message delivery failed."} />,
 			term,
@@ -201,6 +223,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	}
 	return {
 		label,
+		intent: recipient,
 		tone: error ? "error" : undefined,
 		body: [
 			<QuotedPreview body={body} />,
@@ -529,6 +552,8 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const figure = args ? writeFigure(args, result, state) : undefined;
 		return {
 			head,
+			// A progress update precedes the write: nothing is on disk until the final result.
+			...(partial ? {} : { access: "write" as const }),
 			body: [
 				partial && progress ? <text spans={[{ s: "muted", t: progress }]} truncate="end" /> : undefined,
 				<Figure figure={figure} />,

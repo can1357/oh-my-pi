@@ -313,6 +313,8 @@ import {
 	cfgComposerTokenRate,
 	cfgComposerProviderIcon,
 	cfgDisplayAdvisorCollapsedLines,
+	cfgDisplayAutoCollapseKeepTurns,
+	cfgDisplayAutoCollapseToolActivity,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
@@ -521,6 +523,8 @@ const cfgLiveUiSettings = combine({
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
 	"display.toolActivity": cfgDisplayToolActivity,
+	"display.autoCollapseToolActivity": cfgDisplayAutoCollapseToolActivity,
+	"display.autoCollapseKeepTurns": cfgDisplayAutoCollapseKeepTurns,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
 	"terminal.programStatus": cfgTerminalProgramStatus,
@@ -801,9 +805,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Set with the terminal's rows (see `init`): a signal, so a resize that keeps the share redraws nothing.
 		figureRows: signal<number | undefined>(undefined),
 		tableCharts: () => this.tableChartsVisible,
+		subagentView: () => this.#focusController.target !== undefined,
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
+		autoCollapseOlder: signal(false),
+		autoCollapseKeepTurns: signal(0),
 	};
 
 	isInitialized = false;
@@ -814,6 +821,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	set toolOutputExpanded(expanded: boolean) {
 		this.#display.toolOutputExpanded.set(expanded);
+		// Expanding opens every fold group's span too; folding back leaves the rows closed.
+		if (expanded) this.#presenter.expandFoldGroups();
 	}
 	get toolActivity(): ToolActivityMode {
 		return this.#display.toolActivity();
@@ -3483,6 +3492,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
+		display.autoCollapseOlder.set(cfgDisplayAutoCollapseToolActivity.get(this.settings));
+		display.autoCollapseKeepTurns.set(cfgDisplayAutoCollapseKeepTurns.get(this.settings));
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3535,7 +3546,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization")) this.#syncTranscriptDisplaySettings();
+		if (
+			any(
+				"terminal.showImages",
+				"display.shellVisualization",
+				"display.autoCollapseToolActivity",
+				"display.autoCollapseKeepTurns",
+			)
+		)
+			this.#syncTranscriptDisplaySettings();
 		if (any("tui.autoGraph")) {
 			this.#applyAutoGraphSetting();
 			rebuildChat = true;
@@ -7684,6 +7703,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	toggleToolOutputExpansion(): void {
 		this.#inputController.toggleToolOutputExpansion();
+	}
+
+	collapseOlderToolActivity(): number {
+		return this.#presenter.collapseOlder(true);
 	}
 
 	setToolsExpanded(expanded: boolean): void {
