@@ -138,6 +138,14 @@ function draftModeHandler(
 		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, command.args || undefined, runtime.input));
 }
 
+/** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
+function speedTierEnabled(
+	session: { isUltrafastModeEnabled(): boolean; isFastModeEnabled(): boolean },
+	ultra: boolean,
+): boolean {
+	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
+}
+
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
 	return {
@@ -147,10 +155,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const ultra = name === "ultrafast";
-			const enabled = ultra
-				? runtime.ctx.session.isUltrafastModeEnabled()
-				: !runtime.ctx.session.isUltrafastModeEnabled() && runtime.ctx.session.isFastModeEnabled();
-			return `${ultra ? "Ultrafast" : "Fast"}: ${enabled ? "on" : "off"}`;
+			return `${ultra ? "Ultrafast" : "Fast"}: ${speedTierEnabled(runtime.ctx.session, ultra) ? "on" : "off"}`;
 		},
 		...replyHandlers(`Usage: /${name} [on|off]\nCheck status with /session info.`, (args, session) => {
 			const arg = args.toLowerCase();
@@ -158,7 +163,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 			const ultra = name === "ultrafast" || legacyUltra;
 			const label = ultra ? "Ultrafast" : "Fast";
 			const ultrafastEnabled = session.isUltrafastModeEnabled();
-			const enabled = ultra ? ultrafastEnabled : !ultrafastEnabled && session.isFastModeEnabled();
+			const enabled = speedTierEnabled(session, ultra);
 			const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
 			if (enable === undefined) return undefined;
 			const applied = ultra

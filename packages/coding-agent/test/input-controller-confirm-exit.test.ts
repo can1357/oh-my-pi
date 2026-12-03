@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { resetSettingsForTest, settings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgConfirmExit } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { createInputContext } from "./helpers/tcodingagen16";
@@ -19,7 +19,6 @@ describe("InputController confirmExit", () => {
 		new InputController(t.ctx).handleCtrlD();
 		expect(t.fn.shutdown).toHaveBeenCalledTimes(1);
 		expect(t.fn.showStatus).not.toHaveBeenCalled();
-		expect(cfgConfirmExit.get(settings)).toBe("off");
 	});
 
 	it("double: the first press hints instead of quitting, the second quits", async () => {

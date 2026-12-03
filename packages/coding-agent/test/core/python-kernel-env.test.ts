@@ -86,13 +86,14 @@ describe("enumeratePythonRuntimes", () => {
 		]);
 	});
 
-	it.skipIf(process.platform !== "win32")("skips Microsoft Store Python aliases on PATH", () => {
+	it.skipIf(process.platform !== "win32")("tries WindowsApps aliases after every other interpreter on PATH", () => {
 		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
 		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
 		const realPy = "C:\\Python313\\python.exe";
 		stubDiscovery({ python: [storePyExe, realPy], python3: [storePy] });
 
-		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy]);
+		// The alias may be the Store's installer stub or a Store-installed Python, so it stays as a last resort.
+		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy, storePy, storePyExe]);
 	});
 
 	it("throws from resolvePythonRuntime when no interpreter can be found", () => {

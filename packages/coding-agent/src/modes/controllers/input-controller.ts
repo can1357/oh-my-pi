@@ -1920,9 +1920,12 @@ export class InputController {
 			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`);
 			return true;
 		}
-		void this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(confirmed => {
-			if (confirmed) void this.ctx.shutdown();
-		});
+		this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(
+			confirmed => {
+				if (confirmed) void this.ctx.shutdown();
+			},
+			error => logger.warn("Exit confirmation failed; staying in the session", { error: String(error) }),
+		);
 		return true;
 	}
 
