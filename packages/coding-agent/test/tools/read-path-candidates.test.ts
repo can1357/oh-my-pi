@@ -7,13 +7,18 @@ const resolvePosix = (filePath: string) => path.posix.resolve("/work", filePath)
 
 describe("readPathCandidates shell-unescaped fallback", () => {
 	test.each([
-		["C:\\\\Photos\\\\My\\ Shot.png", "C:\\Photos\\My Shot.png"],
-		["C:\\\\Photos\\\\a\\,b.png", "C:\\Photos\\a,b.png"],
-		["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\server\\share\\My Shot.png"],
-		["C:/shots/image\\,\\ 1.png", "C:/shots/image, 1.png"],
-		["/tmp/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Shot 2026-12-02, at 1.28.04 PM.png"],
-	])("tries %s literally, then its shell-unescaped form", (pasted, unescaped) => {
-		expect([...readPathCandidates(pasted)].slice(0, 2)).toEqual([pasted, unescaped]);
+		["C:\\\\Photos\\\\My\\ Shot.png", "C:\\Photos\\My\\ Shot.png", "C:\\Photos\\My Shot.png"],
+		["C:\\\\Photos\\\\a\\,b.png", "C:\\Photos\\a\\,b.png", "C:\\Photos\\a,b.png"],
+		// Four leading `\` are a drive-relative root to Windows, not a UNC one.
+		[
+			"\\\\\\\\server\\\\share\\\\My\\ Shot.png",
+			"C:\\server\\share\\My\\ Shot.png",
+			"\\\\server\\share\\My Shot.png",
+		],
+		[".\\\\shots\\\\My\\ Shot.png", "C:\\work\\shots\\My\\ Shot.png", "C:\\work\\shots\\My Shot.png"],
+		["C:/shots/image\\,\\ 1.png", "C:\\shots\\image\\,\\ 1.png", "C:\\shots\\image, 1.png"],
+	])("on Windows tries %s as %s, then %s", (pasted, literal, unescaped) => {
+		expect([...readPathCandidates(pasted, resolveWin32)].slice(0, 2)).toEqual([literal, unescaped]);
 	});
 
 	test.each([
