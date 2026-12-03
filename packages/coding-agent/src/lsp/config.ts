@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { $which, isRecord, logger, pathIsWithin, type WhichOptions } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { effect } from "../config/registry";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
@@ -13,7 +12,6 @@ import {
 import { BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
-import { cfgOperatorLspSources } from "./settings";
 import type { ServerConfig } from "./types";
 
 export interface LspConfig {
@@ -481,14 +479,18 @@ export interface LspSourcePolicy {
 	localBinaries: boolean;
 }
 
-let sourcePolicy: LspSourcePolicy = { projectConfig: true, localBinaries: true };
+/** The policy the `lsp.projectConfig` / `lsp.localBinaries` defaults yield. Callers with a session pass its operator policy. */
+export const DEFAULT_LSP_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: true, localBinaries: true };
+
+/** User-level sources only: what the idle checker falls back to when no session loaded a config for a cwd. */
+const USER_ONLY_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: false, localBinaries: false };
 
 /** Lookup roots for project-local binaries: none when the policy forbids them. */
 function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): ResolveCommandOptions {
 	return { localRoots: policy.localBinaries ? roots : [] };
 }
 
-export function loadConfig(cwd: string, policy: LspSourcePolicy = sourcePolicy): LspConfig {
+export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
 	let mergedServers = coerceServerConfigs(DEFAULTS);
 
 	const configSources = configFileSources("lsp", cwd, adaptConfig, {
@@ -561,7 +563,7 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		const resolved = resolveCommand(
 			serverConfig.command,
 			nested.cwd,
-			localRootsFor(config.policy ?? sourcePolicy, [markerDir, nested.cwd]),
+			localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
 		);
 		if (!resolved) {
 			(config.unresolved ??= {})[name] = serverConfig;
@@ -591,24 +593,50 @@ function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolea
 	});
 }
 
-// Cache config per cwd to avoid repeated file I/O
-export const configCache = new Map<string, LspConfig>();
+function policyKey(policy: LspSourcePolicy): string {
+	return `${policy.projectConfig ? 1 : 0}${policy.localBinaries ? 1 : 0}`;
+}
 
-effect(cfgOperatorLspSources, policy => {
-	if (policy.projectConfig === sourcePolicy.projectConfig && policy.localBinaries === sourcePolicy.localBinaries) {
-		return;
+/**
+ * Config per cwd, then per source policy, to avoid repeated file I/O. Sessions with different
+ * operator policies share a cwd without seeing each other's configs; `delete(cwd)` drops every policy's.
+ */
+export const configCache = new Map<string, Map<string, LspConfig>>();
+
+/** The cached config for `cwd` under `policy` (the calling session's `cfgOperatorLspSources`). */
+export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
+	let byPolicy = configCache.get(cwd);
+	if (!byPolicy) {
+		byPolicy = new Map();
+		configCache.set(cwd, byPolicy);
 	}
-	sourcePolicy = policy;
-	configCache.clear();
-});
-
-export function getConfig(cwd: string): LspConfig {
-	let config = configCache.get(cwd);
+	const key = policyKey(policy);
+	let config = byPolicy.get(key);
 	if (!config) {
-		config = loadConfig(cwd);
-		configCache.set(cwd, config);
+		config = loadConfig(cwd, policy);
+		byPolicy.set(key, config);
 	}
 	return config;
+}
+
+/**
+ * Idle timeout for clients rooted at `cwd`. Clients are shared across sessions, so this takes the
+ * shortest positive timeout any session's loaded config set; with none loaded, user-level config decides.
+ */
+export function getIdleTimeoutMs(cwd: string): number | undefined {
+	const byPolicy = configCache.get(cwd);
+	if (!byPolicy || byPolicy.size === 0) return getConfig(cwd, USER_ONLY_SOURCE_POLICY).idleTimeoutMs;
+	let shortest: number | undefined;
+	let fallback: number | undefined;
+	for (const config of byPolicy.values()) {
+		const timeoutMs = config.idleTimeoutMs;
+		if (timeoutMs !== undefined && timeoutMs > 0) {
+			if (shortest === undefined || timeoutMs < shortest) shortest = timeoutMs;
+		} else {
+			fallback ??= timeoutMs;
+		}
+	}
+	return shortest ?? fallback;
 }
 
 // =============================================================================

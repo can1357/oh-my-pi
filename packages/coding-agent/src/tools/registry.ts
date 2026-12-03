@@ -730,6 +730,7 @@ async function buildBuiltinToolPlan(
 				checkPythonKernelAvailability,
 				session.cwd,
 				cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
+				{ settings: session.settings },
 			);
 			pythonAvailable = availability.ok;
 			if (!availability.ok) {

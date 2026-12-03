@@ -501,7 +501,7 @@ export const cfgToolsApprovalKeys = register({
 		group: "Approvals",
 		label: "Approval Keys",
 		description:
-			"Keys that answer an approval prompt. 'Strict' ignores Enter and leaves the arrow keys to the composer, so a habitual Enter cannot approve, deny, or send a half-written draft; approve with a click or the approve key (Ctrl+Enter), deny with Esc.",
+			"Keys that answer an approval prompt. 'Strict' ignores Enter and leaves the arrow keys to the editor, so a habitual Enter cannot approve, deny, or send a half-written draft; approve with a click or the approve key (Ctrl+Enter), deny with Esc.",
 		options: [
 			{
 				value: "default",
@@ -513,7 +513,7 @@ export const cfgToolsApprovalKeys = register({
 				value: "strict",
 				label: "Strict",
 				description:
-					"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay the composer's.",
+					"Only a click, the approve key (Ctrl+Enter) and Esc answer; Enter does nothing and the arrows stay with the editor.",
 			},
 		],
 	},
