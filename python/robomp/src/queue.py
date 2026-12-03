@@ -18,6 +18,7 @@ from robomp.sandbox import GitTransport, SandboxManager, _reap_slot
 from robomp.slot_pool import SlotPool
 
 log = logging.getLogger(__name__)
+_DISPATCH_TASK_NAME = "robomp-dispatch"
 
 
 class WorkerPool:
@@ -59,11 +60,7 @@ class WorkerPool:
         # are GIL-safe for single-key ops, which is all we do.
         self._cancel_hooks: dict[str, Callable[[], None]] = {}
         self._cancelled: set[str] = set()
-        # Phase B (graceful shutdown): track each spawned `_run_event` task so
-        # `stop()` can drain in-flight work, and a flag the exception path
-        # checks to avoid marking shutdown-interrupted rows as `failed` (we
-        # want them to stay `running` so `reset_stuck_running()` requeues
-        # them on next start; the agent then resumes via `--continue`).
+        # Track live tasks so stop() can drain them before interrupting any.
         self._inflight_tasks: dict[asyncio.Task[None], str] = {}
         self._shutting_down: bool = False
         # Deliveries whose `_run_event` we deliberately interrupted via
@@ -97,11 +94,14 @@ class WorkerPool:
             swept = await asyncio.to_thread(self.sandbox.reclaim_all_caches)
             if swept:
                 log.info("workspace cache sweep", extra={"workspaces": swept})
-        recovered = self.db.reset_stuck_running()
+        recovered = self.db.reset_stuck_running(
+            max_retries=self.settings.event_max_retries,
+            retry_delay_seconds=self.settings.retry_delay_seconds,
+        )
         if recovered:
-            log.info("recovered stuck events", extra={"count": recovered})
+            log.info("resolved interrupted events on startup", extra={"count": recovered})
         # Single dispatcher loop is simpler than N workers; concurrency is gated by the slot pool.
-        self._workers.append(asyncio.create_task(self._dispatch_loop(), name="robomp-dispatch"))
+        self._workers.append(asyncio.create_task(self._dispatch_loop(), name=_DISPATCH_TASK_NAME))
         # Periodic natives-cache GC, if enabled. Sleep-first so a freshly
         # restarted orchestrator doesn't burn CPU on a cold cache.
         if self.sandbox.natives_cache is not None and self.settings.natives_cache_gc_interval_seconds > 0:
@@ -110,17 +110,17 @@ class WorkerPool:
     async def stop(self, *, drain_timeout: float = 25.0, kill_timeout: float = 5.0) -> None:
         """Halt the dispatcher, then drain (or kill) in-flight `_run_event` tasks.
 
-        Cleanly interrupted tasks intentionally leave their DB row in
-        `running` so the next `WorkerPool.start()` re-queues them via
-        `reset_stuck_running()`. The resumed omp session then picks up via
-        `--continue` from the persisted JSONL transcript.
+        Deliberately interrupted deliveries are marked for immediate requeue
+        on the next start. Their persisted omp sessions resume via `--continue`.
         """
         self._shutting_down = True
         self._stop.set()
         self._wakeup.set()
-        # 1. Halt the dispatcher (no new claims).
+        # 1. Let the dispatcher finish any in-progress claim. Cancelling it
+        #    here could orphan a running row while the SQLite thread commits.
         for worker in self._workers:
-            worker.cancel()
+            if worker.get_name() != _DISPATCH_TASK_NAME:
+                worker.cancel()
         for worker in self._workers:
             with suppress(asyncio.CancelledError):
                 await worker
@@ -138,16 +138,18 @@ class WorkerPool:
         #    cancel the asyncio task itself so a worker stuck pre-hook
         #    (e.g. waiting on the slot pool or inside RpcClient.__enter__)
         #    cannot proceed to spawn a fresh subprocess after stop()
-        #    returns. Either way we record the delivery id in
-        #    `_shutdown_cancelled` so `_run_event`'s exception path
-        #    suppresses `mark_event(..., 'failed')` for that row only.
+        #    returns. Record the interruption before firing either kind of
+        #    cancellation so it survives even if shutdown does not finish.
         log.warning("shutdown timeout; interrupting in-flight tasks", extra={"count": len(still_running)})
         for task in still_running:
+            if task.done():
+                continue
             delivery_id = self._inflight_tasks.get(task)
             if delivery_id is None:
                 # Task was already finalizing; nothing left to interrupt.
                 task.cancel()
                 continue
+            self.db.mark_event_for_resume(delivery_id)
             self._shutdown_cancelled.add(delivery_id)
             hook = self._cancel_hooks.pop(delivery_id, None)
             if hook is not None:
@@ -197,6 +199,11 @@ class WorkerPool:
         try:
             while not self._stop.is_set():
                 row = await self._claim_next_unique()
+                if self._stop.is_set():
+                    if row is not None:
+                        self.db.mark_event_for_resume(row.delivery_id)
+                        await self._release(row)
+                    break
                 if row is None:
                     self._wakeup.clear()
                     try:
@@ -290,14 +297,8 @@ class WorkerPool:
                 await self._dispatch_and_mark(row)
         except Exception as exc:
             if row.delivery_id in self._shutdown_cancelled:
-                # `stop()` deliberately interrupted this delivery —
-                # leave the row in `running` so `reset_stuck_running()`
-                # flips it back to `queued` on the next start and the
-                # resumed omp session picks up via `--continue`.
-                # Other exceptions during the drain window (which
-                # would also see `_shutting_down=True`) MUST still
-                # mark the row failed; otherwise a genuine bug gets
-                # silently requeued.
+                # stop() already marked this row for immediate resume. An
+                # unrelated failure during the drain still takes the retry path.
                 log.info(
                     "event interrupted by shutdown",
                     extra={"delivery": row.delivery_id, "key": row.issue_key},

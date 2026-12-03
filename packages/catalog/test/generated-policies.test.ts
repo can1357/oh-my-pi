@@ -171,6 +171,17 @@ describe("generated model policies", () => {
 			{ "cost.longContext": tier(272_000, 20, 75, 2, 25) },
 		],
 		["Astra Codex exempt", codex("gpt-6-astra"), { "cost.longContext": undefined, "cost.cacheWrite": 0 }],
+		// Healthcare configurations bill 2x input/cache and 1.5x output above 272K, derived from their own card.
+		[
+			"Sol Healthcare API long tier",
+			spec("gpt-6.2-sol-healthcare", "openai-responses", "openai", { cost: card(2, 10, 0.1, 2.5) }),
+			{ "cost.longContext": tier(272_000, 4, 15, 0.2, 5) },
+		],
+		[
+			"Astra Healthcare keeps its card's missing cache-write rate above 272K",
+			spec("gpt-6-astra-healthcare", "openai-responses", "openai", { cost: card(10, 50, 1) }),
+			{ "cost.longContext": tier(272_000, 20, 75, 2, 0) },
+		],
 		[
 			"no tier for third-party Astra",
 			spec("gpt-6-astra", "openai-completions", "openrouter"),

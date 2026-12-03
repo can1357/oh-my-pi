@@ -37,7 +37,7 @@ afterEach(() => {
 
 function setup(readImage: () => Promise<{ data: Uint8Array; mimeType: string } | null> = async () => null) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "paste.largeMenuThreshold": 20, "images.autoResize": false }),
+		settings: Settings.isolated({ "paste.largeMenuThreshold": 20, "images.noAutoResize": true }),
 		session: { prewarmModelConnection: () => {} },
 	});
 	const submitted: string[] = [];

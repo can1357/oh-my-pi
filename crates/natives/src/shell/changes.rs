@@ -10,7 +10,7 @@
 //! files in a git work tree that git does not ignore and that are not part
 //! of a `.git` directory. Logs, build output and scratch files under the
 //! temp directory are never read. [`TouchSession`] applies the same rule
-//! to the paths a touch channel (Unix socket or Windows named pipe) hears.
+//! to paths forwarded by the daemon.
 //! Paths are reported with each directory resolved to its real path, so a file
 //! reached through a symlink (macOS's `/var` for `/private/var`) is one file.
 //! [`resolve_touch_scope`] tells the hooks in programs a run launches which
@@ -31,7 +31,10 @@ use ignore::{
 };
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use omp_vfs::{ChangeSink, FileAccess, Fs};
+use omp_vfs::{
+	ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute, canonical_host_path as real_path,
+	change_path,
+};
 use parking_lot::Mutex;
 
 use super::vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler};
@@ -46,11 +49,9 @@ const MAX_REPORTED_BYTES: u64 = 64 << 20;
 struct Tracked {
 	/// The work tree above each directory asked about, with its shared
 	/// rules; `None` outside any.
-	trees:     HashMap<PathBuf, Option<WorkTree>>,
+	trees: HashMap<PathBuf, Option<WorkTree>>,
 	/// Each directory's own `.gitignore`; empty where there is none.
-	local:     HashMap<PathBuf, Gitignore>,
-	/// Each existing directory asked about, and its real path.
-	canonical: HashMap<PathBuf, PathBuf>,
+	local: HashMap<PathBuf, Gitignore>,
 }
 
 /// A checkout and the ignore rules that hold for all of it.
@@ -77,79 +78,22 @@ impl WorkTree {
 	}
 }
 
-/// `path`'s real path, spelled as Windows programs spell it: without the
-/// `\\?\` prefix `canonicalize` puts before a drive.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
-	let real = std::fs::canonicalize(path)?;
-	#[cfg(windows)]
-	if let Some(std::path::Component::Prefix(prefix)) = real.components().next()
-		&& let std::path::Prefix::VerbatimDisk(drive) = prefix.kind()
-	{
-		let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
-		// Past the prefix and the root.
-		plain.extend(real.components().skip(2));
-		return Ok(plain);
-	}
-	Ok(real)
-}
-
 /// Whether `path` lies in a `.git` directory.
 fn in_git_dir(path: &Path) -> bool {
 	path.components().any(|part| part.as_os_str() == ".git")
 }
 
 impl Tracked {
-	/// `path` without doubled separators or `.` parts, and with each
-	/// directory above it resolved to its real path. The file itself stays as
-	/// spelled, so a symlink is reported as itself, not as its target. A
-	/// directory not created yet resolves through the nearest one that is.
-	fn canonicalize(&mut self, path: &Path) -> PathBuf {
-		let clean: PathBuf = path.components().collect();
-		let (Some(parent), Some(name)) = (clean.parent(), clean.file_name()) else {
-			return clean;
-		};
-		if parent.as_os_str().is_empty() {
-			return clean;
-		}
-		let mut real = self.canonicalize_dir(parent);
-		real.push(name);
-		real
-	}
-
-	/// `dir`'s real path, through its nearest existing parent when it does
-	/// not exist.
-	fn canonicalize_dir(&mut self, dir: &Path) -> PathBuf {
-		if let Some(real) = self.canonical.get(dir) {
-			return real.clone();
-		}
-		if let Ok(real) = real_path(dir) {
-			self.canonical.insert(dir.to_path_buf(), real.clone());
-			return real;
-		}
-		// Left uncached: a symlink created at `dir` later must be followed.
-		match (dir.parent(), dir.file_name()) {
-			(Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-				let mut real = self.canonicalize_dir(parent);
-				real.push(name);
-				real
-			},
-			_ => dir.to_path_buf(),
-		}
+	/// Refuse the original spelling too: a parent symlink under `.git`
+	/// must not make writes through the git directory reportable.
+	fn resolve_path(path: &Path) -> Option<PathBuf> {
+		(!in_git_dir(path)).then(|| change_path(path))
 	}
 
 	/// Whether `path` names a file git would track: in a work tree, outside
 	/// `.git`, and not ignored. The nearest `.gitignore` with a rule for the
 	/// path decides, then the work tree's shared rules.
 	fn holds(&mut self, path: &Path) -> bool {
-		if in_git_dir(path) {
-			return false;
-		}
-		// Resolved, so a path reached through a symlink is matched against
-		// the rules of the work tree it lands in, and respelled as the work
-		// tree root is: the ignore matchers strip their root by bytes and
-		// panic on a path they cannot strip it from (`T//repo` under `T/repo`).
-		let path = self.canonicalize(path);
-		let path = path.as_path();
 		if in_git_dir(path) {
 			return false;
 		}
@@ -235,6 +179,11 @@ fn is_stream(path: &Path) -> bool {
 }
 
 impl ChangeSink for FileChangeSink {
+	fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
+		self.handler.as_ref()?;
+		Tracked::resolve_path(path)
+	}
+
 	fn wants(&self, path: &Path) -> bool {
 		self.handler.is_some()
 			&& self.reported.load(Ordering::Relaxed) < MAX_REPORTED_BYTES
@@ -266,7 +215,6 @@ impl ChangeSink for FileChangeSink {
 			return;
 		};
 		let bytes = before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len);
-		let path = self.tracked.lock().canonicalize(&path);
 		let Some(change) = file_change(path, before, after) else {
 			return;
 		};
@@ -294,60 +242,48 @@ struct Collected {
 }
 
 impl ChangeSink for Collected {
+	fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
+		Tracked::resolve_path(path)
+	}
+
 	fn wants(&self, path: &Path) -> bool {
 		self.tracked.lock().holds(path)
 	}
 
 	fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
-		let path = self.tracked.lock().canonicalize(&path);
 		self.changes.lock().extend(file_change(path, before, after));
 	}
 }
 
-/// The touch channel of an eval cell (a Unix socket, or a named pipe on
-/// Windows): the hooks in the cell's processes send each path before
-/// changing it, the host snapshots the ones git would track, and `flush()`
-/// (a mid-cell sync) or `close()` (the cell's end) returns what they became,
-/// as `ShellFilesystem.onFileChange` reports a command's changes.
+/// Tracks pre-write touches and committed splices for an eval cell. `flush()`
+/// (a mid-cell sync) or `close()` (the cell's end) returns the changes git
+/// would track, as `ShellFilesystem.onFileChange` reports a command's changes.
 #[napi]
 pub struct TouchSession {
 	/// `None` once closed.
-	server:      Mutex<Option<omp_vfs::TouchServer>>,
-	/// The server's collector, flushed without the server.
-	collector:   omp_vfs::ChangeCollector,
-	sink:        Arc<Collected>,
-	socket_path: String,
+	route:     Mutex<Option<TouchRoute>>,
+	collector: ChangeCollector,
+	sink:      Arc<Collected>,
 }
 
 #[napi]
 impl TouchSession {
-	/// Binds a fresh touch channel: a socket in the temp directory, or a
-	/// named pipe on Windows.
+	/// Registers the eval collector for a daemon-assigned touch route.
 	#[napi(factory)]
-	pub fn open() -> napi::Result<Self> {
+	pub fn open(id: String) -> napi::Result<Self> {
 		let sink = Arc::new(Collected::default());
 		let collector = Fs::native()
 			.with_change_sink(sink.clone())
 			.change_collector()
 			.ok_or_else(|| napi::Error::from_reason("Touch session without a change sink"))?;
-		let server = omp_vfs::TouchServer::start(collector.clone())
-			.map_err(|err| napi::Error::from_reason(format!("Failed to bind touch channel: {err}")))?;
-		let socket_path = server
-			.socket_path()
-			.to_str()
-			.ok_or_else(|| napi::Error::from_reason("Touch channel path is not UTF-8"))?
-			.to_owned();
-		Ok(Self { server: Mutex::new(Some(server)), collector, sink, socket_path })
+		let route = TouchRoute::register(id.into(), collector.clone()).map_err(|err| {
+			napi::Error::from_reason(format!("Failed to register touch route: {err}"))
+		})?;
+		Ok(Self { route: Mutex::new(Some(route)), collector, sink })
 	}
 
-	/// The channel path, for `PI_TOUCH_SOCK`.
-	#[napi(getter)]
-	pub fn socket_path(&self) -> String {
-		self.socket_path.clone()
-	}
-
-	/// What the paths heard so far became, in files git would track; the
-	/// channel stays open, and a path heard again is snapshotted afresh.
+	/// Returns tracked changes so far without closing the route. A path
+	/// reported again is snapshotted afresh.
 	#[napi]
 	pub fn flush(&self) -> task::Promise<Vec<ShellFileChange>> {
 		let collector = self.collector.clone();
@@ -355,27 +291,24 @@ impl TouchSession {
 		task::blocking("shell.touch_session.flush", (), move |_| Ok(flushed(&collector, &sink)))
 	}
 
-	/// Unbinds the channel, then returns what the paths heard since the last
-	/// flush became, in files git would track.
+	/// Unregisters the route and returns tracked changes since the last flush.
 	#[napi]
 	pub fn close(&self) -> task::Promise<Vec<ShellFileChange>> {
-		let server = self.server.lock().take();
+		let route = self.route.lock().take();
 		let sink = Arc::clone(&self.sink);
-		task::blocking("shell.touch_session.close", (), move |_| Ok(closed(server, &sink)))
+		task::blocking("shell.touch_session.close", (), move |_| Ok(closed(route, &sink)))
 	}
 }
 
 /// What the paths `collector` heard so far became.
-fn flushed(collector: &omp_vfs::ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
+fn flushed(collector: &ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
 	collector.flush();
 	std::mem::take(&mut *sink.changes.lock())
 }
 
-/// Unbinds `server` (which flushes it), then what the paths it heard became.
-fn closed(server: Option<omp_vfs::TouchServer>, sink: &Collected) -> Vec<ShellFileChange> {
-	if let Some(server) = server {
-		server.close();
-	}
+/// Unregisters the route (which flushes it), then returns what changed.
+fn closed(route: Option<TouchRoute>, sink: &Collected) -> Vec<ShellFileChange> {
+	drop(route);
 	std::mem::take(&mut *sink.changes.lock())
 }
 
@@ -496,6 +429,11 @@ fn skip_candidate(line: &str) -> Option<&str> {
 mod tests {
 	use super::*;
 
+	/// Check the same path spelling and resolved work tree rules as a collector.
+	fn wants(tracked: &mut Tracked, path: &Path) -> bool {
+		Tracked::resolve_path(path).is_some_and(|p| tracked.holds(&p))
+	}
+
 	#[test]
 	fn holds_only_what_git_would_track() {
 		let outside = tempfile::tempdir().expect("temp dir");
@@ -525,10 +463,10 @@ mod tests {
 			"scratch/notes.md",
 			".git/config",
 		]
-		.map(|name| tracked.holds(&root.join(name)));
+		.map(|name| wants(&mut tracked, &root.join(name)));
 
 		assert_eq!(held, [true, true, true, true, false, false, false, false, false]);
-		assert!(!tracked.holds(&outside.path().join("file.rs")));
+		assert!(!wants(&mut tracked, &outside.path().join("file.rs")));
 	}
 
 	#[test]
@@ -547,8 +485,8 @@ mod tests {
 			|name: &str| PathBuf::from(format!("{}//repo/{name}", outside.path().display()));
 
 		let mut tracked = Tracked::default();
-		assert!(tracked.holds(&spelled("dst/sub/a")));
-		assert!(!tracked.holds(&spelled("scratch/notes.md")));
+		assert!(wants(&mut tracked, &spelled("dst/sub/a")));
+		assert!(!wants(&mut tracked, &spelled("scratch/notes.md")));
 	}
 
 	#[cfg(unix)]
@@ -571,21 +509,18 @@ mod tests {
 		let real = real_path(&root).expect("real path");
 
 		let mut tracked = Tracked::default();
-		assert!(tracked.holds(&link.join("src.rs")));
-		assert!(!tracked.holds(&link.join("build/a.o")));
-		assert!(!tracked.holds(&link.join("build/new/a.o")));
-		assert_eq!(tracked.canonicalize(&link.join("new/dir/file.rs")), real.join("new/dir/file.rs"));
+		assert!(wants(&mut tracked, &link.join("src.rs")));
+		assert!(!wants(&mut tracked, &link.join("build/a.o")));
+		assert!(!wants(&mut tracked, &link.join("build/new/a.o")));
+		assert_eq!(change_path(&link.join("new/dir/file.rs")), real.join("new/dir/file.rs"));
 		// The file itself is not followed.
-		assert_eq!(tracked.canonicalize(&link.join("alias.rs")), real.join("alias.rs"));
+		assert_eq!(change_path(&link.join("alias.rs")), real.join("alias.rs"));
 	}
 
-	/// A cell's socket reports the tracked files its processes changed at each
-	/// flush, snapshots a file heard again after a flush afresh, and goes
-	/// once closed.
+	/// A cell's route reports the tracked files its processes changed at each
+	/// flush, then rejects reports after close.
 	#[test]
-	fn touch_session_reports_what_its_socket_heard() {
-		use std::io::{Read, Write};
-
+	fn touch_session_reports_tracked_changes_until_close() {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = temp.path().join("repo");
 		let write = |name: &str, content: &str| {
@@ -599,24 +534,16 @@ mod tests {
 		write("build/out.txt", "a\n");
 		let real = real_path(&root).expect("real path").join("notes.md");
 
-		let session = TouchSession::open().expect("touch session");
-		let sock = PathBuf::from(session.socket_path());
-		#[cfg(unix)]
-		let mut stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
-		#[cfg(windows)]
-		let mut stream = std::fs::OpenOptions::new()
-			.read(true)
-			.write(true)
-			.open(&sock)
-			.expect("connect");
-		let mut send = |name: &str| {
-			stream
-				.write_all(root.join(name).to_str().expect("UTF-8 path").as_bytes())
-				.and_then(|()| stream.write_all(b"\0"))
-				.expect("send");
-			let mut ack = [0u8];
-			stream.read_exact(&mut ack).expect("ack");
-			assert_eq!(ack, [1]);
+		let id = "eval-test-tracked-changes";
+		let session = TouchSession::open(id.to_owned()).expect("touch session");
+		let send = |name: &str| omp_vfs::report_touch(id, &root.join(name));
+		let splice = |name: &str, old, new| {
+			omp_vfs::report_splice(id, &root.join(name), omp_vfs::TouchSplice {
+				prefix: 0,
+				suffix: 0,
+				old:    Some(old),
+				new:    Some(new),
+			})
 		};
 		let summary = |changes: Vec<ShellFileChange>| {
 			changes
@@ -633,20 +560,19 @@ mod tests {
 			vec![(real.clone(), Some(before.to_owned()), Some(after.to_owned()))]
 		};
 
-		send("notes.md");
-		send("build/out.txt");
+		assert!(send("notes.md"));
 		write("notes.md", "two\n");
 		write("build/out.txt", "b\n");
+		assert!(splice("build/out.txt", b"a\n", b"b\n"));
 		assert_eq!(summary(flushed(&session.collector, &session.sink)), change("one\n", "two\n"));
 
-		send("notes.md");
 		write("notes.md", "three\n");
+		assert!(splice("notes.md", b"two\n", b"three\n"));
 		assert_eq!(
-			summary(closed(session.server.lock().take(), &session.sink)),
+			summary(closed(session.route.lock().take(), &session.sink)),
 			change("two\n", "three\n")
 		);
-		#[cfg(unix)]
-		assert!(!sock.exists());
+		assert!(!send("notes.md"));
 	}
 
 	#[test]

@@ -84,6 +84,7 @@ import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../util
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
+import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -1644,18 +1645,15 @@ function streamCursorWithWireMode(
 				// Only a conversation an earlier request opened can be poisoned.
 				rotatedRejection = knownConversation;
 			}
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
+			applyFinalizeResult(output, result);
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
-			output.errorId = rotatedRejection ? AIError.create(AIError.Flag.Transient) : result.id;
+			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
 			if (error instanceof ConnectEndStreamError) {
 				output.errorClassificationMessage = result.message;
 				output.errorMessage = error.diagnosticMessage;
-			} else {
-				output.errorMessage = result.message;
 			}
 			stampTiming();
-			stream.push({ type: "error", reason: output.stopReason, error: output });
+			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		} finally {
 			await (await debugResponseLogPromise)?.close();
