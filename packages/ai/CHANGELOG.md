@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Capture `output_tokens_details.thinking_tokens` (and `reasoning_tokens`) from Anthropic-compatible usage payloads such as MiniMax into `usage.reasoningTokens`, and omit `tools`/`tool_choice` for `toolChoice: "none"` on Anthropic endpoints that declare `supportsNoneToolChoice: false`.
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

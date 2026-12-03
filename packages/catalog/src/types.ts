@@ -785,6 +785,14 @@ export interface AnthropicCompat {
 	 */
 	supportsForcedToolChoice?: boolean;
 	/**
+	 * Whether the Anthropic endpoint honors `tool_choice: { type: "none" }`.
+	 * MiniMax's Anthropic-compatible endpoint supports only `auto` and ignores
+	 * `none` (still emitting `tool_use` when `tools` are attached); when false,
+	 * `toolChoice: "none"` omits both `tools` and `tool_choice` instead.
+	 * Default: unset (honors `{ type: "none" }`).
+	 */
+	supportsNoneToolChoice?: boolean;
+	/**
 	 * Whether the model accepts sampling parameters (`temperature`, `top_p`,
 	 * `top_k`). Opus 4.7+ and Fable/Mythos reject them with a 400. When unset,
 	 * auto-detected from the model id. Default: true.
@@ -1327,6 +1335,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "additiveSessionHeader"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
+		| "supportsNoneToolChoice"
 	>
 > & {
 	/** Effort-beta override; undefined keeps the transport's legacy heuristic. */
@@ -1343,6 +1352,8 @@ export type ResolvedAnthropicCompat = Required<
 	fastMode?: AnthropicCompat["fastMode"];
 	/** Additive host session header; undefined sends none. */
 	additiveSessionHeader?: AnthropicCompat["additiveSessionHeader"];
+	/** Opt-out when an Anthropic endpoint ignores `tool_choice: { type: "none" }`; undefined honors `none`. */
+	supportsNoneToolChoice?: AnthropicCompat["supportsNoneToolChoice"];
 	/**
 	 * Largest width or height a single image block may carry. Undefined defers
 	 * to the canonical Anthropic API limit applied by the request builder.

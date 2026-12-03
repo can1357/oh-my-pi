@@ -157,7 +157,7 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import { redactSensitiveCredentials, transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -976,10 +976,12 @@ function createEmptyUsage(premiumRequests?: number): Usage {
 export type AnthropicUsageLike = {
 	cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null;
 	server_tool_use?: { web_search_requests?: number | null; web_fetch_requests?: number | null } | null;
+	output_tokens_details?: { thinking_tokens?: number | null; reasoning_tokens?: number | null } | null;
 };
 
 /**
- * Capture Anthropic's cache-creation TTL breakdown and server-tool-use counters;
+ * Capture Anthropic's cache-creation TTL breakdown, server-tool-use counters,
+ * and compatible endpoints' output thinking-token details (e.g. MiniMax);
  * explicit zero-valued objects clear extras from earlier stream snapshots.
  */
 export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLike): void {
@@ -1004,6 +1006,13 @@ export function applyAnthropicUsageExtras(usage: Usage, source: AnthropicUsageLi
 			usage.server = { ...(webSearch > 0 ? { webSearch } : {}), ...(webFetch > 0 ? { webFetch } : {}) };
 		} else {
 			delete usage.server;
+		}
+	}
+	const outputDetails = source.output_tokens_details;
+	if (outputDetails != null) {
+		const thinkingTokens = outputDetails.thinking_tokens ?? outputDetails.reasoning_tokens;
+		if (typeof thinkingTokens === "number" && Number.isFinite(thinkingTokens) && thinkingTokens >= 0) {
+			usage.reasoningTokens = thinkingTokens;
 		}
 	}
 }
@@ -3856,24 +3865,31 @@ function buildParams(
 	// An on-demand compaction request ends inside the conversation: it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
-	const toolPlan = planAnthropicToolControls(
-		context,
-		records,
-		model.compat.supportsMidConversationToolChanges === true,
-		!compactionRequest,
-	);
-	const tools = toolPlan.tools
-		? convertTools(
-				toolPlan.tools,
-				isOAuthToken,
-				disableStrictTools,
-				supportsEagerToolInputStreaming,
-				model.compat.escapeBuiltinToolNames,
-				useUmansGatewayWebSearch,
-			)
-		: isOAuthToken
-			? []
-			: undefined;
+	// Auto-only Anthropic endpoints (e.g. MiniMax) ignore `tool_choice: { type: "none" }`
+	// and still invoke attached tools; opt out by omitting both `tools` and `tool_choice`.
+	const suppressToolsForNone = options?.toolChoice === "none" && model.compat.supportsNoneToolChoice === false;
+	const toolPlan = suppressToolsForNone
+		? { tools: undefined, inserts: [], record: undefined }
+		: planAnthropicToolControls(
+				context,
+				records,
+				model.compat.supportsMidConversationToolChanges === true,
+				!compactionRequest,
+			);
+	const tools = suppressToolsForNone
+		? undefined
+		: toolPlan.tools
+			? convertTools(
+					toolPlan.tools,
+					isOAuthToken,
+					disableStrictTools,
+					supportsEagerToolInputStreaming,
+					model.compat.escapeBuiltinToolNames,
+					useUmansGatewayWebSearch,
+				)
+			: isOAuthToken
+				? []
+				: undefined;
 
 	// On first-party OAuth the serving credential owns the device identity (rotation-safe).
 	const servingAccountId = model.provider === "anthropic" ? options?.oauthIdentity?.accountId : undefined;
@@ -3965,6 +3981,7 @@ function buildParams(
 		droppedThinkingBlocks,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		credentialId: options?.credentialId,
+		omitToolChanges: suppressToolsForNone,
 		compactionRequest,
 	};
 	const { messages: wireMessages, demotedReasoningBlocks } = encodeAnthropicMessages(
@@ -4057,7 +4074,7 @@ function buildParams(
 	}
 	if (wantsAnthropicFastMode(model, options)) params.speed = "fast";
 
-	const toolChoice = options?.toolChoice;
+	const toolChoice = suppressToolsForNone ? undefined : options?.toolChoice;
 	if (toolChoice) {
 		if (typeof toolChoice === "string") {
 			params.tool_choice = { type: toolChoice };
@@ -4234,6 +4251,8 @@ export type AnthropicConversionOptions = {
 	thinkingEnabled?: boolean;
 	droppedThinkingBlocks?: ReadonlySet<string>;
 	omitDemotedReasoning?: boolean;
+	/** Suppress mid-conversation tool-change blocks when `tools` are intentionally omitted (e.g. auto-only `toolChoice: "none"`). */
+	omitToolChanges?: boolean;
 	credentialId?: number;
 	/** On-demand compaction request: it ends inside the conversation, so it gets nothing live requests lack there. */
 	compactionRequest?: AnthropicCompactionRequest;
@@ -4361,11 +4380,19 @@ function encodeAnthropicMessages(
 		if (msg.role !== "toolResult") flushCompactionFiles(msg.timestamp);
 		if (msg.role === "user" || msg.role === "developer") {
 			flushLegacyCompactionFiles();
-			const payload =
+			const rawPayload =
 				msg.role === "developer" && msg.providerPayload?.type === "anthropicMessage"
 					? msg.providerPayload
 					: undefined;
-			const hasProviderControls = hasAnthropicMessageControls(msg);
+			const payload =
+				rawPayload && opts?.omitToolChanges && rawPayload.toolChanges
+					? { ...rawPayload, toolChanges: undefined }
+					: rawPayload;
+			const hasProviderControls =
+				payload !== undefined &&
+				(payload.clearAt !== undefined ||
+					payload.effort !== undefined ||
+					(payload.toolChanges !== undefined && payload.toolChanges.length > 0));
 			let content: string | ContentBlockParam[] =
 				typeof msg.content === "string"
 					? msg.content
@@ -4545,13 +4572,19 @@ function encodeAnthropicMessages(
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
 			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
 			const effortConfig = hasEffort ? { output_config: { effort: developer.payload?.effort } } : {};
-			if (turnScoped && (hasEffort || hasToolChanges) && Array.isArray(content)) {
-				const scopedContent = content.filter(block => block.type === "text");
+			if (turnScoped && (hasEffort || hasToolChanges)) {
+				const blocks =
+					typeof content === "string"
+						? content.trim().length > 0
+							? [{ type: "text" as const, text: content }]
+							: []
+						: content;
+				const scopedContent = blocks.filter(block => block.type === "text");
 				if (scopedContent.length > 0) {
 					params[idx] = { ...params[idx], role: "system", content: scopedContent, clear_at: "next_user_message" };
 					const controlParam: AnthropicMessageParam = {
 						role: "system",
-						content: content.filter(block => block.type !== "text"),
+						content: blocks.filter(block => block.type !== "text"),
 						...effortConfig,
 					};
 					copyPerCallContextMessage(controlParam, params[idx]);
