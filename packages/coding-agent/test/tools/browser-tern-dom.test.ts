@@ -240,6 +240,38 @@ describe("TernTab on native DOM reads", () => {
 		expect(trace(fake)).not.toContain("input");
 	});
 
+	it("acts on an actionable first match even when the selector matches several elements", async () => {
+		const { fake, tab } = await nativeTab(request => (request.read === "query" ? { nodes: [BUTTON], total: 4 } : OK));
+		await tab.click("button");
+		expect(inputEvents(fake)).toEqual([CLICK_AT_40_20]);
+	});
+	it("retries a transiently hidden first match before reporting ambiguity", async () => {
+		let resolves = 0;
+		const { fake, tab } = await nativeTab(request => {
+			if (request.read === "query") return { nodes: [BUTTON], total: 4 };
+			return resolves++ === 0 ? { state: "hidden", node: BUTTON } : OK;
+		});
+		await tab.click("button");
+		expect(inputEvents(fake)).toEqual([CLICK_AT_40_20]);
+	});
+	it.each(["click", "fill", "check", "hover", "select"] as const)(
+		"names an ambiguous selector before the %s deadline",
+		async action => {
+			const { fake, tab } = await nativeTab(request =>
+				request.read === "query" ? { nodes: [BUTTON], total: 4 } : { state: "hidden", node: BUTTON },
+			);
+			actionBudget(tab, 1_500);
+			const started = Date.now();
+			const attempt = action === "fill" ? tab.fill("button", "text") : tab[action]("button");
+			await expect(attempt).rejects.toThrow(
+				'ambiguous selector matches 4 elements; first candidate (button "Sign in") is not actionable. Narrow the selector or pass tab.id(n)',
+			);
+			expect(Date.now() - started).toBeLessThan(750);
+			expect(domRequests(fake, "resolve").length).toBeGreaterThan(1);
+			expect(trace(fake)).not.toContain("input");
+		},
+	);
+
 	it("waits natively and hands out a handle holding the matched node's ref", async () => {
 		const { fake, tab } = await nativeTab(request =>
 			request.read === "wait" ? { matched: true, nodes: [{ ...BUTTON, ref: "e1-9" }] } : OK,
