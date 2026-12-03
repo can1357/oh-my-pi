@@ -1,0 +1,1 @@
+packages/collab-web	bun run gen:export-viewer --write	packages/coding-agent/src/export/html/viewer.generated.json
