@@ -232,6 +232,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.shareHelp,
 	},
 	{
+		name: "secrets",
+		load: () => import("./commands/secrets").then(m => m.default),
+		help: commandHelp.secretsHelp,
+	},
+	{
 		name: "session",
 		load: () => import("./commands/session").then(m => m.default),
 		help: commandHelp.sessionHelp,

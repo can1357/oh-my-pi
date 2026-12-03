@@ -468,6 +468,10 @@
 			"types": "./src/registry/*.ts",
 			"import": "./src/registry/*.ts"
 		},
+		"./atoms": {
+			"types": "./src/atoms/index.ts",
+			"import": "./src/atoms/index.ts"
+		},
 		"./secrets": {
 			"types": "./src/secrets/index.ts",
 			"import": "./src/secrets/index.ts"
