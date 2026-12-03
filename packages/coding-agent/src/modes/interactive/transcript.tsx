@@ -833,7 +833,7 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
-		call.recordMount();
+		call.recordMount(spec.mountedAt);
 		// The span time settles with the card's final result (seal without one counts as cancelled then).
 		(block as EntryTagged)[kSpan] = { mountedAt: spec.timestamp ?? call.calledAt };
 		// A replayed card (stamped with its wire time) that never got a result has no known end:
@@ -895,7 +895,7 @@ export class TranscriptPresenter {
 				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
 				id: change.id,
 				cwd: viewSession.sessionManager.getCwd(),
-				...(at !== undefined ? { timestamp: at } : {}),
+				...(at !== undefined ? { timestamp: at, mountedAt: at } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
 			const pending = this.#presentCard(spec, true, undefined);

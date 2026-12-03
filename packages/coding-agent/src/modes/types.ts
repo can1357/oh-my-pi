@@ -309,6 +309,11 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/**
+	 * A replayed call only: when its card first appeared (wall-clock ms, its message time), the start
+	 * of the card's elapsed. A live card leaves it unset and measures from its mount.
+	 */
+	readonly mountedAt?: number;
 }
 
 /**

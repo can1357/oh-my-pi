@@ -11,6 +11,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "../src/session/exit-diagnostics";
+import { SessionManager } from "../src/session/session-manager";
 import type { SessionContext } from "../src/session/session-context";
 import { nativeShell } from "./helpers/native-shell";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
@@ -607,15 +609,21 @@ describe("honest elapsed times", () => {
 		expect(call.state().elapsedMs).toBe(2_000);
 	});
 
-	it("a replayed card's elapsed runs from its recorded call, not from the rebuild", () => {
-		const recorded = 1_000;
-		// The rebuild happens a day later.
-		const clock = recorded + 86_400_000;
-		const call = new ToolCall({ id: "c3", name: "bash", args: {}, timestamp: recorded, now: () => clock });
-		call.recordMount();
-		call.setExecutionStarted(recorded + 1_000);
-		call.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false, recorded + 16_000);
-		expect(call.state().elapsedMs).toBe(16_000);
+	it("a live card's elapsed runs from its mount, not from its streaming message's start", () => {
+		const ctx = createInteractiveModeContext();
+		// The live call carries its streaming message's time: the model thought for 20s before the call arrived.
+		const pending = ctx.presentToolCall({
+			name: "bash",
+			args: { command: "echo hi" },
+			tool: undefined,
+			id: "live",
+			cwd: "/",
+			timestamp: Date.now() - 20_000,
+		});
+		pending.setArgsComplete("live");
+		pending.setExecutionStarted("live");
+		pending.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false, "live");
+		expect(pending.call?.state().elapsedMs).toBeLessThan(20_000);
 	});
 
 	it("the group label reports first member start to last member settle", async () => {
@@ -715,8 +723,8 @@ describe("span times across a transcript replay", () => {
 			timestamp,
 		} as AgentMessage;
 	}
-	/** Replay `activity` between two prompts, collapse, and return the fold rows. */
-	function replayFold(activity: AgentMessage[], overrides?: ContextOverrides): string[] {
+	/** Replay `activity` between two prompts into a fresh transcript. */
+	function replay(activity: AgentMessage[], overrides?: ContextOverrides): InteractiveModeContext {
 		const ctx = createInteractiveModeContext(overrides);
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
@@ -731,9 +739,31 @@ describe("span times across a transcript replay", () => {
 			injectedTtsrRules: [],
 			mode: "none",
 		} as unknown as SessionContext);
+		return ctx;
+	}
+	/** Replay `activity` between two prompts, collapse, and return the fold rows. */
+	function replayFold(activity: AgentMessage[], overrides?: ContextOverrides): string[] {
+		const ctx = replay(activity, overrides);
 		ctx.collapseOlderToolActivity();
 		return renderTranscript(ctx).filter(row => /Worked for|Folded/.test(row));
 	}
+
+	it("a replayed card's elapsed runs from its recorded call, not from the rebuild", () => {
+		const sessionManager = SessionManager.inMemory(process.cwd());
+		sessionManager.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+			toolCallId: "e1",
+			toolName: "bash",
+			startedAt: new Date(T + 2_000).toISOString(),
+		});
+		const ctx = replay([turn([call("e1", "bash", { command: "ls" })], T + 1_000), result("e1", "bash", T + 16_000)], {
+			sessionManager,
+		});
+		const card = ctx.shell.transcript
+			.blocks()
+			.map(block => ctx.transcriptEntry(block))
+			.find(entry => entry?.kind === "tool");
+		expect(card?.kind === "tool" ? card.tool.call?.state().elapsedMs : undefined).toBe(15_000);
+	});
 
 	it("one agent run of tool-only requests folds into one row spanning the whole run", () => {
 		const rows = replayFold([
