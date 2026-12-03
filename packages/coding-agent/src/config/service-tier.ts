@@ -216,12 +216,38 @@ export function resolveSubagentServiceTier(setting: string, inherited: ServiceTi
 	return serviceTierForAllFamilies(serviceTierSettingToTier(setting));
 }
 
+const MODEL_SPEEDS = ["fast", "ultrafast", "slow", "std"] as const;
+
+/** A `:<speed>` selector suffix (`^opus:fast`, `--model opus:fast`): the service tier the model runs on. */
+export type ModelSpeed = (typeof MODEL_SPEEDS)[number];
+
+/** Service-tier setting each speed selects for the model's family; `std` clears it. */
+export const MODEL_SPEED_TIERS: Readonly<Record<ModelSpeed, ServiceTierInheritSettingValue>> = {
+	fast: "priority",
+	ultrafast: "ultrafast",
+	slow: "flex",
+	std: "none",
+};
+
+/** Parse a `:<speed>` segment, accepting unambiguous abbreviations of two or more characters like efforts do. */
+export function parseModelSpeed(value: string): ModelSpeed | undefined {
+	const exact = MODEL_SPEEDS.find(speed => speed === value);
+	if (exact || value.length < 2) return exact;
+	const matches = MODEL_SPEEDS.filter(speed => speed.startsWith(value));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Speeds `model` realizes, in suffix-completion order. */
+export function supportedModelSpeeds(model: Model): ModelSpeed[] {
+	return MODEL_SPEEDS.filter(speed => realizesServiceTierSetting(MODEL_SPEED_TIERS[speed], model));
+}
+
 /**
- * Whether {@link resolveAgentServiceTierOverride} changes what a subagent on `model` sends for
- * `setting`: the model needs a tier family, and a concrete tier needs that family's knob and the
- * model's serving path. Model mentions offer only the speeds that pass (`^model:fast`).
+ * Whether setting `model`'s family tier to `setting` changes what it sends: the model needs a tier
+ * family, and a concrete tier needs that family's knob and the model's serving path. Speed suffixes
+ * (`^model:fast`, `--model opus:fast`) accept only the settings that pass.
  */
-export function realizesAgentServiceTier(setting: ServiceTierInheritSettingValue, model: Model): boolean {
+export function realizesServiceTierSetting(setting: ServiceTierInheritSettingValue, model: Model): boolean {
 	const family = serviceTierFamily(model);
 	if (!family) return false;
 	const tier = serviceTierSettingToTier(setting);

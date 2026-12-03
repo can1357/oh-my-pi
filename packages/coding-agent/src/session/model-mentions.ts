@@ -4,13 +4,13 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
 import modelMentionDescription from "../prompts/agents/model-mention.md" with { type: "text" };
+import { MODEL_SPEED_TIERS, parseModelSpeed, supportedModelSpeeds } from "../config/service-tier";
 import { getBundledAgent } from "../task/agents";
 import type { AgentDefinition } from "../task/types";
 import { parseEffort } from "../thinking/levels";
 import {
 	MODEL_MENTION_RE,
 	MODEL_MENTION_TAG_RE,
-	MODEL_SPEED_TIERS,
 	mentionDispatchSelector,
 	type ModelMention,
 	type ModelMentionModifier,
@@ -19,9 +19,7 @@ import {
 	modelMentionName,
 	modelMentionTag,
 	parseModelMentionModifier,
-	parseModelSpeed,
 	resolveModelMentionToken,
-	supportedModelSpeeds,
 	withMentionModifiers,
 } from "./model-mention-syntax";
 import type { SessionEntry } from "./session-entries";

@@ -14,11 +14,11 @@ import {
 	type ModelBrowserSource,
 	ModelItemRanker,
 } from "../modes/view-model/overlays/model-browser";
+import { supportedModelSpeeds } from "../config/service-tier";
 import {
 	type ModelMentionModifiers,
 	modelMentionDisplayName,
 	modelMentionName,
-	supportedModelSpeeds,
 	withMentionModifiers,
 } from "../session/model-mention-syntax";
 import type { AutocompleteItem, ModelMentionCompletion } from "./autocomplete";

@@ -48,12 +48,13 @@ import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
-import { formatModelSelectorValue } from "./config/model-selector";
+import { formatModelSelectorValue, splitSpeedSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
@@ -66,7 +67,7 @@ import {
 	tryResolveExplicitProviderCliModel,
 } from "./config/model-resolver";
 import { ModelsConfigFile } from "./config/models-config";
-import { serviceTierSettingToTier } from "./config/service-tier";
+import { serviceTierSettingToTier, supportedModelSpeeds } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
@@ -1565,16 +1566,22 @@ export async function buildSessionOptions(
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
-		const exact = provider
-			? tryResolveExplicitProviderCliModel(parsed.provider, parsed.model, modelRegistry, disabledProviders)
-			: undefined;
+		const exactFor = (selector: string) =>
+			provider
+				? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
+				: undefined;
+		// A literal id wins over a `:<speed>` suffix (`opus:fast`), as it does over a thinking suffix.
+		const literal = exactFor(parsed.model);
+		const { base: selector, speed } = literal ? { base: parsed.model } : splitSpeedSuffix(parsed.model);
+		const exact = literal ?? (speed ? exactFor(selector) : undefined);
+		if (speed) options.modelSpeed = speed;
 		// A slash can also belong to a flat id (an aggregator roster): only an exact provider-local winner skips the fallback.
 		if (!exact) await hydrateModelCaches();
 		const resolved =
 			exact ??
 			resolveCliModel({
 				cliProvider: parsed.provider,
-				cliModel: parsed.model,
+				cliModel: selector,
 				modelRegistry,
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
@@ -1586,28 +1593,30 @@ export async function buildSessionOptions(
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
-			options.modelPattern = parsed.model;
+			options.modelPattern = selector;
 		} else if (resolved.error) {
 			if (
 				parsed.provider &&
-				!parsed.model.includes(":") &&
+				!selector.includes(":") &&
 				// Provider-level knowledge: a discovery provider may hold no rows until refresh.
 				(modelRegistry.hasProvider(parsed.provider) || modelRegistry.hasProvider(parsed.provider.toLowerCase()))
 			) {
 				// Extensions and account discovery may still add the id; an unknown `--provider` fails here.
-				options.modelPattern = parsed.model.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
-					? parsed.model
-					: `${parsed.provider}/${parsed.model}`;
-			} else if (
-				!parsed.provider &&
-				((resolved.configuredPatterns?.length ?? 0) > 0 || !parsed.model.includes(":"))
-			) {
+				options.modelPattern = selector.toLowerCase().startsWith(`${parsed.provider.toLowerCase()}/`)
+					? selector
+					: `${parsed.provider}/${selector}`;
+			} else if (!parsed.provider && ((resolved.configuredPatterns?.length ?? 0) > 0 || !selector.includes(":"))) {
 				// Extensions may still register the model: defer resolution until they load.
-				options.modelPattern = parsed.model;
+				options.modelPattern = selector;
 			} else {
 				exitWithError(resolved.error);
 			}
 		} else if (resolved.model) {
+			if (speed && !supportedModelSpeeds(resolved.model).includes(speed)) {
+				exitWithError(
+					`${formatModelString(resolved.model)} cannot run at the "${speed}" speed (--model ${parsed.model}).`,
+				);
+			}
 			options.model = resolved.model;
 			if (resolved.configuredRole) options.modelRole = resolved.configuredRole;
 			options.rebindModelAfterDiscovery = true;
