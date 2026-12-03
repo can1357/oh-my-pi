@@ -204,6 +204,10 @@ export class ESigner {
 			hash: hashes,
 			OTP: await this.#oneTimePassword(credentialId),
 		});
+		// eSigner bills each signature, and a dropped connection may still have signed, so signHash is never
+		// resent. An unbilled, retried call right before it absorbs a stale pooled connection (the usual
+		// ECONNRESET after the scans' idle time), so signHash goes out on one that just answered.
+		await this.#csc("/csc/v0/credentials/info", { credentialID: credentialId });
 		const signatures = need(
 			await this.#csc("/csc/v0/signatures/signHash", {
 				credentialID: credentialId,
@@ -252,7 +256,7 @@ export class ESigner {
 
 	async #credentialIds(type: "EVCS" | "OVCS"): Promise<string[]> {
 		const url = `${this.#env.cscApiEndpoint}/csc/v0/credentials/list`;
-		const reply = await request(url, { clientData: type }, await this.#accessToken());
+		const reply = await retryTransient(() => request(url, { clientData: type }, this.#accessToken()));
 		// eSigner answers an account without credentials of this type with an error.
 		if (!reply.ok && describe(reply).includes("Signing credentials not configured")) return [];
 		if (!reply.ok) throw new CscApiError(describe(reply), reply.status);
@@ -269,7 +273,7 @@ export class ESigner {
 		const auth = await this.#csc("/csc/v0/credentials/info", { credentialID: credentialId, authInfo: true });
 		if (field(auth.json, ["authMode"]) === "explicit" && field(auth.json, ["OTP", "type"]) === "online") {
 			// SMS credential: eSigner texts the code and only the caller can relay it.
-			await this.#csc("/csc/v0/credentials/sendOTP", { credentialID: credentialId });
+			await this.#csc("/csc/v0/credentials/sendOTP", { credentialID: credentialId }, { once: true });
 			if (!otp) throw new Error(`credential ${credentialId} uses SMS one-time passwords; pass an otp callback`);
 			return otp();
 		}
@@ -279,20 +283,24 @@ export class ESigner {
 	}
 
 	#accessToken(): Promise<string> {
-		this.#token ??= request(this.#env.oauth2Endpoint, {
-			client_id: this.#env.clientId,
-			grant_type: "password",
-			username: this.#options.username,
-			password: this.#options.password,
-		}).then(reply => {
+		this.#token ??= retryTransient(() =>
+			request(this.#env.oauth2Endpoint, {
+				client_id: this.#env.clientId,
+				grant_type: "password",
+				username: this.#options.username,
+				password: this.#options.password,
+			}),
+		).then(reply => {
 			if (!reply.ok) throw new AccessTokenError(describe(reply));
 			return need(reply, ["access_token"], isString);
 		});
 		return this.#token;
 	}
 
-	async #csc(route: string, body: object): Promise<Reply> {
-		const reply = await request(`${this.#env.cscApiEndpoint}${route}`, body, await this.#accessToken());
+	/** POSTs a CSC call; `once` for calls with side effects (billing, SMS) that must not be resent. */
+	async #csc(route: string, body: object, { once = route === "/csc/v0/signatures/signHash" } = {}): Promise<Reply> {
+		const send = () => request(`${this.#env.cscApiEndpoint}${route}`, body, this.#accessToken());
+		const reply = await (once ? send() : retryTransient(send));
 		if (!reply.ok) throw new CscApiError(describe(reply), reply.status);
 		return reply;
 	}
@@ -308,14 +316,31 @@ interface Reply {
 	json: unknown;
 }
 
-async function request(url: string, body: object, token?: string): Promise<Reply> {
+async function request(url: string, body: object, token?: Promise<string>): Promise<Reply> {
+	const bearer = token && (await token);
 	const response = await fetch(url, {
 		method: "POST",
-		headers: { "content-type": "application/json", ...(token && { authorization: `Bearer ${token}` }) },
+		headers: { "content-type": "application/json", ...(bearer && { authorization: `Bearer ${bearer}` }) },
 		body: JSON.stringify(body),
 	});
 	const text = await response.text();
 	return { status: response.status, ok: response.ok, text, json: parseJson(text) };
+}
+
+/**
+ * Runs `attempt` up to four times (waiting 1 s, 3 s, 9 s) while it fails before any HTTP answer (reset, refused,
+ * DNS, timeout) or answers 502–504; any other reply or error returns at once.
+ */
+async function retryTransient<T extends { status: number }>(attempt: () => Promise<T>): Promise<T> {
+	for (let delay = 1_000; ; delay *= 3) {
+		try {
+			const reply = await attempt();
+			if (delay > 9_000 || reply.status < 502 || reply.status > 504) return reply;
+		} catch (error) {
+			if (delay > 9_000 || !(error instanceof TypeError || (error instanceof Error && "code" in error))) throw error;
+		}
+		await Bun.sleep(delay);
+	}
 }
 
 function parseJson(text: string): unknown {
@@ -628,11 +653,9 @@ async function timestamp(tsaUrl: string, signature: Buffer): Promise<Buffer> {
 	const nonce = der.int(BigInt(`0x${randomBytes(8).toString("hex")}`));
 	const certReq = tlv(0x01, Uint8Array.of(0xff));
 	const query = der.seq(der.int(1n), der.seq(algorithm(OID.sha256), der.octets(imprint)), nonce, certReq);
-	const response = await fetch(tsaUrl, {
-		method: "POST",
-		headers: { "content-type": "application/timestamp-query" },
-		body: query,
-	});
+	const response = await retryTransient(() =>
+		fetch(tsaUrl, { method: "POST", headers: { "content-type": "application/timestamp-query" }, body: query }),
+	);
 	if (!response.ok) throw new Error(`timestamp authority ${tsaUrl} answered HTTP ${response.status}`);
 	// TimeStampResp { status PKIStatusInfo { PKIStatus, … }, timeStampToken ContentInfo }
 	const [status, token] = Asn1.parse(Buffer.from(await response.arrayBuffer())).children;
