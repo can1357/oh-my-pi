@@ -2441,7 +2441,16 @@ export class ExtensionRunner {
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {
-						result = handlerResult as SessionCompactingResult;
+						const next = handlerResult as SessionCompactingResult;
+						const prior = result as SessionCompactingResult | undefined;
+						// prompt/context: last handler that sets each field wins. preserveData: shallow-merged by key.
+						result = {
+							...prior,
+							...next,
+							...(prior?.preserveData || next.preserveData
+								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
+								: {}),
+						};
 					}
 
 					if (event.type === "session_stop" && handlerResult) {
