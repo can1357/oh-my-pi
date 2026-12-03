@@ -52,7 +52,8 @@ export async function readBoundedBody(
 			size += accepted;
 			if (accepted < value.byteLength) {
 				truncated = true;
-				await reader.cancel().catch(() => {});
+				// The source may never settle its cancellation promise.
+				void reader.cancel().catch(() => {});
 				break;
 			}
 		}
@@ -70,7 +71,7 @@ export async function readBoundedBody(
 export async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
 	const contentLength = response.headers.get("content-length");
 	if (contentLength && Number(contentLength) > maxBytes) {
-		await response.body?.cancel().catch(() => {});
+		void response.body?.cancel().catch(() => {});
 		throw new BoundedJsonReadError("size");
 	}
 	const body = await readBoundedBody(response, maxBytes);
