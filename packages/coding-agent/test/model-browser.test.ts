@@ -268,7 +268,11 @@ describe("createModelMentionSource", () => {
 	test("the palette's model source inserts `^@role` for role rows under the `^` trigger, bare model under `@`", () => {
 		// Role name deliberately unrelated to the target's id and display name, so neither row can
 		// appear through ordinary model search — only the role-matching path can produce them.
-		const swe = makeModel("cliproxy/zz-unrelated", { name: "ZZZ" });
+		const swe = makeModel("cliproxy/zz-unrelated", {
+			name: "ZZZ",
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High, Effort.XHigh] },
+		});
 		const settings = Settings.isolated({
 			modelRoles: { swe: "cliproxy/zz-unrelated:xhigh", terra: "cliproxy/zz-unrelated:high" },
 		});
@@ -293,6 +297,108 @@ describe("createModelMentionSource", () => {
 		expect(rows("^@")).toContainEqual(["@terra", "^@terra"]);
 		// A typed modifier suffix survives acceptance instead of reverting to the configured effort.
 		expect(rows("^@swe:high")).toContainEqual(["@swe:high", "^@swe:high"]);
+	});
+
+	test("role rows complete modifier fragments canonically instead of inserting them verbatim", () => {
+		// A role row accepted mid-fragment must insert a mention the registry can resolve:
+		// `:h` completes to `:high` on the target model, a garbage fragment falls back to the
+		// bare role, and a fully typed valid modifier survives in canonical form. Verbatim
+		// fragment insertion leaves literal text that never authorizes delegation.
+		const swe = makeModel("cliproxy/zz-unrelated", {
+			name: "ZZZ",
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High, Effort.XHigh] },
+		});
+		const settings = Settings.isolated({
+			modelRoles: { swe: "cliproxy/zz-unrelated:xhigh" },
+		});
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(settings),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [swe],
+				getAll: () => [swe],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [swe],
+		});
+		const rows = (text: string) => models.querySync(parseMentionQuery(text)!).items.map(item => item.insertText);
+		expect(rows("^@swe:h")).toContainEqual("^@swe:high");
+		expect(rows("^@swe:h")).not.toContainEqual("^@swe:h");
+		expect(rows("^@swe:xyz")).toContainEqual("^@swe");
+		expect(rows("^@swe:xyz")).not.toContainEqual("^@swe:xyz");
+		expect(rows("^@swe:high")).toContainEqual("^@swe:high");
+	});
+
+	test("role completions preserve explicit auto and give each completion its own picker id", () => {
+		// `:auto` clears the chain-configured effort, so a completion that drops it silently
+		// re-inherits what the user explicitly cleared; and rows sharing one picker id lose
+		// all but the first completion to arbitration dedup.
+		const swe = makeModel("cliproxy/zz-unrelated", {
+			name: "ZZZ",
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High, Effort.XHigh] },
+		});
+		const settings = Settings.isolated({
+			modelRoles: { swe: "cliproxy/zz-unrelated:xhigh" },
+		});
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(settings),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [swe],
+				getAll: () => [swe],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [swe],
+		});
+		const rows = (text: string) => models.querySync(parseMentionQuery(text)!).items.map(item => item.insertText);
+		expect(rows("^@swe:auto")).toContainEqual("^@swe:auto");
+		expect(rows("^@swe:auto")).not.toContainEqual("^@swe");
+		expect(rows("^@swe:au")).toContainEqual("^@swe:auto");
+		// Every generated completion row survives arbitration: unique picker ids.
+		const items = models.querySync(parseMentionQuery("^@swe:")!).items;
+		const ids = items.map(item => item.pickerItem?.id);
+		expect(new Set(ids).size).toBe(ids.length);
+		expect(ids.length).toBeGreaterThan(1);
+	});
+
+	test("suffix completions are suppressed when a literal model shadows their resolved spelling", () => {
+		// Resolution drops `:auto` from the registered canonical and composes untyped
+		// positions from the chain: `@swe:auto:fast` over `swe: "openai/g:xhigh"` registers
+		// `openai/g:fast`, and `@swe:fast` registers `openai/g:xhigh:fast`. A literal model
+		// id spelling either one exact-binds ahead of the base model, so completions that
+		// collide insert a mention resolving to the wrong model — or one validation
+		// refuses outright — and must not be offered.
+		const base = makeModel("openai/g", {
+			name: "G",
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High, Effort.Max] },
+		});
+		const fastLiteral = makeModel("openai/g:fast", { name: "G fast literal" });
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(Settings.isolated({ modelRoles: { swe: "openai/g:xhigh" } })),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [base, fastLiteral],
+				getAll: () => [base, fastLiteral],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [base],
+		});
+		const rows = (text: string) => models.querySync(parseMentionQuery(text)!).items.map(item => item.insertText);
+		// `:auto` clears the inherited effort, so the resolved canonical is `openai/g:fast`
+		// — the literal — and the row is suppressed…
+		expect(rows("^@swe:auto:f")).not.toContainEqual("^@swe:auto:fast");
+		// …while the inherited-effort composition resolves to `openai/g:xhigh:fast`, which
+		// no literal shadows, so the plain speed completion survives.
+		expect(rows("^@swe:fast")).toContainEqual("^@swe:fast");
+		// Non-colliding effort rows complete as before.
+		expect(rows("^@swe:hi")).toContainEqual("^@swe:high");
+		// Rows for one role target differentiate by insertion in both label and picker label.
+		const items = models.querySync(parseMentionQuery("^@swe:")!).items;
+		const labels = items.map(item => item.label);
+		expect(new Set(labels).size).toBe(labels.length);
 	});
 });
 

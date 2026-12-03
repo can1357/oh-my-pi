@@ -32,7 +32,8 @@ import {
 	modelMentionName,
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
-import { AUTO_THINKING } from "../../../thinking/levels";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
+import { AUTO_THINKING, parseEffort } from "../../../thinking/levels";
 import { type DiscoveryRetryRegistry, modelSuffixCompletions } from "../../model-mention";
 import {
 	bestMatchTier,
@@ -200,9 +201,9 @@ function buildRoleMentionItem(
 ): MentionItem {
 	const displayName = modelMentionDisplayName(browserItem.model);
 	const mention = `@${role}`;
-	// The insertion preserves a modifier suffix the user already typed (`^@swe:high` keeps its
-	// `:high`): the engine replaces the whole live token, so a row inserting the bare role
-	// would silently erase the override and tag the role's configured effort instead.
+	// Modifier suffixes ride the insertion canonically (`^@swe:h` completes to `@swe:high`):
+	// the engine replaces the whole live token, so the row must carry the full completed
+	// form or accepting it would drop the override and tag the configured effort instead.
 	const insertion = typedSuffix ? `${mention}${typedSuffix}` : mention;
 	const ctx = formatContextShort(browserItem.model.contextWindow);
 	return {
@@ -210,28 +211,19 @@ function buildRoleMentionItem(
 		tier: MATCH_TIER.Exact,
 		value: insertion,
 		insertText: `^${insertion}`,
-		label: mention,
+		label: insertion,
 		description: `${info.name} → ${browserItem.selector}`,
 		nativeDetail: browserItem.provider,
 		icon: currentTheme().symbols.symbol("mention.model"),
 		iconName: "model",
 		pickerItem: {
-			id: `model-role:${role}`,
-			label: `${mention} · ${displayName}`,
+			id: `model-role:${insertion}`,
+			label: `${insertion} · ${displayName}`,
 			detail: browserItem.selector,
 			mark: providerMark(browserItem.provider),
 			...(ctx ? { facts: { meta: ctx } } : {}),
 		},
 	};
-}
-
-/**
- * The verbatim `:modifier…` tail the user typed after the role base (`suffix.literal` is the
- * full body as typed and always starts with the base), or `undefined` when no suffix was typed.
- */
-function roleTypedSuffix(q: MentionQuery): string | undefined {
-	if (!q.modelSuffix) return undefined;
-	return q.modelSuffix.literal.slice(q.query.trim().length) || undefined;
 }
 
 /**
@@ -245,10 +237,22 @@ function roleTarget(
 	role: string,
 	source: ModelBrowserSource,
 	items: ReadonlyMap<string, ModelBrowserItem>,
-): ModelBrowserItem | undefined {
+): { item: ModelBrowserItem; inherited: ModelMentionModifiers } | undefined {
 	for (const leaf of resolveRoleChainLeaves(`@${role}`, source) ?? []) {
 		const binding = bindConfiguredLeaf(leaf.pattern, selector => items.get(selector));
-		if (binding) return binding.target;
+		if (!binding) continue;
+		// Mirror the mention registry's effort cascade: an outermost hop suffix wins over
+		// the leaf-configured level, and `:auto`/`:inherit` mean no explicit effort. What
+		// the chain settles here is what every completion composes its typed overrides
+		// onto — collision checks that skip it test spellings resolution never produces.
+		const inherited: ModelMentionModifiers = {};
+		if (binding.speed) inherited.speed = binding.speed;
+		const winner = leaf.hopLevels.at(-1) ?? binding.configuredLevel;
+		if (winner !== undefined && winner !== AUTO_THINKING && winner !== ThinkingLevel.Inherit) {
+			const effort = parseEffort(winner);
+			if (effort) inherited.effort = effort;
+		}
+		return { item: binding.target, inherited };
 	}
 	return undefined;
 }
@@ -427,8 +431,11 @@ export class ModelsMentionSource implements MentionSource {
 			const roleMention = q.trigger === "^" && trimmed.startsWith("@");
 			const configured = roleMention ? this.#host.source.getModelRole(role) : undefined;
 			const assignment = roleMention ? undefined : scope.roles[role];
-			const browserItem = roleMention
+			const resolved = roleMention
 				? configured && roleTarget(role, this.#host.source, roleItemBySelector)
+				: undefined;
+			const browserItem = roleMention
+				? resolved && resolved.item
 				: assignment && itemBySelector.get(`${assignment.model.provider}/${assignment.model.id}`);
 			if (!browserItem) continue;
 			const selector = browserItem.selector;
@@ -440,7 +447,32 @@ export class ModelsMentionSource implements MentionSource {
 			// `@swe` at xhigh and `@terra` at high may share a model yet mean different work.
 			if (roleMention) {
 				roleMatchedSelectors.add(selector);
-				roleItems.push(buildRoleMentionItem(role, info, browserItem, roleTypedSuffix(q)));
+				// Modifier fragments complete canonically against the role's target model:
+				// `^@worker:h` offers `@worker:high`, never the unresolvable partial the user
+				// typed. When nothing completes the fragment, the bare role row remains so
+				// accepting always inserts a mention the registry can resolve.
+				const suffixCompletions = q.modelSuffix
+					? modelSuffixCompletions(
+							browserItem.model,
+							`@${role}`,
+							q.modelSuffix,
+							this.#availableIds(),
+							true,
+							browserItem.selector,
+							resolved ? resolved.inherited : undefined,
+						)
+					: [];
+				if (q.modelSuffix && suffixCompletions.length > 0) {
+					for (const completion of suffixCompletions) {
+						roleItems.push(
+							buildRoleMentionItem(role, info, browserItem, completion.selector.slice(role.length + 1)),
+						);
+					}
+				} else {
+					// No completable fragment: a garbage or absent suffix inserts the bare role,
+					// so accepting always produces a mention the registry can resolve.
+					roleItems.push(buildRoleMentionItem(role, info, browserItem));
+				}
 			} else if (!roleMatchedSelectors.has(selector)) {
 				roleMatchedSelectors.add(selector);
 				roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
