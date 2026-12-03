@@ -881,6 +881,18 @@ describe("per-call model preflight", () => {
 		expect(await resolvePerCall(perCallCase)).toMatchObject(expected);
 	});
 
+	it("settles a canceled role call while model discovery is still running", async () => {
+		mockDiscovery(AGENT);
+		const perCall = perCallSession({ config: REVIEW });
+		Object.assign(perCall.modelRegistry!, { awaitBackgroundRefresh: () => new Promise<void>(() => {}) });
+		const controller = new AbortController();
+		const pending = resolveEffectiveSubagentPolicy(
+			request({ session: perCall, perCallModel: "@review", signal: controller.signal }),
+		);
+		controller.abort();
+		await expect(pending).rejects.toThrow();
+	});
+
 	// `off` refuses every kind and `eval` refuses task calls; `@smol` is invalid on purpose: the disabled
 	// gate is reported first, so a caller is never told to fix a selector it may not send.
 	it.each<[string, PerCallCase, RegExp]>([

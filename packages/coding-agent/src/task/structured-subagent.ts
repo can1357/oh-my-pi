@@ -8,6 +8,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -516,7 +517,9 @@ async function preflightPerCallModel(
 	if (!modelRegistry) return { grants, patterns: candidateSources.flat(), role };
 	// A role or list must see the complete catalog before expanding or skipping candidates.
 	// A single exact selector retains the existing cold/in-flight discovery deferral.
-	if (roles.some(Boolean) || Array.isArray(selector)) await modelRegistry.awaitBackgroundRefresh();
+	if (roles.some(Boolean) || Array.isArray(selector)) {
+		await untilAborted(request.signal, modelRegistry.awaitBackgroundRefresh());
+	}
 	const available = modelRegistry.getAvailable("all");
 	if (available.length === 0) return { grants, patterns: candidateSources.flat(), role, modelRegistry: ownRegistry };
 	const chat = modelRegistry.getAvailable("chat");

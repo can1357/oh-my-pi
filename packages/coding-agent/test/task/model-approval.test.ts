@@ -501,6 +501,19 @@ describe("per-call model grants", () => {
 		expect(performance.now() - started).toBeLessThan(1000);
 	});
 
+	it("does not advertise a suffixed catalog literal through its base's exact grant", () => {
+		const base = createMockModel({ id: "worker" });
+		const literal = createMockModel({ id: "worker:max" });
+		const models = [base, literal];
+		const modelRegistry = { getAll: () => models, getAvailable: () => models };
+		const settings = Settings.isolated({
+			modelRoles: { review: "mock/worker:max" },
+			"task.perCallModelAllow": ["mock/worker"],
+		});
+		expect(approved(literal, { settings, agentName: "worker" }, modelRegistry)).toBe(false);
+		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
+	});
+
 	it("never expands a glob-valued allowlisted role, even with an independent literal grant", () => {
 		const settings = Settings.isolated({
 			modelRoles: { review: "mock/target", scope: "mock/*" },

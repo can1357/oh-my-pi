@@ -371,6 +371,10 @@ function advertisedGrants(
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
+			if (base === pattern) return admitted(pattern) ? pattern : undefined;
+			// A catalog literal ending in a level suffix is its own identity at dispatch.
+			const literal = registry ? exactIdentity(pattern, grantResolution().catalog) : undefined;
+			if (literal !== undefined) return admitted(literal) ? pattern : undefined;
 			return admitted(base) || admitted(pattern) ? pattern : undefined;
 		}
 		if (!registry) return undefined;

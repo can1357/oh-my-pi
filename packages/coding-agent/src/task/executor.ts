@@ -5392,9 +5392,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// approved one ahead of it is selected.
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
-				const chat = modelRegistry.getAvailable("chat");
+				// The whole catalog: a non-chat literal ahead of the chosen model fails instead of vanishing.
+				const catalog = modelRegistry.getAvailable("all");
 				for (const pattern of modelPatterns) {
-					const candidate = resolveModelOverride([pattern], { getAvailable: () => chat }, settings, {
+					const candidate = resolveModelOverride([pattern], { getAvailable: () => catalog }, settings, {
 						exactOnly: true,
 					}).model;
 					if (candidate) assertPerCallModelApproved(candidate, options.perCallModelGrants, modelRegistry);
