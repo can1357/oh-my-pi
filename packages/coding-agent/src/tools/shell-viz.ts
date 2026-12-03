@@ -12,11 +12,12 @@ import type {
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
 
-/** A snapshot's native owner; `null` marks one the engine rejected, so it is not restored again per paint. */
 const kVisualization = Symbol("shellTrace.visualization");
+const kRestoredVisualization = Symbol("shellTrace.restoredVisualization");
 
 interface VisualizedShellTrace extends ShellTrace {
-	[kVisualization]?: ShellVisualizationSource | null;
+	[kVisualization]?: RunTrace;
+	[kRestoredVisualization]?: Promise<ShellVisualization | undefined>;
 }
 
 /** Bind a live run's snapshot to the run before publishing it, so paints present the run itself. */
@@ -24,22 +25,25 @@ export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
 	(snapshot as VisualizedShellTrace)[kVisualization] = trace;
 }
 
-/** The live run `snapshot` was bound to, else its archive restored once; undefined when the engine rejects it. */
-export function shellVisualization(snapshot: ShellTrace): ShellVisualizationSource | undefined {
+/** The live run this snapshot was bound to before publishing. */
+export function attachedShellVisualization(snapshot: ShellTrace): RunTrace | undefined {
+	return (snapshot as VisualizedShellTrace)[kVisualization];
+}
+
+/** Decode the archive once, on a native worker. Call from outside the paint path. */
+export function restoreShellVisualization(snapshot: ShellTrace): Promise<ShellVisualization | undefined> {
 	const held = snapshot as VisualizedShellTrace;
-	let visualization = held[kVisualization];
-	if (visualization === undefined) {
-		try {
-			visualization = new ShellVisualization(JSON.stringify(snapshot));
-		} catch (error) {
+	let visualization = held[kRestoredVisualization];
+	if (!visualization) {
+		visualization = ShellVisualization.restore(JSON.stringify(snapshot)).catch(error => {
 			logger.warn("Stored shell trace cannot be restored; rendering without visualization", {
 				error: error instanceof Error ? error.message : String(error),
 			});
-			visualization = null;
-		}
-		held[kVisualization] = visualization;
+			return undefined;
+		});
+		Object.defineProperty(held, kRestoredVisualization, { value: visualization });
 	}
-	return visualization ?? undefined;
+	return visualization;
 }
 
 /** Serialized bytes of replay history a persisted trace keeps, newest first; older records are evicted as the engine evicts them. */
@@ -149,15 +153,30 @@ export function readShellPresentation(
 	output?: string,
 	streaming = false,
 ): ShellVizPresentation {
-	const options: ShellVizOptions = {
+	const options = shellPresentationOptions(preferences, snapshot, output !== undefined, streaming);
+	const presentation = decodeShellPresentation(source.present(options));
+	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
+	return presentation;
+}
+
+export function shellPresentationOptions(
+	preferences: ShellVizPreferences,
+	snapshot?: ShellTrace,
+	omitOutput = false,
+	streaming = false,
+): ShellVizOptions {
+	return {
 		...preferences,
 		cursorSeq: preferences.cursor === undefined ? undefined : snapshot?.history?.[preferences.cursor - 1]?.seq,
+		omitOutput,
 		streaming,
 	};
+}
+
+export function decodeShellPresentation(json: string): ShellVizPresentation {
 	// Decode semantic display data, never shell syntax or execution state.
-	const presentation: ShellVizPresentation = JSON.parse(source.present(options));
+	const presentation: ShellVizPresentation = JSON.parse(json);
 	if (!isPresentation(presentation)) throw new Error("Native shell returned an invalid visualization presentation");
-	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
 	return presentation;
 }
 
