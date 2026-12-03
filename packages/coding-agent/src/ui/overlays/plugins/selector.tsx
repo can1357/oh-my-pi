@@ -6,7 +6,7 @@
  */
 import { computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
-import { selectKeyId } from "../../../config/keybindings/matchers";
+import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import "../../styles/settings/plugin-selector";
 import { SelectSheet } from "../pickers/select-sheet";
@@ -78,7 +78,11 @@ export function PluginSelector(props: {
 	const selected = signal<string | null>(items[0]?.id ?? null);
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
-		if (PICKER_KEYS.has(key.id) || PICKER_KEYS.has(selectKeyId(key))) return false;
+		// The configured cancel key reaches the sheet, which closes; it never lands in the query.
+		if (matchesSelectCancel(key)) return false;
+		// Typed text filters even when it collides with a navigation binding; other picker keys stay with the picker.
+		const typed = key.text !== undefined && key.text.length > 0;
+		if (!typed && (PICKER_KEYS.has(key.id) || PICKER_KEYS.has(selectKeyId(key)))) return false;
 		const next = editSearchLine(search(), key);
 		if (!next) return false;
 		const changed = next.text !== search().text;
