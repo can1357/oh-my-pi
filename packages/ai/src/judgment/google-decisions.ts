@@ -129,7 +129,8 @@ export const googleDecisionsWire: JudgmentWire = {
 	},
 	decode(payload, request) {
 		if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;
-		const answers: Record<string, Answer> = {};
+		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+		const answers: Record<string, Answer> = Object.create(null);
 		let index = 0;
 		for (const id in request.questions) {
 			const entry = payload.answers[questionKey(index++)];

@@ -818,6 +818,23 @@ describe("NativeJudge", () => {
 		expect(aborted).toBe(2);
 	});
 
+	it("keeps a __proto__ question id as an own answer, whole or split", async () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Proto?"},"normal":{"type":"noul","instructions":"Normal?"}}',
+		);
+		const { fetch } = recorder(body =>
+			answered(Object.fromEntries(Object.keys(body.questions).map(id => [id, { type: "noul", noul: 0.5 }]))),
+		);
+		const whole = await native({ fetch }).judge({ state: "s", questions });
+		expect(Object.keys(whole.answers).sort()).toEqual(["__proto__", "normal"]);
+		const split = await native({ maxQuestions: 1, fetch }).judge({ state: "s", questions });
+		expect(Object.keys(split.answers).sort()).toEqual(["__proto__", "normal"]);
+
+		// A normal-only batch keeps its answers.
+		const normal = await native({ fetch }).judge({ state: "s", questions: twoQuestions });
+		expect(Object.keys(normal.answers).sort()).toEqual(["first", "second"]);
+	});
+
 	it("keeps at most four chunks of one split judgment in flight", async () => {
 		// In flight = dispatched minus responses the judge has read. Fetches are held
 		// and released four at a time (or all once every chunk has arrived), so an
