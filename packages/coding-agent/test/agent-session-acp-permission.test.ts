@@ -17,6 +17,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import { AgentSideConnection, type AnyMessage } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -30,6 +31,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
@@ -150,6 +152,7 @@ interface SessionOptions {
 	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
 	loopSteeringSignal?: AbortSignal;
 	extensionRunner?: ExtensionRunner;
+	toolContextSettings?: Settings;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -164,7 +167,10 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		...(steeringSignal
 			? {
 					getToolContext: ((toolCall: ToolCallContext) =>
-						({ toolCall: { ...toolCall, steeringSignal } }) as never) as never,
+						({
+							toolCall: { ...toolCall, steeringSignal },
+							...(options.toolContextSettings ? { settings: options.toolContextSettings } : {}),
+						}) as never) as never,
 				}
 			: {}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
@@ -315,6 +321,50 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		"Always allow in this session",
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
+});
+
+it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = new ExtensionToolWrapper(new WriteTool(makeToolSession(bridge)) as AgentTool, runner);
+	await createSession([tool], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+		loopSteeringSignal: new AbortController().signal,
+		toolContextSettings: settings,
+		responses: [
+			toolCallResponse("peer-write", "write", { path: "agent://peer", content: "hello" }),
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const forwarded: unknown[] = [];
+	session!.subscribe(event => {
+		if (event.type === "tool_execution_start")
+			forwarded.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session"));
+	});
+	await session!.prompt("Write to peer");
+	expect(forwarded).toEqual([]);
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]).toMatchObject({
+		toolCallId: "peer-write",
+		title: "agent://peer",
+		kind: "edit",
+		rawInput: { path: "agent://peer", content: "hello" },
+	});
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {

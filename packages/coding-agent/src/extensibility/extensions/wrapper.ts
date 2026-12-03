@@ -27,7 +27,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { EditTool } from "../../edit";
-import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
+import { buildToolCallStartUpdate, isInternalAgentMessageTool } from "../../modes/acp/acp-event-mapper";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -567,7 +567,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
 							: [];
 						const call = context?.toolCall;
-						const published = call?.toolCalls[call.index]?.id === toolCallId;
+						const published =
+							call?.toolCalls[call.index]?.id === toolCallId &&
+							!isInternalAgentMessageTool(this.tool.name, params);
 						const fallback = published
 							? undefined
 							: buildToolCallStartUpdate({

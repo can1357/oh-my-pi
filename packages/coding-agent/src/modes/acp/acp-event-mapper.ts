@@ -148,7 +148,7 @@ function writeTargetSpec(toolName: string, args: unknown): SchemeSpec | undefine
 }
 
 /** Peer-to-peer messages (coordination-scoped writes) stay off the external ACP session stream. */
-function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
+export function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
 }
 
