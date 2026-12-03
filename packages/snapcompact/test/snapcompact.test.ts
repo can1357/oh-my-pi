@@ -464,9 +464,10 @@ describe("shape resolution", () => {
 
 	it("draws Gemini 4 Carbon and Hydrogen on Devin at 1568px, below a configured shape", () => {
 		const devin = (id: string) => ({ api: "devin-agent", provider: "devin", id }) as const;
-		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen"]) {
+		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"]) {
 			expect(resolveShape(devin(id))).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1568 });
 		}
+		expect(resolveShape({ api: "devin-agent", id: "gemini-4-carbon" }).frameSize).toBe(1568);
 		const configured = { ...devin("gemini-4-carbon"), snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } };
 		expect(resolveShape(configured).frameSize).toBe(1024);
 		// Neon on Devin and the same models on other hosts keep Gemini's 2048px frames.
