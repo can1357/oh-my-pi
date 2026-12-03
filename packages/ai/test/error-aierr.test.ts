@@ -133,11 +133,12 @@ describe("AIError.finalize", () => {
 		expect(AIError.isBillingCapUsageLimit(result.status, result.message)).toBe(true);
 	});
 
-	it("describes a blank 429 that carries only a retry hint, keeping the hint", async () => {
+	it("describes a blank 429 that carries a retry hint as a throttle, keeping the hint", async () => {
 		const error = new AIError.ProviderHttpError("", 429, { headers: new Headers({ "retry-after": "1" }) });
 		const result = await AIError.finalize(error, { provider: "anthropic" });
-		expect(result.message).toBe("anthropic request failed: HTTP 429 (no body) retry-after-ms=1000");
-		expect(AIError.is(result.id, UsageLimit)).toBe(true);
+		expect(result.message).toBe("anthropic request failed: HTTP 429 retry-after-ms=1000");
+		expect(AIError.is(result.id, UsageLimit)).toBe(false);
+		expect(AIError.is(result.id, Transient)).toBe(true);
 	});
 
 	it("keeps the captured response body of a null rejection", async () => {

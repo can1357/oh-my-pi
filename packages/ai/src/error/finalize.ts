@@ -72,11 +72,13 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		message = error instanceof Error ? error.message : String(error);
 	}
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
-	const cause = stripRetryAfterHint(stripRawHttpRequestDiagnostics(message));
+	const withoutDump = stripRawHttpRequestDiagnostics(message);
+	const cause = stripRetryAfterHint(withoutDump);
 	let blankUsageLimit = false;
 	if (!cause.trim()) {
-		// A blank 429/402 body is a usage limit on status alone.
-		blankUsageLimit = isUsageLimitOutcome(currentStatus, cause);
+		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
+		// throttle, which stays transient like a worded 429.
+		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
 	}
