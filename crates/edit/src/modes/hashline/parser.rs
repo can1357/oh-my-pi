@@ -53,7 +53,7 @@ fn strip_unified_hunk_range(range: &str) -> Option<&str> {
 }
 
 /// Whether a bare row looks like an operation or a tagged file header.
-fn is_header_shaped(line: &str) -> bool {
+pub(crate) fn is_header_shaped(line: &str) -> bool {
 	let line = line.trim_start();
 	if let Some(body) = line.strip_prefix('[') {
 		return body
@@ -419,8 +419,8 @@ impl Executor {
 		fail_at(
 			line_num,
 			&format!(
-				"payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, `CUT N.=M`, \
-				 or `PUT <N:`/`PUT >N:` above the body. Got {}.",
+				"payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT \
+				 <N:`/`PUT >N:` above the body. Got {}.",
 				messages::json_quote(text)
 			),
 		)
