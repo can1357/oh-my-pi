@@ -20,6 +20,7 @@ export interface ToolApprovalRequestedData {
 export interface ToolApprovalResolvedData {
 	toolCallId: string;
 	toolName: string;
+	/** The answer, not whether the call ran: a call aborted after an approval keeps `true`. */
 	approved: boolean;
 	reason?: string;
 	/** `extension` when an extension answered through `ctx.resolveToolApproval`; `local` otherwise. */
