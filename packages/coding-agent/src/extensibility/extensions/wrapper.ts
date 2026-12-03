@@ -268,7 +268,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
-		// `beforeToolCall` wiring) so a handler revision lands before concurrency
+		// `beforeToolCall` wiring) so a handler revision lands before access
 		// scheduling and `tool_execution_start`. Consume the marker
 		// unconditionally so it cannot go stale; emit here only for dispatches
 		// the loop never saw — tool commands run inside bash and direct

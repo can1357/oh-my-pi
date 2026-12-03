@@ -19,9 +19,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	CHANGES, CLOSE, DELIVERY, ENVELOPE, HELLO, MAX_CONTROL_TEXT, MAX_LIVE_BYTES, MAX_PAYLOAD, OPEN,
-	OPENED, OWNER_DELIVERIES, OWNER_ROUTES, RECEIPT, REQUEST_TIMEOUT, TOUCH, VERSION, WELCOME,
-	fields, platform, read_exact, read_some, write_bytes, write_frame,
+	CHANGES, CLOSE, DELIVERY, ENVELOPE, FILTERED_TOUCH, HELLO, MAX_CONTROL_TEXT, MAX_LIVE_BYTES,
+	MAX_PAYLOAD, OPEN, OPENED, OWNER_DELIVERIES, OWNER_ROUTES, RECEIPT, REQUEST_TIMEOUT,
+	SKIP_PARENT, TOUCH, VERSION, WELCOME, fields, platform, read_exact, read_some, write_bytes,
+	write_frame,
 };
 use crate::ipc::accept_retry;
 
@@ -42,11 +43,18 @@ struct Frame {
 	_budget: OwnedSemaphorePermit,
 }
 
+enum DeliveryState {
+	Queued(Frame),
+	Sending,
+	/// Entire writer frame handed off; only this kind may be acknowledged.
+	Delivered(u8),
+}
+
 struct Pending {
 	route:    Arc<str>,
 	deadline: Instant,
-	frame:    Option<Frame>,
-	ack:      oneshot::Sender<bool>,
+	state:    DeliveryState,
+	ack:      oneshot::Sender<u8>,
 }
 
 enum Outbound {
@@ -161,7 +169,7 @@ impl Shared {
 		owner.pending.insert(delivery, Pending {
 			route: Arc::clone(route),
 			deadline,
-			frame: Some(frame),
+			state: DeliveryState::Queued(frame),
 			ack,
 		});
 		registry.pending += 1;
@@ -321,7 +329,7 @@ enum Role {
 
 fn kind_bounds(kind: u8, role: Role, token_len: usize) -> io::Result<(usize, usize)> {
 	let bounds = match kind {
-		TOUCH if role != Role::Owner => (5, 3 + 64 + MAX_PATH),
+		TOUCH | FILTERED_TOUCH if role != Role::Owner => (5, 3 + 64 + MAX_PATH),
 		CHANGES if role != Role::Owner => (5, MAX_PAYLOAD),
 		HELLO if role == Role::Unknown => (3 + token_len, 3 + token_len),
 		OPEN if role == Role::Owner => (ENVELOPE, ENVELOPE + MAX_CONTROL_TEXT),
@@ -375,7 +383,7 @@ async fn read_header(
 		.checked_sub(3 + id_len)
 		.ok_or(io::ErrorKind::InvalidData)?;
 	let valid = match header[5] {
-		TOUCH => id_len != 0 && (1..=MAX_PATH).contains(&body_len),
+		TOUCH | FILTERED_TOUCH => id_len != 0 && (1..=MAX_PATH).contains(&body_len),
 		CHANGES => id_len != 0 && body_len != 0,
 		CLOSE => id_len != 0 && body_len == 0,
 		_ => id_len == 0,
@@ -391,14 +399,32 @@ async fn read_frame(
 	shared: &Shared,
 	role: Role,
 	first: Option<Instant>,
-) -> io::Result<Frame> {
+) -> io::Result<Option<Frame>> {
 	let (prefix, len, deadline) = read_header(stream, shared.token.len(), role, first).await?;
 	let envelope = if prefix[1] == HELLO { 0 } else { ENVELOPE };
-	let budget = shared.reserve(len + envelope)?;
+	let budget = match shared.reserve(len + envelope) {
+		Ok(budget) => budget,
+		Err(_) if prefix[1] != HELLO => {
+			// Refuse this complete writer frame with one zero ACK without
+			// retaining its payload or losing framing for the next request.
+			timeout_at(deadline, async {
+				let mut scratch = [0; 1024];
+				let mut remaining = len - prefix.len();
+				while remaining != 0 {
+					let n = remaining.min(scratch.len());
+					remaining -= read_some(stream, &mut scratch[..n]).await?;
+				}
+				Ok::<_, io::Error>(())
+			})
+			.await??;
+			return Ok(None);
+		},
+		Err(err) => return Err(err),
+	};
 	let mut bytes = vec![0; len];
 	bytes[..3].copy_from_slice(&prefix);
 	timeout_at(deadline, read_exact(stream, &mut bytes[3..])).await??;
-	Ok(Frame { bytes, _budget: budget })
+	Ok(Some(Frame { bytes, _budget: budget }))
 }
 
 async fn peer(
@@ -410,30 +436,33 @@ async fn peer(
 	let Ok(frame) = read_frame(&stream, &shared, Role::Unknown, Some(first_deadline)).await else {
 		return;
 	};
-	if frame.bytes[1] == HELLO {
-		if frame.bytes[3..] != *shared.token.as_bytes() {
+	let frame = match frame {
+		Some(frame) if frame.bytes[1] == HELLO => frame,
+		frame => {
+			drop(slot);
+			let _ = writer(&stream, &shared, frame).await;
 			return;
+		},
+	};
+	if frame.bytes[3..] != *shared.token.as_bytes() {
+		return;
+	}
+	drop(frame);
+	let (tx, rx) = mpsc::channel(OWNER_ROUTES);
+	let Ok(number) = shared.registry.lock().admit(tx.clone()) else {
+		return;
+	};
+	let _lease = OwnerLease { shared: &shared, number };
+	drop(slot);
+	let welcome = number.to_le_bytes();
+	if timeout(REQUEST_TIMEOUT, write_frame(&stream, WELCOME, "", &welcome, &[]))
+		.await
+		.is_ok_and(|r| r.is_ok())
+	{
+		tokio::select! {
+			_ = owner_read(&stream, &shared, number, tx) => {},
+			_ = owner_write(&stream, &shared, number, rx) => {},
 		}
-		drop(frame);
-		let (tx, rx) = mpsc::channel(OWNER_ROUTES);
-		let Ok(number) = shared.registry.lock().admit(tx.clone()) else {
-			return;
-		};
-		let _lease = OwnerLease { shared: &shared, number };
-		drop(slot);
-		let welcome = number.to_le_bytes();
-		if timeout(REQUEST_TIMEOUT, write_frame(&stream, WELCOME, "", &welcome, &[]))
-			.await
-			.is_ok_and(|r| r.is_ok())
-		{
-			tokio::select! {
-				_ = owner_read(&stream, &shared, number, tx) => {},
-				_ = owner_write(&stream, &shared, number, rx) => {},
-			}
-		}
-	} else {
-		drop(slot);
-		let _ = writer(&stream, &shared, frame).await;
 	}
 }
 
@@ -484,7 +513,7 @@ async fn owner_read(
 			},
 			CLOSE => shared.registry.lock().revoke(number, id),
 			RECEIPT => {
-				let (seq, &[ok @ 0..=1]) = body
+				let (seq, &[ack]) = body
 					.split_first_chunk::<8>()
 					.ok_or(io::ErrorKind::InvalidData)?
 				else {
@@ -497,9 +526,16 @@ async fn owner_read(
 					.lock()
 					.remove_delivery(number, u64::from_le_bytes(*seq));
 				if let Some(report) = pending {
-					let _ = report
-						.ack
-						.send(ok == 1 && report.frame.is_none() && Instant::now() < report.deadline);
+					let ack = match (report.state, ack) {
+						(DeliveryState::Delivered(_), 1) => 1,
+						(DeliveryState::Delivered(FILTERED_TOUCH), SKIP_PARENT) => SKIP_PARENT,
+						_ => 0,
+					};
+					let _ = report.ack.send(if Instant::now() < report.deadline {
+						ack
+					} else {
+						0
+					});
 				}
 			},
 			_ => return Err(io::ErrorKind::InvalidData.into()),
@@ -533,12 +569,25 @@ async fn owner_write(
 					if Instant::now() >= report.deadline {
 						continue;
 					}
-					(report.frame.take().expect("single queued delivery"), report.deadline)
+					let DeliveryState::Queued(frame) =
+						std::mem::replace(&mut report.state, DeliveryState::Sending)
+					else {
+						unreachable!("single queued delivery");
+					};
+					(frame, report.deadline)
 				};
 				// A partial write that times out poisons framing: disconnect this
 				// owner, never append a control response to a truncated delivery.
-				let seq = seq.to_le_bytes();
-				timeout_at(deadline, write_frame(stream, DELIVERY, "", &seq, &frame.bytes)).await??;
+				timeout_at(
+					deadline,
+					write_frame(stream, DELIVERY, "", &seq.to_le_bytes(), &frame.bytes),
+				)
+				.await??;
+				let mut registry = shared.registry.lock();
+				let owner = registry.owners.get_mut(&number).expect("registered owner");
+				if let Some(report) = owner.pending.get_mut(&seq) {
+					report.state = DeliveryState::Delivered(frame.bytes[1]);
+				}
 			},
 		}
 	}
@@ -548,15 +597,19 @@ async fn owner_write(
 struct AwaitReceipt {
 	owner:    u64,
 	delivery: u64,
-	receipt:  oneshot::Receiver<bool>,
+	receipt:  oneshot::Receiver<u8>,
 }
 
-async fn writer(stream: &platform::Stream, shared: &Shared, mut frame: Frame) -> io::Result<()> {
+async fn writer(
+	stream: &platform::Stream,
+	shared: &Shared,
+	mut frame: Option<Frame>,
+) -> io::Result<()> {
 	loop {
 		tokio::task::consume_budget().await;
 		let deadline = Instant::now() + RECEIPT_TIMEOUT;
-		let ok = if let Some(AwaitReceipt { owner, delivery, receipt }) =
-			shared.queue_delivery(frame, deadline)
+		let ack = if let Some(AwaitReceipt { owner, delivery, receipt }) =
+			frame.and_then(|frame| shared.queue_delivery(frame, deadline))
 		{
 			// A writer has exactly one outstanding report. EOF or further data
 			// before its ACK abandons the request and immediately frees its slot.
@@ -565,7 +618,7 @@ async fn writer(stream: &platform::Stream, shared: &Shared, mut frame: Frame) ->
 				biased;
 				result = timeout_at(deadline, receipt) => {
 					if result.is_err() { shared.registry.lock().remove_delivery(owner, delivery); }
-					result.is_ok_and(|receipt| receipt.unwrap_or(false))
+					result.ok().and_then(|r| r.ok()).unwrap_or(0)
 				},
 				result = read_some(stream, &mut premature) => {
 					shared.registry.lock().remove_delivery(owner, delivery);
@@ -573,9 +626,9 @@ async fn writer(stream: &platform::Stream, shared: &Shared, mut frame: Frame) ->
 				},
 			}
 		} else {
-			false
+			0
 		};
-		timeout(REQUEST_TIMEOUT, write_bytes(stream, &[u8::from(ok)])).await??;
+		timeout(REQUEST_TIMEOUT, write_bytes(stream, &[ack])).await??;
 		frame = read_frame(stream, shared, Role::Writer, None).await?;
 	}
 }

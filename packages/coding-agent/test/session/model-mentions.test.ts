@@ -44,6 +44,7 @@ const models = [
 	model("c", "w", 'W "Three"'),
 	model("d", "r", "R One", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]),
 	model("d", "r:max", "R Max"),
+	model("openai", "g", "G", [Effort.Low, Effort.High]),
 ];
 let auth: AuthStorage;
 let registry: ModelRegistry;
@@ -194,8 +195,27 @@ describe("model mentions", () => {
 		expect(mentions.sessionAgents().map(agent => agent.thinkingLevel)).toEqual([Effort.High, "auto", "auto", "auto"]);
 	});
 
-	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels, levels not matching the selector.
-	test("replays first valid entries, including tagged levels, and frees discarded branch numbers", () => {
+	test("tags speeds in either order canonically, leaving ones a model cannot realize literal, and dispatches without them", () => {
+		const [fast, highFast, std] = [tag("m1", "G · fast"), tag("m2", "G · high · fast"), tag("m3", "G · std")];
+		expect(
+			mentions.expandMentions(
+				"^openai/g:fast ^openai/g:high:fast ^openai/g:fa:hi ^openai/g:slow:std ^openai/g:std ^d/r:fast ^d/r:high:ultrafast",
+			),
+		).toBe(`${fast} ${highFast} ${highFast} ^openai/g:slow:std ${std} ^d/r:fast ^d/r:high:ultrafast`);
+		expect(readModelMentions(session.getBranch()).map(mention => [mention.selector, mention.speed])).toEqual([
+			["openai/g:fast", "fast"],
+			["openai/g:high:fast", "fast"],
+			["openai/g:std", "std"],
+		]);
+		expect(mentions.sessionAgents().map(agent => [agent.model, agent.thinkingLevel, agent.serviceTier])).toEqual([
+			[["openai/g"], "auto", "priority"],
+			[["openai/g:high"], Effort.High, "priority"],
+			[["openai/g"], "auto", "none"],
+		]);
+	});
+
+	// Invalid entries: bad shapes, taken numbers/selectors, non-canonical levels or speeds, modifiers not matching the selector.
+	test("replays first valid entries, including tagged levels and speeds, and frees discarded branch numbers", () => {
 		const append = (data: unknown) => session.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, data);
 		const first = append({ agent: "m1", selector: "a/x", name: "X One" });
 		for (const data of [
@@ -207,11 +227,21 @@ describe("model mentions", () => {
 			{ agent: "m7", selector: "d/r:low", name: "R One · low", thinkingLevel: "lo" },
 			{ agent: "m6", selector: "d/r:max", name: "R One · max", thinkingLevel: "high" },
 			{ agent: "m2", selector: "d/r:high", name: "R One · high", thinkingLevel: "high" },
+			{ agent: "m5", selector: "openai/g:fast", name: "G · fast", speed: "fa" },
+			{ agent: "m10", selector: "openai/g:high", name: "G · high · fast", thinkingLevel: "high", speed: "fast" },
+			{ agent: "m4", selector: "openai/g:high:fast", name: "G · high · fast", thinkingLevel: "high", speed: "fast" },
 		])
 			append(data);
 		mentions.syncFromBranch();
-		expect(mentions.expandMentions("^d/r:hi ^c/w")).toBe(`${tag("m2", "R One · high")} ${tag("m3", "W Three")}`);
-		expect(mentions.mentions.map(mention => mention.thinkingLevel)).toEqual([undefined, Effort.High, undefined]);
+		expect(mentions.expandMentions("^d/r:hi ^c/w ^openai/g:fast:high")).toBe(
+			`${tag("m2", "R One · high")} ${tag("m3", "W Three")} ${tag("m4", "G · high · fast")}`,
+		);
+		expect(mentions.mentions.map(mention => [mention.thinkingLevel, mention.speed])).toEqual([
+			[undefined, undefined],
+			[Effort.High, undefined],
+			[Effort.High, "fast"],
+			[undefined, undefined],
+		]);
 		session.branch(first);
 		mentions.syncFromBranch();
 		expect(mentions.expandMentions("^c/w")).toBe(tag("m2", "W Three"));

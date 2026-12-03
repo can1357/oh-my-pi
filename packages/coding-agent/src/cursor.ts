@@ -8,7 +8,7 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	joinAdditionalContext,
-	resolveToolConcurrency,
+	resolveToolEffect,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 	validateAgentToolArguments,
@@ -22,6 +22,7 @@ import type {
 	CursorShellStreamCallbacks,
 	CursorTodoSnapshot,
 	CursorExecHandlers as ICursorExecHandlers,
+	ToolEffect,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -1272,17 +1273,16 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 	 * Order an MCP call by the tool it will run.
 	 *
 	 * The bridge executes tools directly, bypassing the agent loop's batch
-	 * scheduler, so without this an exclusive tool (`edit`, `write`, …)
-	 * arriving as MCP races the frames around it: a later shell can read the
-	 * file before the edit lands, and the edit can start before an earlier
-	 * read finishes. An unknown tool executes nothing and stays shared.
+	 * ordering, so it orders MCP calls by the effect the tool declares: without
+	 * this a writing tool (`edit`, `write`, …) arriving as MCP races the frames
+	 * around it. An unknown tool executes nothing.
 	 */
-	mcpConcurrency(call: CursorMcpCall): "shared" | "exclusive" {
+	mcpEffect(call: CursorMcpCall): ToolEffect | undefined {
 		const toolName = call.toolName || call.name;
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
-		if (!tool) return "shared";
-		return resolveToolConcurrency(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
+		if (!tool) return undefined;
+		return resolveToolEffect(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
 	}
 
 	/**

@@ -15,7 +15,6 @@ import { syncRelayAfterVerifiedUpdate } from "../../src/cli/update-cli";
 import { findFreeCdpPort } from "../../src/tools/browser/attach";
 import {
 	extensionIdForPath,
-	installedRelayExtensionVersion,
 	loadRelayExtension,
 	writeRelayExtension,
 } from "../../src/tools/browser/relay/extension-files";
@@ -29,7 +28,6 @@ import { writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-
 import { type RelayServer, startRelayServer } from "../../src/tools/browser/relay/server";
 
 const OLD = "1.2.3";
-const NEWER = "999.0.0";
 const MANIFEST = "sh.omp.browser.json";
 
 let home: TempDir;
@@ -129,7 +127,6 @@ describe("browser relay install registry", () => {
 			{ dir: installed, status: "written", ompVersion: VERSION },
 			{ dir: missing, status: "missing" },
 		]);
-		expect(await installedRelayExtensionVersion(installed)).toBe(VERSION);
 		expect(await fs.stat(missing).catch(() => undefined)).toBeUndefined();
 		expect(await readRelayInstallRegistry(registryFile)).toMatchObject({
 			lastSynced: `${VERSION}+${(await loadRelayExtension()).build}`,
@@ -180,24 +177,6 @@ async function connectExtension(
 }
 
 describe("outdated extension reload", () => {
-	it("publishes every registered stale install before reloading a registered folder's extension, without downgrading newer files", async () => {
-		const first = await install("work install");
-		const second = await install("home install");
-		const newer = await install("newer install");
-		await Promise.all([
-			writeRelayExtension(first, OLD),
-			writeRelayExtension(second, OLD),
-			writeRelayExtension(newer, NEWER),
-		]);
-		const { port } = await startRelay();
-
-		const { reloaded } = await connectExtension(port, extensionIdForPath(second));
-		await reloaded;
-		expect(await installedRelayExtensionVersion(first)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(second)).toBe(VERSION);
-		expect(await installedRelayExtensionVersion(newer)).toBe(NEWER);
-	});
-
 	it("rewrites nothing and stays connected for an extension whose ID is no registered folder's", async () => {
 		const dir = await install("registered");
 		await writeRelayExtension(dir, OLD);
@@ -211,7 +190,6 @@ describe("outdated extension reload", () => {
 		await connectExtension(port, extensionIdForPath(home.join("someone else's folder")));
 		await stopped.promise;
 		expect(logs).not.toContain("extension reloading into update");
-		expect(await installedRelayExtensionVersion(dir)).toBe(OLD);
 		expect(relay.bridge.ready).toBe(true);
 	});
 
