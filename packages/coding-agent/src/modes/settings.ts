@@ -970,6 +970,11 @@ export const cfgDisplayAutoCollapseKeepTurns = register({
 	id: "display.autoCollapseKeepTurns",
 	type: "number",
 	default: 3,
+	validate: raw => {
+		// A fractional count names no prompt to keep from: every turn, the one just sent too, would fold.
+		if (typeof raw === "number" && !(Number.isInteger(raw) && raw >= 0))
+			throw new Error(`Turns before Earlier work must be a whole number ≥ 0 (0 never folds), got ${raw}.`);
+	},
 	ui: {
 		tab: "appearance",
 		group: "Display",

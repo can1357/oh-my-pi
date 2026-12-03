@@ -8,6 +8,10 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { YAML } from "bun";
+import { Settings } from "../src/config/settings";
+import { cfgDisplayAutoCollapseKeepTurns } from "../src/modes/settings";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import { nativeShell } from "./helpers/native-shell";
@@ -193,6 +197,20 @@ describe("earlier work", () => {
 		for (const name of ["one", "two", "three"]) turn(never, name);
 		expect(earlierRows(never)).toHaveLength(0);
 		expect(shows(never, "answer-one")).toBe(true);
+	});
+
+	it("rejects a turn count that is not a whole number instead of folding the latest turns", async () => {
+		using dir = TempDir.createSync("@omp-earlier-work-");
+		const config = dir.join("overlay.yml");
+		for (const keep of [2.5, -1]) {
+			await Bun.write(config, YAML.stringify({ display: { autoCollapseKeepTurns: keep } }));
+			await expect(Settings.loadIsolated({ inMemory: true, configFiles: [config] })).rejects.toThrow(
+				"Turns before Earlier work",
+			);
+		}
+		expect(() => cfgDisplayAutoCollapseKeepTurns.override(Settings.isolated(), 1.5)).toThrow(
+			"Turns before Earlier work",
+		);
 	});
 
 	it("a turn ended by an error or still running stays drawn and splits the run", () => {
