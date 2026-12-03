@@ -263,4 +263,28 @@ describe("resolveExplicitSessionId (SQL storage)", () => {
 			await client.end();
 		}
 	});
+
+	it("refreshes a shared SQL store before checking the local session directory", async () => {
+		const dbPath = temp.join("sessions.sqlite");
+		const firstClient = new SQL(`sqlite:${dbPath}`);
+		const secondClient = new SQL(`sqlite:${dbPath}`);
+		let firstStorage: SqlSessionStorage | undefined;
+		let secondStorage: SqlSessionStorage | undefined;
+		try {
+			// Load the first client's index while the database is empty.
+			firstStorage = await SqlSessionStorage.create({ client: firstClient });
+			secondStorage = await SqlSessionStorage.create({ client: secondClient });
+			await persistAndClose(SessionManager.create(cwd, sessionDir, secondStorage, { sessionId: ID }));
+			await secondStorage.drain();
+
+			await expect(resolveExplicitSessionId(ID, { sessionDir, resume: "local" }, firstStorage)).resolves.toBe(
+				"resume",
+			);
+		} finally {
+			await firstStorage?.drain();
+			await secondStorage?.drain();
+			await secondClient.end();
+			await firstClient.end();
+		}
+	});
 });

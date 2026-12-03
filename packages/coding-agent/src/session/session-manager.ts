@@ -5190,16 +5190,13 @@ export class SessionManager {
 	 */
 	#followDiscardMarker(entry: SessionEntry, scope: DiscardScope, markerId: string): SessionEntry {
 		const followsParent = entry.parentId === scope.entryId || entry.parentId === scope.leafAtCall;
-		if (entry.type === "sampling_change") {
-			const followsActiveLeaf = entry.activeLeafId === scope.entryId || entry.activeLeafId === scope.leafAtCall;
-			if (!followsParent && !followsActiveLeaf) return entry;
-			return {
-				...entry,
-				parentId: followsParent ? markerId : entry.parentId,
-				activeLeafId: followsActiveLeaf ? markerId : entry.activeLeafId,
-			};
-		}
-		return followsParent ? { ...entry, parentId: markerId } : entry;
+		const followsActiveLeaf =
+			entry.activeLeafId !== undefined &&
+			(entry.activeLeafId === scope.entryId || entry.activeLeafId === scope.leafAtCall);
+		if (!followsParent && !followsActiveLeaf) return entry;
+		if (followsParent && followsActiveLeaf) return { ...entry, parentId: markerId, activeLeafId: markerId };
+		if (followsActiveLeaf) return { ...entry, activeLeafId: markerId };
+		return { ...entry, parentId: markerId };
 	}
 
 	/**

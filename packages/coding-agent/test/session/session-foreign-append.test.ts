@@ -815,5 +815,96 @@ for (const store of STORES) {
 				TIMEOUT,
 			);
 		}
+
+		for (const timing of ["at once", "after the leaf moved to its parent", "while its write is held"] as const) {
+			it(
+				`moves activeLeafId of a message recorded via appendMessageToBranch while a discard is in flight onto the marker (${timing})`,
+				async () => {
+					const s = await open(userLine("m1", null, "a turn"));
+					try {
+						const side = s.manager.appendMessageToBranch(user("another branch"), "m1");
+						const failed = s.manager.appendMessage(createAssistantMessage("a failed reply"));
+						await s.manager.flush();
+						if (timing === "after the leaf moved to its parent") s.manager.branch("m1");
+						if (timing === "while its write is held") s.gates.write.armed = true;
+						const discard = s.manager.discardEntryDurably(failed);
+						if (timing === "while its write is held") await s.gates.write.reached.promise;
+						const during = s.manager.appendMessageToBranch(user("off-branch during the discard"), side);
+						s.gates.write.open.resolve();
+						await discard;
+						await s.manager.flush();
+						expectSameSession(s);
+						const marker =
+							s.manager.getEntries().find(entry => entry.type === "branch_summary")?.id ?? "no marker";
+						const recorded = s.manager.getEntries().find(entry => entry.id === during);
+						expect(recorded).toMatchObject({ parentId: side, activeLeafId: marker });
+						expect(s.manager.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						await s.manager.close();
+						const reopened = await SessionManager.open(s.file, s.dir, await s.connect(), {
+							suppressBreadcrumb: true,
+						});
+						try {
+							const reloaded = reopened.getEntries().find(entry => entry.id === during);
+							expect(reloaded).toMatchObject({ parentId: side, activeLeafId: marker });
+							expect(reopened.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						} finally {
+							await reopened.close();
+						}
+					} finally {
+						s.gates.write.open.resolve();
+						await s.manager.close().catch(() => undefined);
+					}
+				},
+				TIMEOUT,
+			);
+		}
+
+		for (const timing of ["at once", "after the leaf moved to its parent", "while its write is held"] as const) {
+			it(
+				`moves activeLeafId of a model_usage recorded via appendModelUsage while a discard is in flight onto the marker (${timing})`,
+				async () => {
+					const s = await open(userLine("m1", null, "a turn"));
+					try {
+						const side = s.manager.appendMessageToBranch(user("another branch"), "m1");
+						const failed = s.manager.appendMessage(createAssistantMessage("a failed reply"));
+						await s.manager.flush();
+						if (timing === "after the leaf moved to its parent") s.manager.branch("m1");
+						if (timing === "while its write is held") s.gates.write.armed = true;
+						const discard = s.manager.discardEntryDurably(failed);
+						if (timing === "while its write is held") await s.gates.write.reached.promise;
+						const { api, provider, model, usage, stopReason } = createAssistantMessage("");
+						const during = s.manager.appendModelUsage(
+							{ purpose: "title", api, provider, model, usage, stopReason },
+							{ sessionId: s.id, parentId: side },
+						);
+						expect(during).toBeDefined();
+						s.gates.write.open.resolve();
+						await discard;
+						await s.manager.flush();
+						expectSameSession(s);
+						const marker =
+							s.manager.getEntries().find(entry => entry.type === "branch_summary")?.id ?? "no marker";
+						const recorded = s.manager.getEntries().find(entry => entry.id === during);
+						expect(recorded).toMatchObject({ parentId: side, activeLeafId: marker });
+						expect(s.manager.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						await s.manager.close();
+						const reopened = await SessionManager.open(s.file, s.dir, await s.connect(), {
+							suppressBreadcrumb: true,
+						});
+						try {
+							const reloaded = reopened.getEntries().find(entry => entry.id === during);
+							expect(reloaded).toMatchObject({ parentId: side, activeLeafId: marker });
+							expect(reopened.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						} finally {
+							await reopened.close();
+						}
+					} finally {
+						s.gates.write.open.resolve();
+						await s.manager.close().catch(() => undefined);
+					}
+				},
+				TIMEOUT,
+			);
+		}
 	});
 }
