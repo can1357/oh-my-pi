@@ -363,14 +363,6 @@ function maybeStartIdleChecker(client?: LspClient): void {
 }
 
 /**
- * Whether the background idle checker interval is currently active.
- * Exported for tests.
- */
-export function isIdleCheckerRunning(): boolean {
-	return idleCheckInterval !== null;
-}
-
-/**
  * Reconcile the background idle checker interval against currently configured timeouts.
  * Starts the checker if any registered client or workspace has a positive timeout,
  * or stops it if none do.

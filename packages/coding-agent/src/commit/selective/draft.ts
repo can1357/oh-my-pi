@@ -301,7 +301,6 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 	const realDirs = new Map<string, string>();
 	const byPath = new Map<string, ChangeRecord[]>();
 	for (const record of records) {
-		if (record.type !== "change") continue;
 		let rel = path.relative(root, record.path);
 		if (rel.startsWith("..") || path.isAbsolute(rel)) {
 			const dir = path.dirname(record.path);
