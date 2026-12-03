@@ -616,6 +616,9 @@ export async function runEvalCompletion(
 				: resolveRoleCandidates(requested, role, options.session)
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
+		if (roleRequested && requested.includes(",")) {
+			throw new ToolError(`completion() takes one model role, not a list: "${requested}".`);
+		}
 		if (roleRequested) {
 			const name = role ?? splitThinkingSuffix(requested.slice(1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
 			throw new ToolError(
