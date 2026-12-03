@@ -14,7 +14,7 @@ import { commitFiles, git, initRepo } from "../helpers/tcodingagen38";
 const binary = Bun.env.PI_TEST_OVNFS;
 
 describe.skipIf(!binary)("ovnfs daemon change tracking", () => {
-	const sandbox = evalToolSandbox("ovt");
+	const sandbox = evalToolSandbox("ovt", { trackFileChanges: true });
 
 	it("journals sh() apply and preselects only the direct pull's edits in a mid-cell draft", async () => {
 		if (!binary) throw new Error("PI_TEST_OVNFS is required");
@@ -69,6 +69,16 @@ describe.skipIf(!binary)("ovnfs daemon change tracking", () => {
 			expect(pull.details?.changes?.map(change => change.args?.path)).toEqual([path.join(checkout, "pull.txt")]);
 			expect(await git(checkout, ["show", "--format=", "--name-only", "HEAD"])).toBe("pull.txt\n");
 			expect(await git(checkout, ["show", "HEAD:apply.txt"])).toBe("before apply\n");
+
+			const directPath = path.join(checkout, "direct.txt");
+			const direct = await tool.execute("direct", {
+				language: "js",
+				code: `await Bun.write(${JSON.stringify(directPath)}, "direct\\n");`,
+			});
+			expect(direct.isError).not.toBe(true);
+			expect(direct.details?.changes?.map(change => change.args?.path)).toEqual([directPath]);
+			const checkoutDraft = await createDraft({ cwd: checkout, journal, caller: "Main" });
+			expect(checkoutDraft.selection().map(change => change.path)).toEqual(["direct.txt"]);
 		} finally {
 			await $`${command} stop`.quiet().nothrow();
 		}

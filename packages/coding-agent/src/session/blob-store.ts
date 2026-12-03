@@ -322,13 +322,6 @@ export function isImageDataUrl(data: string): boolean {
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
  */
-export async function externalizeImageDataUrl(blobStore: BlobStore, dataUrl: string): Promise<string> {
-	if (isBlobRef(dataUrl)) return dataUrl;
-	const { ref } = await blobStore.put(Buffer.from(dataUrl, "utf8"));
-	return ref;
-}
-
-/** Synchronous variant of {@link externalizeImageDataUrl}. */
 export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: string): string {
 	if (isBlobRef(dataUrl)) return dataUrl;
 	return blobStore.putSync(Buffer.from(dataUrl, "utf8")).ref;
@@ -338,20 +331,6 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
  * Externalize an image's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
  */
-export async function externalizeImageData(
-	blobStore: BlobStore,
-	base64Data: string,
-	mimeType?: string,
-): Promise<string> {
-	if (isBlobRef(base64Data)) return base64Data;
-	const buffer = Buffer.from(base64Data, "base64");
-	const { ref } = await blobStore.put(buffer, {
-		extension: blobExtensionForImageMimeType(mimeType),
-	});
-	return ref;
-}
-
-/** Synchronous variant of {@link externalizeImageData}. */
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
