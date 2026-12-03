@@ -389,7 +389,7 @@ export function formatReadSummary(
 	let elidedLines = 0;
 	for (const unit of units) {
 		if (unit.kind === "elided") {
-			modelParts.push("…");
+			modelParts.push(`${unit.startLine}-${unit.endLine}:…`);
 			displayParts.push("…");
 			elidedRanges.push({ start: unit.startLine, end: unit.endLine });
 			elidedLines += unit.endLine - unit.startLine + 1;

@@ -207,7 +207,21 @@ describe("read summary", () => {
 		);
 		const { text: python } = await read("fixture.py");
 		expect(python).toContain("def greet(name: str) -> str:");
-		expect(python).toContain("\n…\n");
+		expect(python).toMatch(/^\d+-\d+:…$/m);
+		expect(python).not.toContain("\n…\n");
 		expect(python).not.toContain(" … ");
+	});
+
+	it("names the elided line range on every gap row, not only the footer's first two (#17041)", async () => {
+		const functions = Array.from(
+			{ length: 20 },
+			(_, i) => `def fn_${i}(a):\n${"    v = a\n".repeat(12)}    return v\n\n`,
+		).join("");
+		await Bun.write(temp.join("many.py"), `import os\n\n${functions}`);
+		const { text, details } = await read("many.py");
+		const gapRows = text.split("\n").filter(line => /^\d+-\d+:…$/.test(line));
+		expect(details?.summary?.elidedSpans).toBe(20);
+		expect(gapRows).toHaveLength(20);
+		expect(text).not.toContain("\n…\n");
 	});
 });
