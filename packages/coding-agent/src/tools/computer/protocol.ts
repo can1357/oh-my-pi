@@ -8,6 +8,7 @@ import coveredCaptureNote from "../../prompts/tools/computer-covered-capture.md"
 import coveredTreeNote from "../../prompts/tools/computer-covered-tree.md" with { type: "text" };
 import screenLockedCaptureNote from "../../prompts/tools/computer-screen-locked-capture.md" with { type: "text" };
 import secureInputTemplate from "../../prompts/tools/computer-secure-input.md" with { type: "text" };
+import secureInputEndedNote from "../../prompts/tools/computer-secure-input-ended.md" with { type: "text" };
 import screenStateTemplate from "../../prompts/tools/computer-screen-state.md" with { type: "text" };
 
 export { COMPUTER_WORKER_ARG } from "../../cli/worker-selectors";
@@ -94,6 +95,9 @@ export function secureInputNotice(capabilities: DesktopCapabilities | undefined)
 	if (!capabilities?.secureInput || capabilities.screenLocked) return undefined;
 	return prompt.render(secureInputTemplate, { secureInputApp: capabilities.secureInputApp });
 }
+
+/** Tells the model, after a secure-input note, that a run ended with secure input off again. */
+export const SECURE_INPUT_ENDED_NOTICE = prompt.render(secureInputEndedNote);
 
 /** Successful computer run output returned to the host supervisor. */
 export interface ComputerRunOk {
