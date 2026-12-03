@@ -40,6 +40,7 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -2355,14 +2356,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			: [];
 	// A child reopening its transcript restores a saved model without a fresh selector;
 	// enabledModels may have narrowed since, so a subagent restores only in-scope models.
+	// The scope resolves against the full available pool: judged against the saved model
+	// alone, a bare or fuzzy pattern would accept any id that merely contains it.
 	const restoreSessionModelSelector = (selector: string) => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
 		if (!restored || !isSubagentSession) return restored;
 		const patterns = cfgEnabledModels.get(settings);
-		return patterns.length === 0 ||
-			filterAvailableModelsByEnabledPatterns([restored.model], patterns, settings).length > 0
-			? restored
-			: undefined;
+		if (patterns.length === 0) return restored;
+		const scopedModels = filterAvailableModelsByEnabledPatterns(modelRegistry.getAvailable(), patterns, settings);
+		return scopedModels.some(scoped => modelsAreEqual(scoped, restored.model)) ? restored : undefined;
 	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");

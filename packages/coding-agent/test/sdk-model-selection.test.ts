@@ -484,6 +484,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		await expect(reopen([RUNTIME_FALLBACK])).rejects.toThrow(`Could not restore model ${RUNTIME}`);
 	});
 
+	test("does not restore a child's saved model that only contains a bare enabledModels id", async () => {
+		// The bare `runtime-model` scope is its exact-id hit; the saved sibling merely contains that id.
+		const siblingExtension: ExtensionFactory = pi => {
+			pi.registerProvider("runtime-provider", {
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [inlineModel("runtime-model"), inlineModel("runtime-model-codex")],
+			});
+		};
+		const reopen = async (saved: string) =>
+			start({
+				...authed(),
+				extensions: [siblingExtension],
+				sessionManager: await openSaved([saved]),
+				taskDepth: 1,
+				settings: Settings.isolated({ enabledModels: ["runtime-model"] }),
+			});
+		expect(modelKey((await reopen(RUNTIME)).session.model)).toBe(RUNTIME);
+		const sibling = "runtime-provider/runtime-model-codex";
+		await expect(reopen(sibling)).rejects.toThrow(`Could not restore model ${sibling}`);
+	});
+
 	test("lets a child task spawn a model agent inherited from its parent", async () => {
 		const bundledTask = getBundledAgent("task");
 		if (!bundledTask) throw new Error("Expected bundled task agent");
