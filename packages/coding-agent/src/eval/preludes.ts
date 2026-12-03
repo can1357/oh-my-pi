@@ -16,6 +16,8 @@ export interface EvalPreludeContext {
 	session: ToolSession;
 	/** Tool-call-shaped identifier assigned to this individual host invocation. */
 	toolCallId: string;
+	/** The eval call whose cell made this invocation; journal approval records point at it, as `toolCallId` is synthetic. */
+	parentToolCallId?: string;
 	/** Cancellation signal for the active eval cell. */
 	signal?: AbortSignal;
 	/**
@@ -194,6 +196,7 @@ async function approvePreludeInvocation(
 							sessionId: context.session.getSessionId?.() ?? "",
 							approvalId: crypto.randomUUID(),
 							toolCallId: context.toolCallId,
+							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 							toolName: definition.name,
 							...(resolved.reason ? { reason: resolved.reason } : {}),
 							approvalMode: mode,

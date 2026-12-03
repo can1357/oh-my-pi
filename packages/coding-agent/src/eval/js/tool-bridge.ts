@@ -230,6 +230,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 				invokeEvalPrelude(request.name, request.parameters, {
 					session: options.session,
 					toolCallId,
+					parentToolCallId: options.parentToolCallId,
 					signal: options.signal,
 					cellTimeoutMs: options.cellTimeoutMs,
 					context: options.session.getToolContext?.(),
