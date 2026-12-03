@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { compiledSeed } from "./helpers/ucatalog2";
 
 test.each([
@@ -46,4 +47,15 @@ test("Kilo's free audio-input chat model backs a chat-transcribe stt row", async
 		requestModelId: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 		baseUrl: "https://api.kilo.ai/api/gateway",
 	});
+});
+
+test("Kilo's duration-billed transcription rows are not priced as free", () => {
+	for (const id of [
+		"nvidia/parakeet-tdt-0.6b-v3",
+		"openai/whisper-large-v3-turbo",
+		"openai/gpt-4o-mini-transcribe",
+		"google/chirp-3",
+	]) {
+		expect(getBundledModel("kilo", id).pricingStatus).toBe("variable");
+	}
 });

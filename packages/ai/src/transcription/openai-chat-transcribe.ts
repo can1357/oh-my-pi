@@ -1,17 +1,14 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import { prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { completeSimple } from "../stream";
 import type { Context } from "../types";
 import { type TranscriptionOptions, TranscriptionApiError } from "./openai-transcriptions";
 import { inputAudioFormat } from "./openrouter-transcriptions";
+import systemPrompt from "./prompts/chat-transcribe-system.md" with { type: "text" };
+import userPrompt from "./prompts/chat-transcribe-user.md" with { type: "text" };
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
-
-/** System instruction that turns a chat model into a verbatim transcriber. */
-export const CHAT_TRANSCRIBE_INSTRUCTION =
-	"You are a speech-to-text engine. Transcribe the attached audio verbatim, in the language spoken. " +
-	"Output only the transcript text: no quotes, labels, timestamps, translations, summaries, or commentary. " +
-	"If the audio contains no speech, output nothing.";
 
 interface InputAudioPart {
 	type: "input_audio";
@@ -35,6 +32,9 @@ export async function transcribeOpenAIChat(
 	if (request.timestampGranularities?.length) {
 		throw new AIError.ValidationError(`${label} does not support timestamp granularities`);
 	}
+	if (request.responseFormat !== "json") {
+		throw new AIError.ValidationError(`${label} does not support ${request.responseFormat} responses`);
+	}
 	const format = inputAudioFormat(request.mimeType);
 	if (!format) throw new AIError.ValidationError(`${label} does not accept ${request.mimeType} audio`);
 	const bytes =
@@ -56,16 +56,12 @@ export async function transcribeOpenAIChat(
 		...(model.headers && { headers: model.headers }),
 		...(model.resolveHeaders && { resolveHeaders: model.resolveHeaders }),
 	});
-	const hints = [
-		request.language && `The spoken language is most likely ${request.language}.`,
-		request.prompt && `Context that may help with spelling: ${request.prompt}`,
-	].filter(Boolean);
 	const context: Context = {
-		systemPrompt: [CHAT_TRANSCRIBE_INSTRUCTION],
+		systemPrompt: [prompt.render(systemPrompt)],
 		messages: [
 			{
 				role: "user",
-				content: ["Transcribe this audio.", ...hints].join("\n"),
+				content: prompt.render(userPrompt, { language: request.language, prompt: request.prompt }),
 				timestamp: Date.now(),
 			},
 		],
@@ -96,6 +92,12 @@ export async function transcribeOpenAIChat(
 		const message = `${label} transcription failed: ${response.errorMessage ?? "unknown error"}`;
 		if (response.errorStatus !== undefined) throw new TranscriptionApiError(message, response.errorStatus);
 		throw new AIError.ProviderResponseError(message, { provider: model.provider });
+	}
+	if (response.stopReason === "length") {
+		// A reply cut at the output limit is a partial transcript; inserting it as dictated text loses the rest silently.
+		throw new AIError.ProviderResponseError(`${label} transcription was cut off at the output token limit`, {
+			provider: model.provider,
+		});
 	}
 	let text = "";
 	for (const block of response.content) if (block.type === "text") text += block.text;

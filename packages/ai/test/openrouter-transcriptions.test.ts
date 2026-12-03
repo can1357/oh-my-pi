@@ -88,14 +88,24 @@ describe("openrouter-transcriptions runner", () => {
 		}
 		expect(calls[0].url).toBe("https://api.kilo.ai/api/gateway/audio/transcriptions");
 		const count = calls.length;
+		for (const mimeType of ["video/mp4", "constructor", "__proto__"]) {
+			await expect(
+				transcribeAudio(model, { audio: AUDIO, mimeType, responseFormat: "json" }, { apiKey: "k", fetch }),
+			).rejects.toBeInstanceOf(ValidationError);
+		}
+		expect(calls).toHaveLength(count);
+	});
+
+	it("rejects verbose_json before sending instead of returning a plain transcript", async () => {
+		const { fetch, calls } = upstream(() => Response.json({ text: "ok" }));
 		await expect(
 			transcribeAudio(
-				model,
-				{ audio: AUDIO, mimeType: "video/mp4", responseFormat: "json" },
+				getBundledModel("kilo", "openai/whisper-large-v3-turbo"),
+				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "verbose_json" },
 				{ apiKey: "k", fetch },
 			),
 		).rejects.toBeInstanceOf(ValidationError);
-		expect(calls).toHaveLength(count);
+		expect(calls).toHaveLength(0);
 	});
 
 	it("surfaces a 402 credit refusal with its message and code", async () => {

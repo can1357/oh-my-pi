@@ -27,7 +27,8 @@ const AUDIO_FORMATS: Readonly<Record<string, string>> = {
 
 /** OpenAI/OpenRouter `input_audio.format` for a MIME type (parameters such as `;codecs=` ignored); undefined when unsupported. */
 export function inputAudioFormat(mimeType: string): string | undefined {
-	return AUDIO_FORMATS[mimeType.split(";")[0].trim().toLowerCase()];
+	const key = mimeType.split(";")[0].trim().toLowerCase();
+	return Object.hasOwn(AUDIO_FORMATS, key) ? AUDIO_FORMATS[key] : undefined;
 }
 
 /**
@@ -43,6 +44,9 @@ export async function transcribeOpenRouter(
 	const label = `${model.provider}/${model.id}`;
 	if (request.timestampGranularities?.length) {
 		throw new AIError.ValidationError(`${label} does not support timestamp granularities`);
+	}
+	if (request.responseFormat !== "json") {
+		throw new AIError.ValidationError(`${label} does not support ${request.responseFormat} responses`);
 	}
 	const format = inputAudioFormat(request.mimeType);
 	if (!format) throw new AIError.ValidationError(`${label} does not accept ${request.mimeType} audio`);

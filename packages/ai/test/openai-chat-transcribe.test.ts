@@ -1,11 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { ValidationError } from "@oh-my-pi/pi-ai/error";
-import {
-	CHAT_TRANSCRIBE_INSTRUCTION,
-	isTranscriptionApi,
-	TranscriptionApiError,
-	transcribeAudio,
-} from "@oh-my-pi/pi-ai/transcription";
+import { ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import { isTranscriptionApi, TranscriptionApiError, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
@@ -20,7 +15,7 @@ interface CapturedBody {
 	reasoning?: unknown;
 }
 
-function sse(text: string): Response {
+function sse(text: string, finishReason = "stop"): Response {
 	const chunks = [
 		{
 			id: "gen-1",
@@ -30,7 +25,7 @@ function sse(text: string): Response {
 		{
 			id: "gen-1",
 			object: "chat.completion.chunk",
-			choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+			choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
 			usage: { prompt_tokens: 81, completion_tokens: 14, total_tokens: 95 },
 		},
 	];
@@ -77,7 +72,8 @@ describe("openai-chat-transcribe runner", () => {
 		expect(body.tools).toBeUndefined();
 		expect(body.temperature).toBe(0);
 		const system = body.messages.find(message => message.role === "system" || message.role === "developer");
-		expect(JSON.stringify(system?.content)).toContain(CHAT_TRANSCRIBE_INSTRUCTION);
+		expect(JSON.stringify(system?.content)).toContain("Transcribe the attached audio verbatim");
+		expect(JSON.stringify(system?.content)).not.toContain("most likely en");
 		const user = body.messages.filter(message => message.role === "user");
 		expect(user).toHaveLength(1);
 		const [audio, instruction] = user[0].content as { type: string; input_audio?: unknown; text?: string }[];
@@ -120,6 +116,41 @@ describe("openai-chat-transcribe runner", () => {
 		).catch(e => e);
 		expect(error).toBeInstanceOf(TranscriptionApiError);
 		expect(error.status).toBe(402);
+	});
+
+	it("leaves hint lines out of the prompt when no language or context is given", async () => {
+		const { fetch, bodies } = upstream(() => sse("hi"));
+		await transcribeAudio(
+			getBundledModel("kilo", "nemotron-omni-transcribe"),
+			{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+			{ apiKey: "k", fetch },
+		);
+		const user = bodies[0].messages.find(message => message.role === "user");
+		const [, instruction] = user?.content as { text?: string }[];
+		expect(instruction.text?.trim()).toBe("Transcribe this audio.");
+	});
+
+	it("fails a token-limited reply instead of returning a partial transcript", async () => {
+		const { fetch } = upstream(() => sse("The quick brown", "length"));
+		await expect(
+			transcribeAudio(
+				getBundledModel("kilo", "nemotron-omni-transcribe"),
+				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "json" },
+				{ apiKey: "k", fetch },
+			),
+		).rejects.toBeInstanceOf(ProviderResponseError);
+	});
+
+	it("rejects verbose_json before sending", async () => {
+		const { fetch, urls } = upstream(() => sse("x"));
+		await expect(
+			transcribeAudio(
+				getBundledModel("kilo", "nemotron-omni-transcribe"),
+				{ audio: AUDIO, mimeType: "audio/wav", responseFormat: "verbose_json" },
+				{ apiKey: "k", fetch },
+			),
+		).rejects.toBeInstanceOf(ValidationError);
+		expect(urls).toHaveLength(0);
 	});
 
 	it("rejects audio without an input_audio format before sending", async () => {

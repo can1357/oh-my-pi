@@ -56,6 +56,12 @@ provider "kilo" {
 		"google/chirp-3" "nemotron-omni-transcribe" {
 		kind "stt"
 	}
+	// Billed per audio second, which the zero token rates cannot express: keep
+	// the picker from listing these rows as free.
+	models "nvidia/parakeet-tdt-0.6b-v3" "openai/whisper-large-v3-turbo" "openai/gpt-4o-mini-transcribe" \
+		"google/chirp-3" {
+		pricing-status "variable"
+	}
 
 
 	// Replaces the reasoning-gated K2.6 stream-idle baseline.

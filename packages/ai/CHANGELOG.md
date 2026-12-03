@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- HTTP 400/413 request dumps replace `input_audio` data with a length marker, so a rejected dictation request no longer writes the recording to disk ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 - Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.4.2] - 2026-12-03
