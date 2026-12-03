@@ -10,11 +10,19 @@
  *   with the descriptors that are terminals and a hangup grace, appends
  *   `armed <pid>` and then one `hup` per SIGHUP to `marker`, and never exits by
  *   itself, like a terminal's process whose hangup teardown never ends.
- * - `terminal-middle <marker> exit|stay`: runs on a terminal (the test's pty),
- *   starts a `terminal-child` on the same terminal in a session of its own
- *   (`setsid`: the kernel's own hangup signals go to the terminal's session,
- *   so the watchdog's SIGHUP is the only one the child gets), waits for
- *   `armed`, then SIGKILLs itself (`exit`) or stays until killed (`stay`).
+ * - `terminal-middle <marker> exit|stay|orphan`: runs on a terminal (the
+ *   test's pty) as its session leader, starts a `terminal-child` on the same
+ *   terminal in a session of its own (`setsid`: the kernel's own hangup
+ *   signals go to the terminal's session, so the watchdog's SIGHUP is the only
+ *   one the child gets), waits for `armed`, then SIGKILLs itself (`exit`) or
+ *   stays until killed (`stay`). With `orphan` it starts the child through a
+ *   `terminal-wrapper` and stays until killed.
+ * - `terminal-wrapper <marker>`: appends `wrapper <pid>`, starts a
+ *   `terminal-child` as above, waits for `armed`, then SIGKILLs itself: the
+ *   child loses its parent while the terminal's session leader lives on. (On
+ *   macOS the session leader's exit revokes the terminal for every process
+ *   holding it, so only a parent that is not the leader can die with the
+ *   terminal still open.)
  */
 import * as fs from "node:fs";
 import * as tty from "node:tty";
@@ -49,13 +57,27 @@ if (role === "child") {
 } else if (role === "terminal-middle") {
 	// The terminal closing must not end the middle itself in `stay` mode.
 	process.on("SIGHUP", () => {});
+	if (mode === "orphan") {
+		Bun.spawn([process.execPath, import.meta.path, "terminal-wrapper", marker], {
+			stdio: ["inherit", "inherit", "inherit"],
+		});
+	} else {
+		Bun.spawn([process.execPath, import.meta.path, "terminal-child", marker], {
+			stdio: ["inherit", "inherit", "inherit"],
+			detached: true,
+		});
+	}
+	if (!(await waitForArmed())) process.exit(2);
+	if (mode === "exit") process.kill(process.pid, "SIGKILL");
+	setTimeout(() => {}, BLOCK_MS);
+} else if (role === "terminal-wrapper") {
+	fs.appendFileSync(marker, `wrapper ${process.pid}\n`);
 	Bun.spawn([process.execPath, import.meta.path, "terminal-child", marker], {
 		stdio: ["inherit", "inherit", "inherit"],
 		detached: true,
 	});
 	if (!(await waitForArmed())) process.exit(2);
-	if (mode === "exit") process.kill(process.pid, "SIGKILL");
-	setTimeout(() => {}, BLOCK_MS);
+	process.kill(process.pid, "SIGKILL");
 } else if (role === undefined) {
 	const child = Bun.spawn([process.execPath, import.meta.path, "child"], {
 		stdin: "ignore",

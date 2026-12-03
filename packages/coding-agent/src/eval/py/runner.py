@@ -2069,6 +2069,53 @@ def _end_exec_sigint() -> None:
         _install_idle_sigint()
 
 
+_INTERRUPT_EVENT_ENV = "PI_PYTHON_INTERRUPT_EVENT"
+_SYNCHRONIZE = 0x00100000
+_INFINITE = 0xFFFFFFFF
+_WAIT_OBJECT_0 = 0
+
+
+def _interrupt_running_cell() -> None:
+    """Deliver SIGINT to the main thread as a console Ctrl+C would.
+
+    Between cells SIGINT is ignored; the handler check also keeps a stale
+    interrupt from reaching the default handler, which ends the process.
+    """
+    if _STATE.active_executions > 0 and signal.getsignal(signal.SIGINT) is _exec_sigint_handler:
+        signal.raise_signal(signal.SIGINT)
+
+
+def _start_windows_interrupt_watcher() -> None:
+    """Interrupt the running cell each time the host sets its named event.
+
+    The host cannot signal the runner on Windows: Bun's ``kill("SIGINT")``
+    there terminates the process, and the control channel is not read while a
+    cell runs (see ``_serve_windows``). ``raise_signal`` runs Python's C
+    handler, which wakes ``time.sleep`` and the event loop like Ctrl+C.
+    """
+    name = os.environ.pop(_INTERRUPT_EVENT_ENV, None)
+    if os.name != "nt" or not name:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    handle = kernel32.OpenEventW(_SYNCHRONIZE, False, name)
+    if not handle:
+        sys.__stderr__.write(f"omp: cannot open interrupt event {name}: WinError {ctypes.get_last_error()}\n")
+        return
+
+    def watch() -> None:
+        while kernel32.WaitForSingleObject(handle, _INFINITE) == _WAIT_OBJECT_0:
+            _interrupt_running_cell()
+
+    threading.Thread(target=watch, name="omp-interrupt-watcher", daemon=True).start()
+
+
 _MANAGED_ENV_KEYS = (
     "PI_SESSION_FILE",
     "PI_ARTIFACTS_DIR",
@@ -2076,6 +2123,9 @@ _MANAGED_ENV_KEYS = (
     "PI_TOOL_BRIDGE_TOKEN",
     "PI_TOOL_BRIDGE_SESSION",
     "PI_EVAL_LOCAL_ROOTS",
+    "PI_TOUCH_SOCK",
+    "PI_TOUCH_ID",
+    "PI_TOUCH_SYNC",
 )
 
 
@@ -2778,6 +2828,7 @@ async def _main_async() -> None:
     _install_idle_sigint()
     _start_parent_watchdog()
     _start_capture_drain()
+    _start_windows_interrupt_watcher()
 
     stdin = _CONTROL_IN
     if stdin is None:

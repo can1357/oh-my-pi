@@ -2,7 +2,11 @@ import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
-import { completionsDropsOwnThinking, isLiteLLMThinkingSignature } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import {
+	completionsDropsOwnThinking,
+	getReasoningOpaqueReplay,
+	isLiteLLMThinkingSignature,
+} from "@oh-my-pi/pi-ai/providers/openai-completions";
 import {
 	getNativeResponsesHistoryItems,
 	getReplayableNativeResponsesHistoryItems,
@@ -15,7 +19,7 @@ import {
 	shouldDropTruncatedThinkingOnlyAssistant,
 	thinkingDropsByAuthor,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
@@ -58,6 +62,7 @@ export function tokenizerEncodingForModel(model: Pick<Model, "tokenizer"> | null
 type TokenizerModel = Pick<Model, "tokenizer"> &
 	snapcompact.ShapeTarget & {
 		compat?: Model["compat"];
+		compatConfig?: Model["compatConfig"];
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
@@ -127,6 +132,26 @@ function rebuiltThinkingTurns(model: TokenizerModel | null | undefined): Rebuilt
 function reasoningReplayReader(model: TokenizerModel | null | undefined): ModelIdentity | undefined {
 	// Filtering targets strip native reasoning items before the request is encoded.
 	return filtersReasoningHistory(model) ? undefined : modelIdentity(model);
+}
+
+/** Unknown request effort reserves summary tokens if either compat view can replay them. */
+function opaqueReplayPolicy(model: TokenizerModel | null | undefined): "none" | "optional" | "always" {
+	const compat = (model?.compat ?? model?.compatConfig) as
+		| { reasoningOpaqueReplay?: boolean; whenThinking?: { reasoningOpaqueReplay?: boolean } }
+		| undefined;
+	if (!compat) return "none";
+	const thinking = model?.reasoning ? compat.whenThinking : undefined;
+	const replayBase = compat.reasoningOpaqueReplay === true;
+	const replayThinking = thinking !== undefined && (thinking.reasoningOpaqueReplay ?? replayBase);
+	if (!replayBase && !replayThinking) return "none";
+	return replayBase && (thinking === undefined || replayThinking) ? "always" : "optional";
+}
+
+function hasOpaqueThinkingSignature(turn: AssistantMessage): boolean {
+	for (const block of turn.content) {
+		if (block.type === "thinking" && block.thinkingSignature?.includes("reasoningOpaque")) return true;
+	}
+	return false;
 }
 
 /** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
@@ -395,6 +420,7 @@ export class Tokenizer {
 	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
+	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
 	readonly #readsDeploymentSignatures: boolean;
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
@@ -448,6 +474,7 @@ export class Tokenizer {
 		this.#rebuiltThinkingTurns = rebuiltThinkingTurns(model);
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
+		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
 		const compat = model?.compat;
 		this.#readsDeploymentSignatures =
 			model?.api === "anthropic-messages" &&
@@ -602,7 +629,11 @@ export class Tokenizer {
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		return this.#counter.count(this.#withoutForeignThinking(message), plan);
+		// `transformMessages` drops another model's thinking before the encoder reads the turn's
+		// opaque reasoning state, so only the thinking that survives the drop can replay it.
+		const kept = this.#withoutForeignThinking(message);
+		if (!hasOpaqueThinkingSignature(kept)) return this.#counter.count(kept, plan);
+		return this.#countAssistantWithOpaqueReplay(kept, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
 	/**
@@ -618,6 +649,64 @@ export class Tokenizer {
 			(block, index) => (block.type !== "thinking" && block.type !== "redactedThinking") || !drops(index),
 		);
 		return content.length === message.content.length ? message : { ...message, content };
+	}
+
+	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
+	#countAssistantWithOpaqueReplay(
+		message: AssistantMessage,
+		plan: natives.ReplayPlan,
+		excludeEncryptedReasoning: boolean,
+		latestTurn: boolean,
+	): number {
+		const invalidStop = message.stopReason === "aborted" || message.stopReason === "error";
+		const keepsLatestSignatures = latestTurn && message.api === "anthropic-messages";
+		const abandonedToolUse =
+			!keepsLatestSignatures &&
+			!invalidStop &&
+			message.stopReason !== "toolUse" &&
+			message.content.some(block => block.type === "toolCall");
+		const replaysOpaque =
+			(this.#opaqueReplayPolicy === "always" ||
+				(!excludeEncryptedReasoning && this.#opaqueReplayPolicy === "optional")) &&
+			!abandonedToolUse &&
+			!shouldDropTruncatedThinkingOnlyAssistant(message);
+		const opaqueReplay = replaysOpaque ? getReasoningOpaqueReplay(message, this.#reasoningReader, true) : undefined;
+		const extraTokens = opaqueReplay?.text ? this.countTokens(opaqueReplay.text) : 0;
+		const adjustedContent: AssistantMessage["content"] = [];
+		for (const block of message.content) {
+			if (block.type !== "thinking") {
+				adjustedContent.push(block);
+				continue;
+			}
+			const opaqueSignature = parseReasoningDetailsSignature(block.thinkingSignature);
+			if (
+				opaqueReplay !== undefined &&
+				(block.thinkingSignature === "reasoning_text" || opaqueSignature?.field === "reasoning_text")
+			) {
+				if (opaqueSignature?.reasoningDetails) {
+					adjustedContent.push({
+						...block,
+						thinking: "",
+						thinkingSignature: JSON.stringify({
+							reasoningDetails: opaqueSignature.reasoningDetails,
+							...(opaqueSignature.field ? { field: opaqueSignature.field } : {}),
+						}),
+					});
+				}
+				continue;
+			}
+			if (opaqueSignature?.reasoningOpaque !== undefined) {
+				const { reasoningDetails, field } = opaqueSignature;
+				const thinkingSignature = reasoningDetails
+					? JSON.stringify({ reasoningDetails, ...(field ? { field } : {}) })
+					: undefined;
+				adjustedContent.push({ ...block, thinkingSignature });
+				continue;
+			}
+			adjustedContent.push(block);
+		}
+		const adjusted: AssistantMessage = { ...message, content: adjustedContent };
+		return extraTokens + this.#counter.count(adjusted, plan);
 	}
 
 	/**
@@ -740,6 +829,7 @@ export class Tokenizer {
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
+			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
 			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
 			foreignThinkingKey(foreignThinkingReader(model)) === this.#foreignThinkingKey
 		);

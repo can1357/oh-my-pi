@@ -163,7 +163,7 @@ Side-channel artifacts outside the model tool result:
 ## Modes / Variants
 
 - **Availability gate**
-   - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and exclusive concurrency.
+   - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and waits for every earlier call of its batch before running.
 - **Adapter selection**
    - Built-in adapter ids are `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `js-debug-adapter`, `netcoredbg`, `kotlin-debug-adapter`, `rdbg`, `php-debug-adapter`, `bash-debug-adapter`, `dart-debug-adapter`, `flutter-debug-adapter`, and `elixir-ls-debugger`.
    - `launch`: explicit `adapter` wins. Otherwise extension-matching adapters are tried first; if configured matches exist but none resolve, the tool reports their installation/configuration failure rather than silently choosing an unrelated debugger. Root markers are checked up the target's ancestry. Package directories prefer matching directory-capable adapters; remaining candidates rank by extension match, root match, then native-debugger preference (`gdb`, `lldb-dap`).
@@ -291,7 +291,7 @@ GDB example for an OpenOCD remote target:
    - Active-session id is global to the singleton `dapSessionManager`.
    - `RawSseDebugBuffer` stores recent SSE events per owner/session.
    - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
-   - The tool is `exclusive`; concurrent debug tool calls are blocked by the scheduler.
+   - Each call waits for every earlier call of its batch, so the debug calls of one message run in order.
 - User-visible prompts / interactive UI
    - Debug selector shows confirmation before cache deletion.
    - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
@@ -384,7 +384,7 @@ GDB example for an OpenOCD remote target:
 - `RawSseDebugBuffer.recordEvent()` increments `totalEvents` before bounded retention. A snapshot can therefore show fewer retained records than total observed events.
 - Raw SSE buffer listener failures are swallowed so viewer bugs do not break capture.
 - `createDebugLogSource()` starts with the current process's log and orders other PID-qualified/rotated logs by day newest-first; `loadOlderLogs()` reverses each requested slice before concatenation.
-- `clearArtifactCache()` deletes directories by directory mtime, not per-file age.
+- `clearArtifactCache()` only removes session artifact directories (`sessions/<project>/<session>/`), never project folders or `.jsonl` transcripts. Age is the newer of the directory's and its transcript's mtime, not per-file age.
 - `addDirectoryToArchive()` reads artifact files as text with `Bun.file(...).text()`. Binary artifact contents are not preserved byte-for-byte in the report bundle.
 - The tool renderer truncates displayed output for the TUI preview, but the underlying text result still contains the full returned string.
 - The UI-only JavaScriptCore remote debugger is idempotent after startup and cannot be stopped because `bun:jsc` returns no handle. It binds only to `127.0.0.1`; a loopback readiness probe determines success because Bun may throw a spurious bind error on macOS even when the socket came up.

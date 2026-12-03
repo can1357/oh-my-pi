@@ -350,7 +350,7 @@ function deduplicateToolCallIds(
 		}
 
 		if (!contentChanged) return msg;
-		return { ...msg, content };
+		return { ...msg, content: dropReasoningDetailsEnvelopes(content) };
 	});
 
 	return { messages: transformed, realToolResultsById, validToolUseIds };
@@ -363,11 +363,16 @@ const GOOGLE_TOOL_CALL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]*$/;
 /** Any character some provider accepts in a declared tool name, for checks with no target. */
 const ANY_PROVIDER_TOOL_CALL_NAME_RE = /^[a-zA-Z0-9_.:-]+$/;
 
+interface ToolCallNameLimits {
+	allowedName: RegExp;
+	maxLength: number;
+}
+
 /**
  * Charset and length a tool-call name must meet to replay to `model`. Without a
  * target, a name passes when any provider could declare it.
  */
-function toolCallNameLimits(model: Model | undefined): { allowedName: RegExp; maxLength: number } {
+function toolCallNameLimits(model: CatalogPolicyInputs | undefined): ToolCallNameLimits {
 	if (!model) return { allowedName: ANY_PROVIDER_TOOL_CALL_NAME_RE, maxLength: MAX_TOOL_CALL_NAME_LENGTH };
 	const policy = resolveCatalogPolicy(model);
 	return {
@@ -393,8 +398,8 @@ export function isMalformedToolCallName(
 	return typeof name !== "string" || name.length > maxLength || !allowedName.test(name);
 }
 
-function isMalformedToolCallId(id: string | undefined): boolean {
-	return !id || id.trim().length === 0;
+function isMalformedToolCallId(id: unknown): boolean {
+	return typeof id !== "string" || id.trim().length === 0;
 }
 
 /**
@@ -422,6 +427,20 @@ function isMalformedToolCall(
 	if (isMalformedToolCallId(block.id)) return true;
 	if (declaredToolNames?.has(block.name)) return false;
 	return isMalformedToolCallName(block.name, allowedName, maxLength);
+}
+
+/** Whether the target's sanitizer will remove a call and invalidate this turn's reasoning envelope. */
+function hasMalformedToolCalls(
+	msg: AssistantMessage,
+	{ allowedName, maxLength }: ToolCallNameLimits,
+	declaredToolNames?: ReadonlySet<string>,
+): boolean {
+	for (const block of msg.content) {
+		if (block.type === "toolCall" && isMalformedToolCall(block, allowedName, maxLength, declaredToolNames)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -458,19 +477,16 @@ function sanitizeMalformedToolCalls(
 	model: Model,
 	declaredToolNames?: ReadonlySet<string>,
 ): Message[] {
-	const { allowedName, maxLength } = toolCallNameLimits(model);
+	const limits = toolCallNameLimits(model);
 	// Fast path: skip the rewrite entirely when nothing is malformed.
 	let hasMalformed = false;
-	outer: for (const msg of messages) {
-		if (msg.role !== "assistant") continue;
-		for (const block of msg.content) {
-			if (block.type === "toolCall" && isMalformedToolCall(block, allowedName, maxLength, declaredToolNames)) {
-				hasMalformed = true;
-				break outer;
-			}
-		}
+	for (const msg of messages) {
+		if (msg.role !== "assistant" || !hasMalformedToolCalls(msg, limits, declaredToolNames)) continue;
+		hasMalformed = true;
+		break;
 	}
 	if (!hasMalformed) return messages;
+	const { allowedName, maxLength } = limits;
 
 	// Positional FIFO pairing within one assistant→tool-result window: a tool-call
 	// id can repeat across history when an OpenAI-Responses composite id
@@ -499,7 +515,9 @@ function sanitizeMalformedToolCalls(
 				filtered.push(block);
 			}
 			if (filtered.length === 0) continue;
-			result.push(filtered.length === msg.content.length ? msg : { ...msg, content: filtered });
+			result.push(
+				filtered.length === msg.content.length ? msg : { ...msg, content: dropReasoningDetailsEnvelopes(filtered) },
+			);
 			continue;
 		}
 		if (msg.role === "toolResult") {

@@ -102,6 +102,7 @@ import {
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
+	assertSessionIdAvailable,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -151,7 +152,12 @@ import {
 	normalizeSessionWorkspace,
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
-import { recordSessionRecap, recordSessionTitle } from "./session-index";
+import {
+	recordPredictionAcceptance,
+	recordPredictionOffers,
+	recordSessionRecap,
+	recordSessionTitle,
+} from "./session-index";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
@@ -677,6 +683,7 @@ export class SessionEntryIndex {
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#compactionMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
@@ -874,6 +881,14 @@ export class SessionEntryIndex {
 		return this.#walk(id);
 	}
 
+	/** Assistant reply ending the turn at `leafId`, skipping any later side-channel entries. */
+	predictionTurnId(leafId: string): string | undefined {
+		const leaf = this.#entriesById.get(leafId);
+		if (leaf?.type === "message" && leaf.message.role === "assistant") return leaf.id;
+		const branch = leafId === this.#leaf ? this.branchView() : this.#walk(leafId);
+		return branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.id;
+	}
+
 	/** The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. */
 	branchView(): readonly SessionEntry[] {
 		const cache = this.#branchCache;
@@ -963,6 +978,7 @@ export type ReadonlySessionManager = Pick<
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
+	sessionStorageDirs: readonly string[];
 	sessionId: string;
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
@@ -1112,6 +1128,9 @@ export class SessionManager {
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
 	#sessionDir: string;
+	// A picked session file may sit beside project source. Its inferred parent
+	// is not a storage directory; only directories designated for sessions are.
+	#sessionStorageDirs: readonly string[];
 	readonly #persist: boolean;
 	readonly #storage: SessionStorage;
 	readonly #blobs: BlobStore;
@@ -1264,11 +1283,18 @@ export class SessionManager {
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
 
-	private constructor(cwd: string, sessionDir: string, persist: boolean, storage: SessionStorage) {
+	private constructor(
+		cwd: string,
+		sessionDir: string,
+		persist: boolean,
+		storage: SessionStorage,
+		sessionStorageDirs?: readonly string[],
+	) {
 		this.#cwd = cwd;
 		// Absolute, so session files (and `PI_SESSION_FILE` in bash and eval) stay
 		// valid after a command changes directory: `--session-dir` may be relative.
 		this.#sessionDir = sessionDir ? path.resolve(sessionDir) : sessionDir;
+		this.#sessionStorageDirs = sessionStorageDirs ?? (persist && this.#sessionDir ? [this.#sessionDir] : []);
 		this.#persist = persist;
 		this.#storage = storage;
 		this.#blobs = new BlobStore(getBlobsDir());
@@ -2368,8 +2394,9 @@ export class SessionManager {
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
+			this.#rememberSessionStorageDir(this.#sessionDir);
 		}
-		this.#sessionId = mintSessionId();
+		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -2586,6 +2613,7 @@ export class SessionManager {
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
+			sessionStorageDirs: this.#sessionStorageDirs,
 			sessionId: this.#sessionId,
 			sessionName: this.#sessionName,
 			titleSource: this.#titleSource,
@@ -2615,7 +2643,7 @@ export class SessionManager {
 	 */
 	cloneCurrentSession(options?: { persist?: boolean }): SessionManager {
 		const persist = options?.persist ?? this.#persist;
-		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage);
+		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
 		if (!persist) {
@@ -2635,6 +2663,7 @@ export class SessionManager {
 
 		this.#cwd = snapshot.cwd;
 		this.#sessionDir = snapshot.sessionDir;
+		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
@@ -2893,6 +2922,7 @@ export class SessionManager {
 			(!resolvedTargetDir || resolvedTargetDir === path.resolve(this.#sessionDir)) &&
 			(!expectedSessionFile || path.resolve(this.#sessionFile!) === path.resolve(expectedSessionFile))
 		) {
+			if (resolvedTargetDir) this.#rememberSessionStorageDir(resolvedTargetDir);
 			return;
 		}
 
@@ -3053,6 +3083,7 @@ export class SessionManager {
 
 			this.#cwd = resolvedCwd;
 			this.#sessionDir = nextSessionDir;
+			this.#rememberSessionStorageDir(nextSessionDir);
 			this.#header.cwd = resolvedCwd;
 			// The stash is scoped to the conversation's pre-move state: a completed
 			// move must not let a later opted-in request promote it. Refusals and
@@ -3106,7 +3137,8 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
-		const manager = new SessionManager(this.#cwd, sessionDir, true, storage);
+		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
+		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
 		manager.#sessionName = this.#sessionName;
@@ -3584,8 +3616,31 @@ export class SessionManager {
 		return this.#sessionDir;
 	}
 
+	/** Designated session storage roots, excluding the incidental parent of an opened file. */
+	getSessionStorageDirs(): readonly string[] {
+		return this.#sessionStorageDirs;
+	}
+
+	#rememberSessionStorageDir(dir: string): void {
+		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
+			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
+		}
+	}
+
 	getSessionId(): string {
 		return this.#sessionId;
+	}
+
+	/**
+	 * {@link assertSessionIdAvailable} for a session this manager would start: in `sessionDir`, else its own
+	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 */
+	assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		return assertSessionIdAvailable(
+			sessionId,
+			this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+			this.#storage,
+		);
 	}
 
 	getSessionFile(): string | undefined {
@@ -3882,6 +3937,23 @@ export class SessionManager {
 		if (this.#persist && !(this.#storage instanceof MemorySessionStorage)) {
 			recordSessionRecap(this.#sessionId, this.#cwd, recap);
 		}
+	}
+
+	/**
+	 * Journal alternatives offered for the turn at `leafId`, returning the history IDs in rank order.
+	 * In-memory sessions leave no prediction history.
+	 */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined {
+		if (!this.#persist || !this.#sessionFile || this.#storage instanceof MemorySessionStorage) return undefined;
+		const turnId = this.#index.predictionTurnId(leafId);
+		return turnId === undefined
+			? undefined
+			: recordPredictionOffers(this.#sessionFile, this.#sessionId, turnId, choices);
+	}
+
+	/** Record that the user inserted the composer prediction identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void {
+		recordPredictionAcceptance(offerId);
 	}
 
 	/**
@@ -4607,11 +4679,17 @@ export class SessionManager {
 	 * Create a new session.
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
 	 */
-	static create(cwd: string, sessionDir?: string, storage: SessionStorage = new FileSessionStorage()): SessionManager {
+	static create(
+		cwd: string,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
+	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#resetToNewSession();
+		manager.#resetToNewSession(options);
 		return manager;
 	}
 
@@ -4657,6 +4735,8 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
+			sessionId?: string;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -4684,6 +4764,7 @@ export class SessionManager {
 				parentSession: sourceHeader?.id,
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
+				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
 		);
@@ -4801,7 +4882,7 @@ export class SessionManager {
 			(recordedCwd && !recordedCwdUsable
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
 				: path.dirname(path.resolve(filePath)));
-		const manager = new SessionManager(cwd, dir, true, storage);
+		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
 		// yields, so re-read after it and adopt only the fresh snapshot. A
@@ -5067,13 +5148,17 @@ export class SessionManager {
 		return manager;
 	}
 
-	/** Create an in-memory session (no file persistence). */
+	/**
+	 * Create an in-memory session (no file persistence).
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 */
 	static inMemory(
 		cwd: string = getProjectDir(),
 		storage: SessionStorage = new MemorySessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
 	): SessionManager {
 		const manager = new SessionManager(cwd, "", false, storage);
-		manager.#resetToNewSession();
+		manager.#resetToNewSession(options);
 		return manager;
 	}
 

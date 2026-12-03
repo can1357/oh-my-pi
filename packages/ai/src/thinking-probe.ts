@@ -164,7 +164,7 @@ function capabilityFor(
 }
 
 interface ProbeSelection {
-	/** Present only when the chosen format and every higher-precedence format finished probing. */
+	/** Present when some format was accepted or the probe settled on plain requests; `partial` when probes were inconclusive. */
 	persist: ThinkingCapability | undefined;
 	/** Format and efforts for this turn, avoiding rejected probes unless even the plain check was refused. */
 	dispatch: ThinkingCapability;
@@ -206,8 +206,10 @@ async function probe<TApi extends Api>(
 			else probed.get(job.format)?.push(result);
 		}
 		// A quota, auth, transport, or timeout failure is not a rejection, and it
-		// belongs only to the format that failed. Cache a winning format only when
-		// its own ladder and every preferred format ahead of it finished probing.
+		// belongs only to the format that failed. A winning format whose own ladder
+		// or a preferred format ahead of it did not finish is still proven for its
+		// accepted tiers; cache it as partial so later turns retry the inconclusive
+		// tiers after a short window instead of reprobing every turn.
 		let priorComplete = true;
 		for (const format of formats) {
 			const rows = rowsOf(format);
@@ -215,7 +217,8 @@ async function probe<TApi extends Api>(
 			const accepted = rows.filter(attempt => attempt.accepted);
 			if (accepted.length > 0) {
 				const capability = capabilityFor(format, accepted, attempts);
-				return { persist: priorComplete && complete ? capability : undefined, dispatch: capability };
+				if (!priorComplete || !complete) capability.partial = true;
+				return { persist: capability, dispatch: capability };
 			}
 			if (!complete) priorComplete = false;
 		}
@@ -279,18 +282,18 @@ async function learn<TApi extends Api>(
 		const controller = new AbortController();
 		const sharedOptions = { ...options, signal: controller.signal };
 		const promise = probe(model, sharedOptions, run).then(selection => {
-			const capability = selection.persist;
-			if (capability) {
-				writeThinkingCapability(model, capability, options.thinkingCapabilityDbPath);
-				logger.debug("Learned thinking capability", {
-					provider: model.provider,
-					model: model.id,
-					format: capability.format,
-					efforts: capability.efforts,
-					observed: capability.observed,
-				});
-			}
-			return selection.dispatch;
+			if (!selection.persist) return selection.dispatch;
+			const capability = writeThinkingCapability(model, selection.persist, options.thinkingCapabilityDbPath);
+			logger.debug("Learned thinking capability", {
+				provider: model.provider,
+				model: model.id,
+				format: capability.format,
+				efforts: capability.efforts,
+				observed: capability.observed,
+				partial: capability.partial === true,
+			});
+			// A complete row saved by another process outranks this run's partial evidence.
+			return capability === selection.persist ? selection.dispatch : capability;
 		});
 		flight = { controller, promise, waiters: 0 };
 		flights.set(key, flight);

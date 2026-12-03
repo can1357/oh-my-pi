@@ -11,6 +11,7 @@ import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
 import type { KeyId } from "../config/keybindings/key-id";
+import type { ModelSpeed } from "../config/service-tier";
 
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
@@ -592,11 +593,14 @@ const EDITOR_MIN_RENDERED_ROWS = 3; // bordered editor floor: top+bottom border 
 /**
  * Editor max-height cap: the [6, 18] band on roomy terminals, shrunk on small ones to leave
  * EDITOR_MIN_CHROME_ROWS, but never below the bordered editor's EDITOR_MIN_RENDERED_ROWS floor.
+ * `reservedRows` (the terminal composer's attachment band, above the editor) come out of the
+ * budget first, so a draft with attached images keeps the composer inside the terminal.
  */
-export function computeEditorMaxHeight(terminalRows: number): number {
+export function computeEditorMaxHeight(terminalRows: number, reservedRows = 0): number {
 	const rows = Number.isFinite(terminalRows) && terminalRows > 0 ? terminalRows : EDITOR_FALLBACK_ROWS;
-	const comfortable = Math.max(EDITOR_MAX_HEIGHT_MIN, Math.min(EDITOR_MAX_HEIGHT_MAX, rows - EDITOR_RESERVED_ROWS));
-	return Math.max(EDITOR_MIN_RENDERED_ROWS, Math.min(comfortable, rows - EDITOR_MIN_CHROME_ROWS));
+	const budget = Math.max(0, rows - reservedRows);
+	const comfortable = Math.max(EDITOR_MAX_HEIGHT_MIN, Math.min(EDITOR_MAX_HEIGHT_MAX, budget - EDITOR_RESERVED_ROWS));
+	return Math.max(EDITOR_MIN_RENDERED_ROWS, Math.min(comfortable, budget - EDITOR_MIN_CHROME_ROWS));
 }
 
 /**
@@ -1767,6 +1771,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.hud.deferred.maxRows.set(deferredMaxRows(rows));
 			});
 		});
+		// A chip appearing or leaving changes the terminal attachment band's height: re-reserve the editor's rows.
+		this.#effect(() => {
+			this.composer.chipsBandRows();
+			untrack(() => this.#syncEditorMaxHeight());
+		});
 		try {
 			this.historyStorage = HistoryStorage.open();
 			const storage = this.historyStorage;
@@ -1862,7 +1871,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#frame.setStatusLine(this.statusLine, {
 			actions: {
 				"status.model": () => this.showModelSelector({ temporaryOnly: true }),
-				"status.context": () => this.handleContextCommand(),
+				"status.context": () => void this.handleContextCommand(),
 				"status.git": () => this.showGitUi(),
 				"status.cost": showUsage,
 				"status.usage": showUsage,
@@ -2002,7 +2011,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// session only (the setting travels to terminals where it would show tofu).
 		const upgradeGlyphs = (): void => {
 			if (
-				!host.driver.identity.glyphs ||
+				!host.driver.capabilities.glyphs ||
 				cfgSymbolPreset.provenance(settings) !== "default" ||
 				currentTheme().symbols.preset !== "unicode"
 			)
@@ -3387,9 +3396,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#syncEditorMaxHeight(): void {
-		const lines = computeEditorMaxHeight(this.shell.size().rows);
+		// The terminal's attachment band (the chips' card) takes rows above the editor; reserve them
+		// so a draft with attached images cannot push the composer past the screen's bottom. Tern
+		// draws attachments itself.
+		const native = this.shell.native();
+		const lines = computeEditorMaxHeight(this.shell.size().rows, native ? 0 : this.composer.chipsBandRows());
 		// The terminal composer's two border rows come out of the budget; Tern's editor has none.
-		this.composer.setMaxLines(this.shell.native() ? lines : Math.max(1, lines - 2));
+		this.composer.setMaxLines(native ? lines : Math.max(1, lines - 2));
 	}
 
 	/** Charts under tables per `tui.autoGraph`: `smart` asks the judge; `auto` only while it is native (checked per table). */
@@ -6265,7 +6278,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
-		const cmd = buildResumeArgv(sessionFile);
+		const cmd = buildResumeArgv(sessionFile, this.sessionManager.getCwd());
 		const resumeToken = getProgramResumeToken();
 		await postmortem.cleanup();
 		await postmortem.drainStdout();
@@ -6439,6 +6452,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool {
 		return this.#presenter.presentToolCall(spec, options);
+	}
+
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		this.#presenter.presentFileChanges(toolCallId, toolName, details, at);
 	}
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
@@ -6996,8 +7013,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#commandController.handleToolsCommand();
 	}
 
-	handleContextCommand(): void {
-		this.#commandController.handleContextCommand();
+	handleContextCommand(): Promise<void> {
+		return this.#commandController.handleContextCommand();
 	}
 
 	#vibeSessionTransitionBlocked(): boolean {
@@ -7341,8 +7358,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
-	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
-		return this.#selectorController.switchSessionModel(model, thinkingLevel);
+	switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
+		return this.#selectorController.switchSessionModel(model, thinkingLevel, speed);
 	}
 
 	showPluginSelector(mode?: "install" | "uninstall"): Promise<void> {
