@@ -3,9 +3,9 @@
  * A finished agent's result as one card (a subagent's receipt, `ui/fleet/thread.tsx`).
  *
  * - The head: the agent's name, its status and facts (model, run time, cost).
- * - A structured (JSON) report shows a one-line summary of its scalar fields and leading prose
- *   field; the pretty-printed JSON sits behind the fold.
- * - A text report shows its first lines as Markdown; the rest sits behind the fold.
+ * - One summary line: the caller's (a failed run's reason) when given; else a structured (JSON)
+ *   report's scalar fields and leading prose field, or a text report's first line.
+ * - The whole report behind the fold: JSON pretty-printed, text as Markdown.
  *
  * Terminal look: the `omp.custom` frame (`src/ui/styles/messages/frame.ts`).
  */
@@ -89,16 +89,21 @@ function textSummary(lines: readonly string[]): string {
 }
 
 /**
- * A report as the card draws it: one summary line (a structured report's fields, a text report's
- * lead), then the whole report (JSON pretty-printed, text as Markdown) behind the fold.
+ * A report as the card draws it: one summary line (`lead` when given, else a structured report's
+ * fields or a text report's lead), then the whole report (JSON pretty-printed, text as Markdown)
+ * behind the fold.
  */
-export function reportView(text: string): { readonly markdown: string; readonly previewLines: number } {
+export function reportView(text: string, lead?: string): { readonly markdown: string; readonly previewLines: number } {
 	const structured = structuredReport(text);
 	if (structured) {
-		const summary = literalMarkdown(structuredSummary(structured));
+		const summary = literalMarkdown(lead || structuredSummary(structured));
 		return { markdown: `${summary}\n\n\`\`\`json\n${JSON.stringify(structured, null, 2)}\n\`\`\``, previewLines: 1 };
 	}
 	const trimmed = text.trim();
+	if (lead) {
+		const head = literalMarkdown(lead);
+		return { markdown: trimmed && trimmed !== lead ? `${head}\n\n${trimmed}` : head, previewLines: 1 };
+	}
 	const lines = trimmed.split("\n");
 	if (lines.length === 1) return { markdown: trimmed || "_No report._", previewLines: 1 };
 	return { markdown: `${literalMarkdown(textSummary(lines))}\n\n${trimmed}`, previewLines: 1 };
@@ -129,6 +134,8 @@ export interface ResultCardProps {
 	readonly facts: readonly string[];
 	/** The report: JSON (structured output) or Markdown text. */
 	readonly report: string;
+	/** The summary line, as plain text (a failed run's reason); derived from the report when absent or empty. */
+	readonly summary?: string;
 	readonly expanded: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
 }
@@ -138,7 +145,7 @@ export function ResultCard(props: ResultCardProps): JSXNode {
 	const look = STATUS_LOOKS[props.status];
 	const name = oneLineLabel(props.name);
 	const { facts } = props;
-	const { markdown, previewLines } = reportView(props.report);
+	const { markdown, previewLines } = reportView(props.report, props.summary);
 	const foldable = markdown.split("\n").length > previewLines;
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const collapsed = computed(() => (foldable ? !expanded() : undefined));

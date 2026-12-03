@@ -553,6 +553,42 @@ describe("receipts", () => {
 		]);
 	});
 
+	it("lead a failed agent's card with its failure reason, its report folded beneath", () => {
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"Verdict",
+				{
+					id: "Verdict",
+					kind: "subagent",
+					label: "Verdict",
+					status: "failed",
+					lastUpdate: 0,
+					progress: progress("Verdict", { status: "failed" }),
+				},
+			],
+		]);
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows, items } = fleet({ sessions, jobs: () => jobs.manager });
+		items.set([agentItem("Verdict", "failed", { why: "Exceeded request budget" })]);
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\nAll checks pass.\n\n- lint clean\n</output>\n</task-result>`,
+			}),
+		]);
+		const details = rows[0]!.details as Receipt;
+		expect(details).toMatchObject({ status: "failed", summary: "Exceeded request budget" });
+		const folded = Bun.stripANSI(printRows(() => FleetReceipt({ details }), 120).join("\n"));
+		expect(folded).toContain("Verdict failed");
+		expect(folded).toContain("Exceeded request budget");
+		expect(folded).not.toContain("All checks pass.");
+		const open = Bun.stripANSI(printRows(() => FleetReceipt({ details, expanded: true }), 120).join("\n"));
+		expect(open).toContain("All checks pass.");
+		expect(open).toContain("lint clean");
+	});
+
 	it("draw an agent's receipt as its result card: head facts, summary, the report folded, Show kept", () => {
 		const details: Receipt = {
 			ref: "Verdict",
@@ -560,7 +596,7 @@ describe("receipts", () => {
 			name: "Verdict",
 			status: "done",
 			durationMs: 3_000,
-			summary: "verdict: clean",
+			summary: "verdict: clean · reviewed_head: abc1234",
 			model: "anthropic/claude-opus-5-5",
 			report: JSON.stringify({ verdict: "clean", reviewed_head: "abc1234" }, null, 2),
 		};

@@ -132,7 +132,7 @@ export function receiptText(details: Receipt): string {
 /**
  * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
  * once it failed, Retry (Re-run for a job). An agent's outcome is its result card (`ResultCard`:
- * name, status, model, run time; its report's summary, the whole report behind the fold).
+ * name, status, model, run time; the receipt's summary line, its whole report behind the fold).
  */
 export function FleetReceipt(props: {
 	readonly details: Receipt;
@@ -177,7 +177,8 @@ export function FleetReceipt(props: {
 					name={details.name}
 					status={details.status}
 					facts={details.model ? [sanitizeText(details.model), ...receiptFacts(details)] : receiptFacts(details)}
-					report={details.report ?? details.summary}
+					summary={details.summary}
+					report={details.report ?? ""}
 					expanded={props.expanded ?? false}
 					{...(props.onToggle ? { onToggle: props.onToggle } : {})}
 				/>
