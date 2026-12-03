@@ -221,6 +221,46 @@ describe("hindsightBackend.preCompactionContext", () => {
 		if (expected === undefined) expect(ctx).toBeUndefined();
 		else expect(ctx).toMatch(new RegExp(`<memories>[\\s\\S]*${expected}`));
 	});
+
+	/** The first recall times out, which starts the pause; later ones would answer with a memory. */
+	const failFirstRecall = () =>
+		vi
+			.spyOn(HindsightApi.prototype, "recall")
+			.mockRejectedValueOnce(new Error("recall request timed out after 30s"))
+			.mockResolvedValue({ results: [{ id: "0", text: "remembered fact" }] } as never);
+
+	it("skips the recall while the pause after a failed first-turn recall runs", async () => {
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": false });
+		const session = await startSession(settings, { sessionId: "s-paused-compaction" });
+		const recall = failFirstRecall();
+		const first = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
+		expect(first?.context).toBeUndefined();
+
+		const ctx = await hindsightBackend.preCompactionContext?.(
+			userMessages("What did we decide?"),
+			settings,
+			session as never,
+		);
+		expect(ctx).toBeUndefined();
+		expect(recall).toHaveBeenCalledTimes(1);
+	});
+
+	it("skips a subagent's recall while its parent's pause runs", async () => {
+		const settings = hsSettings({ "hindsight.mentalModelsEnabled": false });
+		const parent = await startSession(settings, { sessionId: "parent-paused" });
+		const sub = await startSession(settings, { sessionId: "sub-paused" }, parent);
+		const recall = failFirstRecall();
+		const first = await hindsightBackend.beforeAgentStartPrompt?.(parent as never, "first prompt");
+		expect(first?.context).toBeUndefined();
+
+		const ctx = await hindsightBackend.preCompactionContext?.(
+			userMessages("What did we decide?"),
+			settings,
+			sub as never,
+		);
+		expect(ctx).toBeUndefined();
+		expect(recall).toHaveBeenCalledTimes(1);
+	});
 });
 
 describe("hindsightBackend first-turn injection", () => {

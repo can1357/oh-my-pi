@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -102,6 +102,7 @@ describe("queued user delivery policy", () => {
 	const tempDirs: TempDir[] = [];
 
 	afterEach(async () => {
+		setSystemTime();
 		await session?.dispose();
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 		vi.restoreAllMocks();
@@ -330,6 +331,28 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).not.toContain("recovered recall");
 		expect(fx.prompt(1)).toEqual(fx.prompt(0));
 		expect(fx.recalls()).toBe(1);
+	});
+
+	it("does not recall hindsight later in a conversation whose first turn the pause skipped", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		// The failed recall starts the pause.
+		await session.prompt("lookup unavailable");
+		expect(fx.recalls()).toBe(1);
+
+		// `/new` during the pause: the new conversation's first turn goes out without a recall.
+		await session.newSession();
+		await session.prompt("lookup skipped");
+		expect(fx.recalls()).toBe(1);
+
+		// After the pause the server answers, but a recall now would rewrite the first request's cached prefix.
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		await session.prompt("lookup after the pause");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.prompt(-1)).not.toContain("recovered recall");
+		expect(fx.prompt(-1)).toEqual(fx.prompt(-2));
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
