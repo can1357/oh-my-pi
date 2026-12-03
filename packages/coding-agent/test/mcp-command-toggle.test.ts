@@ -85,4 +85,16 @@ describe("/mcp enable and disable", () => {
 		expect(connectServers).toHaveBeenCalledTimes(1);
 		expect(connectServers.mock.calls[0]![0].windbg).toMatchObject({ command: "windbg-mcp" });
 	});
+
+	test("disabling a server enabled past its platforms drops the allowlist entry so the disable sticks", async () => {
+		// The allowlist entry outranks `enabled: false`; leaving it would reconnect the server next launch.
+		await writeProject({ windbg: { type: "stdio", command: "windbg-mcp", enabled: false } });
+		await writeMcpConfig(userConfigPath(env.projectDir), { enabledServers: ["windbg"] });
+		const { controller, mcpManager } = createController();
+
+		await controller.handle("/mcp disable windbg");
+
+		expect((await readMcpConfig(userConfigPath(env.projectDir))).enabledServers).toBeUndefined();
+		expect(mcpManager.disconnectServer).toHaveBeenCalledWith("windbg");
+	});
 });
