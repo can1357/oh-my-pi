@@ -212,6 +212,36 @@ describe("Anthropic preserved-thinking request shaping", () => {
 		}
 	});
 
+	it("splits string-content turn-scoped developer guidance from effort controls", async () => {
+		const payload = await capturePayload(
+			makeAnthropicModel("claude-fable-5-1"),
+			{ thinkingEnabled: true, reasoning: Effort.High },
+			{
+				...CONTEXT,
+				messages: [
+					{ role: "user", content: "first", timestamp: 1 },
+					{
+						role: "developer",
+						content: "Keep this turn brief.",
+						timestamp: 2,
+						providerPayload: {
+							type: "anthropicMessage",
+							clearAt: "next_user_message",
+							effort: "low",
+						},
+					},
+				],
+			},
+		);
+		const scoped = payload.messages?.find(m => JSON.stringify(m.content).includes("Keep this turn brief."));
+		expect(scoped?.role).toBe("system");
+		expect(scoped?.clear_at).toBe("next_user_message");
+		expect(scoped?.output_config).toBeUndefined();
+		const effortMsg = payload.messages?.find(m => m.output_config?.effort === "low");
+		expect(effortMsg?.role).toBe("system");
+		expect(effortMsg?.clear_at).toBeUndefined();
+	});
+
 	it.each([
 		["claude-fable-5-1", Effort.High, Effort.Low],
 		["claude-opus-5-5", undefined, Effort.High],
@@ -483,5 +513,49 @@ describe("MiniMax Anthropic adaptive thinking", () => {
 		const effortMsg = stripped.messages?.find(m => m.output_config?.effort === "low");
 		expect(effortMsg).toBeDefined();
 		expect(effortMsg?.clear_at).toBeUndefined();
+	});
+
+	it("omits tools and tool_choice while preserving tool_use/tool_result history on MiniMax-M4 handoff turns", async () => {
+		const model = makeMiniMaxAnthropicModel("MiniMax-M4", "minimax-code");
+		const payload = await capturePayload(
+			model,
+			{ thinkingEnabled: true, reasoning: Effort.Low, toolChoice: "none" },
+			{
+				...CONTEXT,
+				tools: [READ_TOOL],
+				messages: [
+					{ role: "user", content: "Read a.ts", timestamp: 1 },
+					replayedAssistant(
+						[{ type: "toolCall", id: "toolu_1", name: READ_TOOL.name, arguments: { path: "a.ts" } }],
+						{ model: model.id, provider: model.provider, timestamp: 2 },
+					),
+					{
+						role: "developer",
+						content: "",
+						timestamp: 3,
+						providerPayload: {
+							type: "anthropicMessage",
+							toolChanges: [{ type: "tool_addition", name: READ_TOOL.name }],
+						},
+					},
+					{
+						role: "toolResult",
+						toolCallId: "toolu_1",
+						toolName: READ_TOOL.name,
+						content: [{ type: "text", text: "real file output" }],
+						isError: false,
+						timestamp: 4,
+					},
+					{ role: "user", content: "Summarize without calling tools.", timestamp: 5 },
+				],
+			},
+		);
+		expect(payload.tools).toBeUndefined();
+		expect(payload.tool_choice).toBeUndefined();
+		const serialized = JSON.stringify(payload.messages);
+		expect(serialized).toContain("tool_use");
+		expect(serialized).toContain("real file output");
+		expect(serialized).not.toContain("No result provided");
+		expect(serialized).not.toContain("tool_addition");
 	});
 });

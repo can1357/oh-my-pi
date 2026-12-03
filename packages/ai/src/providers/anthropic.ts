@@ -157,7 +157,7 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
-import { redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
@@ -4307,7 +4307,16 @@ function encodeAnthropicMessages(
 		? { model, legacy: opts.replayLegacyCompaction !== false }
 		: undefined;
 
-	const transformedMessages = transformMessages(messages, model, id => normalizeToolCallId(id), {
+	const inputMessages = opts?.omitToolChanges
+		? messages.map(msg =>
+				msg.role === "developer" &&
+				msg.providerPayload?.type === "anthropicMessage" &&
+				msg.providerPayload.toolChanges
+					? { ...msg, providerPayload: { ...msg.providerPayload, toolChanges: undefined } }
+					: msg,
+			)
+		: messages;
+	const transformedMessages = transformMessages(inputMessages, model, id => normalizeToolCallId(id), {
 		targetCredentialId: opts?.credentialId,
 	});
 	// Strict validators (DeepSeek) need thinking on every assistant turn after the last user text.
@@ -4380,19 +4389,11 @@ function encodeAnthropicMessages(
 		if (msg.role !== "toolResult") flushCompactionFiles(msg.timestamp);
 		if (msg.role === "user" || msg.role === "developer") {
 			flushLegacyCompactionFiles();
-			const rawPayload =
+			const payload =
 				msg.role === "developer" && msg.providerPayload?.type === "anthropicMessage"
 					? msg.providerPayload
 					: undefined;
-			const payload =
-				rawPayload && opts?.omitToolChanges && rawPayload.toolChanges
-					? { ...rawPayload, toolChanges: undefined }
-					: rawPayload;
-			const hasProviderControls =
-				payload !== undefined &&
-				(payload.clearAt !== undefined ||
-					payload.effort !== undefined ||
-					(payload.toolChanges !== undefined && payload.toolChanges.length > 0));
+			const hasProviderControls = hasAnthropicMessageControls(msg);
 			let content: string | ContentBlockParam[] =
 				typeof msg.content === "string"
 					? msg.content
