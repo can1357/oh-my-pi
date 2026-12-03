@@ -23,6 +23,7 @@ import {
 	effect,
 	type Host,
 	type JSXNode,
+	nativeRendering,
 	onCleanup,
 	type Signal,
 	signal,
@@ -391,7 +392,8 @@ export class TranscriptPresenter {
 	/**
 	 * Collapse older activity: every settled tool card, read group, `!`/`$` run, collapsible notice
 	 * and reply thinking above the most recent prompt folds into its compact form, and each
-	 * inter-prompt span that holds folded activity collapses into one fold-group row (the prompt
+	 * inter-prompt span that holds folded activity collapses into one fold-group row in the terminal
+	 * (Tern's native surface keeps the blocks and folds them in its own work fold; the prompt
 	 * rows, assistant replies and the turn under the latest prompt stay as they are, and nothing
 	 * still running hides). `force` (the user's action) also folds blocks the user opened and
 	 * groups the user expanded; without it (`display.autoCollapseToolActivity`, run on each new
@@ -426,7 +428,7 @@ export class TranscriptPresenter {
 				if (olderSet.has(group.block) && this.#toolRuns.has(group.block)) refolded += this.#refold(group);
 		// Display units folded: the groups' members and rows, plus anything the tuck pass
 		// folded that no group stowed (a reply's thinking in a span with no tool activity).
-		const grouped = this.#groupSpans(older, isPrompt);
+		const grouped = this.#foldsRuns() ? this.#groupSpans(older, isPrompt) : 0;
 		if (force)
 			for (const group of this.#foldGroups.slice()) if (olderSet.has(group.block)) refolded += this.#refold(group);
 		// Turns past the kept ones fold whole once their spans did (the rows above are final).
@@ -585,6 +587,15 @@ export class TranscriptPresenter {
 			if (inner !== group && rows.has(inner.block) && inner.live() && !inner.folded()) this.#refoldWithin(inner);
 		}
 		group.refold();
+	}
+
+	/**
+	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work).
+	 * The terminal does. Tern's native surface folds the raw blocks itself (its work fold), so there every
+	 * block stays drawn as it is, carrying what that fold reads.
+	 */
+	#foldsRuns(): boolean {
+		return !nativeRendering();
 	}
 
 	/**

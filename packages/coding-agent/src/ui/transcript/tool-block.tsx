@@ -1085,7 +1085,7 @@ function conciseLine(call: ToolCall): HubRecentLine {
 }
 
 /** The call's intent line (`i` arg), if it gave one: its brief label (`README` of `README: reflow the intro`). */
-function callIntent(args: unknown): string | undefined {
+export function callIntent(args: unknown): string | undefined {
 	if (!isRecord(args)) return undefined;
 	const intent = args[INTENT_FIELD];
 	return typeof intent === "string" ? toolIntentLabel(intent).trim() || undefined : undefined;
