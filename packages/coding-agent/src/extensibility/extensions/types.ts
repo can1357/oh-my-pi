@@ -923,7 +923,11 @@ export interface ExtensionContext {
 	 * only: `undefined` in print, JSON, RPC, and ACP modes and in subagents.
 	 */
 	sessionModes?: ExtensionSessionModes;
-	/** Identity of the agent this session runs: the top-level session or a subagent. */
+	/**
+	 * Identity of the agent this session runs: the top-level session or a subagent. Always
+	 * populated on every context (`tool_call`/`tool_result` and other handlers, commands, tool
+	 * execution) in every session kind, so security gates may rely on `agent.kind`.
+	 */
 	agent: ExtensionAgentIdentity;
 	/**
 	 * Whether the current project/workspace is trusted. OMP performs no
@@ -2278,7 +2282,11 @@ export interface ExtensionAPI {
 	/** Get all configured tools (built-in + extension tools) with schema and source metadata. */
 	getAllTools(): ToolInfo[];
 
-	/** Set the active tools by name. */
+	/**
+	 * Set the active tools by name; names absent from the session's registry are ignored.
+	 * Available from `session_start` on (every session, subagents included, activates its
+	 * initial tools first), so a `session_start` handler can shape the first turn's tools.
+	 */
 	setActiveTools(toolNames: string[]): Promise<void>;
 
 	/** Get available slash commands in the current session. */
@@ -2428,7 +2436,8 @@ export interface ProviderConfig extends Pick<
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
+	 * provider name): a successful roster is reused for two hours, a failed or partial
+	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
 	 * alongside the live catalog.
 	 */

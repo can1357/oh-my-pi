@@ -14,7 +14,8 @@ import { TimeBasedCostShape } from "./pricing";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
 import { isRecord } from "./utils";
 
-const DEFAULT_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
+/** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
+export const DEFAULT_CACHE_TTL_MS = 2 * 60 * 60 * 1000;
 const NON_AUTHORITATIVE_RETRY_MS = 5 * 60 * 1000;
 
 /**
@@ -600,7 +601,8 @@ async function fetchDynamicModels<TApi extends Api>(
 	}
 }
 
-function shouldFetchRemoteSources(
+/** Whether a refresh under `strategy` fetches remote sources given the cached roster's state. */
+export function shouldFetchRemoteSources(
 	strategy: ModelRefreshStrategy,
 	hasFreshCache: boolean,
 	hasAuthoritativeCache: boolean,

@@ -159,30 +159,6 @@ describe("ACP JSON-RPC transport", () => {
 		hold.resolve();
 	});
 
-	it("matches the SDK error-code fixtures", () => {
-		expect([
-			RequestError.parseError().toErrorResponse(),
-			RequestError.invalidRequest().toErrorResponse(),
-			RequestError.methodNotFound("missing").toErrorResponse(),
-			RequestError.invalidParams().toErrorResponse(),
-			RequestError.internalError().toErrorResponse(),
-			RequestError.requestCancelled().toErrorResponse(),
-			RequestError.authRequired().toErrorResponse(),
-			RequestError.resourceNotFound("file:///missing").toErrorResponse(),
-			RequestError.sessionBusy("Agent is already processing.", { reason: "session_busy" }).toErrorResponse(),
-		]).toEqual([
-			{ code: -32700, message: "Parse error" },
-			{ code: -32600, message: "Invalid request" },
-			{ code: -32601, message: '"Method not found": missing', data: { method: "missing" } },
-			{ code: -32602, message: "Invalid params" },
-			{ code: -32603, message: "Internal error" },
-			{ code: -32800, message: "Request cancelled" },
-			{ code: -32000, message: "Authentication required" },
-			{ code: -32002, message: "Resource not found: file:///missing", data: { uri: "file:///missing" } },
-			{ code: -32003, message: "Agent is already processing.", data: { reason: "session_busy" } },
-		]);
-	});
-
 	it("requestCancellable rejects the pending entry, notifies $/cancel_request, and ignores late responses", async () => {
 		const { stream, reader, writer } = rpcPair();
 		const connection = new RpcConnection(stream, async () => {

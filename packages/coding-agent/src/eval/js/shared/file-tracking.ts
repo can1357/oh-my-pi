@@ -16,22 +16,17 @@
  * {@link trackedBuiltin}'s copy holding the wrappers. `require` returns the wrapped module objects.
  *
  * Not seen: a package that statically imports those modules (its bindings are the snapshot), `Bun.$`
- * builtins (`echo > f`, `rm`), and what programs other than Python, Node and Bun write.
+ * builtins (`echo > f`, `rm`), and writes from other programs unless they report over the touch channel,
+ * as ovnfs does.
  */
 import type * as ChildProcess from "node:child_process";
 import * as path from "node:path";
-import { TOUCH_SOCK_ENV, TOUCH_TRACKER, touchHookEnv, touchScopeEnv } from "../../touch-hook/env";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, TOUCH_TRACKER, touchHookEnv } from "../../touch-hook/env";
 import type { RunTouchLog } from "../worker-protocol";
 
 /** The touch hook's logger (`_omp_touch.cjs`). */
-interface TrackerScope {
-	roots?: readonly string[];
-	skip?: readonly string[];
-	sync?: boolean;
-}
-
 interface Tracker {
-	install(sockPath: () => string | undefined, getScope?: () => TrackerScope | undefined): void;
+	install(getRoute: () => RunTouchLog | undefined): void;
 	trackedBuiltin(specifier: string, namespace: unknown): unknown;
 }
 
@@ -50,24 +45,17 @@ let hookCache:
 
 /**
  * Log what the cell running with `log` changes, and give the programs it starts the hook; `active`
- * returns the running cell's log wherever code runs. Returns the call that ends it, once the cell is
- * done. Only an isolated eval worker may call this: the wrappers replace its realm's modules.
+ * returns the active cell's log (or none) wherever code runs. Only an isolated eval worker may
+ * call this: the wrappers replace its realm's modules.
  */
-export function trackRun(log: RunTouchLog, active: () => RunTouchLog | undefined): () => void {
+export function trackRun(log: RunTouchLog, active: () => RunTouchLog | undefined): void {
 	activeRun = active;
 	if (!tracker) {
 		const loaded: Tracker = require(path.join(log.hook, TOUCH_TRACKER));
 		tracker = loaded;
 		wrapSpawns();
 	}
-	tracker.install(
-		() => activeRun()?.sock,
-		() => {
-			const run = activeRun();
-			return run ? { roots: run.roots, skip: run.skip, sync: true } : undefined;
-		},
-	);
-	return () => {};
+	tracker.install(active);
 }
 
 /** `namespace` (the module `specifier` named) as a cell sees it: for `node:fs` and `node:child_process`, with the wrappers. */
@@ -87,8 +75,9 @@ function childEnv(given: Env | undefined): Env | undefined {
 	return {
 		...base,
 		...hookVars(run.hook, base),
-		...touchScopeEnv(run.roots || run.skip ? { roots: run.roots ?? [], skip: run.skip ?? [] } : null, { sync: true }),
+		[TOUCH_SYNC_ENV]: "1",
 		[TOUCH_SOCK_ENV]: run.sock,
+		[TOUCH_ID_ENV]: run.id,
 	};
 }
 
