@@ -9,7 +9,7 @@ const win32 = process.platform === "win32";
 /** A value that a `.cmd` launcher could not pass: Bun refuses `"` and `%` in a batch file's arguments. */
 const AWKWARD = 'a"%b';
 
-/** Each case that starts a `bun test` child gets this long: the child loads the helper and runs two tests. */
+/** Each case that starts a `bun test` child gets this long: the child loads the helper and runs two test files. */
 const CHILD_TIMEOUT_MS = 60_000;
 
 describe("createProductionChildEnv", () => {
@@ -26,7 +26,8 @@ describe("createProductionChildEnv", () => {
 			AWS_SHARED_CREDENTIALS_FILE: "/dev/.aws/credentials",
 			GOOGLE_APPLICATION_CREDENTIALS: "/dev/gcp.json",
 		};
-		const env = createProductionChildEnv({ ...dropped, KEEP_ME: "kept", HOME: "/dev/home", PATH: "" });
+		using child = createProductionChildEnv({ ...dropped, KEEP_ME: "kept", HOME: "/dev/home", PATH: "" });
+		const { env } = child;
 		expect(env.KEEP_ME).toBe("kept");
 		for (const name of Object.keys(dropped)) expect(env[name]).toBeUndefined();
 		expect(env.HOME).not.toBe("/dev/home");
@@ -43,13 +44,14 @@ describe("createProductionChildEnv", () => {
 	});
 
 	test.skipIf(!win32)("drops a lower-case name, and keeps one home, on Windows", () => {
-		const env = createProductionChildEnv({
+		using child = createProductionChildEnv({
 			PATH: "",
 			pi_coding_agent_dir: "C:\\dev\\agent",
 			UserProfile: "C:\\dev",
 			appdata: "C:\\dev\\AppData\\Roaming",
 			LocalAppData: "C:\\dev\\AppData\\Local",
 		});
+		const { env } = child;
 		const names = Object.keys(env).map(name => name.toUpperCase());
 		expect(names).not.toContain("PI_CODING_AGENT_DIR");
 		for (const name of ["USERPROFILE", "APPDATA", "LOCALAPPDATA"]) {
@@ -62,93 +64,43 @@ describe("createProductionChildEnv", () => {
 		expect(fs.existsSync(env.LOCALAPPDATA)).toBe(true);
 	});
 
-	// The hook that removes the directories runs when the test that made them ends, so the check runs in a
-	// `bun test` child of its own: one test makes them, the next looks for them.
-	it(
-		"removes the directories made inside a test when that test ends, before the next test",
-		async () => {
-			const helper = path.join(import.meta.dir, "..", "..", "..", "scripts", "test-env.ts");
-			const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-test-scope-"));
-			try {
-				const file = path.join(root, "scope.ts");
-				fs.writeFileSync(
-					file,
-					`import { expect, test } from "bun:test";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { createProductionChildEnv } from ${JSON.stringify(helper)};
-let dirs: string[] = [];
-test("makes a production child's environment", () => {
-	const env = createProductionChildEnv({ PATH: "" });
-	dirs = [env.HOME, env.PATH.split(path.delimiter)[0]];
-	for (const dir of dirs) expect(fs.existsSync(dir)).toBe(true);
-});
-test("runs after it", () => {
-	console.log("LEFT " + JSON.stringify({ dirs, left: dirs.filter(dir => fs.existsSync(dir)) }));
-});
-`,
-				);
-				const proc = Bun.spawn([process.execPath, "test", file], {
-					cwd: path.join(import.meta.dir, ".."),
-					env: process.env,
-					stdout: "pipe",
-					stderr: "pipe",
-				});
-				const [stdout, stderr, exitCode] = await Promise.all([
-					new Response(proc.stdout).text(),
-					new Response(proc.stderr).text(),
-					proc.exited,
-				]);
-				expect(exitCode, stderr).toBe(0);
-				const line = `${stdout}${stderr}`.split("\n").find(each => each.startsWith("LEFT "));
-				expect(line, `${stdout}${stderr}`).toBeDefined();
-				const { dirs, left } = JSON.parse(line!.slice("LEFT ".length)) as { dirs: string[]; left: string[] };
-				expect(dirs).toHaveLength(2);
-				expect(left).toEqual([]);
-			} finally {
-				fs.rmSync(root, { recursive: true, force: true });
-			}
-		},
-		CHILD_TIMEOUT_MS,
-	);
-
-	it("removes the home of a process outside the test runner when it exits", async () => {
-		const helper = path.join(import.meta.dir, "..", "..", "..", "scripts", "test-env.ts");
-		const script = `import { createProductionChildEnv } from ${JSON.stringify(helper)}; process.stdout.write(createProductionChildEnv({ PATH: "" }).HOME);`;
-		const proc = Bun.spawn([process.execPath, "-e", script], { env: process.env, stdout: "pipe", stderr: "pipe" });
-		const [stdout, stderr, exitCode] = await Promise.all([
-			new Response(proc.stdout).text(),
-			new Response(proc.stderr).text(),
-			proc.exited,
-		]);
-		expect(exitCode, stderr).toBe(0);
-		expect(stdout).not.toBe("");
-		expect(fs.existsSync(stdout)).toBe(false);
+	it("removes the home and the directory of links when it is disposed of", () => {
+		const child = createProductionChildEnv({ PATH: "" });
+		// An empty PATH has no bun, so the first entry is the directory that links this one.
+		const dirs = [child.env.HOME, child.env.PATH.split(path.delimiter)[0]];
+		try {
+			for (const dir of dirs) expect(fs.existsSync(dir)).toBe(true);
+		} finally {
+			child[Symbol.dispose]();
+		}
+		expect(dirs.filter(dir => fs.existsSync(dir))).toEqual([]);
 	});
 });
 
-describe("createProductionChildEnv in concurrent tests", () => {
+describe("createProductionChildEnv in a run of two test files", () => {
 	const helper = path.join(import.meta.dir, "..", "..", "..", "scripts", "test-env.ts");
 
 	/**
-	 * Runs `bun test <args>` on two test files, each with two concurrent tests that make a production
-	 * child's environment, and returns the directories each file's tests made, in the order the files
-	 * ran. Each test makes a home and a directory for `bun` (an empty PATH has none).
+	 * Runs `bun test <args>` on two test files, each with two concurrent tests that start a production
+	 * child, wait for it to exit and then dispose of its environment, and returns the directories each
+	 * file's tests made, by file. Each test makes a home and a directory for `bun` (an empty PATH has none).
 	 */
 	async function run(args: string[]): Promise<{ file: string; dirs: string[] }[]> {
-		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-concurrent-"));
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-two-files-"));
 		try {
 			const files = ["first", "second"].map(name => path.join(root, `${name}.ts`));
 			for (const file of files) {
 				fs.writeFileSync(
 					file,
-					`import { test } from "bun:test";
+					`import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { createProductionChildEnv } from ${JSON.stringify(helper)};
 for (const n of [1, 2]) {
-	test.concurrent("makes a production child's environment " + n, () => {
-		const env = createProductionChildEnv({ PATH: "" });
-		console.log("DIRS " + JSON.stringify({ file: ${JSON.stringify(path.basename(file))}, dirs: [env.HOME, env.PATH.split(path.delimiter)[0]] }));
+	test.concurrent("starts a production child " + n, async () => {
+		using child = createProductionChildEnv({ PATH: "" });
+		console.log("DIRS " + JSON.stringify({ file: ${JSON.stringify(path.basename(file))}, dirs: [child.env.HOME, child.env.PATH.split(path.delimiter)[0]] }));
+		const proc = Bun.spawn([process.execPath, "-e", "process.exit(0)"], { env: child.env });
+		expect(await proc.exited).toBe(0);
 	});
 }
 `,
@@ -182,34 +134,17 @@ for (const n of [1, 2]) {
 		}
 	}
 
-	const left = (dirs: string[]) => dirs.filter(dir => fs.existsSync(dir));
-
-	// Bun refuses every hook in a concurrent test, and runs no `exit` handler of a `bun test`
-	// process: the test file's own hook removes these directories, so each run is a `bun test` child
-	// whose directories are checked after it ends.
-	for (const args of [["--isolate"], ["--parallel"]]) {
+	// Each run is a `bun test` child whose directories are checked after it ends. A plain run loads the helper
+	// once for both files; --isolate and --parallel load it again for each file.
+	for (const args of [[], ["--isolate"], ["--parallel"]]) {
 		it(
-			`removes the directories of every file when it ends, as bun test ${args.join(" ")} loads the helper for each file`,
+			`removes the directories that the tests of both files made: ${["bun test", ...args].join(" ")}`,
 			async () => {
-				for (const { dirs } of await run(args)) expect(left(dirs)).toEqual([]);
+				for (const { dirs } of await run(args)) expect(dirs.filter(dir => fs.existsSync(dir))).toEqual([]);
 			},
 			CHILD_TIMEOUT_MS,
 		);
 	}
-
-	it(
-		"removes only the first file's directories in a plain bun test, which shares the helper between files",
-		async () => {
-			const [first, second] = await run([]);
-			try {
-				expect(left(first.dirs)).toEqual([]);
-				expect(left(second.dirs)).toEqual(second.dirs);
-			} finally {
-				for (const dir of second.dirs) fs.rmSync(dir, { recursive: true, force: true });
-			}
-		},
-		CHILD_TIMEOUT_MS,
-	);
 });
 
 describe("hardLinkOrCopy", () => {
@@ -311,10 +246,31 @@ describe("the production child's PATH", () => {
 				const base = withPath(process.env, searchPath);
 				// Control: by name on that PATH, the shim runs and fails.
 				expect(run(tool, base).exitCode).not.toBe(0);
-				expect(run(tool, createProductionChildEnv(base))).toEqual({ stdout: AWKWARD, exitCode: 0 });
+				using child = createProductionChildEnv(base);
+				expect(run(tool, child.env)).toEqual({ stdout: AWKWARD, exitCode: 0 });
 			} finally {
 				fs.rmSync(root, { recursive: true, force: true });
 			}
 		});
 	}
+
+	// POSIX names are case-sensitive, so a `path` beside PATH is another name: a child resolves programs by
+	// PATH alone, and the directory of links must go there.
+	test.skipIf(win32)("puts its links on PATH, not on a lower-case path beside it, on POSIX", () => {
+		const { root, searchPath } = shimsFirst();
+		try {
+			using child = createProductionChildEnv({ path: "/decoy", ...withPath(process.env, searchPath) });
+			expect(child.env.path).toBe("/decoy");
+			// The shell finds `bun` by name on its PATH, as a child that runs it does.
+			const shell = Bun.spawnSync(["/bin/sh", "-c", `bun -e 'process.stdout.write("ran")'`], {
+				env: child.env,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(shell.exitCode, shell.stderr.toString()).toBe(0);
+			expect(shell.stdout.toString()).toBe("ran");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 });

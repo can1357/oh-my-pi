@@ -139,12 +139,13 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			const err = await errored;
 			process.stdout.write("FAULTED:" + err.message);
 		`;
+		using production = createProductionChildEnv();
 		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
 			// The parent runs as the CLI does, as production, in a home of its own.
-			env: createProductionChildEnv(),
+			env: production.env,
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(0);
@@ -164,11 +165,12 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			process.stdout.write("BEFORE_THROW");
 			queueMicrotask(() => { throw new TypeError("Unable to deserialize data."); });
 		`;
+		using production = createProductionChildEnv();
 		const proc = Bun.spawn([process.execPath, "-e", wrapperScript], {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: createProductionChildEnv(),
+			env: production.env,
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(1);

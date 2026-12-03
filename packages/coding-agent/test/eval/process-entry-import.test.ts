@@ -20,7 +20,8 @@ it("imports the CLI entry graph without loading dotenv before profile bootstrap"
 	await Bun.write(path.join(tempDir.path(), ".env"), "OMP_PROCESS_ENTRY_ENV_PROBE=loaded-too-early\n");
 	// As production, with the probe's `.env` in its home: a test child reads no home `.env`, so with
 	// the test-runtime marker this test would pass whatever the entry graph loads.
-	const env = { ...createProductionChildEnv(), HOME: tempDir.path(), USERPROFILE: tempDir.path() };
+	using production = createProductionChildEnv();
+	const env = { ...production.env, HOME: tempDir.path(), USERPROFILE: tempDir.path() };
 	const fixture = path.resolve(import.meta.dir, "../fixtures/js-process-entry-import.ts");
 	expect(await spawnCollect([process.execPath, fixture], { env })).toEqual({ exitCode: 0, stdout: "", stderr: "" });
 });

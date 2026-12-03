@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed `bun test` processes reading your `~/.env`, `~/.omp/.env` and agent-dir `.env`.
+- Fixed `bun test` processes reading your `~/.env`, `~/.omp/.env` and agent-dir `.env` ([#21480](https://github.com/can1357/oh-my-pi/pull/21480) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 

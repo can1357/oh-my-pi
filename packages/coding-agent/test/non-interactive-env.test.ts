@@ -129,11 +129,15 @@ it("filters expanded dotenv values while preserving matching and empty launcher 
 
 		const bunArgSets = process.platform === "linux" ? [[], ["--no-env-file"]] : [["--no-env-file"]];
 		for (const bunArgs of bunArgSets) {
+			using production = createProductionChildEnv({
+				PATH: process.env.PATH,
+				SHELL: process.env.SHELL ?? "/bin/bash",
+			});
 			const proc = Bun.spawn([process.execPath, ...bunArgs, "--no-install", "--eval", script], {
 				cwd: tmp,
 				// As production, in a home of its own, with PATH, SHELL and these launcher values.
 				env: {
-					...createProductionChildEnv({ PATH: process.env.PATH, SHELL: process.env.SHELL ?? "/bin/bash" }),
+					...production.env,
 					EMPTY_PARENT_VAR: "",
 					OMP_TEST_INHERITED_MARKER: "keep-me",
 					NODE_ENV: "development",

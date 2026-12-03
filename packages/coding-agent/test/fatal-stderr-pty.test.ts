@@ -110,6 +110,7 @@ exit "$code"`;
 			let screenWritten = Promise.resolve();
 			let wire = "";
 			const decoder = new TextDecoder();
+			using production = createProductionChildEnv();
 			await using terminal = new Bun.Terminal({
 				cols: COLUMNS,
 				rows: ROWS,
@@ -130,7 +131,7 @@ exit "$code"`;
 					// Real-terminal contract: the fixture runs as production, in a home of its own, so its
 					// ProcessTerminal paints instead of going headless (a test child is headless).
 					env: {
-						...createProductionChildEnv(),
+						...production.env,
 						BUN_ENV: undefined,
 						NODE_ENV: undefined,
 						// Bun's PTY and the VT parser lack native TSP surfaces; a Tern parent must not turn rows into APC.

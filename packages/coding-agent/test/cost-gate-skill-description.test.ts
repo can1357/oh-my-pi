@@ -8,7 +8,8 @@ const fixture = path.join(import.meta.dir, "fixtures/cost-gate-skill-description
 async function run(mode: "supplied" | "root" | "metered" | "queued"): Promise<{ calls: number; spent: number }> {
 	// The fixture must run outside the test runtime, which the CI runner marks on every child via PI_TEST_RUNTIME:
 	// it runs as production, in a home of its own.
-	const result = await $`${process.execPath} ${fixture} ${mode}`.env(createProductionChildEnv()).quiet().nothrow();
+	using production = createProductionChildEnv();
+	const result = await $`${process.execPath} ${fixture} ${mode}`.env(production.env).quiet().nothrow();
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 	return JSON.parse(result.stdout.toString());
 }

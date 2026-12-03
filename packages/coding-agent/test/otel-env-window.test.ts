@@ -74,17 +74,15 @@ async function runProbe(mode: ProbeMode, extraAgentEnv: string[] = []) {
 						...extraAgentEnv,
 					].join("\n"),
 		);
+		// As production: a test process reads none of the home's dotenv files. Drop every inherited
+		// OTEL_* name, not a fixed list: a developer's shell may export others (OTEL_LOG_LEVEL,
+		// OTEL_PROPAGATORS, ...) that would change what the probe sees.
+		const inherited = Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("OTEL_"));
+		using production = createProductionChildEnv(Object.fromEntries(inherited));
 		const proc = Bun.spawn([process.execPath, probePath, mode], {
 			cwd,
-			// As production: a test process reads none of the home's dotenv files. Drop every inherited
-			// OTEL_* name, not a fixed list: a developer's shell may export others (OTEL_LOG_LEVEL,
-			// OTEL_PROPAGATORS, ...) that would change what the probe sees.
 			env: {
-				...createProductionChildEnv(
-					Object.fromEntries(
-						Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("OTEL_")),
-					),
-				),
+				...production.env,
 				HOME: home,
 				USERPROFILE: home,
 				PI_CODING_AGENT_DIR: agentDir,

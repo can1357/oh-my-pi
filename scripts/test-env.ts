@@ -1,17 +1,15 @@
 /**
  * The environment of a child a test starts as production ({@link createProductionChildEnv}).
  *
- * A test process never reads the developer's `~/.env`, `~/.omp/.env` or `~/.omp/agent/.env`
- * (`packages/utils/src/env.ts`), but a child that a test starts without the test-runtime marker
- * (`isBunTestRuntime`) runs as a user would, and reads them from its HOME. With the developer's
+ * A test process reads none of the developer's `~/.env`, `~/.omp/.env` or `~/.omp/agent/.env` outside
+ * an `E2E=1` run (`packages/utils/src/env.ts`), but a child that a test starts without the test-runtime
+ * marker (`isBunTestRuntime`) runs as a user would, and reads them from its HOME. With the developer's
  * HOME, such a child takes their provider keys, auth broker and collector, and a test can pass on
  * a clean machine and fail on theirs.
  */
-import { afterAll } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils/temp";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
 /**
  * Prefixes of the names that point a process at the developer's own configuration: omp's settings
@@ -55,50 +53,74 @@ export function isDeveloperEnvName(name: string, platform: NodeJS.Platform = pro
 }
 
 /**
+ * A production child's environment and the directories made for it ({@link createProductionChildEnv}).
+ * The caller owns them: dispose of it (`using`) once the child has exited, and they are removed.
+ */
+export interface ProductionChildEnv extends Disposable {
+	/** The child's whole environment, as `Bun.spawn` takes `env`. */
+	readonly env: Record<string, string>;
+}
+
+/**
  * The environment of a child a test starts as production: an omp CLI, fixture or probe that must not
  * count as a test child. It is `base` (the test's own environment, unless a site passes less)
  * without the names that point it at the developer's configuration ({@link isDeveloperEnvName}),
  * the test-runtime marker among them. A site that needs one sets it on the result. It is the child's
  * whole environment, as `Bun.spawn` takes `env`.
  *
- * HOME (and USERPROFILE on Windows) is a new empty directory of the child's own, removed when the
- * scope that made it ends ({@link removeWhenScopeEnds}): the test, or the `describe` block. Made in
- * a `beforeAll` hook, it is removed right after the hook, before the first test. Made in a
- * concurrent test, it is removed when the test file ends. On Windows, APPDATA and LOCALAPPDATA are
- * directories in that home (its only contents), so the child finds no credentials the developer's
- * tools keep there.
+ * HOME (and USERPROFILE on Windows) is a new empty directory of the child's own. On Windows, APPDATA
+ * and LOCALAPPDATA are directories in that home (its only contents), so the child finds no
+ * credentials the developer's tools keep there. The caller owns the home and the directory of links
+ * below, as a {@link TempDir}: `using child = createProductionChildEnv()` removes both when its block
+ * ends, so start the child, and wait for it to exit, inside that block.
  *
  * A version manager's shims on PATH (mise's, asdf's) choose a version from the home's
  * configuration, and fail in a new one ("No version is set for shim: bun"). So this Bun answers to
  * `bun` and `bunx`, and the real `git`, `jj` and `node`, where one is found past their wrappers, go
  * before them ({@link productionChildPath}).
  */
-export function createProductionChildEnv(
-	base: Record<string, string | undefined> = process.env,
-): Record<string, string> {
+export function createProductionChildEnv(base: Record<string, string | undefined> = process.env): ProductionChildEnv {
 	const win32 = process.platform === "win32";
-	const env: Record<string, string> = {};
-	for (const [name, value] of Object.entries(base)) {
-		if (value === undefined || isDeveloperEnvName(name)) continue;
-		// The home is replaced below; on Windows a differently cased copy would be a second name.
-		const key = win32 ? name.toUpperCase() : name;
-		if (key === "HOME" || (win32 && WINDOWS_HOME_NAMES[key] === true)) continue;
-		env[name] = value;
+	const dirs: TempDir[] = [];
+	const remove = () => {
+		for (const dir of dirs) dir[Symbol.dispose]();
+	};
+	try {
+		const env: Record<string, string> = {};
+		for (const [name, value] of Object.entries(base)) {
+			if (value === undefined || isDeveloperEnvName(name)) continue;
+			// The home is replaced below; on Windows a differently cased copy would be a second name.
+			const key = win32 ? name.toUpperCase() : name;
+			if (key === "HOME" || (win32 && WINDOWS_HOME_NAMES[key] === true)) continue;
+			env[name] = value;
+		}
+		const home = TempDir.createSync("@omp-test-home-");
+		dirs.push(home);
+		env.HOME = home.path();
+		if (win32) {
+			env.USERPROFILE = home.path();
+			env.APPDATA = home.join("AppData", "Roaming");
+			env.LOCALAPPDATA = home.join("AppData", "Local");
+			fs.mkdirSync(env.APPDATA, { recursive: true });
+			fs.mkdirSync(env.LOCALAPPDATA, { recursive: true });
+		}
+		const pathName = searchPathName(env);
+		env[pathName] = productionChildPath(env[pathName] ?? "", dirs);
+		return { env, [Symbol.dispose]: remove };
+	} catch (error) {
+		remove();
+		throw error;
 	}
-	const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-home-"));
-	removeWhenScopeEnds(home);
-	env.HOME = home;
-	if (win32) {
-		env.USERPROFILE = home;
-		env.APPDATA = path.join(home, "AppData", "Roaming");
-		env.LOCALAPPDATA = path.join(home, "AppData", "Local");
-		fs.mkdirSync(env.APPDATA, { recursive: true });
-		fs.mkdirSync(env.LOCALAPPDATA, { recursive: true });
-	}
-	// Windows names PATH `Path`, and a plain object's keys keep that case.
-	const pathName = Object.keys(env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
-	env[pathName] = productionChildPath(env[pathName] ?? "");
-	return env;
+}
+
+/**
+ * The name of `env`'s search path. Windows compares environment names without case and names it
+ * `Path`, and a plain object's keys keep that case. POSIX names are case-sensitive: a child there
+ * resolves programs by `PATH` alone, whatever a `path` holds.
+ */
+function searchPathName(env: Record<string, string | undefined>): string {
+	if (process.platform !== "win32") return "PATH";
+	return Object.keys(env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 }
 
 /** The names a Windows child finds its home by, all set to the new home's directories. */
@@ -114,7 +136,7 @@ const BUN_NAMES = ["bun", "bunx"];
  * `searchPath` with directories of its own first when it needs them, so that `bun` and `bunx` are
  * this Bun (`process.execPath`) when the first of each on `searchPath` is not, and each of
  * {@link WRAPPED_TOOLS} is the real one when its first copy on `searchPath` is a wrapper and a real
- * one is found ({@link findRealTool}).
+ * one is found ({@link findRealTool}). The directory of links it makes goes on `dirs`.
  *
  * On POSIX, one directory holds a link to each, so only that name moves ahead: every other name
  * resolves as on `searchPath`. On Windows a link needs a privilege, and a `.cmd` launcher cannot
@@ -124,16 +146,16 @@ const BUN_NAMES = ["bun", "bunx"];
  * of Git from its own path: the other programs in that directory (`npm` beside `node`, Git's own
  * commands beside `git`) then come first too.
  */
-function productionChildPath(searchPath: string): string {
+function productionChildPath(searchPath: string, dirs: TempDir[]): string {
 	const win32 = process.platform === "win32";
-	let links: string | undefined;
+	let links: TempDir | undefined;
 	const link = (name: string, file: string) => {
 		if (links === undefined) {
-			links = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-bin-"));
-			removeWhenScopeEnds(links);
+			links = TempDir.createSync("@omp-test-bin-");
+			dirs.push(links);
 		}
-		if (win32) hardLinkOrCopy(file, path.join(links, `${name}.exe`));
-		else fs.symlinkSync(file, path.join(links, name));
+		if (win32) hardLinkOrCopy(file, links.join(`${name}.exe`));
+		else fs.symlinkSync(file, links.join(name));
 	};
 	const thisBun = fs.realpathSync(process.execPath);
 	for (const name of BUN_NAMES) {
@@ -147,7 +169,7 @@ function productionChildPath(searchPath: string): string {
 		if (win32) toolDirs.add(path.dirname(file));
 		else link(tool, file);
 	}
-	return [links, ...toolDirs, searchPath].filter(Boolean).join(path.delimiter);
+	return [links?.path(), ...toolDirs, searchPath].filter(Boolean).join(path.delimiter);
 }
 
 /**
@@ -212,9 +234,8 @@ function askWrapper(wrapper: string, tool: string, searchPath: string): string |
 	if (args === undefined) return null;
 	const key = [wrapper, tool, searchPath].join("\0");
 	if (wrapperAnswers.has(key)) return wrapperAnswers.get(key) ?? null;
-	const pathName = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 	const child = Bun.spawnSync([wrapper, ...args], {
-		env: { ...process.env, [pathName]: searchPath },
+		env: { ...process.env, [searchPathName(process.env)]: searchPath },
 		stdout: "pipe",
 		stderr: "ignore",
 		timeout: ASK_TIMEOUT_MS,
@@ -228,53 +249,4 @@ function askWrapper(wrapper: string, tool: string, searchPath: string): string |
 	const answer = file !== "" && fs.existsSync(file) ? file : null;
 	wrapperAnswers.set(key, answer);
 	return answer;
-}
-
-/**
- * The directories made in a concurrent test, where Bun refuses every hook ("cannot be called inside
- * a concurrent test"): {@link removeConcurrentTestDirs} removes them when the test file ends.
- */
-const concurrentTestDirs = new Set<string>();
-
-function removeConcurrentTestDirs(): void {
-	for (const dir of concurrentTestDirs) removeSyncWithRetries(dir);
-	concurrentTestDirs.clear();
-}
-
-/**
- * A hook for the test file that imports this module: Bun registers an `afterAll` made while a test
- * file loads for that file, and runs it after the file's last test, before the file's own top-level
- * `afterAll` hooks (registered after its imports). So a child that a concurrent test starts must end
- * within its test. `bun test --parallel` (each package's `test` script) and `--isolate` load this
- * module again for every test file. A plain `bun test` of several files shares modules between
- * files, so there the hook belongs to the first file that imports this module, and a later file's
- * concurrent tests leave their directories. `--parallel --no-isolate` shares them within each
- * worker process, so there each worker removes its first importing file's directories.
- */
-try {
-	afterAll(removeConcurrentTestDirs);
-} catch (error) {
-	if (!isOutsideTestRunner(error)) throw error;
-}
-
-function isOutsideTestRunner(error: unknown): boolean {
-	return error instanceof Error && error.message.includes("outside of the test runner");
-}
-
-/**
- * Removes `dir` when the scope that calls this ends: the scope of the `afterAll` it registers. From
- * inside a test, that test, so the directory is gone at the next test; from a `describe` body, that
- * block; from a `beforeAll` hook, the hook itself. In a concurrent test the test file's hook removes
- * it ({@link concurrentTestDirs}). Outside the test runner (a fixture that imports this), where
- * `afterAll` refuses with "outside of the test runner", the process's `exit` event removes it.
- */
-function removeWhenScopeEnds(dir: string): void {
-	const remove = () => removeSyncWithRetries(dir);
-	try {
-		afterAll(remove);
-	} catch (error) {
-		if (error instanceof Error && error.message.includes("inside a concurrent test")) concurrentTestDirs.add(dir);
-		else if (isOutsideTestRunner(error)) process.on("exit", remove);
-		else throw error;
-	}
 }

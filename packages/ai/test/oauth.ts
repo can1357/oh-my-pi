@@ -6,7 +6,6 @@
  *
  * E2E tests are disabled by default. Set E2E=1 environment variable to enable.
  */
-import "./e2e-env";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { getOAuthApiKey } from "@oh-my-pi/pi-ai/oauth";
@@ -20,8 +19,7 @@ import { $flag, getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
 const E2E_ENABLED = $flag("E2E");
 
 /**
- * Get an API key from environment, but only if E2E tests are enabled. An E2E run also has the keys
- * of the developer's own dotenv files there (`./e2e-env.ts`).
+ * Get an API key from environment, but only if E2E tests are enabled.
  * Use this in skipIf conditions: `describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))(...)`
  */
 export function e2eApiKey(envVar: string): string | undefined {
