@@ -117,22 +117,6 @@ export function truncLine(line: Line, width: number, ellipsis = "…"): Line {
 	return out;
 }
 
-/** Spans of rows joined by newlines; agent colours dropped, equal styles merged. */
-export function linesToSpans(lines: readonly Line[]): TspSpan[] {
-	const spans: { t: string; s?: string }[] = [];
-	const push = (t: string, s: string | undefined): void => {
-		if (!t) return;
-		const last = spans.at(-1);
-		if (last && last.s === s) last.t += t;
-		else spans.push(s ? { s, t } : { t });
-	};
-	lines.forEach((line, index) => {
-		if (index > 0) push("\n", undefined);
-		for (const part of line) push(part.t, part.s);
-	});
-	return spans;
-}
-
 /** A text's lines as rows (a subprocess view's output). */
 function textLines(text: TspText): Line[] {
 	const spans: readonly TspSpan[] = typeof text === "string" ? [{ t: text }] : text;

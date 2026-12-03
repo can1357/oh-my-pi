@@ -2,7 +2,7 @@ import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
 import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
-import type { SelectOptionChoice } from "../select-options";
+import type { SelectOptionChoice, SelectResult } from "../select-options";
 import type { Observation } from "../tab-protocol";
 import type { TernSelector } from "./selectors";
 
@@ -130,8 +130,8 @@ export interface TernKitApi {
 	caretToEnd(sel: TernSelector): void;
 	/** Checked state of a checkbox, radio, or ARIA checkbox/radio/switch. */
 	checkState(sel: TernSelector): { checked: boolean };
-	/** Select `<select>` options by value, label, or zero-based index; returns the selected values. */
-	select(sel: TernSelector, values: SelectOptionChoice[]): string[];
+	/** Select `<select>` options by value, label, or zero-based index; returns the chosen option(s). */
+	select(sel: TernSelector, values: SelectOptionChoice[]): SelectResult;
 	/** Assign files to a file input, or drop them on any other element. */
 	setFiles(sel: TernSelector, files: TernFilePayload[]): void;
 	/** Whether the first match is a file input or a `<label>` whose control is one. */
@@ -944,9 +944,10 @@ const kit = {
 		}
 		fireInputChange(el);
 		// The handlers may have reset the choice or replaced the options.
-		return Array.from(el.options)
+		const chosen = Array.from(el.options)
 			.filter(option => option.selected)
-			.map(option => option.value);
+			.map(option => ({ value: option.value, label: option.label, index: option.index }));
+		return el.multiple ? chosen : (chosen[0] ?? null);
 	},
 	setFiles: (sel, files) => {
 		const el = requireFirst(sel);

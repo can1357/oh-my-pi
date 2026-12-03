@@ -8,6 +8,8 @@
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
+import type { ModelSpeed } from "../../config/service-tier";
+import type { ModelMentionModifier } from "../../session/model-mention-syntax";
 import type { AutocompleteItem } from "../autocomplete";
 
 /** Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub items alike. */
@@ -59,8 +61,18 @@ export interface MentionQuery {
 	readonly quoted?: boolean;
 	/** Preserved `:line` or `:start-end` suffix on a file mention. */
 	readonly fileLineSuffix?: string;
-	/** Typed `:effort` fragment on a model mention (`""` right after `:`, `"h"` for `:h`). */
-	readonly modelEffortSuffix?: string;
+	/** Typed `:<effort>`/`:<speed>` suffix on a model mention. */
+	readonly modelSuffix?: MentionModelSuffix;
+}
+
+/** The modifier suffix being typed on a model mention (`opus:high:f`). */
+export interface MentionModelSuffix {
+	/** Lowercased fragment after the last colon: `""` right after `:`, `"f"` for `:f`. */
+	readonly typed: string;
+	/** Complete effort or speed segment before it (`high`); completions skip its kind. */
+	readonly fixed?: ModelMentionModifier;
+	/** The whole model body as typed (`opus:high:f`), matched against literal ids that contain colons. */
+	readonly literal: string;
 }
 
 /** Interactive thinking-effort metadata attached to model mention items. */
@@ -75,6 +87,8 @@ export interface MentionModelEffort {
 	readonly selected: Effort | "auto";
 	/** Provider id shown as dim context beside the effort slider. */
 	readonly provider: string;
+	/** Tagged speed the row inserts; kept when the slider changes the effort. */
+	readonly speed?: ModelSpeed;
 }
 
 /** One candidate item emitted by a {@link MentionSource}. */
