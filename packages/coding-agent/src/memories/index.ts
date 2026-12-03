@@ -171,7 +171,7 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile">;
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -200,6 +200,41 @@ const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDevelope
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
+}
+
+// The session's branch records the snapshot its prompt was built from, so a resumed
+// process reuses it instead of rereading files another session may have changed.
+const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
+
+// The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
+interface PersistedMemoryToolDeveloperInstructionsSnapshot extends MemoryToolDeveloperInstructionsSnapshot {
+	root: string;
+}
+
+function isPersistedMemoryToolDeveloperInstructionsSnapshot(
+	value: unknown,
+): value is PersistedMemoryToolDeveloperInstructionsSnapshot {
+	if (typeof value !== "object" || value === null) return false;
+	const { root, summary, learned } = value as { root?: unknown; summary?: unknown; learned?: unknown };
+	return typeof root === "string" && typeof summary === "string" && typeof learned === "string";
+}
+
+/** The latest recorded snapshot on the branch for `root`; an empty record (after `clear`) yields undefined. */
+function readPersistedMemoryToolDeveloperInstructionsSnapshot(
+	session: MemoryInstructionSession,
+	root: string,
+): MemoryToolDeveloperInstructionsSnapshot | undefined {
+	const branch = session.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "custom" && entry.customType === MEMORY_SNAPSHOT_ENTRY_TYPE) {
+			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
+				return undefined;
+			}
+			return { summary: entry.data.summary, learned: entry.data.learned };
+		}
+	}
+	return undefined;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
@@ -266,7 +301,10 @@ function cacheMemoryToolDeveloperInstructions(
  * `/memory clear`.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
-	if (session) memoryToolDeveloperInstructionsBySession.delete(session);
+	if (!session) return;
+	memoryToolDeveloperInstructionsBySession.delete(session);
+	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
+	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
 }
 
 /**
@@ -295,6 +333,9 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
 	const learned = cachedLearned ?? baseline?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
+	if (snapshot && (cached?.snapshot?.summary !== snapshot.summary || cached?.snapshot?.learned !== snapshot.learned)) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	}
 	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
 }
 
@@ -322,7 +363,14 @@ export async function buildMemoryToolDeveloperInstructions(
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && cached.sessionFile === sessionFile) return cached.value;
 
-	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
+	if (!persisted && snapshot) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	}
+	// The startup refresh takes `learned` from this per-root baseline when the session has no cache yet,
+	// and the SDK's first build may be the only build that runs before it.
+	memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
 	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
 }
 
