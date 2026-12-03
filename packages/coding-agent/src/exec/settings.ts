@@ -216,7 +216,7 @@ export type BashPatternReadbackRule = BashApprovalPatternRule & { source: "sessi
 function withAuthorityRules(session: BashApprovalPatternRule[], settings: Settings): BashPatternReadbackRule[] {
 	const rules: BashPatternReadbackRule[] = session.map(rule => ({ ...rule, source: "session" }));
 	const operatorRules = cfgBashPatterns.get(settings.grantAuthority());
-	if (operatorRules === session) return rules;
+	if (JSON.stringify(operatorRules) === JSON.stringify(session)) return rules;
 	for (const rule of operatorRules) rules.push({ ...rule, source: "operator" });
 	return rules;
 }

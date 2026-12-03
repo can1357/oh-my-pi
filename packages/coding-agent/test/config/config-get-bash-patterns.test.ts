@@ -39,20 +39,22 @@ afterEach(async () => {
 	dir = undefined;
 });
 
-/** Writes the operator's config.yml and the repository's .omp/config.yml, then points settings at them. */
-async function setUpLayers(operatorPatterns: unknown[], projectPatterns: unknown[]): Promise<void> {
+/**
+ * Writes the operator's config.yml and, unless `projectPatterns` is undefined, the repository's
+ * .omp/config.yml, then points settings at them.
+ */
+async function setUpLayers(operatorPatterns: unknown[], projectPatterns: unknown[] | undefined): Promise<void> {
 	const root = dir!.path();
 	fs.mkdirSync(path.join(root, "repo"), { recursive: true });
 	setAgentDir(path.join(root, "agent"));
 	setProjectDir(path.join(root, "repo"));
-	await Bun.write(
-		path.join(root, "agent", "config.yml"),
-		YAML.stringify({ bash: { patterns: operatorPatterns } }),
-	);
-	await Bun.write(
-		path.join(root, "repo", ".omp", "config.yml"),
-		YAML.stringify({ bash: { patterns: projectPatterns } }),
-	);
+	await Bun.write(path.join(root, "agent", "config.yml"), YAML.stringify({ bash: { patterns: operatorPatterns } }));
+	if (projectPatterns !== undefined) {
+		await Bun.write(
+			path.join(root, "repo", ".omp", "config.yml"),
+			YAML.stringify({ bash: { patterns: projectPatterns } }),
+		);
+	}
 	resetSettingsForTest();
 }
 
@@ -165,6 +167,14 @@ describe("omp config get bash.patterns reports the rules the bash tool enforces"
 			{ ...OPERATOR_DENY, source: "operator" },
 		]);
 		expect(verdictFromReadback(readback)).toBe("exec");
+	});
+
+	it("single operator layer: each rule prints once, not once per authority", async () => {
+		await setUpLayers([OPERATOR_DENY], undefined);
+		const readback = await configGetValue();
+		expect(await bashToolDecision()).toEqual(DENIED);
+		expect(readback).toEqual([{ ...OPERATOR_DENY, source: "session" }]);
+		expect(verdictFromReadback(readback)).toBe("deny");
 	});
 
 	it("config get, config list and cfg://bash/patterns return the same shape", async () => {
