@@ -328,7 +328,11 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { write: "prompt" },
+		"tools.intentTracing": true,
+	});
 	const runner = new ExtensionRunner(
 		[],
 		new ExtensionRuntime(),
@@ -342,11 +346,11 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 	await createSession([tool], {
 		bridge,
 		extensionRunner: runner,
-		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
 		loopSteeringSignal: new AbortController().signal,
 		toolContextSettings: settings,
 		responses: [
-			toolCallResponse("peer-write", "write", { path: "agent://peer", content: "hello" }),
+			toolCallResponse("peer-write", "write", { path: "agent://peer", content: "hello", i: "Ask peer for help" }),
 			{ content: ["done"] },
 		],
 	});
@@ -361,7 +365,7 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]).toMatchObject({
 		toolCallId: "peer-write",
-		title: "agent://peer",
+		title: "Ask peer for help",
 		kind: "edit",
 		rawInput: { path: "agent://peer", content: "hello" },
 	});
@@ -555,7 +559,11 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { write: "prompt" },
+		"tools.intentTracing": true,
+	});
 	const runner = new ExtensionRunner(
 		[],
 		new ExtensionRuntime(),
@@ -576,6 +584,7 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	const bash = {
 		...makeFakeTool("bash"),
 		async execute(id: string, _args: unknown, signal?: AbortSignal, _update?: unknown, context?: AgentToolContext) {
+			expect(context?.toolCall?.intent).toBe("Run tests");
 			const { result } = await dispatchToolCommand(
 				commands,
 				"write",
@@ -591,9 +600,9 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	await createSession([bash], {
 		bridge,
 		extensionRunner: runner,
-		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
 		loopSteeringSignal: new AbortController().signal,
-		responses: [toolCallResponse("outer", "bash", { command: "write" }), { content: ["done"] }],
+		responses: [toolCallResponse("outer", "bash", { command: "write", i: "Run tests" }), { content: ["done"] }],
 	});
 	await session!.setActiveToolsByName(["bash"]);
 	await session!.prompt("Run a mounted write");

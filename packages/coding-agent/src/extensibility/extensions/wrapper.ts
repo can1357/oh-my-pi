@@ -567,15 +567,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
 							: [];
 						const call = context?.toolCall;
-						const published =
-							call?.toolCalls[call.index]?.id === toolCallId &&
-							!isInternalAgentMessageTool(this.tool.name, params);
+						const isLoopCall = call?.toolCalls[call.index]?.id === toolCallId;
+						const published = isLoopCall && !isInternalAgentMessageTool(this.tool.name, params);
 						const fallback = published
 							? undefined
 							: buildToolCallStartUpdate({
 									toolCallId,
 									toolName: this.tool.name,
 									args: effectiveParams,
+									intent: isLoopCall ? call?.intent : undefined,
 									cwd: this.runner.cwd,
 								});
 						const fallbackMetadata =
