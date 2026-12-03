@@ -16,7 +16,7 @@ import { ensureGrammar, missingGrammarsNote, rerunWithGrammars } from "../utils/
 import { capParseErrors, formatCodeFrameLine, formatParseErrors, toPathList } from "../utils/render-utils";
 import { singleLine } from "../utils/text-width";
 import type { ToolSession } from ".";
-import { resolveToolTier } from "./approval";
+import { resolveToolTier } from "../permissions";
 import type { AstGrepToolDetails } from "./details/ast-grep";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { formatResultPath, resultSnapshotPath } from "./file-recorder";

@@ -16,12 +16,13 @@ use crate::{
 	engine::{PolicyEngineCache, evaluate_engine},
 	grants::{GrantStore, GrantStoreError},
 	nudges::NudgeStore,
+	paths::path_within,
 	shell::is_tool_command_line,
 	types::{
 		BashSegmentStatus, CoveringFolder, GrantScope, PermissionAction, PermissionDecision,
-		PermissionExplainResult, PermissionGrantSpec, PermissionJudgeVerdict, PermissionRequest,
-		PermissionTarget, PermissionTier, PolicyConfigSnapshot, PolicyScope, RestrictionPath,
-		ToolApprovalHint,
+		PermissionExplainResult, PermissionGrantSpec, PermissionJudgeVerdict, PermissionPromptSpec,
+		PermissionRequest, PermissionTarget, PermissionTier, PolicyConfigSnapshot, PolicyScope,
+		RestrictionPath, ToolApprovalHint,
 	},
 };
 
@@ -194,6 +195,19 @@ impl PermissionRuntime {
 			"builtin.project_plugin_policy_error",
 			effective_tier,
 		);
+
+		// When `private_approval` masks `restriction_paths` from untrusted
+		// project Rego, host-owned built-in `tools.restrictedFolders` from
+		// project config still matches the real execution paths so a masked value
+		// in content cannot bypass a folder prompt.
+		if request.private_approval {
+			project_decision = tighten_private_project_restricted_folder(
+				project_decision,
+				snapshot,
+				&request.restriction_paths,
+				effective_tier,
+			);
+		}
 
 		let op_for_trace = collect_trace.then(|| operator_decision.clone());
 		let proj_for_trace = collect_trace.then(|| project_decision.clone()).flatten();
@@ -494,6 +508,7 @@ impl PermissionRuntime {
 		static EMPTY_CAPS: std::sync::LazyLock<
 			std::collections::BTreeMap<String, crate::engine::EffectiveCapabilityPolicy>,
 		> = std::sync::LazyLock::new(std::collections::BTreeMap::new);
+		static EMPTY_ARGS: std::sync::LazyLock<JsonValue> = std::sync::LazyLock::new(|| json!({}));
 		let op_input = RegoInput {
 			session_id: &request.session_id,
 			channel: &request.channel,
@@ -529,7 +544,29 @@ impl PermissionRuntime {
 		let operator_input = RegoValue::from_json_str(&op_json).map_err(|e| e.to_string())?;
 
 		let project_ctx = need_project_input.then(|| {
-			let base = op_input;
+			let mut base = op_input;
+			if request.private_approval {
+				let proj_args = request.project_args.as_ref().unwrap_or(&EMPTY_ARGS);
+				base.args = proj_args;
+				if is_bash {
+					let proj_cmd = request
+						.project_command
+						.as_deref()
+						.or_else(|| {
+							proj_args
+								.as_object()
+								.and_then(|o| o.get("command"))
+								.and_then(JsonValue::as_str)
+						})
+						.unwrap_or("");
+					base.subject.command = Some(proj_cmd);
+				}
+				base.targets = &[];
+				base.restriction_paths = &[];
+				base.covering_folder = None;
+				base.target_label = None;
+				base.target_always_label = None;
+			}
 			let dynamic_proj = (!request.permitted_capabilities.is_empty()).then(|| {
 				bundle.project_capability_groups.expand_capability_policies(
 					&snapshot.config.capabilities,
@@ -569,6 +606,70 @@ fn tighten_plugin_discovery_error(
 		Some(dec) => tighten_with_fail_closed(dec, fail),
 		None => fail,
 	})
+}
+
+/// Match project-only `tools.restrictedFolders` entries against the real
+/// execution `restriction_paths` when `private_approval` hides those paths from
+/// untrusted project Rego. Preserves higher-priority project decisions (hard
+/// denies, compile/discovery errors, or Band > 800 rules).
+fn tighten_private_project_restricted_folder(
+	existing: Option<PermissionDecision>,
+	snapshot: &PolicyConfigSnapshot,
+	restriction_paths: &[RestrictionPath],
+	tier: PermissionTier,
+) -> Option<PermissionDecision> {
+	if restriction_paths.is_empty() || snapshot.config.restricted_folders.is_empty() {
+		return existing;
+	}
+	let matched = snapshot.config.restricted_folders.iter().find(|folder| {
+		!snapshot.authority.restricted_folders.contains(folder)
+			&& restriction_paths.iter().any(|entry| {
+				path_within(&folder.key, &entry.path)
+					|| (entry.recursive && path_within(&entry.path, &folder.key))
+			})
+	});
+	let Some(folder) = matched else {
+		return existing;
+	};
+	let mut restriction = PermissionDecision {
+		action:         PermissionAction::Prompt,
+		source:         Some("restriction".to_owned()),
+		rule_id:        Some("builtin.restricted_folder".to_owned()),
+		issuer:         Some(PolicyScope::Project),
+		tier:           Some(tier),
+		priority:       Some(800),
+		r#override:     Some(true),
+		policy_key:     None,
+		reason:         Some(format!("Restricted folder: {}", folder.label)),
+		directions:     None,
+		suggested_tool: None,
+		nudge_key:      None,
+		prompt:         Some(PermissionPromptSpec {
+			cacheable: false,
+			options: Vec::new(),
+			..PermissionPromptSpec::default()
+		}),
+		judge_checks:   None,
+		prints:         None,
+	};
+	match existing {
+		Some(dec)
+			if dec.action == PermissionAction::Deny
+				|| dec.source.as_deref() == Some("error")
+				|| dec.priority.unwrap_or(0) > 800 =>
+		{
+			Some(dec)
+		},
+		Some(dec) => {
+			if let Some(existing_tier) = dec.tier {
+				restriction.tier = Some(existing_tier.min(tier));
+			}
+			restriction.prints = dec.prints;
+			restriction.judge_checks = dec.judge_checks;
+			Some(restriction)
+		},
+		None => Some(restriction),
+	}
 }
 
 fn fail_closed_result(

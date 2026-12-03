@@ -156,6 +156,7 @@ import {
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
 import {
+	discoverSessionExtensionEntries,
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
 	loadSessionExtensions,
@@ -199,6 +200,7 @@ import {
 } from "./mcp";
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
+import { permissionService } from "./permissions";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
@@ -889,7 +891,7 @@ export interface CreateAgentSessionOptions {
 	 *
 	 * @internal
 	 */
-	deferredExtensionPaths?: readonly string[];
+	deferredExtensionPaths?: readonly (string | { path: string; scope?: "user" | "project" })[];
 	/**
 	 * Pre-discovered extension source paths. When provided, the filesystem-scan
 	 * inside `discoverExtensionPaths()` is skipped — the session still calls
@@ -898,7 +900,7 @@ export interface CreateAgentSessionOptions {
 	 *
 	 * Compatibility pass-through for callers that do not have prepared factories.
 	 */
-	preloadedExtensionPaths?: string[];
+	preloadedExtensionPaths?: readonly (string | { path: string; scope?: "user" | "project" })[];
 	/**
 	 * Session-independent imported extension factories. Child sessions, including
 	 * restricted children, rebind these to their own ExtensionAPI without
@@ -2058,6 +2060,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	registerSshCleanup();
 	registerEvalCleanup();
+	await permissionService.loadPluginPoliciesWithStatus(cwd);
 
 	const settings = await (options.settings ??
 		options.settingsManager ??
@@ -2088,6 +2091,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mode: options.disableExtensionDiscovery ? "explicit-only" : "merge",
 			configured: cfgExtensions.get(settings),
 			configuredLevel: settings.extensionsSourceLevel(),
+			operatorConfigured: cfgExtensions.get(settings.grantAuthority()),
 		}));
 	const extensionRoots = buildSessionExtensionRoots();
 	setInvocationConfiguredExtensions(extensionRoots.configured, extensionRoots.configuredLevel);
@@ -3391,7 +3395,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
 		//      Extension instances. Shallow-clone `extensions` so the inline
 		//      push below cannot mutate the caller's array. `runtime` is shared
-		//      so flag values set pre-creation flow into the live session.
+		//      so flag values set pre-creation flow into the live session. Each
+		//      runner publishes its own inline policy registrations, so sessions
+		//      sharing these instances never unregister each other's policies.
 		//   2. `preloadedPreparedExtensions` (subagent): caller imported modules;
 		//      re-bind their factories to THIS session's ExtensionAPI without
 		//      evaluating the same module graph again.
@@ -3401,6 +3407,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// `disableExtensionDiscovery` is honored implicitly: a caller that set
 		// the flag and pre-resolved the result already reflects that choice.
 		let extensionPaths: string[];
+		let extensionEntries: Array<{ path: string; scope?: "user" | "project" }>;
 		let extensionsResult: LoadExtensionsResult;
 		if (!restrictToolNames && options.preloadedExtensions) {
 			extensionsResult = {
@@ -3410,7 +3417,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			};
 			// Capture paths for downstream forwarding; filter inline-factory
 			// entries (`<inline-N>`) — those are per-session, not source paths.
-			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
+			extensionEntries = extensionsResult.extensions
+				.filter(ext => isFilesystemSourcePath(ext.resolvedPath))
+				.map(ext => (ext.scope ? { path: ext.resolvedPath, scope: ext.scope } : { path: ext.resolvedPath }));
+			extensionPaths = extensionEntries.map(entry => entry.path);
 		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
 			// extension inputs, or parent-bound instances. Their tools are admitted only
@@ -3418,9 +3428,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
 			// As above, `<inline-N>` source ids are not source paths: a child falling back to
 			// this list would try to import them as modules.
-			extensionPaths = preparedExtensions
+			extensionEntries = preparedExtensions
 				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
-				.map(prepared => prepared.path);
+				.map(prepared =>
+					prepared.scope ? { path: prepared.path, scope: prepared.scope } : { path: prepared.path },
+				);
+			extensionPaths = extensionEntries.map(entry => entry.path);
 			extensionsResult = await logger.time(
 				"bindPreparedExtensions",
 				bindPreparedExtensions,
@@ -3432,16 +3445,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
-			extensionPaths = options.preloadedExtensionPaths;
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionEntries = options.preloadedExtensionPaths.map(entry =>
+				typeof entry === "string" ? { path: entry } : entry,
+			);
+			extensionPaths = extensionEntries.map(entry => entry.path);
+			extensionsResult = await logger.time(
+				"loadExtensions",
+				loadExtensions,
+				[...options.preloadedExtensionPaths],
+				cwd,
+				eventBus,
+			);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
 		} else {
-			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
-				discoverSessionExtensionPaths(options, cwd, settings),
+			const discoveredEntries = await logger.time("discoverSessionExtensionEntries", () =>
+				discoverSessionExtensionEntries(options, cwd, settings),
 			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+			extensionEntries = discoveredEntries;
+			extensionPaths = discoveredEntries.map(entry => entry.path);
+			extensionsResult = await logger.time("loadExtensions", loadExtensions, discoveredEntries, cwd, eventBus);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
@@ -3449,7 +3473,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Forward the source-path list (NOT the loaded instances) so subagents
 		// rebuild their own session-scoped extensions.
 		toolSession.extensionPaths = extensionPaths;
-
+		toolSession.extensionEntries = extensionEntries;
 		// Inline source ids must remain stable when caller factories are rebound in
 		// child sessions. Start after any prepared inline sources so SDK-provided
 		// factories (autoresearch/custom tools) keep the same ids as the parent.
@@ -3471,13 +3495,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				const loaded = await loadExtensionFromFactory(
+					factory,
+					cwd,
+					eventBus,
+					extensionsResult.runtime,
+					sourceId,
+					"user",
+				);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
 					extensionsResult.preparedExtensions.push({
 						path: sourceId,
 						resolvedPath: sourceId,
+						scope: "user",
 						factory,
 						error: null,
 					});
@@ -4215,6 +4247,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 			createAnnotationsAPI,
 		);
+		startupCleanup.defer(() => extensionRunner.disposeInlinePolicies());
+		toolSession.getJudge = (purpose, s) => extensionRunner.getJudge(purpose, s);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
@@ -6262,7 +6296,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const attemptedExtensionPaths = new Set(
 				[
 					...forwardableExtensionPaths,
-					...deferredExtensionPaths,
+					...deferredExtensionPaths.map(entry => (typeof entry === "string" ? entry : entry.path)),
 					...extensionsResult.errors.map(failure => failure.path),
 				].map(extensionPath => resolvePath(extensionPath, cwd)),
 			);
@@ -6332,6 +6366,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (generation) toolSession.customToolPaths = generation.paths;
 			};
 			const reconcileProjectScope = async (): Promise<void> => {
+				// Re-confine live project policies first: tightening-only, so the gap until suspension is fail-safe.
+				extensionRunner.reconcileInlinePolicyWorkspace();
 				// Startup-deferred sources join first so a cwd change suspends them like the rest.
 				await session.loadDeferredExtensions();
 				const cwdNow = sessionManager.getCwd();
@@ -6345,17 +6381,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					for (const configured of roots.configured) seenConfiguredExtensions.add(configured);
 					resetCapabilities();
 					const startupScopeKey = path.resolve(cwd);
-					const [scopeGoverned, startupGoverned, enabledPaths] = await Promise.all([
+					const [scopeGoverned, startupGoverned, enabledEntries] = await Promise.all([
 						discoverGovernedExtensions(roots, cwdNow),
 						governedExtensionsByScope.has(startupScopeKey) || startupScopeKey === scopeKey
 							? undefined
 							: discoverGovernedExtensions(roots, cwd),
-						discoverSessionExtensionPaths({ extensionRoots: () => roots }, cwdNow, settings),
+						discoverSessionExtensionEntries({ extensionRoots: () => roots }, cwdNow, settings),
 					]);
 					governedExtensionsByScope.set(scopeKey, scopeGoverned);
 					if (startupGoverned) governedExtensionsByScope.set(startupScopeKey, startupGoverned);
 					governed = new Set([...governedExtensionsByScope.values()].flatMap(scope => [...scope]));
-					enabled = new Set(enabledPaths.map(extensionPath => resolvePath(extensionPath, cwdNow)));
+					const enabledScopeByResolved = new Map<string, "user" | "project">();
+					for (const entry of enabledEntries) {
+						const resolved = resolvePath(entry.path, cwdNow);
+						if (entry.scope && !enabledScopeByResolved.has(resolved)) {
+							enabledScopeByResolved.set(resolved, entry.scope);
+						}
+					}
+					enabled = new Set(enabledEntries.map(entry => resolvePath(entry.path, cwdNow)));
+					extensionRunner.reconcileExtensionScopes(enabledScopeByResolved);
+					for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
+						const nextScope = enabledScopeByResolved.get(resolvedPath);
+						if (nextScope && prepared.scope !== nextScope) {
+							forwardablePreparedExtensions.set(resolvedPath, { ...prepared, scope: nextScope });
+						}
+					}
 					const loadedPaths = new Set(
 						extensionRunner.getLoadedExtensions().map(extension => extension.resolvedPath),
 					);
@@ -6365,7 +6415,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (unloaded.length > 0) {
 						for (const extensionPath of unloaded) attemptedExtensionPaths.add(extensionPath);
 						const runtime = extensionsResult.runtime;
-						const loaded = await loadExtensions(unloaded, cwdNow, eventBus, runtime);
+						const unloadedEntries = unloaded.map(extensionPath => {
+							const scope = enabledScopeByResolved.get(extensionPath);
+							return scope ? { path: extensionPath, scope } : { path: extensionPath };
+						});
+						const loaded = await loadExtensions(unloadedEntries, cwdNow, eventBus, runtime);
 						for (const { path: extensionPath, error } of loaded.errors) {
 							logger.error("Failed to load extension", { path: extensionPath, error });
 						}
@@ -6407,7 +6461,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (generation) added.push(generation);
 				}
 				if (session.isDisposed) return;
-				// Join before suspending so a tool both scopes define swaps implementations in
 				// place and keeps its selection instead of being dropped and re-added.
 				await extensionRunner.addExtensions(added);
 				const activeGeneration = customToolGenerations.get(scopeKey)?.extension;

@@ -644,7 +644,7 @@ export interface ExecutorOptions {
 	 * extension FS scan in the subagent; the subagent then re-binds each
 	 * extension against its own `ExtensionAPI` (cwd, eventBus, runtime).
 	 */
-	preloadedExtensionPaths?: string[];
+	preloadedExtensionPaths?: readonly (string | { path: string; scope?: "user" | "project" })[];
 	/** Parent-imported extension factories rebound to the child runtime. */
 	preloadedPreparedExtensions?: readonly PreparedExtension[];
 	/**

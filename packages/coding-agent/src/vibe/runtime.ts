@@ -1359,7 +1359,7 @@ export class VibeSessionRegistry {
 			workspaceTree: session.workspaceTree,
 			promptTemplates: session.promptTemplates,
 			rules: session.rules,
-			preloadedExtensionPaths: session.extensionPaths,
+			preloadedExtensionPaths: session.extensionEntries ?? session.extensionPaths,
 			preloadedPreparedExtensions: session.preparedExtensions,
 			preloadedCustomToolPaths: session.customToolPaths,
 			localProtocolOptions,

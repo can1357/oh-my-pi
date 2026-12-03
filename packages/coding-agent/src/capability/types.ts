@@ -23,6 +23,8 @@ export interface EffectiveExtensionRoots {
 	mode: ExtensionRootMode;
 	configured: readonly string[];
 	configuredLevel: "user" | "project";
+	/** Operator authority's `extensions:` lane (never reconstructed from child settings when inherited). */
+	operatorConfigured?: readonly string[];
 }
 
 /**

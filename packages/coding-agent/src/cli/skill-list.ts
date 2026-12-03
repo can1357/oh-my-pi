@@ -54,6 +54,7 @@ export async function runSkillsCommand(
 			mode: "merge",
 			configured: cfgExtensions.get(settings),
 			configuredLevel: settings.extensionsSourceLevel(),
+			operatorConfigured: cfgExtensions.get(settings.grantAuthority()),
 		};
 	}
 	if (skillsSettings.customDirectories?.length) {

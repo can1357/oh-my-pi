@@ -1776,6 +1776,7 @@ export class AcpAgent implements Agent {
 					mode: "merge",
 					configured: cfgExtensions.get(sm),
 					configuredLevel: sm.extensionsSourceLevel(),
+					operatorConfigured: cfgExtensions.get(sm.grantAuthority()),
 				});
 				return { extensions: extensions as unknown as Array<{ [key: string]: unknown }> };
 			}

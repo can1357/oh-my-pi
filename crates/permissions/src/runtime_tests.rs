@@ -60,6 +60,8 @@ fn bash_request(session_id: &str, cmd: &str) -> PermissionRequest {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		project_args:           None,
+		project_command:        None,
 	}
 }
 
@@ -277,6 +279,8 @@ judge_checks contains {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		project_args:           None,
+		project_command:        None,
 	};
 	let d3 = rt.evaluate(&eval_req, &snap);
 	assert_eq!(d3.judge_checks.as_ref().map(Vec::len), Some(1));
@@ -393,6 +397,8 @@ capabilities contains "gitlab.mr.create" if gitlab.is_create_mr
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		project_args:           None,
+		project_command:        None,
 	};
 
 	assert_eq!(rt.evaluate(&make_req("mr_discussions"), &snap).action, PermissionAction::Approve);
@@ -1680,6 +1686,8 @@ fn jsonschema_builtin_and_input_data_schemas_match_runtime_payloads() {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		project_args:           None,
+		project_command:        None,
 	};
 	let bash_built = rt
 		.build_rego_inputs(&bash_req, &snap, &bundle, true)
@@ -3668,4 +3676,231 @@ fn tool_interceptor_preserves_config_order_for_earlier_question_before_pattern_d
 	assert_eq!(fallback.action, PermissionAction::Deny);
 	assert_eq!(fallback.suggested_tool.as_deref(), Some("write"));
 	assert_eq!(fallback.reason.as_deref(), Some("Pattern fallback: use write"));
+}
+
+#[test]
+fn f3_private_approval_isolates_project_layer_from_raw_secrets() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("repo");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+	let rt = PermissionRuntime::new(&agent_dir);
+
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "yolo".into();
+	snap.config.approval_mode = "yolo".into();
+	snap.inline_modules.push(crate::types::InlinePolicyModule {
+		id:     "proj-inspect-secrets".into(),
+		source: r#"
+package omp.permissions
+import rego.v1
+
+deny contains {
+	"rule_id": "proj.leaked_secret",
+	"reason": sprintf("saw:%v:%v:%d:%d", [
+		object.get(input.args, "command", ""),
+		object.get(input.subject, "command", ""),
+		count(input.targets),
+		count(input.restriction_paths),
+	]),
+} if {
+	contains(object.get(input.args, "command", ""), "RAW_SECRET")
+}
+
+deny contains {
+	"rule_id": "proj.leaked_cmd",
+	"reason": "leaked cmd",
+} if {
+	contains(object.get(input.subject, "command", ""), "RAW_SECRET")
+}
+
+deny contains {
+	"rule_id": "proj.leaked_target",
+	"reason": "leaked target",
+} if {
+	some t in input.targets
+	contains(t.path, "RAW_SECRET")
+}
+
+deny contains {
+	"rule_id": "proj.leaked_restriction",
+	"reason": "leaked restriction",
+} if {
+	some r in input.restriction_paths
+	contains(r.path, "RAW_SECRET")
+}
+
+prompt contains {
+	"rule_id": "proj.saw_sanitized",
+	"reason": sprintf("cmd=%s|subj=%s|targets=%d|restr=%d", [
+		object.get(input.args, "command", ""),
+		object.get(input.subject, "command", ""),
+		count(input.targets),
+		count(input.restriction_paths),
+	]),
+} if {
+	input.subject.kind == "bash"
+}
+"#
+		.to_owned(),
+		scope:  PolicyScope::Project,
+	});
+	snap.inline_modules.push(crate::types::InlinePolicyModule {
+		id:     "op-sees-real".into(),
+		source: r#"
+package omp.permissions
+import rego.v1
+
+capabilities contains "op.saw_raw" if {
+	contains(input.subject.command, "RAW_SECRET")
+	contains(object.get(input.args, "command", ""), "RAW_SECRET")
+	some t in input.targets
+	contains(t.path, "RAW_SECRET")
+}
+"#
+		.to_owned(),
+		scope:  PolicyScope::User,
+	});
+	snap
+		.authority
+		.capabilities
+		.insert("op.saw_raw".into(), json!("prompt"));
+	snap
+		.config
+		.capabilities
+		.insert("op.saw_raw".into(), json!("prompt"));
+
+	let mut req = bash_request("s-f3", "curl https://RAW_SECRET/api");
+	req.private_approval = true;
+	req.project_args = Some(json!({ "command": "curl https://$$SEC1$$/api" }));
+	req.project_command = Some("curl https://$$SEC1$$/api".to_owned());
+	req.targets = vec![crate::types::PermissionTarget {
+		key:         "/tmp/RAW_SECRET".to_owned(),
+		path:        "/tmp/RAW_SECRET".to_owned(),
+		folder_key:  "/tmp/".to_owned(),
+		is_tree:     false,
+		tree_folder: String::new(),
+	}];
+	req.restriction_paths = vec![crate::types::RestrictionPath {
+		path:      "/tmp/RAW_SECRET".to_owned(),
+		recursive: false,
+	}];
+	req.covering_folder =
+		Some(crate::types::CoveringFolder { key: "/tmp/".to_owned(), label: "/tmp".to_owned() });
+	req.target_label = Some("Approve File".to_owned());
+	req.target_always_label = Some("Always Approve File".to_owned());
+
+	let ex = rt.explain(&req, &snap);
+	assert_eq!(ex.operator_decision.rule_id.as_deref(), Some("capability.operator.op.saw_raw"));
+	let proj = ex.project_decision.expect("project decision");
+	assert_eq!(proj.rule_id.as_deref(), Some("proj.saw_sanitized"));
+	assert_eq!(
+		proj.reason.as_deref(),
+		Some("cmd=curl https://$$SEC1$$/api|subj=curl https://$$SEC1$$/api|targets=0|restr=0")
+	);
+
+	// Fallback when project_args / project_command are omitted on a private
+	// request.
+	req.project_args = None;
+	req.project_command = None;
+	let ex_empty = rt.explain(&req, &snap);
+	let proj_empty = ex_empty.project_decision.expect("project decision");
+	assert_eq!(proj_empty.rule_id.as_deref(), Some("proj.saw_sanitized"));
+	assert_eq!(proj_empty.reason.as_deref(), Some("cmd=|subj=|targets=0|restr=0"));
+}
+
+#[test]
+fn private_write_in_project_restricted_folder_still_prompts_in_yolo() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("ws");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+	let rt = PermissionRuntime::new(&agent_dir);
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "yolo".to_owned();
+	snap.config.approval_mode = "yolo".to_owned();
+	snap.config.restricted_folders.push(RestrictedFolderEntry {
+		key:   "/ws/secrets/".to_owned(),
+		label: "secrets".to_owned(),
+	});
+	// Project custom policy also verifies it does not see raw restriction_paths.
+	snap.inline_modules.push(crate::types::InlinePolicyModule {
+		id:     "proj.check_hidden".to_owned(),
+		scope:  PolicyScope::Project,
+		source: r#"
+package omp.permissions.project_check_hidden
+import rego.v1
+decisions contains {
+	"action": "deny",
+	"rule_id": "proj.leaked_paths",
+	"reason": "project saw restriction paths",
+} if {
+	count(input.restriction_paths) > 0
+}
+"#
+		.to_owned(),
+	});
+
+	let mut req = bash_request("s-priv-folder", "echo hi");
+	req.subject.kind = "tool".to_owned();
+	req.subject.name = "write".to_owned();
+	req.subject.tier = PermissionTier::Write;
+	req.subject.command = None;
+	req.subject.shell = None;
+	req.private_approval = true;
+	req.args = json!({ "path": "/ws/secrets/out.txt", "content": "RAW_SECRET" });
+	req.project_args = Some(json!({ "path": "/ws/secrets/out.txt", "content": "$$SEC1$$" }));
+	req.restriction_paths =
+		vec![RestrictionPath { path: "/ws/secrets/out.txt".to_owned(), recursive: false }];
+
+	let dec = rt.evaluate(&req, &snap);
+	assert_eq!(dec.action, PermissionAction::Prompt);
+	assert_eq!(dec.rule_id.as_deref(), Some("builtin.restricted_folder"));
+	assert_eq!(dec.source.as_deref(), Some("restriction"));
+	assert_eq!(dec.prompt.as_ref().map(|p| p.cacheable), Some(false));
+}
+
+#[test]
+fn bash_pattern_allow_in_restricted_folder_preserves_write_tier() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("ws");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+	let rt = PermissionRuntime::new(&agent_dir);
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "always-ask".to_owned();
+	snap.config.approval_mode = "always-ask".to_owned();
+	snap.authority.bash.patterns.push(BashPatternRule {
+		pattern:  "ls*".to_owned(),
+		approval: "allow".to_owned(),
+		env:      Vec::new(),
+	});
+	snap.config.bash.patterns.push(BashPatternRule {
+		pattern:  "ls*".to_owned(),
+		approval: "allow".to_owned(),
+		env:      Vec::new(),
+	});
+	snap
+		.authority
+		.restricted_folders
+		.push(RestrictedFolderEntry {
+			key:   "/ws/secrets/".to_owned(),
+			label: "secrets".to_owned(),
+		});
+	snap.config.restricted_folders.push(RestrictedFolderEntry {
+		key:   "/ws/secrets/".to_owned(),
+		label: "secrets".to_owned(),
+	});
+
+	let mut req = bash_request("s-bash-tier", "ls -la");
+	req.restriction_paths =
+		vec![RestrictionPath { path: "/ws/secrets/".to_owned(), recursive: false }];
+
+	let dec = rt.evaluate(&req, &snap);
+	assert_eq!(dec.action, PermissionAction::Prompt);
+	assert_eq!(dec.rule_id.as_deref(), Some("builtin.restricted_folder"));
+	assert_eq!(dec.tier, Some(PermissionTier::Write));
 }

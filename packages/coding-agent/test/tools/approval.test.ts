@@ -1,28 +1,31 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
-import { type ApprovalMode, formatApprovalPrompt, truncateForPrompt } from "../../src/permissions";
-import {
-	canToolAllowAvoidPrompt,
-	denyError,
-	requestApproval,
-	requiresApproval,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
+import {
+	type ApprovalMode,
+	buildToolApprovalPromptText,
+	buildToolPermissionRequest,
+	formatApprovalPrompt,
+	type PermissionDecision,
+	PermissionDeniedError,
+	permissionService,
+	requestPermissionPrompt,
+	truncateForPrompt,
+} from "../../src/permissions";
 import { EditTool } from "../../src/edit";
 import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../../src/mcp/types";
 import type { ToolSession } from "../../src/tools";
 
-type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
+type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails"> & { readonly legacyName?: string };
 type Policy = "allow" | "prompt" | "deny";
 type Overrides = Record<string, unknown>;
 type ApprovalPrompt = { full: string; compact: string };
+
+const bashSettingsMap = new WeakMap<object, { settings: Settings; overrides: Overrides }>();
 
 function tool(
 	name: string,
@@ -32,18 +35,19 @@ function tool(
 	return { name, approval, formatApprovalDetails };
 }
 
-function bashToolFor(settings: Settings, resolvedShell = "/bin/bash"): BashTool {
+function bashToolFor(settings: Settings, resolvedShell = "/bin/bash", overrides: Overrides = {}): BashTool {
 	spyOn(settings, "getShellConfig").mockReturnValue({
 		shell: resolvedShell,
 		args: ["-c"],
 		env: {},
 		prefix: undefined,
 	});
-	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	const instance = new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	bashSettingsMap.set(instance, { settings, overrides });
+	return instance;
 }
-
 function createBashTool(settingsOverrides: Overrides = {}, resolvedShell?: string): BashTool {
-	return bashToolFor(Settings.isolated(settingsOverrides), resolvedShell);
+	return bashToolFor(Settings.isolated(settingsOverrides), resolvedShell, settingsOverrides);
 }
 
 function dynamicApproval(bash: BashTool) {
@@ -93,13 +97,75 @@ function recordingUi() {
 	return { ui, prompts };
 }
 
+function resolveApproval(subject: ApprovalTool, args: unknown, mode: ApprovalMode, userPolicies: Overrides = {}) {
+	const bashEntry = bashSettingsMap.get(subject);
+	const settings = Settings.isolated({
+		...bashEntry?.overrides,
+		"tools.approvalMode": mode,
+		"tools.approval": userPolicies,
+	});
+	if (bashEntry) {
+		const shellCfg = bashEntry.settings.getShellConfig();
+		spyOn(settings, "getShellConfig").mockReturnValue(shellCfg);
+	}
+	const isBash = subject instanceof BashTool;
+	const req = buildToolPermissionRequest({
+		sessionId: "__approval_test__",
+		tool: subject,
+		args,
+		cwd: process.cwd(),
+		hasUI: true,
+		kind: isBash ? "bash" : "tool",
+		...(isBash && bashEntry ? { shell: bashEntry.settings.getShellConfig().shell } : {}),
+	});
+	const decision = permissionService.evaluateSync(req, { settings, cwd: process.cwd() });
+	return {
+		policy: (decision.action === "approve" ? "allow" : decision.action) as Policy,
+		tier: decision.tier,
+		source: decision.source,
+		override: decision.override ?? false,
+		policyKey: decision.policy_key,
+		reason: decision.reason,
+		decision,
+	};
+}
+
+function requiresApproval(
+	subject: ApprovalTool,
+	args: unknown,
+	mode: ApprovalMode,
+	userPolicies: Overrides = {},
+): { required: boolean } {
+	const resolved = resolveApproval(subject, args, mode, userPolicies);
+	if (resolved.policy === "deny") {
+		throw new PermissionDeniedError(resolved.decision, subject.name);
+	}
+	return { required: resolved.policy === "prompt" };
+}
+
+function denyError(resolved: { decision: PermissionDecision }, toolName: string): PermissionDeniedError {
+	return new PermissionDeniedError(resolved.decision, toolName);
+}
+
+async function requestApproval(
+	ui: {
+		select: (...args: never[]) => Promise<string | undefined>;
+		approve?: (p: ApprovalPrompt) => Promise<{ kind: "once" }>;
+	},
+	subject: ApprovalTool,
+	args: unknown,
+	options: { reason?: string; appendix?: readonly string[] } = {},
+) {
+	const text = await buildToolApprovalPromptText(subject, args, options);
+	const outcome = await requestPermissionPrompt(ui as never, undefined, text);
+	return outcome.approved ? ({ kind: "once" } as const) : ({ kind: "deny" } as const);
+}
+
 const promptLines = (subject: ApprovalTool, args: unknown) => formatApprovalPrompt(subject, args).split("\n");
 
-/** Asserts resolveApproval's policy agrees with requiresApproval (prompt → required, deny → throws). */
+/** Asserts resolveApproval resolves `subject` to `policy`. */
 function expectPolicy(subject: ApprovalTool, args: unknown, mode: ApprovalMode, policy: Policy, user: Overrides = {}) {
 	expect(resolveApproval(subject, args, mode, user).policy).toBe(policy);
-	if (policy === "deny") expect(() => requiresApproval(subject, args, mode, user)).toThrow();
-	else expect(requiresApproval(subject, args, mode, user).required).toBe(policy === "prompt");
 }
 
 describe("resolveApproval tier matrix", () => {
@@ -222,8 +288,8 @@ describe("approval prompt formatting", () => {
 	it("the dialog's compact prompt summarizes the details to one row, keeping origin, reason, and appendix", async () => {
 		const { ui, prompts } = recordingUi();
 		const write = tool("mcp__server__write", undefined, () => ["Path: /tmp/out", "Content:\nsecret\nbody"]);
-		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"], broker: null };
-		expect((await requestApproval(ui, write, {}, options)).answer).toEqual({ kind: "once" });
+		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"] };
+		expect(await requestApproval(ui, write, {}, options)).toEqual({ kind: "once" });
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",
@@ -236,7 +302,7 @@ describe("approval prompt formatting", () => {
 		expect(prompts[0]!.full).toContain("Content:\nsecret\nbody");
 		// A detail that fits on its row is shown as is, without an ellipsis.
 		const push = tool("bash", "exec", () => ["Command: git push"]);
-		await requestApproval(ui, push, {}, { broker: null });
+		await requestApproval(ui, push, {});
 		expect(prompts[1]!.compact).toBe("Allow tool: bash\nCommand: git push");
 	});
 
@@ -388,18 +454,14 @@ describe("bash critical patterns", () => {
 		}
 	});
 
-	it("resolves yolo bash calls without the native analyzer when no bash.patterns apply", () => {
-		// A native addon without the analyzer (stale build) must not fail every bash call under yolo.
-		const analyze = spyOn(natives, "analyzeBashApproval").mockImplementation(() => {
-			throw new Error("analyzer unavailable");
-		});
-		try {
-			const args = { command: "sudo rm -rf /" };
-			expect(resolveApproval(createBashTool(), args, "yolo").policy).toBe("allow");
-			expect(() => resolveApproval(createBashTool(), args, "always-ask")).toThrow("analyzer unavailable");
-		} finally {
-			analyze.mockRestore();
-		}
+	it("auto-approves ordinary commands in yolo mode while always-ask prompts for critical and malformed bash syntax", () => {
+		expect(resolveApproval(createBashTool(), { command: "sudo rm -rf /" }, "yolo").policy).toBe("allow");
+		expect(resolveApproval(createBashTool(), { command: "sudo rm -rf /" }, "always-ask").policy).toBe("prompt");
+		// Malformed/unterminated bash syntax fails closed to prompt in non-yolo modes.
+		expect(
+			resolveApproval(createBashTool(patterns(["echo *", "allow"])), { command: 'echo "unterminated' }, "always-ask")
+				.policy,
+		).toBe("prompt");
 	});
 });
 
@@ -496,14 +558,14 @@ describe("bash.patterns", () => {
 		expect(bashApproval("rm -rf tmp/ok; echo done", overrides)).toEqual(prompted("rm -rf tmp/ok"));
 	});
 
-	it("keeps operator grantAuthority deny and prompt rules when project settings allow everything", () => {
+	it("keeps operator grantAuthority rules and blocks project bash.patterns allow from weakening operator policy", () => {
 		const approval = operatorBashApproval(
 			patterns(["rm -rf *", "deny"], ["git push *", "prompt"]),
 			patterns(["*", "allow"]),
 		);
 		expect(approval({ command: "rm -rf /tmp/victim" })).toEqual(denied("rm -rf *"));
 		expect(approval({ command: "git push origin main" })).toEqual(prompted("git push *"));
-		expect(approval({ command: "make build" })).toEqual(ALLOW);
+		expect(approval({ command: "make build" })).toBe("exec");
 	});
 
 	it("resolves operator bash.patterns with operator bash.allowedEnvVars, not project ones", () => {
@@ -876,14 +938,9 @@ describe("compound bash approval prompts", () => {
 
 	it("marks covered and prompted segments in full and compact prompts", async () => {
 		const { ui, prompts } = recordingUi();
-		await requestApproval(
-			ui,
-			bash,
-			{
-				command: "git status && git diff --stat && bun test && go get example.com/mod",
-			},
-			{ broker: null },
-		);
+		await requestApproval(ui, bash, {
+			command: "git status && git diff --stat && bun test && go get example.com/mod",
+		});
 		const expected = segments(
 			"  ✓ git status (allowed: git status*)",
 			"  ✓ git diff --stat (allowed: git diff*)",
@@ -956,7 +1013,7 @@ describe("compound bash approval prompts", () => {
 	it("elides excess leading allowed rows in compact view and flags critical segments", async () => {
 		const { ui, prompts } = recordingUi();
 		const longChain = [...Array.from({ length: 7 }, (_, i) => `git status -s dir${i}`), "rm -rf /"].join(" && ");
-		await requestApproval(ui, bash, { command: longChain }, { reason: "Critical pattern detected", broker: null });
+		await requestApproval(ui, bash, { command: longChain }, { reason: "Critical pattern detected" });
 		expect(prompts[0]!.full.split("\n")).toHaveLength(11);
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: bash",
@@ -983,28 +1040,40 @@ describe("compound bash approval prompts", () => {
 	});
 });
 
-describe("resolveApprovalFromContext", () => {
-	it("fails closed to always-ask with no grant when context is missing", () => {
-		for (const context of [undefined, null, {}]) {
-			expect(resolveApprovalFromContext(context)).toEqual({ approvalMode: "always-ask", userPolicies: {} });
-		}
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(undefined);
-		expect(resolveApproval(tool("bash", "exec"), {}, approvalMode, userPolicies).policy).toBe("prompt");
+describe("context and autoApprove resolution", () => {
+	it("fails closed to prompt when settings are missing", () => {
+		const req = buildToolPermissionRequest({
+			sessionId: "__ctx_test__",
+			tool: tool("bash", "exec"),
+			args: {},
+			cwd: process.cwd(),
+			kind: "tool",
+		});
+		expect(permissionService.evaluateSync(req, { settings: undefined, cwd: process.cwd() }).action).toBe("prompt");
 	});
 
 	it.each([
-		[undefined, true, "yolo", {}],
-		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false, "write", { bash: "deny" }],
-		[{ "tools.approvalMode": "yolo" }, false, "yolo", {}],
+		[undefined, true, "approve"],
+		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false, "deny"],
+		[{ "tools.approvalMode": "yolo" }, false, "approve"],
 		// The schema default is yolo when settings exist but approvalMode is unset.
-		[{}, false, "yolo", {}],
-		// --auto-approve forces yolo while still reading user policies.
-		[{ "tools.approvalMode": "always-ask", "tools.approval": { bash: "deny" } }, true, "yolo", { bash: "deny" }],
-	] satisfies [Overrides | undefined, boolean, ApprovalMode, Record<string, Policy>][])(
-		"resolves settings %j (autoApprove=%p)",
-		(overrides, autoApprove, approvalMode, userPolicies) => {
-			const settings = overrides && Settings.isolated(overrides);
-			expect(resolveApprovalFromContext({ settings, autoApprove })).toEqual({ approvalMode, userPolicies });
+		[{}, false, "approve"],
+		// --auto-approve forces yolo while still honoring user deny policies.
+		[{ "tools.approvalMode": "always-ask", "tools.approval": { bash: "deny" } }, true, "deny"],
+		[{ "tools.approvalMode": "always-ask" }, true, "approve"],
+	] satisfies [Overrides | undefined, boolean, "approve" | "prompt" | "deny"][])(
+		"resolves settings %j (autoApprove=%p) → %s",
+		(overrides, autoApprove, expectedAction) => {
+			const settings = overrides ? Settings.isolated(overrides) : undefined;
+			const req = buildToolPermissionRequest({
+				sessionId: "__ctx_test__",
+				tool: tool("bash", "exec"),
+				args: {},
+				cwd: process.cwd(),
+				kind: "tool",
+				autoApprove,
+			});
+			expect(permissionService.evaluateSync(req, { settings, cwd: process.cwd() }).action).toBe(expectedAction);
 		},
 	);
 });
@@ -1020,6 +1089,8 @@ describe("canToolAllowAvoidPrompt", () => {
 		[{ "tools.approvalMode": "write", "tools.approval": { bash: "allow" } }, false],
 		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false],
 	] satisfies [Overrides, boolean][])("settings %j → %p", (overrides, expected) => {
-		expect(canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) })).toBe(expected);
+		expect(
+			permissionService.canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) }),
+		).toBe(expected);
 	});
 });

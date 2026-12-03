@@ -1,6 +1,6 @@
 import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolConversationState } from "./tool-state";
-import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, ImageContent, Judge, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { NamedSecretEntry } from "../secrets/obfuscator";
 import type { AsyncJobManagerApi } from "../async/job-manager";
@@ -191,6 +191,8 @@ export interface ToolSession {
 	advertiseVibeTools?: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
+	/** Resolve an LLM judge for permission/interceptor checks on secondary tool surfaces (eval, computer). */
+	getJudge?: (purpose: string, settings?: Settings) => Judge | undefined;
 	/**
 	 * Replies render in omp's own transcript (the top-level interactive session, terminal or Tern);
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
@@ -262,6 +264,8 @@ export interface ToolSession {
 	 * (`<inline-N>`) are NOT included — those are session-local.
 	 */
 	extensionPaths?: string[];
+	/** Pre-discovered extension source entries with policy provenance (`user` | `project`). */
+	extensionEntries?: Array<{ path: string; scope?: "user" | "project" }>;
 	/** Imported extension factories safe to rebind in child sessions. */
 	preparedExtensions?: PreparedExtension[];
 	/**

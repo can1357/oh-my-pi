@@ -38,7 +38,7 @@ import toolCommandCatalogPrompt from "../prompts/system/tool-command-catalog.md"
 import toolCommandDescriptionCutPrompt from "../prompts/system/tool-command-description-cut.md" with { type: "text" };
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
-import { resolveToolTier } from "./approval";
+import { resolveToolTier } from "../permissions";
 import type { Tool } from "./index";
 import { renderError, ToolAbortError } from "./tool-errors";
 

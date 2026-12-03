@@ -587,3 +587,67 @@ export async function requestPermissionPrompt(
 			);
 	return resolvePermissionPromptOutcome(prepared, answer);
 }
+
+/**
+ * `answer` as `promptSpec` accepts it, or `undefined` when the prompt does not offer it.
+ * Shared by the dialog and extension answers (also normalizes legacy extension answer shapes).
+ */
+export function acceptedApprovalAnswer(
+	promptSpec: Pick<ExtensionApprovalPrompt, "options">,
+	answer: unknown,
+): ExtensionApprovalAnswer | undefined {
+	if (answer === "once") return { kind: "once" };
+	if (answer === "deny") return { kind: "deny" };
+	if (answer === "session") {
+		return promptSpec.options?.some(opt => opt.id === "session")
+			? { kind: "option", id: "session", always: false }
+			: undefined;
+	}
+	if (!isRecord(answer)) return undefined;
+	if ("kind" in answer) {
+		const kind = answer.kind;
+		if (kind === "once" || kind === "deny" || kind === "timeout") return { kind };
+		if (kind === "option" && typeof answer.id === "string") {
+			const matched = promptSpec.options?.find(opt => opt.id === answer.id);
+			if (!matched) return undefined;
+			const always = Boolean(matched.alwaysLabel) && answer.always === true;
+			return { kind: "option", id: answer.id, always };
+		}
+		return undefined;
+	}
+	if (typeof answer.grant === "string") {
+		const matched = promptSpec.options?.find(opt => opt.id === answer.grant);
+		if (!matched) return undefined;
+		const always = Boolean(matched.alwaysLabel) && answer.always === true;
+		return { kind: "option", id: answer.grant, always };
+	}
+	return undefined;
+}
+
+/**
+ * Show `promptSpec` to the user: the host's approval dialog when it has one, else a select with the full
+ * prompt (RPC, ACP, extension hosts). `signal` closes the prompt; positive `timeoutMs` sets the dialog timeout.
+ * Anything but an explicit approval the prompt offers is `deny`.
+ */
+export async function presentApproval(
+	ui: Pick<ExtensionUIContext, "select" | "approve">,
+	promptSpec: ExtensionApprovalPrompt,
+	signal?: AbortSignal,
+	timeoutMs?: number,
+): Promise<ExtensionApprovalAnswer> {
+	const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+	const dialogOptions =
+		signal !== undefined || hasTimeout
+			? {
+					...(signal !== undefined ? { signal } : {}),
+					...(hasTimeout ? { timeout: timeoutMs } : {}),
+				}
+			: undefined;
+	if (ui.approve) {
+		return acceptedApprovalAnswer(promptSpec, await ui.approve(promptSpec, dialogOptions)) ?? { kind: "deny" };
+	}
+	return approvalAnswerForChoice(
+		promptSpec,
+		await ui.select(promptSpec.full, approvalChoiceLabels(promptSpec), dialogOptions),
+	);
+}

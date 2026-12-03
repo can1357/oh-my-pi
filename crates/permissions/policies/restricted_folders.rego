@@ -28,6 +28,13 @@ restricted_folder_applies_to_layer(f) if {
 	not f in object.get(data.authority, "restricted_folders", [])
 }
 
+# Preserve a `bash.patterns` allow rule's `write` tier when a restricted folder turns it into a
+# prompt, matching the legacy gate so bash does not widen to `exec`-only URL access.
+restricted_folder_tier := "write" if {
+	is_bash_subject
+	current_bash_pattern_eval.decision == "allow"
+} else := input.subject.tier
+
 # The prompt names the first configured folder that matches, in config order.
 builtin_decisions contains {
 	"action": "prompt",
@@ -35,7 +42,7 @@ builtin_decisions contains {
 	"rule_id": "builtin.restricted_folder",
 	"override": true,
 	"priority": 800,
-	"tier": input.subject.tier,
+	"tier": restricted_folder_tier,
 	"reason": sprintf("Restricted folder: %s", [folder.label]),
 	"prompt": {"cacheable": false, "options": []},
 } if {

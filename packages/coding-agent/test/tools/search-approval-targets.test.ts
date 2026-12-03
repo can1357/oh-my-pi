@@ -7,14 +7,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { recordApprovalGrant, resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	approvalDirectoryKey,
-	approvalGrantKey,
 	approvalTargetKey,
 	approvalTreeSearchKey,
+	buildToolPermissionRequest,
+	type PermissionGrantSpec,
+	permissionService,
 } from "../../src/permissions";
-import { type ApprovalGrantStore, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
@@ -40,29 +40,54 @@ function createToolSession(cwd: string): ToolSession {
 	};
 }
 
-/** Check-only store for resolution tests: knows exactly the given keys, granted at `read` tier. */
-function readTierGrants(targets: readonly string[] = []): ApprovalGrantStore {
-	const grants = new Set(targets.map(target => approvalGrantKey("read", target)));
-	return { present: keys => new Set(keys.filter(key => grants.has(key))) };
+/** Build session-scoped `read`-tier path grants for the given target keys. */
+function readTierGrants(targets: readonly string[] = []): PermissionGrantSpec[] {
+	return targets.map(target => ({
+		scope: "session",
+		key: `read\0${target}`,
+		fact: { kind: "path_tier", tier: "read", target },
+	}));
 }
 
 describe("search tool approval cache targets", () => {
 	let temp: TempDir;
 	let cwd: string;
+	let agentDir: string;
 	let srcDir: string;
 	let otherDir: string;
 	let notesFile: string;
+	let sessionCounter = 0;
 
 	let grep: GrepTool;
 	let glob: GlobTool;
+	const cachedSettings = Settings.isolated({ "tools.approvalMode": "always-ask-cached" });
 	/** `[folder, tree]` approval keys for `dir`. */
 	const keys = (dir: string) => [approvalDirectoryKey(dir), approvalTreeSearchKey(approvalDirectoryKey(dir))] as const;
-	const cached = (tool: SearchSubject, args: object, grants: ApprovalGrantStore = readTierGrants()) =>
-		resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
+	const evaluateCached = (
+		tool: SearchSubject,
+		args: object,
+		grants: readonly PermissionGrantSpec[] = [],
+		opts: { sessionId?: string; explicitAgentDir?: string } = {},
+	) => {
+		const targetAgentDir = opts.explicitAgentDir ?? agentDir;
+		const sessionId = opts.sessionId ?? `search-approval-${++sessionCounter}`;
+		if (grants.length > 0) {
+			permissionService.recordGrants(sessionId, grants, undefined, targetAgentDir);
+		}
+		const req = buildToolPermissionRequest({ sessionId, tool, args, cwd });
+		return permissionService.evaluateSync(req, { settings: cachedSettings, cwd, agentDir: targetAgentDir });
+	};
+	const cached = (
+		tool: SearchSubject,
+		args: object,
+		grants: readonly PermissionGrantSpec[] = [],
+		opts: { sessionId?: string; explicitAgentDir?: string } = {},
+	) => evaluateCached(tool, args, grants, opts).action;
 
 	beforeEach(() => {
 		temp = TempDir.createSync("omp-search-approval-");
 		cwd = temp.path();
+		agentDir = path.join(cwd, "agent");
 		srcDir = path.join(cwd, "src");
 		otherDir = path.join(cwd, "other");
 		notesFile = path.join(srcDir, "notes.txt");
@@ -157,8 +182,8 @@ describe("search tool approval cache targets", () => {
 		const grepArgs = { pattern: "hello", path: "src" };
 		const globArgs = { path: "src/**/*.txt" };
 
-		expect(resolveApproval(grep, grepArgs, "always-ask-cached", {}, readTierGrants())).toMatchObject({
-			policy: "prompt",
+		expect(evaluateCached(grep, grepArgs)).toMatchObject({
+			action: "prompt",
 			tier: "read",
 			source: "mode",
 		});
@@ -169,13 +194,13 @@ describe("search tool approval cache targets", () => {
 		const folderGrant = readTierGrants([approvalDirectoryKey(srcDir)]);
 		expect(cached(grep, grepArgs, folderGrant)).toBe("prompt");
 		expect(cached(glob, globArgs, folderGrant)).toBe("prompt");
-		expect(cached(glob, { path: "src/*.txt" }, folderGrant)).toBe("allow");
+		expect(cached(glob, { path: "src/*.txt" }, folderGrant)).toBe("approve");
 		// It reaches a file search inside the folder too.
-		expect(cached(glob, { path: "src/notes.txt" }, folderGrant)).toBe("allow");
+		expect(cached(glob, { path: "src/notes.txt" }, folderGrant)).toBe("approve");
 		// The tree grant the search's own prompt records is what silences a recursive search.
 		const treeGrant = readTierGrants([keys(srcDir)[1]]);
-		expect(cached(grep, grepArgs, treeGrant)).toBe("allow");
-		expect(cached(glob, globArgs, treeGrant)).toBe("allow");
+		expect(cached(grep, grepArgs, treeGrant)).toBe("approve");
+		expect(cached(glob, globArgs, treeGrant)).toBe("approve");
 
 		// A grant for a different folder never covers this search.
 		const elsewhere = readTierGrants([approvalDirectoryKey(otherDir)]);
@@ -184,26 +209,40 @@ describe("search tool approval cache targets", () => {
 	});
 
 	it("covers a later glob with the folder grant recorded from a grep", () => {
-		const agentDir = TempDir.createSync("omp-search-approval-agent-");
+		const isolatedAgentDir = TempDir.createSync("@omp-search-approval-agent-");
 		try {
-			const store = getApprovalGrants(agentDir.path(), "s1");
 			const grepArgs = { pattern: "hello", path: "src" };
 			const folderKey = approvalDirectoryKey(srcDir);
+			const decision = evaluateCached(grep, grepArgs, [], {
+				sessionId: "s1",
+				explicitAgentDir: isolatedAgentDir.path(),
+			});
+			const targetOpt = decision.prompt?.options?.find(opt => opt.id === "target");
+			expect(targetOpt).toBeDefined();
+			const recorded = targetOpt?.grants ?? [];
+			permissionService.recordGrants("s1", recorded, undefined, isolatedAgentDir.path());
 
-			recordApprovalGrant(grep, grepArgs, store, "read", { grant: "target", always: false });
 			// The answer that silences the recursive search, plus the folder grant it subsumes.
-			const tree = approvalGrantKey("read", approvalTreeSearchKey(folderKey));
-			const folder = approvalGrantKey("read", folderKey);
-			expect([...store.present([tree, folder])].sort()).toEqual([folder, tree].sort());
+			const activeTargets = permissionService
+				.listGrants("s1", undefined, isolatedAgentDir.path())
+				.map(g => String(g.fact.target))
+				.sort();
+			expect(activeTargets).toEqual([folderKey, approvalTreeSearchKey(folderKey)].sort());
 
-			expect(cached(glob, { path: "src/**/*.txt" }, store)).toBe("allow");
+			expect(
+				cached(glob, { path: "src/**/*.txt" }, [], { sessionId: "s1", explicitAgentDir: isolatedAgentDir.path() }),
+			).toBe("approve");
 			// The same grant covers a search of one file inside the folder.
-			expect(cached(grep, { pattern: "hello", path: "src/notes.txt" }, store)).toBe("allow");
+			expect(
+				cached(grep, { pattern: "hello", path: "src/notes.txt" }, [], {
+					sessionId: "s1",
+					explicitAgentDir: isolatedAgentDir.path(),
+				}),
+			).toBe("approve");
 		} finally {
-			agentDir.removeSync();
+			isolatedAgentDir.removeSync();
 		}
 	});
-
 	it("keys ast_grep roots like grep, so it cannot read past a read prompt", () => {
 		const astGrep = new AstGrepTool(createToolSession(cwd));
 		expect(astGrep.approvalCacheTargets?.({ pat: "$X", path: "src" })).toEqual([keys(srcDir)[1]]);

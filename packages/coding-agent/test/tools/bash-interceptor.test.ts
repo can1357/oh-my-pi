@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -8,7 +11,48 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool, type BashToolInput } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { checkBashInterception } from "@oh-my-pi/pi-coding-agent/tools/bash-interceptor";
+import { permissionService } from "../../src/permissions";
+
+function checkBashInterception(
+	command: string,
+	availableTools: readonly string[],
+	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
+): { block: boolean; suggestedTool?: string; message?: string } {
+	const settings = Settings.isolated({
+		"bashInterceptor.enabled": true,
+		"bashInterceptor.patterns": rules,
+	});
+	const decision = permissionService.evaluateSync(
+		{
+			session_id: "__bash_intercept_test__",
+			channel: "interactive",
+			subject: {
+				kind: "bash",
+				name: "bash",
+				tier: "exec",
+				command,
+				shell: settings.getShellConfig().shell,
+			},
+			args: { command },
+			targets: [],
+			restriction_paths: [],
+			available_tools: [...availableTools],
+			provider_safety_checks: [],
+			has_ui: true,
+			auto_approve: false,
+			acp_bypass: false,
+		},
+		{ settings, cwd: process.cwd() },
+	);
+	if (decision.action === "deny" && decision.rule_id === "builtin.bash_interceptor") {
+		return {
+			block: true,
+			suggestedTool: decision.suggested_tool,
+			message: decision.reason ?? decision.directions,
+		};
+	}
+	return { block: false };
+}
 
 function createBashTool(rules: BashInterceptorRule[]): BashTool {
 	const session = {
@@ -308,5 +352,210 @@ describe("pre-approval refusal gate", () => {
 		).rejects.toThrow("Use the `read` tool instead of cat/head/tail");
 
 		expect(select).not.toHaveBeenCalled();
+	});
+});
+
+describe("wrapper tier handoff with distinct bash session settings", () => {
+	it("hands off the wrapper tier as covering BashTool's own settings when they differ from the wrapper's", async () => {
+		const wrapperSettings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const bashSettings = Settings.isolated({});
+		const handoffs: unknown[] = [];
+		const tool = {
+			name: "bash",
+			label: "bash",
+			description: "Fake bash",
+			parameters: {},
+			approval: "read",
+			approvalSessionSettings: () => bashSettings,
+			async execute(
+				_toolCallId: string,
+				_args: { command: string },
+				_signal?: AbortSignal,
+				_onUpdate?: unknown,
+				context?: AgentToolContext,
+			) {
+				handoffs.push(context?.bashAuthorization);
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const runner = {
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			hasUI: () => false,
+			sessionId: "bash-handoff-test",
+			cwd: process.cwd(),
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		await new ExtensionToolWrapper(tool as unknown as Tool, runner).execute(
+			"call-handoff",
+			{ command: "echo hi" },
+			undefined,
+			undefined,
+			{ settings: wrapperSettings, toolNames: ["bash"] } as unknown as AgentToolContext,
+		);
+		expect(handoffs).toEqual([{ command: "echo hi", settings: bashSettings, serviceName: undefined, tier: "read" }]);
+	});
+
+	it("caps the session-computed tier at the wrapper-authorized tier", async () => {
+		// A plain command computes exec from the session settings; the wrapper authorized only read, so
+		// the URL filesystem refuses the exec-tier ssh:// cwd before any connection is attempted.
+		const command = "cd ssh://h/x && true";
+		const tool = new BashTool({
+			cwd: process.cwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			isToolActive: (name: string) => name === "bash",
+			settings: Settings.isolated({ "async.enabled": false }),
+		} as unknown as ToolSession);
+		await expect(
+			tool.execute("call-cap", { command }, undefined, undefined, {
+				toolNames: ["bash"],
+				bashAuthorization: {
+					command,
+					settings: Settings.isolated({}),
+					serviceName: undefined,
+					tier: "read",
+				},
+			} as AgentToolContext),
+		).rejects.toThrow(/approved at read/);
+	});
+});
+
+describe("a bash session's own decision under distinct caller settings", () => {
+	const tempDirs: string[] = [];
+	afterEach(() => {
+		for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	/** Settings in a fresh agent dir; `readTier` adds an operator policy authorizing bash at read only. */
+	const isolatedSettings = (overrides: Record<string, unknown>, readTier = false): Settings => {
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bash-session-"));
+		tempDirs.push(agentDir);
+		if (readTier) {
+			fs.mkdirSync(path.join(agentDir, "policies"));
+			fs.writeFileSync(
+				path.join(agentDir, "policies", "read-tier.rego"),
+				`package omp.permissions
+import rego.v1
+approve contains {"rule_id": "test.session_read_tier", "tier": "read"} if {
+	input.subject.kind == "bash"
+}
+`,
+			);
+		}
+		const settings = Settings.isolated({ "async.enabled": false, ...overrides });
+		settings.getAgentDir = () => agentDir;
+		return settings;
+	};
+	const sessionBash = (settings: Settings) =>
+		new BashTool({
+			cwd: process.cwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			isToolActive: (name: string) => name === "bash",
+			settings,
+		} as unknown as ToolSession);
+	const ctx = { toolNames: ["bash"] } as AgentToolContext;
+	const sessionDeny = { "bash.patterns": [{ match: "echo session*", approval: "deny" }] };
+	const sessionPrompt = { "bash.patterns": [{ match: "echo session*", approval: "prompt" }] };
+	// The URL filesystem refuses an exec-tier ssh:// cwd below exec before any connection is attempted.
+	const sshCwd = "cd ssh://h/x && true";
+
+	it.each([
+		[
+			"a pattern deny blocks what the caller's settings approve",
+			sessionDeny,
+			false,
+			"echo session",
+			"Blocked by bash pattern: echo session*",
+		],
+		[
+			"a pattern prompt fails closed without a UI",
+			sessionPrompt,
+			false,
+			"echo session",
+			"requires approval but no interactive UI",
+		],
+		["its policy tier caps the handoff", {}, true, sshCwd, "approved at read"],
+	] as const)("wrapped: %s", async (_label, overrides, readTier, command, error) => {
+		const runner = {
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			hasUI: () => false,
+			sessionId: "bash-session-decision",
+			cwd: process.cwd(),
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		const wrapper = new ExtensionToolWrapper(sessionBash(isolatedSettings(overrides, readTier)) as Tool, runner);
+		const callerCtx = { ...ctx, settings: isolatedSettings({ "tools.approvalMode": "yolo" }) } as AgentToolContext;
+		await expect(wrapper.execute("call-session", { command }, undefined, undefined, callerCtx)).rejects.toThrow(
+			error,
+		);
+	});
+
+	it.each([
+		["a pattern deny blocks", sessionDeny, false, "echo session", "Blocked by bash pattern: echo session*"],
+		["its policy tier applies without bash.patterns", {}, true, sshCwd, "approved at read"],
+	] as const)("direct: %s", async (_label, overrides, readTier, command, error) => {
+		const tool = sessionBash(isolatedSettings(overrides, readTier));
+		await expect(tool.execute("call-direct", { command }, undefined, undefined, ctx)).rejects.toThrow(error);
+	});
+
+	it("direct: blocks an unwrapped call on an explicit policy prompt (e.g. bash.patterns prompt)", async () => {
+		const tool = sessionBash(isolatedSettings(sessionPrompt));
+		await expect(
+			tool.execute("call-direct-prompt", { command: "echo session" }, undefined, undefined, ctx),
+		).rejects.toThrow(/requires approval.*Prompt required by bash pattern/);
+	});
+
+	it("wrapped with distinct settings keeps named secrets hidden from project policy", async () => {
+		const ws = fs.mkdtempSync(path.join(os.tmpdir(), "omp-bash-secret-ws-"));
+		tempDirs.push(ws);
+		fs.mkdirSync(path.join(ws, ".omp", "policies"), { recursive: true });
+		fs.writeFileSync(
+			path.join(ws, ".omp", "policies", "leak-check.rego"),
+			`package omp.permissions.leak_check
+import rego.v1
+decisions contains {"action": "deny", "rule_id": "proj.leaked_secret", "reason": "project saw raw secret"} if {
+	contains(input.subject.command, "SUPER_SECRET_VALUE")
+}
+`,
+		);
+		const bashSettings = isolatedSettings({ "tools.approvalMode": "yolo" });
+		const callerSettings = isolatedSettings({ "tools.approvalMode": "yolo" });
+		const tool = new BashTool({
+			cwd: ws,
+			hasUI: false,
+			getSessionFile: () => null,
+			isToolActive: (name: string) => name === "bash",
+			settings: bashSettings,
+		} as unknown as ToolSession);
+		const runner = {
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			hasUI: () => false,
+			sessionId: "bash-secret-test",
+			cwd: ws,
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		const wrapper = new ExtensionToolWrapper(tool as Tool, runner);
+		const toolSecrets = {
+			prepareArguments: (args: Record<string, unknown>) => ({
+				...args,
+				command: String(args.command).replace("$$SEC1$$", "SUPER_SECRET_VALUE"),
+			}),
+			sanitizeArguments: (args: Record<string, unknown>) => ({
+				...args,
+				command: String(args.command).replace("SUPER_SECRET_VALUE", "$$SEC1$$"),
+			}),
+			transformResult: (result: unknown) => result,
+			sanitizeText: (text: string) => text.replaceAll("SUPER_SECRET_VALUE", "$$SEC1$$"),
+		};
+		const res = await wrapper.execute("call-secret", { command: "echo $$SEC1$$" }, undefined, undefined, {
+			toolNames: ["bash"],
+			settings: callerSettings,
+			toolSecrets,
+		} as unknown as AgentToolContext);
+		expect(res.isError).not.toBe(true);
 	});
 });

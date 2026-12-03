@@ -11,6 +11,7 @@
 - ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
 - Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
 - Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
+- Added `pi.registerPolicy({ id, source })` for extensions to register programmatic Rego permission policies scoped to operator or project authority ([#22297](https://github.com/can1357/oh-my-pi/pull/22297) by [@asuffield](https://github.com/asuffield))
 
 ### Changed
 
@@ -21,6 +22,7 @@
 - Mounted tool commands now accept `--help` alongside invocation arguments and space-separated boolean values such as `--comments false` ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - After `cd`, extension tools mounted as commands can take the shell directory in a parameter marked `"x-omp-path": "cwd"`, and mark remote paths `"x-omp-path": false` so the cwd guard does not reject them ([#22234](https://github.com/can1357/oh-my-pi/issues/22234)).
 - `omp size-bench` benchmarks every model at once by default instead of two at a time; `--par` still sets a cap.
+- Core tool execution, `bash`, and compaction nudge resets now evaluate approvals, `bash.patterns`, `bashInterceptor`, `toolInterceptor`, and `tools.restrictedFolders` through the embedded Rego permissions engine ([#22297](https://github.com/can1357/oh-my-pi/pull/22297) by [@asuffield](https://github.com/asuffield))
 
 ### Fixed
 

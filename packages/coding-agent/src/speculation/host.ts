@@ -6,6 +6,7 @@ import type {
 	SpeculativeToolReference,
 } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "../config/settings";
+import { permissionService } from "../permissions";
 import { cfgTaskSpeculativeLaunch } from "../task/settings";
 import type { ToolSession } from "../tools";
 import { approvalRestrictions, resolveApproval } from "../tools/approval";
@@ -56,6 +57,15 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
+		}
+		if (
+			permissionService.hasCustomPolicies(
+				this.settings,
+				this.toolSession.cwd,
+				this.toolSession.sessionManager?.getSessionId?.(),
+			)
+		) {
+			return { allowed: false, reason: "active custom permission policy" };
 		}
 		const approval = resolveApproval(
 			tool,

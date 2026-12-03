@@ -71,6 +71,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 					mode: "merge",
 					configured: cfgExtensions.get(settings),
 					configuredLevel: settings.extensionsSourceLevel(),
+					operatorConfigured: cfgExtensions.get(settings.grantAuthority()),
 				},
 			});
 			session.skills = discovered.skills;
