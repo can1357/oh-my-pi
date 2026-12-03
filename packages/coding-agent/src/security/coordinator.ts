@@ -738,7 +738,3 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	COORDINATORS.set(key, coordinator);
 	return coordinator;
 }
-
-export function resetSecurityCoordinatorsForTests(): void {
-	COORDINATORS.clear();
-}
