@@ -72,6 +72,10 @@
 - Memory recall and shutdown no longer hang indefinitely when the local embedding worker never finishes starting; the load fails after 15 minutes instead ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#21552](https://github.com/can1357/oh-my-pi/pull/21552) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - In RPC mode, a client that stops reading stdout can no longer fill the disk or keep the process from exiting: the output spool holds at most 128 MiB of undelivered output, and shutdown gives up on pending output after 30 seconds without progress, exiting with code `1` ([#21437](https://github.com/can1357/oh-my-pi/pull/21437) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Fixed `computer` results repeating the macOS secure-input note on every run while a password field kept focus; it now comes with the first run after secure input turns on, its holder changes, or a compaction or branch switch, and the first run after it ends says so in one line
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition, HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
@@ -23,6 +24,7 @@ import {
 	ESCAPE_STOPPED_MESSAGE,
 	screenLockedCaptureNotice,
 	screenStateNotice,
+	SECURE_INPUT_ENDED_NOTICE,
 } from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
 import {
 	beginComputerTurnForOwner,
@@ -1519,9 +1521,10 @@ describe("computer worker round trips", () => {
 		},
 	);
 
-	it("scopes a display-sleep notice to the session's display, and names the app holding secure input unless locked", async () => {
+	it("scopes a display-sleep notice to the session's display, and notes secure input once per change unless locked", async () => {
 		const native = new FakeNativeSession();
-		const session = toolSession();
+		const sessionManager = SessionManager.inMemory();
+		const session: ToolSession = { ...toolSession(), sessionManager };
 		const prelude = workerPrelude(session, native);
 		const run = async () => {
 			const result = await prelude.invoke(
@@ -1542,6 +1545,11 @@ describe("computer worker round trips", () => {
 		const held = await run();
 		expect(held).toContain("secure input");
 		expect(held).toContain("held by `SecurityAgent`");
+		// Said once: later runs while the same app holds it carry no note.
+		expect(await run()).not.toContain("secure input");
+		// A compaction may have summarized the note away, so the next run says it again.
+		const compaction = sessionManager.appendCompaction("Earlier turns.", undefined, "", 1_000);
+		expect(await run()).toContain("held by `SecurityAgent`");
 
 		// The lock screen's own password field holds it: the lock note already says keys fail.
 		native.screenLocked = true;
@@ -1552,7 +1560,11 @@ describe("computer worker round trips", () => {
 
 		native.screenLocked = false;
 		native.secureInputApp = undefined;
+		expect(await run()).toBe(SECURE_INPUT_ENDED_NOTICE);
 		expect(await run()).not.toContain("secure input");
+		// Back on a branch whose last word may be the note, the next run says it ended again.
+		sessionManager.branch(compaction);
+		expect(await run()).toBe(SECURE_INPUT_ENDED_NOTICE);
 	});
 
 	it("adds the lock state to a run timed out by a hung native call without reading capabilities", async () => {

@@ -17,6 +17,7 @@ import {
 	type ComputerSessionSnapshot,
 	modelChoosesTakeover,
 	type RunErrorPayload,
+	SECURE_INPUT_ENDED_NOTICE,
 	screenStateNotice,
 	secureInputNotice,
 } from "./computer/protocol";
@@ -152,6 +153,16 @@ interface ComputerPreludeDetails extends Partial<
 	value?: unknown;
 }
 
+/** The secure-input note this session's model last received, and the conversation context it went into. */
+interface SecureInputHeard {
+	/** The last note sent; unset once the ended line went out, or before any note. */
+	note: string | undefined;
+	/** Session id, branch navigation revision and compaction count when it was sent. */
+	context: string | undefined;
+	/** Whether this prelude ever sent a note, so a context change while off sends the ended line. */
+	sent: boolean;
+}
+
 /** Creates the session-scoped controller used by the computer prelude. */
 export type ComputerControllerFactory = (session: ToolSession) => ComputerController;
 
@@ -194,6 +205,7 @@ export function createComputerPrelude(
 		new ComputerSupervisor(currentSession, undefined, undefined, callSessionTool),
 ): HostEvalPreludeDefinition {
 	const controller = createController(session);
+	const secureInputHeard: SecureInputHeard = { note: undefined, context: undefined, sent: false };
 	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
 	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 	// JavaScript or Python kernel actually asks for its enabled preludes.
@@ -231,7 +243,7 @@ export function createComputerPrelude(
 			if (parsed instanceof type.errors) {
 				throw new ToolError(`computer received invalid arguments: ${parsed.summary}`);
 			}
-			return await invokeComputer(session, controller, parsed, context);
+			return await invokeComputer(session, controller, secureInputHeard, parsed, context);
 		},
 		status: describeComputerCall,
 	};
@@ -262,6 +274,7 @@ function describeComputerCall(parameters: unknown): string | undefined {
 async function invokeComputer(
 	session: ToolSession,
 	controller: ComputerController,
+	secureInputHeard: SecureInputHeard,
 	params: ComputerParams,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
@@ -270,7 +283,7 @@ async function invokeComputer(
 	switch (params.action) {
 		case "run":
 		case "call":
-			return await runComputer(session, controller, params, context);
+			return await runComputer(session, controller, secureInputHeard, params, context);
 		case "act": {
 			assertActEnabled(session, "win.act");
 			const options: WindowActOptions = { dryRun: params.dry_run === true };
@@ -374,6 +387,7 @@ function buildComputerSnapshot(session: ToolSession, readOnly: boolean): Compute
 async function runComputer(
 	session: ToolSession,
 	controller: ComputerController,
+	secureInputHeard: SecureInputHeard,
 	params: ComputerRunParams | ComputerCallParams,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
@@ -409,7 +423,8 @@ async function runComputer(
 		saveArtifact: full => saveOutputArtifact(session, full),
 	});
 	const content: AgentToolResult<ComputerPreludeDetails>["content"] = [];
-	for (const text of [screenStateNotice(capabilities), secureInputNotice(capabilities), cappedText]) {
+	const secureInput = secureInputNoteForRun(session, secureInputHeard, capabilities);
+	for (const text of [screenStateNotice(capabilities), secureInput, cappedText]) {
 		if (text) content.push({ type: "text", text });
 	}
 	for (const image of run.displays) {
@@ -417,6 +432,30 @@ async function runComputer(
 	}
 	if (run.error) content.push({ type: "text", text: `${run.error.name}: ${run.error.message}` });
 	return { content, details, ...(run.error ? { isError: true } : {}) };
+}
+
+/**
+ * The secure-input note for a run, only when it differs from what the model last heard: secure input turned on,
+ * changed holder or ended, or another session, a branch switch or a compaction may have dropped the earlier note
+ * or the ended line. A run without capabilities, or one that ended locked (the lock note already says keys fail),
+ * leaves that record as it was.
+ */
+function secureInputNoteForRun(
+	session: ToolSession,
+	heard: SecureInputHeard,
+	capabilities: DesktopCapabilities | undefined,
+): string | undefined {
+	if (!capabilities || capabilities.screenLocked || (!capabilities.secureInput && !heard.sent)) return undefined;
+	const note = secureInputNotice(capabilities);
+	const manager = session.sessionManager;
+	const context = `${session.getSessionId?.()}:${manager?.branchNavigationRevision}:${manager?.getCompactionCount?.()}`;
+	const unchanged = context === heard.context && note === heard.note;
+	heard.note = note;
+	heard.context = context;
+	if (unchanged) return undefined;
+	if (note === undefined) return SECURE_INPUT_ENDED_NOTICE;
+	heard.sent = true;
+	return note;
 }
 
 function stringifyReturnValue(value: unknown): string {
