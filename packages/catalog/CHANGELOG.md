@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model
+- Added Kilo Gateway speech-to-text rows (Parakeet TDT 0.6B v3, Whisper Large V3 Turbo, GPT-4o Mini Transcribe, Chirp 3) and a free `nemotron-omni-transcribe` row that transcribes through the free Nemotron 3 Nano Omni chat model ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 - Added `MiniMax-M4` across `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn` with official pricing ($0.80 input, $3.10 output, $0.05 cache read; China PAYG equivalent on `minimax-cn` and `minimax-code-cn`), 1M context window, 262,144-token output cap, native image input, `low`–`max` adaptive thinking effort (defaulting to `max`), and MiniMax tokenizer support ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 - Added `MINIMAX_CN_API_KEY` environment-key resolution, default model (`MiniMax-M4`), `api.minimax.cn` official endpoint host, and auth policy for `minimax-cn` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 
