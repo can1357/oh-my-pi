@@ -12,6 +12,7 @@ import * as path from "node:path";
 import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
+import { evalEnvPassthrough } from "../settings";
 import { registerOnBoard } from "../../daemon/client";
 import {
 	BaseKernel,
@@ -169,7 +170,7 @@ async function probePythonKernelAvailability(
 	try {
 		const settings = await Settings.init();
 		const { env } = settings.getShellConfig();
-		const baseEnv = filterEnv(env);
+		const baseEnv = filterEnv(env, evalEnvPassthrough(settings));
 		const runtimes = interpreter
 			? [resolveExplicitPythonRuntime(interpreter, cwd, baseEnv)]
 			: enumeratePythonRuntimes(cwd, baseEnv);
@@ -391,10 +392,11 @@ export class PythonKernel extends BaseKernel {
 
 		let runtime = availability.runtime;
 		if (!runtime) {
-			const { env: shellEnv } = (await Settings.init()).getShellConfig();
+			const settings = await Settings.init();
+			const baseEnv = filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 			runtime = options.interpreter
-				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, filterEnv(shellEnv))
-				: resolvePythonRuntime(options.cwd, filterEnv(shellEnv));
+				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv)
+				: resolvePythonRuntime(options.cwd, baseEnv);
 		}
 		const spawnEnv: Record<string, string> = {};
 		for (const [key, value] of Object.entries(runtime.env)) {

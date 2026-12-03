@@ -15,6 +15,13 @@ const { IsoBackendKind } = natives;
 /** Marker file written into a task-isolation base dir identifying its owner. */
 export const ISOLATION_OWNER_FILE = ".omp-isolation-owner.json";
 
+/**
+ * Infix of a task-isolation base dir moved out of its deterministic slot and
+ * kept on purpose (`<baseDir>.retained-<unique>`): its changes could not be
+ * captured, so it is never reclaimed automatically.
+ */
+export const RETAINED_ISOLATION_INFIX = ".retained-";
+
 /** Recorded owner of a task-isolation sandbox. */
 export interface IsolationOwner {
 	/** PID of the omp process that created and owns the sandbox. */
@@ -89,29 +96,52 @@ export async function writeIsolationOwner(baseDir: string, id: string): Promise<
  * longer matches is a recycled pid — a different process — and counts as dead.
  */
 export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
+	const owner = await readIsolationOwner(baseDir);
+	return owner !== undefined && (await isIsolationOwnerAlive(owner));
+}
+
+/** The owner recorded in `baseDir`'s marker, or `undefined` when the marker is missing or malformed. */
+export async function readIsolationOwner(baseDir: string): Promise<IsolationOwner | undefined> {
 	let decoded: unknown;
 	try {
 		decoded = await Bun.file(path.join(baseDir, ISOLATION_OWNER_FILE)).json();
 	} catch {
-		return false;
+		return undefined;
 	}
-	if (typeof decoded !== "object" || decoded === null || !("pid" in decoded)) return false;
+	if (typeof decoded !== "object" || decoded === null || !("pid" in decoded)) return undefined;
 	const pid = decoded.pid;
-	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return undefined;
+	const id = "id" in decoded && typeof decoded.id === "string" ? decoded.id : "";
+	const startToken =
+		"startToken" in decoded && typeof decoded.startToken === "string" && decoded.startToken.length > 0
+			? decoded.startToken
+			: undefined;
+	return { pid, id, ...(startToken ? { startToken } : {}) };
+}
+
+/** Whether `owner` is still running; see {@link hasLiveIsolationOwner} for the liveness rules. */
+export async function isIsolationOwnerAlive(owner: IsolationOwner): Promise<boolean> {
 	try {
-		process.kill(pid, 0);
+		process.kill(owner.pid, 0);
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException).code === "ESRCH") return false;
 	}
 	// The pid is live (or unknowable via EPERM). Reject a recycled pid: if the
 	// marker pinned the owner's start-time token, the process wearing that pid
 	// now must still present the same token.
-	if ("startToken" in decoded && typeof decoded.startToken === "string" && decoded.startToken.length > 0) {
-		const current = await processStartToken(pid);
-		if (current !== null && current !== decoded.startToken) return false;
+	if (owner.startToken !== undefined) {
+		const current = await processStartToken(owner.pid);
+		if (current !== null && current !== owner.startToken) return false;
 	}
 	return true;
 }
+
+/**
+ * Marker left in a task-isolation base dir that had to be retained but could not
+ * leave its deterministic slot (the `.retained-` move kept failing): automatic
+ * reclamation must skip it like a moved retained workspace.
+ */
+export const RETAINED_IN_PLACE_FILE = ".omp-retained-in-place";
 
 /** Sidecar recording the native-teardown backend of a retained workspace. */
 export const RETAINED_BACKEND_FILE = ".omp-retained-backend.json";

@@ -65,6 +65,16 @@ async function removeEntry(entry: DiskEntry): Promise<void> {
 	if (entry.kind === "task-isolation") {
 		await stopRetainedMount(entry.path);
 		await releaseOvnfsCheckout(entry.path);
+		// Delete the owner marker last: an interrupted removal (the process
+		// exits mid-way through a multi-GB sandbox) then still reads as the same
+		// dead-owner leftover, with its original age, on the next reclaim pass.
+		const names = await fs.readdir(entry.path).catch((err: unknown) => {
+			if (isEnoent(err)) return [];
+			throw err;
+		});
+		for (const name of names) {
+			if (name !== ISOLATION_OWNER_FILE) await fs.rm(path.join(entry.path, name), { recursive: true, force: true });
+		}
 	}
 	await fs.rm(entry.path, { recursive: true, force: true });
 	await parent?.worktreePrune().catch(() => {});

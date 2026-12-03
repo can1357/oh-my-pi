@@ -1609,7 +1609,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Servers the newest config load left unconnected because a built-in
-	 * transform dropped them, by name. `/mcp list` and the extensions dashboard
+	 * transform dropped them or their `platforms` omit this OS, by name. `/mcp list` and the extensions dashboard
 	 * report them; connecting one by name removes it.
 	 */
 	getBuiltinDrops(): ReadonlyMap<string, MCPDroppedServer> {

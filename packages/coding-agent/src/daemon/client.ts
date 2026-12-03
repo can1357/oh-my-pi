@@ -39,6 +39,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
+import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
 export { canonicalProjectDir };
 
@@ -219,9 +220,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 }
 
 function unreachableError(lastError: Error | undefined): Error {
-	const where = daemonTcpAddress() ? `${DAEMON_TCP_ENV}=${process.env[DAEMON_TCP_ENV]}` : daemonEndpoint();
 	return new Error(
-		`The omp daemon did not answer at ${where} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -706,6 +706,12 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				if (mode === "probe") throw lastError;
 				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
+					// A recent failed start (ours or any other caller's) holds back the next one.
+					const failure = await readStartFailure();
+					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
+					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
+						throw startBackoffError(failure);
+					}
 					spawnDaemon();
 					spawnedAt = Date.now();
 				}
