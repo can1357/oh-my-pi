@@ -287,4 +287,12 @@ describe("absolute PI_CONFIG_DIR", () => {
 		const home = path.join(os.tmpdir(), "some-other-home");
 		expect(getPluginsDir(home)).toBe(path.join(home, ".omp-custom-name", "plugins"));
 	});
+
+	it("expands ~/ against the supplied home in getPluginsDir", () => {
+		// A non-default home must win over os.homedir() for ~/ values too,
+		// or isolated-home callers enumerate the real user's plugin root.
+		process.env.PI_CONFIG_DIR = "~/omp-state";
+		const home = path.join(os.tmpdir(), "some-other-home");
+		expect(getPluginsDir(home)).toBe(path.join(home, "omp-state", "plugins"));
+	});
 });
