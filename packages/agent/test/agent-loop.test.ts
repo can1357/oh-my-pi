@@ -1518,6 +1518,35 @@ describe("agentLoop with AgentMessage", () => {
 			expect(steer.delivered).toBe(true);
 		});
 
+		it("raises the cooperative signal for a peer IRC in wait mode so running work steps aside", async () => {
+			let running = false;
+			let steeringSignal: AbortSignal | undefined;
+			const irc = asideOnce("hasIrcInterrupts", () => running);
+			const work = tool({
+				name: "work",
+				async execute() {
+					running = true;
+					const stepped = await abortedWithin(steeringSignal, 60_000);
+					return { content: [{ type: "text", text: stepped ? "backgrounded" : "finished" }] };
+				},
+			});
+			const { events, mock } = await runLoop({
+				tools: [work],
+				responses: [{ content: [call("work", {}, "tool-1")] }, DONE],
+				interruptMode: "wait",
+				...irc,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
+
+			const end = eventsOf(events, "tool_execution_end").find(e => e.toolName === "work");
+			expect(end?.isError).toBe(false);
+			expect(toolResultText(end!.result)).toBe("backgrounded");
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+		});
+
 		it("keeps a completed error result instead of clobbering it into skipped when a steer aborts the signal (#4752)", async () => {
 			// The tool finishes after the steer aborted its signal with a genuine error result; that
 			// output must survive instead of the "Skipped" placeholder discarding the work.
