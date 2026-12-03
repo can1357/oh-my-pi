@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal now says how many there are
+
 ## [19.4.3] - 2026-12-04
 
 ### Breaking Changes
