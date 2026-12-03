@@ -1,13 +1,9 @@
 import { afterEach, expect, it, mock } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import {
-	__resetAutoQaConsentForTests,
-	resolveAutoQaConsent,
-	setAutoQaConsentHandler,
-} from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
+import { resolveAutoQaConsent, setAutoQaConsentHandler } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { cfgDevAutoqaConsent } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
-afterEach(__resetAutoQaConsentForTests);
+afterEach(() => setAutoQaConsentHandler(null));
 
 it("denies by default without persisting a permanent answer", async () => {
 	const local = Settings.isolated();

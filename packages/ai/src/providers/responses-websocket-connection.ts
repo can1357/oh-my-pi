@@ -165,10 +165,6 @@ export class ResponsesWebSocketConnection {
 		return this.#activeRequest;
 	}
 
-	isBusy(): boolean {
-		return this.#activeRequest || this.isConnecting();
-	}
-
 	isHealthyForReuse(): boolean {
 		if (!this.isOpen()) return false;
 		const maxIdleMs = this.#options.maxIdleReuseMs;
