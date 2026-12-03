@@ -610,6 +610,8 @@ export async function modeService(
 		throw error;
 	}
 	track(session, unit);
+	// A quiet (ownerless) service turned session-held now lives on this lease; turned persistent or detached, it no longer does.
+	trackUnownedLease(session, unit);
 	return unit;
 }
 

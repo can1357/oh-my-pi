@@ -4,7 +4,7 @@
  * launch claim that admits one client's spawn at a time.
  */
 import * as fs from "node:fs/promises";
-import { errorMessage, isEexist, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, isRecord, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { isSameProcess } from "./children";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "./paths";
 
@@ -47,48 +47,25 @@ export async function liveHandover(): Promise<Handover | undefined> {
  */
 export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 	const file = daemonLaunchClaimPath();
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			await fs.writeFile(file, String(process.pid), { flag: "wx", mode: 0o600 });
-			return true;
-		} catch (error) {
-			if (!isEexist(error)) {
-				// Without a claim this caller still launches: coordination must never block recovery.
-				logger.debug("Could not write the daemon launch claim", { error: errorMessage(error) });
-				return true;
+	try {
+		// The check and the takeover run under one OS-backed lock (released if this process dies),
+		// so of the callers that see the same stale claim exactly one replaces it.
+		return await withFileLock(file, async () => {
+			let age: number | undefined;
+			try {
+				age = Date.now() - (await fs.stat(file)).mtimeMs;
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
 			}
-		}
-		let age: number;
-		try {
-			age = Date.now() - (await fs.stat(file)).mtimeMs;
-		} catch (error) {
-			if (isEnoent(error)) continue;
-			logger.debug("Could not read the daemon launch claim", { error: errorMessage(error) });
+			// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
+			// further in the future than `holdMs` (the clock stepped back) is stale as well.
+			if (age !== undefined && Math.abs(age) < holdMs) return false;
+			await fs.writeFile(file, String(process.pid), { mode: 0o600 });
 			return true;
-		}
-		// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
-		// further in the future than `holdMs` (the clock stepped back) is stale as well.
-		if (Math.abs(age) < holdMs) return false;
-		// Take the stale claim over atomically: the rename moves exactly one file, so of the
-		// callers that saw the same stale claim only one gets it, and the others find it gone.
-		const taken = `${file}.${process.pid}.${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
-		try {
-			await fs.rename(file, taken);
-		} catch (error) {
-			if (isEnoent(error)) continue;
-			logger.debug("Could not take over a stale daemon launch claim", { error: errorMessage(error) });
-			return true;
-		}
-		// Between the stat and the rename another caller may have replaced the stale claim with
-		// its own fresh one, which this rename just moved: that caller launches, so this one must not.
-		let takenAge = Number.POSITIVE_INFINITY;
-		try {
-			takenAge = Date.now() - (await fs.stat(taken)).mtimeMs;
-		} catch (error) {
-			logger.debug("Could not read a taken-over daemon launch claim", { error: errorMessage(error) });
-		}
-		await fs.rm(taken, { force: true }).catch(() => undefined);
-		if (Math.abs(takenAge) < holdMs) return false;
+		});
+	} catch (error) {
+		// Without a claim this caller still launches: coordination must never block recovery.
+		logger.debug("Could not take the daemon launch claim", { error: errorMessage(error) });
+		return true;
 	}
-	return false;
 }

@@ -29,6 +29,15 @@ describe("claimDaemonLaunch", () => {
 		expect(await claimDaemonLaunch(1_000)).toBe(true);
 		expect(await claimDaemonLaunch(1_000)).toBe(false);
 	});
+
+	it("admits one of many launchers taking over the same stale claim, and keeps that claim in force", async () => {
+		expect(await claimDaemonLaunch(60_000)).toBe(true);
+		const past = new Date(Date.now() - 120_000);
+		await fs.utimes(daemonLaunchClaimPath(), past, past);
+		const results = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(60_000)));
+		expect(results.filter(Boolean)).toHaveLength(1);
+		expect(await claimDaemonLaunch(60_000)).toBe(false);
+	});
 });
 
 describe("liveHandover", () => {

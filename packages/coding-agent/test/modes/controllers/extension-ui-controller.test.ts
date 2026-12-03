@@ -399,6 +399,25 @@ describe("ExtensionUiController editor UI", () => {
 		expect(seen).toHaveLength(count);
 	});
 
+	it("keeps keys working when a Vim listener throws, and drops listeners on session teardown (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let calls = 0;
+		ui.composer!.onVimChange(() => {
+			calls += 1;
+			throw new Error("listener bug");
+		});
+		h.composer.setVim(true);
+		h.composer.setText("one");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		expect(calls).toBeGreaterThan(0);
+		const seen = calls;
+		h.controller.clearExtensionTerminalInputListeners();
+		h.composer.setVim(false);
+		expect(calls).toBe(seen);
+	});
+
 	it("shows line and view widgets above and below the composer", async () => {
 		const h = makeHarness();
 		const ui = await h.init();

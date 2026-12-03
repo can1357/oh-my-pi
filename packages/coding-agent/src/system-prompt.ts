@@ -605,6 +605,8 @@ export interface BuildSystemPromptOptions {
 	outReplies?: boolean;
 	/** Advertise cross-instance agent addressing. */
 	crossInstanceAgents?: boolean;
+	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
+	agentMessaging?: boolean;
 	/**
 	 * Eval preludes advertised by this prompt. Each prelude's `guidance` is
 	 * appended as its own block after the rendered template, so custom templates
@@ -753,6 +755,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		settingsApproval = false,
 		outReplies = false,
 		crossInstanceAgents = false,
+		agentMessaging = true,
 		evalPreludes = [],
 		model,
 		includeModelInPrompt = true,
@@ -1068,6 +1071,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		outReplies,
 		crossInstanceAgents,
 		subagent,
+		agentMessaging,
 	};
 	const filteredSkills = renderSkillDescriptions(
 		hasSkillReader ? skills.filter(skill => isSkillListed(skill, hiddenSkills)) : [],

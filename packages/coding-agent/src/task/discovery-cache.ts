@@ -10,8 +10,9 @@ import { parseAgent } from "./agents";
 import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";
 
-// Release changes also invalidate parser output and tool-name normalization.
-const CACHE_VERSION = `${packageJson.version}:1`;
+// Release changes also invalidate parser output and tool-name normalization. Bump the
+// revision whenever the parser gains a field (2: `memory`), so a same-version cache reparses.
+const CACHE_VERSION = `${packageJson.version}:2`;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
 
 interface CachedAgent {

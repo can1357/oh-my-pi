@@ -656,6 +656,11 @@ export class ExtensionRunner {
 	#compactFn: (instructionsOrOptions?: string | CompactOptions) => Promise<void> = async () => {};
 	#getSystemPromptFn: () => string[] = () => [];
 	#getSkillsFn: () => readonly Skill[] = () => [];
+
+	/** The session's skills as frozen copies: an extension can read them but never edit the records `skill://` resolves. */
+	#skillsView(): readonly Readonly<Skill>[] {
+		return this.#getSkillsFn().map(skill => Object.freeze({ ...skill }));
+	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -2152,7 +2157,7 @@ export class ExtensionRunner {
 			void this.runtime.sendUserMessage(text, options);
 		};
 		const getSessionModes = () => this.#sessionModes;
-		const getSkills = () => this.#getSkillsFn();
+		const getSkills = () => this.#skillsView();
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2280,7 +2285,7 @@ export class ExtensionRunner {
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
-		const getSkills = () => this.#getSkillsFn();
+		const getSkills = () => this.#skillsView();
 		return {
 			...this.createContext(),
 			// The spread copied a snapshot; keep the list live across `reload()`.
