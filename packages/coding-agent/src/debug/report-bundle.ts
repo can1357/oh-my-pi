@@ -22,6 +22,7 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { isAdvisorTranscriptName, JSONL_SUFFIX } from "../advisor/transcript-names";
 import { resolveLocalRoot } from "../internal-urls/local-root";
+import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -482,7 +483,9 @@ function isOutsideSessionDir(sessionDir: string, candidate: string): boolean {
 /**
  * The session folder and child directories with regular non-advisor sibling transcripts are spill roots.
  * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
- * Compare names exactly: a `local/` child has the local role and can also be a spill root.
+ * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
+ * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
+ * volume, can share the folder with the session's `local://` root.
  * Only roots look for transcripts and descend into children. Each root also checks for a
  * temporary `local://` directory outside the session tree, even if the root itself is missing.
  * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
@@ -542,8 +545,8 @@ async function* sessionSpillDirs(
 	for (const entry of entries) {
 		if (isSpillRoot && entry.isDirectory()) {
 			const name = entry.name;
-			const isLocal = name === "local";
-			const isRoot = transcriptStems?.has(name) ?? false;
+			const isLocal = name === LOCAL_ROOT_DIR;
+			const isRoot = name.toLowerCase() !== LOCAL_ROOT_DIR && (transcriptStems?.has(name) ?? false);
 			if (isLocal || isRoot) {
 				const child = path.join(directory, name);
 				yield* sessionSpillDirs(
