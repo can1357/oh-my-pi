@@ -33,9 +33,6 @@ import type { Subprocess } from "bun";
  * teardown semantics.
  */
 
-/** Minimal inbound contract shared by every worker: a correlated `ping`. */
-export type WorkerInboundBase = { type: "ping"; id: string };
-
 /** Structured log line forwarded from a worker to the parent logger. */
 export type WorkerLogMessage = {
 	type: "log";
@@ -53,17 +50,6 @@ export interface WorkerHandle<Inbound, Outbound> {
 	onMessage(handler: (message: Outbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
 	terminate(): Promise<void>;
-}
-
-/**
- * A {@link WorkerHandle} that can also be (un)referenced so a pending request
- * keeps the parent event loop alive while an idle worker never blocks exit.
- */
-export interface RefCountedWorkerHandle<Inbound, Outbound> extends WorkerHandle<Inbound, Outbound> {
-	/** Re-reference the subprocess so a pending request keeps the parent event loop alive. */
-	ref(): void;
-	/** Drop the reference once the worker is idle so it never blocks process exit. */
-	unref(): void;
 }
 
 /** The raw spawned subprocess plus the parent-side fan-out sets. */

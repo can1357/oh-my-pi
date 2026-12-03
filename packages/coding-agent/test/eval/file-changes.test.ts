@@ -3,10 +3,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import type { FileChange } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "../helpers/codingagen-11";
 import { commitFiles, initRepo } from "../helpers/tcodingagen38";
 
-const sandbox = evalToolSandbox("eval-file-changes");
+const sandbox = evalToolSandbox("eval-file-changes", { trackFileChanges: true });
 
 const CELLS = {
 	js: [
@@ -143,6 +145,62 @@ describe("eval file changes", () => {
 			},
 		);
 	}
+
+	it("journals eligible repo text and skips loose datasets, credentials, artifacts and oversized rewrites", async () => {
+		const root = await fs.realpath(sandbox.dir());
+		const cwd = path.join(root, "repo");
+		const artifacts = path.join(cwd, "private-artifacts");
+		await using scratch = await TempDir.create("@omp-eval-scratch-");
+		const temporary = scratch.join("note.txt");
+		const csv = path.join(cwd, "small.csv");
+		const large = path.join(cwd, "large.csv");
+		const env = path.join(cwd, ".env.production");
+		const cases = path.join(root, "dataset", "cases");
+		const newFiles = Array.from({ length: 6 }, (_, index) => path.join(cwd, `source-${index}.ts`));
+		const state = path.join(artifacts, "transcript.txt");
+		await fs.mkdir(cwd);
+		await initRepo(cwd);
+		await Bun.write(csv, "old\n");
+		await Bun.write(large, Buffer.alloc(10 * 1024 * 1024, 97));
+		const records: FileChange[] = [];
+		const session = sandbox.session(
+			{},
+			{
+				cwd,
+				getArtifactsDir: () => artifacts,
+				recordFileChange: ({ path, before, after }) => {
+					records.push({ path, before, after });
+				},
+			},
+		);
+		const result = await new EvalTool(session).execute("loose-files", {
+			language: "js",
+			code: [
+				`await Bun.write(${JSON.stringify(csv)}, "new\\n");`,
+				`for (let i = 0; i < 32; i++) await Bun.write(${JSON.stringify(cases)} + "/" + i + "/intent.json", "{}");`,
+				`await write(${JSON.stringify(path.join(cases, "summary.csv"))}, "32");`,
+				`for (const file of ${JSON.stringify(newFiles)}) await write(file, "export {};\\n");`,
+				`await write(${JSON.stringify(env)}, "test-secret");`,
+				`await write(${JSON.stringify(temporary)}, "scratch");`,
+				`await Bun.write(${JSON.stringify(state)}, "test-private");`,
+				`await write(${JSON.stringify(large)}, "short now");`,
+			].join("\n"),
+		});
+		expect(result.isError).not.toBe(true);
+		const eligible = [csv, ...newFiles].sort();
+		expect(records.map(record => record.path).sort()).toEqual(eligible);
+		expect(records.find(record => record.path === csv)).toEqual({ path: csv, before: "old\n", after: "new\n" });
+		expect(result.details?.changes?.map(change => change.args?.path).sort()).toEqual(eligible);
+		// Exclusion affects attribution, not the underlying writes.
+		expect(await Bun.file(path.join(cases, "31", "intent.json")).text()).toBe("{}");
+		expect(await Bun.file(path.join(cases, "summary.csv")).text()).toBe("32");
+		expect(await Promise.all([env, temporary, state, large].map(file => Bun.file(file).text()))).toEqual([
+			"test-secret",
+			"scratch",
+			"test-private",
+			"short now",
+		]);
+	});
 
 	it("js: lists a file the cell changed through both sh() and its own I/O once, with the net diff", async () => {
 		const root = await fs.realpath(sandbox.dir());
