@@ -469,7 +469,7 @@ describe("github tool", () => {
 		it("returns GitHub images as model image content", async () => {
 			mockJson({ type: "file", encoding: "base64", content: TINY_PNG_BASE64 });
 			const tool = new GithubTool(
-				createSession("/tmp/test", Settings.isolated({ "github.enabled": true, "images.autoResize": false })),
+				createSession("/tmp/test", Settings.isolated({ "github.enabled": true, "images.noAutoResize": true })),
 			);
 
 			const result = await read(tool, "anomalyco/opencode", "assets/screenshot.png");
