@@ -98,7 +98,7 @@
 - New Hindsight seed mental models get a full refresh every Sunday at 03:00 UTC to limit growth from incremental updates. This requires Hindsight 1.1 or later; existing models keep their schedules ([#21353](https://github.com/can1357/oh-my-pi/pull/21353) by [@enieuwy](https://github.com/enieuwy)).
 - Clearing the artifact cache from `/debug` removes only artifact directories from sessions unused for 30 days and preserves session transcripts ([#21361](https://github.com/can1357/oh-my-pi/issues/21361)).
 - Persistent headless and WebKit tabs can close when idle after you leave their session. Forks and branches retain them, and Chrome relay tabs stay open ([#21359](https://github.com/can1357/oh-my-pi/issues/21359), [#21386](https://github.com/can1357/oh-my-pi/pull/21386) by [@joesphan](https://github.com/joesphan)).
-- Subagents stay inside the active `enabledModels` scope: a requested model, agent override, frontmatter model, parent-model auth fallback, retry fallback, prewalk target or Fireworks Fast degrade can no longer move a subagent onto a model outside it ([#14381](https://github.com/can1357/oh-my-pi/issues/14381)).
+- Subagents stay inside the active `enabledModels` scope: a requested model, agent override, frontmatter model, parent-model auth fallback, retry fallback, prewalk target, Fireworks Fast degrade or restored child session can no longer move a subagent onto a model outside it ([#14381](https://github.com/can1357/oh-my-pi/issues/14381), [#21534](https://github.com/can1357/oh-my-pi/pull/21534) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.4.1] - 2026-12-01
 
