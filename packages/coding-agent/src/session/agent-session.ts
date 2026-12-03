@@ -695,7 +695,8 @@ const IDLE_DELIVERY_WINDOW_MS = 1_000;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * Yield-queue kind of a `deliver: "idle"` job's result (see {@link AsyncJob.deliver}): built like an async-result,
- * but it never schedules an idle flush. The next turn that runs anyway takes it along, at a prompt or a step boundary.
+ * but it never starts or extends a turn on its own. A turn that runs anyway takes it along: a prompt or a wake in its
+ * first request, a running turn after a tool batch or next to another delivery.
  */
 const HELD_ASYNC_RESULT_KIND = "async-result-held";
 /**
@@ -2203,8 +2204,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				observation = this.#startTurnObservation(records);
-				// Background deliveries queued meanwhile ride this turn instead of starting the next one.
-				delivery = this.yieldQueue.takeIdle();
+				// Deliveries queued meanwhile, held ones too, ride this turn instead of starting the next one.
+				delivery = this.yieldQueue.takeIdle([HELD_ASYNC_RESULT_KIND]);
 				const delivered = delivery.messages;
 				return this.agent.prompt(
 					delivered.length > 0 ? [...records, ...this.#withPreludeGuide(delivered)] : records,
@@ -2998,12 +2999,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the same boundary; peeking them lets a `wait` return early rather than
 		// miss a queued notice. Entries consumed elsewhere since they queued (an
 		// eval cell awaiting the job) are dropped by the drain, so they must not
-		// cut a wait short.
+		// cut a wait short. Held results (`deliver: "idle"`) interrupt nothing:
+		// they wait for a boundary, and a `wait` watching their job sees it settle.
 		this.agent.hasBackgroundCompletions = () =>
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(HELD_ASYNC_RESULT_KIND);
+			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE);
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
@@ -3016,7 +3017,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
+			// A held result never extends a finished turn on its own: at the stop boundary it rides along with another
+			// delivery, or stays for the next turn that runs anyway.
+			const holdBack = boundary === "stop";
+			queued.push(...this.yieldQueue.drainLazy(holdBack ? [HELD_ASYNC_RESULT_KIND] : []));
+			if (holdBack) queued.push(() => (hasDelivery ? this.yieldQueue.take(HELD_ASYNC_RESULT_KIND) : null));
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
 			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
 			const thunks: AsideMessage[] = queued.map(entry => () => {
@@ -3215,6 +3220,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isStale,
 				build: buildAsyncResultBatchMessage,
 				skipIdleFlush: true,
+				rideAlong: true,
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
