@@ -2,28 +2,31 @@
 
 ## [Unreleased]
 
-### Added
-
-- `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
-- `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession`, `resolveTouchScope()` and `hasSeccompTracking()`.
-
 ### Breaking Changes
 
-- `TouchOwner` now receives file reports for `TouchSession` directly; `reportTouch()` and the JSON touch socket protocol were removed.
-- `resolveSnapcompactFont()` returns a promise and runs on a worker; the first lookup reads only each face's `cmap` table instead of the whole font file once per face ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
+- `TouchOwner` now receives file reports directly from `TouchSession`. `reportTouch()` and the JSON touch socket protocol have been removed.
+- `TouchSession` and `ShellFilesystem.onFileChange` now use the destination Git worktree’s ignore rules rather than the launch directory’s and skip writes outside Git worktrees. `resolveTouchScope()` and `TouchScope` have been removed; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
+- `resolveSnapcompactFont()` now returns a promise. Font lookup no longer blocks the caller, and the first lookup reads less font data ([#21366](https://github.com/can1357/oh-my-pi/issues/21366)).
+
+### Added
+
+- Windows native addons for x64 and ARM64, including the addon embedded in standalone `omp.exe`, now carry timestamped Authenticode signatures from Stencil Labs, Inc.
+- `PI_DISABLE_TIMEOUT_BUILTIN` makes the shell's `timeout` run the system binary instead of the built-in, like `PI_DISABLE_NOHUP_BUILTIN` does for `nohup` ([#21503](https://github.com/can1357/oh-my-pi/pull/21503) by [@koeria](https://github.com/koeria))
+- Hosts can pass a `ShellDeadline` as the `deadline` option to `Shell.run` and pause or resume it without counting paused time against the run.
+- `ShellFilesystem.onFileChange` now reports file changes made by programs launched from the shell: the entire process tree on Linux when seccomp tracking is available, and Python, Node.js, and Bun processes on other platforms via `PI_TOUCH_SOCK`. Hosts can use `TouchSession` to receive reports and `hasSeccompTracking()` to check availability.
 
 ### Changed
 
-- Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
+- Unlabeled edges in Mermaid flowcharts and state diagrams now take a straighter route when one is available at the same length ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
 ### Fixed
 
-- Commits made by the commit helper take their identity and run their hooks from the file `GIT_CONFIG_GLOBAL` names, as `git commit` does ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Hooks the commit helper runs itself now see `GIT_EXEC_PATH` and the Git exec directory first on `PATH`, as under `git commit`, so formatters that detect hook mode by `GIT_EXEC_PATH` no longer stage unselected files into a selective commit ([#21464](https://github.com/can1357/oh-my-pi/issues/21464))
-- Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
-- Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
-- `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))
-- Fixed `press()` on Windows refusing an item of a WPF app's open context menu or submenu with `BackgroundUnavailable` ("can take foreground") while that app's window held the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed SIXEL table charts and other images with a transparent top edge appearing blank in Zellij ([#21524](https://github.com/can1357/oh-my-pi/issues/21524)).
+- The commit helper now honors `GIT_CONFIG_GLOBAL` for commit identity and hook configuration and runs hooks with the same `GIT_EXEC_PATH` and Git executable search order as `git commit`. This prevents affected formatter hooks from staging unselected files during selective commits ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926), [#21464](https://github.com/can1357/oh-my-pi/issues/21464)).
+- Fixed crashes and corrupted superscripts or subscripts after emphasized punctuation in `renderHtml` and `Reader` ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat)).
+- The built-in `sed` now treats escaped dollar signs and carets in regular expressions as literal characters rather than anchors ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
+- For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
+- On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.4.1] - 2026-12-01
 
