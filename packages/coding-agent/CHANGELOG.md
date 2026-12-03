@@ -8,6 +8,7 @@
 
 ### Added
 
+- Composer predictions for saved sessions are recorded in local `history.db`; `omp stats --predictions` reports how many offered alternatives you accepted
 - The `usage` status segment shows `limited 1/2 (10h 42m)` when a provider's retry-after refusal (e.g. a Gemini daily per-user quota) stopped some of its accounts for the active model, refreshing right after the failed turn; `/usage` lists the same accounts as exhausted until their reset
 - SDK `allowRestrictedExtensionTools: true` lets a `restrictToolNames` session (and its restricted subagents) admit tools registered by its bound extensions, including same-name overrides such as a sandboxed `bash`; they start active only when named in `toolNames` ([#20291](https://github.com/can1357/oh-my-pi/issues/20291))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
