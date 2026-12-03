@@ -800,9 +800,14 @@ function mergeDynamicModel<TApi extends Api>(
 	// override is transport-scoped, so a bundled row authored for one API must
 	// not follow an id whose discovered route moved: Copilot's chat-completions
 	// rows carry `supportsReasoningEffort: false`, which would silently strip
-	// the effort dial once the id is pinned to Responses (#12901).
+	// the effort dial once the id is pinned to Responses (#12901). On the same
+	// transport the live keys win key by key, so a static-only override such as
+	// `openRouterRouting` survives discovery that reports other facts.
+	const staticCompat = dynamicModel.api === existingModel.api ? existingModel.compatConfig : undefined;
 	const compat =
-		dynamicModel.compatConfig ?? (dynamicModel.api === existingModel.api ? existingModel.compatConfig : undefined);
+		staticCompat && dynamicModel.compatConfig
+			? { ...staticCompat, ...dynamicModel.compatConfig }
+			: (dynamicModel.compatConfig ?? staticCompat);
 	// A live row that trusts only its own thinking (e.g. CoralBricks' advertised
 	// ladder) must not inherit the fallback's dial. Cached rows lose an
 	// explicit `thinking: undefined` to JSON, so the spread alone would.
