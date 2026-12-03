@@ -227,6 +227,12 @@ A rule's own `repeatMode` frontmatter key (`once`, `after-gap`, or `always`) ove
 
 A turn spawned by a reminder therefore cannot re-fire the same rule: each firing starts at most one extra turn, and a model that repeats the match while answering the reminder is not interrupted or prompted again.
 
+### Suspending rules with `/ttsr`
+
+`/ttsr` (or `/ttsr list`) lists the active rules and which are suspended. `/ttsr once [rule...]` arms a suspension that the next prompt, steer or follow-up the user sends claims once a run delivers it; it then covers that whole session run, auto-retries, compaction continuations and TTSR rewinds included, and ends when the run closes or a transition abandons it. Agent-started turns (wakes, background deliveries) never claim it. `/ttsr suspend [rule...]` suspends rules until `/ttsr resume`, transcript rewinds and retries included, and `/ttsr resume` ends every suspension. With no rule names every rule is suspended; names that match no active rule are reported and skipped, and when no name matches nothing is suspended.
+
+A suspended rule is held back in `TtsrManager.#canTrigger`, so it neither matches nor is recorded as injected: it fires again once the suspension ends, even under `repeatMode: "once"`. Starting a new session, switching to another one, or clearing the context (`/clear`) ends every suspension, so the new transcript starts with every rule active.
+
 ## 6. Event emission and extension/hook surfaces
 
 ### Session event

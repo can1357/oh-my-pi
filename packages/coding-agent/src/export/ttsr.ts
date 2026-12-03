@@ -578,6 +578,7 @@ export class TtsrManager {
 	#canMatchText = false;
 	#canMatchThinking = false;
 	#hasJudgedRules = false;
+	#suspended: ((rule: Rule) => boolean) | undefined;
 
 	constructor(settings?: TtsrSettingsSource) {
 		if (typeof settings === "function") {
@@ -593,8 +594,17 @@ export class TtsrManager {
 		return this.#settingsSource();
 	}
 
+	/**
+	 * Holds back rules `suspended` reports while it does: they neither match nor
+	 * count as injected, so each fires again once its suspension ends.
+	 */
+	setSuspension(suspended: ((rule: Rule) => boolean) | undefined): void {
+		this.#suspended = suspended;
+	}
+
 	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
 	#canTrigger(rule: Rule): boolean {
+		if (this.#suspended?.(rule)) return false;
 		const record = this.#injectionRecords.get(rule.name);
 		if (!record) {
 			return true;

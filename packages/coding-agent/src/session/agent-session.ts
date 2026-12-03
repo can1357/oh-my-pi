@@ -4019,6 +4019,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#ttsr.manager;
 	}
 
+	/** Stream-rule coordinator; `/ttsr` lists and suspends rules through it. */
+	get ttsr(): TtsrCoordinator {
+		return this.#ttsr;
+	}
+
 	/** Secret obfuscator, when secrets are configured; /share redaction reuses it. */
 	get obfuscator(): SecretObfuscator | undefined {
 		return this.#obfuscator;
@@ -4896,14 +4901,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// never revoke a foreground-control grant acquired by a later prompt.
 		const computerControlRevocation =
 			event.type === "agent_end" ? revokeComputerControlForOwner(this.#eval.getKernelOwnerId()) : undefined;
-		// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
-		// synthetic continues and agent-sent messages (subagent budget steers) never do.
-		if (
-			event.type === "message_start" &&
-			isUserAuthoredMessage(event.message) &&
-			!(event.message.role === "user" && (event.message.synthetic || event.message.attribution === "agent"))
-		) {
-			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+		if (event.type === "message_start") {
+			const message = event.message;
+			// Only the user's own prompt, steer or follow-up lifts the computer-use stop their Escape set;
+			// synthetic continues and agent-sent messages (subagent budget steers) never do.
+			const userAuthored =
+				isUserAuthoredMessage(message) &&
+				!(message.role === "user" && (message.synthetic || message.attribution === "agent"));
+			if (userAuthored) resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
+			// The run delivering one, or the user's `.`/`c` continue directive, answers the user and claims an
+			// armed `/ttsr once`; a message recorded without a turn leaves it armed.
+			if (
+				(userAuthored || (message.role === "developer" && message.userInitiated === true)) &&
+				this.agent.state.isStreaming
+			) {
+				this.#ttsr.onUserPrompt();
+			}
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6796,6 +6809,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
 	#closeRun(): void {
 		this.#runActive = false;
+		this.#ttsr.onRunEnd();
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
@@ -8033,6 +8047,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
+		this.#ttsr.resumeRules();
 		this.#irc.drainIdleWakes();
 		this.#pendingNextTurnMessages = [];
 		this.#pendingExcludedRows = [];
@@ -13862,6 +13877,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#irc.clearPending();
 			this.#sessionGeneration++;
+			// Stream-rule suspensions belong to the replaced transcript.
+			this.#ttsr.resumeRules();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -15955,6 +15972,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) {
+				// Stream-rule suspensions stay with the session they were set in.
+				this.#ttsr.resumeRules();
 				this.#recordActivation();
 				this.#releasePersistedBrowserTabs();
 			}
