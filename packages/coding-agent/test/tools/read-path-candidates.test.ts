@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
 import { readPathCandidates } from "../../src/tools/path-utils";
+
+const resolveWin32 = (filePath: string) => path.win32.resolve("C:\\work", filePath);
+const resolvePosix = (filePath: string) => path.posix.resolve("/work", filePath);
 
 describe("readPathCandidates shell-unescaped fallback", () => {
 	test.each([
@@ -12,10 +16,19 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		expect([...readPathCandidates(pasted)].slice(0, 2)).toEqual([pasted, unescaped]);
 	});
 
-	test.each(["C:\\Photos\\#2026\\shot.png", "C:\\Photos\\(old)\\shot.png", "\\\\server\\share\\(old)\\shot.png"])(
-		"never unescapes the separators of %s",
-		windowsPath => {
-			expect([...readPathCandidates(windowsPath)]).toEqual([windowsPath]);
-		},
-	);
+	test.each([
+		"C:\\Photos\\#2026\\shot.png",
+		"C:\\Photos\\(old)\\shot.png",
+		"\\\\server\\share\\(old)\\shot.png",
+		".\\shots\\,draft\\image.png",
+	])("on Windows never unescapes the separators of %s", windowsPath => {
+		expect([...readPathCandidates(windowsPath, resolveWin32)]).toEqual([resolveWin32(windowsPath)]);
+	});
+
+	test.each([
+		["/tmp/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Shot 2026-12-02, at 1.28.04 PM.png"],
+		["Shot\\ 1\\,\\ draft.png", "/work/Shot 1, draft.png"],
+	])("on POSIX tries %s literally, then as %s", (pasted, unescaped) => {
+		expect([...readPathCandidates(pasted, resolvePosix)].slice(0, 2)).toEqual([resolvePosix(pasted), unescaped]);
+	});
 });
