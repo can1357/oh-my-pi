@@ -17,17 +17,12 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		],
 		[".\\\\shots\\\\My\\ Shot.png", "C:\\work\\shots\\My\\ Shot.png", "C:\\work\\shots\\My Shot.png"],
 		["C:/shots/image\\,\\ 1.png", "C:\\shots\\image\\,\\ 1.png", "C:\\shots\\image, 1.png"],
+		// `printf %q` of the current-drive `\Shot,draft.png`; as written it is the UNC share `\\Shot\,draft.png`.
+		["\\\\Shot\\,draft.png", "\\\\Shot\\,draft.png\\", "C:\\Shot,draft.png"],
+		// A separator that looks like an escape is still tried as a separator first.
+		["shots\\,draft\\image.png", "C:\\work\\shots\\,draft\\image.png", "C:\\work\\shots,draft\\image.png"],
 	])("on Windows tries %s as %s, then %s", (pasted, literal, unescaped) => {
 		expect([...readPathCandidates(pasted, resolveWin32)].slice(0, 2)).toEqual([literal, unescaped]);
-	});
-
-	test.each([
-		"C:\\Photos\\#2026\\shot.png",
-		"C:\\Photos\\(old)\\shot.png",
-		"\\\\server\\share\\(old)\\shot.png",
-		".\\shots\\,draft\\image.png",
-	])("on Windows never unescapes the separators of %s", windowsPath => {
-		expect([...readPathCandidates(windowsPath, resolveWin32)]).toEqual([resolveWin32(windowsPath)]);
 	});
 
 	test.each([

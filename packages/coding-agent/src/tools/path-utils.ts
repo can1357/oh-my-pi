@@ -63,15 +63,12 @@ function tryCurlyQuoteVariant(filePath: string): string {
 export const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
 
 /**
- * Shell-unescaped form of the raw `filePath`, tried only after the literal one. `\` is a Windows separator,
- * so it is unescaped only when the raw path or its `resolved` form holds a `/` (every POSIX path), or the
- * raw path holds a doubled `\\` past a UNC root (`printf %q` turns `C:\Photos\My Shot.png` into
- * `C:\\Photos\\My\ Shot.png`). It reads the raw path because Windows resolution collapses that `\\`.
+ * Shell-unescaped form of the raw `filePath` (`\\Shot\,draft.png` → `\Shot,draft.png`), read before
+ * resolution collapses a doubled `\\`. It is tried only after the literal path, so a `\` that is a Windows
+ * separator (`shots\,draft\image.png`) still names the literal file when that exists.
  */
-function tryShellEscapedPath(filePath: string, resolved: string): string {
-	if (!filePath.includes("\\")) return filePath;
-	if (!filePath.includes("/") && !resolved.includes("/") && !filePath.includes("\\\\", 1)) return filePath;
-	return filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
+function tryShellEscapedPath(filePath: string): string {
+	return filePath.includes("\\") ? filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1") : filePath;
 }
 
 function fileExistsSync(filePath: string): boolean {
@@ -1309,7 +1306,7 @@ export async function partitionExistingPaths(
  */
 export function* readPathCandidates(filePath: string, resolve: (filePath: string) => string): Generator<string> {
 	const resolved = resolve(filePath);
-	const shellEscapedVariant = tryShellEscapedPath(filePath, resolved);
+	const shellEscapedVariant = tryShellEscapedPath(filePath);
 	const baseCandidates = shellEscapedVariant !== filePath ? [resolved, resolve(shellEscapedVariant)] : [resolved];
 	yield* baseCandidates;
 	for (const baseCandidate of baseCandidates) {

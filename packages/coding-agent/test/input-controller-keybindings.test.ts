@@ -244,10 +244,13 @@ describe("InputController keybinding setup", () => {
 			["//server/share\\#2026\\shot.png", "//server/share\\#2026\\shot.png"],
 			["C:\\\\Photos\\\\My\\ Shot.png", "C:\\\\Photos\\\\My\\ Shot.png"],
 			["C:\\\\Photos\\#2026\\shot.png", "C:\\\\Photos\\#2026\\shot.png"],
-			["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\server\\share\\My Shot.png"],
+			["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\\\\\server\\\\share\\\\My\\ Shot.png"],
 			[".\\shots\\,draft\\image.png", ".\\shots\\,draft\\image.png"],
 			["..\\shots\\#2026\\image.png", "..\\shots\\#2026\\image.png"],
 			["./shots/image\\,\\ 1.png", "./shots/image, 1.png"],
+			["shots\\,draft\\image.png", "shots\\,draft\\image.png"],
+			["\\shots\\,draft\\image.png", "\\shots\\,draft\\image.png"],
+			["~/Desktop/Shot\\,\\ 1.png", "~/Desktop/Shot, 1.png"],
 		]) {
 			const t = createContext();
 			deliverPastesToComposer(t);

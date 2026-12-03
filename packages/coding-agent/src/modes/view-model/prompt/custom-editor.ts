@@ -1,5 +1,4 @@
 import * as url from "node:url";
-import { isFullyQualifiedPath } from "@oh-my-pi/pi-utils";
 import { SHELL_ESCAPED_PATH_CHAR_REGEX } from "../../../tools/path-utils";
 import { isVideoPath } from "../../../utils/video-preview";
 
@@ -43,6 +42,12 @@ const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
 const FILE_URI_REGEX = /^file:\/\//i;
+
+/**
+ * Starts a terminal shell-escapes (`/`, `~/`, `./`, `../`). A Windows path never starts so; its `\` may be a
+ * separator, so {@link normalizePastedPath} keeps it literal.
+ */
+const POSIX_ANCHORED_PATH_REGEX = /^(?:\/(?!\/)|\\?~\/|\.\.?\/)/;
 
 /**
  * Alternation of the filesystem prefixes that make a path unambiguously
@@ -106,18 +111,18 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
-	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`) or a `.\`/`..\` start: `\` may be a
-	// separator even after a `/` root (`C:/Photos\#2026\shot.png`, `.\shots\,draft\image.png`), so the path stays
-	// literal; `resolveReadPath` tries the literal path first and its shell-unescaped form
-	// (`C:\\Photos\\My\ Shot.png`) only when the literal one is missing.
-	if (isFullyQualifiedPath(unquoted, "win32") || /^\.\.?\\/.test(unquoted)) return unquoted;
+	// Only a POSIX-anchored path is shell-unescaped here. Any other (`C:\`, `C:/`, `\\server`, `//server`,
+	// `.\`, `\shots`, `shots\,draft\image.png`) may use `\` as a separator, so it stays literal;
+	// `resolveReadPath` tries it as written first and its shell-unescaped form only when that is missing.
+	if (!POSIX_ANCHORED_PATH_REGEX.test(unquoted)) return unquoted;
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 
 function isExplicitPastedPath(path: string): boolean {
 	if (ABSOLUTE_PATH_PREFIX_REGEX.test(path) || /^\.\.?[\\/]/.test(path)) return true;
 	if (URI_SCHEME_REGEX.test(path)) return false;
-	return path.includes("\\");
+	// A `\` left after shell unescaping is a Windows separator (`shots\draft.png`); `Shot\ 1.png` is an escaped name.
+	return path.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1").includes("\\");
 }
 
 /** A pasted local image or video can become a vision-ready image attachment. */
