@@ -1245,7 +1245,8 @@ For `anthropic-messages` models the runtime uses a separate `AnthropicCompat` sh
 (`packages/catalog/src/types.ts`). The `models.yml` schema exposes the strict-tools opt-out as a
 top-level provider field; inside `compat` it honors every shared key that also names an
 `AnthropicCompat` field: `supportsContextManagement`, `supportsEagerToolInputStreaming`,
-`supportsForcedToolChoice`, `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
+`supportsForcedToolChoice`, `supportsNoneToolChoice` (`false` sends `toolChoice: "none"` by omitting
+`tools` and `tool_choice`, for endpoints that ignore `{ type: "none" }`), `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
 `replayUnsignedThinking`, `bedrockMessagesApi`, `stripImageInput`, and `streamIdleTimeoutMs`. Other Anthropic-side knobs
 are supplied by built-in catalog metadata and are not configurable here — `applyCompatOverrides`
 drops override keys the resolved shape does not declare.
