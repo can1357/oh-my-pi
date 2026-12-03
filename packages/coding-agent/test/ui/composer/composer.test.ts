@@ -607,3 +607,37 @@ describe("IME-safe cursor layout", () => {
 		expect(last).not.toBe(BOX_BOTTOM);
 	});
 });
+
+describe("push-to-talk mic glyph", () => {
+	const MIC = "M";
+	const last = (composer: Composer) => rows(composer, 20).at(-1) ?? "";
+
+	test("takes the caret's cell at the end of the draft when the hardware cursor marks the caret", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(`hi${MIC}`);
+		composer.setCaretGlyph(undefined);
+		expect(last(composer)).not.toContain(MIC);
+	});
+
+	test("takes the caret's cell in Vim normal mode, where the end-of-line caret is a block", () => {
+		const { composer, type } = make({ vim: true });
+		type("\x1b");
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(MIC);
+	});
+
+	test("hides the hardware cursor while it shows and brings it back after", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		const env = corpusEnvironment("dark");
+		env.setFocus(composer.field);
+		const cursor = () => paintNode(env, composer.node, 20).cursor;
+		expect(cursor()).toBeDefined();
+		composer.setCaretGlyph(MIC);
+		expect(cursor()).toBeUndefined();
+		composer.setCaretGlyph(undefined);
+		expect(cursor()).toBeDefined();
+	});
+});

@@ -1292,6 +1292,21 @@ export const cfgBareExitOnEmptySession = register({
 	},
 });
 
+export const cfgConfirmExit = register({
+	id: "input.confirmExit",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Exit Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+d")} on an empty editor does before quitting: nothing (quit at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
 export const cfgBareSlashCommands = register({
 	id: "input.bareSlashCommands",
 	type: "boolean",

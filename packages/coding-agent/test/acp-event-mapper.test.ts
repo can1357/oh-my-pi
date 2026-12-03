@@ -220,7 +220,26 @@ describe("ACP event mapper", () => {
 			status: "pending",
 			rawInput: args,
 			content: [text("$ npm run check")],
+			_meta: { intent: "Running command" },
 		} as unknown as Update);
+	});
+
+	it("exposes the brief intent label as _meta.intent on command and other tool starts", () => {
+		expect(one(start("bash", { command: "ls" }, { intent: "  Listing files: why not  " }))).toMatchObject({
+			title: "$ ls",
+			_meta: { intent: "Listing files" },
+		});
+		const read = one(start("read", { path: "README.md" }, { intent: "Reading docs" }));
+		expect(read).toMatchObject({ title: "Reading docs", _meta: { intent: "Reading docs" } });
+	});
+
+	it("omits _meta.intent when the call has no intent", () => {
+		for (const update of [
+			one(start("bash", { command: "ls" })),
+			one(start("read", { path: "a" }, { intent: " " })),
+		]) {
+			expect("_meta" in update).toBe(false);
+		}
 	});
 
 	it.each([
@@ -475,6 +494,7 @@ describe("ACP event mapper", () => {
 			expected: {
 				title: "Checking timing",
 				rawInput: { i: "Checking timing: Does Retry-After override the timer?" },
+				_meta: { intent: "Checking timing" },
 			},
 		},
 		{
@@ -482,7 +502,12 @@ describe("ACP event mapper", () => {
 			toolName: "task",
 			args: { tasks: [] },
 			intent: "Waiting for agents",
-			expected: { name: "task", title: "Waiting for agents", kind: "other" },
+			expected: {
+				name: "task",
+				title: "Waiting for agents",
+				kind: "other",
+				_meta: { intent: "Waiting for agents" },
+			},
 		},
 		{
 			name: "a control-URL write",
