@@ -1323,8 +1323,7 @@ pub fn replace_text(
 				.iter()
 				.map(|replacement| ExcludedRange {
 					start_index: replacement.start,
-					// Exclude a zero-width match on the next search, even at EOF.
-					end_index:   replacement.end.max(replacement.start + 1),
+					end_index:   replacement.end,
 				})
 				.collect();
 			let outcome =
@@ -1364,7 +1363,7 @@ pub fn replace_text(
 			}
 			replacements.push(Replacement {
 				start: matched.start_index,
-				end:   matched.start_index + matched.actual_text.len(),
+				end:   matched.start_index + matched.actual_text.len().max(1),
 				text:  adjusted,
 			});
 		}
@@ -1376,7 +1375,9 @@ pub fn replace_text(
 			output.push_str(&replacement.text);
 			source_index = replacement.end;
 		}
-		output.push_str(&normalized_content[source_index..]);
+		// Like JavaScript's substring, clamp the synthetic EOF byte only when
+		// copying text, not when excluding the match.
+		output.push_str(&normalized_content[source_index.min(normalized_content.len())..]);
 		return Ok(ReplaceOutcome::Replaced(ReplaceResult {
 			content: output,
 			count:   replacements.len(),
@@ -1784,8 +1785,8 @@ mod tests {
 	}
 
 	#[test]
-	fn fuzzy_replace_all_replaces_each_empty_window_once_without_eating_newlines() {
-		for (content, expected) in [("", "x"), ("a\n", "a\nx"), ("\n🦀", "x\n🦀")] {
+	fn fuzzy_replace_all_preserves_legacy_blank_line_behavior() {
+		for (content, expected) in [("", "x"), ("a\n", "a\nx"), ("\n🦀", "x🦀")] {
 			let result = replaced(replace_text(content, "\t", "x", true, true, None).unwrap());
 			assert_eq!(result.content, expected, "{content:?}");
 			assert_eq!(result.count, 1, "{content:?}");
