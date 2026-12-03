@@ -265,10 +265,13 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			},
 			{
 				selector,
+				// As the tab's wait: `hidden` and an explicit timeout keep only the parse check.
 				zeroMatchAfterMs:
-					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
-						? hooks.zeroMatchAfterMs
-						: undefined,
+					options?.state === "detached"
+						? undefined
+						: options?.timeout === undefined && !options?.hidden
+							? hooks.zeroMatchAfterMs
+							: Number.POSITIVE_INFINITY,
 			},
 		);
 	};
