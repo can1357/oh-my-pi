@@ -58,6 +58,15 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 	}
 });
 
+test.each([`${highEntropy}.com`, "Xk3.pQ9.aZ2.mRt.7Lw.vNc.key"])(
+	"protects the entire credential with a filename-like suffix: %s",
+	value => {
+		expect(detectPastedSecrets(value)).toEqual([
+			{ value, kind: "high-entropy", label: "High-entropy token", start: 0, end: value.length },
+		]);
+	},
+);
+
 test.each([
 	"b171dfad5291605864ea5ab6d0fd85e226b0bc3b",
 	"de305d54-75b4-431b-adb2-eb6b9e546014",
@@ -72,6 +81,8 @@ test.each([
 	"PrayStation_POEM_6_DOME_v2.mp4",
 	"PrayStation_POEM_6_DOME_v2",
 	"Screenshot_2026-12-03_11-49-51.png",
+	"report-Q4_FINAL_v3.docx",
+	"PrayStation_POEM_6_DOME_1080p.mp4",
 	"d41d8cd98f00b204e9800998ecf8427e.JPG",
 	"@s:random-a1B2c3D4e5F6g7h8",
 	"$$CREDENTIAL_UCJ4FX2TWKQ6490:AA$$",
