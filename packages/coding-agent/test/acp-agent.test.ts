@@ -375,6 +375,7 @@ class FakeAgentSession {
 	getEvalPreludes = (): [] => [];
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
+	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
@@ -1597,6 +1598,31 @@ describe("ACP agent", () => {
 				content: expect.arrayContaining([{ type: "content", content: { type: "text", text: "tests passed" } }]),
 			}),
 		]);
+	});
+
+	it("replays recorded tool intents as _meta.intent", async () => {
+		const { updates } = await replay([
+			userMessage("run tests"),
+			{
+				...makeAssistantMessage(""),
+				content: [
+					{
+						type: "toolCall",
+						id: "toolu_bash",
+						name: "bash",
+						arguments: { command: "npm test" },
+						intent: "Running tests",
+					},
+					{ type: "toolCall", id: "toolu_read", name: "read", arguments: { path: "a.ts" } },
+				],
+				stopReason: "toolUse",
+			},
+			toolResult("toolu_bash", "bash", "tests passed"),
+		]);
+		const [bash] = toolUpdates(updates, "toolu_bash").filter(update => update.sessionUpdate === "tool_call");
+		expect(bash).toMatchObject({ title: "$ npm test", _meta: { intent: "Running tests" } });
+		const [read] = toolUpdates(updates, "toolu_read").filter(update => update.sessionUpdate === "tool_call");
+		expect(read?._meta?.intent).toBeUndefined();
 	});
 
 	it("does not replay internal peer messages to ACP clients", async () => {

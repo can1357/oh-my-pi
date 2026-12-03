@@ -30,7 +30,6 @@ import type {
 	TextContent,
 } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-retry";
-import { SERVICE_TIER_FAMILIES, type ServiceTierFamily, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -38,6 +37,7 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { SERVICE_TIER_FAMILIES, type ServiceTierFamily, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
@@ -75,6 +75,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
@@ -94,7 +95,13 @@ import {
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
-import { withRoleFastTier } from "./config/service-tier";
+import {
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	realizesServiceTierSetting,
+	serviceTierSettingToTier,
+	withRoleFastTier,
+} from "./config/service-tier";
 import { Settings } from "./config/settings";
 import type { CursorMcpResourceAdapter } from "./cursor";
 import type * as CursorBridgeTools from "./cursor-bridge-tools";
@@ -742,6 +749,11 @@ export interface CreateAgentSessionOptions {
 	 * model from another role (commit, security scan, compress) leave it off and run on `tier.*`.
 	 */
 	seedRoleFast?: boolean;
+	/**
+	 * Speed from a `--model …:<speed>` suffix: sets the startup model's family tier (`std` clears it)
+	 * over the configured, resumed, and `openAIServiceTier` tiers. Ignored when the model cannot run it.
+	 */
+	modelSpeed?: ModelSpeed;
 	/**
 	 * Highest prompt-cache warming mode for this session's main loop; the
 	 * effective mode is the lower of this and `providers.cacheWarming`.
@@ -1693,7 +1705,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"servesToolCommandLine",
 	"openArgStream",
 	"docTopics",
-	"concurrency",
+	"effect",
 	"speculation",
 	"interruptible",
 	"handlesToolInterrupt",
@@ -3054,6 +3066,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			settings,
 			parentPrefix: options.parentTaskPrefix,
+			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
+			getSessionFile: () => sessionManager.getSessionFile(),
 		});
 
 		const nativeJudgeAbsence = await startupCatalog;
@@ -5134,23 +5148,41 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const configuredServiceTierByFamily =
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
-		const explicitServiceTier = options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
-		// The families an explicit tier option pins: `--service-tier` (`openAIServiceTier`) sets only the
-		// OpenAI entry, while a resolver supplies the whole map.
-		const explicitServiceTierFamilies: readonly ServiceTierFamily[] =
-			resolvedServiceTierByFamily !== undefined
-				? SERVICE_TIER_FAMILIES
-				: options.openAIServiceTier !== undefined
-					? ["openai"]
-					: [];
-		const modelTierFamily = model ? serviceTierFamily(model) : undefined;
-		let persistInitialServiceTier = explicitServiceTier;
+		let persistInitialServiceTier =
+			options.openAIServiceTier !== undefined ||
+			resolvedServiceTierByFamily !== undefined ||
+			options.modelSpeed !== undefined;
 		let initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
 			delete initialServiceTierByFamily.openai;
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
 		}
+		let modelSpeedFamily: ServiceTierFamily | undefined;
+		if (options.modelSpeed && model) {
+			const family = serviceTierFamily(model);
+			const setting = MODEL_SPEED_TIERS[options.modelSpeed];
+			if (family && realizesServiceTierSetting(setting, model)) {
+				const tier = serviceTierSettingToTier(setting);
+				if (tier) initialServiceTierByFamily[family] = tier;
+				else delete initialServiceTierByFamily[family];
+				modelSpeedFamily = family;
+			} else {
+				logger.warn("Startup model cannot run the requested speed; keeping its configured tier", {
+					model: formatModelString(model),
+					speed: options.modelSpeed,
+				});
+			}
+		}
+		// The families an explicit tier option pins: `--service-tier` (`openAIServiceTier`) sets only the
+		// OpenAI entry and a `--model …:<speed>` suffix the startup model's family, while a resolver
+		// supplies the whole map.
+		const pinnedServiceTierFamilies: ServiceTierFamily[] = [];
+		if (options.openAIServiceTier !== undefined) pinnedServiceTierFamilies.push("openai");
+		if (modelSpeedFamily && modelSpeedFamily !== "openai") pinnedServiceTierFamilies.push(modelSpeedFamily);
+		const explicitServiceTierFamilies: readonly ServiceTierFamily[] =
+			resolvedServiceTierByFamily !== undefined ? SERVICE_TIER_FAMILIES : pinnedServiceTierFamilies;
+		const modelTierFamily = model ? serviceTierFamily(model) : undefined;
 		// The role a `--model <role>` alias selected: resolved by the caller, or by the deferred pattern walk.
 		const aliasRole = options.modelRole ?? deferredModelRole;
 		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role

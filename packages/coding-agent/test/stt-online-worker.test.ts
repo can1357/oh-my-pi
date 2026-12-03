@@ -134,9 +134,11 @@ const nativeRuntime: runtime.SherpaRuntime = {
 };
 const onlineSpec = registry.getSttModelSpec("nemotron-streaming-en-0.6b")!;
 const offlineSpec = registry.getSttModelSpec("fluid-speech-pro")!;
+const limitedSpec = registry.getSttModelSpec("gigaam-multilingual-v2")!;
 let nextKey = 0;
 let key: registry.SttModelKey;
 let offlineKey: registry.SttModelKey;
+let limitedKey: registry.SttModelKey;
 const presentFile = await fs.stat(import.meta.path);
 
 function harness() {
@@ -223,11 +225,15 @@ beforeEach(() => {
 	// production-only cache reset or dependency-injection API.
 	key = `online-worker-test-${++nextKey}` as registry.SttModelKey;
 	offlineKey = `offline-worker-test-${nextKey}` as registry.SttModelKey;
+	limitedKey = `limited-worker-test-${nextKey}` as registry.SttModelKey;
 	// Do not leave a fake native runtime cached for other test files.
 	spyOn(MemoizedRuntime.prototype, "load").mockImplementation(build => build());
-	spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
-		requested === key ? onlineSpec : requested === offlineKey ? offlineSpec : undefined,
-	);
+	const specs = new Map([
+		[key, onlineSpec],
+		[offlineKey, offlineSpec],
+		[limitedKey, limitedSpec],
+	]);
+	spyOn(registry, "getSttModelSpec").mockImplementation(requested => specs.get(requested as registry.SttModelKey));
 	spyOn(runtime, "loadSherpaRuntime").mockResolvedValue(nativeRuntime);
 	spyOn(fs, "mkdir").mockResolvedValue(undefined);
 	spyOn(fs, "stat").mockResolvedValue(presentFile);
@@ -411,6 +417,31 @@ describe("online stream terminal boundaries", () => {
 		await nextTurn();
 		expect(h.events).toEqual([]);
 		expect(OnlineRecognizer.instances[0]!.streams).toHaveLength(0);
+	});
+});
+
+describe("offline input length limit", () => {
+	it("cuts audio past the model's input limit at a pause and keeps the tail", async () => {
+		const decode = spyOn(offlineRecognizer, "decodeAsync");
+		const second = 16_000;
+		// Continuous low-level speech (decodes to no word) with one short pause at 27–27.3 s,
+		// marker words at both ends, and 31 s in total: past the 30 s limit.
+		const audio = new Float32Array(31 * second).fill(0.1);
+		audio.fill(0, 27 * second, 27.3 * second);
+		audio[0] = 1;
+		audio[audio.length - 1] = 3;
+		const h = harness();
+		h.send({ type: "transcribe", id: "long", modelKey: limitedKey, audio });
+		expect(await h.waitFor("transcription", "long")).toEqual({
+			type: "transcription",
+			id: "long",
+			text: "hello tail",
+		});
+		const lengths = decode.mock.calls.map(([stream]) => stream.samples.length);
+		expect(lengths).toHaveLength(2);
+		expect(lengths[0]).toBeGreaterThan(27 * second);
+		expect(lengths[0]).toBeLessThan(27.3 * second);
+		expect(lengths[0]! + lengths[1]!).toBe(audio.length);
 	});
 });
 
