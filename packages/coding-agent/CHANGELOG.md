@@ -10,7 +10,7 @@
 
 ### Added
 
-- Bash and eval now report small text edits in sibling worktrees, ovnfs checkouts, and plain folders, not just the starting repository. Commit drafts stay repo-scoped; ignored files, known credentials, private omp state, binary files and files over 4 MiB are not recorded.
+- Bash and eval record eligible text edits in the destination Git worktree, including new files, sibling worktrees and Git-backed ovnfs checkouts. Writes outside Git and writes ignored by the destination repo are skipped, as are system temp files, known credentials, private omp state, binary files and files over 4 MiB.
 - `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
 - `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
 - Model mentions (`@model` / `^model`) take a speed after the thinking level, in either order: `^opus:fast`, `^gpt-5.5:xhigh:ultrafast`, `^gemini-pro:slow` (flex), or `:std` to run standard even while `/fast` is on; the tagged subagent uses that service tier, and speeds the model cannot use stay plain text
@@ -45,6 +45,7 @@
 ### Fixed
 
 - Subagents' `browser.open` results name the browser they opened and that the relay was skipped, and the parent's relay prompt names `app: "relay"` (and `app: "tern"` when Tern is the fallback) for delegated browser work ([#21278](https://github.com/can1357/oh-my-pi/issues/21278), [#21505](https://github.com/can1357/oh-my-pi/pull/21505) by [@JamieJ5926](https://github.com/JamieJ5926))
+- IRC messages to a busy agent now interrupt it with `interruptMode: wait` too: a running bash or eval moves to the background so the message is read right away, instead of waiting for the command to finish
 - The shell's `fd --prune` lists each matching directory and skips only its contents, instead of printing nothing
 - Relay `tab.downloads()` no longer returns `[]`, and `tab.waitForDownload()` no longer hangs, for downloads started in a popup or new tab or held behind Chrome's multiple-downloads prompt: relay downloads now come from Chrome's own download list, attributed to the omp tab that started them (never another tab's), and a wait that times out names what it saw
 - Browser clicks and inputs refused because another element covers the target now say what the cover says, or for a text-less backdrop what the nearest dialog says, even a hidden one; a refused click suggests `waitUnobscured`
