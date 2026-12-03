@@ -6,7 +6,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
-import { stack, styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
@@ -26,7 +26,7 @@ interface ApprovalTerm {
 	readonly expanded: boolean;
 	readonly offset: number;
 	readonly detailRows?: number;
-	readonly layout?: { cap: number; total: number };
+	readonly focusLine?: number;
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -41,7 +41,15 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		return { text, wraps: props.truncate === undefined };
 	});
 	// Whole details (no truncation) wrap: they scroll by row.
-	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
+	const layout = (width: number): { lines: string[]; focusRow?: number } => {
+		const lines: string[] = [];
+		let focusRow: number | undefined;
+		for (const [index, entry] of entries.entries()) {
+			if (index === term.focusLine) focusRow = lines.length;
+			lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
+		}
+		return { lines, focusRow };
+	};
 	const choices = findNode(node, child => child.key() === "choices");
 	const choiceCount = choices?.children().length ?? 0;
 	const targetDetailRows = term.detailRows ?? DETAIL_ROWS;
@@ -49,18 +57,17 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		cx.height === undefined
 			? targetDetailRows
 			: Math.max(1, Math.min(targetDetailRows, cx.height - (4 + choiceCount)));
-	let lines = layout(inner);
-	if (lines.length > detailCap) lines = layout(inner - 1);
-	if (term.layout) {
-		term.layout.cap = detailCap;
-		term.layout.total = lines.length;
-	}
+	let laid = layout(inner);
+	if (laid.lines.length > detailCap) laid = layout(inner - 1);
+	const { lines, focusRow } = laid;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= detailCap)
 		for (const line of lines) content.push(truncate(line, inner, theme.symbols.ellipsis));
 	else {
-		const start = Math.max(0, Math.min(term.offset ?? 0, lines.length - detailCap));
+		const lead = Math.min(2, detailCap - 1);
+		const baseOffset = focusRow !== undefined && focusRow >= detailCap ? Math.max(0, focusRow - lead) : 0;
+		const start = Math.max(0, Math.min(baseOffset + (term.offset ?? 0), lines.length - detailCap));
 		const thumb = Math.max(1, Math.floor((detailCap * detailCap) / lines.length));
 		const at = Math.round((start / (lines.length - detailCap)) * (detailCap - thumb));
 		lines.slice(start, start + detailCap).forEach((line, i) => {
@@ -114,5 +121,5 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	);
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));
 	rows[ruleAt] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	return { rows, fittable: true };
+	return { rows, fittable: cx.height === undefined || rows.length <= cx.height };
 });

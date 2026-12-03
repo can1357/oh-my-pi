@@ -781,12 +781,20 @@ export function formatApprovalPrompt(tool: ApprovalSubject, args: unknown, reaso
 
 const COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS = 6;
 
+/** Index of the first prompted (`? `) segment in a compound `Command:` detail list, or `-1`. */
+export function firstCompoundPromptIndex(details: readonly string[]): number {
+	if (details[0] !== "Command:" || details.length <= 1) return -1;
+	const index = details.slice(1).findIndex(line => line.trimStart().startsWith("? "));
+	return index === -1 ? -1 : index + 1;
+}
+
 function summarizeCompoundCommandDetails(details: readonly string[]): string {
 	const segments = details.slice(1);
 	if (segments.length <= COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS) {
 		return details.join("\n");
 	}
-	const firstPromptIndex = segments.findIndex(line => line.trimStart().startsWith("? "));
+	const promptIndex = firstCompoundPromptIndex(details);
+	const firstPromptIndex = promptIndex === -1 ? -1 : promptIndex - 1;
 	const elidedLeading = firstPromptIndex >= 5 ? firstPromptIndex - 3 : 0;
 	const rows: string[] = ["Command:"];
 	if (elidedLeading > 0) {

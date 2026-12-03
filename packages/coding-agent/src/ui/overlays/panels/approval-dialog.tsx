@@ -25,9 +25,10 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { firstCompoundPromptIndex } from "../../../tools/approval";
 import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -119,6 +120,14 @@ function segmentSpans(line: string): TspSpan[] | undefined {
 	return spans;
 }
 
+/** Index of the first prompted (`? `) segment in a compound `Command:` detail block, or `-1`. */
+function focusCompoundPromptIndex(lines: readonly string[]): number {
+	const commandAt = lines.indexOf("Command:");
+	if (commandAt < 0) return -1;
+	const inCommand = firstCompoundPromptIndex(lines.slice(commandAt));
+	return inCommand < 0 ? -1 : commandAt + inCommand;
+}
+
 /** Details rows shown in compact mode (or without a terminal height) before they scroll. */
 const DETAIL_ROWS = 8;
 /** Fraction of the viewport an expanded prompt's details may use before scrolling. */
@@ -134,6 +143,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
 	const grants = options.grants ?? [];
 	const expanded = signal(options.expanded === true && full !== undefined);
+	const revealSeq = signal(0);
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -188,7 +198,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
-	const painted = { cap: DETAIL_ROWS, total: 0 };
+	const offset = signal(0);
 	const detailRows = (): number => {
 		if (!expanded()) return DETAIL_ROWS;
 		const rows = options.terminalSize?.().rows;
@@ -197,37 +207,19 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		return Math.max(1, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), budget));
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
-	const initialCompoundOffset = (): number => {
-		if (!expanded()) return 0;
-		const lines = details();
-		if (lines[0] !== "Command:") return 0;
-		const firstPromptIndex = lines.findIndex(line => line.trimStart().startsWith("? "));
-		const maxRows = detailRows();
-		return firstPromptIndex >= maxRows ? Math.max(0, firstPromptIndex - 2) : 0;
-	};
-	const offset = signal(initialCompoundOffset());
-	const totalDetailLines = (): number => {
-		if (options.terminalSize && painted.total > 0) return painted.total;
-		const lines = details();
-		const size = options.terminalSize?.();
-		if (!expanded() || !size || size.columns < 8) return lines.length;
-		const inner = size.columns - 4;
-		const wrapped = lines.reduce((sum, line) => sum + wrap(line, inner).length, 0);
-		if (wrapped <= detailRows()) return wrapped;
-		return lines.reduce((sum, line) => sum + wrap(line, Math.max(1, inner - 1)).length, 0);
-	};
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
-		const cap = options.terminalSize ? painted.cap : detailRows();
-		const page = Math.max(1, cap - 1);
-		const maxOffset = Math.max(0, totalDetailLines() - cap);
-		const clamped = Math.max(0, Math.min(untrack(offset), maxOffset));
-		offset.set(Math.max(0, Math.min(clamped + (by === "page-down" ? page : -page), maxOffset)));
+		const page = Math.max(1, detailRows() - 1);
+		const next = untrack(offset) + (by === "page-down" ? page : -page);
+		const hasFocus = untrack(expanded) && focusCompoundPromptIndex(details()) >= 0;
+		offset.set(hasFocus ? next : Math.max(0, next));
 	};
 	const toggle = () => {
 		if (!full) return;
-		expanded.set(!untrack(expanded));
-		offset.set(initialCompoundOffset());
+		const next = !untrack(expanded);
+		expanded.set(next);
+		offset.set(0);
+		if (next) revealSeq.set(untrack(revealSeq) + 1);
 	};
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
@@ -256,6 +248,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			gap="md"
 			term={() => {
 				const rows = detailRows();
+				const focusLine = expanded() ? focusCompoundPromptIndex(details()) : -1;
 				return {
 					title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
 					drafting: drafting(),
@@ -265,7 +258,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					expanded: expanded(),
 					offset: offset(),
 					...(rows !== DETAIL_ROWS ? { detailRows: rows } : {}),
-					...(options.terminalSize ? { layout: painted } : {}),
+					...(focusLine >= 0 ? { focusLine } : {}),
 				};
 			}}
 			onKey={key => {
@@ -361,13 +354,23 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					<list key="details-scroll" max={() => ({ lines: detailRows() })}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								const cut = !expanded();
-								return details().map((line, i) => {
+								const isExpanded = expanded();
+								const cut = !isExpanded;
+								const lines = details();
+								const focusLine = isExpanded ? focusCompoundPromptIndex(lines) : -1;
+								const seq = revealSeq();
+								return lines.map((line, i) => {
 									const spans = segmentSpans(line);
+									const reveal =
+										i === focusLine
+											? seq === 0 || i >= summary.length - 1
+												? ("nearest" as const)
+												: { at: "nearest" as const, n: seq }
+											: undefined;
 									return spans ? (
-										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
+										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} reveal={reveal} />
 									) : (
-										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
+										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} reveal={reveal} />
 									);
 								});
 							}}
