@@ -115,6 +115,28 @@ function toggle(node: UiNode, collapsed: boolean): void {
 	node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
 }
 
+/** Counts the list lookups and edits `ctx`'s transcript serves from here on. */
+function countListWork(ctx: InteractiveModeContext): { count: number } {
+	const transcript = ctx.shell.transcript;
+	const work = { count: 0 };
+	const insertAt = transcript.insertAt.bind(transcript);
+	const detach = transcript.detach.bind(transcript);
+	const indexOf = transcript.indexOf.bind(transcript);
+	transcript.insertAt = (index, block) => {
+		work.count++;
+		insertAt(index, block);
+	};
+	transcript.detach = block => {
+		work.count++;
+		return detach(block);
+	};
+	transcript.indexOf = block => {
+		work.count++;
+		return indexOf(block);
+	};
+	return work;
+}
+
 describe("earlier work", () => {
 	it("folds the turns above the kept ones into one row that grows as turns age", () => {
 		const ctx = autoCtx(2);
@@ -142,6 +164,21 @@ describe("earlier work", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toContain("3 turns");
 		expect(shows(ctx, "prompt-three")).toBe(false);
+	});
+
+	it("grows the row in place: aging a turn costs the same however many turns the row holds", () => {
+		const ctx = autoCtx(1);
+		for (const name of ["one", "two", "three"]) turn(ctx, name);
+		const work = countListWork(ctx);
+		turn(ctx, "four");
+		const early = work.count;
+		expect(earlierRows(ctx)[0]).toContain("3 turns");
+		for (let i = 0; i < 30; i++) turn(ctx, `more-${i}`);
+		work.count = 0;
+		turn(ctx, "last");
+		expect(earlierRows(ctx)[0]).toContain("34 turns");
+		// The aged turn's blocks join the folded row: nothing it already stows returns to the list.
+		expect(work.count).toBe(early);
 	});
 
 	it("stays off without the automatic rule or with no turns to keep", () => {
@@ -299,8 +336,10 @@ describe("earlier work", () => {
 	])("%s drops the span rows the row stows along with it", (_name, drop) => {
 		const ctx = autoCtx(1);
 		turn(ctx, "one");
-		ctx.presentMessage(prompt("prompt-two"));
-		expect(earlierRows(ctx)).toHaveLength(1);
+		turn(ctx, "two");
+		// The row grows once: the drop takes the turn it took in too.
+		ctx.presentMessage(prompt("prompt-three"));
+		expect(earlierRows(ctx)).toEqual([expect.stringContaining("2 turns")]);
 
 		drop(ctx);
 		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
@@ -308,6 +347,7 @@ describe("earlier work", () => {
 		ctx.toolOutputExpanded = true;
 		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
 		expect(shows(ctx, "out-one-line-0")).toBe(false);
+		expect(shows(ctx, "out-two-line-0")).toBe(false);
 	});
 
 	it("reaches Tern as one collapsed fold card standing for the turns", async () => {
@@ -326,5 +366,22 @@ describe("earlier work", () => {
 		expect(props.meta).toContain("2 turns");
 		expect(props.collapsed).toBe(true);
 		expect([...ui.tern.doc(ui.sf).nodes.values()].some(node => node.k === "tool")).toBe(false);
+	});
+
+	it("tells Tern the grown count once another turn joins the row", async () => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		turn(ctx, "two");
+		ctx.presentMessage(prompt("prompt-three"));
+		await using ui = await nativeShell(ctx.shell);
+		ui.surface();
+		bash(ctx, "three");
+		ctx.presentAssistant(reply("answer-three")).finalized.set(true);
+		ctx.presentMessage(prompt("prompt-four"));
+		ui.surface();
+		const metas = [...ui.tern.doc(ui.sf).nodes.values()].flatMap(node =>
+			Array.isArray(node.p.head) && node.p.head[0]?.t === "Earlier work" ? [node.p.meta] : [],
+		);
+		expect(metas).toEqual([expect.stringContaining("3 turns")]);
 	});
 });

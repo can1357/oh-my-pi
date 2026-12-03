@@ -429,11 +429,17 @@ export class TranscriptPresenter {
 		return units;
 	}
 
-	/** Stow one run of whole turns (and earlier rows) behind a single `Earlier work` row. */
+	/**
+	 * Stow one run of whole turns (and earlier rows) behind a single `Earlier work` row: a run
+	 * that starts at a row grows it, any other forms a new one.
+	 */
 	#foldEarlierRun(run: readonly { readonly blocks: readonly TranscriptBlock[]; readonly row?: EarlierRow }[]): number {
 		const transcript = this.#host.shell.transcript;
 		const groups = new Map<TranscriptBlock, FoldGroupHandle>();
 		for (const group of this.#foldGroups) groups.set(group.block, group);
+		// The row the run starts at stays and stows the turns after it: handing back what it stows
+		// to fold it all again would cost a list pass per member on every prompt.
+		const target = run[0]?.row;
 		const blocks: TranscriptBlock[] = [];
 		let turns = 0;
 		let workedMs: number | undefined;
@@ -442,7 +448,8 @@ export class TranscriptPresenter {
 			if (turn.row !== undefined) {
 				turns += turn.row.turns;
 				if (turn.row.workedMs !== undefined) workedMs = (workedMs ?? 0) + turn.row.workedMs;
-				// The row drops (its turns return to the list first) and they join this fold.
+				if (turn.row === target) continue;
+				// A later row drops (its turns return to the list first) and they join this fold.
 				transcript.remove(turn.row.group.block);
 				for (const member of turn.row.group.members)
 					if (transcript.indexOf(member.block) >= 0) blocks.push(member.block);
@@ -465,16 +472,19 @@ export class TranscriptPresenter {
 			}
 		}
 		if (blocks.length === 0) return 0;
-		const index = transcript.indexOf(blocks[0]!);
-		if (index < 0) return 0;
 		const members: FoldMember[] = blocks.map(block => ({ block }));
 		const detail = [`${turns} ${turns === 1 ? "turn" : "turns"}`];
 		if (workedMs !== undefined) detail.push(formatDuration(workedMs));
+		const summary = { title: "Earlier work", detail: detail.join(" · ") };
+		if (target !== undefined) {
+			target.group.grow(members, workedMs, summary);
+			this.#earlier.set(target.group.block, { group: target.group, turns, workedMs });
+			return loose;
+		}
+		const index = transcript.indexOf(blocks[0]!);
+		if (index < 0) return 0;
 		const replay = (): void => this.#host.shell.host?.replayHistory();
-		const group = foldGroupBlock(transcript, index, members, workedMs, replay, {
-			title: "Earlier work",
-			detail: detail.join(" · "),
-		});
+		const group = foldGroupBlock(transcript, index, members, workedMs, replay, summary);
 		this.#foldGroups.push(group);
 		this.#earlier.set(group.block, { group, turns, workedMs });
 		group.display.onToggleRequest = collapsed => {

@@ -89,31 +89,22 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
 			meta={() => foldGroupMeta(term())}
 			onToggle={collapsed => display.toggle(collapsed)}
-			term={term()}
+			term={term}
 		/>
 	);
 }
 
-/** The display state and node factory of one fold group row. */
+/** The display state and node factory of one fold group row; `term` carries its facts (a grown group's change). */
 export function foldGroupFactory(
-	count: number,
-	elapsedMs: number | undefined,
+	term: Accessor<FoldGroupTerm>,
 	folded: Signal<boolean>,
-	facts?: { readonly kinds?: string; readonly rest?: string; readonly title?: string },
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
 } {
 	const display: FoldGroupDisplay = {
 		folded,
-		term: () => ({
-			look: "fold-group",
-			count,
-			...(elapsedMs !== undefined ? { elapsedMs } : {}),
-			...(facts?.kinds !== undefined ? { kinds: facts.kinds } : {}),
-			...(facts?.title !== undefined ? { title: facts.title } : {}),
-			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
-		}),
+		term,
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -122,6 +113,30 @@ export function foldGroupFactory(
 	return {
 		display,
 		factory: () => foldGroupNode(display),
+	};
+}
+
+/** A summary row's own head (`Earlier work`) and detail, in place of the span's breakdown. */
+export interface FoldGroupSummary {
+	readonly title: string;
+	readonly detail?: string;
+}
+
+/** The row facts of a group standing for `members`. */
+function foldGroupTerm(
+	members: readonly FoldMember[],
+	elapsedMs: number | undefined,
+	summary: FoldGroupSummary | undefined,
+): FoldGroupTerm {
+	const kinds = summary ? summary.detail : kindBreakdown(members);
+	const rest = summary ? undefined : restCount(members);
+	return {
+		look: "fold-group",
+		count: members.length,
+		...(elapsedMs !== undefined ? { elapsedMs } : {}),
+		...(kinds !== undefined ? { kinds } : {}),
+		...(summary ? { title: summary.title } : {}),
+		...(rest !== undefined ? { rest } : {}),
 	};
 }
 
@@ -167,33 +182,35 @@ export interface FoldGroupHandle {
 	 * takes them too, expanded ones are already in it. The group ends either way.
 	 */
 	dissolve(): void;
+	/**
+	 * Stow `added` (blocks listed after the folded row) behind the row too, which then stands for
+	 * `elapsedMs` and `summary`: an `Earlier work` row takes in the next aged turn without handing
+	 * back what it already stows.
+	 */
+	grow(added: readonly FoldMember[], elapsedMs: number | undefined, summary?: FoldGroupSummary): void;
 	/** Whether the group still stands (its row live in the transcript). */
 	readonly live: Accessor<boolean>;
 }
 
 /**
- * Stow `members` behind one compact row inserted at `index`. The members keep
- * their blocks alive; the terminal and Tern stop drawing them until the row
- * expands.
+ * Stow `initial` behind one compact row inserted at `index` ({@link FoldGroupHandle.grow}
+ * stows more). The members keep their blocks alive; the terminal and Tern stop drawing them
+ * until the row expands.
  */
 export function foldGroupBlock(
 	transcript: Transcript,
 	index: number,
-	members: readonly FoldMember[],
+	initial: readonly FoldMember[],
 	elapsedMs: number | undefined,
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
 	/** A summary row (`Earlier work`): its own head and detail in place of the span's breakdown. */
-	summary?: { readonly title: string; readonly detail?: string },
+	summary?: FoldGroupSummary,
 ): FoldGroupHandle {
+	const members = [...initial];
 	const folded = signal(true);
-	const kinds = summary ? summary.detail : kindBreakdown(members);
-	const rest = summary ? undefined : restCount(members);
-	const { display, factory } = foldGroupFactory(members.length, elapsedMs, folded, {
-		...(kinds !== undefined ? { kinds } : {}),
-		...(rest !== undefined ? { rest } : {}),
-		...(summary ? { title: summary.title } : {}),
-	});
+	const term = signal(foldGroupTerm(members, elapsedMs, summary));
+	const { display, factory } = foldGroupFactory(term, folded);
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);
 	const replayIfRetired = (): void => {
@@ -244,13 +261,22 @@ export function foldGroupBlock(
 		live.set(false);
 		if (folded.peek()) reinsert();
 	};
+	const grow = (added: readonly FoldMember[], grownMs: number | undefined, grownSummary?: FoldGroupSummary): void => {
+		for (const member of added) {
+			members.push(member);
+			transcript.detach(member.block);
+		}
+		term.set(foldGroupTerm(members, grownMs, grownSummary));
+		// The row's new facts and the blocks it now stows both change what scrollback shows.
+		if (transcript.retired(block) || added.some(member => transcript.retired(member.block))) onListChange?.();
+	};
 
 	transcript.insertAt(index, block);
 	for (const member of members) transcript.detach(member.block);
 	// The row stands for finished work: it settles at once, so it retires to scrollback
 	// like the blocks it replaces. Its members keep their own settle state.
 	transcript.settle(block);
-	return { block, display, members, folded, expand, refold, dissolve, live };
+	return { block, display, members, folded, expand, refold, dissolve, grow, live };
 }
 
 /** The terminal row of `omp.fold-group`: the dim bullet and summary tucked cards share. */
