@@ -24,7 +24,7 @@
 - GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and can use the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens))
 - OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`) are priced at OpenAI's long-context rates (2x input and cache, 1.5x output) above 272K input tokens; `gpt-6-astra-healthcare` no longer charges a long-context cache-write rate its card lacks
 - Web search from OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6-astra-healthcare`) runs on the healthcare model itself, so it searches the dedicated clinical index instead of the general web via `gpt-6-luna`
- - GLM-5.3 and later on Z.AI and the Zhipu coding plan now get the same reasoning-effort and output-limit handling as GLM-5.2 in the bundled catalog ([#21500](https://github.com/can1357/oh-my-pi/pull/21500) by [@JamieJ5926](https://github.com/JamieJ5926))
+- GLM-5.3 and later on Z.AI and the Zhipu coding plan now get the same reasoning-effort and output-limit handling as GLM-5.2 in the bundled catalog ([#21500](https://github.com/can1357/oh-my-pi/pull/21500) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.1] - 2026-12-01
 
