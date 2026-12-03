@@ -116,6 +116,8 @@ const GIT_READS = wordTable(
 	"status log diff show rev-parse ls-files blame describe shortlog grep ls-tree cat-file merge-base rev-list " +
 		"show-ref whatchanged version help",
 );
+/** Git reads that format commits as `log.showSignature` and `format.pretty` say. */
+const GIT_COMMIT_LOGS = wordTable("log show whatchanged");
 const GIT_BRANCH_LISTING = wordTable("-a -r -v -vv --all --remotes --list --show-current --merged --no-merged");
 /** Git global options that take a value as the next word or after `=`. */
 const GIT_VALUE_OPTIONS = wordTable("-C --git-dir --work-tree --namespace --attr-source --shallow-file");
@@ -336,11 +338,20 @@ const GIT_CONFIG_FLAGS = wordTable(
 		"--show-scope --show-names --bool --int --bool-or-int --bool-or-str --path --expiry-date --fixed-value",
 );
 
+/** A git read: its global options (`-C DIR`, `--git-dir`), and how it may come to verify commit signatures. */
+export interface GitRead {
+	globals: string[];
+	/** Its own arguments ask for signatures: `--show-signature`, or a `%G` placeholder in its format. */
+	asksSignatures: boolean;
+	/** It formats commits as config says: `log` (`-g` too), `show`, `whatchanged`, or a named `--pretty`/`--format`. */
+	formatsCommits: boolean;
+}
+
 /**
- * Whether a git command only reads. A read of {@link GIT_READS} adds its global options (`-C DIR`, `--git-dir`) to
- * `gitReads`: it still runs any filter or diff driver the repository they locate configures.
+ * Whether a git command only reads. A read of {@link GIT_READS} adds itself to `gitReads`: it still runs any
+ * filter, diff driver or signature verifier the repository its global options locate configures.
  */
-function readOnlyGit(args: string[], gitReads: string[][]): boolean {
+function readOnlyGit(args: string[], gitReads: GitRead[]): boolean {
 	let i = 0;
 	while (i < args.length && args[i].startsWith("-")) {
 		const option = args[i];
@@ -358,8 +369,14 @@ function readOnlyGit(args: string[], gitReads: string[][]): boolean {
 	const flags = rest.filter(arg => arg.startsWith("-"));
 	if (sub === undefined) return true;
 	if (flags.some(flag => GIT_PAGER_FLAG.test(flag) || longOption(flag, GIT_EXEC_OPTIONS, GIT_EXACT))) return false;
-	if (inTable(GIT_READS, sub)) {
-		gitReads.push(args.slice(0, i));
+	// `git reflog` and `git reflog show` are `git log -g`, which runs the same drivers.
+	if (inTable(GIT_READS, sub) || (sub === "reflog" && (positional[0] === undefined || positional[0] === "show"))) {
+		gitReads.push({
+			globals: args.slice(0, i),
+			asksSignatures: flags.some(flag => flag === "--show-signature" || flag.includes("%G")),
+			formatsCommits:
+				inTable(GIT_COMMIT_LOGS, sub) || flags.some(flag => longOption(flag, ["--pretty", "--format"])),
+		});
 		return true;
 	}
 	if (sub === "branch") return positional.length === 0 && flags.every(flag => inTable(GIT_BRANCH_LISTING, flag));
@@ -383,7 +400,7 @@ function readOnlyGit(args: string[], gitReads: string[][]): boolean {
 			options.every(arg => inTable(GIT_CONFIG_READS, arg) || inTable(GIT_CONFIG_FLAGS, arg))
 		);
 	}
-	return sub === "reflog" && (positional[0] === undefined || positional[0] === "show");
+	return false;
 }
 
 /** Whether `set` only changes how the shell stops and traces (`set -euo pipefail`); `-a`, `-k` and positional `--` change what later commands see. */
@@ -482,7 +499,7 @@ function unquotedRedirect(raw: string): boolean {
 }
 
 /** Whether one simple command only reads, prints or computes, writing no file. */
-function readOnlySegment(text: string, gitReads: string[][]): boolean {
+function readOnlySegment(text: string, gitReads: GitRead[]): boolean {
 	const tokens = lexShellCommand(text);
 	const words: string[] = [];
 	const raws: string[] = [];
@@ -560,9 +577,9 @@ function readOnlySegment(text: string, gitReads: string[][]): boolean {
 /**
  * Whether a shell command is made only of commands that read, print or compute, redirecting only to
  * `/dev/null` or another descriptor. Syntax the scanner cannot follow (substitutions, heredocs, groups)
- * is not, nor is any directory change. Each git read adds its global options to `gitReads` (see {@link readOnlyGit}).
+ * is not, nor is any directory change. Each git read adds itself to `gitReads` (see {@link readOnlyGit}).
  */
-export function isReadOnlyCommand(command: string, gitReads: string[][] = []): boolean {
+export function isReadOnlyCommand(command: string, gitReads: GitRead[] = []): boolean {
 	const segments = extractFlatShellCommandSegments(command);
 	return segments.length > 0 && segments.every(segment => readOnlySegment(segment.text, gitReads));
 }
@@ -732,19 +749,24 @@ async function readScript(file: string): Promise<string> {
 }
 
 /**
- * Git config that runs a program while a read compares the work tree or renders a diff: clean, smudge and process
- * filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`, `git log -p`), and an
- * fsmonitor hook.
+ * Git config that runs a program while a read compares the work tree, renders a diff or shows signatures: clean,
+ * smudge and process filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`,
+ * `git log -p`), an fsmonitor hook, and a signature verifier (`gpg.program`, `gpg.<format>.program`), with the
+ * config that makes a commit log verify signatures on its own (`log.showSignature`, a `%G` placeholder in
+ * `format.pretty` or a `pretty.<name>` alias).
  */
-const GIT_DRIVER_CONFIG =
-	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor)$";
+const GIT_PROGRAM_CONFIG =
+	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor|" +
+	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+)$";
 /** Driver values that run no program of the repository's choosing: git-lfs, and fsmonitor's built-in daemon or none. */
 const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
+/** Git's false booleans; a key with no value is true. */
+const GIT_FALSE = /^(?:false|no|off|0|)$/i;
 
-/** Whether git, run with `globals` in `dir`, has a driver configured that a read can run; any error counts as one. */
-async function gitRunsDrivers(globals: readonly string[], dir: string): Promise<boolean> {
+/** Whether `read`, run in `dir`, runs a program its repository's config names; any error counts as one. */
+async function gitReadRunsPrograms(read: GitRead, dir: string): Promise<boolean> {
 	try {
-		const child = Bun.spawn(["git", ...globals, "config", "--get-regexp", GIT_DRIVER_CONFIG], {
+		const child = Bun.spawn(["git", ...read.globals, "config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG], {
 			cwd: dir,
 			stdin: "ignore",
 			stdout: "pipe",
@@ -753,10 +775,22 @@ async function gitRunsDrivers(globals: readonly string[], dir: string): Promise<
 		const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 		if (code === 1) return false; // no such key
 		if (code !== 0) return true;
-		return output.split("\n").some(line => {
-			const space = line.indexOf(" ");
-			return line.length > 0 && (space === -1 || !SAFE_GIT_DRIVER.test(line.slice(space + 1).trim()));
-		});
+		let verifier = false;
+		let showSignature = false;
+		let prettyVerifies = false;
+		// `-z` ends each entry with NUL and puts a newline between key and value; a key with no value has none.
+		for (const entry of output.split("\0")) {
+			if (entry === "") continue;
+			const newline = entry.indexOf("\n");
+			const key = newline === -1 ? entry : entry.slice(0, newline);
+			const value = newline === -1 ? undefined : entry.slice(newline + 1);
+			if (key.startsWith("gpg.")) verifier = true;
+			else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
+			else if (key === "format.pretty" || key.startsWith("pretty."))
+				prettyVerifies ||= value?.includes("%G") === true;
+			else if (value === undefined || !SAFE_GIT_DRIVER.test(value.trim())) return true;
+		}
+		return verifier && (read.asksSignatures || (read.formatsCommits && (showSignature || prettyVerifies)));
 	} catch {
 		return true;
 	}
@@ -769,13 +803,14 @@ export async function needsJudgement(call: GuardedCall, cwd: string): Promise<bo
 	if (call.toolName === "bash" && !call.extension) {
 		const command = stringArg(call.args, "command");
 		if (command === undefined) return true;
-		const gitReads: string[][] = [];
+		const gitReads: GitRead[] = [];
 		if (!isReadOnlyCommand(command, gitReads)) return true;
 		if (gitReads.length === 0) return false;
-		// A git read runs the filters and diff drivers the repository configures, so it reads only without them.
+		// A git read runs the filters, diff drivers and signature verifiers the repository configures, so it
+		// reads only without them.
 		const dir = processDirectory(command, stringArg(call.args, "cwd"), cwd);
-		for (const globals of gitReads) {
-			if (await gitRunsDrivers(globals, dir)) return true;
+		for (const read of gitReads) {
+			if (await gitReadRunsPrograms(read, dir)) return true;
 		}
 		return false;
 	}

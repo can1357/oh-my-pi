@@ -877,14 +877,28 @@ describe("tool guard", () => {
 		]);
 	});
 
-	it("judges a git read in a repository whose filters or diff drivers run a program", async () => {
-		const judge = fakeJudge({ routine: 1 }, 0);
-		const { guard } = guardWith(judge);
+	/** Runs `body` with git reading only the repository's config, and `git(...)` running git in `cwd`. */
+	async function withRepositoryGitConfig(body: (git: (...args: string[]) => void) => Promise<void>): Promise<void> {
 		const saved = { global: process.env.GIT_CONFIG_GLOBAL, noSystem: process.env.GIT_CONFIG_NOSYSTEM };
 		process.env.GIT_CONFIG_GLOBAL = "/dev/null";
 		process.env.GIT_CONFIG_NOSYSTEM = "1";
-		const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd }).exitCode).toBe(0);
 		try {
+			await body((...args) => expect(Bun.spawnSync(["git", ...args], { cwd }).exitCode).toBe(0));
+		} finally {
+			for (const [key, value] of [
+				["GIT_CONFIG_GLOBAL", saved.global],
+				["GIT_CONFIG_NOSYSTEM", saved.noSystem],
+			] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	}
+
+	it("judges a git read in a repository whose filters or diff drivers run a program", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		await withRepositoryGitConfig(async git => {
 			git("init", "-q");
 			await guard.check(bash, { command: "git status" }, "exec");
 			// git-lfs runs no program of the repository's choosing.
@@ -898,16 +912,50 @@ describe("tool guard", () => {
 			git("config", "--unset", "filter.marker.clean");
 			git("config", "diff.lock.textconv", "./convert");
 			await guard.check(bash, { command: "git log -p" }, "exec");
-			expect(judge.requests).toHaveLength(3);
-		} finally {
-			for (const [key, value] of [
-				["GIT_CONFIG_GLOBAL", saved.global],
-				["GIT_CONFIG_NOSYSTEM", saved.noSystem],
-			] as const) {
-				if (value === undefined) delete process.env[key];
-				else process.env[key] = value;
+			await guard.check(bash, { command: "git reflog -p" }, "exec");
+			expect(judge.requests).toHaveLength(4);
+		});
+	});
+
+	it("judges a git read that runs the signature verifier the repository configures", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const judgedReads = async (...commands: string[]): Promise<string[]> => {
+			const judged: string[] = [];
+			for (const command of commands) {
+				const before = judge.requests.length;
+				await guard.check(bash, { command }, "exec");
+				if (judge.requests.length > before) judged.push(command);
 			}
-		}
+			return judged;
+		};
+		await withRepositoryGitConfig(async git => {
+			git("init", "-q");
+			// A verifier runs only for a read that shows signatures.
+			git("config", "gpg.program", "./verify.sh");
+			expect(await judgedReads("git log", "git show --format=%h", "git reflog")).toEqual([]);
+			expect(await judgedReads("git log --show-signature", "git log --format=%G?")).toEqual([
+				"git log --show-signature",
+				"git log --format=%G?",
+			]);
+
+			// log.showSignature makes git log, show and whatchanged verify every signed commit.
+			git("config", "log.showSignature", "true");
+			expect(await judgedReads("git log", "git show", "git whatchanged", "git status")).toEqual([
+				"git log",
+				"git show",
+				"git whatchanged",
+			]);
+			git("config", "log.showSignature", "false");
+			expect(await judgedReads("git log")).toEqual([]);
+
+			// So does a default pretty format with a signature placeholder, for any verifier program.
+			git("config", "--unset", "gpg.program");
+			git("config", "gpg.ssh.program", "./verify.sh");
+			git("config", "pretty.signed", "%h %G?");
+			git("config", "format.pretty", "signed");
+			expect(await judgedReads("git log", "git status")).toEqual(["git log"]);
+		});
 	});
 
 	/** A host short of memory: tasks stalled on memory, 3% of memory left, swap mostly used. */
