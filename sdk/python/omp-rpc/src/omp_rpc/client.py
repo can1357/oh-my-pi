@@ -468,6 +468,7 @@ class RpcClient(WireClient):
         thinking: ThinkingLevel | None = None,
         append_system_prompt: str | None = None,
         provider_session_id: str | None = None,
+        session_id: str | None = None,
         tools: Sequence[str] | None = None,
         custom_tools: Sequence[HostTool[Any, Any]] | None = None,
         host_uris: Sequence[HostUri[Any]] | None = None,
@@ -496,6 +497,7 @@ class RpcClient(WireClient):
         self._thinking = thinking
         self._append_system_prompt = append_system_prompt
         self._provider_session_id = provider_session_id
+        self._session_id = session_id
         self._tools = tuple(tools) if tools is not None else None
         self._custom_tools = tuple(custom_tools) if custom_tools is not None else ()
         self._host_uris = tuple(host_uris) if host_uris is not None else ()
@@ -1888,6 +1890,8 @@ class RpcClient(WireClient):
             command.extend(["--append-system-prompt", self._append_system_prompt])
         if self._provider_session_id is not None:
             command.extend(["--provider-session-id", self._provider_session_id])
+        if self._session_id is not None:
+            command.extend(["--session-id", self._session_id])
         if self._tools is not None:
             if len(self._tools) == 0:
                 command.append("--no-tools")

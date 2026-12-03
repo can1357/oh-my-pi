@@ -344,12 +344,12 @@ describe("TernTab on native DOM reads", () => {
 				},
 				select: args => {
 					kitCalls.push(["select", args]);
-					return ["ca"];
+					return { value: "ca", label: "Canada", index: 2 };
 				},
 			},
 		);
 		await tab.observe();
-		expect(await (await tab.id(1)).select("ca")).toEqual(["ca"]);
+		expect(await (await tab.id(1)).select("ca")).toEqual({ value: "ca", label: "Canada", index: 2 });
 		expect(kitCalls).toEqual([
 			["markAll", [{ engine: "pierce", query: 'select[name="state"][class="a \\"b\\""]' }]],
 			["unmark", [["t1"]]],

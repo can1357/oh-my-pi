@@ -40,7 +40,6 @@ import {
 	PythonKernel,
 	type PythonPreludeSource,
 } from "./kernel";
-import type { TouchScopeVars } from "../touch-hook/env";
 import { openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
 import { resolveExplicitPythonRuntime } from "./runtime";
@@ -140,8 +139,6 @@ export interface PythonExecutorOptions {
 	bridge?: { url: string; token: string };
 	/** @internal Shared endpoint and cell route (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`). */
 	touchRoute?: { sock: string; id: string };
-	/** @internal The cell's touch log worktree scope (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`), set by `executePython`. */
-	touchScope?: TouchScopeVars | null;
 	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
 	syncFileChanges?: () => Promise<void>;
 }
@@ -578,13 +575,12 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd, options?.parentToolCallId);
+	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, options?.parentToolCallId);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
 		deadlineMs,
 		touchRoute: touchLog,
-		touchScope: touchLog?.scope,
 		syncFileChanges: touchLog?.sync,
 	};
 

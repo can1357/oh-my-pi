@@ -58,8 +58,6 @@ export interface RunTouchLog {
 	sock: string;
 	id: string;
 	hook: string;
-	roots?: string[];
-	skip?: string[];
 }
 
 export type WorkerInbound =

@@ -7,11 +7,13 @@
  * it to the agent instead of listing it as Unrecorded.
  */
 import * as path from "node:path";
+import { TouchSession } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { readSnapshot } from "../commit/selective/journal";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import type { FileChange } from "../tools/file-changes";
+import { recordEvalChange } from "./touch-log";
 
 /** Synthetic bridge name reserved for the `write` helper across both runtimes. */
 export const EVAL_WRITE_BRIDGE_NAME = "__write__";
@@ -35,12 +37,13 @@ export async function runEvalWrite(
 	const { path: file, content } = args;
 	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
 	const { session, onFileChange } = options;
-	const before = session.recordFileChange || onFileChange ? await readSnapshot(file) : undefined;
+	const snapshot =
+		session.recordFileChange || onFileChange
+			? await TouchSession.snapshot(file, getFileChangePrivacy({ session }))
+			: undefined;
 	await Bun.write(file, content);
-	if (before) {
-		const change = { path: path.normalize(file), before: before.text, after: content };
-		onFileChange?.(change);
-		session.recordFileChange?.({ tool: "eval", ...change });
+	if (snapshot) {
+		for (const change of await snapshot.close()) recordEvalChange(change, session, onFileChange);
 	}
 	return file;
 }

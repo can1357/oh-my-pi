@@ -2,17 +2,16 @@
 /**
  * Report what a Node or Bun process's own file I/O is about to change, for the omp host.
  *
- * `install(getRoute, getScope)` wraps, once per realm, the functions that change files: `node:fs`'s
+ * `install(getRoute)` wraps, once per realm, the functions that change files: `node:fs`'s
  * (sync, callback and `fs.promises`), `Bun.write`, and a `Bun.file()`'s `write`, `writer`, `delete`
  * and `unlink`. Before the process changes a host path, the wrapper sends a binary Touch frame
  * to the daemon's touch channel and waits for a one-byte ACK, sent after the host snapshots the path.
  * The channel is a Unix socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)`
  * opens either, from the worker thread `_omp_touch_worker.cjs`. `_omp_pyhook.py` speaks the same wire.
  *
- * The scope (`getScope()`, else `PI_TOUCH_ROOTS`, `PI_TOUCH_SKIP` and `PI_TOUCH_SYNC`) bounds the
- * work: paths outside every root, or below a skipped directory name, are dropped before any I/O.
- * With `sync` (eval cells) the host may flush mid-run, so every write is reported, not only a path's
- * first.
+ * Only cache, VCS and dependency directory names are filtered here. The host chooses which paths
+ * to snapshot. Eval cells (a route provider or `PI_TOUCH_SYNC=1`) may flush mid-run, so every
+ * write is reported, not only a path's first.
  *
  * Two loaders: `_omp_preload.cjs` (every Node or Bun process the host launches, through
  * `NODE_OPTIONS`/`BUN_OPTIONS`; the route comes from `PI_TOUCH_SOCK` and `PI_TOUCH_ID`) and the JS
@@ -28,46 +27,44 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 
-// Never commit material, and written in bulk: caches, git's own files, installed packages.
-const BASE_SKIPPED = new Set(["__pycache__", ".git", "node_modules", "site-packages", "dist-packages"]);
 const { O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_TRUNC } = fs.constants;
 const WRITE_FLAGS = O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC;
 // Windows paths compare case-insensitively.
 const FOLD_CASE = process.platform === "win32";
+const SEP = FOLD_CASE ? "\\\\" : "/";
+const SKIPPED_PART = new RegExp(
+	`(?:^|${SEP})(?:\\.git|\\.jj|__pycache__|node_modules|site-packages|dist-packages)(?:${SEP}|$)`,
+	FOLD_CASE ? "i" : "",
+);
+const POSIX_PARENT = /(?:^|\/)\.\.(?:\/|$)/;
 
 // What each write function is about to change, from its arguments (and `this`, for a Bun file):
-// `{ path, walk }` targets, `walk` for every file below a directory.
-const first = args => [{ path: args[0] }];
-const firstTree = args => [{ path: args[0], walk: true }];
+// A directory is walked by the host.
+const first = args => [args[0]];
+const second = args => [args[1]];
 const FS_TARGETS = {
 	writeFile: first,
 	appendFile: first,
 	truncate: first,
 	unlink: first,
-	rm: firstTree,
-	rmdir: firstTree,
-	rename: args => [
-		{ path: args[0], walk: true },
-		{ path: args[1], walk: true },
-	],
-	copyFile: args => [{ path: args[1] }],
-	cp: args => [{ path: args[1], walk: true }],
-	link: args => [{ path: args[1] }],
+	rm: first,
+	rmdir: first,
+	rename: args => [args[0], args[1]],
+	copyFile: second,
+	cp: second,
+	link: second,
 	open: args => (writes(args[1]) ? first(args) : []),
 };
 
 let activeRoute;
-let activeScope;
 let installed = false;
 
 /**
- * Report to the `{ sock, id }` route `getRoute()` returns, within the `{ roots, skip, sync }`
- * scope `getScope()` returns. Omitted providers use `PI_TOUCH_*` in the environment. Wraps the
- * write functions on the first call.
+ * Report to the active eval cell's `{ sock, id }` route, or nowhere outside a cell.
+ * A preload without a route provider uses `PI_TOUCH_*` from the process environment.
  */
-function install(getRoute, getScope) {
+function install(getRoute) {
 	activeRoute = getRoute;
-	activeScope = getScope;
 	if (installed) return;
 	installed = true;
 	for (const name in FS_TARGETS) {
@@ -77,10 +74,9 @@ function install(getRoute, getScope) {
 	}
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
-		wrap(Bun, "write", args => [{ path: bunPath(args[0]) }]);
+		wrap(Bun, "write", args => [bunPath(args[0])]);
 		const file = Object.getPrototypeOf(Bun.file("."));
-		for (const name of ["write", "writer", "delete", "unlink"])
-			wrap(file, name, (_args, self) => [{ path: bunPath(self) }]);
+		for (const name of ["write", "writer", "delete", "unlink"]) wrap(file, name, (_args, self) => [bunPath(self)]);
 	}
 	// Node: ESM importers of `node:fs` see the wrappers too. Bun's namespaces stay snapshots.
 	require("node:module").syncBuiltinESMExports?.();
@@ -106,7 +102,7 @@ function wrap(owner, name, targets) {
 			const route = activeRoute ? activeRoute() : process.env;
 			const sock = activeRoute ? route?.sock : route.PI_TOUCH_SOCK;
 			const id = activeRoute ? route?.id : route.PI_TOUCH_ID;
-			if (sock && id) logTargets(sock, id, targets(args, this));
+			if (sock && id) logTargets(sock, id, targets(args, this), Boolean(activeRoute) || route.PI_TOUCH_SYNC === "1");
 		}
 		return Reflect.apply(original, this, args);
 	};
@@ -133,69 +129,13 @@ function bunPath(target) {
 	return target;
 }
 
-// The scope of the current write, parsed once per distinct value: an env string, or the array a
-// `getScope` hands back. `roots` are `{ path, prefix }` (case-folded on Windows); `skip` a Set.
-const parsedScope = { roots: [], skip: BASE_SKIPPED, sync: false };
-let rootsKey;
-let skipKey;
-
-function currentScope() {
-	let roots, skip, sync;
-	if (activeScope) {
-		const given = activeScope();
-		roots = given?.roots;
-		skip = given?.skip;
-		sync = given?.sync === true;
-	} else {
-		const env = process.env;
-		roots = env.PI_TOUCH_ROOTS;
-		skip = env.PI_TOUCH_SKIP;
-		sync = env.PI_TOUCH_SYNC === "1";
-	}
-	if (roots !== rootsKey) {
-		rootsKey = roots;
-		parsedScope.roots = listOf(roots).map(root => {
-			const resolved = fold(hostPath(root));
-			return { path: resolved, prefix: resolved.endsWith(path.sep) ? resolved : resolved + path.sep };
-		});
-	}
-	if (skip !== skipKey) {
-		skipKey = skip;
-		const names = listOf(skip);
-		parsedScope.skip =
-			names.length === 0 ? BASE_SKIPPED : new Set([...BASE_SKIPPED, ...names.map(FOLD_CASE ? fold : byteKey)]);
-	}
-	parsedScope.sync = sync;
-	return parsedScope;
-}
-
-/** The non-empty entries of a delimited env value or a list. */
-function listOf(value) {
-	const list = typeof value === "string" ? value.split(path.delimiter) : (value ?? []);
-	return list.filter(Boolean);
-}
-
-function fold(value) {
-	return FOLD_CASE ? value.toLowerCase() : value;
-}
-
-/** Whether `file` is inside a root (any, with none) and below no skipped directory name within it. */
-function inScope(file, { roots, skip }) {
-	const key = fold(file);
-	let start = roots.length === 0 ? 0 : -1;
-	for (const root of roots) {
-		if (key === root.path || key.startsWith(root.prefix)) {
-			start = Math.min(key.length, root.prefix.length);
-			break;
-		}
-	}
-	return (
-		start >= 0 &&
-		!key
-			.slice(start)
-			.split(path.sep)
-			.some(part => skip.has(part))
-	);
+/** A skipped basename before `..` need not contain the destination; let the host resolve it. */
+function skipped(file) {
+	if (!SKIPPED_PART.test(file)) return false;
+	if (FOLD_CASE) return true;
+	if (file.endsWith("/..")) return false;
+	const up = file.lastIndexOf("/../");
+	return up < 0 || SKIPPED_PART.test(file.slice(up + 3));
 }
 
 // Set while reporting, so nothing the client does reaches a wrapper again.
@@ -212,10 +152,10 @@ const ACK_TIMEOUT_MS = 2000;
 const MAX_PATH_BYTES = 65536;
 
 /**
- * Send each in-scope target to the host's touch channel and wait for its ACK: the host snapshots the
+ * Send each target to the host's touch channel and wait for its ACK: the host snapshots the
  * file (or every file below a directory) before the write goes ahead. Never throws.
  */
-function logTargets(sock, id, targets) {
+function logTargets(sock, id, targets, sync) {
 	if (targets.length === 0) return;
 	logging = true;
 	try {
@@ -226,11 +166,10 @@ function logTargets(sock, id, targets) {
 			seen.clear();
 		}
 		if (routeFailed) return;
-		const scope = currentScope();
 		for (const target of targets) {
-			const file = hostPath(target.path);
-			if (file === undefined || !inScope(file, scope)) continue;
-			if (!scope.sync) {
+			const file = hostPath(target);
+			if (file === undefined || skipped(file)) continue;
+			if (!sync) {
 				if (seen.has(file)) continue;
 				seen.add(file);
 			}
@@ -311,11 +250,15 @@ function hostPath(value) {
 	if (Buffer.isBuffer(value)) value = value.toString(FOLD_CASE ? "utf8" : "latin1");
 	else if (typeof value !== "string") return undefined;
 	else if (!FOLD_CASE) value = byteKey(value);
-	if (FOLD_CASE || path.isAbsolute(value)) return path.resolve(value);
-	// process.cwd() decodes UTF-8. Recover the actual directory bytes if that may have been lossy.
-	const cwd = process.cwd();
-	const base = cwd.includes("\uFFFD") ? fs.realpathSync.native(".", { encoding: "latin1" }) : byteKey(cwd);
-	return path.resolve(base, value);
+	if (FOLD_CASE) return path.resolve(value);
+	if (!path.isAbsolute(value)) {
+		// process.cwd() decodes UTF-8. Recover the actual directory bytes if that may have been lossy.
+		const cwd = process.cwd();
+		const base = cwd.includes("\uFFFD") ? fs.realpathSync.native(".", { encoding: "latin1" }) : byteKey(cwd);
+		value = base.endsWith("/") ? base + value : `${base}/${value}`;
+	}
+	// POSIX traverses a symlink before its following `..`; lexical resolution would report another file.
+	return POSIX_PARENT.test(value) ? value : path.normalize(value);
 }
 
 module.exports = { install, trackedBuiltin };

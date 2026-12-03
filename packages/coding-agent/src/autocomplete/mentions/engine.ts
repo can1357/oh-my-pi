@@ -4,6 +4,7 @@
  * partial updates, Intent Arbitration, and completion application.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { modelMentionToken, withMentionModifiers } from "../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../thinking/levels";
 import { subsequenceMatch } from "../tokens";
 import { arbitrateMentions, type ArbitratedMentions } from "./arbiter";
@@ -285,10 +286,11 @@ export class UnifiedMentionEngine {
 
 		let insertText = item.insertText;
 		if (item.modelEffort && effortOverride !== undefined) {
-			insertText =
-				effortOverride === AUTO_THINKING
-					? `^${item.modelEffort.selector}`
-					: `^${item.modelEffort.selector}:${effortOverride}`;
+			const { selector, speed } = item.modelEffort;
+			const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
+			const tagged = withMentionModifiers(selector, { effort, speed });
+			// A slash command's model argument (`/model opus`) takes the bare selector, a mention its `^` token.
+			insertText = insertText.startsWith("^") ? modelMentionToken(tagged) : tagged;
 		}
 		const suffix = item.appendSpace === false || item.isDirectory || item.isNamespaceShortcut ? "" : " ";
 		const replacement = `${insertText}${suffix}`;
