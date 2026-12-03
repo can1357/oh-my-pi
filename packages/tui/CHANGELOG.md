@@ -7,6 +7,7 @@
 - `TerminalIdentity.glyphs` moved to `TerminalCapabilities.glyphs`: a Glyph Protocol confirmation now notifies `onCapabilities` listeners
 ### Changed
 
+- Terminal `elapsed` timers read like Tern's: tenths rounded down under a minute (`0.9s`), then padded `4m 05s` and `1h 02m`, the same as the fold row ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - Improved terminal rendering throughput and responsiveness by writing POSIX TTY frames asynchronously with backpressure, trimming unstyled trailing spaces, shifting synchronized inline and fullscreen scroll regions, and caching Markdown, diff hunk, and fullscreen transcript layout work ([#21365](https://github.com/can1357/oh-my-pi/pull/21365) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
