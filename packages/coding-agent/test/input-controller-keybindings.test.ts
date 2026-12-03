@@ -15,7 +15,14 @@ import { HtmlFormModel } from "../src/ui/forms/html-form";
 import type { OverlayHandle } from "../src/ui/shell";
 import type { InputHarness } from "./helpers/input-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-import { createInputContext, fakeNode, gate, type InputContextOptions, nextCall } from "./helpers/tcodingagen16";
+import {
+	createInputContext,
+	fakeNode,
+	gate,
+	type InputContextOptions,
+	nextCall,
+	submitDraft,
+} from "./helpers/tcodingagen16";
 import { key, sendKey } from "./ui/composer/harness";
 
 const KEYS: KeybindingsConfig = {
@@ -246,7 +253,7 @@ describe("InputController keybinding setup", () => {
 			["C:\\\\Photos\\#2026\\shot.png", "C:\\\\Photos\\#2026\\shot.png"],
 			["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\\\\\server\\\\share\\\\My\\ Shot.png"],
 			[".\\shots\\,draft\\image.png", ".\\shots\\,draft\\image.png"],
-			["..\\shots\\#2026\\image.png", "..\\shots\\#2026\\image.png"],
+			["..\\shots\\#draft\\image.png", "..\\shots\\#draft\\image.png"],
 			["./shots/image\\,\\ 1.png", "./shots/image, 1.png"],
 			["shots\\,draft\\image.png", "shots\\,draft\\image.png"],
 			["\\shots\\,draft\\image.png", "\\shots\\,draft\\image.png"],
@@ -278,8 +285,8 @@ describe("InputController keybinding setup", () => {
 		enhancedTextPaste(enhanced, text);
 		await pasted;
 
-		expect(enhanced.editor.text()).toBe(bracketed.editor.text());
-		expect(enhanced.editor.chips().map(chip => chip.kind)).toEqual(["paste"]);
+		expect(enhanced.editor.richText()).toEqual(bracketed.editor.richText());
+		expect(enhanced.editor.richText()[0]).toMatchObject({ type: "paste" });
 		expect(enhanced.editor.expandedText()).toBe(`${text} `);
 	});
 
@@ -357,7 +364,8 @@ describe("InputController keybinding setup", () => {
 		await controller.handleFollowUp();
 		expect(handleCompactCommand).not.toHaveBeenCalled();
 		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.yieldCompaction).toEqual({
+		expect(ctx.yieldCompaction).toMatchObject({
+			richText: ["/compact keep the API notes"],
 			text: "/compact keep the API notes",
 			sessionId: "session-1",
 			leafId: "entry-7",
@@ -371,6 +379,7 @@ describe("InputController keybinding setup", () => {
 		expect(session.prompt).not.toHaveBeenCalled();
 		expect(queueCompactionMessage).toHaveBeenCalledWith("now continue", "followUp", undefined, {
 			preserveDraft: true,
+			richText: ["now continue"],
 		});
 
 		// A steer sent after the compaction lands before the yield.
@@ -416,7 +425,7 @@ describe("InputController keybinding setup", () => {
 			editor.setText("/compact");
 			const compact = controller.handleFollowUp();
 			let message: unknown;
-			if (viaEnter) message = editor.onSubmit?.("=> after the compaction");
+			if (viaEnter) message = submitDraft(editor, "=> after the compaction");
 			else {
 				editor.setText("after the compaction");
 				message = controller.handleFollowUp();
@@ -431,6 +440,7 @@ describe("InputController keybinding setup", () => {
 			else
 				expect(queueCompactionMessage).toHaveBeenCalledWith("after the compaction", "followUp", undefined, {
 					preserveDraft: true,
+					richText: ["after the compaction"],
 				});
 		}
 	});
@@ -486,7 +496,7 @@ describe("InputController keybinding setup", () => {
 		const controller = new InputController(ctx);
 		controller.setupEditorSubmitHandler();
 
-		const submitted = editor.onSubmit?.("=> sent with Enter");
+		const submitted = submitDraft(editor, "=> sent with Enter");
 		let dispatched = false;
 		const waiting = controller.waitForSubmissionDispatches().then(() => {
 			dispatched = true;
@@ -511,6 +521,7 @@ describe("InputController keybinding setup", () => {
 
 		expect(ctx.yieldCompaction).toBeUndefined();
 		expect(session.prompt).toHaveBeenCalledWith("for the new conversation", {
+			richText: ["for the new conversation"],
 			streamingBehavior: "followUp",
 			images: undefined,
 		});
@@ -523,9 +534,13 @@ describe("InputController keybinding setup", () => {
 		const onInput = vi.fn();
 		ctx.onInputCallback = onInput;
 		new InputController(ctx).setupEditorSubmitHandler();
-		await editor.onSubmit?.("c");
+		await submitDraft(editor, "c");
 		expect(onInput).not.toHaveBeenCalled();
-		expect(session.prompt).toHaveBeenCalledWith("c", { streamingBehavior: "steer", images: undefined });
+		expect(session.prompt).toHaveBeenCalledWith("c", {
+			streamingBehavior: "steer",
+			images: undefined,
+			richText: ["c"],
+		});
 	});
 });
 
@@ -682,11 +697,11 @@ describe("InputController image paste into an image-accepting prompt", () => {
 	/** A focused dialog with `owner` registered as the composer owner. */
 	function ownedDialog(owner?: (dialog: UiNode) => ComposerOwner) {
 		const t = createPrompt();
-		const insertAtom = vi.spyOn(t.editor, "insertAtom");
+		const attachImage = vi.spyOn(t.editor, "attachImage");
 		const dialog = fakeNode();
 		Object.assign(t.ctx, { composerOwner: owner?.(dialog) });
 		t.setFocused(dialog);
-		return { ...t, insertAtom };
+		return { ...t, attachImage };
 	}
 
 	it("sends an enhanced image paste to the main editor only for the dialog the composer owner owns", async () => {
@@ -699,10 +714,13 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		for (const row of rows) {
 			const t = ownedDialog(row.owner);
 			new InputController(t.ctx).setupKeyHandlers();
-			const settled = Promise.race([nextCall(t.insertAtom), nextCall(t.fn.showStatus)]);
+			const settled = Promise.race([nextCall(t.attachImage), nextCall(t.fn.showStatus)]);
 			enhancedImagePaste(t);
 			await settled;
-			expect(t.insertAtom.mock.calls.length, row.name).toBe(row.toEditor ? 1 : 0);
+			expect(
+				t.editor.richText().some(part => typeof part !== "string" && part.type === "image"),
+				row.name,
+			).toBe(row.toEditor);
 			expect(t.fn.showStatus.mock.calls.length > 0, row.name).toBe(!row.toEditor);
 		}
 	});
@@ -720,10 +738,10 @@ describe("InputController image paste into an image-accepting prompt", () => {
 				`requests ${mime}`,
 			).toBe(true);
 
-			const attached = owns ? nextCall(t.insertAtom) : undefined;
+			const attached = owns ? nextCall(t.attachImage) : undefined;
 			osc(t, ["type=read:status=OK"], DATA(mime, base64(owns ? html : "see")), ["type=read:status=DONE"]);
 			await attached;
-			if (owns) expect(t.insertAtom).toHaveBeenCalledTimes(1);
+			if (owns) expect(t.editor.richText()).toContainEqual(expect.objectContaining({ type: "image", n: 1 }));
 			else expect(t.fn.shell.paste).toHaveBeenCalledWith("see");
 		}
 	});
