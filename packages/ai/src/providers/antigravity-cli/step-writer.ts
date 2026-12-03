@@ -4,6 +4,7 @@
  */
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import type { FinalizeResult } from "../../error/finalize";
+import { applyFinalizeResult } from "../assistant-stream";
 import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
 
@@ -122,10 +123,7 @@ export class StepWriter {
 		if (this.done) return;
 		this.#endText();
 		this.#endThinking();
-		this.output.stopReason = result.stopReason;
-		this.output.errorMessage = result.message;
-		this.output.errorStatus = result.status;
-		this.output.errorId = result.id;
+		applyFinalizeResult(this.output, result);
 		this.#stream.push({ type: "error", reason: result.stopReason, error: this.output });
 	}
 

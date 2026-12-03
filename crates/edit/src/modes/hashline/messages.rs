@@ -68,10 +68,20 @@ pub fn format_anchored_context<S: AsRef<str>>(
 	file_lines: &[S],
 ) -> Vec<String> {
 	let display_lines = anchored_context_lines(anchor_lines, file_lines.len());
-	let anchor_set: HashSet<u32> = anchor_lines.iter().copied().collect();
+	format_context_rows(&display_lines, anchor_lines, file_lines)
+}
+
+/// Numbered `LINE:TEXT` rows for `display_lines`, `*`-marking `marked`, `...`
+/// between non-adjacent runs.
+pub fn format_context_rows<S: AsRef<str>>(
+	display_lines: &BTreeSet<u32>,
+	marked: &[u32],
+	file_lines: &[S],
+) -> Vec<String> {
+	let anchor_set: HashSet<u32> = marked.iter().copied().collect();
 	let mut rows = Vec::new();
 	let mut previous: Option<u32> = None;
-	for &line_num in &display_lines {
+	for &line_num in display_lines {
 		if let Some(prev) = previous
 			&& line_num > prev + 1
 		{

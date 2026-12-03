@@ -15,6 +15,11 @@ export function daemonEndpoint(): string {
 	return ipcEndpoint(daemonDir(), "daemon");
 }
 
+/** Local endpoint for the daemon's shared file-touch broker. */
+export function daemonTouchEndpoint(): string {
+	return ipcEndpoint(daemonDir(), "touch");
+}
+
 /** The daemon's sqlite store. */
 export function daemonDbPath(): string {
 	return path.join(daemonDir(), "daemon.db");
