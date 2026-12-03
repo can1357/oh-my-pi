@@ -75,8 +75,17 @@ pub trait ChangeSink: Send + Sync {
 	}
 
 	/// Whether changes of host `path` are wanted. A refused path is never
-	/// read. Called on first touch, before taking or reconstructing a snapshot.
+	/// read. Checked before each snapshot, reconstruction, or final comparison.
 	fn wants(&self, path: &Path) -> bool;
+
+	/// Whether a host directory may be listed, including directory-only rules.
+	fn wants_directory(&self, path: &Path) -> bool {
+		self.wants(path)
+	}
+
+	/// Explicitly public subtrees of a private state directory. A walk can
+	/// visit these directly without listing the private directory itself.
+	fn public_subtrees(&self, _path: &Path, _visit: &mut dyn FnMut(&Path)) {}
 
 	/// `path` held `before` at first touch and `after` at final disk
 	/// comparison; `None` where there was no file.
@@ -249,30 +258,53 @@ impl State {
 	}
 }
 
-/// Regular files below `dir`, at most `limit` of them; symlinks are not
-/// followed and unreadable directories are skipped.
-fn files_below(dir: &Path, limit: usize) -> Vec<PathBuf> {
-	let mut files = Vec::new();
-	let mut pending = vec![dir.to_path_buf()];
-	while let Some(dir) = pending.pop() {
-		let Ok(entries) = std::fs::read_dir(&dir) else {
+/// Stream eligible regular files, opening only eligible directories. Space
+/// is proportional to depth, not the size of the directory being changed.
+fn files_below(dir: &Path, sink: &dyn ChangeSink, mut visit: impl FnMut(PathBuf) -> bool) {
+	let mut pending = Vec::new();
+	let enter = |dir: &Path, pending: &mut Vec<std::fs::ReadDir>| {
+		if sink.wants_directory(dir)
+			&& let Ok(entries) = std::fs::read_dir(dir)
+		{
+			pending.push(entries);
+		}
+	};
+	let open = |dir: &Path, pending: &mut Vec<std::fs::ReadDir>| {
+		match sink.resolve_path(dir) {
+			Some(p) if p == dir => enter(&p, pending),
+			None => sink.public_subtrees(dir, &mut |work| {
+				if let Some(p) = sink.resolve_path(work) {
+					enter(&p, pending);
+				}
+			}),
+			// A remembered directory was replaced by an alias: do not walk
+			// through it and attribute a different tree's content to this one.
+			Some(_) => {},
+		}
+	};
+	open(dir, &mut pending);
+	while let Some(entries) = pending.last_mut() {
+		let Some(entry) = entries.next() else {
+			pending.pop();
 			continue;
 		};
-		for entry in entries.flatten() {
-			let Ok(kind) = entry.file_type() else {
-				continue;
-			};
-			if kind.is_dir() {
-				pending.push(entry.path());
-			} else if kind.is_file() {
-				if files.len() == limit {
-					return files;
-				}
-				files.push(entry.path());
-			}
+		let Ok(entry) = entry else {
+			continue;
+		};
+		let Ok(kind) = entry.file_type() else {
+			continue;
+		};
+		let path = entry.path();
+		if kind.is_dir() {
+			open(&path, &mut pending);
+		} else if kind.is_file()
+			&& sink.resolve_path(&path).is_some_and(|p| p == path)
+			&& sink.wants(&path)
+			&& !visit(path)
+		{
+			return;
 		}
 	}
-	files
 }
 
 struct Snapshot {
@@ -338,7 +370,7 @@ impl Touched {
 	}
 
 	/// Remember a new disk baseline; return whether to descend into this path.
-	fn remember(&mut self, path: &Path, sink: &dyn ChangeSink, descend: bool) -> bool {
+	fn remember(&mut self, path: &Path) -> bool {
 		if self.paths.len() == MAX_SCOPE_FILES {
 			return false;
 		}
@@ -347,13 +379,10 @@ impl Touched {
 			// baselines. Cached descendants were already invalidated.
 			return false;
 		}
-		if !sink.wants(path) {
-			return false;
-		}
 		let before = State::of(path, MAX_SCOPE_BYTES - self.bytes);
 		let directory = matches!(before, State::Directory);
 		self.insert(path, before, None, true);
-		descend && directory
+		directory
 	}
 
 	fn splice(&mut self, path: &Path, splice: TouchSplice<'_>, sink: &dyn ChangeSink) {
@@ -361,6 +390,9 @@ impl Touched {
 			return;
 		};
 		let path = resolved.as_path();
+		if !sink.wants(path) {
+			return;
+		}
 		let existing = self.seen.get(path).copied();
 		if let Some(i) = existing {
 			let snapshot = &mut self.paths[i];
@@ -373,10 +405,7 @@ impl Touched {
 				self.bytes -= after.size();
 				self.cached -= 1;
 			}
-		} else if self.paths.len() == MAX_SCOPE_FILES
-			|| self.below_absent_touch(path)
-			|| !sink.wants(path)
-		{
+		} else if self.paths.len() == MAX_SCOPE_FILES || self.below_absent_touch(path) {
 			return;
 		}
 		let disk_touched = existing.map_or_else(
@@ -427,15 +456,30 @@ impl ChangeScope {
 	/// what every file below it holds (it is about to be removed or renamed).
 	pub(crate) fn touch(&self, path: &Path) {
 		let Some(resolved) = self.sink.resolve_path(path) else {
+			self
+				.sink
+				.public_subtrees(path, &mut |work| self.touch(work));
 			return;
 		};
 		let path = resolved.as_path();
+		if !self.accepts(path) {
+			return;
+		}
 		let mut touched = self.touched.lock();
 		touched.invalidate(path);
-		if touched.remember(path, &*self.sink, true) {
-			for file in files_below(path, MAX_SCOPE_FILES) {
-				touched.remember(&file, &*self.sink, false);
-			}
+		if touched.remember(path) && touched.paths.len() < MAX_SCOPE_FILES {
+			files_below(path, &*self.sink, |file| {
+				touched.remember(&file);
+				touched.paths.len() < MAX_SCOPE_FILES
+			});
+		}
+	}
+
+	fn accepts(&self, path: &Path) -> bool {
+		if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+			self.sink.wants_directory(path)
+		} else {
+			self.sink.wants(path)
 		}
 	}
 }
@@ -447,42 +491,56 @@ impl Drop for ChangeScope {
 }
 
 impl ChangeScope {
+	/// Recheck the key after disk I/O, immediately before sending content.
+	fn report(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+		if self.sink.resolve_path(&path).is_some_and(|p| p == path) && self.accepts(&path) {
+			self.sink.changed(path, before, after);
+		}
+	}
+
 	/// Reports every path touched so far that changed, and forgets them; the
 	/// lock is released before any disk I/O so concurrent touches never stall.
 	pub(crate) fn flush(&self) {
 		let Touched { paths, seen, .. } = std::mem::take(&mut *self.touched.lock());
 		let mut slots = MAX_SCOPE_FILES - paths.len();
+		// Cap the retained postimages as well as the pre-write baselines.
+		let mut bytes = MAX_SCOPE_BYTES;
 		for Snapshot { path, before, after, .. } in paths {
-			if matches!(before, State::Opaque | State::Directory) {
+			if matches!(before, State::Opaque | State::Directory)
+				|| self
+					.sink
+					.resolve_path(&path)
+					.is_none_or(|p| p != path.as_ref())
+				|| !self.accepts(&path)
+			{
 				continue;
 			}
 			let after = match after {
-				Some(after) if after.matches_disk(&path) => after,
+				Some(after) if after.size() <= bytes && after.matches_disk(&path) => after,
 				Some(_) => continue,
-				None => State::of(&path, MAX_FILE_BYTES),
+				None => State::of(&path, bytes),
 			};
 			match (before, after) {
 				(_, State::Opaque) => {},
 				// A directory renamed or copied into place: its files are new.
 				(State::Absent, State::Directory) => {
-					for file in files_below(&path, MAX_SCOPE_FILES) {
-						if slots == 0 {
-							break;
-						}
-						if seen.contains_key(file.as_path()) || !self.sink.wants(&file) {
-							continue;
-						}
-						slots -= 1;
-						if let State::Text(after) = State::of(&file, MAX_FILE_BYTES) {
-							self.sink.changed(file, None, Some(after));
-						}
+					if slots > 0 {
+						files_below(&path, &*self.sink, |file| {
+							if !seen.contains_key(file.as_path()) {
+								slots -= 1;
+								if let State::Text(after) = State::of(&file, bytes) {
+									bytes -= after.len();
+									self.report(file, None, Some(after));
+								}
+							}
+							slots > 0
+						});
 					}
 				},
 				(before, after) if before == after => {},
 				(before, after) => {
-					self
-						.sink
-						.changed(path.to_path_buf(), before.into_content(), after.into_content());
+					bytes -= after.size();
+					self.report(path.to_path_buf(), before.into_content(), after.into_content());
 				},
 			}
 		}

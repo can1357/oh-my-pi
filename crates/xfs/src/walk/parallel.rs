@@ -1041,14 +1041,15 @@ impl<K: Sink> Ctx<K> {
 			let mut kept = None;
 			let mut entry = Entry { path, file_type, depth, size, mtime };
 			let mut worker = Worker { fs: &self.fs, root: &self.root, abs: &mut *abs };
-			match self.sink.visit(&mut worker, &mut entry, &mut batch) {
+			let action = self.sink.visit(&mut worker, &mut entry, &mut batch);
+			match action {
 				Action::Stop => {
 					self.shared.halt();
 					break;
 				},
 				Action::SkipDir => continue,
 				Action::Skip => {},
-				Action::Continue => {
+				Action::Continue | Action::Prune => {
 					if K::COLLECTS {
 						let bytes = arena.push(&[path]);
 						kept = Some(bytes);
@@ -1069,7 +1070,7 @@ impl<K: Sink> Ctx<K> {
 					}
 				},
 			}
-			if !is_dir || !descend || self.fences.contains(path) {
+			if action == Action::Prune || !is_dir || !descend || self.fences.contains(path) {
 				continue;
 			}
 			let bytes = kept.unwrap_or_else(|| arena.push(&[path]));
