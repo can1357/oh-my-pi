@@ -168,13 +168,14 @@ describe("omp browser-relay install", () => {
 		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
 		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
 		spyOn(chromeInstall, "resolveChromeInstallTarget").mockResolvedValue({ browser, profileDir: "Default" });
-		spyOn(chromiumProfiles, "readUnpackedInstall").mockResolvedValue({
+		// Only the named profile dir reports the extension loaded, so a gate that reads any other profile reinstalls.
+		spyOn(chromiumProfiles, "readUnpackedInstall").mockImplementation(async (_id, _browser, profileDir) => ({
 			browser: "Google Chrome",
-			profile: "Work",
-			loaded: true,
+			profile: profileDir,
+			loaded: profileDir === "Default",
 			enabled: true,
 			developerMode: true,
-		});
+		}));
 		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue(false);
 
 		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension"), profile: "Default" });
@@ -189,6 +190,14 @@ describe("omp browser-relay install", () => {
 		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
 			{ browser: "Google Chrome", profile: "Chris", loaded: true, enabled: true, developerMode: true },
 		]);
+		const browser = {
+			name: "Google Chrome",
+			dir: dir.join("chrome"),
+			executable: dir.join("google-chrome"),
+			keychain: "Chrome Safe Storage",
+			resourceDirs: [],
+		};
+		spyOn(chromeInstall, "resolveChromeInstallTarget").mockResolvedValue({ browser, profileDir: "Default" });
 		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue(false);
 
 		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension") });
