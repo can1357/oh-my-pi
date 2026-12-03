@@ -30,6 +30,8 @@ export interface CustomModelOverlay extends ModelPatch {
 	baseUrl: string;
 	cost?: Model<Api>["cost"];
 	isOAuth?: boolean;
+	/** Provider endpoint type whose catalog rules the model resolves. */
+	providerType?: string;
 }
 
 function mergeCustomModelHeaders(
@@ -74,6 +76,7 @@ export function buildCustomModelOverlay(
 	providerAuth: ProviderAuthMode | undefined,
 	providerRemoteCompaction: RemoteCompactionConfig<Api> | undefined,
 	modelDef: CustomModelDefinitionLike,
+	providerType: string | undefined,
 ): CustomModelOverlay | undefined {
 	const api = modelDef.api ?? providerApi;
 	if (!api) return undefined;
@@ -108,6 +111,7 @@ export function buildCustomModelOverlay(
 		voice: modelDef.voice,
 		speechFormats: modelDef.speechFormats,
 		isOAuth: resolveCustomModelIsOAuth(api, providerAuth),
+		providerType,
 	};
 }
 
@@ -127,9 +131,14 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		api: resolvedModel.api,
 		kindConfig: resolvedModel.kind,
 		provider: resolvedModel.provider,
+		providerType: resolvedModel.providerType,
 		baseUrl: resolvedModel.baseUrl,
 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
-		thinking: inheritReferenceThinking(resolvedModel.thinking, reference, resolvedModel.provider),
+		thinking: inheritReferenceThinking(
+			resolvedModel.thinking,
+			reference,
+			resolvedModel.providerType ?? resolvedModel.provider,
+		),
 		input: input as ("text" | "image")[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,

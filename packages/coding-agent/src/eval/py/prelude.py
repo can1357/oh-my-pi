@@ -131,8 +131,19 @@ if "__omp_prelude_loaded__" not in globals():
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8", newline="")
+        if _tool_bridge_available():
+            # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
+            try:
+                _bridge_call("__write__", {"path": os.path.abspath(p), "content": content})
+            except RuntimeError as exc:
+                # An interrupted cell's bridge rejects new calls; cleanup code (`finally:`) still writes.
+                if "eval cell was interrupted" not in str(exc):
+                    raise
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8", newline="")
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="")
         _emit_status("write", path=str(p), chars=len(content))
         return p
 
@@ -397,6 +408,15 @@ if "__omp_prelude_loaded__" not in globals():
             raise RuntimeError("tool bridge is unavailable in this kernel")
         return (base.rstrip("/"), token, session)
 
+    def _tool_bridge_available() -> bool:
+        """Whether this kernel runs under a host session with an executing cell (`_bridge_call` can reach it)."""
+        try:
+            _tool_proxy_from_env()
+        except RuntimeError:
+            return False
+        getter = globals().get("__omp_current_run_id__")
+        return not callable(getter) or bool(getter())
+
     import urllib.error, urllib.request
 
     # urllib discovers environment and macOS SystemConfiguration proxies. This
@@ -477,6 +497,19 @@ if "__omp_prelude_loaded__" not in globals():
         )
         return _surface_bridged_tool_images(value)
 
+    class _ToolResult(dict):
+        """A bridged tool's result: a dict whose keys also read as attributes (`r.text`, `r["text"]`)."""
+
+        __slots__ = ()
+
+        def __getattr__(self, name: str):
+            try:
+                return self[name]
+            except KeyError:
+                raise AttributeError(
+                    f"tool result has no {name!r}; it has: {', '.join(self)}"
+                ) from None
+
     class _ToolCallable:
         """Invokes one host-side tool via the loopback HTTP bridge."""
 
@@ -500,8 +533,10 @@ if "__omp_prelude_loaded__" not in globals():
                 raise TypeError(
                     f"tool.{self._name}(...) expects a dict of arguments or a FREEFORM tool's raw text (got {type(args).__name__})"
                 )
-            value = await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
-            return _surface_bridged_tool_images(value)
+            value = _surface_bridged_tool_images(
+                await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
+            )
+            return _ToolResult(value) if isinstance(value, dict) else value
 
     def _annotation_schema(annotation) -> dict:
         """Map supported Python annotations to JSON Schema."""
@@ -1088,7 +1123,7 @@ if "__omp_prelude_loaded__" not in globals():
         def __repr__(self):
             return f"<workpool {self.name} ({self.agent}) {self.limit} agents>"
 
-    def workpool(agent=None, *, name=None, context=None, tools=None, model=None):
+    def workpool(agent=None, *, name=None, context=None, tools=None, model=None, fresh_agents=None):
         """Create a pool of keep-alive subagents."""
         args = {"op": "create"}
         if agent is not None:
@@ -1101,6 +1136,8 @@ if "__omp_prelude_loaded__" not in globals():
             args["tools"] = list(tools)
         if model is not None:
             args["model"] = model
+        if fresh_agents is not None:
+            args["freshAgents"] = fresh_agents
         result = _bridge_call("__workpool__", args)
         if not isinstance(result, dict) or not isinstance(result.get("name"), str):
             raise RuntimeError("workpool() did not return a pool")

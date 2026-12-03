@@ -268,7 +268,7 @@ describe("widgets and the editor gap", () => {
 
 test("queued messages keep one line each", () => {
 	const queue = new QueueModel();
-	queue.groups.set([{ label: "Steering", messages: ["first\nsecond"] }]);
+	queue.groups.set([{ kind: "steering", messages: ["first\nsecond"] }]);
 	expect(paint(() => <QueuedMessages model={queue} />, 30).rows).toEqual([
 		"",
 		" Steering · 1",

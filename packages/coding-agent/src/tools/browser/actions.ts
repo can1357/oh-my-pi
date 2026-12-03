@@ -1,11 +1,19 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
-import type { EvalPreludeContext } from "../../eval/preludes";
+import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
-import { type CdpTarget, describeCdpTargets, findRelayForTarget, listCdpTargets } from "./attach";
+import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
+import {
+	type CdpTarget,
+	dedupeRelayTargets,
+	describeCdpTargets,
+	findRelayForTarget,
+	listCdpTargetEntries,
+	listCdpTargets,
+} from "./attach";
 import {
 	acquireBrowser,
 	browserKey,
@@ -15,7 +23,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
-import { chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
+import { browserConnection, chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
@@ -78,7 +86,9 @@ const tabCallStepSchema = type({
 });
 
 const browserSchema = type({
-	action: type("'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets'").describe("operation"),
+	action: type(
+		"'open' | 'close' | 'run' | 'call' | 'act' | 'expect' | 'tabs' | 'targets' | 'chromeDialogs' | 'answerChromeDialog' | 'allowDownloads'",
+	).describe("operation"),
 	"name?": type("string").describe("tab id (default 'main')"),
 	"url?": type("string").describe("url to open"),
 	"app?": type("string").describe(
@@ -115,6 +125,9 @@ const browserSchema = type({
 	"persist?": type("boolean").describe(
 		"keep tab live across turn settle and idle close; on a relay tab omp opened, keep it open after the session ends",
 	),
+	"dialog?": type("string").describe("answerChromeDialog: the popup id browser.chromeDialogs() listed"),
+	"button?": type("string").describe("answerChromeDialog: the button to press, or 'Escape'"),
+	"origin?": type("string").describe("allowDownloads: the site (origin or URL) that may download several files"),
 });
 
 export type BrowserParams = typeof browserSchema.infer;
@@ -159,6 +172,63 @@ export function describeBrowserCall(parameters: unknown, result: AgentToolResult
 			return "tabs";
 		case "targets":
 			return "targets";
+		case "chromeDialogs":
+			return "chromeDialogs";
+		case "answerChromeDialog":
+			return `answerChromeDialog(${JSON.stringify(parsed.dialog ?? "")}, ${JSON.stringify(parsed.button ?? "")})`;
+		case "allowDownloads":
+			return `allowDownloads(${JSON.stringify(parsed.origin ?? "")})`;
+	}
+}
+
+/**
+ * How long a `run` or `call` may take past its budget: the supervisor's grace for the run to stop, then recycling
+ * or tearing down a timed-out tab, each bounded by its own few-second deadline.
+ */
+const BROWSER_CALL_CLEANUP_MS = 15_000;
+
+/** Budget in ms of browser call `params`: its own `timeout`, else for a `run` or `call` the cell's, else the tool default. */
+function browserCallTimeoutMs(
+	session: ToolSession,
+	params: Pick<BrowserParams, "action" | "timeout" | "chain">,
+	cellTimeoutMs: number | undefined,
+): number {
+	const requested =
+		params.timeout ??
+		(params.action === "call" || params.action === "run"
+			? tabCallBudgetSeconds(params.chain, cellTimeoutMs)
+			: undefined);
+	return clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings)) * 1000;
+}
+
+/**
+ * Browser call `parameters` as the cell wrote it, with the budget the eval bridge holds it to. Only a `run` or `call`
+ * is bounded there: an `open` may install a browser first, and `act`/`expect` consult a model.
+ */
+export function describeBrowserCallBudget(
+	session: ToolSession,
+	parameters: unknown,
+	cellTimeoutMs: number | undefined,
+): EvalPreludeCallInfo {
+	const parsed = browserSchema(withStringApp(parameters));
+	if (parsed instanceof type.errors) return { call: "browser call" };
+	const tab = `tab ${JSON.stringify(parsed.name ?? DEFAULT_TAB_NAME)}`;
+	switch (parsed.action) {
+		case "run":
+		case "call": {
+			const method =
+				parsed.action === "run" ? "run()" : (parsed.chain ?? []).map(step => `${step.method}()`).join(".");
+			return {
+				call: `tab.${method} on ${tab}`,
+				budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
+				cleanupMs: BROWSER_CALL_CLEANUP_MS,
+			};
+		}
+		case "act":
+		case "expect":
+			return { call: `tab.${parsed.action}() on ${tab}` };
+		default:
+			return { call: `browser.${parsed.action}()` };
 	}
 }
 
@@ -222,13 +292,7 @@ export async function invokeBrowser(
 
 	try {
 		throwIfAborted(context.signal);
-		const requested =
-			parsed.timeout ??
-			(parsed.action === "call" || parsed.action === "run"
-				? tabCallBudgetSeconds(parsed.chain, context.cellTimeoutMs)
-				: undefined);
-		const timeoutSeconds = clampTimeout("browser", requested, cfgToolsMaxTimeout.get(session.settings));
-		const timeoutMs = timeoutSeconds * 1000;
+		const timeoutMs = browserCallTimeoutMs(session, parsed, context.cellTimeoutMs);
 		const name = parsed.name ?? DEFAULT_TAB_NAME;
 		const details: BrowserPreludeDetails = { action: parsed.action, name };
 
@@ -242,9 +306,20 @@ export async function invokeBrowser(
 				return toolResult(details).done();
 			case "targets":
 				return await listTargets(session, parsed, details, timeoutMs, context.signal);
+			case "chromeDialogs":
+				details.value = await listChromeDialogs();
+				return toolResult(details).done();
+			case "answerChromeDialog":
+				if (parsed.dialog === undefined || parsed.button === undefined) {
+					throw new ToolError("browser.answerChromeDialog() needs a popup id and a button name");
+				}
+				details.value = await answerChromeDialog(parsed.dialog, parsed.button);
+				return toolResult(details).done();
+			case "allowDownloads":
+				return await allowDownloads(session, parsed, details, timeoutMs, context.signal);
 			case "run":
 			case "call":
-				return await runBrowser(session, name, parsed, details, timeoutMs, context.signal);
+				return await runBrowser(session, name, parsed, details, timeoutMs, context);
 			case "act": {
 				if (parsed.intent === undefined) throw new ToolError("tab.act() needs an intent");
 				assertActEnabled(session, "tab.act");
@@ -559,7 +634,7 @@ async function openOnKind(
 	// Chrome never lets an extension choose where downloads go. Refused here, before an existing tab is closed to reopen.
 	if (params.downloads !== undefined && kind.kind === "relay") {
 		throw new ToolError(
-			"The omp browser relay cannot choose where Chrome saves downloads: open the tab without `downloads`, and tab.waitForDownload() and tab.downloads() report where Chrome saved each file.",
+			"The omp browser relay cannot point a tab's downloads at a folder: open the tab without `downloads`, and pass `{ dir, filename }` to tab.waitForDownload() to have each file named and moved; tab.downloads() reports where each file is.",
 		);
 	}
 
@@ -676,9 +751,10 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		// Both the open line and the persisted Eval status use this display URL: a relay page is the user's own
-		// browser, whose redirects can carry auth state in the query.
-		details.url = kind.kind === "relay" ? redactUrlForLog(url, "omit") : url;
+		// Both the open line and the persisted Eval status use this display URL, which an Eval cell prints even when
+		// it never shows the tab: query, fragment and userinfo are dropped, as redirects and signed links carry
+		// tokens there. The full address stays readable through `tab.url()`.
+		details.url = redactUrlForLog(url, "omit");
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
@@ -767,6 +843,72 @@ async function listTargets(
 	}
 }
 
+/**
+ * Let `params.origin` start several downloads in the user's Chrome without its "download multiple files" prompt:
+ * the relay sets Chrome's automatic-downloads setting for the site. Only the relay reaches Chrome's settings.
+ */
+async function allowDownloads(
+	session: ToolSession,
+	params: BrowserParams,
+	details: BrowserPreludeDetails,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<unknown>> {
+	let origin = "null";
+	try {
+		origin = new URL(params.origin ?? "").origin;
+	} catch {}
+	if (origin === "null") {
+		throw new ToolError(
+			`browser.allowDownloads() expects a site, such as "https://bank.example", got ${JSON.stringify(params.origin ?? "")}`,
+		);
+	}
+	const resolved = await resolveBrowserKind(params, session);
+	if (resolved.kind !== "relay") {
+		throw new ToolError(
+			`browser.allowDownloads() sets the user's Chrome's automatic-downloads setting through the omp relay (app: "relay"); ${describeKind(resolved)} asks nobody before a download, so it has no such setting.`,
+		);
+	}
+	details.browser = resolved.kind;
+	const timeoutSignal = AbortSignal.timeout(timeoutMs);
+	const callSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+	try {
+		const wslRelay = automaticWslRelay(resolved, session);
+		const kind = wslRelay ? await resolveWslRelay(wslRelay, callSignal) : resolved;
+		const handle = await untilAborted(callSignal, () =>
+			acquireBrowser(kind, { cwd: session.cwd, signal: callSignal }),
+		);
+		holdBrowser(handle);
+		try {
+			if (!("browser" in handle)) throw new ToolError(`${describeKind(kind)} has no download settings.`);
+			const connection = browserConnection(handle.browser);
+			// Puppeteer's protocol map cannot express the relay-private method; the send signature is otherwise the same.
+			const send = connection.send as unknown as (
+				this: typeof connection,
+				method: string,
+				params: Record<string, unknown>,
+			) => Promise<unknown>;
+			const reply = await untilAborted(callSignal, () => send.call(connection, "OMP.allowDownloads", { origin }));
+			const settings = isRecord(reply) && Array.isArray(reply.settings) ? reply.settings : [];
+			details.value = settings;
+			const unknown = settings.some(setting => isRecord(setting) && setting.setting === null);
+			const blocked = settings.some(setting => isRecord(setting) && setting.setting === "block");
+			const text = blocked
+				? `Chrome still blocks ${origin} from starting several downloads: a policy holds the setting.`
+				: unknown
+					? `Chrome exposes no content settings to the omp extension in this browser, so omp could not change the setting for ${origin}; run \`omp browser-relay install\` and reload the extension in chrome://extensions.`
+					: `${origin} may now download several files without Chrome's "download multiple files" prompt.`;
+			return toolResult(details).text(text).done();
+		} finally {
+			await releaseBrowser(handle, { kill: false });
+		}
+	} catch (error) {
+		if (signal?.aborted) throw error instanceof ToolAbortError ? error : new ToolAbortError();
+		if (timeoutSignal.aborted) throw new ToolError(`browser.allowDownloads() timed out after ${timeoutMs}ms`);
+		throw error;
+	}
+}
+
 /** Whether `app` names a browser by URL (a CDP endpoint, or a relay's URL). */
 function appNamesUrl(params: BrowserParams): boolean {
 	return params.app !== undefined && URL_SCHEME.test(params.app);
@@ -797,14 +939,14 @@ async function listRelayPages(
 		const targets = await listCdpTargets(preferred, signal);
 		return { targets, text: describeCdpTargets(targets, "Chrome pages via the relay") };
 	}
-	const pages = await Promise.all(
+	const listings = await Promise.all(
 		relays.map(async relay => {
 			try {
-				return { relay, targets: await listCdpTargets(relay, signal), answering: true };
+				return { relay, targets: await listCdpTargetEntries(relay, signal), answering: true };
 			} catch (error) {
 				throwIfAborted(signal);
 				if (relay === preferred) throw error;
-				return { relay, targets: [] as CdpTarget[], answering: false };
+				return { relay, targets: [], answering: false };
 			}
 		}),
 	);
@@ -812,7 +954,7 @@ async function listRelayPages(
 	const lines = [
 		`Chrome pages via the relay. ${relays.length} relays are running, one per Chrome profile with the omp extension: target adopts a page from any of them, and a new tab opens in the first unless app is another relay's URL.`,
 	];
-	for (const { relay, targets: listed, answering } of pages) {
+	for (const { relay, pages: listed, answering } of dedupeRelayTargets(listings)) {
 		for (const page of listed) targets.push({ ...page, relay });
 		const source = `relay ${relay}${relay === preferred ? " (new tabs open here)" : ""}`;
 		lines.push(
@@ -865,8 +1007,9 @@ async function runBrowser(
 	params: BrowserParams,
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
-	signal?: AbortSignal,
+	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
+	const { signal, print } = context;
 	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
 	if (callChain !== undefined) {
@@ -880,6 +1023,7 @@ async function runBrowser(
 		details.url = tab.info.url;
 	}
 
+	const onNotice = print && ((text: string) => print(`${text}\n`));
 	const { displays, returnValue, screenshots } = await runInTab(
 		name,
 		callChain !== undefined
@@ -889,12 +1033,14 @@ async function runBrowser(
 					signal,
 					session,
 					waitsForDownload: callChain[0]?.method === "waitForDownload",
+					onNotice,
 				}
 			: {
 					code: code!,
 					timeoutMs,
 					signal,
 					session,
+					onNotice,
 				},
 	);
 

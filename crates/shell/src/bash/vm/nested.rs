@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{self, Input, ShellArgs},
+	invocation::{Input, ShellArgs},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
@@ -98,10 +98,10 @@ pub fn start(
 		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
 	};
 	if args.help {
-		return reply(vp, 1, invocation::help_text(&args.shell_name), 0);
+		return reply(vp, 1, args.help_text(), 0);
 	}
 	if args.version {
-		return reply(vp, 1, invocation::version_text(), 0);
+		return reply(vp, 1, args.version_text(), 0);
 	}
 	if args.pretty_print {
 		let diag = crate::bash::diag::Diag::Unsupported {

@@ -37,7 +37,8 @@ import type {
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
@@ -72,9 +73,12 @@ import {
 	thinkingTail,
 	type ToolResultMedia,
 } from "../../ui/transcript/messages/assistant-message";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
@@ -123,6 +127,8 @@ export interface PresenterHost {
 	 */
 	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
+	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	readonly display: DisplayFlags;
 	/** The `pendingShell` slot's runs. */
 	readonly pendingShellRuns: ViewList;
@@ -168,10 +174,48 @@ export class TranscriptPresenter {
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#reactionTarget: Signal<string | undefined> | undefined;
+	#wireRefsCache:
+		| {
+				messages: readonly AgentMessage[];
+				messageCount: number;
+				mentionCount: number;
+				resolver: WireReferenceResolver;
+		  }
+		| undefined;
+
+	#wireRefs = (): WireReferenceResolver => {
+		const session = this.#host.viewSession;
+		const messages = session.messages;
+		const mentions = isLocalAgentSession(session) ? session.modelMentions : [];
+		const cached = this.#wireRefsCache;
+		if (
+			cached &&
+			cached.messages === messages &&
+			cached.messageCount === messages.length &&
+			cached.mentionCount === mentions.length
+		) {
+			return cached.resolver;
+		}
+		const resolver = buildWireReferenceResolver(messages, mentions);
+		this.#wireRefsCache = {
+			messages,
+			messageCount: messages.length,
+			mentionCount: mentions.length,
+			resolver,
+		};
+		return resolver;
+	};
 
 	constructor(host: PresenterHost) {
 		this.#host = host;
 	}
+
+	readonly #obfuscator = (): SecretObfuscator | undefined => {
+		const host = this.#host;
+		if (host.obfuscator) return host.obfuscator();
+		const session = host.viewSession;
+		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+	};
 
 	/** Install the extension transcript presenters; true when the set changed. */
 	setPresenters(presenters: readonly PresenterFn[]): boolean {
@@ -302,6 +346,8 @@ export class TranscriptPresenter {
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
+			obfuscator: this.#obfuscator,
+			wireRefs: this.#wireRefs,
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
@@ -498,6 +544,7 @@ export class TranscriptPresenter {
 			name: spec.name,
 			...(spec.tool?.label ? { label: spec.tool.label } : {}),
 			args: spec.args,
+			obfuscator: this.#obfuscator,
 			...(presenter ? { presenter } : {}),
 			resolveToolCommand: toolCommandResolver(spec.tool),
 			shellVisualization: display.shellVisualization.peek(),
@@ -506,13 +553,13 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		const fleet = spec.name === "task" && builtIn ? this.#host.fleet : undefined;
+		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
-		// does not hold (a rebuild would pin the transcript behind it).
+		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
@@ -570,9 +617,15 @@ export class TranscriptPresenter {
 			call,
 			updateArgs: args => call.updateArgs(args),
 			updateStreamPreview: preview => call.updateStreamPreview(preview),
-			updateResult: (result, partial) => {
-				call.updateResult(result, partial);
-				if (striking && !partial && completesTasks(result) && untrack(call.facts.startedAt) !== undefined) {
+			updateResult: (result, partial, _toolCallId, at) => {
+				call.updateResult(result, partial, at);
+				if (
+					striking &&
+					at === undefined &&
+					!partial &&
+					completesTasks(result) &&
+					untrack(call.facts.startedAt) !== undefined
+				) {
 					clearTimeout(strikeEnd);
 					striking.set(true);
 					strikeEnd = setTimeout(() => striking.set(false), TODO_STRIKE_HOLD_MS);
@@ -580,7 +633,7 @@ export class TranscriptPresenter {
 				settleIfFinal(result, partial);
 			},
 			setArgsComplete: () => call.setArgsComplete(),
-			setExecutionStarted: () => call.setExecutionStarted(),
+			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
 			parkAsBackground: () => {},
 			seal: () => {
 				call.seal();
@@ -588,6 +641,33 @@ export class TranscriptPresenter {
 			},
 			rename: newId => presentedId.set(newId),
 		};
+	}
+
+	/**
+	 * Mount the files a settled `toolName` call changed outside the edit tools (`details.changes`:
+	 * `sed -i` in a bash run, the Python an eval cell ran), each as the settled card of the edit or
+	 * write call that would have made the change, after what the transcript holds. `at` dates them
+	 * (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		const { viewSession } = this.#host;
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const spec: ToolCallSpec = {
+				name: change.name,
+				args: change.args,
+				// The built-in's card (its label, edit mode) even when an extension tool took the name.
+				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
+				id: change.id,
+				cwd: viewSession.sessionManager.getCwd(),
+				...(at !== undefined ? { timestamp: at } : {}),
+			};
+			// The built-in presenter: the change carries the built-in's details.
+			const pending = this.#presentCard(spec, true, undefined);
+			this.register(pending.block, { kind: "tool", tool: pending });
+			pending.setExecutionStarted(change.id, at);
+			pending.updateResult(change.result, false, change.id, at);
+			pending.seal();
+		}
 	}
 
 	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */
@@ -641,7 +721,7 @@ export class TranscriptPresenter {
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
 		const { display } = this.#host;
-		const group = new ReadGroup({ showContentPreview: display.readPreview.peek() });
+		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
 		// Final results by read id: their Spotlight notices follow the group.
 		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
 		// The last answer per read: one changing while the group has rows in scrollback replays history.
@@ -681,7 +761,9 @@ export class TranscriptPresenter {
 			updateStreamPreview: () => {},
 			updateResult: (result, partial, id) => {
 				group.updateResult(result as ReadResult, partial, id);
-				if (!partial && id !== undefined) finals.set(new Map(finals.peek()).set(id, result));
+				if (!partial && id !== undefined) {
+					finals.set(new Map(finals.peek()).set(id, providerDisplayData(result, this.#obfuscator())));
+				}
 			},
 			// A group shows each read's state through its result.
 			setArgsComplete: () => {},
@@ -733,10 +815,6 @@ export class TranscriptPresenter {
 	clearPendingExecRuns(): void {
 		this.#pendingRuns = [];
 		this.#host.pendingShellRuns.clear();
-	}
-
-	get hasPendingExecRuns(): boolean {
-		return this.#pendingRuns.length > 0;
 	}
 
 	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {

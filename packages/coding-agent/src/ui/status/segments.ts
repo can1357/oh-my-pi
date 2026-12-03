@@ -19,6 +19,7 @@ import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -260,21 +261,7 @@ function loopCondition(condition: NonNullable<NonNullable<StatusFacts["loop"]>["
 function modeSeg(input: SegInput): SegView | null {
 	const { facts } = input;
 	const accent = lookAccent(input, "accent");
-	const plan = facts.plan;
-	if (plan && (plan.enabled || plan.paused)) {
-		if (plan.paused) {
-			return view(
-				input,
-				[span("Plan (paused)", "warning")],
-				[
-					{ icon: "plan", s: "warning" },
-					{ t: "Plan", s: "warning" },
-					{ icon: "pause", s: "warning", space: "before", else: " (paused)" },
-				],
-				"plan",
-				"warning",
-			);
-		}
+	if (facts.plan) {
 		return view(
 			input,
 			[span("Plan", nativeAccent(input, "accent"))],
@@ -555,7 +542,9 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.resetCredits)) {
+	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	const limited = quota?.limitedAccounts;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -573,7 +562,14 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
 	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
-	const resets = quota.resetCredits;
+	if (limited) {
+		const spans = [
+			span("limited "),
+			span(`${limited.count}/${limited.total}`, limited.count < limited.total ? "warning" : "error"),
+		];
+		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
+		groups.push(spans);
+	}
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -738,15 +734,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;

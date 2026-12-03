@@ -27,14 +27,6 @@ export type CollabSessionState = SessionState & {
 	contextUsage?: ContextUsage;
 };
 
-/** Collab session indicator + (guest-only) host-state override for segments. */
-export interface CollabStatus {
-	role: "host" | "guest";
-	participantCount: number;
-	/** Guest only: host footer snapshot that overrides locally computed values. */
-	stateOverride?: CollabSessionState | null;
-}
-
 export interface StatusLineSegmentOptions {
 	pi?: { showProfile?: boolean };
 	model?: {
@@ -46,6 +38,8 @@ export interface StatusLineSegmentOptions {
 	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean };
 	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
+	/** `showResetCredits: false` drops the saved-reset badge (`✦ 2 exp 12d 5h`), keeping the quota windows. */
+	usage?: { showResetCredits?: boolean };
 }
 
 export interface StatusLineSettings {

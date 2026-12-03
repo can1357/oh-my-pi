@@ -1,11 +1,11 @@
 /**
  * The single per-user omp daemon process (`__omp_worker_daemon`): one
- * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
- * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
- * re-exec into a newer client's build on `upgrade`.
+ * control listener with hello/token auth, dispatch into the {@link UnitTable},
+ * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
+ * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
@@ -17,8 +17,10 @@ import {
 	daemonEndpoint,
 	daemonHandoverPath,
 	daemonLockPath,
+	daemonStartFailurePath,
 	daemonTcpAddress,
 	daemonTokenPath,
+	daemonTouchEndpoint,
 } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -36,6 +38,7 @@ import {
 	type DaemonResults,
 	type DaemonWelcome,
 } from "./protocol";
+import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
 import { type UnitConnection, UnitTable } from "./units";
 
@@ -175,6 +178,7 @@ class Daemon {
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
+	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
@@ -201,15 +205,22 @@ class Daemon {
 		});
 	}
 
-	async run(): Promise<void> {
+	/** Start the units and listen; rejects when the daemon cannot serve. */
+	async start(): Promise<void> {
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
-		await this.#finished.promise;
+	}
+
+	/** Settles once the daemon has shut down or replaced itself. */
+	get finished(): Promise<void> {
+		return this.#finished.promise;
 	}
 
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
+		// A successful control handshake also signals that the local touch endpoint is ready.
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
@@ -221,6 +232,7 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
+			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			try {
@@ -239,6 +251,8 @@ class Daemon {
 	async #closeTransport(): Promise<void> {
 		await this.#server?.close();
 		this.#server = undefined;
+		await this.#touch?.close();
+		this.#touch = undefined;
 		for (const connection of this.#connections) connection.connection.destroy();
 		this.#connections.clear();
 	}
@@ -395,6 +409,7 @@ class Daemon {
 				return this.#upgrade(state);
 			case "shutdown":
 				this.#closing = true;
+				this.#touch?.stopAccepting();
 				return {} satisfies DaemonResults["shutdown"];
 			default: {
 				const unknown: { op: string } = request;
@@ -407,6 +422,7 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
+		if (this.#touch && !this.#touch.stopIfIdle()) return { reexec: false };
 		this.#closing = true;
 		return { reexec: true };
 	}
@@ -468,9 +484,13 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
-	/** Exit once nothing is connected and no unit but `hold: "detached"` ones is live. */
+	#keepsDaemonAlive(): boolean {
+		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
+	}
+
+	/** Exit once no control connection, touch route, or managed unit needs the daemon. */
 	#scheduleIdleExit(): void {
-		if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) {
+		if (this.#closing || this.#keepsDaemonAlive()) {
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			return;
@@ -478,7 +498,7 @@ class Daemon {
 		if (this.#idleTimer) return;
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
-			if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) return;
+			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
 			void this.shutdown();
 		}, this.#idleExitGraceMs);
 	}
@@ -554,6 +574,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	setProcessName("omp daemon");
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
+	let started = false;
 	try {
 		const token = await readOrCreateToken();
 		store = DaemonStore.open(daemonDbPath());
@@ -567,16 +588,30 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
-			await daemon.run();
+			await daemon.start();
+			started = true;
+			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
+			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
+				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });
+			});
+			await daemon.finished;
 		} finally {
 			cancelCleanup();
 		}
 	} catch (error) {
+		// Record a failed start (still under the lock) so clients back off instead of respawning per dial.
+		const failure = started ? undefined : await recordStartFailure(error).catch(() => undefined);
 		if (daemon) await daemon.shutdown();
 		else {
 			store?.close();
 			lock.release();
 		}
-		throw error;
+		if (!failure) throw error;
+		// The first failure of a kind reaches the fatal log; repeats only count up in the record.
+		if (failure.attempts > 1) {
+			process.exitCode = 1;
+			return;
+		}
+		throw new DaemonStartError(failure, error);
 	}
 }

@@ -18,6 +18,7 @@ import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-a
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import {
+	findPersistedRecall,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	persistRecall,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
@@ -396,6 +397,54 @@ describe("Mnemopi recall across a resume", () => {
 		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
 		expect(notice).toContain(`Now: ${clipRecallContent(updated).content}`);
 		expect(notice).not.toContain(updated);
+	});
+
+	it("shows and compares a long memory by the part that matches the recall's query", async () => {
+		const filler = "Rollback detail. ".repeat(40);
+		const original = `${filler}The deploy host is alpha-7. ${filler}`;
+		const dir = tempDir();
+		const live = startProcess(dir, newSession(dir));
+		const id = live.rememberScoped(original);
+		const { block } = await firstTurn(live);
+		expect(block).toContain("The deploy host is alpha-7.");
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		expect(await firstTurn(await resume(dir, sessionFile))).toEqual({ block, notice: undefined });
+
+		expect(live.editScopedMemory("update", id, { content: original.replace("alpha-7", "beta-9") }).status).toBe(
+			"updated",
+		);
+		const notice = (await firstTurn(await resume(dir, sessionFile))).notice?.content;
+		expect(notice).toContain("Now: …");
+		expect(notice).toContain("The deploy host is beta-9.");
+	});
+
+	it("compares a recall recorded without its query by the head previews it showed", async () => {
+		const memory = `${"Rollback detail. ".repeat(40)}The deploy host is alpha-7. ${"Rollback detail. ".repeat(40)}`;
+		const dir = tempDir();
+		const sessionManager = newSession(dir);
+		const live = startProcess(dir, sessionManager);
+		const id = live.rememberScoped(memory);
+		const [dbPath] = getMnemopiScopedDbPaths(live.config);
+		const banks = (live.config.recallBanks ?? []).map(bank => [bank, dbPath]);
+		const head = clipRecallContent(memory).content;
+		persistRecall(sessionManager, JSON.stringify(["mnemopi", banks]), {
+			text: `<memories>\n- ${head}\n</memories>`,
+			memories: [{ id, text: head }],
+		});
+		const sessionFile = await writeTranscript(sessionManager);
+
+		expect((await firstTurn(await resume(dir, sessionFile))).notice).toBeUndefined();
+	});
+
+	it("finds a recall recorded without a query in the same process", () => {
+		const sessionManager = newSession(tempDir());
+		persistRecall(sessionManager, "scope", { text: "<memories>Recalled</memories>", memories: [] });
+		sessionManager.appendMessage({ role: "user", content: PROMPT, timestamp: Date.now() });
+		expect(findPersistedRecall(sessionManager, "scope")).toEqual({
+			text: "<memories>Recalled</memories>",
+			memories: [],
+		});
 	});
 
 	it("keeps quoted memory text from closing or forging the note's reminder", async () => {

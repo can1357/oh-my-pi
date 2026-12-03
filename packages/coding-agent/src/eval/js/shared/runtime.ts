@@ -20,6 +20,8 @@ import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
 import { JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
+import type { RunTouchLog } from "../worker-protocol";
+import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
 import type { JsStatusEvent } from "./types";
 
@@ -68,6 +70,8 @@ export interface RunContext {
 	/** Internal-URL roots the run started with; a later run's {@link JsRuntime.setLocalRoots} must not move them. */
 	localRoots: Record<string, string>;
 	filename?: string;
+	/** Where the run logs what it changes (`file-tracking.ts`). */
+	touchLog?: RunTouchLog;
 	finalExpressionSet: boolean;
 	finalExpressionValue: unknown;
 }
@@ -250,9 +254,21 @@ export class JsRuntime {
 			cwd: () => this.#activeCwd(),
 			env: this.#env,
 			localRoots: () => this.#als.getStore()?.localRoots ?? this.#localRoots,
+			writeText: async (filePath, text) => {
+				const hooks = this.#activeHooks("write");
+				// Outside a run there is no host session to journal it under; write in place.
+				// `__write__`: host handler in `eval/write-bridge.ts`.
+				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
+				else await Bun.write(filePath, text);
+			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
 		this.#install(opts.extraGlobals);
+	}
+
+	/** The touch log of the run whose code is executing now; undefined outside a run or when it keeps none. */
+	touchLog(): RunTouchLog | undefined {
+		return this.#als.getStore()?.touchLog;
 	}
 
 	get cwd(): string {
@@ -364,7 +380,7 @@ export class JsRuntime {
 		code: string,
 		filename: string | undefined,
 		hooks: RuntimeHooks,
-		options: { runId?: string; cwd?: string; localRoots?: Record<string, string> } = {},
+		options: { runId?: string; cwd?: string; localRoots?: Record<string, string>; touchLog?: RunTouchLog } = {},
 	): Promise<unknown> {
 		this.#activateGlobals("run code");
 		const leaveRun = enterGlobalRun(this.#globalOwner, "run code");
@@ -374,6 +390,7 @@ export class JsRuntime {
 			cwd: options.cwd ?? this.#cwd,
 			localRoots: options.localRoots ?? this.#localRoots,
 			filename,
+			touchLog: options.touchLog,
 			finalExpressionSet: false,
 			finalExpressionValue: undefined,
 		};
@@ -502,13 +519,13 @@ export class JsRuntime {
 				const resolved = await this.#moduleLoader.resolveForRun(baseDir, source);
 				if (resolved.mode === "local") return resolved.value;
 				const target = resolved.target;
-				return options !== undefined ? await import(target, options) : await import(target);
+				return trackedBuiltin(target, options !== undefined ? await import(target, options) : await import(target));
 			},
 			__omp_import_from__: async (moduleUrl: string, source: string, options?: ImportCallOptions) => {
 				const resolved = await this.#moduleLoader.resolveForModule(moduleUrl, source, this.#activeCwd());
 				if (resolved.mode === "local") return resolved.value;
 				const target = resolved.target;
-				return options !== undefined ? await import(target, options) : await import(target);
+				return trackedBuiltin(target, options !== undefined ? await import(target, options) : await import(target));
 			},
 			__omp_get_require__: (moduleUrl?: string) => this.#activeRequire(moduleUrl),
 			__omp_get_filename__: (moduleUrl?: string) => this.#moduleFilename(moduleUrl),

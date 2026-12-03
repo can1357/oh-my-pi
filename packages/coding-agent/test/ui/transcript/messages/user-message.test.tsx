@@ -6,6 +6,7 @@ import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { legacyTextToRichText } from "../../../../src/atoms";
 import { UserMessage, type UserMessageModel } from "../../../../src/ui/transcript/messages/user-message";
 import { screenSuite, single } from "./harness";
 
@@ -32,7 +33,7 @@ screenSuite("user-message", corpusCase => {
 	const zones = signal(true);
 	const height = signal<number | undefined>(undefined);
 	const model: UserMessageModel = {
-		text: inputs.text,
+		richText: legacyTextToRichText(inputs.text, { skillPath: name => o.skillPath?.[name] }),
 		images: o.images?.map(image => ({
 			...image,
 			data: image.data === "1x1 png" ? PNG_1X1 : image.data,
@@ -41,7 +42,6 @@ screenSuite("user-message", corpusCase => {
 		timestamp: o.timestamp,
 		liveSteered: o.liveSteered,
 		synthetic: o.synthetic,
-		skillPath: o.skillPath ? name => o.skillPath?.[name] : undefined,
 		reaction,
 		actions: inputs.transcriptActions,
 		promptZones: zones,
@@ -66,14 +66,14 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 	const driver = createTerminalDriver(term.options);
 	const rebuilt = signal(false);
 	const dock = signal<readonly string[]>([]);
-	const first = { text: "first prompt", promptZoneKey: {} };
+	const first = { richText: ["first prompt"], promptZoneKey: {} };
 	const surface = createSurface(() => ({
 		main: () =>
 			rebuilt() ? (
 				[
 					<UserMessage key="rebuilt" model={first} />,
-					<UserMessage key="suppressed" model={{ text: "unmarked prompt", promptZones: false }} />,
-					<UserMessage key="new" model={{ text: "next prompt" }} />,
+					<UserMessage key="suppressed" model={{ richText: ["unmarked prompt"], promptZones: false }} />,
+					<UserMessage key="new" model={{ richText: ["next prompt"] }} />,
 				]
 			) : (
 				<UserMessage key="original" model={first} />
@@ -112,6 +112,34 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 	} finally {
 		backend.stop();
 		await driver.stop();
+		surface.dispose();
+	}
+});
+
+test("UserMessage expands temporary unwrapped pastes inline while keeping wrapped attachments as hovercard chips", () => {
+	const surface = createSurface(() => ({
+		main: (
+			<UserMessage
+				model={{
+					richText: [
+						{ type: "paste", n: 1, content: "pasted inline text" },
+						" hi ",
+						{ type: "paste", n: 2, ref: 1, wrapped: true, content: "attached payload" },
+					],
+				}}
+			/>
+		),
+	}));
+	try {
+		const card = surface.main()[0]!;
+		const md = card.children().find(node => node.kind === "md")!;
+		const props = md.props() as { text?: string; marks?: readonly { t: string; hovercard?: unknown }[] };
+		expect(props.text).toContain("pasted inline text hi ");
+		const marks = props.marks ?? [];
+		expect(marks).toHaveLength(1);
+		expect(marks[0]?.t).toContain("#1");
+		expect(marks[0]?.hovercard).toMatchObject({ k: "col", c: [{ k: "text" }, { k: "text" }] });
+	} finally {
 		surface.dispose();
 	}
 });

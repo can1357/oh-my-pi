@@ -94,6 +94,53 @@ describe("session picker search", () => {
 		expect(harness.filtered()).toEqual(fuzzy);
 	});
 
+	it("shows each session's model on its row and finds the session by it", () => {
+		const sessions = [
+			makeSession("a", { firstMessage: "fix the parser", model: "anthropic/claude-sonnet-4-5" }),
+			makeSession("b", { firstMessage: "fix the parser again", model: "openai/gpt-5.2" }),
+			makeSession("c", { firstMessage: "fix the parser thrice" }),
+		];
+		const harness = makeHarness(sessions);
+
+		// A regression drops the model from the row, so a session cannot be told apart by it.
+		const text = harness.selector.text(120);
+		expect(text).toContain("anthropic/claude-sonnet-4-5");
+		expect(text).toContain("openai/gpt-5.2");
+
+		harness.type("gpt-5");
+		expect(harness.filtered()).toEqual(["b"]);
+	});
+
+	it("truncates a long model on its own, keeping the row's size at a narrow width", () => {
+		const sessions = [
+			makeSession("a", { model: "anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name" }),
+			makeSession("b", { model: "openai/gpt-5.2" }),
+		];
+		const harness = makeHarness(sessions);
+
+		// The model joins the trailing metadata but truncates on its own, so a
+		// long one never costs the age or size their place on the row.
+		const wide = harness.selector.text(120);
+		expect(wide).toContain("openai/gpt-5.2");
+		expect(wide).toContain("anthropic/claude-sonnet-4-5-20261015-extended-1955-very-long-name");
+
+		const narrow = harness.selector.text(80);
+		expect(narrow).toContain("openai/gpt-5.2");
+		expect(narrow).toContain("100B");
+		expect(narrow).toContain("…");
+		expect(narrow).not.toContain("claude-sonnet-4-5-20261015-extended-1955-very-long-name");
+	});
+
+	it("keeps a readable title beside the model on a narrow row", () => {
+		const harness = makeHarness([
+			makeSession("a", { firstMessage: "fix the session parser", model: "anthropic/claude-sonnet-4-5" }),
+		]);
+
+		// A regression lets the model take the title's columns, cutting it to a few characters.
+		expect(harness.selector.text(50)).toContain("fix the session parser");
+		expect(harness.selector.text(40)).toContain("fix the session parser");
+	});
+
 	it("follows the latest query when it changes mid-typing", () => {
 		const sessions = makeCorpus();
 		const harness = makeHarness(sessions);
@@ -135,10 +182,10 @@ describe("session picker search", () => {
 			"exact-c",
 			"exact-a",
 			"exact-b",
-			"history",
-			"body",
 			"partial-new",
 			"partial-old",
+			"history",
+			"body",
 		]);
 	});
 
@@ -157,17 +204,19 @@ describe("session picker search", () => {
 		expect(ids(rankSessionSearchMatches(sessions, "dashboard"))).toEqual(expected);
 	});
 
-	it("ranks a recent matching prompt above an old partial title, but not other recent metadata", () => {
+	// A newer session whose prompt merely mentions the query used to jump over the title match shown a moment earlier.
+	it("keeps an old title match above newer prompt matches, which lead other body text", () => {
 		const sessions = [
-			makeSession("body", { title: "textcom", firstMessage: "dashboard", modified: new Date(3) }),
-			makeSession("title", { title: "Textcom-dashboard", modified: new Date(1) }),
-			makeSession("history"),
+			makeSession("body-new", { firstMessage: "perf trace", modified: new Date(5) }),
+			makeSession("history-only", { modified: new Date(4) }),
+			makeSession("prompt", { firstMessage: "perf scroll", modified: new Date(3) }),
+			makeSession("title", { title: "PERF: report issue", modified: new Date(1) }),
 		];
-		const harness = makeHarness(sessions, { history: "textcom dashboard", body: "textcom dashboard" });
-		harness.type("  TEXTCOM   dashb ");
-		expect(harness.filtered()).toEqual(["title", "body"]);
+		const harness = makeHarness(sessions, { "history-only": "perf report", prompt: "perf report" });
+		harness.type("  PERF ");
+		expect(harness.filtered()).toEqual(["title", "body-new", "prompt"]);
 		vi.runAllTimers();
-		expect(harness.filtered()).toEqual(["body", "title", "history"]);
+		expect(harness.filtered()).toEqual(["title", "history-only", "prompt", "body-new"]);
 	});
 
 	it("skips the history merge after the user moves the selection", () => {

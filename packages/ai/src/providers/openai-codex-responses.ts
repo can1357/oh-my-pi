@@ -162,6 +162,7 @@ import {
 	parseAssistantMessagePhase,
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
+	type ResponsesCacheWriteTtlDetails,
 	settleReasoningSummary,
 	type SequentialCutoffSummaryState,
 	computerCallStreamingBlock,
@@ -357,9 +358,11 @@ interface CodexResponseUsage {
 	input_tokens_details?: {
 		cached_tokens?: number;
 		cache_write_tokens?: number;
+		cache_write_tokens_details?: ResponsesCacheWriteTtlDetails;
 		orchestration_input_tokens?: number;
 		orchestration_input_cached_tokens?: number;
 	};
+	cache_write_tokens_details?: ResponsesCacheWriteTtlDetails;
 	output_tokens_details?: {
 		reasoning_tokens?: number;
 		orchestration_output_tokens?: number;
@@ -2615,7 +2618,7 @@ class CodexStreamProcessor {
 				const nativeOutputItems = runtime.finalizeNativeOutputItems();
 				const replayableResponseItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(
 					cloneJsonTree(nativeOutputItems),
-					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal },
+					{ supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal, keepItemStatus: true },
 				);
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
@@ -3519,6 +3522,13 @@ function parseCodexResponseUsage(value: unknown): CodexResponseUsage | undefined
 			parsedDetails.cache_write_tokens = details.cache_write_tokens;
 			hasDetails = true;
 		}
+		const nestedCacheWriteDetails = parseCacheWriteTokensDetails(
+			"cache_write_tokens_details" in details ? details.cache_write_tokens_details : undefined,
+		);
+		if (nestedCacheWriteDetails) {
+			parsedDetails.cache_write_tokens_details = nestedCacheWriteDetails;
+			hasDetails = true;
+		}
 		if ("orchestration_input_tokens" in details && typeof details.orchestration_input_tokens === "number") {
 			parsedDetails.orchestration_input_tokens = details.orchestration_input_tokens;
 			hasDetails = true;
@@ -3556,7 +3566,29 @@ function parseCodexResponseUsage(value: unknown): CodexResponseUsage | undefined
 			hasUsage = true;
 		}
 	}
+	const topLevelCacheWriteDetails = parseCacheWriteTokensDetails(
+		"cache_write_tokens_details" in value ? value.cache_write_tokens_details : undefined,
+	);
+	if (topLevelCacheWriteDetails) {
+		usage.cache_write_tokens_details = topLevelCacheWriteDetails;
+		hasUsage = true;
+	}
 	return hasUsage ? usage : undefined;
+}
+
+function parseCacheWriteTokensDetails(value: unknown): ResponsesCacheWriteTtlDetails | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const details: ResponsesCacheWriteTtlDetails = {};
+	let hasDetails = false;
+	if ("ttl_30m_tokens" in value && typeof value.ttl_30m_tokens === "number") {
+		details.ttl_30m_tokens = value.ttl_30m_tokens;
+		hasDetails = true;
+	}
+	if ("ttl_12h_tokens" in value && typeof value.ttl_12h_tokens === "number") {
+		details.ttl_12h_tokens = value.ttl_12h_tokens;
+		hasDetails = true;
+	}
+	return hasDetails ? details : undefined;
 }
 
 function describeCodexInputItemType(item: unknown): string {
@@ -4401,8 +4433,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const historyItems = providerPayload?.items as Array<Record<string, unknown>> | undefined;
 			let suppressHiddenEmptyFallback = false;
 			if (historyItems) {
+				// Calls and messages keep their output `status`, as codex-rs replays them: GPT-6.2 drops every
+				// reasoning item after a call replayed without it (`prefix_mismatch`).
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesAssistantHistoryItemsForReplay(historyItems, {
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+					keepItemStatus: true,
 				});
 				if (sanitizedHistoryItems) {
 					const rawReplayItems =

@@ -57,6 +57,10 @@ export interface TerminalCapabilities {
 	readonly emoji: EmojiSupport;
 	/** Draws colon-form styled underlines: `CSI 4:3 m` curly plus a `CSI 58` underline color. */
 	readonly styledUnderlines: boolean;
+	/** Draws SGR 3 (`CSI 3 m`) as italic rather than standout/reverse video (`screen*` terminfo maps SGR 3 to `smso`). */
+	readonly italics: boolean;
+	/** The terminal took the bundled private-use icons over the Glyph Protocol (they render without a patched font). */
+	readonly glyphs: boolean;
 }
 
 /** Control sequences that must bracket one newly committed history row in the same write. */

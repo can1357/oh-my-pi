@@ -11,7 +11,6 @@ import { Type } from "@sinclair/typebox";
 // the live endpoint (signatures truncated, still valid base64).
 
 const SIG_CALL = "Et4CCtsCAWkUfROH5SxXBgsP";
-const SIG_ANSWER = "EsMBCsABAWkUfRNJH9c/xHGI";
 const SIG_SUMMARY = "Es8KCswKAWkUfRNkTU24eSaE";
 const PNG = "iVBORw0KGgo=";
 
@@ -326,7 +325,7 @@ describe("Gemini Interactions stream", () => {
 
 		expect(message.stopReason).toBe("toolUse");
 		expect(message.content).toEqual([
-			{ type: "thinking", thinking: "", thinkingSignature: SIG_CALL, summary: true },
+			{ type: "thinking", thinking: "", thinkingSignature: SIG_CALL, summary: true, duration: expect.any(Number) },
 			{ type: "toolCall", id: "call_14541487277061560791", name: "read_file", arguments: { path: "src/auth.py" } },
 		]);
 		expect(events.filter(event => event.type === "toolcall_delta").map(event => event.delta)).toEqual([
@@ -381,7 +380,13 @@ describe("Gemini Interactions stream", () => {
 			"**Listing Prime Numbers**\n\n",
 		]);
 		expect(message.content).toEqual([
-			{ type: "thinking", thinking: "**Listing Prime Numbers**\n\n", thinkingSignature: SIG_SUMMARY, summary: true },
+			{
+				type: "thinking",
+				thinking: "**Listing Prime Numbers**\n\n",
+				thinkingSignature: SIG_SUMMARY,
+				summary: true,
+				duration: expect.any(Number),
+			},
 			{ type: "text", text: "17" },
 		]);
 		expect(message.stopReason).toBe("stop");
@@ -466,7 +471,7 @@ describe("Gemini Interactions errors", () => {
 		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-hydrogen")).toBe(false);
 	});
 
-	it("pauses on a daily cap: one request, a reset time, no upgrade link, and a credential-level quota", async () => {
+	it("pauses on a daily cap: one request, a reset time, no upgrade link, and a quota for that model only", async () => {
 		const { fetch, captured } = scripted([
 			() =>
 				jsonError(
@@ -484,6 +489,9 @@ describe("Gemini Interactions errors", () => {
 		expect(message.errorMessage).toContain("resets in 5h18m");
 		expect(message.errorMessage).not.toContain("ai.dev/rate-limit");
 		expect(AIError.isUsageLimit(error)).toBe(true);
+		// Each model has its own daily pool: an account-wide block would keep every
+		// login's other models from rotating until the reset.
+		expect(message.errorModelScoped).toBe(true);
 		expect(AIError.isProviderRetryableError(error)).toBe(false);
 	});
 

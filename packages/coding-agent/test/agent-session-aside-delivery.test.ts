@@ -129,7 +129,7 @@ function llmText(message: Context["messages"][number]): string {
 function expectAnnouncedMention(calls: readonly { context: Context }[], text: string): void {
 	expect(calls.length).toBe(2);
 	const texts = calls[1]!.context.messages.map(llmText);
-	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <model agent="m1"`));
+	const messageIndex = texts.findIndex(candidate => candidate.startsWith(`${text} <MDL id="1" agent="m1"`));
 	const noticeIndexes = texts.flatMap((candidate, index) => (candidate.includes("Now available:") ? [index] : []));
 	expect(messageIndex).toBeGreaterThan(-1);
 	expect(noticeIndexes).toEqual([messageIndex - 1]);
@@ -295,6 +295,33 @@ describe("AgentSession aside delivery", () => {
 			expect(sent(mock, -1)).toContain("deferred wake");
 		},
 	);
+
+	it("runs a prompt sent during an IRC wake turn as the next turn instead of failing busy", async () => {
+		const wakeStarted = Promise.withResolvers<void>();
+		const wakeReply = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				async () => {
+					wakeStarted.resolve();
+					await wakeReply.promise;
+					return { content: ["wake reply"] };
+				},
+				{ content: ["prompt reply"] },
+			],
+			config: { agentId: "Main" },
+		});
+		await session.deliverIrcMessage(ircMessage("wake-1", "Peer", "Main", "PING_FROM_PEER"));
+		await wakeStarted.promise;
+		expect(session.isStreaming).toBe(true);
+		// No streaming behavior: the caller asked for a turn of its own, which the agent-started run must not refuse.
+		const prompted = session.prompt("CLIENT_PROMPT");
+		wakeReply.resolve();
+		expect(await prompted).toBe(true);
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).toContain("PING_FROM_PEER");
+		expect(sent(mock, 0)).not.toContain("CLIENT_PROMPT");
+		expect(sent(mock, 1)).toContain("CLIENT_PROMPT");
+	});
 
 	it("a user aside stranded past run completion resumes as a wake turn carrying the user text", async () => {
 		const started = Promise.withResolvers<void>();
@@ -928,7 +955,7 @@ describe("AgentSession aside delivery", () => {
 			for (const [method, text] of [first, second]) await queueMentionVia[method](session, text);
 		});
 		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <model agent="m1"')) - 1]);
+		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"')) - 1]);
 		expect(texts).toContain(plain);
 	});
 
@@ -940,7 +967,7 @@ describe("AgentSession aside delivery", () => {
 			expect(session.removeQueuedMessage("delegate to ^openai/gpt-test", "followUp")).toBe(true);
 		});
 		expect(texts.some(text => text.startsWith("delegate to"))).toBe(false);
-		expect(texts.some(text => text.startsWith('again <model agent="m1"'))).toBe(true);
+		expect(texts.some(text => text.startsWith('again <MDL id="1" agent="m1"'))).toBe(true);
 		const notices = texts.filter(text => text.includes("Now available:"));
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("`m1`");

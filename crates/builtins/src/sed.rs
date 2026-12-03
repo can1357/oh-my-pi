@@ -5721,7 +5721,7 @@ impl<'a> LineReader<'a> {
 		// SIGBUS and kills the host. Provider files and non-regular host files
 		// (pipes, process substitution) stream.
 		#[cfg(unix)]
-		if !unbuffered && file.native().is_some() && file.metadata().is_ok_and(|meta| meta.is_file()) {
+		if !unbuffered && file.is_native() && file.metadata().is_ok_and(|meta| meta.is_file()) {
 			return line_reader_slice_input(file, separator);
 		}
 
@@ -6904,27 +6904,28 @@ pub struct LiteralMatcher {
 }
 
 impl LiteralMatcher {
-	/// Construct a new matcher based on a needle possible with anchors.
-	pub fn new(needle: &str) -> Self {
-		let needle_bytes = needle.as_bytes();
-		if needle_bytes[0] == b'^' && needle_bytes[needle_bytes.len() - 1] == b'$' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::Both,
-				needle:     needle_bytes[1..needle_bytes.len() - 1].to_vec(),
-			}
-		} else if needle_bytes[0] == b'^' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::Begin,
-				needle:     needle_bytes[1..needle_bytes.len()].to_vec(),
-			}
-		} else if needle_bytes[needle_bytes.len() - 1] == b'$' {
-			LiteralMatcher {
-				match_type: AnchoredMatch::End,
-				needle:     needle_bytes[0..needle_bytes.len() - 1].to_vec(),
-			}
-		} else {
-			LiteralMatcher { match_type: AnchoredMatch::Free, needle: needle_bytes.to_vec() }
-		}
+	/// Construct a matcher for `pattern`, a translated regex with no
+	/// metacharacters but anchors and backslash escapes: an unescaped leading
+	/// `^` or trailing `$` anchors it; `\^` and `\$` match the literal byte.
+	pub fn new(pattern: &str) -> Self {
+		let (begin, rest) = match pattern.strip_prefix('^') {
+			Some(rest) => (true, rest),
+			None => (false, pattern),
+		};
+		let (end, body) = match rest.strip_suffix('$') {
+			// An odd run of backslashes before the `$` escapes it.
+			Some(body) if body.bytes().rev().take_while(|&b| b == b'\\').count().is_multiple_of(2) => {
+				(true, body)
+			},
+			_ => (false, rest),
+		};
+		let match_type = match (begin, end) {
+			(true, true) => AnchoredMatch::Both,
+			(true, false) => AnchoredMatch::Begin,
+			(false, true) => AnchoredMatch::End,
+			(false, false) => AnchoredMatch::Free,
+		};
+		LiteralMatcher { match_type, needle: remove_escapes(body).into_bytes() }
 	}
 
 	/// Returns the start index of a match, if any
@@ -7084,7 +7085,7 @@ impl Regex {
 			let pattern = ensure_dotall(pattern);
 			Ok(Self::Unicode(RustRegex::new(&pattern)?, RawRegex::new(pattern)))
 		} else {
-			Ok(Self::Literal(LiteralMatcher::new(&remove_escapes(pattern))))
+			Ok(Self::Literal(LiteralMatcher::new(pattern)))
 		}
 	}
 
@@ -10488,6 +10489,18 @@ mod tests {
 		let (code, capture) = crate::host::run_util::<Sed>(&["s/^^/X/"], "^a\naaa\n^^b\n", "/");
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(capture.out(), "Xa\naaa\nX^b\n");
+	}
+
+	#[test]
+	fn builtin_reads_escaped_anchors_as_literals() {
+		// `\$` and `\^` are literal characters; `\\$` is a backslash at the end.
+		let (code, capture) = crate::host::run_util::<Sed>(
+			&["-e", r"s/\$/\\$/g", "-e", r"s/\^/X/", "-e", r"s/b\\$/Y/"],
+			"SELECT 1 LIMIT 5;\na$b^c\nb\\\nb\\x\n",
+			"/",
+		);
+		assert_eq!(code, 0, "{}", capture.err());
+		assert_eq!(capture.out(), "SELECT 1 LIMIT 5;\na\\$bXc\nY\nb\\x\n");
 	}
 
 	#[test]

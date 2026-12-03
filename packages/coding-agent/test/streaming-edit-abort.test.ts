@@ -15,13 +15,11 @@ function createGuard(settings = Settings.isolated({ "edit.streamingAbort": true 
 		agent: { abort: (reason?: unknown) => aborts.push(reason) } as unknown as Agent,
 		settings,
 		sessionManager: { getCwd: () => cwd } as SessionManager,
-		model: () => undefined,
 		isDisposed: () => false,
 		promptGeneration: () => 0,
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		discardAssistantTurn() {},
 	});
 	return { guard, aborts };
 }
@@ -39,6 +37,48 @@ function streamEdit(tool: EditTool, args: Parameters<EditTool["execute"]>[1], em
 }
 
 describe("streaming edits", () => {
+	test.each(["final-only custom", "revised custom", "revised JSON"])(
+		"previews and writes the authoritative edit for %s arguments",
+		async delivery => {
+			const temp = TempDir.createSync("@stream-final-args-");
+			try {
+				const tool = new EditTool(fileToolSession(temp.path(), Settings.isolated()), "sloppy");
+				const patch = (path: string, value: string) =>
+					`*** Edit File: ${path}\n*** Find\noriginal\n*** Replace\n${value}`;
+				const args = { input: patch("target.txt", "authoritative") };
+				await Bun.write(temp.join("target.txt"), "original\n");
+				await Bun.write(temp.join("stale.txt"), "original\n");
+				const finalPreview = Promise.withResolvers<unknown>();
+				const stream = tool.openArgStream({
+					toolCallId: id,
+					toolName: "edit",
+					customWireName: delivery === "revised JSON" ? undefined : "edit",
+					emit(update) {
+						if (update && typeof update === "object" && "streaming" in update && update.streaming === false) {
+							finalPreview.resolve(update);
+						}
+					},
+				});
+				try {
+					const stale = patch("stale.txt", "obsolete");
+					if (delivery === "revised custom") stream.push(stale);
+					if (delivery === "revised JSON") stream.push(JSON.stringify({ input: stale }));
+					stream.end(args);
+					expect(await finalPreview.promise).toMatchObject({
+						files: [{ diff: expect.stringContaining("authoritative") }],
+					});
+					await tool.execute(id, args);
+					expect(await Bun.file(temp.join("target.txt")).text()).toBe("authoritative\n");
+					expect(await Bun.file(temp.join("stale.txt")).text()).toBe("original\n");
+				} finally {
+					stream.cancel();
+				}
+			} finally {
+				temp.removeSync();
+			}
+		},
+	);
+
 	test("executes revised arguments instead of the cached streamed edit", async () => {
 		const temp = TempDir.createSync("@stream-revision-");
 		try {

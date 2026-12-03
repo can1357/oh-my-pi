@@ -1103,6 +1103,50 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock.requests[0]?.headers.get("x-codex-routing-hint")).toBe("model=gpt-5.1-codex;tier=default");
 	});
 
+	it.each([
+		{
+			name: "nested input_tokens_details.cache_write_tokens_details",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: {
+					cached_tokens: 100,
+					cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+				},
+			},
+		},
+		{
+			name: "top-level cache_write_tokens_details when the scalar is absent",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: { cached_tokens: 100 },
+				cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+			},
+		},
+	])(
+		"attributes Codex cache-write TTL buckets from a terminal response.completed event ($name)",
+		async ({ usage }) => {
+			const { result } = await runCodexSseEvents([
+				{
+					type: "response.output_item.added",
+					item: {
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Hello" }],
+					},
+				},
+				{ type: "response.completed", response: { status: "completed", usage } },
+			]);
+			expect(result.stopReason).toBe("stop");
+			expect(result.usage).toMatchObject({ cacheWrite: 100, cacheRead: 100, input: 0, output: 50 });
+		},
+	);
+
 	// 5 input tokens at $1/MTok and 3 output at $2/MTok, times the tier multiplier.
 	it.each([
 		[

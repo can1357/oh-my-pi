@@ -64,6 +64,28 @@ function lim(windowId: string, usedFraction: number, scope: object = {}, rest: o
 	return { ...rest, scope: { windowId, ...scope }, amount: { usedFraction } };
 }
 
+/** A block-derived account report: `gemini-4-neon` refused for `blockedForMs`, else free. */
+function retryAfterReport(accountId: string, blockedForMs?: number) {
+	const blocked = blockedForMs !== undefined;
+	return {
+		metadata: { accountId },
+		limits: [
+			{
+				id: "retry-after:gemini-4-neon",
+				label: "gemini-4-neon",
+				scope: { accountId, modelId: "gemini-4-neon" },
+				window: {
+					id: "retry-after",
+					label: "Retry-after",
+					...(blocked ? { resetsAt: Date.now() + blockedForMs } : {}),
+				},
+				amount: { usedFraction: blocked ? 1 : 0, unit: "unknown" },
+				status: blocked ? "exhausted" : "ok",
+			},
+		],
+	};
+}
+
 const spark = { tier: "spark", modelId: "GPT-5.3-Codex-Spark" };
 const codexSparkReports = [
 	{
@@ -95,6 +117,18 @@ describe("usage status-line segment", () => {
 		});
 		for (const part of ["5h", "24%", "30m", "7d", "8%", "5d 21h"]) expect(content).toContain(part);
 		expect(quotaText({ fiveHour: { percent: 80 } })).not.toContain("7d");
+	});
+
+	it("hides only the saved-reset badge when showResetCredits is off", () => {
+		const resetCredits = { bankedCount: 2, redeemableCount: 2, expiryHours: 293 };
+		const quota: StatusQuota = { sevenDay: { percent: 98, resetHours: 80 }, resetCredits };
+		const hidden = { preset: "custom" as const, segmentOptions: { usage: { showResetCredits: false } } };
+		expect(segmentText("usage", statusFacts({ quota }))).toContain("✦ 2 exp 12d 5h");
+		const content = segmentText("usage", statusFacts({ quota }), hidden);
+		expect(content).toContain("7d 98% (3d 8h)");
+		expect(content).not.toContain("✦");
+		expect(content).not.toContain("exp");
+		expect(segmentText("usage", statusFacts({ quota: { resetCredits } }), hidden)).toBeNull();
 	});
 
 	it("hides null usage and usage without visible windows", () => {
@@ -153,6 +187,18 @@ describe("usage status-line segment", () => {
 			],
 			options: { provider: "zai" },
 			has: ["pro", "5h", "21%", "7d", "5%"],
+		},
+		{
+			name: "labels Claude windows with the subscription plan carried only in metadata",
+			reports: [
+				{
+					provider: "anthropic",
+					metadata: { subscriptionPlan: "Max 20x" },
+					limits: [lim("5h", 0.32, { provider: "anthropic" }), lim("7d", 0.68, { provider: "anthropic" })],
+				},
+			],
+			options: { provider: "anthropic" },
+			has: ["Max 20x", "5h", "32%", "7d", "68%"],
 		},
 		{
 			name: "keeps windows within the preferred untiered scope",
@@ -294,6 +340,19 @@ describe("usage status-line segment", () => {
 			has: [],
 			lacks: ["100%", "7d", "mo"],
 		},
+		{
+			name: "counts every pool account a retry-after refusal stopped, not just the active one",
+			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
+			options: { modelId: "gemini-4-neon", activeIdentity: { accountId: "b" } },
+			has: ["limited", "1/2", "(10h)"],
+		},
+		{
+			name: "ignores retry-after refusals of another model",
+			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
+			options: { modelId: "gemini-4-argon" },
+			has: [],
+			lacks: ["limited", "1/2"],
+		},
 	])("$name", ({ reports, options, has, lacks = [] }) => {
 		const content = usageText(reports, options);
 		for (const part of has) expect(content).toContain(part);
@@ -306,11 +365,12 @@ describe("usage status-line segment", () => {
 			model: { id: string; provider: string },
 			reports: object[],
 			identity: (provider: string) => unknown,
+			messages: object[] = [],
 		) {
 			vi.useFakeTimers();
 			return statusLine(
 				statusSession({
-					state: { messages: [], model },
+					state: { messages, model },
 					model,
 					fetchUsageReports: async () => reports,
 					modelRegistry: { isUsingSubscription: () => false, authStorage: { oauth: { identity } } },
@@ -351,6 +411,23 @@ describe("usage status-line segment", () => {
 			model.provider = "anthropic";
 			expect(await repaint(line)).not.toContain("80%");
 			expect(await settle(line)).toContain("24%");
+		});
+
+		it("right after a failed turn, without waiting out the TTL", async () => {
+			const model = { id: "gemini-4-neon", contextWindow: 1000, provider: "gemini", input: ["text"] };
+			const reports: object[] = [];
+			const messages: object[] = [];
+			const line = liveLine(model, reports, () => undefined, messages);
+			lineText(line);
+			expect(await settle(line)).not.toContain("limited");
+			reports.push(
+				{ provider: "gemini", ...retryAfterReport("a", 10 * HOUR) },
+				{ provider: "gemini", ...retryAfterReport("b", 9 * HOUR) },
+			);
+			messages.push({ role: "assistant", stopReason: "error", timestamp: Date.now(), content: [] });
+			await repaint(line);
+			const content = await settle(line);
+			for (const part of ["limited", "2/2", "(9h)"]) expect(content).toContain(part);
 		});
 
 		it("when the active model changes within a provider", async () => {

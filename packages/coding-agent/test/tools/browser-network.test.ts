@@ -140,6 +140,22 @@ return { body, seen };`;
 		expect(await run("stuck-interception", FETCH_API)).toEqual({ source: "fixture" });
 	});
 
+	test("keeps a failed run's own error when its interception cannot be reset", async () => {
+		const { run, invoke } = await openTab("failed-stuck-interception");
+		// Before: the cleanup failure replaced the run's error.
+		const failure = await invoke({
+			action: "run",
+			name: "failed-stuck-interception",
+			code: `await page.setRequestInterception(true);\n${STALL_FETCH_DISABLE}\nthrow new Error("PRIMARY");`,
+		}).catch((error: unknown) => error);
+		const message = failure instanceof Error ? failure.message : "";
+		expect(message).toStartWith("PRIMARY");
+		expect(message).toContain(
+			"Browser request interception could not be reset after this run; the tab was reattached",
+		);
+		expect(await run("failed-stuck-interception", `return "next";`)).toBe("next");
+	});
+
 	test("keeps Authorization values out of the tool result for listed and detailed requests", async () => {
 		const { invoke } = browserHost();
 		const token = "synthetic-19582-token";

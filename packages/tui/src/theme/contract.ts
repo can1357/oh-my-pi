@@ -60,6 +60,8 @@ export interface Theme {
 	readonly dark: boolean;
 	/** Color depth the theme's escapes target. */
 	readonly depth: ColorDepth;
+	/** Whether `em` emits SGR 3 (`CSI 3 m`); false where `screen*` terminfo maps SGR 3 to standout. */
+	readonly italics?: boolean;
 	/**
 	 * Style `text` with space-separated TSP span tokens: theme colors
 	 * (`accent`, `muted`, `dim`, `toolTitle`, …; `dim` is the theme color),
@@ -84,4 +86,17 @@ export interface Theme {
 	/** Hex a color key stands for (gradients, accent blends); throws for unknown keys. */
 	hex(color: string): string;
 	readonly symbols: SymbolSet;
+}
+
+const kCacheId = Symbol("pi-tui.theme.cache-id");
+let lastCacheId = 0;
+
+interface CacheTaggedTheme extends Theme {
+	[kCacheId]?: number;
+}
+
+/** A number unique to `theme` for render cache keys: a reloaded theme is a new object, so rows cached under the old one miss. */
+export function themeCacheId(theme: Theme): number {
+	const tagged: CacheTaggedTheme = theme;
+	return (tagged[kCacheId] ??= ++lastCacheId);
 }

@@ -1,5 +1,6 @@
 import type { WorkerContext } from "../messages";
 import { type EncodeGifRequest, type EncodeGifResult, OFFSCREEN_PAGE } from "../offscreen/messages";
+import { nameOwnDownload } from "./relay-events";
 
 /** Serialize GIF exports through a single offscreen document and hand them to Chrome downloads. */
 export function installGifExport(ctx: WorkerContext): void {
@@ -26,6 +27,7 @@ export function installGifExport(ctx: WorkerContext): void {
 				if (!reply) throw new Error("The GIF encoder did not reply");
 				if (!reply.ok) throw new Error(reply.error);
 				const filename = `omp-run-${new Date().toISOString()}.gif`;
+				nameOwnDownload(reply.url, filename);
 				await chrome.downloads.download({ url: reply.url, filename });
 				return { filename };
 			} finally {

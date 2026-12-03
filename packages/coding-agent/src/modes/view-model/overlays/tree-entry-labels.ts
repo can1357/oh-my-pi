@@ -277,6 +277,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "label":
 			parts.push("label", typeof record.label === "string" ? record.label : "");
 			break;
+		case "sampling_change":
+			parts.push("sampling change");
+			break;
 		case "service_tier_change":
 			parts.push("service tier");
 			if (isRecord(record.serviceTier)) {

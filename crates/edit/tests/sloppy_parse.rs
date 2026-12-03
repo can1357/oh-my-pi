@@ -370,7 +370,7 @@ fn conflicting_operators_payload_is_still_an_inline_region_for_the_pipeline_to_r
 fn optional_patch_envelope_is_silent_during_normalization() {
 	let input = "\n```text\n*** Begin Patch\n*** Edit File:\n*** Find\nold\n*** Replace\nnew\n*** \
 	             End Patch\n```";
-	assert_eq!(normalize_input(input).unwrap(), "«\nold\n»\nnew");
+	assert_eq!(normalize_input(input).unwrap(), "\0HEADERS\n«\nold\n»\nnew");
 }
 
 #[tokio::test]
@@ -563,15 +563,39 @@ fn block_moves_link_to_the_cut_operation_without_copying_its_selector() {
 }
 
 #[test]
+fn block_insertions_and_continued_selectors_render_copy_ready_payloads() {
+	let content = "/**\n * Keep.\n */\nfunction keep() {}\n/**\n * Drop.\n */\nfunction drop() {}\n";
+	let input = "*** Edit File: a.ts\n*** Insert After Block: function keep() {}\nnext();\n*** \
+	             Delete Block: /**\n * Drop.\n";
+	let ops = parse_operations(input, content, "a.ts").unwrap();
+	assert_eq!(ops[0].rewrite, OperationRewrite::Insert {
+		text: "next();\n".to_owned(),
+		at:   Placement::After,
+	});
+	assert_eq!(ops[1].pattern_text, "/**\n * Drop.");
+	let rendered = ops
+		.iter()
+		.map(|op| operation_payload(op, "a.ts", false, None))
+		.collect::<String>();
+	assert_eq!(parse_operations(&rendered, content, "a.ts").unwrap(), ops);
+	let ir = normalize_input(input).unwrap();
+	let payload = ir_to_payload(&ir.lines().collect::<Vec<_>>(), "a.ts");
+	assert_eq!(parse_operations(&payload, content, "a.ts").unwrap(), ops);
+}
+
+#[test]
 fn a_structural_header_requires_a_supported_action_and_one_literal_selector() {
 	for (body, diagnostic) in [
 		("*** Block\nfunction first", "standalone *** Block"),
 		("*** Block\nfirst\n*** Replace\nnew", "standalone *** Block"),
 		("*** Delete Block:  \t", "nonblank opening-line prefix"),
 		("*** Replace Block first\nnew", "colon"),
-		("*** Insert Before Block: first\nnew", "for insertion use *** Find"),
 		("*** Insert Block: first\nnew", "for insertion use *** Find"),
 		("*** Replace Block: first\nnew\n*** Insert After\nnew", "already names its action"),
+		(
+			"*** Replace Block: first\n*** Replace\nnew\n*** Replace\nnewer",
+			"already names its action",
+		),
 	] {
 		let input = format!("*** Edit File: a.ts\n{body}");
 		assert!(message(&input, "").contains(diagnostic), "{input}");

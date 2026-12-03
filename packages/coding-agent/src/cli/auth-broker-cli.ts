@@ -23,6 +23,7 @@ import {
 	AuthStorage,
 	getEnvApiKey,
 	getOAuthProviders,
+	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
@@ -189,7 +190,12 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	let providerArg: string;
 	try {
-		providerArg = flags.provider ?? (await pickOAuthProvider(rl, providers));
+		providerArg =
+			flags.provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p)),
+			));
 		if (!providers.some(p => p.id === providerArg)) {
 			throw new Error(
 				`Unknown OAuth provider '${providerArg}'. Known: ${providers
@@ -295,7 +301,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	applyUnpausedProviders(await resolveEffectiveSettings());
-	const providers = getOAuthProviders();
+	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
 		return;

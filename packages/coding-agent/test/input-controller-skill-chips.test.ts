@@ -5,12 +5,14 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { Skill } from "../src/extensibility/skills";
 import { initTheme } from "../src/ui/theme/service";
 import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const SKILL_FILE = "/tmp/skills/review/SKILL.md";
+const REVIEW = { type: "skill", name: "review", path: SKILL_FILE } as const;
 
 const restoreTheme = currentTheme();
 
@@ -29,26 +31,25 @@ function setup() {
 		skillCommands: new Map([["skill:review", skill]]),
 	});
 	new InputController(ctx).setupKeyHandlers();
-	const submitted: string[] = [];
-	ctx.composer.onSubmit = text => {
-		submitted.push(text);
+	const submitted: [string, readonly RichTextPart[]][] = [];
+	ctx.composer.onSubmit = (text, richText) => {
+		submitted.push([text, richText]);
 	};
 	const term = attachTerminal(ctx);
-	const chip = `${currentTheme().symbols.symbol("icon.extensionSkill")} review`;
-	return { ctx, term, submitted, chip };
+	return { ctx, term, submitted };
 }
 
 describe("skill chips", () => {
 	it("collapse a typed known skill once it is complete and submit as the token", () => {
-		const { ctx, term, submitted, chip } = setup();
+		const { ctx, term, submitted } = setup();
 		term.type("/skill:review");
 		// Still being typed: no chip yet.
 		expect(ctx.composer.text()).toBe("/skill:review");
 		term.type(" fix it");
-		expect(ctx.composer.text()).toBe(`${chip} fix it`);
+		expect(ctx.composer.richText()).toEqual([REVIEW, " fix it"]);
 		expect(ctx.composer.cursor()).toBe(ctx.composer.text().length);
 		term.press("enter");
-		expect(submitted).toEqual(["/skill:review fix it"]);
+		expect(submitted).toEqual([["/skill:review fix it", [REVIEW, " fix it"]]]);
 	});
 
 	it("leave unknown skills and other commands' text literal", () => {
@@ -60,13 +61,12 @@ describe("skill chips", () => {
 		expect(ctx.composer.text()).toBe("/plan /skill:review now");
 	});
 
-	it("collapse in a restored draft; deleting into the chip deletes all of it", () => {
-		const { ctx, term, chip } = setup();
-		ctx.composer.setDraft("use /skill:review here");
-		expect(ctx.composer.text()).toBe(`use ${chip} here`);
+	it("deletes a restored skill atom as a unit", () => {
+		const { ctx, term } = setup();
+		ctx.composer.setRichText(["use ", REVIEW, " here"]);
 		expect(ctx.composer.expandedText()).toBe("use /skill:review here");
-		ctx.composer.setCursor(`use ${chip}`.length);
+		ctx.composer.setCursor(ctx.composer.chipRanges()[0]!.to);
 		term.press("backspace");
-		expect(ctx.composer.text()).toBe("use  here");
+		expect(ctx.composer.richText()).toEqual(["use  here"]);
 	});
 });

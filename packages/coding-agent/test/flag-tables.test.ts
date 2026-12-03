@@ -127,7 +127,7 @@ describe("restartArgv", () => {
 		["drops prompt text and attachments", ["--model", "gpt-5", "fix this", "@notes.md"], ["--model", "gpt-5"]],
 		[
 			"drops session sources",
-			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude"],
+			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude", "--session-id", "sid"],
 			[],
 		],
 		["keeps unknown extension values", ["--myext-flag", "val", "--no-tools"], ["--myext-flag", "val", "--no-tools"]],
@@ -165,6 +165,29 @@ describe("restartArgv", () => {
 			"opus",
 			...restored,
 		]);
+	});
+
+	it("records values for caller-dropped flags without matching consumed or post-separator tokens", () => {
+		const dropped = new Map<string, string>();
+		expect(
+			restartArgv(
+				["--cwd=first=dir", "--model", "opus", "--cwd", "second", "--cwd"],
+				undefined,
+				{ "--cwd": true },
+				dropped,
+			),
+		).toEqual(["--model", "opus"]);
+		expect(dropped.get("--cwd")).toBe("second");
+
+		const cleared = new Map<string, string>();
+		restartArgv(["--cwd", "first", "--cwd="], undefined, { "--cwd": true }, cleared);
+		expect(cleared.get("--cwd")).toBe("");
+
+		const ignored = new Map<string, string>();
+		expect(
+			restartArgv(["--system-prompt", "--cwd", "--", "--cwd", "after"], undefined, { "--cwd": true }, ignored),
+		).toEqual(["--system-prompt", "--cwd"]);
+		expect(ignored.has("--cwd")).toBe(false);
 	});
 });
 

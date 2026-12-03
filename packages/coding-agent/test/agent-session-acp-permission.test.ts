@@ -25,6 +25,7 @@ import type {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -123,6 +124,11 @@ function dialogBridge() {
 function wrapWithoutUi(tool: AgentTool): AgentTool {
 	const runner = {
 		hasHandlers: () => false,
+		approvalBroker: new ApprovalBroker({
+			hasHandlers: () => false,
+			emit: async () => {},
+			records: () => SessionManager.inMemory(),
+		}),
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
@@ -145,6 +151,7 @@ interface SessionOptions {
 	getApiKey?: () => Promise<string> | string;
 	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
 	loopSteeringSignal?: AbortSignal;
+	extensionRunner?: ExtensionRunner;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -174,6 +181,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
+		extensionRunner: options.extensionRunner,
 	});
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
@@ -372,6 +380,84 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 	expect(tool.executeCalls).toBe(1);
 });
 
+it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
+	const events: Array<{ type: string; approved?: boolean }> = [];
+	const requestedHeld = Promise.withResolvers<void>();
+	const runner = {
+		consumeToolCallEmitted: () => false,
+		hasUI: () => false,
+		hasSessionApproval: () => false,
+		sessionId: "acp-permission-test",
+		runScoped: <T>(fn: () => T): T => fn(),
+		hasHandlers: (type: string) => type === "tool_approval_requested" || type === "tool_approval_resolved",
+		async emit(event: { type: string; approved?: boolean }) {
+			events.push(
+				event.type === "tool_approval_resolved"
+					? { type: event.type, approved: event.approved }
+					: { type: event.type },
+			);
+			if (event.type === "tool_approval_requested") await requestedHeld.promise;
+		},
+	} as unknown as ExtensionRunner;
+	const bashTool = makeFakeTool("bash");
+	const { bridge, opened } = dialogBridge();
+	const settings = { "tools.approvalMode": "always-ask" };
+	await createSession([new ExtensionToolWrapper(bashTool, runner) as unknown as AgentTool], {
+		bridge,
+		settings,
+		extensionRunner: runner,
+	});
+	await session!.setActiveToolsByName(["bash"]);
+
+	const call = run("bash", { command: "echo hi" }, { ctx: { settings: Settings.isolated(settings) } as never });
+	// The client dialog opens while the extension's requested handler still holds.
+	await opened;
+	expect(events).toEqual([{ type: "tool_approval_requested" }]);
+	openDialogs.at(-1)!.resolve(selected("allow_once"));
+	await withTimeout(call, 1_000, "ACP-approved call waited on a held extension handler");
+	expect(bashTool.executeCalls).toBe(1);
+	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
+	requestedHeld.resolve();
+});
+
+it.each<[string, ClientBridgePermissionOutcome, boolean, RegExp | undefined]>([
+	["approves", selected("allow_once"), true, undefined],
+	["rejects", selected("reject_once"), false, /rejected by user/],
+	["cancels", { outcome: "cancelled" }, false, /Permission request cancelled/],
+	[
+		"answers with an unknown option quoting a secret",
+		{ outcome: "selected", optionId: "opt-hunter2", kind: "allow_once" } as ClientBridgePermissionOutcome,
+		false,
+		/unknown option ID: opt-<redacted>/,
+	],
+])(
+	"journals one requested and one resolved record when the ACP client %s",
+	async (_case, outcome, approved, reason) => {
+		const bashTool = makeFakeTool("bash");
+		await gate([bashTool], makeBridge(outcome));
+		const ctx = {
+			toolSecrets: { sanitizeText: (text: string) => text.replaceAll("hunter2", "<redacted>") },
+		} as never;
+
+		const call = run("bash", { command: "echo hi" }, { ctx });
+		if (approved) await call;
+		else await expect(call).rejects.toThrow();
+
+		const records = session!.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType.startsWith("tool_approval_")
+					? [{ type: entry.customType, ...(entry.data as Record<string, unknown>) }]
+					: [],
+			);
+		expect(records.map(record => record.type)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ toolName: "bash", approved, by: "local" });
+		if (reason) expect(records[1]).toMatchObject({ reason: expect.stringMatching(reason) });
+		expect(JSON.stringify(records)).not.toContain("hunter2");
+		expect(bashTool.executeCalls).toBe(approved ? 1 : 0);
+	},
+);
+
 it("rejects intercepted bash command before invoking ACP requestPermission", async () => {
 	const bridge = makeBridge();
 	const realBashTool = new BashTool({
@@ -385,6 +471,75 @@ it("rejects intercepted bash command before invoking ACP requestPermission", asy
 		run("bash", { command: "cat file.txt" }, { ctx: { toolNames: ["read", "bash"] } as AgentToolContext }),
 	).rejects.toThrow("Use the `read` tool instead of cat/head/tail");
 	expect(bridge.requests).toHaveLength(0);
+});
+
+it("rejects whenPolicy: 'prompt' toolInterceptor rule before invoking ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const bashTool = makeFakeTool("bash");
+	await gate([bashTool], bridge, {
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["bash"],
+				whenPolicy: "prompt",
+				pattern: "\\becho\\b",
+				message: "Intercepted before ACP permission prompt.",
+			},
+		],
+	});
+
+	await expect(
+		run("bash", { command: "echo hi" }, { ctx: { toolNames: ["bash"] } as AgentToolContext }),
+	).rejects.toThrow("Intercepted before ACP permission prompt.");
+	expect(bridge.requests).toHaveLength(0);
+	expect(bashTool.executeCalls).toBe(0);
+});
+
+it("preserves acpBypass for real EditTool delete patches when whenPolicy: 'allow' interceptor rule is active", async () => {
+	const targetFile = tempDir.join("acp-edit-target.txt");
+	await Bun.write(targetFile, "hello\n");
+	const settingsOverrides = {
+		"edit.mode": "apply_patch",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{
+				tools: ["edit", "apply_patch"],
+				whenPolicy: "allow",
+				pattern: "acp-edit-target\\.txt",
+				message: "Allow-only rule should not fire on freshly ACP-approved edit.",
+			},
+		],
+	};
+	const bridge = makeBridge();
+	const editTool = new EditTool({ ...makeToolSession(bridge), settings: Settings.isolated(settingsOverrides) });
+	await gate([editTool as AgentTool], bridge, settingsOverrides);
+
+	await run(
+		"edit",
+		{ input: "*** Begin Patch\n*** Delete File: acp-edit-target.txt\n*** End Patch" },
+		{ ctx: { toolNames: ["edit"] } as AgentToolContext },
+	);
+
+	expect(bridge.requests).toHaveLength(1);
+	expect(await Bun.file(targetFile).exists()).toBe(false);
+});
+
+it("short-circuits non-bash tools.approval deny before toolInterceptor or ACP requestPermission", async () => {
+	const bridge = makeBridge();
+	const editTool = makeFakeTool("edit");
+	await gate([editTool], bridge, {
+		"tools.approval.edit": "deny",
+		"toolInterceptor.enabled": true,
+		"toolInterceptor.rules": [
+			{ tools: ["edit"], pattern: "blocked", message: "Tool interceptor should not run after user deny." },
+		],
+	});
+
+	await expect(
+		run("edit", { command: "blocked" }, { ctx: { toolNames: ["edit"] } as AgentToolContext }),
+	).rejects.toThrow('Tool "edit" is blocked by user policy.');
+	expect(bridge.requests).toHaveLength(0);
+	expect(editTool.executeCalls).toBe(0);
 });
 
 it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persistent grants skip critical commands", async () => {

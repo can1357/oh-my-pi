@@ -728,6 +728,7 @@ type ToolResultMessage struct {
 	Attribution *Attribution    `json:"attribution,omitempty"`
 	PrunedAt    *float64        `json:"prunedAt,omitempty"`
 	Useless     *bool           `json:"useless,omitempty"`
+	Noop        *bool           `json:"noop,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -750,6 +751,7 @@ func (v *ToolResultMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("attribution", &out.Attribution)
 	d.optional("prunedAt", &out.PrunedAt)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2626,15 +2628,17 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type BashResult struct {
-	Output              string  `json:"output"`
-	Cancelled           bool    `json:"cancelled"`
-	Truncated           bool    `json:"truncated"`
-	TotalLines          int64   `json:"totalLines"`
-	TotalBytes          int64   `json:"totalBytes"`
-	OutputLines         int64   `json:"outputLines"`
-	OutputBytes         int64   `json:"outputBytes"`
-	ExitCode            *int64  `json:"exitCode,omitempty"`
-	TimedOut            *bool   `json:"timedOut,omitempty"`
+	Output      string `json:"output"`
+	Cancelled   bool   `json:"cancelled"`
+	Truncated   bool   `json:"truncated"`
+	TotalLines  int64  `json:"totalLines"`
+	TotalBytes  int64  `json:"totalBytes"`
+	OutputLines int64  `json:"outputLines"`
+	OutputBytes int64  `json:"outputBytes"`
+	ExitCode    *int64 `json:"exitCode,omitempty"`
+	TimedOut    *bool  `json:"timedOut,omitempty"`
+	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
+	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
 	ArtifactElidedBytes *int64  `json:"artifactElidedBytes,omitempty"`
 	// Bytes dropped from the middle of `output`, which keeps the head and tail.
@@ -2681,6 +2685,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("outputBytes", &out.OutputBytes)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
+	d.optional("outputIncomplete", &out.OutputIncomplete)
 	d.optional("artifactId", &out.ArtifactID)
 	d.optional("artifactElidedBytes", &out.ArtifactElidedBytes)
 	d.optional("elidedBytes", &out.ElidedBytes)
@@ -3027,8 +3032,9 @@ func (v *PromoteQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) 
 
 // Queued user content withdrawn from the queue, as the editor would restore it.
 type RestoredQueuedMessage struct {
-	Text   string         `json:"text"`
-	Images []ImageContent `json:"images,omitempty"`
+	Text     string          `json:"text"`
+	RichText json.RawMessage `json:"richText,omitempty"`
+	Images   []ImageContent  `json:"images,omitempty"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3039,6 +3045,7 @@ func (v *RestoredQueuedMessage) decodeFrom(raw map[string]json.RawMessage) error
 	var out RestoredQueuedMessage
 	d := fieldDecoder{raw: raw, owner: "RestoredQueuedMessage"}
 	d.required("text", &out.Text)
+	d.optional("richText", &out.RichText)
 	d.optional("images", &out.Images)
 	if d.err != nil {
 		return d.err
@@ -5667,6 +5674,8 @@ func (v BtwDeltaEvent) MarshalJSON() ([]byte, error) {
 // Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.
 type BtwRecordEvent struct {
 	Record BtwHistoryRecord `json:"record"`
+	// Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.
+	Inject *string `json:"inject,omitempty"`
 }
 
 func (v *BtwRecordEvent) UnmarshalJSON(data []byte) error {
@@ -5678,6 +5687,7 @@ func (v *BtwRecordEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d := fieldDecoder{raw: raw, owner: "BtwRecordEvent"}
 	d.constant("type", "btw_record")
 	d.required("record", &out.Record)
+	d.optional("inject", &out.Inject)
 	if d.err != nil {
 		return d.err
 	}
@@ -6666,6 +6676,7 @@ type HostToolResultPayload struct {
 	Details          json.RawMessage            `json:"details,omitempty"`
 	IsError          *bool                      `json:"isError,omitempty"`
 	Useless          *bool                      `json:"useless,omitempty"`
+	Noop             *bool                      `json:"noop,omitempty"`
 	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitempty"`
 }
 
@@ -6680,6 +6691,7 @@ func (v *HostToolResultPayload) decodeFrom(raw map[string]json.RawMessage) error
 	d.optional("details", &out.Details)
 	d.optional("isError", &out.IsError)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	d.optional("providerMetadata", &out.ProviderMetadata)
 	if d.err != nil {
 		return d.err
@@ -8241,9 +8253,10 @@ func (c Commands) Resume(ctx context.Context) error {
 // NewSessionCommand holds the parameters of "new_session".
 type NewSessionCommand struct {
 	ParentSession *string `json:"parentSession,omitempty"`
+	SessionID     *string `json:"sessionId,omitempty"`
 }
 
-// NewSession sends "new_session": Start a new session.
+// NewSession sends "new_session": Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.
 func (c Commands) NewSession(ctx context.Context, p NewSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "new_session", p, 0, &out)
@@ -8259,12 +8272,13 @@ func (c Commands) ClearContext(ctx context.Context) (ClearContextResult, error) 
 
 // OpenSessionCommand holds the parameters of "open_session".
 type OpenSessionCommand struct {
-	SessionDir string  `json:"sessionDir"`
+	SessionDir *string `json:"sessionDir,omitempty"`
+	SessionID  *string `json:"sessionId,omitempty"`
 	Provider   *string `json:"provider,omitempty"`
 	ModelID    *string `json:"modelId,omitempty"`
 }
 
-// OpenSession sends "open_session": Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
+// OpenSession sends "open_session": Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
 func (c Commands) OpenSession(ctx context.Context, p OpenSessionCommand) (OpenSessionResult, error) {
 	var out OpenSessionResult
 	err := c.call(ctx, "open_session", p, 0, &out)
@@ -8720,12 +8734,13 @@ func (c Commands) ExportHTML(ctx context.Context, p ExportHTMLCommand) (string, 
 
 // SwitchSessionCommand holds the parameters of "switch_session".
 type SwitchSessionCommand struct {
-	SessionPath string  `json:"sessionPath"`
+	SessionPath *string `json:"sessionPath,omitempty"`
+	SessionID   *string `json:"sessionId,omitempty"`
 	Provider    *string `json:"provider,omitempty"`
 	ModelID     *string `json:"modelId,omitempty"`
 }
 
-// SwitchSession sends "switch_session": Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
+// SwitchSession sends "switch_session": Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
 func (c Commands) SwitchSession(ctx context.Context, p SwitchSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "switch_session", p, 0, &out)
@@ -8918,6 +8933,8 @@ func (c Commands) PredictWordFeedback(ctx context.Context, p PredictWordFeedback
 type BtwCommand struct {
 	Question string  `json:"question"`
 	RecordID *string `json:"recordId,omitempty"`
+	// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	Inject *bool `json:"inject,omitempty"`
 }
 
 // Btw sends "btw": Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.

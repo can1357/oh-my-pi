@@ -828,14 +828,8 @@ export interface SummaryOptions {
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
 	 *
-	 * Defaults to enabled, which is what a one-shot caller such as manual
-	 * `/compact` needs: a single Anthropic `overloaded_error` / 429 / 529 should
-	 * not abort compaction and leave the context full.
-	 *
-	 * Pass `false` when the CALLER already owns a retry loop around the whole
-	 * compaction attempt — auto-compaction does — otherwise the two budgets
-	 * multiply (10 outer attempts x 3 inner = 30 requests) and each outer wait
-	 * stacks on top of the inner backoff.
+	 * Defaults to the one-shot helper's short blip budget. Pass `false` when
+	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
 }
@@ -2081,8 +2075,9 @@ export async function compact(
 					}
 					nativeInput.push(item);
 				}
+				// Messages and calls keep their status, as in a normal Codex turn, so the prefix stays byte-stable.
 				remoteHistory = degradeUnresolvedBlobHistoryItems(
-					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput),
+					stripOpenAIResponsesOutputOnlyStatusesForReplay(nativeInput, { keepItemStatus: true }),
 				);
 				codexBody.input = remoteHistory;
 				for (const message of userMessages) {

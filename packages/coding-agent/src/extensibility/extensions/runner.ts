@@ -15,6 +15,7 @@ import type {
 	AssistantMessage,
 	CredentialDisabledEvent,
 	ImageContent,
+	Judge,
 	Model,
 	ProviderResponseMetadata,
 	TextContent,
@@ -41,6 +42,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
+import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -158,6 +160,7 @@ export interface ToolCallPreflight {
 		context?: AgentToolContext,
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
+	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -228,6 +231,7 @@ const SESSION_BEFORE_EVENTS: Record<string, true> = {
  * the handlers so nothing runs alongside a handler that ignores the abort.
  */
 const RELEASING_SIGNAL_EVENTS: Record<string, true> = {
+	tool_approval_requested: true,
 	session_stop: true,
 	session_before_shutdown: true,
 };
@@ -254,6 +258,7 @@ function createHandlerUIContext(
 ): ExtensionUIContext {
 	const askDialog = ui.askDialog;
 	const formDialog = ui.formDialog;
+	const declinableFormDialog = ui.declinableFormDialog;
 	const approve = ui.approve;
 	const runDialog = async <T>(dialog: () => Promise<T>): Promise<T> => {
 		timeoutBudget?.pause();
@@ -277,6 +282,10 @@ function createHandlerUIContext(
 		formDialog: formDialog
 			? (html, dialogOptions) =>
 					runDialog(() => formDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
+			: undefined,
+		declinableFormDialog: declinableFormDialog
+			? (html, dialogOptions) =>
+					runDialog(() => declinableFormDialog.call(ui, html, attachHandlerSignal(dialogOptions, handlerSignal)))
 			: undefined,
 		approve: approve
 			? (prompt, dialogOptions) =>
@@ -309,7 +318,15 @@ function createHandlerUIContext(
 			runDialog(() => ui.editor(title, prefill, attachHandlerSignal(dialogOptions, handlerSignal), editorOptions)),
 	} satisfies Pick<
 		ExtensionUIContext,
-		"select" | "confirm" | "input" | "askDialog" | "formDialog" | "approve" | "custom" | "editor"
+		| "select"
+		| "confirm"
+		| "input"
+		| "askDialog"
+		| "formDialog"
+		| "declinableFormDialog"
+		| "approve"
+		| "custom"
+		| "editor"
 	>;
 	const delegatedMethods = new Map<PropertyKey, unknown>();
 
@@ -621,6 +638,12 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	readonly approvalBroker = new ApprovalBroker({
+		hasHandlers: type => this.hasHandlers(type),
+		emit: event => this.emit(event),
+		records: () => this.approvalRecords,
+	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -978,6 +1001,14 @@ export class ExtensionRunner {
 	 */
 	get sessionSettings(): Settings | undefined {
 		return this.settings;
+	}
+
+	/**
+	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
+	 * billed to this session's usage ledger and backed by the shared judgment cache.
+	 */
+	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
+		return this.#toolCallPreflight?.judge?.(purpose, settingsOverride);
 	}
 
 	initialize(
@@ -2140,6 +2171,8 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
+			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
+			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			get sessionModes() {
 				return getSessionModes();
@@ -2186,6 +2219,11 @@ export class ExtensionRunner {
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
+			toolContext: delegation?.context && {
+				ui: delegation.context.ui,
+				hasUI: delegation.context.hasUI,
+				toolCall: delegation.context.toolCall,
+			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)
 					? (params, options) =>
@@ -2268,7 +2306,7 @@ export class ExtensionRunner {
 			RELEASING_SIGNAL_EVENTS[event.type] && "signal" in event && event.signal instanceof AbortSignal
 				? event.signal
 				: undefined;
-		const signals = [outerSignal, ownSignal].filter((s): s is AbortSignal => s !== undefined);
+		const signals = [...new Set([outerSignal, ownSignal])].filter((s): s is AbortSignal => s !== undefined);
 		const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 		if (signal?.aborted) return undefined;
 		const registrationScope: ToolRegistrationScope = { pending: new Set(), closed: false };
@@ -2403,7 +2441,17 @@ export class ExtensionRunner {
 				ctx ??= this.createContext();
 
 				for (const handler of handlers) {
-					const handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);
+					// `signal` was read before any handler ran: one that deletes or replaces `event.signal`
+					// cannot stop later handlers from releasing on the original.
+					const handlerResult = await this.#runHandlerWithTimeout(
+						handler,
+						event,
+						ctx,
+						ext,
+						timeoutMs,
+						undefined,
+						signal,
+					);
 
 					if (this.#isSessionBeforeEvent(event) && handlerResult) {
 						result = handlerResult as SessionBeforeEventResult;

@@ -261,6 +261,7 @@ Behavior:
 1. optional command/template expansion (`/` commands, custom commands, file slash commands, prompt templates)
 2. if currently streaming:
    - `streamingBehavior: "steer" | "followUp"` chooses how `prompt()` queues
+   - without it, a turn the agent started on its own (an IRC wake, a background-job delivery, a scheduled continuation) is waited out and the prompt runs next; it is rejected while another client prompt is in flight
    - extension `sendUserMessage(content)` defaults to steer when `deliverAs` is omitted
    - queued messages are preserved instead of throwing work away
 3. if idle:
@@ -313,8 +314,17 @@ Only after work capable of appending session entries has settled does disposal c
   `toolNames`. Restricted sessions disable ambient MCP, extensions, custom
   commands, and LSP by default.
 - Restricted children retain hooks/providers from the parent's
-  `preloadedPreparedExtensions`, rebound to their own session. Contributed tools
-  cannot extend or replace the restricted tool set, even when registered later.
+  `preloadedPreparedExtensions`, rebound to their own session. Their contributed
+  tools cannot extend or replace the restricted tool set, even when registered
+  later, unless `allowRestrictedExtensionTools: true`.
+- `allowRestrictedExtensionTools: true` admits tools registered by those bound
+  extensions, including same-name overrides of built-ins (for example a
+  sandboxed `bash`). An admitted tool starts active only when its name appears
+  in `toolNames`; the extension can enable or hide tools afterwards with
+  `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
+  inline `extensions`, or extension paths). Restricted task subagents of the
+  session, including revived ones, inherit the opt-in. Isolated (worktree)
+  subagents bind no parent extensions, so nothing is admitted there.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.

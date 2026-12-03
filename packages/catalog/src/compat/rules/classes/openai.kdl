@@ -115,6 +115,22 @@ class "openai" {
 			hosted-image #true
 			image-model "gpt-image-2"
 		}
+		// Healthcare configurations search their dedicated clinical index only
+		// when the healthcare id itself runs `web_search`; the gpt-6-luna swap
+		// would search the general web instead.
+		// https://help.openai.com/en/articles/20001656
+		models "gpt-6-astra-healthcare" {
+			web-search-model "gpt-6-astra-healthcare"
+		}
+		models "gpt-6.1-sol-healthcare" {
+			web-search-model "gpt-6.1-sol-healthcare"
+		}
+		models "gpt-6.2-astra-healthcare" {
+			web-search-model "gpt-6.2-astra-healthcare"
+		}
+		models "gpt-6.2-sol-healthcare" {
+			web-search-model "gpt-6.2-sol-healthcare"
+		}
 	}
 	on-api "openai-codex-responses" {
 		revision ">=5" {

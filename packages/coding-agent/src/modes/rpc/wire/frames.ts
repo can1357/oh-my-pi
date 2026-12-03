@@ -128,7 +128,14 @@ export const frameDefs = {
 		"Text appended to the running side question's latest answer.",
 	),
 	BtwRecordEvent: doc(
-		{ type: "'btw_record'", record: "BtwHistoryRecord" },
+		{
+			type: "'btw_record'",
+			record: "BtwHistoryRecord",
+			"inject?": doc(
+				"string",
+				"Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.",
+			),
+		},
 		"Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins.",
 	),
 	CommandOutputEvent: doc({ type: "'command_output'", text: "string" }, "Output of a builtin slash command."),
@@ -301,6 +308,7 @@ export const frameDefs = {
 			"details?": "unknown",
 			"isError?": "boolean",
 			"useless?": "boolean",
+			"noop?": "boolean",
 			"providerMetadata?": JSON_OBJECT,
 		},
 		"Tool output: content blocks plus optional details.",

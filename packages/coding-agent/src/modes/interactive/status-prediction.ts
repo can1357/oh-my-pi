@@ -2,12 +2,12 @@
  * The status bar a fresh session will most likely show, kept in the startup cache so
  * the next launch's first frame draws the real bar before any session exists.
  *
- * The live bar's session-independent facts (model, thinking level, fast mode, the
- * context a fresh session starts with, compaction thresholds, the bar's settings) are
- * predicted from the last session that ran here. Everything a session fills in later
- * (usage, git, quota, jobs) starts empty, as the live bar shows it before its first
- * fetch. The same status line draws both; the live one replaces the prediction once
- * the interactive mode attaches.
+ * The session-independent facts (model, thinking level, fast mode, compaction
+ * thresholds, the bar's settings) are resolved from the persisted config once per
+ * launch; the context a fresh session starts with is the last one measured here.
+ * Everything a session fills in later (usage, git, quota, jobs) starts empty, as the
+ * live bar shows it before its first fetch. The same status line draws both; the live
+ * one replaces the prediction once the interactive mode attaches.
  */
 import * as os from "node:os";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -38,32 +38,6 @@ export type PredictedStatusFacts = Pick<
 export interface StatusPrediction {
 	readonly settings: StatusLineSettings;
 	readonly facts: PredictedStatusFacts;
-}
-
-/** What a fresh session differs in from the live bar's session. */
-export interface FreshSession {
-	/** The occupancy a fresh session starts with (system prompt and tools). */
-	readonly context: StatusContext;
-	/** The fast tier realized by the configured service tier, if any. */
-	readonly fastTier: StatusFacts["fastTier"];
-}
-
-/** The prediction a live bar makes for the next launch's fresh session. */
-export function predictStatus(facts: StatusFacts, settings: StatusLineSettings, fresh: FreshSession): StatusPrediction {
-	return {
-		settings,
-		facts: {
-			...(facts.model ? { model: facts.model } : {}),
-			...(facts.thinkingLevel !== undefined ? { thinkingLevel: facts.thinkingLevel } : {}),
-			...(facts.autoThinking !== undefined ? { autoThinking: facts.autoThinking } : {}),
-			...(facts.compaction ? { compaction: facts.compaction } : {}),
-			...(facts.profile !== undefined ? { profile: facts.profile } : {}),
-			usingSubscription: facts.usingSubscription,
-			autoCompact: facts.autoCompact,
-			...(fresh.fastTier ? { fastTier: fresh.fastTier } : {}),
-			context: fresh.context,
-		},
-	};
 }
 
 /** The predicted bar for `cwd`, as the composer chrome draws a status line. */

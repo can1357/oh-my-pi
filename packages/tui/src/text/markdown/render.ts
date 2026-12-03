@@ -11,14 +11,14 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../../theme/contract";
+import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { pieces, spaces, truncate, visibleWidth, wrap } from "../width";
+import { pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	lexInline,
@@ -382,10 +382,11 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const framed = options.codeFrame === true;
 	const out: Row[] = border(framed ? frameBar(options.theme, barWidth, lang) : `\`\`\`${lang ?? ""}`);
 	const fence = r.fence?.token === token ? r.fence : undefined;
+	const mayHaveUrl = options.hyperlinks === true && code.includes("://");
 	for (let i = 0; i < lines.length; i++) {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
-		const line = options.hyperlinks ? linkUrls(lines[i]!) : lines[i]!;
+		const line = mayHaveUrl ? linkUrls(lines[i]!) : lines[i]!;
 		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
 		else if (line === "") out.push({ literal: "" });
 		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
@@ -453,6 +454,7 @@ function trimUrl(url: string): string {
 
 /** A styled code line with every URL in it wrapped in an OSC 8 hyperlink, across its style changes. */
 function linkUrls(line: string): string {
+	if (!line.includes(":")) return line;
 	const parts = pieces(line);
 	let visible = "";
 	const offsets: number[] = [];
@@ -490,8 +492,8 @@ function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): Row[
 }
 
 function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
-	const rows = latexToBlock(latex);
-	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex)), width);
+	const rows = latexToBlock(latex, r.inline.latex);
+	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
 	return rows.flatMap(row => wrap(row, width));
 }
 
@@ -564,6 +566,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	const colorful = options.colorful ?? true;
 	const styles = markdownStyles(options.theme, colorful);
 	const prose = proseContext(options.theme, options.textStyle);
+	const latex: LatexOptions = { trueColor: options.theme.depth === "truecolor", italics: options.theme.italics };
 	return {
 		options,
 		styles,
@@ -574,6 +577,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 			linkTarget: options.linkTarget,
 			extensionLink: extensionLinkTest(options.linkSchemes ?? []),
 			marks: options.marks,
+			latex,
 		},
 		prose,
 		header:
@@ -767,13 +771,6 @@ function isClosedFence(token: Token): boolean {
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
 const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
-const kThemeId = Symbol("pi-tui.markdown.theme-id");
-let nextThemeId = 0;
-
-interface KeyedTheme extends Theme {
-	[kThemeId]?: number;
-}
-
 /**
  * A cache key for blocks rendered under `options` at `width` with the
  * document's reference definitions `links`; undefined when options hold
@@ -781,11 +778,10 @@ interface KeyedTheme extends Theme {
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
 	if (options.linkTarget || options.marks) return undefined;
-	const theme = options.theme as KeyedTheme;
-	const id = (theme[kThemeId] ??= ++nextThemeId);
 	return [
-		id,
+		themeCacheId(options.theme),
 		width,
+		widthEpoch(),
 		options.paddingX ?? 0,
 		options.colorful ?? true,
 		options.hyperlinks ?? false,
@@ -954,14 +950,9 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const inner = Math.max(1, width - 2 * (options.paddingX ?? 0));
 	const paddingY = options.paddingY ?? 0;
 	if (!stream) {
-		const rows = renderPart(
-			lexMarkdown(repairOrphanClosingFence(normalized)),
-			inner,
-			width,
-			options,
-			undefined,
-			false,
-		);
+		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
+		const key = blockKey(width, options, linksKey(tokens));
+		const rows = renderPart(tokens, inner, width, options, key, false);
 		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
 	}
 	const lexed = lexStream(source, normalized);

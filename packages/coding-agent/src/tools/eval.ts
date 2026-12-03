@@ -3,10 +3,11 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
@@ -41,6 +42,7 @@ import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
+import { FileChanges } from "./file-changes";
 
 import {
 	cfgEvalAutoBackgroundEnabled,
@@ -60,6 +62,11 @@ const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string 
 	py: { runtime: '"py": Python', name: "Python" },
 	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
+
+/** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
+function readsArchive(details: EvalToolDetails | undefined): boolean {
+	return details?.cells?.some(cell => cell.statusEvents?.some(event => event.op === "archive")) ?? false;
+}
 
 /** Join names as an English "or" list: ["A"]→"A", ["A","B"]→"A or B", 3+→"A, B, or C". */
 function joinWithOr(items: readonly string[]): string {
@@ -83,12 +90,12 @@ function evalTimeoutSchema(maxTimeout?: number) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
 	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
-	const configured =
+	const disabled =
 		maxTimeout !== undefined && maxTimeout > 0
-			? ` Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
-			: "";
+			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
+			: "0 disables it.";
 	return type("number").describe(
-		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; 0 disables it.${configured}`,
+		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
 	);
 }
 
@@ -211,7 +218,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
 	readonly label = "Eval";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
@@ -341,13 +347,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
+		// kernel runs one foreground cell at a time in the order the model wrote them.
+		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		if (!this.session) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,
 			toolCallId,
-			{ tool: "eval", command: params.code, source: params.code, exitCode: result.isError ? 1 : 0 },
+			{
+				tool: "eval",
+				command: params.code,
+				source: params.code,
+				exitCode: result.isError ? 1 : 0,
+				archive: readsArchive(result.details),
+			},
 			result,
 			signal,
 			{ dropTruncation: true },
@@ -373,8 +389,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
 		const timeoutSec =
-			params.timeout === 0 ? 0 : clampTimeout("eval", params.timeout, cfgToolsMaxTimeout.get(session.settings));
+			params.timeout === 0 && !(maxTimeout > 0)
+				? 0
+				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)
@@ -480,6 +500,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 			},
 			{
+				slug: deriveEvalJobSlug(params.title, language),
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: !startBackgrounded,
 				intent: session.getToolCallIntent?.(toolCallId),
@@ -547,6 +568,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let liveChars: number | undefined = 0;
 		let updateTimer: NodeJS.Timeout | undefined;
 
+		const changes = new FileChanges();
 		/** Live snapshots copy the mutable parts; the final details hand them over. */
 		const buildDetails = (live: boolean): EvalToolDetails => {
 			const details: EvalToolDetails = {
@@ -561,6 +583,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
+			// Diffed once, for the settled card: transcripts draw the changed files after it.
+			const changed = live ? undefined : changes.dispatches();
+			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -631,6 +656,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						pushUpdate();
 						flushUpdate();
 					},
+					onFileChange: change => changes.add(change),
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();

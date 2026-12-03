@@ -1,10 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * Resume a session (`/resume`): compact results with a matching passage when one
- * exists. Tab nests the results under their projects without changing the query.
+ * exists. Tab widens the results to every project without changing the query;
+ * each result then names its folder ahead of the passage.
  *
- * Enter resumes; Backspace (on an empty query) asks to delete; F2 renames in
- * a form that takes the sheet's place; Alt+K / Alt+Shift+K pin and unpin.
+ * Enter resumes; Home and End jump to the first and last result; Backspace (on
+ * an empty query) asks to delete; F2 renames in a form that takes the sheet's
+ * place; Alt+K / Alt+Shift+K pin and unpin.
  */
 import {
 	batch,
@@ -21,7 +23,7 @@ import {
 import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import * as path from "node:path";
-import type { TspPickerAction, TspPickerGroup, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
+import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { excerptAround, wordQuery } from "../../../session/search-query";
 import {
 	SessionSearch,
@@ -68,7 +70,7 @@ export interface SessionSelectorProps {
 	readonly scopeLabel?: string;
 	/** Heading in place of `Resume Session (…)` (an import picker's). */
 	readonly title?: string;
-	/** Group sessions by project even without an All projects toggle (foreign imports). */
+	/** Name each session's folder even without an All projects toggle (foreign imports). */
 	readonly showCwd?: boolean;
 	readonly projectName?: string;
 	/** Terminal rows: the list's row budget, and how far Page Up/Down jump. */
@@ -77,6 +79,11 @@ export interface SessionSelectorProps {
 	readonly fillHeight?: boolean;
 	/** The picker is the whole program (`omp --resume`): Tern draws it filling the screen, not as a sheet. */
 	readonly standalone?: boolean;
+	/**
+	 * The terminal lays out a `window` of the list and asks for the rest (Tern's `window` feature): Tern gets a
+	 * slice around what is in sight instead of a prefix that grows to the selection.
+	 */
+	readonly windowed?: () => boolean;
 	/** Host lock while a picked session resumes (input is ignored). */
 	readonly locked?: () => boolean;
 	/** Clock of ages (default `Date.now`). */
@@ -93,10 +100,16 @@ const HISTORY_MERGE_DEBOUNCE_MS = 150;
 const HISTORY_MERGE_MIN_QUERY = 2;
 /** Leave most of a frame free for input and painting, even on an all-projects search. */
 const FUZZY_SLICE_MS = 4;
-/** Initial native row window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
+/** Rows per native window: keeps wire frames under one 64KB APC chunk even over 100k sessions. */
 const NATIVE_WINDOW_STEP = 200;
-/** Expand the native window before keyboard navigation reaches its tail. */
+/** Move (or grow) the native window before keyboard navigation reaches its edge. */
 const NATIVE_WINDOW_LOOKAHEAD = 40;
+
+/** The rows of the list sent to a native picker: `at … at + count - 1`. */
+interface NativeWindow {
+	at: number;
+	count: number;
+}
 /** Avoid exploding every row into 2 lines on a lone ASCII letter while typing a word. */
 const SINGLE_ASCII = /^[\x00-\x7f]$/;
 
@@ -133,33 +146,23 @@ interface Passage {
 	spans: TspSpan[];
 }
 
-interface ProjectSections {
-	sessions: SessionSelectorEntry[];
-	headings: Map<string, string>;
-	counts: Map<string, number>;
+/** Where a session ran: its recorded cwd, else (a legacy transcript) the folder holding it. */
+function sessionFolder(session: SessionSelectorEntry): string {
+	return shortenPath(session.cwd || path.dirname(session.path));
 }
 
-/** A ranked list in project sections, ordered by each project's first hit. */
-function projectSections(ranked: SessionSelectorEntry[]): ProjectSections {
-	const projects = new Map<string, SessionSelectorEntry[]>();
-	for (const session of ranked) {
-		// Even a legacy transcript without a recorded cwd has a real storage folder.
-		const folder = session.cwd || path.dirname(session.path);
-		const entries = projects.get(folder);
-		if (entries) entries.push(session);
-		else projects.set(folder, [session]);
-	}
-	const sessions: SessionSelectorEntry[] = [];
-	const headings = new Map<string, string>();
-	const counts = new Map<string, number>();
-	for (const [cwd, entries] of projects) {
-		const label = shortenPath(cwd);
-		const firstPath = entries[0]!.path;
-		headings.set(firstPath, label);
-		counts.set(firstPath, entries.length);
-		for (const row of entries) sessions.push(row);
-	}
-	return { sessions, headings, counts };
+/** Separates a session's folder from its matching passage on the detail line. */
+const FOLDER_SEPARATOR = " · ";
+
+/** A folder as path spans: dim parent, plain last segment. */
+function folderSpans(folder: string): TspSpan[] {
+	const cut = Math.max(folder.lastIndexOf("/"), folder.lastIndexOf("\\")) + 1;
+	return cut > 0 && cut < folder.length
+		? [
+				{ t: folder.slice(0, cut), s: "path dim" },
+				{ t: folder.slice(cut), s: "path" },
+			]
+		: [{ t: folder, s: "path" }];
 }
 
 export function SessionSelector(props: SessionSelectorProps): JSXNode {
@@ -216,7 +219,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				return title === undefined ? session : { ...session, title };
 			});
 	const all = structural(() => withEdits(scope() === "all" ? (global() ?? []) : folderSessions()));
-	const grouped = structural(() => scope() === "all" || props.showCwd === true);
+	const showFolder = structural(() => scope() === "all" || props.showCwd === true);
 	const pinnedFirst = (list: SessionSelectorEntry[]): SessionSelectorEntry[] => {
 		if (!pins().size) return list;
 		const pinned = list.filter(session => pins().has(session.id));
@@ -232,26 +235,53 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const found = history();
 		return found?.query === query() ? found.excerpts : undefined;
 	});
-	const ranked = structural(() => {
+	const visible = structural(() => {
 		const plan = matches();
 		if (!plan) return pinnedFirst(all());
 		const late = fuzzy();
 		return pinnedFirst(plan.rank(Array.from(promptExcerpts()?.keys() ?? []), late?.search === plan ? late.rows : []));
 	});
-	const sections = structural(() => (grouped() ? projectSections(ranked()) : undefined));
-	const visible = structural(() => sections()?.sessions ?? ranked());
-	const nativeLimit = signal(NATIVE_WINDOW_STEP);
+	const windowed = (): boolean => props.windowed?.() === true;
+	/** A terminal without the `window` feature shows `order` as the whole list: its window stays a prefix. */
+	const nativeWindow = signal<NativeWindow>(
+		{ at: 0, count: NATIVE_WINDOW_STEP },
+		{ equals: (a, b) => a.at === b.at && a.count === b.count },
+	);
+	/** The window centred on rows `from … to - 1`, holding all of them. */
+	const windowAround = (from: number, to: number): NativeWindow => {
+		const count = Math.max(NATIVE_WINDOW_STEP, to - from);
+		const at = Math.floor((from + to - count) / 2);
+		return { at: Math.max(0, Math.min(visible().length - count, at)), count };
+	};
+	/** A fresh window holding row `index`. */
+	const resetWindow = (index: number): void =>
+		nativeWindow.set(
+			windowed()
+				? windowAround(index, index + 1)
+				: { at: 0, count: Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1) },
+		);
+	/** Keeps row `index` (the selection) clear of the window's edges, unless an edge is the list's. */
 	const ensureWindow = (index: number): void => {
-		if (index >= nativeLimit.peek() - NATIVE_WINDOW_LOOKAHEAD) {
-			nativeLimit.set(Math.max(nativeLimit.peek() + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		const { at, count } = nativeWindow.peek();
+		if (!windowed()) {
+			if (index >= count - NATIVE_WINDOW_LOOKAHEAD) {
+				nativeWindow.set({
+					at: 0,
+					count: Math.max(count + NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1),
+				});
+			}
+			return;
 		}
+		const nearTop = at > 0 && index < at + NATIVE_WINDOW_LOOKAHEAD;
+		const nearEnd = at + count < visible().length && index >= at + count - NATIVE_WINDOW_LOOKAHEAD;
+		if (nearTop || nearEnd) nativeWindow.set(windowAround(index, index + 1));
 	};
 	const selectedPath = signal<string | null>(null);
 	const pickCurrent = (): void => {
 		const list = visible();
 		const at = props.currentSessionPath ? list.findIndex(s => s.path === props.currentSessionPath) : -1;
 		const index = at >= 0 ? at : 0;
-		nativeLimit.set(Math.max(NATIVE_WINDOW_STEP, index + NATIVE_WINDOW_LOOKAHEAD + 1));
+		resetWindow(index);
 		selectedPath.set(list[index]?.path ?? null);
 	};
 	pickCurrent();
@@ -281,7 +311,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}
 		}
 		// Fuzzy matches always rank after literal and history matches; skip when the window is already full.
-		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < nativeLimit.peek();
+		const { at, count } = nativeWindow.peek();
+		const needFuzzy = !immediateHistory && plan.literalCount + (nextHistory?.excerpts.size ?? 0) < at + count;
 		if (!needFuzzy) {
 			if (nextHistory) history.set(nextHistory);
 			return;
@@ -349,7 +380,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			search.set(line);
 			if (!changed) return;
 			fuzzy.set(undefined);
-			nativeLimit.set(NATIVE_WINDOW_STEP);
+			resetWindow(0);
 			scheduleSettle(line.text);
 			// Follow the best result as more matches arrive, unless the user picks a row.
 			if (line.text.trim()) selectedPath.set(null);
@@ -432,15 +463,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			scope.set(next);
 			fuzzy.set(undefined);
-			nativeLimit.set(NATIVE_WINDOW_STEP);
 			const activeQuery = query();
 			if (activeQuery && next === "all") runSettle(activeQuery, true);
 			const list = visible();
 			const at = prevSelected ? list.findIndex(row => row.path === prevSelected) : -1;
 			if (at >= 0) {
-				ensureWindow(at);
+				resetWindow(at);
 				selectedPath.set(prevSelected!);
 			} else if (activeQuery) {
+				resetWindow(0);
 				selectedPath.set(null);
 			} else {
 				pickCurrent();
@@ -536,6 +567,17 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			case "pageDown":
 				move(pageSize());
 				return true;
+			// The query keeps Ctrl+A / Ctrl+E for its caret; Home and End move through the results.
+			case "home":
+				// Back at the top, a fresh window: drop the rows an End or a long scroll grew it to.
+				batch(() => {
+					resetWindow(0);
+					selectAt(0);
+				});
+				return true;
+			case "end":
+				selectAt(visible().length - 1);
+				return true;
 			case "enter":
 				resume();
 				return true;
@@ -624,15 +666,27 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			return passage;
 		};
 	});
-	const nativeRows = structural(() => visible().slice(0, nativeLimit()));
+	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
+	const slice = structural(() => {
+		const list = visible();
+		const { at, count } = nativeWindow();
+		const from = Math.min(at, Math.max(0, list.length - count));
+		return { at: from, rows: list.slice(from, from + count) };
+	});
+	const nativeRows = structural(() => slice().rows);
 	const items = structural<TspPickerItem[]>(() => {
 		const at = now();
-		const nested = grouped();
+		const withFolder = showFolder();
 		const pinned = pins();
 		const lookupPassage = passageFor();
 		return nativeRows().map(session => {
 			const label = truncateToWidth(sessionLabel(session), TRUNCATE_LENGTHS.LINE);
 			const passage = lookupPassage(session, label);
+			const folder = withFolder ? folderSpans(sessionFolder(session)) : undefined;
+			const detail =
+				folder && passage
+					? [...folder, { t: FOLDER_SEPARATOR, s: "dim" }, ...passage.spans]
+					: (folder ?? passage?.spans);
 			const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
 			if (session.path === props.currentSessionPath) badges.push({ text: "Current", tone: "accent" });
 			if (pinned.has(session.id)) badges.push({ text: "Pinned" });
@@ -644,32 +698,18 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			return {
 				id: session.path,
 				label,
-				...(passage ? { detail: passage.spans } : {}),
-				...(nested ? { depth: 1 } : {}),
+				...(detail ? { detail } : {}),
 				...(badges.length ? { badges } : {}),
-				facts: { when: pickerAge(session.modified.getTime(), at), size: formatBytes(session.size) },
+				facts: {
+					when: pickerAge(session.modified.getTime(), at),
+					size: formatBytes(session.size),
+					...(session.model ? { model: session.model } : {}),
+				},
 				title: `${session.cwd ? `${shortenPath(session.cwd)} · ` : ""}${pickerDate(session.modified.getTime())} · ${formatBytes(session.size)}`,
 			};
 		});
 	});
-	const order = structural<(string | TspPickerGroup)[]>(() => {
-		const rows = nativeRows();
-		const sec = sections();
-		if (!sec) return rows.map(row => row.path);
-		const out: (string | TspPickerGroup)[] = [];
-		for (const row of rows) {
-			const label = sec.headings.get(row.path);
-			if (label !== undefined) {
-				out.push({
-					group: `project:${row.cwd || path.dirname(row.path)}`,
-					label,
-					count: sec.counts.get(row.path),
-				});
-			}
-			out.push(row.path);
-		}
-		return out;
-	});
+	const order = structural(() => nativeRows().map(row => row.path));
 	const hits = structural((): Record<string, [number, number][]> | undefined => {
 		const tokens = matches()?.tokens;
 		if (!tokens) return undefined;
@@ -732,6 +772,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const term = (): SessionsLookTerm => {
 		const at = now();
 		const lookupPassage = passageFor();
+		const withFolder = showFolder();
 		const choice = confirmDelete();
 		const dialog = rename();
 		const pinned = pins();
@@ -743,20 +784,24 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			field: search(),
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
-			groups: sections()?.headings,
 			describe: session => {
 				const title = replaceTabs(sessionLabel(session));
 				const passage = lookupPassage(session, title);
+				const folder = withFolder ? sessionFolder(session) : "";
+				// The passage follows the folder, its hits moved along with it.
+				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
 				return {
 					id: session.path,
 					title,
-					detail: passage?.text ?? "",
-					detailHits: passage?.hits ?? [],
+					detail:
+						folder && passage ? `${folder}${FOLDER_SEPARATOR}${passage.text}` : folder || (passage?.text ?? ""),
+					detailHits: passage?.hits.map(([from, to]) => [from + shift, to + shift] as const) ?? [],
 					age: pickerAge(session.modified.getTime(), at),
 					size: formatBytes(session.size),
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
 					status: session.status,
+					model: session.model ?? "",
 					fork: session.parentSessionPath !== undefined,
 				};
 			},
@@ -764,7 +809,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			...(choice ? { confirm: { name: sessionLabel(choice), answer: deleteAnswer() } } : {}),
 			...(dialog ? { rename: dialog.line } : {}),
 			empty:
-				query() || grouped()
+				query() || showFolder()
 					? "No matching sessions"
 					: `No sessions in current folder. Press ${formatKeyHint("tab")} to view all.`,
 			hints: hints(),
@@ -871,12 +916,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				columns={[
 					{ id: "when", format: "time", priority: 80 },
 					{ id: "size", format: "dim" },
+					{ id: "model", format: "dim" },
 				]}
 				items={items}
 				order={order}
 				hits={hits}
 				selected={() => selected()?.path ?? null}
 				total={() => all().length}
+				window={() => (windowed() ? { at: slice().at, size: visible().length } : undefined)}
+				onRange={(from, to) => nativeWindow.set(windowAround(from, to))}
 				actions={actions}
 				state={state}
 				message={() => (state() !== "ready" ? message()?.text : undefined)}

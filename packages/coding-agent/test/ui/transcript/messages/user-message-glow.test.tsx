@@ -34,7 +34,7 @@ describe("sent prompt glow", () => {
 	test("sweeps on the terminal clock", () => {
 		createRoot(dispose => {
 			const term = createTestTerminal(
-				() => ({ main: [<UserMessage model={{ text: "ultrathink it now", magicKeywords: keywords }} />] }),
+				() => ({ main: [<UserMessage model={{ richText: ["ultrathink it now"], magicKeywords: keywords }} />] }),
 				{ columns: 40, rows: 6, theme: currentTheme() },
 			);
 			const before = colors(term.rows());
@@ -49,7 +49,7 @@ describe("sent prompt glow", () => {
 	test("stays plain without keywords (and in code)", () => {
 		createRoot(dispose => {
 			const term = createTestTerminal(
-				() => ({ main: [<UserMessage model={{ text: "`ultrathink` it now", magicKeywords: keywords }} />] }),
+				() => ({ main: [<UserMessage model={{ richText: ["`ultrathink` it now"], magicKeywords: keywords }} />] }),
 				{ columns: 40, rows: 6, theme: currentTheme() },
 			);
 			expect(term.rows().join("\n")).toContain("ultrathink");

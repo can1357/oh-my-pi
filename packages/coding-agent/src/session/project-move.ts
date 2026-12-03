@@ -20,6 +20,7 @@ import {
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
@@ -137,10 +138,10 @@ async function collectManaged(roots: readonly Rename[], sessions: string, rebase
 
 async function collectNested(dir: string, journals: Map<string, Journal>, changeFiles: Set<string>): Promise<void> {
 	for (const item of await list(dir)) {
-		if (item.name.startsWith(".") || item.name === "local" || item.name === "blobs") continue;
+		if (item.name.startsWith(".") || item.name === LOCAL_ROOT_DIR || item.name === CHANGE_BLOBS_DIR) continue;
 		const file = path.join(dir, item.name);
 		if (item.isDirectory()) await collectNested(file, journals, changeFiles);
-		else if (item.isFile() && item.name === "changes.jsonl") changeFiles.add(file);
+		else if (item.isFile() && item.name === CHANGE_JOURNAL_FILE) changeFiles.add(file);
 		else if (item.isFile() && item.name.endsWith(".jsonl")) {
 			const journal = await journalAt(file);
 			if (journal) journals.set(file, journal);
@@ -343,6 +344,15 @@ function moveIndexes(db: Database, rebase: MapPath, moveFile: MapPath, shifts: R
 			if (mapped !== cwd) update.run(mapped, cwd);
 		}
 	}
+	if (tableExists("history", "composer_prediction_offers")) {
+		const update = db.query("UPDATE history.composer_prediction_offers SET session_path = ? WHERE session_path = ?");
+		for (const { session_path } of db
+			.query<{ session_path: string }, []>("SELECT DISTINCT session_path FROM history.composer_prediction_offers")
+			.all()) {
+			const mapped = moveFile(session_path);
+			if (mapped !== session_path) update.run(mapped, session_path);
+		}
+	}
 	if (tableExists("transcripts", "files")) {
 		const update = db.query(
 			"UPDATE transcripts.files SET path = ?, cwd = ?, indexed = indexed + CASE WHEN indexed >= ? THEN ? ELSE 0 END WHERE id = ?",
@@ -446,7 +456,7 @@ export async function moveProject(source: string, destination: string): Promise<
 					additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)) ||
 				(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
 			) {
-				const changes = path.join(file.slice(0, -6), "changes.jsonl");
+				const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
 				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
 			} else journals.delete(file);
 		}

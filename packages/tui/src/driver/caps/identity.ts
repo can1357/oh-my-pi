@@ -120,13 +120,15 @@ export const TERMINAL_PROFILES: Readonly<Record<TerminalId, TerminalProfile>> = 
 	iterm2: profile("iterm2", "iterm", true, true, true, "osc9", { emojiVs16: "narrow", styledUnderlines: true }),
 	vscode: profile("vscode", null, true, true, true, "bell", { emojiVs16: "narrow" }),
 	alacritty: profile("alacritty", null, true, true, true, "bell", { emojiVs16: "narrow" }),
-	// Warp: Kitty graphics (macOS/Linux), no OSC 8; sync output left to the DECRQM probe.
-	warp: profile("warp", "kitty", true, false, false, "osc9", { jamoWidth: 1 }),
+	// Warp: images via iTerm2 protocol — its Kitty renderer ignores source
+	// rectangles (warpdotdev/warp#16424), squashing sliced placements into
+	// full-image strips. No OSC 8; sync output left to the DECRQM probe.
+	warp: profile("warp", "iterm", true, false, false, "osc9", { jamoWidth: 1 }),
 	orca: profile("orca", null, true, false, false, "bell", { jamoWidth: 2 }),
 	otty: profile("otty", "kitty", true, true, false, "osc99"),
 	// rio parses OSC 9/777, but Windows silently drops its unpackaged toast; BEL keeps the D-Bus fallback on Linux.
 	rio: profile("rio", "kitty", true, true, false, "bell", { emojiVs16: "wide" }),
-	rex: profile("rex", "kitty", true, true, false, "bell"),
+	rex: profile("rex", "kitty", true, true, false, "osc9", { styledUnderlines: true }),
 	tern: profile("tern", "kitty", true, true, true, "osc99"),
 	// Built on libghostty: wide jamo; clears OSC 9;4 progress after 15 s without an update.
 	monstar: profile("monstar", "kitty", true, true, true, "osc9", {

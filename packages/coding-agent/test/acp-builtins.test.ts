@@ -20,7 +20,7 @@ import { initTheme } from "../src/ui/theme/service";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 type TodoPhase = { name: string; tasks: Array<{ content: string; status: string }> };
-type FakeModel = { provider: string; id: string; contextWindow?: number };
+type FakeModel = { provider: string; api?: string; id: string; contextWindow?: number };
 
 const CONSUMED = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
@@ -71,6 +71,7 @@ function createRuntime() {
 		refreshProjectScope: async () => {},
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,
+		isSlowModeEnabled: () => false,
 		getEvalPreludes: () => [],
 		setForcedToolChoice(toolName: string) {
 			session.forcedToolChoice = toolName;
@@ -78,6 +79,21 @@ function createRuntime() {
 		newSession: async (_opts?: { drop?: boolean; parentSession?: string }) => true,
 		async moveSession(newCwd: string) {
 			await fakeSessionManager.moveTo(newCwd);
+		},
+		// Custom messages recorded by the session, e.g. a `/move` notice.
+		_sentMessages: [] as Array<{ customType?: string; content?: string; display?: boolean; details?: unknown }>,
+		async abort() {},
+		async withQueueDrainPaused(teardown: () => Promise<void>) {
+			await teardown();
+		},
+		async sendCustomMessage(message: {
+			customType?: string;
+			content?: string;
+			display?: boolean;
+			details?: unknown;
+		}) {
+			session._sentMessages.push(message);
+			return false;
 		},
 		exportToHtml: async (outputPath?: string) => outputPath ?? "/tmp/exported-session.html",
 		getTodoPhases: () => session._todoPhases,
@@ -102,6 +118,7 @@ function createRuntime() {
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
+		setModelSpeed: (_speed: string) => true,
 		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
 	};
 	return {
@@ -169,7 +186,10 @@ const emptySnapshot = () => ({
 
 /** Commands whose observable effect is their result and the text they print. */
 const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
-	{ cmd: "/session info", out: ["Session: fake-session-id", "Fast tier: off", "Computer use: disabled"] },
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
 	{ cmd: "/jobs kill", out: ["Usage: /jobs kill <id>|all"] },
@@ -190,7 +210,6 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 			t.fakeSessionManager._sessionFile = "/tmp/session.jsonl";
 		},
 	},
-	{ cmd: "/move /tmp", failed: true, out: ["streaming"], setup: t => (t.session.isStreaming = true) },
 	{ cmd: "/move", failed: true, out: ["Usage: /move"] },
 	{ cmd: "/move /no/such/path/xyz", failed: true, out: ["does not exist"] },
 	{ cmd: "/export /tmp/out.html", out: ["Session exported to: /tmp/out.html"] },
@@ -583,8 +602,13 @@ describe("ACP builtin slash commands", () => {
 	});
 
 	describe("/model and /switch", () => {
-		const opus = { provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 };
-		const haiku = { provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 };
+		const opus = { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-5", contextWindow: 200_000 };
+		const haiku = {
+			provider: "anthropic",
+			api: "anthropic-messages",
+			id: "claude-haiku-4-5",
+			contextWindow: 200_000,
+		};
 
 		function withModels() {
 			const t = createRuntime();
@@ -594,8 +618,21 @@ describe("ACP builtin slash commands", () => {
 			t.runtime.notifyConfigChanged = () => void counts.config++;
 			const setModel = spyOn(t.session, "setModel").mockResolvedValue(undefined);
 			const setModelTemporary = spyOn(t.session, "setModelTemporary").mockResolvedValue(undefined);
-			return { ...t, counts, setModel, setModelTemporary };
+			const setModelSpeed = spyOn(t.session, "setModelSpeed").mockReturnValue(true);
+			return { ...t, counts, setModel, setModelTemporary, setModelSpeed };
 		}
+
+		it("/model and /switch set a :speed after switching, refusing one the model cannot run", async () => {
+			const { output, runtime, setModel, setModelTemporary, setModelSpeed } = withModels();
+			expect(await run("/model opus:fast", runtime)).toEqual(CONSUMED);
+			expect(setModel).toHaveBeenCalledWith(opus);
+			expect(await run("/switch haiku:low:std", runtime)).toEqual(CONSUMED);
+			expect(setModelTemporary).toHaveBeenCalledWith(haiku, "low");
+			expect(setModelSpeed.mock.calls).toEqual([["fast"], ["std"]]);
+			expect(await run("/switch opus:ultrafast", runtime)).toEqual(FAILED);
+			expect(output.at(-1)).toContain('cannot run at the "ultrafast" speed');
+			expect(setModelTemporary).toHaveBeenCalledTimes(1);
+		});
 
 		it("/model <id> applies a known model and emits title + config change notifications", async () => {
 			const { output, runtime, counts, setModel } = withModels();
@@ -790,6 +827,42 @@ describe("/move", () => {
 		}
 	});
 
+	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
+		using target = TempDir.createSync("@omp-acp-move-streaming-");
+		const targetDir = target.path();
+		const originalProjectDir = process.cwd();
+		const { runtime, fakeSessionManager, session, output } = createRuntime();
+		const order: string[] = [];
+		const abort = spyOn(session, "abort").mockImplementation(async () => {
+			order.push("abort");
+		});
+		spyOn(session, "withQueueDrainPaused").mockImplementation(async teardown => {
+			order.push("pause");
+			await teardown();
+			order.push("resume");
+		});
+		session.isStreaming = true;
+		try {
+			expect(await run(`/move ${targetDir}`, runtime)).toEqual(CONSUMED);
+			// The turn stops inside the paused drain, before the relocation, so nothing
+			// restarts in the directory being left.
+			expect(order).toEqual(["pause", "abort", "resume"]);
+			expect(abort).toHaveBeenCalledTimes(1);
+			expect(fakeSessionManager.getCwd()).toBe(targetDir);
+			expect(session._sentMessages).toEqual([
+				expect.objectContaining({
+					customType: "session-move",
+					display: true,
+					details: { fromCwd: "/tmp/project", cwd: targetDir },
+				}),
+			]);
+			expect(session._sentMessages[0]?.content).toContain(targetDir);
+			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+		} finally {
+			setProjectDir(originalProjectDir);
+		}
+	});
+
 	it("aborts when pending settings flush fails", async () => {
 		using target = TempDir.createSync("@omp-acp-move-");
 		const { output, fakeSessionManager, runtime } = createRuntime();
@@ -952,6 +1025,34 @@ describe("/wt", () => {
 			expect(await git("branch", "--list", "feature/flush-fail")).toBe("");
 			expect(await git("worktree", "list", "--porcelain")).not.toContain("feature/flush-fail");
 			expect(await fs.readdir(path.join(root, "wt")).catch(() => [])).toEqual([]);
+		}));
+
+	it("interrupts a running turn instead of refusing, and records the move for the model", () =>
+		withRepo(async ({ repoDir, git }) => {
+			await git("commit", "-q", "--allow-empty", "-m", "init");
+			const { runtime, fakeSessionManager, session } = wtRuntime(repoDir);
+			const order: string[] = [];
+			spyOn(session, "withQueueDrainPaused").mockImplementation(async teardown => {
+				order.push("pause");
+				await teardown();
+				order.push("resume");
+			});
+			spyOn(session, "abort").mockImplementation(async () => {
+				order.push("abort");
+			});
+			session.isStreaming = true;
+
+			expect(await run("/wt feature/streaming", runtime)).toEqual(CONSUMED);
+
+			expect(order).toEqual(["pause", "abort", "resume"]);
+			const movedTo = fakeSessionManager._movedTo!;
+			expect(session._sentMessages).toEqual([
+				expect.objectContaining({
+					customType: "session-move",
+					display: true,
+					details: { fromCwd: repoDir, cwd: movedTo },
+				}),
+			]);
 		}));
 });
 

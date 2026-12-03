@@ -98,7 +98,7 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect([h.stdin.isRaw, h.stdin.paused]).toEqual([true, false]);
 		const out = h.out();
 		expect(out.startsWith("\x1b[?2004h\x1b[?1l\x1b>\x1b7\x1b[?7l\x1b[8m")).toBe(true);
-		const modes = [2026, 2048, 2031, 2004, 1010, 1011].map(mode => `\x1b[?${mode}$p`);
+		const modes = [2026, 2048, 2031, 2004, 1010, 1011, 1007].map(mode => `\x1b[?${mode}$p`);
 		for (const probe of ["\x1b[?u\x1b[c", "\x1b]11;?\x07\x1b[c", "\x1b[>0q", "\x1b[16t", "\x1b[?2;1;0S", ...modes]) {
 			expect(out).toContain(probe);
 		}
@@ -239,6 +239,26 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 		expect(h.out().match(/\x1b\[<u/g)).toHaveLength(1);
 	});
 
+	it.each([
+		// iTerm2's default: reset. Its OSC 133;A prompt marks reset it again, so every alt entry and mouse-off re-asserts.
+		["reset", 2, true],
+		// The user's own setting: never touched, never switched off on exit.
+		["already set", 1, false],
+	])("alternate scroll reported %s", async (_name, status, owned) => {
+		const h = await started();
+		h.input.setMouse("any");
+		h.writes.length = 0;
+		h.bytes(`\x1b[?1007;${status}$y`);
+		const on = owned ? "\x1b[?1007h" : "";
+		expect(h.out()).toBe(on);
+		expect(h.input.keyboardScreenModes().enterAlt.includes("\x1b[?1007h")).toBe(owned);
+		h.writes.length = 0;
+		h.input.setMouse("off");
+		expect(h.out().includes("\x1b[?1007h")).toBe(owned);
+		await h.input.stop();
+		expect(h.out().includes("\x1b[?1007l")).toBe(owned);
+	});
+
 	it("enables win32-input-mode on a native console and decodes its key records", async () => {
 		const h = begin(WIN32);
 		h.feed(DA1);
@@ -322,7 +342,7 @@ describe("ProcessTerminalInput probe replies", () => {
 		const done = h.input.start();
 		h.bytes("\x1b[?5u");
 		h.bytes("\x1b]11;rgb:1c1c/1c1c/1c1c\x1b\\");
-		h.bytes("\x1b[?2026;2$y\x1b[?2048;2$y\x1b[?2031;2$y\x1b[?2004;2$y\x1b[?1010;1$y\x1b[?1011;2$y");
+		h.bytes("\x1b[?2026;2$y\x1b[?2048;2$y\x1b[?2031;2$y\x1b[?2004;2$y\x1b[?1010;1$y\x1b[?1011;2$y\x1b[?1007;2$y");
 		h.bytes("\x1bP>|kitty(0.39.1)\x1b\\");
 		h.bytes("\x1b[6;18;9t");
 		h.bytes("\x1b_Gi=31;OK\x1b\\");
@@ -342,11 +362,12 @@ describe("ProcessTerminalInput probe replies", () => {
 		});
 		expect(h.input.identity.version).toBe("kitty(0.39.1)");
 		const out = h.out();
-		for (const mode of ["\x1b[?2048h", "\x1b[?2031h", "\x1b[?1010l"]) expect(out).toContain(mode);
+		// Alternate scroll reset (iTerm2's default): set, so wheel scrolls pages on the alternate screen.
+		for (const mode of ["\x1b[?2048h", "\x1b[?2031h", "\x1b[?1010l", "\x1b[?1007h"]) expect(out).toContain(mode);
 		expect(out).not.toContain("\x1b[?1011l");
 		h.writes.length = 0;
 		await h.input.stop();
-		for (const mode of ["\x1b[?2048l", "\x1b[?2031l", "\x1b[?1010h"]) expect(h.out()).toContain(mode);
+		for (const mode of ["\x1b[?2048l", "\x1b[?2031l", "\x1b[?1010h", "\x1b[?1007l"]) expect(h.out()).toContain(mode);
 	});
 
 	it("queues an appearance refresh behind the in-flight query until its sentinel or expiry", () => {
@@ -738,7 +759,7 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls.at(-1)).toBe("set-option -pu -t %3 allow-set-title");
 	});
 
-	it("registers the bundled icons over the Glyph Protocol and records the confirmation", async () => {
+	it("registers the bundled icons over the Glyph Protocol and reports the late confirmation", async () => {
 		const h = setup();
 		const done = h.input.start();
 		expect(h.out()).toContain("\x1b_25a1;s\x1b\\");
@@ -746,9 +767,12 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.out()).toContain("\x1b_25a1;r;cp=");
 		expect(h.out()).toContain("\x1b_25a1;q;cp=f0d57\x1b\\\x1b[c");
 		h.settle();
-		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
 		await done;
-		expect(h.input.identity.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(false);
+		// The confirmation answers a probe sent after the startup batch: listeners hear it.
+		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
+		expect(h.capabilities.at(-1)?.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(true);
 		expect(h.received).toEqual([]);
 		expect(begin({ env: TMUX }).out()).not.toContain("\x1b_25a1;");
 		expect(begin({ env: { PI_NO_GLYPH_PROTOCOL: "1" } }).out()).not.toContain("\x1b_25a1;");

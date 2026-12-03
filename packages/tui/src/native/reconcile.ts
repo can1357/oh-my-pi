@@ -46,7 +46,6 @@ import {
 	type TspOverlayProps,
 	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
-import type { UiEvent } from "../events";
 import type { CanvasProps, UiNode } from "../node";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
@@ -139,12 +138,6 @@ export interface NativeFrame {
 	readonly blobs: ReadonlySet<string>;
 }
 
-/** A terminal event resolved to its node: the path from its top-level node, and the {@link UiEvent} it means. */
-export interface ResolvedEvent {
-	readonly path: readonly UiNode[];
-	readonly event: UiEvent;
-}
-
 function escapeSegment(segment: string): string {
 	return segment.replace(/[%/~^]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
@@ -171,18 +164,31 @@ function longestIncreasing(values: readonly number[]): Set<number> {
 	return out;
 }
 
-/** Collect blob ids referenced by `props` (an image's `blob`, editor decorations, picker item and scope marks). */
+function collectPropNodeBlobs(value: unknown, out: Set<string>): void {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+	const node = value as { p?: unknown; c?: unknown };
+	if (typeof node.p === "object" && node.p !== null && !Array.isArray(node.p)) {
+		collectBlobs(node.p as Props, out);
+	}
+	if (Array.isArray(node.c)) {
+		for (const child of node.c) collectPropNodeBlobs(child, out);
+	}
+}
+
+/** Collect blob ids referenced by `props` (an image's `blob`, hovercards, editor decorations, picker/mark items). */
 function collectBlobs(props: Props, out: Set<string>): void {
 	for (const name in props) {
 		const value = props[name];
 		if (name === "blob" && typeof value === "string") out.add(value);
+		else if (name === "hovercard") collectPropNodeBlobs(value, out);
 		else if (Array.isArray(value)) {
 			for (const item of value) {
-				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null } | null;
+				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null; hovercard?: unknown } | null;
 				const blob = entry?.blob;
 				if (typeof blob === "string") out.add(blob);
 				const markBlob = entry?.mark?.blob;
 				if (typeof markBlob === "string") out.add(markBlob);
+				if (entry?.hovercard !== undefined) collectPropNodeBlobs(entry.hovercard, out);
 			}
 		}
 	}

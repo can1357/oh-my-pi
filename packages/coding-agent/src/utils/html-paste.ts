@@ -9,48 +9,28 @@
  * HTML that is all preformatted and carries no image (code copied from an editor, a lone
  * code block) is pasted as that text alone, as its plain text would be.
  *
- * Rich copies write that same shape ({@link htmlWithImages}): a sent prompt copied with its
- * images pastes back as its text with the images attached where their markers stood.
+ * Copies from omp and Tern may carry exact RichText atoms alongside the external HTML fallback.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { escapeXmlAttribute, escapeXmlText } from "@oh-my-pi/pi-utils";
 import TurndownService, { gfm, parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
-import { visionMarkerRanges } from "../modes/view-model/prompt/composer-attachments";
+import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { decodeClipboardImage, decodeRichTextClipboardHtml } from "../atoms/clipboard";
+import { richTextToPlainCopy } from "../atoms/format";
 
-/** One piece of a rich paste, in order: Markdown text or an image to attach. */
+/** One piece of a paste into a destination that only handles text and media. */
 export type HtmlPastePart = string | ImageContent;
 
-/** Image types an HTML `data:` URL carries to the apps that paste it. */
-const HTML_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
-/**
- * `text` as HTML a rich paste reads back ({@link htmlToPaste}): its exact text (`pre-wrap`, line
- * breaks as `<br>`) with each `[Image #N…]` marker naming one of `images` (positional: `#1` is
- * `images[0]`) replaced by that image as a `data:` URL, the marker its `alt`. Undefined when no
- * marker names an image HTML can carry: the text alone is the whole copy.
- */
-export function htmlWithImages(text: string, images: readonly ImageContent[]): string | undefined {
-	const markers = visionMarkerRanges(text, images.length).filter(
-		marker => marker.kind === "image" && HTML_IMAGE_TYPES.has(images[marker.n - 1]!.mimeType),
-	);
-	if (markers.length === 0) return undefined;
-	let out = '<div style="white-space: pre-wrap">';
-	let at = 0;
-	for (const marker of markers) {
-		const image = images[marker.n - 1]!;
-		const before = escapeXmlText(text.slice(at, marker.from)).replaceAll("\n", "<br>");
-		const alt = escapeXmlAttribute(text.slice(marker.from, marker.to));
-		out += `${before}<img src="data:${image.mimeType};base64,${image.data}" alt="${alt}">`;
-		at = marker.to;
-	}
-	return `${out}${escapeXmlText(text.slice(at)).replaceAll("\n", "<br>")}</div>`;
-}
+export type HtmlPasteParts = HtmlPastePart[] & {
+	/** Exact structured data for destinations that accept atoms. */
+	readonly richText?: RichText;
+	/** Matching bitmap bytes by attachment number minus one; absent slots are sparse. */
+	readonly images?: readonly (ImageContent | undefined)[];
+};
 
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
-const DATA_IMAGE_URL = /^data:(image\/[\w.+-]+);base64,([\s\S]*)$/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
 /** Elements that start a line inside preformatted text. */
@@ -73,7 +53,33 @@ const LINE_ELEMENTS: Readonly<Record<string, true>> = {
  * `html` as paste parts: Markdown text with the images it carries between. Undefined when it
  * holds nothing to paste.
  */
-export function htmlToPaste(html: string): HtmlPastePart[] | undefined {
+export function htmlToPaste(html: string): HtmlPasteParts | undefined {
+	const clipboard = decodeRichTextClipboardHtml(html);
+	if (clipboard) {
+		const parts: HtmlPastePart[] = [];
+		const append = (rich: RichText) => {
+			for (const part of flattenRichText(rich)) {
+				if (typeof part !== "string") {
+					if (part.type === "paste") {
+						append(part.content);
+						continue;
+					}
+					if (part.type === "image" || part.type === "video") {
+						const image = clipboard.images[part.n - 1];
+						if (image) parts.push(image);
+						continue;
+					}
+				}
+				const plain = typeof part === "string" ? part : richTextToPlainCopy(part);
+				if (!plain) continue;
+				const last = parts[parts.length - 1];
+				if (typeof last === "string") parts[parts.length - 1] = last + plain;
+				else parts.push(plain);
+			}
+		};
+		append(clipboard.richText);
+		return Object.assign(parts, clipboard);
+	}
 	const root = parseHtmlFragment(html);
 	const images: ImageContent[] = [];
 	const markdown = allPreformatted(root) ? verbatim(root, images).trim() : convert(root, images);
@@ -183,9 +189,9 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 
 /** A slot for `img`'s `data:` image, appended to `images`; its `alt` when the URL holds no image. */
 function image(img: TurndownNode, images: ImageContent[]): string {
-	const match = DATA_IMAGE_URL.exec(img.getAttribute("src") ?? "");
-	if (!match?.[1] || !match[2]) return img.getAttribute("alt") ?? "";
-	images.push({ type: "image", mimeType: match[1].toLowerCase(), data: match[2].replace(/\s+/g, "") });
+	const content = decodeClipboardImage(img);
+	if (!content) return img.getAttribute("alt") ?? "";
+	images.push(content);
 	return IMAGE_SLOT;
 }
 

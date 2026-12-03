@@ -2010,6 +2010,49 @@
    }
   },
   {
+   "name": "a Replace Block quoting old statements before *** Replace rewrites them as a Find",
+   "files": {
+    "a.ts": "const PROVIDER = \"x\";\n// Client id.\nconst CLIENT_ID = atob(\n  \"abc\",\n);\nconst AUTHORIZE_URL = \"https://a\";\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: const PROVIDER = \"x\";\n// Client id.\nconst CLIENT_ID = atob(\n  \"abc\",\n);\n*** Replace\nconst PROVIDER = \"x\";\n// Client id, split.\nconst CLIENT_ID = [\"a\", \"bc\"].join(\"\");\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const PROVIDER = \"x\";\n// Client id, split.\nconst CLIENT_ID = [\"a\", \"bc\"].join(\"\");\nconst AUTHORIZE_URL = \"https://a\";\n"
+    },
+    "textContains": ["between *** Replace Block and *** Replace as a *** Find"]
+   }
+  },
+  {
+   "name": "a Replace Block quoting an indented block without its opener's indentation rewrites only that block",
+   "files": {
+    "a.ts": "class A {\n  run() {\n    old();\n  }\n  stop() {}\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: run() {\n    old();\n  }\n*** Replace\n  run() {\n    fresh();\n  }\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "class A {\n  run() {\n    fresh();\n  }\n  stop() {}\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a *** Replace restating a body-less Replace Block's action takes the replacement",
+   "files": {
+    "a.ts": "function unused() {\n  old();\n}\nfunction main() {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: function unused(\n*** Replace\nfunction used() {\n  fresh();\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function used() {\n  fresh();\n}\nfunction main() {\n  run();\n}\n"
+    }
+   }
+  },
+  {
    "name": "rejects only a Replace that restates its Find; the other operations apply",
    "files": {
     "a.ts": "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent;\n}\n"
@@ -2076,6 +2119,297 @@
     },
     "textContains": [
      "Operation 1 has *** Find but no *** Replace."
+    ]
+   }
+  },
+  {
+   "name": "a header deletion never turns the next deletion's stale Find into its replacement",
+   "files": {
+    "r.py": "import numpy as np\nfrom numba import njit\n\n\ndef keep():\n    return 1\n"
+   },
+   "args": {
+    "input": "*** Edit File: r.py\n*** Find\nfrom numba import njit\n*** Replace\n*** Find\ndef gone():\n    return 0\n*** Replace\n"
+   },
+   "expect": {
+    "files": {
+     "r.py": "import numpy as np\n\n\ndef keep():\n    return 1\n"
+    },
+    "textContains": [
+     "Operation 2 did not match r.py"
+    ]
+   }
+  },
+  {
+   "name": "two header deletions apply when the second is an elided range ending the payload",
+   "files": {
+    "q.py": "import numpy as np\nfrom numba import njit\n\n\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n    edges[start, column] = value\n    fe[l], fe[r] = e, es\n\n\ndef keep():\n    return 1\n"
+   },
+   "args": {
+    "input": "*** Edit File: q.py\n*** Find\nfrom numba import njit\n*** Replace\n*** Find\n@njit(cache=True)\ndef _set_ring(edges, start, column, value):\n…\n    fe[l], fe[r] = e, es\n\n\n*** Replace"
+   },
+   "expect": {
+    "files": {
+     "q.py": "import numpy as np\n\n\n\ndef keep():\n    return 1\n"
+    }
+   }
+  },
+  {
+   "name": "a Replace differing from its Find only in fewer trailing blank lines removes them",
+   "files": {
+    "a.py": "run(x)\n\n\n\n# next\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.py\n*** Find\nrun(x)\n\n\n\n*** Replace\nrun(x)\n\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.py": "run(x)\n\n\n# next\n"
+    }
+   }
+  },
+  {
+   "name": "a Replace differing from its Find only in a trailing blank line adds it",
+   "files": {
+    "a.rs": "fn a() {}\nfn b() {}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.rs\n*** Find\nfn a() {}\n*** Replace\nfn a() {}\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "fn a() {}\n\nfn b() {}\n"
+    }
+   }
+  },
+  {
+   "name": "a mid-line Find restated with a trailing blank line stays a no-op",
+   "files": {
+    "a.rs": "let s = a.to_string();\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.rs\n*** Find\nto_string\n*** Replace\nto_string\n\n"
+   },
+   "expect": {
+    "files": {
+     "a.rs": "let s = a.to_string();\n"
+    },
+    "error": "makes no change"
+   }
+  },
+  {
+   "name": "a file whose only operation does not parse leaves the payload's other files applied",
+   "files": {
+    "a.ts": "const PNG_1X1 = 1;\n",
+    "b.ts": "const x = 1;\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Find\nconst PNG_1X1 =\n*** Insert Before\n*** Edit File: b.ts\n*** Find\nconst x = 1;\n*** Replace\nconst x = 2;\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const PNG_1X1 = 1;\n",
+     "b.ts": "const x = 2;\n"
+    },
+    "textContains": [
+     "[a.ts]",
+     "Operation 1 has an empty *** Insert Before"
+    ]
+   }
+  },
+  {
+   "name": "a *** Cut above the lines it cuts moves them",
+   "files": {
+    "f.md": "| 0213 | a |\n| 0215 | c |\n| 0214 | b |\n| 0216 | d |\n"
+   },
+   "args": {
+    "input": "*** Edit File: f.md\n*** Cut\n| 0214 | b |\n*** Find\n| 0215 | c |\n*** Paste Before\n"
+   },
+   "expect": {
+    "files": {
+     "f.md": "| 0213 | a |\n| 0214 | b |\n| 0215 | c |\n| 0216 | d |\n"
+    }
+   }
+  },
+  {
+   "name": "a *** Cut with its lines after a replacement starts a new operation",
+   "files": {
+    "r.rs": "fn render() {\n\tclear();\n\t// The bar completes the query.\n\tbar.complete();\n\t// Strip, level.\n\tstrip();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: r.rs\n*** Find\n\tclear();\n*** Replace\n\tclear();\n\tdrawn.remove();\n*** Cut\n\t// The bar completes the query.\n\tbar.complete();\n*** Find\n\tstrip();\n*** Paste After\n"
+   },
+   "expect": {
+    "files": {
+     "r.rs": "fn render() {\n\tclear();\n\tdrawn.remove();\n\t// Strip, level.\n\tstrip();\n\t// The bar completes the query.\n\tbar.complete();\n}\n"
+    }
+   }
+  },
+  {
+   "name": "Delete Block lines that continue the opener pick the block the file shows them under",
+   "files": {
+    "a.test.ts": "describe(\"x\", () => {\n\tit.each([\n\t\t[\"a\", 1],\n\t])(\"first %s\", () => {});\n\n\tit.each([\n\t\t[\"the bare model\", 2],\n\t])(\"second %s\", () => {});\n});\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.test.ts\n*** Delete Block: \tit.each([\n\t\t[\"the bare model\", 2],\n"
+   },
+   "expect": {
+    "files": {
+     "a.test.ts": "describe(\"x\", () => {\n\tit.each([\n\t\t[\"a\", 1],\n\t])(\"first %s\", () => {});\n});\n"
+    }
+   }
+  },
+  {
+   "name": "Insert Before Block inserts its body above the block",
+   "files": {
+    "j.rs": "struct A;\n\nimpl A {\n\tfn a() {}\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: j.rs\n*** Insert Before Block: impl A {\n/// Doc.\npub enum B {}\n\n"
+   },
+   "expect": {
+    "files": {
+     "j.rs": "struct A;\n\n/// Doc.\npub enum B {}\n\nimpl A {\n\tfn a() {}\n}\n"
+    }
+   }
+  },
+  {
+   "name": "Insert After Block inserts its body below the block's last line",
+   "files": {
+    "j.rs": "impl A {\n\tfn a() {}\n}\n\nstruct C;\n"
+   },
+   "args": {
+    "input": "*** Edit File: j.rs\n*** Insert After Block: impl A {\n\nimpl B {}\n"
+   },
+   "expect": {
+    "files": {
+     "j.rs": "impl A {\n\tfn a() {}\n}\n\nimpl B {}\n\nstruct C;\n"
+    }
+   }
+  },
+  {
+   "name": "Insert Before and Insert After under one Find wrap it",
+   "files": {
+    "i.md": "# T\n\n## Final report\nbody\n"
+   },
+   "args": {
+    "input": "*** Edit File: i.md\n*** Find\n## Final report\n*** Insert Before\n## Concurrency\nnote\n\n*** Insert After\n\n"
+   },
+   "expect": {
+    "files": {
+     "i.md": "# T\n\n## Concurrency\nnote\n\n## Final report\n\nbody\n"
+    }
+   }
+  },
+  {
+   "name": "a bare *** Replace ending the payload after a complete pair is ignored",
+   "files": {
+    "m.rs": "\tfn a() {}\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: m.rs\n*** Find\n\tfn a() {}\n}\n*** Replace\n\tfn a() {}\n\n\tfn added() {}\n}\n*** Replace"
+   },
+   "expect": {
+    "files": {
+     "m.rs": "\tfn a() {}\n\n\tfn added() {}\n}\n"
+    },
+    "textContains": [
+     "Ignored the *** Replace ending the payload"
+    ]
+   }
+  },
+  {
+   "name": "a range's last line may be the tail of a file line it occurs in once",
+   "files": {
+    "r.md": "### 2e. old\n\ntext\n\n### 2f. heading here\n\nsome text that ends for words other than \"more\".\n\n### 2g. next\n"
+   },
+   "args": {
+    "input": "*** Edit File: r.md\n*** Find\n### 2f. heading here\n…\nfor words other than \"more\".\n*** Replace\n### 2f. new heading\n\nnew text.\n"
+   },
+   "expect": {
+    "files": {
+     "r.md": "### 2e. old\n\ntext\n\n### 2f. new heading\n\nnew text.\n\n### 2g. next\n"
+    }
+   }
+  },
+  {
+   "name": "a range's last line may be the head of a file line it occurs in once",
+   "files": {
+    "s.zig": "fn rayBox(a: f32) bool {\n    return a > 0;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: s.zig\n*** Find\nfn rayBox(a: f32) bool {\n…\nexport fn surface_profile_depth(\n*** Replace\nfn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(\n"
+   },
+   "expect": {
+    "files": {
+     "s.zig": "fn rayBox2() bool {\n    return true;\n}\n\nexport fn surface_profile_depth(a: f32) f32 {\n    return a;\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a range whose last line repeats inside lines names that line as the failed fragment",
+   "files": {
+    "t.md": "{% if a %}\n<x>one {{e}}</x>\n{% elif b %}\n<x>two {{e}}{% if c %}</x>{% endif %}\n{% endif %}</x>\n"
+   },
+   "args": {
+    "input": "*** Edit File: t.md\n*** Find\n{% elif b %}\n…\n</x>\n*** Replace\n{% elif b %}\n<x>three</x>\n"
+   },
+   "expect": {
+    "error": "Failed fragment: \"</x>\" could not align: after \"{% elif b %}\", it is never the whole line closing the block that line opens, and its 3 occurrences leave the range's end open."
+   }
+  },
+  {
+   "name": "a range whose last line is missing names that line as the failed fragment",
+   "files": {
+    "a.rs": "fn a() {\n\tx();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.rs\n*** Find\nfn a() {\n…\nmissing_line();\n*** Replace\nfn a() {}\n"
+   },
+   "expect": {
+    "error": "Failed fragment: \"missing_line();\" has 0 occurrences."
+   }
+  },
+  {
+   "name": "a block operation on a file without a grammar says so",
+   "files": {
+    "l.pxi": "def f(int x):\n    return x\n\n\ndef g():\n    pass\n"
+   },
+   "args": {
+    "input": "*** Edit File: l.pxi\n*** Replace Block: def f(\ndef f():\n    return 0\n"
+   },
+   "expect": {
+    "error": "block operations need a syntax grammar, and l.pxi has none"
+   }
+  },
+  {
+   "name": "an edit the file already shows fails as already applied",
+   "files": {
+    "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+   },
+   "args": {
+    "input": "*** Edit File: k.go\n*** Find\nimport \"fmt\"\n*** Replace\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n"
+   },
+   "expect": {
+    "files": {
+     "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+    },
+    "error": "Operation 1 is already applied: its *** Find text is not in k.go, and its *** Replace text is, at line 3."
+   }
+  },
+  {
+   "name": "an already applied edit beside a changing one is a note",
+   "files": {
+    "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Ints\n"
+   },
+   "args": {
+    "input": "*** Edit File: k.go\n*** Find\nimport \"fmt\"\n*** Replace\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n*** Find\nvar _ = sort.Ints\n*** Replace\nvar _ = sort.Strings\n"
+   },
+   "expect": {
+    "files": {
+     "k.go": "package checkout\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\nvar _ = fmt.Sprint\nvar _ = sort.Strings\n"
+    },
+    "textContains": [
+     "Note: operation 1 is already applied"
     ]
    }
   }

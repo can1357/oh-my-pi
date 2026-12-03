@@ -2,7 +2,6 @@ import type {
 	SpeculativeAuthorization,
 	SpeculativeExecutionHost,
 	SpeculativeLaunchContext,
-	SpeculativeOperationContext,
 	SpeculativeToolExecutionConfig,
 	SpeculativeToolReference,
 } from "@oh-my-pi/pi-agent-core";
@@ -11,7 +10,13 @@ import { cfgTaskSpeculativeLaunch } from "../task/settings";
 import type { ToolSession } from "../tools";
 import { approvalRestrictions, resolveApproval } from "../tools/approval";
 import { getApprovalGrants } from "../tools/approval-cache";
-import { cfgToolsApproval, cfgToolsApprovalMode } from "../tools/settings";
+import {
+	cfgToolInterceptorEnabled,
+	cfgToolInterceptorRules,
+	cfgToolsApproval,
+	cfgToolsApprovalMode,
+} from "../tools/settings";
+import { hasApplicableToolInterceptorRules } from "../tools/tool-interceptor";
 
 export interface SpeculationLifecycle {
 	hasHandlers(eventType: string): boolean;
@@ -27,11 +32,9 @@ function hasLifecycleHandlers(runner: SpeculationLifecycle): boolean {
 }
 
 /**
- * Session-scoped policy boundary for speculative stream-session launches.
- *
- * Ordinary approval and extension lifecycle hooks remain authoritative. Every
- * speculative tool operation (reads, writes, completions, remote GETs) fails
- * closed; only stream-session launches such as `task` subagents are allowed.
+ * Session-scoped policy boundary for speculative stream-session launches such
+ * as `task` subagents. Ordinary approval and extension lifecycle hooks remain
+ * authoritative.
  */
 export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecutionHost {
 	constructor(
@@ -39,10 +42,6 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		private readonly toolSession: ToolSession,
 		private readonly extensionRunner: SpeculationLifecycle,
 	) {}
-
-	authorize(_context: SpeculativeOperationContext): SpeculativeAuthorization {
-		return { allowed: false, reason: "tool and effect pair is not supported for speculative execution" };
-	}
 
 	/**
 	 * Stream-session launches (e.g. `task` subagents started from streamed
@@ -53,7 +52,7 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		return this.#policyGate(context.tool, context.args);
 	}
 
-	/** Extension lifecycle handlers and non-auto-allow approval both veto early execution. */
+	/** Extension lifecycle handlers, tool interceptor rules, and non-auto-allow approval all veto early execution. */
 	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
@@ -67,6 +66,17 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 			approvalRestrictions(this.settings, this.toolSession.cwd),
 		);
 		if (approval.policy !== "allow") return { allowed: false, reason: "tool approval is not auto-allow" };
+		if (cfgToolInterceptorEnabled.get(this.settings)) {
+			if (
+				hasApplicableToolInterceptorRules([tool.name], {
+					rules: cfgToolInterceptorRules.get(this.settings),
+					availableTools: this.toolSession.getToolContext?.()?.toolNames ?? [],
+					policy: "allow",
+				})
+			) {
+				return { allowed: false, reason: "active tool interceptor rule" };
+			}
+		}
 		return { allowed: true };
 	}
 }

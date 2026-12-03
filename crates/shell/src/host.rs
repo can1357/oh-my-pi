@@ -33,11 +33,15 @@ use crate::{
 	},
 	commands::{self, SessionCommands},
 	output_decode,
-	sys::{End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnConfig, StdFile},
+	sys::{
+		End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnChanges, SpawnConfig,
+		StdFile,
+	},
 	tools::{SpawnLog, ToolConfig},
 };
 
 mod loopback;
+mod touch;
 mod urls;
 
 /// Time between TERM and KILL when a running external is abandoned (a cancel
@@ -297,25 +301,28 @@ impl File for StreamFile {
 /// per-command standard streams, and no OS signal, fd or terminal state of
 /// the host process.
 pub struct PiHost {
-	fs:       Box<dyn Fs + Send>,
+	fs:           Box<dyn Fs + Send>,
 	/// Launches externals; a spawn that waits on the filesystem provider
 	/// carries a clone.
-	launcher: Launcher,
+	launcher:     Launcher,
 	/// pi's commands that are host callouts ([`crate::tools`]).
-	tools:    ToolConfig,
-	runtime:  tokio::runtime::Handle,
-	start:    Instant,
-	random:   RandomState,
-	draws:    u64,
+	tools:        ToolConfig,
+	runtime:      tokio::runtime::Handle,
+	start:        Instant,
+	random:       RandomState,
+	draws:        u64,
 	/// [`crate::bash::Host::user`], read once.
-	user:     OnceCell<UserInfo>,
+	user:         OnceCell<UserInfo>,
 	/// The omp-vfs filesystem behind `fs`, when there is one: what an
 	/// external's URL arguments and working directory alias.
-	vfs:      Option<crate::vfs::VfsFs>,
+	vfs:          Option<crate::vfs::VfsFs>,
 	/// Mirrors the pipeline pipes of the command being run.
-	pipe_tap: Option<Arc<dyn crate::bash::PipeTap>>,
+	pipe_tap:     Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
-	events:   Option<Arc<dyn crate::bash::EventSink>>,
+	events:       Option<Arc<dyn crate::bash::EventSink>>,
+	/// Collectors for touch routes and the externals running under them
+	/// ([`touch`]).
+	touch_active: Arc<touch::TouchActive>,
 }
 
 /// What launching an external needs of a [`PiHost`], owned and cheap to
@@ -416,7 +423,11 @@ impl Launcher {
 
 	/// Start the external `spec` names, now. Text routing and the observer
 	/// see a spawn only once it succeeded.
-	fn launch(&self, mut spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+	fn launch(
+		&self,
+		mut spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
@@ -428,9 +439,9 @@ impl Launcher {
 		}
 		let lineage = spec.lineage;
 		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured(spec)?
+			self.spawner.spawn_measured_tracked(spec, changes)?
 		} else {
-			self.spawner.spawn(spec)?
+			self.spawner.spawn_tracked(spec, changes)?
 		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
@@ -489,6 +500,7 @@ impl PiHost {
 			vfs: None,
 			pipe_tap: None,
 			events: None,
+			touch_active: Arc::default(),
 		}
 	}
 
@@ -502,12 +514,20 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
+		// Each route reports to the filesystem it was registered for.
+		self.touch_active.close_routes();
 		self.vfs = vfs;
 	}
 
 	/// The omp-vfs filesystem slot set by [`PiHost::set_vfs`].
 	pub const fn vfs(&self) -> Option<&crate::vfs::VfsFs> {
 		self.vfs.as_ref()
+	}
+
+	/// Retire every touch route; idle ones unregister at once, busy ones when
+	/// their last external exits.
+	pub fn close_touch_routes(&self) {
+		self.touch_active.close_routes();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -686,20 +706,53 @@ impl crate::bash::Host for PiHost {
 	/// the spawn's descriptors, and launches (routing, observer and all)
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
+	///
+	/// While the environment names a touch route, the filesystem reports what
+	/// the externals changed once the last of them exits ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
+		// Every external launches through here: the filesystem's sink hears
+		// that the run left the process.
+		if let Some(vfs) = &self.vfs {
+			vfs.filesystem()
+				.note_access(omp_vfs::FileAccess::Execute, None);
+		}
+		let log = self
+			.vfs
+			.as_ref()
+			.and_then(|vfs| touch::TouchLog::start(spec.env, vfs.filesystem(), &self.touch_active));
+		// Use one baseline when a pipeline mixes syscalls and daemon-reported
+		// writes. The ovnfs CLI can auto-start a daemon that would inherit
+		// seccomp for its lifetime; its worktree mutations come through the touch
+		// channel instead.
+		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+			match &log {
+				Some(log) => Some(SpawnChanges::Shared(log.collector())),
+				None => self
+					.vfs
+					.as_ref()
+					.and_then(|vfs| vfs.filesystem().change_collector())
+					.map(SpawnChanges::Child),
+			}
+		} else {
+			None
+		};
+		let logged = move |child: io::Result<Box<dyn ExtProc>>| match log {
+			Some(log) => child.map(|child| log.watch(child)),
+			None => child,
+		};
 		let Some(fs) = self
 			.vfs
 			.as_ref()
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(self.launcher.launch(spec)));
+			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
 		};
 		let launcher = self.launcher.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			rest.launch(&hosted, |spec| launcher.launch(spec))
+			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
 		})
 	}
 

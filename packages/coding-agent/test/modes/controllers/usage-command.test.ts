@@ -38,6 +38,50 @@ const codexWorkspaces = (fields: (id: string, index: number) => Partial<UsageRep
 	}));
 
 describe("renderUsageReports content", () => {
+	it("reports no free quota on windows an account's exhausted longer window strands (#20085)", () => {
+		const now = 1_790_000_000_000;
+		const hour = 3_600_000;
+		const limit = (id: string, usedFraction: number, resetsInHours: number): Limit => ({
+			id,
+			label: `${id} limit`,
+			scope: { provider: "opencode-go", windowId: id },
+			window: { id, label: id, resetsAt: now + resetsInHours * hour },
+			amount: { usedFraction, unit: "percent" },
+			status: usedFraction >= 1 ? "exhausted" : "ok",
+		});
+		const account = (email: string, limits: Limit[]): UsageReport => ({
+			provider: "opencode-go",
+			fetchedAt: now,
+			limits,
+			metadata: { email },
+		});
+		const output = render(
+			[
+				// Weekly spent; its monthly headroom frees up when the week rolls over.
+				account("weekly-spent@example.test", [
+					limit("rolling", 0, 2),
+					limit("weekly", 1, 72),
+					limit("monthly", 0.5, 480),
+				]),
+				// Monthly spent: its rolling and weekly windows roll over before it frees up.
+				account("monthly-spent@example.test", [
+					limit("rolling", 0, 2),
+					limit("weekly", 0.2, 72),
+					limit("monthly", 1, 480),
+				]),
+			],
+			now,
+		);
+		const rowAfter = (title: string) => {
+			const lines = output.split("\n");
+			const index = lines.findIndex(line => line.endsWith(` ${title}`));
+			return lines.slice(index, index + 3).join("\n");
+		};
+		expect(rowAfter("rolling limit")).toContain("0% free");
+		expect(rowAfter("weekly limit")).toContain("0% free");
+		expect(rowAfter("monthly limit")).toContain("25% free");
+	});
+
 	it("renders bars and free percentage for limits that only report remainingFraction", () => {
 		const output = render([
 			{
@@ -174,7 +218,7 @@ describe("renderUsageReports content", () => {
 			120,
 		);
 		expect(output.match(/Claude & GPT \(shared\)/g)).toHaveLength(2);
-		expect(output.match(/Gemini/g)).toHaveLength(2);
+		expect(output.match(/Gemini \(/g)).toHaveLength(2);
 	});
 
 	it("shows the current Codex plan in interactive account and reset rows without a single-account UUID", () => {
@@ -373,7 +417,7 @@ describe("interactive /usage account visibility", () => {
 
 	const press = (id: string, raw: string) => mounted()?.handlers.onKey?.({ id, kind: "press", raw } as KeyEvent);
 
-	it("renders advisor status before usage refresh returns", async () => {
+	it("renders unavailable advisor selectors before usage refresh returns", async () => {
 		const refresh = Promise.withResolvers<UsageReport[] | null>();
 		let report: (() => JSXNode) | undefined;
 		const ctx = {
@@ -393,14 +437,19 @@ describe("interactive /usage account visibility", () => {
 					tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 					cost: 0,
 					messages: { user: 0, assistant: 0, total: 0 },
-					advisors: [],
+					advisors: [
+						{ name: "Reviewer", status: "no_model", unavailableModel: "missing-provider/missing-model:high" },
+						{ name: "Default", status: "no_model" },
+					],
 				}),
 				fetchUsageReports: () => refresh.promise,
 				modelRegistry: { authStorage },
 			},
 		} as unknown as InteractiveModeContext;
 		const result = new CommandController(ctx).handleAdvisorStatusCommand();
-		expect(stripVTControlCharacters(printRows(report!, 120).join("\n"))).toContain("Advisor Status");
+		const text = stripVTControlCharacters(printRows(report!, 120).join("\n"));
+		expect(text).toMatch(/Reviewer[^\n]*\n[^\n]*"missing-provider\/missing-model:high" is unavailable/);
+		expect(text).toMatch(/Default[^\n]*\n[^\n]*No model is assigned to the 'advisor' role/);
 		refresh.resolve([]);
 		await result;
 	});

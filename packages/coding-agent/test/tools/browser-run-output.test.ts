@@ -49,22 +49,25 @@ describe("browser run output — stream text reaches the tool result", () => {
 function fillableStub() {
 	const node = { value: "old", focused: false };
 	const stub = {
-		evaluate: async (fn: (el: unknown) => unknown) =>
-			fn({
-				get value() {
-					return node.value;
+		evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+			fn(
+				{
+					get value() {
+						return node.value;
+					},
+					set value(v: string) {
+						node.value = v;
+					},
+					focus: () => {
+						node.focused = true;
+					},
+					matches: () => false,
+					getRootNode() {
+						return { activeElement: this };
+					},
 				},
-				set value(v: string) {
-					node.value = v;
-				},
-				focus: () => {
-					node.focused = true;
-				},
-				matches: () => false,
-				getRootNode() {
-					return { activeElement: this };
-				},
-			}),
+				...args,
+			),
 		type: async () => {},
 		remoteObject: () => ({ objectId: "field" }),
 		frame: {
@@ -165,15 +168,17 @@ describe("browser handle enrichment — guarded actions", () => {
 		const firstFinished = Promise.withResolvers<void>();
 		const stub = {
 			type: async () => {},
-			evaluate: async (fn: (el: unknown) => unknown) => {
-				fn({
-					focus: () => {},
-					matches: () => false,
-					getRootNode() {
-						return { activeElement: this };
+			evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+				fn(
+					{
+						focus: () => {},
+						matches: () => false,
+						getRootNode() {
+							return { activeElement: this };
+						},
 					},
-				});
-			},
+					...args,
+				),
 			frame: {
 				page: () => ({
 					keyboard: {
@@ -213,7 +218,9 @@ describe("browser handle enrichment — guarded actions", () => {
 		} as unknown as ElementHandle;
 		const { guard, labels } = makeGuard(1_000);
 
-		expect(await toActionableHandle(stub, guard).drag({ x: 1, y: 2 })).toEqual({ items: [], dragOperationsMask: 1 });
+		// The handle is the same object, enriched in place; Puppeteer types `drag()`'s `this` as its own handle.
+		toActionableHandle(stub, guard);
+		expect(await stub.drag({ x: 1, y: 2 })).toEqual({ items: [], dragOperationsMask: 1 });
 		expect(received).toEqual([[{ x: 1, y: 2 }]]);
 		expect(labels).toEqual(["handle.drag()"]);
 	});

@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgSetupVersion } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSetupVersion, cfgTuiMotion } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	ALL_SCENES,
 	CURRENT_SETUP_VERSION,
@@ -89,12 +89,14 @@ function setupContext(shell: Shell, models: readonly Model[] = []) {
 		settings,
 		shell,
 		playWelcomeIntro: () => void events.push("intro"),
+		statusLine: { refresh: () => {} },
+		updateEditorBorderColor: () => {},
 		openInBrowser: () => {},
 		showError: (message: string) => void events.push(`error ${message}`),
 		session: {
 			model: models[0],
 			effectiveServiceTier: () => undefined,
-			refreshScopedModels: async () => {},
+			refreshAfterLogin: async () => {},
 			setModel: async (_model: Model, _role: string, options: { selector: string }) => {
 				events.push(`setModel ${options.selector}`);
 			},
@@ -152,6 +154,24 @@ describe("the setup page in Tern", () => {
 		expect(events).toEqual([]);
 	});
 
+	it.each(["reduced", "none"] as const)(
+		"skips the splash and outro under %s motion: /setup opens on sign-in and Escape returns to the session",
+		async motion => {
+			await using ui = await nativeShell();
+			const { ctx, settings } = setupContext(ui.shell);
+			cfgTuiMotion.set(settings, motion);
+			const done = runProviderSetupWizard(ctx);
+			await settle();
+
+			expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+			expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
+
+			ui.type(ESCAPE);
+			await done;
+			expect(ui.page()).toBeUndefined();
+		},
+	);
+
 	it.each([false, true])("leaves the setup outro via Space or click (click: %s)", click => exitSetup(click));
 
 	async function exitSetup(click: boolean) {
@@ -177,6 +197,10 @@ describe("the setup page in Tern", () => {
 		ui.type(ENTER);
 		await settle();
 
+		// The first row is a vendor group: Enter opens its sign-in methods, Enter again starts the first.
+		ui.type(ENTER);
+		await settle();
+		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 		ui.type(ENTER);
 		await settle();
 		expect(names(region(ui.page(), "layer"))).toEqual(["overlay:omp.overlay.login"]);

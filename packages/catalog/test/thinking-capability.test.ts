@@ -9,7 +9,8 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import {
 	applyThinkingCapability,
 	readThinkingCapability,
-	type ThinkingCapability,
+	type ThinkingDisableCapability,
+	type ThinkingEnableCapability,
 	withThinkingCapability,
 	writeThinkingCapability,
 } from "@oh-my-pi/pi-catalog/thinking-capability";
@@ -27,7 +28,7 @@ function spec(overrides: Partial<ModelSpec<"openai-completions">> = {}) {
 	});
 }
 
-function capability(overrides: Partial<ThinkingCapability> = {}): ThinkingCapability {
+function capability(overrides: Partial<ThinkingEnableCapability> = {}): ThinkingEnableCapability {
 	return {
 		checkedAt: Date.now(),
 		format: "openai",
@@ -41,6 +42,59 @@ function capability(overrides: Partial<ThinkingCapability> = {}): ThinkingCapabi
 		...overrides,
 	};
 }
+
+function offSwitch(overrides: Partial<ThinkingDisableCapability> = {}): ThinkingDisableCapability {
+	return {
+		checkedAt: Date.now(),
+		mode: "chat-template-thinking-false",
+		attempts: [
+			{ mode: "lowest-effort", accepted: true, observed: true },
+			{ mode: "none-effort", accepted: true, observed: true },
+			{ mode: "chat-template-thinking-false", accepted: true, observed: false },
+		],
+		...overrides,
+	};
+}
+
+/** A DeepSeek V4.1 Flash row as a models.yml reference supplies it: a known ladder, any host. */
+function deepseek(overrides: Partial<ModelSpec<"openai-completions">> = {}) {
+	return fixtureModel("deepseek-ai/DeepSeek-V4.1-Flash", "openai-completions", "hosted-deepseek", {
+		baseUrl: "https://hosted-app.example/v1",
+		...overrides,
+	});
+}
+
+describe("unknown host reasoning dialect", () => {
+	it("marks a known ladder on a custom provider at an unknown or loopback host as dialect-unverified", () => {
+		for (const url of ["https://hosted-app.example/v1", "http://127.0.0.1:30000/v1"]) {
+			const model = buildModel(deepseek({ baseUrl: url }));
+			expect(model.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.High, Effort.Max],
+				dialectUnverified: true,
+			});
+			expect(model.thinking?.unverified).toBeUndefined();
+		}
+	});
+
+	it("leaves the dialect verified for endpoint types, catalog providers, known hosts and configured controls", () => {
+		for (const verified of [
+			deepseek({ providerType: "sglang" }),
+			deepseek({ provider: "sglang" }),
+			deepseek({ provider: "together" }),
+			deepseek({ baseUrl: "https://api.together.xyz/v1" }),
+			deepseek({ compat: { thinkingFormat: "openai" } }),
+			deepseek({ compat: { reasoningDisableMode: "none-effort" } }),
+		]) {
+			expect(buildModel(verified).thinking?.dialectUnverified).toBeUndefined();
+		}
+	});
+
+	it("recomputes the fact instead of trusting a value carried by explicit spec thinking", () => {
+		const projected = toModelSpec(buildModel(deepseek()));
+		expect(projected.thinking?.dialectUnverified).toBe(true);
+		expect(buildModel({ ...projected, providerType: "sglang" }).thinking?.dialectUnverified).toBeUndefined();
+	});
+});
 
 describe("unknown reasoning capability", () => {
 	it("offers all six provisional efforts only for unknown supported chat APIs", () => {
@@ -143,7 +197,7 @@ describe("persisted thinking controls", () => {
 
 	it("survives a new database access and isolates endpoint, API, provider and wire id", () => {
 		const model = buildModel(spec({ requestModelId: "wire-id" }));
-		const learned = capability();
+		const learned = { enable: capability() };
 		writeThinkingCapability(model, learned, dbPath);
 		for (const alias of [model, { ...model, baseUrl: `${baseUrl}/` }, { ...model, id: "another-alias" }]) {
 			expect(readThinkingCapability(alias, dbPath)).toEqual(learned);
@@ -159,7 +213,7 @@ describe("persisted thinking controls", () => {
 
 	it("persists accepted effort support without visible reasoning, clamps and preserves sparse config", () => {
 		const model = buildModel(spec({ compat: { supportsDeveloperRole: false }, headers: { "X-Local": "secret" } }));
-		writeThinkingCapability(model, capability(), dbPath);
+		writeThinkingCapability(model, { enable: capability() }, dbPath);
 		const learned = withThinkingCapability(model, dbPath);
 		expect(learned.thinking?.unverified).toBeUndefined();
 		expect(learned.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
@@ -174,28 +228,116 @@ describe("persisted thinking controls", () => {
 		});
 		expect(learned.headers).toBe(model.headers);
 		expect(learned.cost).toEqual(model.cost);
-		expect(withThinkingCapability(learned, dbPath)).toBe(learned);
+		expect(withThinkingCapability(learned, dbPath)).toEqual(learned);
 		const explicitFalse = buildModel(spec({ reasoning: false }));
 		expect(withThinkingCapability(explicitFalse, dbPath)).toBe(explicitFalse);
-		const configured = buildModel(spec({ reasoning: true, thinking: { mode: "effort", efforts: [Effort.Medium] } }));
-		expect(applyThinkingCapability(configured, capability())).toBe(configured);
+		const configured = buildModel(
+			spec({
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Medium] },
+				compat: { thinkingFormat: "openai" },
+			}),
+		);
+		expect(applyThinkingCapability(configured, { enable: capability() })).toBe(configured);
+	});
+
+	it("keeps a model with only partial evidence unverified so it is probed again after the retry window", () => {
+		const model = buildModel(spec());
+		writeThinkingCapability(model, { enable: capability({ partial: true }) }, dbPath);
+		expect(readThinkingCapability(model, dbPath)?.enable?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(withThinkingCapability(model, dbPath)).toBe(model);
+	});
+
+	it("does not let a partial result overwrite fresh complete evidence, but lets complete evidence replace partial", () => {
+		const model = buildModel(spec());
+		const complete = { enable: capability() };
+		writeThinkingCapability(model, complete, dbPath);
+		const partial = { enable: capability({ efforts: [Effort.Low], partial: true }) };
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+
+		const stale = { enable: capability({ checkedAt: Date.now() - 31 * 86_400_000 }) };
+		writeThinkingCapability(model, stale, dbPath);
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(partial);
+		expect(writeThinkingCapability(model, complete, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+	});
+
+	it("merges each probed direction into the stored row without erasing the other", () => {
+		const model = buildModel(deepseek());
+		const enable = capability();
+		const disable = offSwitch();
+		expect(writeThinkingCapability(model, { disable }, dbPath)).toEqual({ disable });
+		expect(writeThinkingCapability(model, { enable }, dbPath)).toEqual({ enable, disable });
+		const partialOff = offSwitch({ mode: "none-effort", partial: true });
+		expect(writeThinkingCapability(model, { disable: partialOff }, dbPath)).toEqual({ enable, disable });
+		const relearned = capability({ efforts: [Effort.High] });
+		expect(writeThinkingCapability(model, { enable: relearned }, dbPath)).toEqual({ enable: relearned, disable });
+		expect(readThinkingCapability(model, dbPath)).toEqual({ enable: relearned, disable });
+	});
+
+	it("loads rows saved before off-switch probing as enable controls with an unknown off switch", () => {
+		const model = buildModel(spec());
+		writeThinkingCapability(model, { disable: offSwitch() }, dbPath);
+		const legacy = capability();
+		const db = new Database(dbPath);
+		try {
+			db.run("UPDATE thinking_capability SET capability = ?", [JSON.stringify(legacy)]);
+		} finally {
+			db.close();
+		}
+		expect(readThinkingCapability(model, dbPath)).toEqual({ enable: legacy });
+		expect(withThinkingCapability(model, dbPath).thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+	});
+
+	it("projects a learned off switch onto a known ladder and keeps the host dialect open for probing", () => {
+		const model = buildModel(deepseek());
+		expect(model.compat.reasoningDisableMode).toBe("lowest-effort");
+		writeThinkingCapability(model, { disable: offSwitch() }, dbPath);
+		const learned = withThinkingCapability(model, dbPath);
+		expect(learned.compat.reasoningDisableMode).toBe("chat-template-thinking-false");
+		expect(learned.compat.thinkingFormat).toBe(model.compat.thinkingFormat);
+		expect(learned.thinking).toEqual(model.thinking);
+
+		const nothingStops = applyThinkingCapability(model, { disable: offSwitch({ mode: "none" }) });
+		expect(nothingStops).toBe(model);
+		const other = buildModel(deepseek({ requestModelId: "other-wire" }));
+		writeThinkingCapability(other, { disable: offSwitch({ mode: "none-effort", partial: true }) }, dbPath);
+		expect(readThinkingCapability(other, dbPath)?.disable?.partial).toBe(true);
+		expect(withThinkingCapability(other, dbPath)).toBe(other);
+	});
+
+	it("narrows a known ladder to accepted tiers without replacing its wire values", () => {
+		const model = buildModel(deepseek());
+		const ladder = model.thinking;
+		if (!ladder) throw new Error("Expected the reference ladder");
+		const learned = applyThinkingCapability(model, {
+			enable: capability({ efforts: [Effort.Low, Effort.High] }),
+			disable: offSwitch({ mode: "none-effort" }),
+		});
+		expect(learned.thinking).toEqual({ ...ladder, efforts: [Effort.Low, Effort.High] });
+		expect(learned.compat).toMatchObject({ thinkingFormat: "openai", reasoningDisableMode: "none-effort" });
+		expect(learned.compat.reasoningEffortMap).toEqual(model.compat.reasoningEffortMap);
 	});
 
 	it("learns binary toggles without inventing effort parameters and maps native modes", () => {
 		const model = buildModel(spec());
 		const binaryFormats: readonly ("zai" | "qwen")[] = ["zai", "qwen"];
 		for (const format of binaryFormats) {
-			const learned = applyThinkingCapability(
-				model,
-				capability({ format, efforts: THINKING_EFFORTS, attempts: [{ format, accepted: true, observed: false }] }),
-			);
+			const learned = applyThinkingCapability(model, {
+				enable: capability({
+					format,
+					efforts: THINKING_EFFORTS,
+					attempts: [{ format, accepted: true, observed: false }],
+				}),
+			});
 			expect(learned.compat.thinkingFormat).toBe(format);
 			expect(learned.compat.supportsReasoningEffort).toBe(false);
 			expect(learned.compat.omitReasoningEffort).toBe(true);
 			expect(learned.thinking?.efforts).toEqual(THINKING_EFFORTS);
 		}
 		const responseModel = buildModel({ ...spec(), api: "openai-responses", compat: undefined });
-		const responses = applyThinkingCapability(responseModel, capability({ format: "responses" }));
+		const responses = applyThinkingCapability(responseModel, { enable: capability({ format: "responses" }) });
 		expect(responses.compat.supportsReasoningEffort).toBe(true);
 		expect(responses.compat.omitReasoningEffort).toBe(false);
 		for (const [api, format, mode] of [
@@ -205,7 +347,7 @@ describe("persisted thinking controls", () => {
 			["google-generative-ai", "google-budget", "budget"],
 		] as const) {
 			const native = buildModel({ ...spec(), api, compat: undefined });
-			expect(applyThinkingCapability(native, capability({ format })).thinking?.mode).toBe(mode);
+			expect(applyThinkingCapability(native, { enable: capability({ format }) }).thinking?.mode).toBe(mode);
 		}
 	});
 
@@ -218,41 +360,51 @@ describe("persisted thinking controls", () => {
 				observed,
 				attempts: [{ format: "none", accepted: true, observed }],
 			});
-			writeThinkingCapability(model, learned, dbPath);
+			writeThinkingCapability(model, { enable: learned }, dbPath);
 			const resolved = withThinkingCapability(model, dbPath);
 			expect(resolved.reasoning).toBe(observed);
 			expect(resolved.thinking).toBeUndefined();
 		}
 	});
 
-	it("expires successful controls after 30 days and no-dial results after one day", () => {
+	it("expires successful controls after 30 days, no-dial results after one day, and partial results after 30 minutes", () => {
 		const model = buildModel(spec());
+		const minute = 60_000;
 		const day = 86_400_000;
 		const now = Date.now();
-		for (const [format, age, fresh] of [
-			["openai", 29, true],
-			["openai", 31, false],
-			["none", 2, false],
-			["openai", -1, false],
+		for (const [format, partial, age, fresh] of [
+			["openai", false, 29 * day, true],
+			["openai", false, 31 * day, false],
+			["none", false, 2 * day, false],
+			["openai", false, -day, false],
+			["openai", true, 29 * minute, true],
+			["openai", true, 31 * minute, false],
 		] as const) {
-			const entry = capability({ format, checkedAt: now - age * day, ...(format === "none" && { efforts: [] }) });
-			writeThinkingCapability(model, entry, dbPath);
-			expect(readThinkingCapability(model, dbPath)).toEqual(fresh ? entry : undefined);
+			const entry = capability({
+				format,
+				checkedAt: now - age,
+				...(format === "none" && { efforts: [] }),
+				...(partial && { partial }),
+			});
+			writeThinkingCapability(model, { enable: entry }, dbPath);
+			expect(readThinkingCapability(model, dbPath)).toEqual(fresh ? { enable: entry } : undefined);
 		}
 	});
 
 	it("ignores malformed stored metadata and recovers a corrupt database through the model-cache opener", async () => {
 		await Bun.write(dbPath, "not a sqlite database");
 		const model = buildModel(spec());
-		const learned = capability();
-		writeThinkingCapability(model, learned, dbPath);
-		expect(readThinkingCapability(model, dbPath)).toEqual(learned);
+		const enable = capability();
+		writeThinkingCapability(model, { enable }, dbPath);
+		expect(readThinkingCapability(model, dbPath)).toEqual({ enable });
 		const db = new Database(dbPath);
 		try {
 			for (const payload of [
 				"{",
-				JSON.stringify({ ...learned, efforts: ["bogus"] }),
-				JSON.stringify({ ...learned, attempts: [{ format: "openai", accepted: "yes", observed: false }] }),
+				JSON.stringify({ ...enable, efforts: ["bogus"] }),
+				JSON.stringify({ ...enable, attempts: [{ format: "openai", accepted: "yes", observed: false }] }),
+				JSON.stringify({ enable, disable: { ...offSwitch(), mode: "bogus" } }),
+				JSON.stringify({}),
 			]) {
 				db.run("UPDATE thinking_capability SET capability = ?", [payload]);
 				expect(readThinkingCapability(model, dbPath)).toBeUndefined();

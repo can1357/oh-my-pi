@@ -87,7 +87,7 @@ describe("InteractiveMode live working label", () => {
 		expect(statusRows()).toEqual([]);
 	});
 
-	it("drops a finished tool's intent, falling back to the latest still-running one even after an ID change (#20313)", async () => {
+	it("hands a finished tool's row to the latest still-running one even after an ID change, then keeps the last intent", async () => {
 		h.mode.isInitialized = true;
 		const ec = h.mode.eventController;
 		const row = () => statusRows().join("\n");
@@ -123,6 +123,9 @@ describe("InteractiveMode live working label", () => {
 		await finish("second");
 		expect(row()).toContain("Timing first command");
 		await finish("final");
-		expect(row()).not.toContain("Timing");
+		expect(row()).toContain("Timing first command");
+		// The next model request keeps naming the last work until a new intent arrives.
+		await ec.handleEvent({ type: "turn_start" });
+		expect(row()).toContain("Timing first command");
 	});
 });

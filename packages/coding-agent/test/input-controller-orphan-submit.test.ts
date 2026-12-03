@@ -9,7 +9,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInputContext, pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 /**
  * Regression: a submission arriving while the main loop has no input waiter
@@ -24,7 +24,7 @@ function createContext(ctx: object = {}) {
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
-		t.editor.onSubmit?.(text);
+		submitDraft(t.editor, text);
 		await controller.waitForSubmissionDispatches();
 	};
 	return { ...t, controller, submit };
@@ -35,18 +35,20 @@ describe("InputController orphaned submit", () => {
 		const t = createContext();
 		await t.submit("do not lose me");
 		expect(t.session.prompt).toHaveBeenCalledWith("do not lose me", {
+			richText: ["do not lose me"],
 			streamingBehavior: "steer",
 			images: undefined,
 		});
 		expect(t.session.steer).not.toHaveBeenCalled();
 		expect(t.ctx.locallySubmittedUserSignatures.has("do not lose me\u00000")).toBe(true);
 		expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalled();
-		expect(t.editor.addToHistory).toHaveBeenCalledWith("do not lose me");
+		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("do not lose me");
 
 		const image = pngImage("abc");
 		t.editor.pendingImages.push(image);
 		await t.submit("look at this [Image #1]");
 		expect(t.session.prompt).toHaveBeenLastCalledWith("look at this [Image #1]", {
+			richText: ["look at this ", { type: "image", n: 1 }],
 			streamingBehavior: "steer",
 			images: [image],
 		});
@@ -111,7 +113,7 @@ describe("InputController orphaned submit", () => {
 		await t.submit("doomed message [Image #1]");
 
 		expect(t.ctx.showError).toHaveBeenCalledWith("queue exploded");
-		expect(t.editor.expandedText()).toBe("doomed message [Image #1]");
+		expect(t.editor.expandedText()).toBe(`doomed message <IMG id="1"/>`);
 		expect(t.editor.pendingImages).toEqual([image]);
 		// The signature must not leak for a message that never started.
 		expect(t.ctx.locallySubmittedUserSignatures.has("doomed message [Image #1]\u00001")).toBe(false);
