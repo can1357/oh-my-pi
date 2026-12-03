@@ -54,7 +54,6 @@ export const TextPredictor = nativeBindings.TextPredictor ?? missingNativeClass(
 export const TouchBroker = nativeBindings.TouchBroker ?? missingNativeClass("TouchBroker");
 export const TouchOwner = nativeBindings.TouchOwner ?? missingNativeClass("TouchOwner");
 export const TouchSession = nativeBindings.TouchSession ?? missingNativeClass("TouchSession");
-export const TtyWriter = nativeBindings.TtyWriter ?? missingNativeClass("TtyWriter");
 export const VcsGitRepo = nativeBindings.VcsGitRepo ?? missingNativeClass("VcsGitRepo");
 export const VcsJjWorkspace = nativeBindings.VcsJjWorkspace ?? missingNativeClass("VcsJjWorkspace");
 export const VcsRepo = nativeBindings.VcsRepo ?? missingNativeClass("VcsRepo");
