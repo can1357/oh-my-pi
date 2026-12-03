@@ -6,9 +6,12 @@
 
 - `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
 
+### Changed
+
+- Claude Haiku 5.5 judgments send the answer schema as a forced strict tool on the first attempt and fall back to the keyword path when the provider rejects it ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ### Fixed
 
-- Claude judgments now request their answers as a schema on the first attempt, one property per question, instead of retrying a keyword reply that failed to parse ([#21003](https://github.com/can1357/oh-my-pi/issues/21003), [#21498](https://github.com/can1357/oh-my-pi/pull/21498) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Unverified models whose thinking probe fails transiently on one effort tier now cache the tiers that worked for 30 minutes, instead of re-running all probes before every turn ([#21457](https://github.com/can1357/oh-my-pi/issues/21457))
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
 - Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))

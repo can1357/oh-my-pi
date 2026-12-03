@@ -1278,7 +1278,9 @@ describe("chat judgment backend images", () => {
 });
 
 /** Anthropic Messages reply: one SSE stream carrying the given content blocks. */
-function anthropicReply(blocks: Array<{ type: "text"; text: string } | { type: "tool_use"; input: object }>): Response {
+function anthropicReply(
+	blocks: Array<{ type: "text"; text: string } | { type: "tool_use"; name: string; input: object }>,
+): Response {
 	const content = blocks.map((block, index) =>
 		block.type === "text"
 			? [
@@ -1290,7 +1292,7 @@ function anthropicReply(blocks: Array<{ type: "text"; text: string } | { type: "
 					{
 						type: "content_block_start",
 						index,
-						content_block: { type: "tool_use", id: `toolu_${index}`, name: "submit_judgment", input: {} },
+						content_block: { type: "tool_use", id: `toolu_${index}`, name: block.name, input: {} },
 					},
 					{
 						type: "content_block_delta",
@@ -1322,9 +1324,7 @@ function recordAnthropic(reply: (index: number, body: RecordedAnthropicRequest) 
 	const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
 		// Large bodies leave the Anthropic transport gzip-compressed, so decode before parsing.
 		const gzipped = new Headers(init?.headers).get("content-encoding") === "gzip";
-		const text = gzipped
-			? new TextDecoder().decode(Bun.gunzipSync(init?.body as Uint8Array))
-			: String(init?.body);
+		const text = gzipped ? new TextDecoder().decode(Bun.gunzipSync(init?.body as Uint8Array)) : String(init?.body);
 		const body = JSON.parse(text) as RecordedAnthropicRequest;
 		requests.push(body);
 		return reply(requests.length - 1, body);
@@ -1334,7 +1334,7 @@ function recordAnthropic(reply: (index: number, body: RecordedAnthropicRequest) 
 
 describe("Claude judgment first-attempt structured output (#21003)", () => {
 	const claude = (extra: Partial<ModelSpec<Api>> = {}) =>
-		model("claude-sonnet-4-5", "anthropic-messages", "anthropic", "https://api.anthropic.com", extra);
+		model("claude-haiku-5-5", "anthropic-messages", "anthropic", "https://api.anthropic.com", extra);
 	const tier = { type: "choice", instructions: "Pick a tier.", criteria: { low: null, high: null } } as const;
 	const ok = { type: "noul", instructions: "Is it ok?" } as const;
 	const risk = { type: "score", instructions: "Rate the risk.", criteria: ["none", "some", "severe"] } as const;
@@ -1380,33 +1380,38 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 				risk: { type: "score", score: 0 },
 			},
 		},
-	])("sends the $kind question schema on the first request", async row => {
-		// Schema-carrying requests get a tool call; a request without tools gets the plain-text keyword reply.
-		const transport = recordAnthropic((_index, body) =>
-			body.tools
-				? anthropicReply([{ type: "tool_use", input: row.input }])
-				: anthropicReply([{ type: "text", text: row.keyword }]),
-		);
-		const result = await new TextJudge(
-			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
-		).judge({ state: { text: "a request" }, questions: row.questions });
-		const first = transport.requests[0];
-		expect(first.tools?.map(tool => tool.name)).toEqual(["submit_judgment"]);
-		expect(first.tool_choice).toEqual({ type: "tool", name: "submit_judgment" });
-		expect(first.tools?.[0]).toMatchObject({ strict: true });
-		expect(Object.keys(first.tools?.[0].input_schema.properties ?? {}).sort()).toEqual(
-			Object.keys(row.expected).sort(),
-		);
-		for (const [id, property] of Object.entries(row.expected)) {
-			expect(first.tools?.[0].input_schema.properties[id]).toMatchObject(property);
-		}
-		expect(result.answers).toMatchObject(row.answers);
-	});
+	])(
+		"Haiku 5.5 sends the $kind question schema as one forced submit_judgment_answers tool on the first request",
+		async row => {
+			// Schema-carrying requests get a tool call; a request without tools gets the plain-text keyword reply.
+			const transport = recordAnthropic((_index, body) =>
+				body.tools
+					? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: row.input }])
+					: anthropicReply([{ type: "text", text: row.keyword }]),
+			);
+			const result = await new TextJudge(
+				chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+			).judge({ state: { text: "a request" }, questions: row.questions });
+			const first = transport.requests[0];
+			expect(first.tools?.map(tool => tool.name)).toEqual(["submit_judgment_answers"]);
+			expect(first.tool_choice).toEqual({ type: "tool", name: "submit_judgment_answers" });
+			expect(Object.keys(first.tools?.[0].input_schema.properties ?? {}).sort()).toEqual(
+				Object.keys(row.expected).sort(),
+			);
+			for (const [id, property] of Object.entries(row.expected)) {
+				expect(first.tools?.[0].input_schema.properties[id]).toMatchObject(property);
+			}
+			expect(result.answers).toMatchObject(row.answers);
+		},
+	);
 
 	it("keeps the keyword path, with no tool on any request, when the model has no strict tool input", async () => {
 		const transport = recordAnthropic(() => anthropicReply([{ type: "text", text: "high" }]));
 		const result = await new TextJudge(
-			chatTextBackend(claude({ compat: { disableStrictTools: true } }), { apiKey: "test-key", fetch: transport.fetch }),
+			chatTextBackend(claude({ compat: { disableStrictTools: true } }), {
+				apiKey: "test-key",
+				fetch: transport.fetch,
+			}),
 		).judge({ state: { text: "a request" }, questions: { tier } });
 		expect(transport.requests).toHaveLength(1);
 		expect(transport.requests[0].tools).toBeUndefined();
@@ -1432,6 +1437,85 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(transport.requests).toHaveLength(2);
 		expect(transport.requests[0].tools).toHaveLength(1);
 		expect(transport.requests[1].tools).toBeUndefined();
+		expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
+	});
+
+	it("keeps the keyword path for an openai-completions judge with forced tool choice: the first request carries no tools and no tool choice", async () => {
+		const requests: Array<{ tools?: unknown; tool_choice?: unknown }> = [];
+		const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			requests.push(JSON.parse(String(init?.body)));
+			const chunk = { object: "chat.completion.chunk", created: 0, model: "gpt-4o-mini", id: "chatcmpl-judgment" };
+			const choices = [{ index: 0, delta: { content: "high" }, finish_reason: "stop" }];
+			const stream = `data: ${JSON.stringify({ ...chunk, choices })}\n\ndata: [DONE]\n\n`;
+			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+		}) as typeof globalThis.fetch;
+		const chat = model("gpt-4o-mini", "openai-completions", "openai", "https://api.openai.com/v1", {
+			compat: { supportsForcedToolChoice: true },
+		});
+		const result = await new TextJudge(chatTextBackend(chat, { apiKey: "test-key", fetch })).judge({
+			state: { text: "a request" },
+			questions: { tier },
+		});
+		expect(requests).toHaveLength(1);
+		expect(requests[0].tools).toBeUndefined();
+		expect(requests[0].tool_choice).toBeUndefined();
+		expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
+	});
+
+	it("stops sending the answer schema on later judgments once the provider has rejected it", async () => {
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? new Response(
+						JSON.stringify({
+							type: "error",
+							error: { type: "invalid_request_error", message: "tools.0.input_schema is not supported" },
+						}),
+						{ status: 400, headers: { "content-type": "application/json" } },
+					)
+				: anthropicReply([{ type: "text", text: "high" }]),
+		);
+		const judge = new TextJudge(chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }));
+		await judge.judge({ state: { text: "a request" }, questions: { tier } });
+		const second = await judge.judge({ state: { text: "another request" }, questions: { tier } });
+		expect(second.answers.tier).toMatchObject({ type: "choice", choice: "high" });
+		// Request 0 is the rejected schema, request 1 its keyword fallback; the second judgment sends no schema.
+		expect(transport.requests).toHaveLength(3);
+		expect(transport.requests[2].tools).toBeUndefined();
+	});
+
+	it("surfaces a context-length 400 from the first request without sending a second request", async () => {
+		const transport = recordAnthropic(
+			() =>
+				new Response(
+					JSON.stringify({
+						type: "error",
+						error: {
+							type: "invalid_request_error",
+							message: "prompt is too long: 250000 tokens > 200000 maximum context length",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				),
+		);
+		await expect(
+			new TextJudge(chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch })).judge({
+				state: { text: "a request" },
+				questions: { tier },
+			}),
+		).rejects.toThrow(/maximum context length/);
+		expect(transport.requests).toHaveLength(1);
+	});
+
+	it("retries a parse failure without the answer schema tool, so the retry offers only submit_judgment", async () => {
+		const transport = recordAnthropic((index, _body) =>
+			anthropicReply([{ type: "text", text: index === 0 ? "unsure" : "high" }]),
+		);
+		const result = await new TextJudge(
+			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({ state: { text: "a request" }, questions: { tier } });
+		expect(transport.requests).toHaveLength(2);
+		expect(transport.requests[0].tools?.map(tool => tool.name)).toEqual(["submit_judgment_answers"]);
+		expect(transport.requests[1].tools?.map(tool => tool.name)).toEqual(["submit_judgment"]);
 		expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
 	});
 });
