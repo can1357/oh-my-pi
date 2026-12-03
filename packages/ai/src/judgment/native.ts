@@ -234,6 +234,12 @@ export interface NativeJudgeCallOptions extends JudgeOptions {
 	 * no chunk succeeded or the request was not split.
 	 */
 	onPartialUsage?: (usage: Usage) => void;
+	/**
+	 * Prices one request's unbilled usage (`cost.total` 0) in place, given the route a gateway reported
+	 * serving that request with. A split judgment calls it once per chunk before summing usage, so each
+	 * chunk is priced at the model that actually served it.
+	 */
+	priceUsage?: (usage: Usage, gatewayRoute: JudgmentGatewayRoute | undefined) => void;
 }
 
 /** Non-2xx response from a native judgment API; `code` is the error envelope's `code` or `type`. */
@@ -485,7 +491,11 @@ export class NativeJudge implements Judge {
 				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
 				const chunkAssets = imageAssets === undefined ? undefined : referencedImageAssets(chunk, imageAssets);
 				try {
-					results[index] = await this.#judgeOnce(chunk, { signal, imageAssets: chunkAssets });
+					results[index] = await this.#judgeOnce(chunk, {
+						signal,
+						imageAssets: chunkAssets,
+						priceUsage: options?.priceUsage,
+					});
 				} catch (error) {
 					failed.abort(error);
 					throw error;
@@ -512,7 +522,7 @@ export class NativeJudge implements Judge {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
-		// Chunks are routed independently; the first reported route stands for the judgment.
+		// Chunks are routed independently and priced at their own routes; any route marks the judgment as routed.
 		const gatewayRoute = results.find(result => result.gatewayRoute !== undefined)?.gatewayRoute;
 		return {
 			api: this.api,
@@ -564,6 +574,7 @@ export class NativeJudge implements Judge {
 			answers[id] = answer;
 		}
 		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
+		if (decoded.usage.cost.total === 0) options?.priceUsage?.(decoded.usage, gatewayRoute);
 		return {
 			api: this.api,
 			provider: this.provider,

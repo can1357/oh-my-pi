@@ -129,7 +129,8 @@ export interface JudgmentResult<Q extends Questions = Questions> {
 	usage: Usage;
 	/**
 	 * Provider and model a Bifrost gateway reports serving the judgment with in place of the one
-	 * requested (a routing rule rewrote it, or a fallback to another model answered).
+	 * requested (a routing rule rewrote it, or a fallback to another model answered). For a split
+	 * judgment, the first route any of its requests reported.
 	 */
 	gatewayRoute?: JudgmentGatewayRoute;
 }

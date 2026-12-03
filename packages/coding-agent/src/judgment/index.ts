@@ -950,15 +950,14 @@ function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<str
 }
 
 /**
- * The priced catalog model behind a gateway-reported route: the gateway-qualified id
- * (`<gateway>/<provider>/<model>`, under the requested model's provider and under `bifrost`), then the
- * plain upstream `<provider>/<model>`. Unpriced entries are skipped; `undefined` when none is priced.
+ * The priced catalog model behind a gateway-reported route: the gateway-qualified id under the requested
+ * model's provider (`<gateway>/<provider>/<model>`), then the plain upstream `<provider>/<model>`.
+ * Unpriced entries are skipped; `undefined` when none is priced.
  */
 function servedCatalogModel(registry: ModelRegistry, requested: Model, route: JudgmentGatewayRoute): Model | undefined {
 	const qualified = `${route.provider}/${route.model}`;
 	const references: [string, string][] = [
 		[requested.provider, qualified],
-		["bifrost", qualified],
 		[route.provider, route.model],
 	];
 	for (const [provider, id] of references) {
@@ -1048,14 +1047,14 @@ function nativeJudge(
 						},
 						{
 							signal: options?.signal,
+							// Each request is priced at the model its own route reports, before a split judgment sums them.
+							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
 							onPartialUsage: usage => {
 								partial = usage;
 							},
 						},
 					);
 				} catch (error) {
-					// A split judgment that fails still billed the chunks that succeeded.
-					if (partial.cost.total === 0) calculateCost(model, partial);
 					report({
 						...attempt,
 						usage: partial,
@@ -1067,9 +1066,6 @@ function nativeJudge(
 					throw error;
 				}
 				duration = Date.now() - sentAt;
-				if (fresh.usage.cost.total === 0) {
-					calculateCost((fresh.gatewayRoute && servedModel(fresh.gatewayRoute)) ?? model, fresh.usage);
-				}
 				// A routed answer came from whatever model the gateway chose this time; never cache it.
 				if (cache && cached && fresh.gatewayRoute === undefined) cache.record(cacheModel, cached, pending, fresh);
 			}
