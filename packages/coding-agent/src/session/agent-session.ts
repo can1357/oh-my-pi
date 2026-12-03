@@ -12678,7 +12678,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#modelMentions.mentions;
 	}
 
-	/** Resolve a `provider/id[:level]` mention within the session picker's scope. */
+	/** Resolve a `provider/id[:level][:speed]` mention within the session picker's scope. */
 	resolveModelMention(selector: string): ResolvedModelMention | undefined {
 		return this.#modelMentions.resolve(selector);
 	}

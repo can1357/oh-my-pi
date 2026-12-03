@@ -179,6 +179,28 @@ describe("createModelMentionSource", () => {
 		expect(selectors()).toContain("c/example-3");
 	});
 
+	test("completes speeds after an effort and efforts after a speed, keeping the typed modifier", () => {
+		const gpt = makeModel("openai/gpt-x", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] },
+		});
+		const candidates = mentionSource(Settings.isolated(), () => [gpt, makeModel("ollama/local")]);
+		const values = (text: string) => {
+			const completion = getModelMentionSuggestions(text, candidates);
+			return completion.kind === "matched" ? completion.suggestions.items.map(item => item.value) : [];
+		};
+		expect(values("^openai/gpt-x:high:")).toEqual([
+			"openai/gpt-x:high:fast",
+			"openai/gpt-x:high:ultrafast",
+			"openai/gpt-x:high:slow",
+			"openai/gpt-x:high:std",
+		]);
+		expect(values("^openai/gpt-x:fast:")).toEqual(["openai/gpt-x:low:fast", "openai/gpt-x:high:fast"]);
+		expect(values("^openai/gpt-x:s")).toEqual(["openai/gpt-x:slow", "openai/gpt-x:std"]);
+		// A model with no service-tier knob offers no speeds.
+		expect(values("^ollama/local:f")).toEqual(["ollama/local"]);
+	});
+
 	test("hides an effort row whose selector names an available model outside the picker scope", () => {
 		const glm = makeModel("a/glm", {
 			reasoning: true,

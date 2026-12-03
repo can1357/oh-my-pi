@@ -144,11 +144,28 @@ describe("parseMentionQuery", () => {
 
 	it.each<[string, Partial<MentionQuery>]>([
 		["ask @", { trigger: "@", prefix: "@", query: "" }],
-		["ask ^opus:h", { trigger: "^", prefix: "^opus:h", query: "opus", syntaxLock: "models", modelEffortSuffix: "h" }],
+		[
+			"ask ^opus:h",
+			{
+				trigger: "^",
+				prefix: "^opus:h",
+				query: "opus",
+				syntaxLock: "models",
+				modelSuffix: { typed: "h", literal: "opus:h" },
+			},
+		],
+		[
+			"ask ^opus:high:f",
+			{
+				query: "opus",
+				modelSuffix: { typed: "f", fixed: { kind: "effort", effort: Effort.High }, literal: "opus:high:f" },
+			},
+		],
+		["ask ^qwen3:8b:fa", { query: "qwen3:8b", modelSuffix: { typed: "fa", literal: "qwen3:8b:fa" } }],
 		["see #3164", { trigger: "#", prefix: "#3164", query: "3164", syntaxLock: "vcs", subKind: "github" }],
 		["see pr #42", { trigger: "#", prefix: "pr #42", query: "42", syntaxLock: "vcs", subKind: "pr" }],
 		["@chat:auth", { syntaxLock: "chat", query: "auth" }],
-		["@m:opus:high", { syntaxLock: "models", query: "opus", modelEffortSuffix: "high" }],
+		["@m:opus:high", { syntaxLock: "models", query: "opus", modelSuffix: { typed: "high", literal: "opus:high" } }],
 		["@git:main", { syntaxLock: "vcs", query: "main" }],
 		["@git:branch:feat/x", { syntaxLock: "vcs", subKind: "branch", query: "feat/x" }],
 		["@git:diff:", { syntaxLock: "vcs", subKind: "diff", query: "" }],
