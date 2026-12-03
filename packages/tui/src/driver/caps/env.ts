@@ -119,7 +119,7 @@ export function imageProtocolFromEnv(id: TerminalId, env: Env, context: ImageCon
 		id === "warp"
 			? context.platform === "win32" || context.wsl
 				? null
-				: "kitty"
+				: "iterm"
 			: (TERMINAL_PROFILES[id].images ?? imageProtocolFromTerm(id, env));
 	if (images === null || env.PASEO_TERMINAL_ID || hasMultiplexerSession("herdr", env)) return null;
 	// Through tmux a direct Kitty placement lands at tmux's outer cursor, not the pane's;
@@ -136,6 +136,20 @@ export function darkFromColorFgBg(env: Env): boolean | null {
 	const bg = Number(value.split(";").at(-1));
 	if (!Number.isInteger(bg) || bg < 0 || bg > 15) return null;
 	return !(bg === 7 || bg >= 9);
+}
+
+/**
+ * Whether SGR 3 (`CSI 3 m`) renders as italic rather than standout (reverse video).
+ * `screen` and `screen-*` terminfo entries map `smso=\E[3m` with no `sitm`, so GNU screen
+ * and tmux/byobu panes using `screen*` paint SGR 3 as reverse video instead of italics.
+ */
+export function italicsDefault(env: Env): boolean {
+	const term = (env.TERM ?? "").toLowerCase();
+	if (/^screen([-.]|$)/.test(term)) return false;
+	const byobuTerm = (env.BYOBU_TERM ?? "").toLowerCase();
+	// tmux/GNU screen still choose smso vs sitm from default-terminal / BYOBU_TERM even if shellrc overrides TERM.
+	if (byobuTerm && /^screen([-.]|$)/.test(byobuTerm) && (env.TMUX || env.STY)) return false;
+	return true;
 }
 
 export interface EnvCapabilityContext extends ImageContext {
@@ -168,6 +182,9 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		tsp: false,
 		emoji: emojiSupportFor(id, env),
 		styledUnderlines: TERMINAL_PROFILES[id].styledUnderlines,
+		italics: italicsDefault(env),
+		// Only the Glyph Protocol handshake confirms in-band icons.
+		glyphs: false,
 	};
 }
 

@@ -113,17 +113,23 @@ const STATE_COLOR: Record<VibeSessionState, string> = {
 	dead: "muted",
 };
 
-/** One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity. */
+/**
+ * One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity.
+ * `frozen`: the snapshot of a final result; a working worker keeps its trace but nothing animates
+ * (a finished card that still moved would rewrite whatever terminal scrollback holds its rows).
+ */
 function ScreenCard(props: {
 	readonly screen: VibeScreenSnapshot;
 	readonly settled?: SettledStatus;
 	readonly now: number;
+	readonly frozen: boolean;
 }): JSXNode {
 	const { screen, settled } = props;
-	const live = screen.state === "running" || screen.state === "starting";
+	const working = screen.state === "running" || screen.state === "starting";
+	const live = working && !props.frozen;
 	const [status, tone] = screenStatus(screen, settled);
 	const head: TspSpan[] = [
-		live ? { t: screen.id, s: "accent", fx: "shimmer" } : { t: screen.id, s: "toolOutput" },
+		live ? { t: screen.id, s: "accent", fx: "shimmer" } : { t: screen.id, s: working ? "accent" : "toolOutput" },
 		{ s: "dim", t: ` ${settled ?? screen.state}` },
 		{
 			s: "muted",
@@ -139,7 +145,7 @@ function ScreenCard(props: {
 		</row>,
 	];
 	const line = (spans: TspSpan[], part: string): JSXNode => <text spans={spans} truncate="end" term={{ part }} />;
-	if (live) {
+	if (working) {
 		const intent = screen.lastIntent ? toolIntentLabel(screen.lastIntent) : undefined;
 		if (screen.turnMessage)
 			body.push(
@@ -155,17 +161,18 @@ function ScreenCard(props: {
 			body.push(line([{ s: "dim", t: cleanText(entry) }], "trace"));
 		const detail = intent ?? screen.currentToolArgs;
 		if (screen.currentTool) {
+			const spans: TspSpan[] = [
+				{
+					s: "muted",
+					t: cleanText(`${screen.currentTool}${detail ? `: ${detail}` : ""}`),
+				},
+			];
 			body.push(
-				<shimmer
-					mode="classic"
-					palette={{ low: "dim", mid: "muted", high: "accent" }}
-					spans={[
-						{
-							s: "muted",
-							t: cleanText(`${screen.currentTool}${detail ? `: ${detail}` : ""}`),
-						},
-					]}
-				/>,
+				live ? (
+					<shimmer mode="classic" palette={{ low: "dim", mid: "muted", high: "accent" }} spans={spans} />
+				) : (
+					line(spans, "intent")
+				),
 			);
 		} else if (intent) body.push(line([{ s: "muted", t: cleanText(intent) }], "intent"));
 		for (const entry of screen.outputTail.slice(-OUTPUT_LINES)) {
@@ -211,7 +218,12 @@ function callView(op: VibeOp, args: VibeArgs): ToolView {
 	};
 }
 
-function resultView(op: VibeOp, result: ToolResult<VibeToolDetails>, args: VibeArgs | undefined): ToolView {
+function resultView(
+	op: VibeOp,
+	result: ToolResult<VibeToolDetails>,
+	args: VibeArgs | undefined,
+	frozen: boolean,
+): ToolView {
 	const details = result.details;
 	const label = callLabel(op, args, false);
 	const line = `vibe ${callLabel(op, args, true)}`;
@@ -311,7 +323,9 @@ function resultView(op: VibeOp, result: ToolResult<VibeToolDetails>, args: VibeA
 	return {
 		label: head,
 		tone: details.wait?.timedOut ? "warning" : undefined,
-		body: screens.map(screen => <ScreenCard screen={screen} settled={settledById.get(screen.id)} now={now} />),
+		body: screens.map(screen => (
+			<ScreenCard screen={screen} settled={settledById.get(screen.id)} now={now} frozen={frozen} />
+		)),
 		preview: "auto",
 		term: { look: "vibe", frame: "wall", line: `vibe ${title}`, running },
 	};
@@ -322,7 +336,7 @@ function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeToolDetails> {
 		inline: true,
 		merge: true,
 		call: args => callView(op, args),
-		result: (result, _state, args) => resultView(op, result, args),
+		result: (result, state, args) => resultView(op, result, args, !state.isPartial),
 	};
 }
 

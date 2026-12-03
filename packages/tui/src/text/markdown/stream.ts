@@ -127,10 +127,22 @@ export function holdPartialTableRow(text: string): string {
 
 /** Where the last block starts: after the last blank line. */
 function lastBlockStart(text: string): number {
-	const blank = /\n[ \t>]*\n/g;
-	let start = 0;
-	for (let match = blank.exec(text); match; match = blank.exec(text)) start = match.index + match[0].length;
-	return start;
+	let end = text.lastIndexOf("\n");
+	while (end > 0) {
+		const prev = text.lastIndexOf("\n", end - 1);
+		if (prev < 0) break;
+		let blank = true;
+		for (let i = prev + 1; i < end; i++) {
+			const cu = text.charCodeAt(i);
+			if (cu !== 0x20 && cu !== 0x09 && cu !== 0x3e) {
+				blank = false;
+				break;
+			}
+		}
+		if (blank) return end + 1;
+		end = prev;
+	}
+	return 0;
 }
 
 /** One past the matching `]` of the `[` at `open`, or -1. */

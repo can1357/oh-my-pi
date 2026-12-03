@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
 	DeleteArgs,
@@ -36,6 +37,7 @@ import type {
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, FetchImpl, KnownApi, Model, Provider, ThinkingBudgets, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ApiKey } from "./auth-retry";
 import type { OAuthRequestIdentity } from "./auth/types";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
@@ -625,6 +627,14 @@ export interface StreamOptions {
 	loopGuard?: {
 		enabled?: boolean;
 		checkAssistantContent?: boolean;
+		/** Keep exact-cycle protection but skip semantic repetition heuristics. */
+		exactOnly?: boolean;
+		/**
+		 * Cut Gemini reasoning that narrates `GEMINI_HEADER_RUNAWAY_THRESHOLD`
+		 * titled thoughts without a tool call, and continue with a reminder to
+		 * act. Unset: on.
+		 */
+		toolCallReminder?: boolean;
 	};
 	/**
 	 * Advisory token budget for a full agentic loop. Anthropic encodes this as
@@ -1016,6 +1026,13 @@ export interface ThinkingContent {
 	 * replay; user-facing surfaces present it as answer text.
 	 */
 	narration?: boolean;
+	/**
+	 * How long the model spent on this block (ms), from its `thinking_start` to its
+	 * `thinking_end` on the stream ({@link AssistantMessageEventStream} stamps it), so a
+	 * transcript replayed from history still reads the time. Unset for a block cut off
+	 * before it ended, or recorded before it was measured. Never sent to a provider.
+	 */
+	duration?: number;
 }
 
 export interface RedactedThinkingContent {
@@ -1344,6 +1361,8 @@ export interface ProviderInputTransformation {
 export interface UserMessage {
 	role: "user";
 	content: string | (TextContent | ImageContent)[];
+	/** Structured prompt; projected to provider content only at the request boundary. */
+	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
 	parentIrc?: { from: string; body: string };
 	/** True if the message was injected by the system (e.g., auto-continue). */
@@ -1492,6 +1511,12 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
+	 * True when the failure is a usage limit the provider stated for `model` alone
+	 * (a per-model quota pool): credential bookkeeping blocks only that model and
+	 * the credential's other models keep serving. Set from `AIError.markModelScopedLimit`.
+	 */
+	errorModelScoped?: boolean;
+	/**
 	 * True when the agent loop ended the turn with this error itself (for example, after the model
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */
@@ -1543,6 +1568,12 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * Never set together with isError.
 	 */
 	useless?: boolean;
+	/**
+	 * Tool-declared: the call was a poll with nothing to wait for. The loop guard
+	 * counts it like any other call, even when its tool is exempt. Never set
+	 * together with isError.
+	 */
+	noop?: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
@@ -1739,15 +1770,14 @@ export interface CursorExecHandlers {
 	 */
 	mcpApprovalPreflight?: (call: CursorMcpCall) => Promise<boolean>;
 	/**
-	 * How a locally executed MCP call is ordered against the run's other exec
-	 * frames: `"exclusive"` waits for every unfinished earlier frame and holds
-	 * later frames until it finishes, mirroring the agent loop's scheduling of
-	 * the same tool. Resolve it from the tool the call will actually run — the
-	 * frame's name may be an alias the host rewrites onto another tool.
-	 * Without it every MCP call is `"shared"`. Approval probes execute
-	 * nothing, so they are never classified.
+	 * What a locally executed MCP call does, ordering it against the run's
+	 * other exec frames by {@link effectWaitsFor}. Resolve it from the tool the
+	 * call will actually run — the frame's name may be an alias the host
+	 * rewrites onto another tool. `undefined` means the call runs nothing.
+	 * Without it every MCP call is `"exec"`; a throwing handler is `"write"`.
+	 * Approval probes execute nothing, so they are never classified.
 	 */
-	mcpConcurrency?: (call: CursorMcpCall) => "shared" | "exclusive";
+	mcpEffect?: (call: CursorMcpCall) => ToolEffect | undefined;
 	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51). They are a
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not

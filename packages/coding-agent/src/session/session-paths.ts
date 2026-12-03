@@ -136,10 +136,9 @@ interface DefaultSessionDirNames {
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
 	const resolvedCwd = path.resolve(cwd);
 	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
-	const home = os.homedir();
-	const canonicalHome = resolveEquivalentPath(home);
-	const tempRoot = os.tmpdir();
-	const canonicalTempRoot = resolveEquivalentPath(tempRoot);
+	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
+	const canonicalHome = resolveEquivalentPath(os.homedir());
+	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());
 	const homeRelative = path.relative(canonicalHome, canonicalCwd);
 	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
 	const inHome = isRelativeWithin(homeRelative);

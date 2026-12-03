@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { extensionIdForPath, relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { installRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
 import { serveRelayLink } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-relay";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { $ } from "bun";
 import { relayExtensionNotice } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
@@ -146,6 +149,51 @@ describe("omp browser-relay install", () => {
 		const manifest = await Bun.file(dir.join("extension/manifest.json")).json();
 		expect(manifest.version_name).toBe(VERSION);
 		expect(manifest.manifest_version).toBe(3);
+	});
+
+	it.skipIf(process.platform !== "linux")("installs into --profile despite another load", async () => {
+		const home = await fs.realpath(dir.path());
+		const config = path.join(home, "config");
+		const chrome = path.join(config, "google-chrome");
+		const bin = path.join(home, "bin");
+		const executable = path.join(bin, "google-chrome");
+		const extension = path.join(home, "extension");
+		const id = extensionIdForPath(extension);
+		const work = Bun.file(path.join(chrome, "Default", "Preferences"));
+		const personal = Bun.file(path.join(chrome, "Profile 1", "Preferences"));
+		const disabled = { extensions: { settings: { [id]: { location: 4, disable_reasons: [1] } } } };
+		await Bun.write(executable, "#!/bin/sh\nexit 1\n");
+		await fs.chmod(executable, 0o755);
+		await Bun.write(
+			path.join(chrome, "Local State"),
+			JSON.stringify({
+				profile: {
+					last_used: "Profile 1",
+					info_cache: { Default: { name: "Work" }, "Profile 1": { name: "Chris" } },
+				},
+			}),
+		);
+		await Bun.write(work, "{}");
+		await Bun.write(personal, JSON.stringify(disabled));
+
+		const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
+		const result = await $`${process.execPath} ${cli} browser-relay install --profile Default --dir ${extension}`
+			.env({
+				...process.env,
+				HOME: home,
+				PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+				PI_CONFIG_DIR: ".omp",
+				XDG_CONFIG_HOME: config,
+				XDG_DATA_HOME: path.join(home, "data"),
+				XDG_STATE_HOME: path.join(home, "state"),
+				XDG_CACHE_HOME: path.join(home, "cache"),
+			})
+			.quiet();
+		expect((await work.json()).extensions.settings[id]).toMatchObject({ location: 4, path: extension });
+		expect(await personal.json()).toEqual(disabled);
+		expect(result.text()).toContain("Google Chrome (Work; Default) has it loaded");
+		expect(result.text()).not.toContain("Google Chrome (Chris)");
 	});
 
 	it("reports the omp that installed the running script when Chrome restarts onto a newer manifest", async () => {
