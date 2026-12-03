@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { cfgLoopActiveInput } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { createInputContext } from "./helpers/tcodingagen16";
 
 const ORIGINAL = "original loop prompt";
@@ -9,6 +10,8 @@ function createLoopContext(options: {
 	compacting?: boolean;
 	onInput?: boolean;
 	extCommand?: string;
+	/** Captured loop prompt at start; omit for ORIGINAL, pass undefined for an enabled loop with none yet. */
+	prompt?: string;
 }) {
 	const extensionRunner = options.extCommand
 		? { hasHandlers: () => false, getCommand: (name: string) => (name === options.extCommand ? {} : undefined) }
@@ -16,7 +19,7 @@ function createLoopContext(options: {
 	const t = createInputContext({
 		ctx: {
 			loopModeEnabled: true,
-			loopPrompt: ORIGINAL as string | undefined,
+			loopPrompt: ("prompt" in options ? options.prompt : ORIGINAL) as string | undefined,
 			handleBashCommand: vi.fn(),
 			queueCompactionMessage: vi.fn(),
 			onInputCallback: options.onInput ? vi.fn() : undefined,
@@ -40,7 +43,7 @@ function createLoopContext(options: {
 
 describe("loop mode interjections", () => {
 	it("submits prose and expands boundary-delimited emoticons even without a trailing space", async () => {
-		const t = createLoopContext({ onInput: true });
+		const t = createLoopContext({ onInput: true, prompt: undefined });
 		// A paste or restored draft bypasses inline expansion; submit must still expand it.
 		t.editor.setText("report embedded:D and (:D then :-)");
 		t.editor.submit();
@@ -58,7 +61,14 @@ describe("loop mode interjections", () => {
 			ORIGINAL,
 			false,
 		],
-		["adopts an idle submission as the new prompt", { onInput: true }, "new loop body", "ok", "new loop body", false],
+		[
+			"keeps the captured prompt when idle input steers an active loop",
+			{ onInput: true },
+			"one-off correction",
+			"ok",
+			ORIGINAL,
+			false,
+		],
 		[
 			"records an inline /loop prompt while streaming",
 			{ streaming: true },
@@ -92,8 +102,22 @@ describe("loop mode interjections", () => {
 			ORIGINAL,
 			false,
 		],
-		["parks the loop when a direct submission is consumed locally", {}, "/void-cmd", "local", undefined, true],
-		["arms a direct submission after dispatch succeeds", {}, "direct body", "ok", "direct body", false],
+		[
+			"parks the loop when a direct submission is consumed locally",
+			{ prompt: undefined },
+			"/void-cmd",
+			"local",
+			undefined,
+			true,
+		],
+		[
+			"arms a direct submission after dispatch succeeds",
+			{ prompt: undefined },
+			"direct body",
+			"ok",
+			"direct body",
+			false,
+		],
 		[
 			"keeps the prior body when a streamed inline body is rejected",
 			{ streaming: true },
@@ -102,7 +126,14 @@ describe("loop mode interjections", () => {
 			ORIGINAL,
 			false,
 		],
-		["parks the loop when a direct submission is rejected", {}, "direct body", "reject", undefined, true],
+		[
+			"parks the loop when a direct submission is rejected",
+			{ prompt: undefined },
+			"direct body",
+			"reject",
+			undefined,
+			true,
+		],
 	] as const)("%s", async (_name, options, input, outcome, loopPrompt, paused) => {
 		const t = createLoopContext(options);
 		if (outcome === "local") t.session.prompt.mockResolvedValueOnce(false);
@@ -121,5 +152,30 @@ describe("loop mode interjections", () => {
 		else if (body.startsWith("!")) expect(t.ctx.handleBashCommand).toHaveBeenCalledWith("echo hi", false);
 		else if ("onInput" in options) expect(t.ctx.onInputCallback).toHaveBeenCalledTimes(1);
 		else expect(t.session.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("captures the first idle prompt once loop mode has no captured prompt", async () => {
+		const t = createLoopContext({ onInput: true, prompt: undefined });
+		t.editor.onSubmit?.("workpack prompt");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.ctx.loopPrompt).toBe("workpack prompt");
+	});
+
+	it("keeps input one-off while the loop is paused, without resuming it", async () => {
+		const t = createLoopContext({ onInput: true, prompt: undefined });
+		t.ctx.loopModePaused = true;
+		t.editor.onSubmit?.("diagnostic message");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.setLoopPrompt).not.toHaveBeenCalled();
+		expect(t.ctx.loopPrompt).toBeUndefined();
+		expect(t.ctx.onInputCallback).toHaveBeenCalledTimes(1);
+	});
+
+	it("replaces the captured prompt when loop.activeInput is replace", async () => {
+		const t = createLoopContext({ onInput: true });
+		cfgLoopActiveInput.set(t.ctx.settings, "replace");
+		t.editor.onSubmit?.("new loop body");
+		await t.controller.waitForSubmissionDispatches();
+		expect(t.ctx.loopPrompt).toBe("new loop body");
 	});
 });
