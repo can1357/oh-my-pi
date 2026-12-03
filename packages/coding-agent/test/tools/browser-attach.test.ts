@@ -709,7 +709,8 @@ describe("pickElectronTarget", () => {
 			expect(spawned.exitCode).toBeNull();
 			await releaseTabsForOwner(ownerId, { kill: true });
 			await spawned.exited;
-			expect(spawned.exitCode).not.toBeNull();
+			// POSIX reports a signal kill as a null exitCode with a signalCode.
+			expect(spawned.exitCode ?? spawned.signalCode).not.toBeNull();
 		},
 		30_000,
 	);

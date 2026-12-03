@@ -117,6 +117,11 @@ export interface ReleaseBrowserOptions {
 
 const browsers = new Map<string, BrowserHandle>();
 
+/** Whether `subprocess` has ended; a signal-killed process (POSIX SIGTERM/SIGKILL) keeps a null `exitCode`. */
+function hasExited(subprocess: Subprocess): boolean {
+	return subprocess.exitCode !== null || subprocess.signalCode !== null;
+}
+
 /** An application omp spawned whose last tab closed without `kill`: still omp's to reattach to and to terminate. */
 interface ParkedSpawnedApp {
 	subprocess: Subprocess;
@@ -149,7 +154,7 @@ function parkSpawnedApp(key: string, app: ParkedSpawnedApp): void {
 }
 
 async function killSpawnedApp(app: ParkedSpawnedApp): Promise<void> {
-	if (app.subprocess.exitCode !== null) return;
+	if (hasExited(app.subprocess)) return;
 	await gracefulKillTreeOnce(app.subprocess.pid).catch(err => {
 		logger.debug("Failed to kill spawned browser app", { pid: app.subprocess.pid, error: errorMessage(err) });
 	});
@@ -164,7 +169,7 @@ export async function killParkedSpawnedApps(ownerId?: string): Promise<number> {
 	for (const [key, app] of parkedSpawnedApps) {
 		if (ownerId !== undefined && app.ownerId !== ownerId) continue;
 		parkedSpawnedApps.delete(key);
-		if (app.subprocess.exitCode === null) doomed.push(app);
+		if (!hasExited(app.subprocess)) doomed.push(app);
 	}
 	if (parkedSpawnedApps.size === 0) {
 		cancelParkedAppsExitCleanup?.();
@@ -182,7 +187,7 @@ async function adoptParkedSpawnedApp(
 	const parked = parkedSpawnedApps.get(key);
 	if (!parked) return undefined;
 	parkedSpawnedApps.delete(key);
-	if (parked.subprocess.exitCode !== null) return undefined;
+	if (hasExited(parked.subprocess)) return undefined;
 	try {
 		const browser = await connectCdp({ browserURL: parked.cdpUrl });
 		return puppeteerHandle(kind, browser, {
@@ -528,7 +533,7 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 	disconnect(handle, "spawned");
 	// A discovered CDP PID is borrowed, not ours to kill on close or abort.
 	const { subprocess, cdpUrl } = handle;
-	if (!subprocess || subprocess.exitCode !== null) return;
+	if (!subprocess || hasExited(subprocess)) return;
 	if (opts.kill) {
 		await gracefulKillTreeOnce(subprocess.pid);
 		return;
