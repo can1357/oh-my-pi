@@ -411,6 +411,11 @@ export type UsageIteration = {
 	cache_creation_input_tokens?: number | null;
 };
 
+export type OutputTokensDetails = {
+	thinking_tokens?: number | null;
+	reasoning_tokens?: number | null;
+};
+
 export type Usage = {
 	input_tokens?: number | null;
 	output_tokens?: number | null;
@@ -418,6 +423,7 @@ export type Usage = {
 	cache_creation_input_tokens?: number | null;
 	cache_creation?: CacheCreation | null;
 	server_tool_use?: ServerToolUsage | null;
+	output_tokens_details?: OutputTokensDetails | null;
 	iterations?: UsageIteration[] | null;
 };
 

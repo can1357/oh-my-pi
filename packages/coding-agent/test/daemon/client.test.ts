@@ -6,14 +6,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonTokenPath } from "../../src/daemon/paths";
-import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
+import { daemonStartFailurePath, daemonTokenPath } from "../../src/daemon/paths";
+import { DAEMON_TCP_ENV, type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 setDefaultTimeout(60_000);
 
 const SHELL = process.platform === "win32" ? procmgr.resolveWindowsShell() : "/bin/sh";
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+/** Well under the client's 10s start timeout: a backed-off start must not wait it out. */
+const START_REJECT_BOUND_MS = 3_000;
 
 let harness: IsolatedDaemon;
 
@@ -138,6 +140,26 @@ describe("daemon client", () => {
 		} finally {
 			await fs.writeFile(daemonTokenPath(), realToken);
 			keep.close();
+		}
+	});
+
+	it("reports a daemon that cannot listen and backs off instead of respawning it per dial", async () => {
+		// TEST-NET-1 is never a local address: the daemon's bind fails the same way every time.
+		process.env[DAEMON_TCP_ENV] = "192.0.2.1:9";
+		try {
+			await expect(daemonClient()).rejects.toThrow(/omp daemon failed to start at OMP_DAEMON_TCP=192\.0\.2\.1:9/);
+			// Let any daemon still starting from that dial finish failing.
+			await waitFor(() => !daemonLockHeld(), "failed daemon exit", 10_000);
+			const recorded = await fs.readFile(daemonStartFailurePath(), "utf8");
+
+			// Inside the backoff window a caller fails at once with the recorded diagnostic and spawns nothing.
+			const startedAt = Date.now();
+			await expect(daemonClient()).rejects.toThrow(/Next start attempt after/);
+			expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+			expect(daemonLockHeld()).toBe(false);
+			expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
+		} finally {
+			delete process.env[DAEMON_TCP_ENV];
 		}
 	});
 
