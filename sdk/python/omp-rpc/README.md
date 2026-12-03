@@ -198,7 +198,7 @@ host that only needs a few event kinds can have the server drop the rest:
 
 ```python
 with RpcClient() as client:
-    opened = client.open_session("/var/lib/bot/sessions/thread-42")
+    opened = client.open_session(session_dir="/var/lib/bot/sessions/thread-42")
     print(opened.resumed, opened.session_id, opened.session_file)
 
     client.set_event_filter(["message_end", "tool_execution_end"])
@@ -210,7 +210,13 @@ with RpcClient() as client:
 like `--continue` in a terminal with no record of its last session, the copy of
 that session's conversation with the newest turn when it went on in another
 file) or starts a fresh one there (`resumed=False`). Pass `provider=` and `model_id=` to
-use that model instead of the session's saved one; without them, a saved model
+use that model instead of the session's saved one. With `session_id=` (a lowercase
+UUID) it opens the session carrying that id instead, or starts one under it when
+none exists, so the host can key conversations by its own ids; combined with
+`session_dir=`, it looks only in that directory. To bind at launch instead, pass
+`session_id=` (and optionally `session_dir=`) to `RpcClient`: the process starts with
+`--session-id`, which opens or starts that session the same way, and `get_state()`
+reports it. Without `provider=` and `model_id=`, a saved model
 that can no longer be restored fails the call with `RpcCommandError` and the
 previous session stays active. The event filter applies only to
 session events; responses, `prompt_result`, and UI/host frames always arrive,
