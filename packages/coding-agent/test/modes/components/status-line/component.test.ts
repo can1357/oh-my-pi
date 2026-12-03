@@ -65,6 +65,7 @@ function makeSession(
 		compactionSpeculation: undefined,
 		modelRegistry: { isUsingSubscription: () => usingSubscription },
 		subscribe: () => () => {},
+		subscribeRunState: () => () => {},
 	} as unknown as AgentViewSession;
 }
 
