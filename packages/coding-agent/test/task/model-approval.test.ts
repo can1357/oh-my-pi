@@ -488,6 +488,19 @@ describe("per-call model grants", () => {
 		});
 	});
 
+	it("matches allowlist globs in linear time", () => {
+		const long = createMockModel({ id: "a".repeat(40) });
+		const models = [long];
+		const modelRegistry = { getAll: () => models, getAvailable: () => models };
+		const settings = Settings.isolated({
+			modelRoles: { review: `mock/${long.id}` },
+			"task.perCallModelAllow": [`mock/${"*a".repeat(12)}*b`, `mock/${"*a".repeat(12)}*`],
+		});
+		const started = performance.now();
+		expect(approved(long, { settings, agentName: "worker" }, modelRegistry)).toBe(true);
+		expect(performance.now() - started).toBeLessThan(1000);
+	});
+
 	it("never expands a glob-valued allowlisted role, even with an independent literal grant", () => {
 		const settings = Settings.isolated({
 			modelRoles: { review: "mock/target", scope: "mock/*" },

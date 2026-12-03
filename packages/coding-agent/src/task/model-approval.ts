@@ -149,11 +149,38 @@ interface GrantResolution {
 
 /** Allowlist globs match one identity scope; wildcards never cross `@`, even within a model id. */
 function globAdmitsIdentity(pattern: string, identity: string): boolean {
-	const expression = pattern.replace(/[\\^$.*+?()[\]{}|]/g, char =>
-		char === "*" ? "[^@]*" : char === "?" ? "[^@]" : `\\${char}`,
-	);
 	const target = pattern.includes("/") ? identity : identity.slice(identity.indexOf("/") + 1);
-	return new RegExp(`^${expression}$`, "i").test(target);
+	const patternScopes = pattern.toLowerCase().split("@");
+	const targetScopes = target.toLowerCase().split("@");
+	return (
+		patternScopes.length === targetScopes.length &&
+		patternScopes.every((scope, index) => globMatchesScope(scope, targetScopes[index]!))
+	);
+}
+
+/** Greedy wildcard match without backtracking: only the latest `*` is retried, so time stays O(pattern × text). */
+function globMatchesScope(pattern: string, text: string): boolean {
+	let p = 0;
+	let t = 0;
+	let star = -1;
+	let resume = 0;
+	while (t < text.length) {
+		const char = pattern[p];
+		if (char === "*") {
+			star = p++;
+			resume = t;
+		} else if (p < pattern.length && (char === "?" || char === text[t])) {
+			p++;
+			t++;
+		} else if (star >= 0) {
+			p = star + 1;
+			t = ++resume;
+		} else {
+			return false;
+		}
+	}
+	while (pattern[p] === "*") p++;
+	return p === pattern.length;
 }
 
 /** Exact entries stay literal; configured roles and scoped globs only narrow existing grants. */
