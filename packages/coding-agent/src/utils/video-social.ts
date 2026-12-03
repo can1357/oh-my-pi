@@ -37,6 +37,10 @@ export interface SocialVideoDeps {
 const API_TIMEOUT_MS = 30_000;
 /** How often the yt-dlp download directory is measured against the size budget. */
 const YT_DLP_BUDGET_POLL_MS = 250;
+/** yt-dlp names the tracks of a merge `<output name>.f<format id>.<ext>`; the output template's name is `yt-dlp`. */
+const YT_DLP_TRACK_PREFIX = "yt-dlp.f";
+/** yt-dlp's ffmpeg postprocessors write `<output name>.temp.<ext>` beside their input, then replace it. */
+const YT_DLP_POSTPROCESSOR_INFIX = ".temp.";
 /** ffmpeg `-rw_timeout`: microseconds a stalled HLS read may wait before failing. */
 const HLS_STALL_TIMEOUT_US = "30000000";
 const YT_DLP_INSTALL_HINT = "`pipx install yt-dlp`, `brew install yt-dlp` or `winget install yt-dlp`";
@@ -302,7 +306,7 @@ async function downloadRedditVideo(
 	return dest;
 }
 
-/** Let yt-dlp pick and download the post's video; resolves the file it wrote. */
+/** Let yt-dlp pick and download the post's video into its own subdirectory of `dir`; resolves the file it wrote. */
 async function downloadWithYtDlp(
 	binary: string,
 	post: SocialVideoPost,
@@ -311,20 +315,31 @@ async function downloadWithYtDlp(
 	signal: AbortSignal | undefined,
 	deps: SocialVideoDeps,
 ): Promise<string> {
-	// `--max-filesize` trusts `Content-Length` and bounds each track alone, so the directory is measured while
-	// yt-dlp and its ffmpeg write, partial files and the merge output included, and the tree is stopped past the budget.
+	// A fresh directory of its own keeps files an earlier resolver or run left in `dir` out of the budget below.
+	const out = await fs.mkdtemp(path.join(dir, "yt-dlp-"));
+	// `--max-filesize` trusts `Content-Length` and bounds each track alone, so the directory is measured while yt-dlp
+	// and its ffmpeg write, partial files included, and the tree is stopped past the budget. yt-dlp's stages overlap on
+	// disk: a merge's tracks stay until the merged file has replaced them, and its ffmpeg postprocessors (the merger,
+	// fixups) write `yt-dlp.temp.<ext>` next to their input. Each stage is summed apart and the largest must fit, so
+	// the video is measured once, never with the files it is made from.
 	const budget = new AbortController();
 	const watch = setInterval(async () => {
-		const names = await fs.readdir(dir).catch(() => [] as string[]);
-		const sizes = await Promise.all(
-			names.map(name =>
-				fs.stat(path.join(dir, name)).then(
+		const names = await fs.readdir(out).catch(() => [] as string[]);
+		let tracks = 0;
+		let download = 0;
+		let postprocessed = 0;
+		await Promise.all(
+			names.map(async name => {
+				const size = await fs.stat(path.join(out, name)).then(
 					stat => stat.size,
 					() => 0,
-				),
-			),
+				);
+				if (name.includes(YT_DLP_POSTPROCESSOR_INFIX)) postprocessed += size;
+				else if (name.startsWith(YT_DLP_TRACK_PREFIX)) tracks += size;
+				else download += size;
+			}),
 		);
-		if (sizes.reduce((sum, size) => sum + size, 0) > maxBytes) budget.abort();
+		if (Math.max(tracks, download, postprocessed) > maxBytes) budget.abort();
 	}, YT_DLP_BUDGET_POLL_MS);
 	let stdout: string;
 	try {
@@ -346,7 +361,7 @@ async function downloadWithYtDlp(
 				"--print",
 				"after_move:filepath",
 				"-o",
-				path.join(dir, "yt-dlp.%(ext)s"),
+				path.join(out, "yt-dlp.%(ext)s"),
 				"--",
 				post.url,
 			],

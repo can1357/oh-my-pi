@@ -46,6 +46,21 @@ function ytDlp(data: Uint8Array | Error = MP4) {
 	return { calls, runYtDlp, findYtDlp: () => "/usr/bin/yt-dlp" };
 }
 
+/** Holds the yt-dlp budget watcher instead of scheduling it, so a test measures the download at a chosen moment. */
+function heldBudgetWatcher() {
+	let tick: (() => Promise<void>) | undefined;
+	const spy = spyOn(globalThis, "setInterval").mockImplementation(((handler: () => Promise<void>) => {
+		tick = handler;
+		return 0;
+	}) as unknown as typeof setInterval);
+	return { tick: () => tick!(), [Symbol.dispose]: () => spy.mockRestore() };
+}
+
+/** yt-dlp stand-in step: like `runYtDlp`, a stopped tree surfaces as an aborted operation. */
+function failIfStopped(signal: AbortSignal | undefined): void {
+	if (signal?.aborted) throw new Error("Video operation aborted.");
+}
+
 const post = (url: string): SocialVideoPost => {
 	const split = splitVideoUrlQuestionTarget(`${url}${url.includes("?") ? "&" : "?"}q=x`);
 	if (split?.source.kind !== "social") throw new Error(`not a social post: ${url}`);
@@ -343,18 +358,68 @@ describe("resolveSocialVideo", () => {
 	});
 
 	it("stops yt-dlp once its files outgrow the budget, before it finishes", async () => {
+		using watcher = heldBudgetWatcher();
 		const error = await resolveSocialVideo(post("https://vm.tiktok.com/ZMabc123/"), dir, MAX, undefined, {
 			findYtDlp: () => "/usr/bin/yt-dlp",
-			// Two tracks, each under the per-file limit, together over it; the stand-in only ends when stopped.
-			runYtDlp: async (_binary, _args, signal) => {
-				await Bun.write(path.join(dir, "yt-dlp.f1.mp4.part"), new Uint8Array(MAX - 10));
-				await Bun.write(path.join(dir, "yt-dlp.f2.m4a.part"), new Uint8Array(MAX - 10));
-				const { promise, reject } = Promise.withResolvers<string>();
-				signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
-				return promise;
+			// Two tracks, each under the per-file limit, together over it.
+			runYtDlp: async (_binary, args, signal) => {
+				const out = path.dirname(args[args.indexOf("-o") + 1]!);
+				const video = path.join(out, "yt-dlp.f1.mp4.part");
+				await Bun.write(video, new Uint8Array(MAX - 10));
+				await Bun.write(path.join(out, "yt-dlp.f2.m4a.part"), new Uint8Array(MAX - 10));
+				await watcher.tick();
+				failIfStopped(signal);
+				return `${video}\n`;
 			},
 		}).catch((e: unknown) => String(e));
 		expect(error).toContain("video question limit; refusing to download it");
+	});
+
+	it("lets yt-dlp merge tracks that fit the budget while they are still on disk", async () => {
+		using watcher = heldBudgetWatcher();
+		const merged = new Uint8Array(MAX - 100).fill(7);
+		const file = await resolveSocialVideo(post("https://vm.tiktok.com/ZMabc123/"), dir, MAX, undefined, {
+			findYtDlp: () => "/usr/bin/yt-dlp",
+			// Like yt-dlp's FFmpegMerger: the merged file is written beside both tracks, which go only after it is done.
+			runYtDlp: async (_binary, args, signal) => {
+				const out = path.dirname(args[args.indexOf("-o") + 1]!);
+				const video = path.join(out, "yt-dlp.f1.mp4");
+				const audio = path.join(out, "yt-dlp.f2.m4a");
+				await Bun.write(video, new Uint8Array(MAX - 400));
+				await Bun.write(audio, new Uint8Array(300));
+				await Bun.write(path.join(out, "yt-dlp.temp.mp4"), merged);
+				await watcher.tick();
+				failIfStopped(signal);
+				const dest = path.join(out, "yt-dlp.mp4");
+				await fs.rename(path.join(out, "yt-dlp.temp.mp4"), dest);
+				await fs.rm(video);
+				await fs.rm(audio);
+				return `${dest}\n`;
+			},
+		});
+		expect(await Bun.file(file).bytes()).toEqual(merged);
+	});
+
+	it("measures only yt-dlp's own files when a failed Reddit remux left a partial download behind", async () => {
+		using watcher = heldBudgetWatcher();
+		const video = new Uint8Array(MAX - 10).fill(7);
+		const net = routes({ [redditJson]: redditVideo({ hls_url: "https://v.redd.it/abc/HLSPlaylist.m3u8" }) });
+		const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => "/usr/bin/yt-dlp",
+			runFfmpeg: async args => {
+				await Bun.write(args.at(-1)!, new Uint8Array(MAX - 10));
+				throw new Error("ffmpeg failed: Connection timed out");
+			},
+			runYtDlp: async (_binary, args, signal) => {
+				const dest = args[args.indexOf("-o") + 1]!.replace("%(ext)s", "mp4");
+				await Bun.write(dest, video);
+				await watcher.tick();
+				failIfStopped(signal);
+				return `${dest}\n`;
+			},
+		});
+		expect(await Bun.file(file).bytes()).toEqual(video);
 	});
 });
 
