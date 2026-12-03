@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Muse Spark 1.3, Muse Wonder and Muse Ember on OpenRouter drop the oldest images to stay under Google Vertex's 30 MB request limit instead of failing with "The message size (N bytes) exceeds 30.000MB limit"
 - Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - Corrected cache-write pricing, output limits, and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4) ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - ai& models are named by their upstream model name instead of their description; the description shows in model details

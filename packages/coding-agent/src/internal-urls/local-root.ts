@@ -18,11 +18,9 @@ function safeSessionId(options: LocalProtocolOptions): string {
 	return safe && safe !== "." && safe !== ".." ? safe : "session";
 }
 
-function shortLocalRoot(options: LocalProtocolOptions): string {
-	// Derive the short root from the stable session id, never the artifact path,
-	// so `SessionManager.moveTo()` and the resume-after-move flow keep finding
-	// the same `local://` directory the session wrote pre-move.
-	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
+/** Shared private temp directory for sessions without a usable local artifact root. */
+export function localSpillDir(): string {
+	return path.join(os.tmpdir(), "omp-local");
 }
 
 /** Resolve the session-scoped local:// root, shortening long Windows artifact paths before writes hit MAX_PATH. */
@@ -30,11 +28,9 @@ export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS
 	const artifactsDir = options.getArtifactsDir?.();
 	if (artifactsDir) {
 		const candidate = path.resolve(artifactsDir, "local");
-		if (platform === "win32" && candidate.length >= WINDOWS_LOCAL_ROOT_MAX_CHARS) {
-			return shortLocalRoot(options);
-		}
-		return candidate;
+		if (platform !== "win32" || candidate.length < WINDOWS_LOCAL_ROOT_MAX_CHARS) return candidate;
 	}
 
-	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
+	// Key long Windows paths by session ID so spills remain accessible after a session moves.
+	return path.join(localSpillDir(), safeSessionId(options));
 }

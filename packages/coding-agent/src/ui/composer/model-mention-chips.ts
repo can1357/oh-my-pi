@@ -1,5 +1,5 @@
 /**
- * Model-mention chips: a `^provider/id[:level]` mention of a model the session
+ * Model-mention chips: a `^provider/id[:level][:speed]` mention of a model the session
  * can tag shows in the draft as one chip (`⬢ Name`, the symbol preset's model
  * icon) sent as the canonical `^selector`. Prose punctuation right after a
  * mention stays text; a selector whose chip label already stands for another

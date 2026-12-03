@@ -166,7 +166,7 @@ describe("a read beside an earlier writing call", () => {
 			index: 1,
 			total: 2,
 			toolCalls: [],
-			earlierEffectsSettled: neverSettles,
+			earlierSettled: () => neverSettles,
 		};
 
 		const read = new ReadTool(createSession(directory)).execute(

@@ -4,24 +4,57 @@
 
 ### Breaking Changes
 
+- `/slow` now toggles with no arguments and accepts `on` or `off`; `/session info` reports slow mode alongside the fast tier. The old `/slow status` argument is removed.
 - `images.autoResize` is replaced by `images.noAutoResize` (off by default): images are resized unless you turn it on, and an existing `images.autoResize: false` is dropped rather than carried over
+- Browser `select()` (tab, element handle, Tern and cmux) returns the chosen option as `{value, label, index}` (null when none; an array of them for a `multiple` select) instead of an array of values
 
 ### Added
 
+- Bash and eval now report small text edits in sibling worktrees, ovnfs checkouts, and plain folders, not just the starting repository. Commit drafts stay repo-scoped; ignored files, known credentials, private omp state, binary files and files over 4 MiB are not recorded.
+- `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
+- `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
+- Model mentions (`@model` / `^model`) take a speed after the thinking level, in either order: `^opus:fast`, `^gpt-5.5:xhigh:ultrafast`, `^gemini-pro:slow` (flex), or `:std` to run standard even while `/fast` is on; the tagged subagent uses that service tier, and speeds the model cannot use stay plain text
+- Browser `tab.form(selector?)` summarizes a form (or every form plus the controls outside them): fields with resolved labels and current values (passwords masked), radio groups and select options, hidden inputs, form-associated custom elements and submit buttons, without raw HTML
+- Browser `fill`/`type` into a field inside a custom element (a date picker such as `duet-date-picker`) checks that the form's submitted values followed; when they did not, it sets the component's `value` (ISO `yyyy-mm-dd` for a date picker) and, if that does not take either, prints a warning naming the unchanged hidden fields and resolves to it
+- Browser `tab.click(selector, { waitUnobscured: ms })` (also `dblclick`, `frame.click` and element-handle clicks) keeps waiting for an overlay or backdrop covering the target to clear before refusing the click
+- Browser in-page dialog watch: a modal, `[role=dialog]`, `[aria-modal]` or open `<dialog>` the page shows while a call runs prints a notice at once with its text and buttons (one shown between calls prints at the next call); `tab.pageDialogs()` lists the ones shown now and `tab.onDialog(fn)` inside `tab.run` calls back for each new one
+- Browser `browser.chromeDialogs()` lists Chrome's native popups over omp's tabs on macOS (download bubbles, the multiple-downloads prompt, Save As, password and passkey prompts, permission prompts) with their kind, title, text and buttons read through Accessibility, and `browser.answerChromeDialog(id, button)` presses one of their buttons or dismisses them with `"Escape"`
+- Browser `tab.act` picks items of closed hover menus (`javascript:void(0)` links included) and hovers their menu open before acting; an intent naming a parent (`"click 'Hesap' under the Hesap ve Ürün menu"`, `"Kart › Kredi Kartı"`) chooses among that menu's items, so the parent item no longer wins
+- Browser `tab.observe()` gives elements with a duplicated name, or inside a menu, a `path` of the menu items, headings and named regions above them (`Kart › Kredi Kartı`), which `tab.act` accepts as its intent
+- Browser `tab.waitForDownload({ dir, filename })` saves the download in that folder under that name (with the relay Chrome itself names it, so no `report (1).csv`), and downloads report `filename`, `finalUrl`, `mimeType`, `state` (`complete`, `interrupted` or `blocked`) and Chrome's `error`; `tab.downloads()` lists interrupted and blocked downloads too, and a download nobody waits for prints where it was saved
+- Browser `tab.fetchFile(url, { dir, filename })` requests a URL from the page with the user's session and saves the body to disk in chunks, returning the same result as a download
+- Browser `browser.allowDownloads(origin)` lets a site start several downloads in the user's Chrome (relay) without the "download multiple files" prompt; a relay download wait does this for the tab's site on its own, says so once per site, and fails at once with `blocked by the multiple-downloads setting for <origin>` when Chrome's setting still blocks it
+- A link that opens a PDF in a browser tab (Chrome's viewer) is saved as the tab's download, and the call prints where, so the agent need not drive the viewer
+- Composer predictions for saved sessions are recorded in local `history.db`; `omp stats --predictions` reports how many offered alternatives you accepted
 - The `usage` status segment shows `limited 1/2 (10h 42m)` when a provider's retry-after refusal (e.g. a Gemini daily per-user quota) stopped some of its accounts for the active model, refreshing right after the failed turn; `/usage` lists the same accounts as exhausted until their reset
 - SDK `allowRestrictedExtensionTools: true` lets a `restrictToolNames` session (and its restricted subagents) admit tools registered by its bound extensions, including same-name overrides such as a sandboxed `bash`; they start active only when named in `toolNames` ([#20291](https://github.com/can1357/oh-my-pi/issues/20291))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
 - `ovnfs apply`, `ovnfs land`, and `ovnfs pull` run from bash or eval now show net text edits in the transcript and record them for selective commits. A cached edit is omitted if it no longer matches the file when changes are collected; binary files are skipped. Requires an ovnfs daemon that supports `touch.splice`.
+- RPC `switch_session` takes a `sessionId` instead of a `sessionPath`, resolved as `--resume <id>` resolves it
+- RPC `open_session` takes a `sessionId`: it opens the session carrying that id, or starts one under it when none exists
+- `--session-id <uuid>` opens the session with that ID, or starts one under it when none exists, so a launcher can key sessions by its own IDs instead of tracking the ones omp mints; `--fork`/`--no-session` start their session under it, and RPC `new_session` takes a `sessionId` for a new session
 - `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - Local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2): 21 languages including Russian, Kazakh, Uzbek and Tatar, with punctuated output ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
+- Native frontends preview an image a read returned when the pointer rests on its row in a read group (or on a single read's line), as the read gallery does, so pictures still preview when the gallery is folded away
 
 ### Fixed
 
+- The shell's `fd --prune` lists each matching directory and skips only its contents, instead of printing nothing
+- Relay `tab.downloads()` no longer returns `[]`, and `tab.waitForDownload()` no longer hangs, for downloads started in a popup or new tab or held behind Chrome's multiple-downloads prompt: relay downloads now come from Chrome's own download list, attributed to the omp tab that started them (never another tab's), and a wait that times out names what it saw
+- Browser clicks and inputs refused because another element covers the target now say what the cover says, or for a text-less backdrop what the nearest dialog says, even a hidden one; a refused click suggests `waitUnobscured`
+- `print(tab)` in a JavaScript cell shows `<tab name>` instead of listing every helper method of the tab handle (element and frame handles likewise)
+- Browser notices about Chrome popups outside the page arrive while the call is still running and carry the popup's title, text and buttons instead of only its size, and name `computer.window(id)` only when the computer prelude is enabled
+- A browser `tab.run`/`tab.<helper>()` call that never settles (a relay download that never reports, a hung teardown) now fails inside the Eval cell with a catchable error naming the call and its budget (`tab.waitForDownload() on tab "main" got no answer within its 30s budget plus 15s for cleanup…`) instead of holding the cell until it is interrupted
+- Interrupting a JavaScript Eval cell while it waits on a browser call or other host call no longer kills the JS worker: the call fails inside the cell and its globals are kept; the cell result now says it was interrupted, which call was running, and whether JS state was kept or the worker killed (a crashed worker likewise names the call and that state is gone), and a Python cell whose kernel had to be killed on interrupt says so
+- A relay tab that navigates to Chrome's PDF viewer, another extension's page or a browser page stays omp's instead of being released: calls say what the tab went to and where (`it shows Chrome's PDF viewer at …/statement.pdf`, with a `tab.fetchFile(url)` hint for PDFs), and the tab is reattached on its own once it leaves that page, without reopening it; `tab.back()`, `tab.forward()`, `tab.reload()` and `tab.goto(url)` on such a tab move it with Chrome's tab API (no debugger needed) and reattach, so the agent can recover it without the user
+- Relay detach errors name the page the tab went to when that caused it, instead of always blaming another extension's frame
+- `browser.open` reusing a tab by name reports the page's current URL and title, not the ones from when omp first adopted it (after a redirect or a navigation in Chrome)
+- `browser.targets()` lists a Chrome tab once when several relays list it (a profile linked to more than one relay, or the same relay named by `localhost` and `127.0.0.1`)
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
@@ -89,6 +122,9 @@
 
 ### Changed
 
+- `/model` and `/switch` complete their model argument with the same picker as `@m:` (provider, context, price and role chips, the Thinking slider), including thinking-level and speed suffixes (`/switch opus:high:fast`); `@role` arguments still list role aliases
+- Every tool call in a model message now starts at once and waits only for the earlier calls it depends on, instead of `edit`, `write`, `eval`, `todo`, `ask` and `debug` pausing the whole message: edits and writes to different files run in parallel, `eval` runs beside `bash` and `task`, `todo` and `ask` no longer hold up the calls after them, `web_search`, `task` and MCP tools no longer wait behind edits, and `grep`, `glob`, `find`, `ast_grep` and `lsp` now wait for earlier shell commands and edits as `read` does
+- The shell's `find` walks large directory trees up to 1.8× faster
 - The eval `commit` helper's `amend=True` can amend any HEAD commit the draft was made on, including your own, instead of only commits it made in the same session; it refuses when HEAD moved after the draft
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
 - Native frontends head a multi-file edit or read group with its file names (`touch/mod.rs, vfs/mod.rs`, then `N more files` past four) instead of `N files`
