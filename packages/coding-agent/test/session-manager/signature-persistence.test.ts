@@ -4,7 +4,8 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ProviderPayload } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 
 function assistant(content: AssistantMessage["content"], overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -178,6 +179,106 @@ describe("SessionManager signature persistence", () => {
 		expect(entry?.type === "compaction" && entry.preserveData).toEqual(preserveData);
 		await reloaded.close();
 	}, 15_000);
+
+	it("preserves oversized OpenAI compaction state while capping its summary across reload", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		const encrypted = "C".repeat(600_000);
+		const reasoning = { type: "reasoning", encrypted_content: "R".repeat(600_000) };
+		const compactionItem = { type: "compaction", encrypted_content: encrypted };
+		const preserveData = {
+			openaiRemoteCompaction: {
+				provider: "openai",
+				compactionItem,
+				replacementHistory: [reasoning, compactionItem],
+			},
+		};
+		const keptId = session.appendMessage({ role: "user", content: "before", timestamp: 1 });
+		session.appendMessage(assistant([{ type: "text", text: "ack" }]));
+		session.appendCompaction("summary ".repeat(75_000), "Remote compaction", keptId, 100, { preserveData });
+		const onDisk = await fs.readFile(await flushed(session), "utf8");
+		expect(onDisk.split(encrypted).length - 1).toBe(2);
+
+		const reloaded = await reload(session);
+		try {
+			const entry = reloaded.getEntries().find(item => item.type === "compaction");
+			if (entry?.type !== "compaction") throw new Error("Expected compaction");
+			expect(entry.preserveData).toEqual(preserveData);
+			expect(entry.summary).toHaveLength(500_000);
+			expect(entry.summary.endsWith("\n\n[Session persistence truncated large content]")).toBe(true);
+		} finally {
+			await reloaded.close();
+		}
+	}, 15_000);
+
+	it.each(["tool details", "snapcompact frames"] as const)(
+		"caps ordinary encrypted-compaction lookalikes in %s and strips their transient events",
+		async location => {
+			const session = SessionManager.create(tempDir.path(), tempDir.path());
+			session.appendMessage({ role: "user", content: "run the tool", timestamp: 1 });
+			session.appendMessage(
+				assistant([{ type: "toolCall", id: "call-probe", name: "probe", arguments: {} }], {
+					stopReason: "toolUse",
+				}),
+			);
+			const fakeMarker = {
+				type: "compaction",
+				encrypted_content: "x",
+				text: "T".repeat(600_000),
+				jsonlEvents: ["transient"],
+			};
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-probe",
+				toolName: "probe",
+				content: [{ type: "text", text: "result" }],
+				details:
+					location === "tool details"
+						? { nested: fakeMarker }
+						: {
+								preserveData: {
+									[PRESERVE_KEY]: {
+										frames: {
+											type: "compaction",
+											preserveData: { openaiRemoteCompaction: { compactionItem: fakeMarker } },
+										},
+									},
+								},
+							},
+				isError: false,
+				timestamp: 3,
+			});
+
+			const reloaded = await reload(session);
+			try {
+				const keys =
+					location === "tool details"
+						? ["nested"]
+						: [
+								"preserveData",
+								PRESERVE_KEY,
+								"frames",
+								"preserveData",
+								"openaiRemoteCompaction",
+								"compactionItem",
+							];
+				let marker = message(reloaded, "toolResult").details;
+				for (const key of keys) {
+					if (!isRecord(marker)) throw new Error("Expected details object");
+					marker = marker[key];
+				}
+				if (!isRecord(marker) || typeof marker.text !== "string") throw new Error("Expected compaction lookalike");
+				expect(marker.text.length).toBe(500_000);
+				expect(marker).toEqual({
+					type: "compaction",
+					encrypted_content: "x",
+					text: expect.stringMatching(/^T+\n\n\[Session persistence truncated large content\]$/),
+				});
+			} finally {
+				await reloaded.close();
+			}
+		},
+		15_000,
+	);
 
 	// Each replays verbatim: server-tool results as opaque state, Cursor records addressed by the
 	// SHA-256 of their bytes, and Gemini thoughts with their signature.
