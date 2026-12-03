@@ -1801,6 +1801,15 @@ export interface CursorExecHandlers {
 		},
 		frame?: CursorExecFrameContext,
 	) => Promise<CursorMcpResourceContent | null>;
+	/**
+	 * Run Cursor's native `AskQuestion`, translated to local `ask` kwargs, as the local `ask` tool; without it the
+	 * question is rejected. The result's `details.data`, the submitted form data by control name, becomes Cursor's
+	 * answer. The frame's signal aborts when the request is aborted or the Cursor stream ends.
+	 */
+	askQuestion?: (
+		call: { toolCallId: string; args: { html: string } },
+		frame?: CursorExecFrameContext,
+	) => Promise<ToolResultMessage>;
 	/** Mirror Cursor's server-owned todo list into local session state. */
 	todoSync?: CursorTodoSyncHandler;
 	/**

@@ -484,6 +484,9 @@ async function askFieldByField(
 // Tool Class
 // =============================================================================
 
+/** `ask` details plus the submitted control values (option values, not labels), which answer a Cursor `AskQuestion`. */
+type AskDataDetails = AskToolDetails & { data?: HtmlFormData };
+
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
@@ -578,7 +581,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
 		context?: AgentToolContext,
-	): Promise<AgentToolResult<AskToolDetails>> {
+	): Promise<AgentToolResult<AskDataDetails>> {
 		const earlier = earlierCalls(context, signal, everyCall);
 		if (earlier) await earlier;
 		// Headless fallback
@@ -706,8 +709,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
 			if (images) answerImages.push(...images);
 		}
-		const details: AskToolDetails = {
+		const details: AskDataDetails = {
 			answers: formAnswers(form, answered.data),
+			data: answered.data,
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};

@@ -122,7 +122,13 @@ import {
 } from "./cursor/exec-modern";
 import type { ToolEffect } from "../tool-effects";
 import { CursorExecOrder } from "./cursor/exec-order";
-import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
+import {
+	askQuestionRejected,
+	askQuestionSuccess,
+	cursorAskToolArgs,
+	handleInteractionQuery,
+	protoUnknownFields,
+} from "./cursor/interaction-query";
 
 export const CURSOR_API_URL = CURSOR_DEFAULT_BASE_URL;
 export { CURSOR_CLIENT_VERSION };
@@ -773,6 +779,8 @@ function streamCursorWithWireMode(
 		// still be running when the transport fails, and the error path finalizes the synthesized call just like the
 		// success path does.
 		const inFlightDispatches = new Set<Promise<void>>();
+		// Aborted once the transport is aborted, fails or ends, so a handler waiting on the user cannot outlive it.
+		const transportDone = new AbortController();
 		// A dispatch can spawn another (a handler that decodes a nested frame), so re-check rather than awaiting one
 		// snapshot.
 		const drainInFlightDispatches = async (): Promise<void> => {
@@ -1160,7 +1168,8 @@ function streamCursorWithWireMode(
 					requestContextRules,
 					onConversationCheckpoint,
 					options?.externalToolExecutor,
-					options?.signal,
+					// A question waits on the user, so it must also close when the transport ends.
+					serverMessage.message.case === "interactionQuery" ? transportDone.signal : options?.signal,
 				).catch(error => {
 					log("error", "handleServerMessage", { error: String(error) });
 				});
@@ -1270,10 +1279,13 @@ function streamCursorWithWireMode(
 			};
 
 			const abortTransport = () => {
+				transportDone.abort();
 				runTransport?.close();
 				void closeDebugLog().finally(() => settleH2(new AIError.AbortError()));
 			};
 			onTransportAbort = abortTransport;
+			// A signal aborted during setup never fires the listener; a question must still see the abort.
+			if (options?.signal?.aborted) transportDone.abort();
 			options?.signal?.addEventListener("abort", abortTransport, { once: true });
 
 			runTransport.write(frameConnectMessage(requestBytes));
@@ -1400,6 +1412,7 @@ function streamCursorWithWireMode(
 			}
 			await h2Completion.promise;
 			state.execOrder?.close();
+			transportDone.abort();
 			if (conversationId && baseConversationId && conversationId !== baseConversationId) {
 				successfulRotatedConversationIds.add(conversationId);
 				freshRotatedConversationIds.delete(conversationId);
@@ -1471,6 +1484,7 @@ function streamCursorWithWireMode(
 			stream.end();
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
+			transportDone.abort(caughtError);
 			let error = caughtError;
 			const retryFrom = (
 				fields: Pick<
@@ -1832,7 +1846,17 @@ export async function handleServerMessage(
 		);
 	} else if (msgCase === "interactionQuery") {
 		// Cursor asks the client to approve native web search / Exa fetch / etc. before it will continue the turn.
-		handleInteractionQuery(msg.message.value, runTransport);
+		const askQuestion = execHandlers?.askQuestion?.bind(execHandlers);
+		await handleInteractionQuery(
+			msg.message.value,
+			runTransport,
+			askQuestion &&
+				// A question waits on the user, so it counts as local work for the idle watchdog.
+				(query =>
+					stream.trackLocalWork(
+						answerAskQuestion(query, askQuestion, onToolResult, output, stream, state, signal),
+					)),
+		);
 	} else if (msgCase === "conversationCheckpointUpdate") {
 		handleConversationCheckpointUpdate(msg.message.value, output, onConversationCheckpoint);
 	}
@@ -3984,6 +4008,55 @@ async function pairSynthesizedExecResult(
 	isError = true,
 ): Promise<void> {
 	await (onToolResult ?? state.onToolResult)?.(textToolResult(toolCallId, toolName, text, isError));
+}
+
+const QUESTION_CANCELLED = "Question was cancelled";
+
+/**
+ * Runs Cursor's native `AskQuestion` as the host's `ask` tool. Ordered as a write, it waits for every earlier call
+ * like a local `ask`, and the one dialog never holds two questions, nor a question and an MCP `ask`.
+ */
+async function answerAskQuestion(
+	query: proto.AskQuestionInteractionQuery,
+	handler: NonNullable<CursorExecHandlers["askQuestion"]>,
+	onToolResult: CursorToolResultHandler | undefined,
+	output: AssistantMessage,
+	stream: AssistantMessageEventStream,
+	state: BlockState,
+	signal: AbortSignal | undefined,
+): Promise<proto.AskQuestionResult> {
+	const toolCallId = query.toolCallId || crypto.randomUUID();
+	const reached = (await state.execOrder?.enter(toolCallId, "write")) ?? true;
+	// On abort the Agent finalizes without waiting for the handler, so the cancellation is paired inside the abort event.
+	const onAbort = (): void =>
+		void pairSynthesizedExecResult(state, onToolResult, toolCallId, "ask", QUESTION_CANCELLED).catch(() => {});
+	try {
+		if (!reached || signal?.aborted) return askQuestionRejected(QUESTION_CANCELLED);
+		const args = cursorAskToolArgs(query.args);
+		synthesizeCursorExecToolCall(output, stream, state, toolCallId, "ask", args);
+		signal?.addEventListener("abort", onAbort, { once: true });
+		const { execResult } = await resolveExecHandler(
+			{ toolCallId, args },
+			call => handler(call, { signal }),
+			onToolResult,
+			toolResult => {
+				const details = toolResult.details as
+					| { data?: Parameters<typeof askQuestionSuccess>[1]; timedOut?: boolean }
+					| undefined;
+				// A timeout submits whatever the form held; that is not the user's answer.
+				return toolResult.isError || !details?.data || details.timedOut
+					? askQuestionRejected(toolResultToText(toolResult) || "Question was not answered")
+					: askQuestionSuccess(query.args, details.data);
+			},
+			askQuestionRejected,
+			askQuestionRejected,
+			{ toolCallId, toolName: "ask" },
+		);
+		return execResult;
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
+		state.execOrder?.leave(toolCallId);
+	}
 }
 
 /** Exported for tests: drives one Cursor interaction update through the streaming state machine. */

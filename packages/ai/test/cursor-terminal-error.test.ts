@@ -6,6 +6,7 @@ import type { CursorExecHandlers, Model, ToolResultMessage } from "@oh-my-pi/pi-
 import {
 	type AgentServerMessage,
 	AgentServerMessageSchema,
+	AskQuestionInteractionQuerySchema,
 	ConversationStateStructureSchema,
 	CursorError,
 	CustomErrorDetailsSchema,
@@ -13,6 +14,7 @@ import {
 	ExecServerMessageSchema,
 	GetBlobArgsSchema,
 	HeartbeatUpdateSchema,
+	InteractionQuerySchema,
 	type InteractionUpdate,
 	InteractionUpdateSchema,
 	KvServerMessageSchema,
@@ -113,6 +115,19 @@ const todoStart = () =>
 					value: create(UpdateTodosToolCallSchema, { args: create(UpdateTodosArgsSchema, { todos: [] }) }),
 				},
 			}),
+		}),
+	});
+
+/** A native `AskQuestion` the user has not answered yet. */
+const askQuestion = () =>
+	agentFrame({
+		case: "interactionQuery",
+		value: create(InteractionQuerySchema, {
+			id: 7,
+			query: {
+				case: "askQuestionInteractionQuery",
+				value: create(AskQuestionInteractionQuerySchema, { toolCallId: "call-ask" }),
+			},
 		}),
 	});
 
@@ -475,6 +490,29 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 			expect(paired).toEqual(["call-final"]);
 		},
 	);
+
+	it("cancels an open question when the transport fails", async () => {
+		// The failure path drains in-flight handlers first; an uncancelled question would hide the error.
+		let questionSignal: AbortSignal | undefined;
+		const { eventTypes, result } = await run(
+			serve([Buffer.concat([askQuestion(), connectEnd("unavailable", "transport died mid-question")])]),
+			{
+				execHandlers: {
+					async askQuestion(_call, frame) {
+						questionSignal = frame?.signal;
+						const aborted = Promise.withResolvers<void>();
+						frame?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+						await aborted.promise;
+						throw new Error("Ask input was cancelled");
+					},
+				},
+			},
+		);
+
+		expect(questionSignal?.aborted).toBe(true);
+		expect(eventTypes.at(-1)).toBe("error");
+		expect(result.errorMessage).toContain("transport died mid-question");
+	});
 
 	it("does not hold the abort hostage to a hung exec handler", async () => {
 		// Exec handlers have no cancellation contract; once the user aborts, the drain must not wait.

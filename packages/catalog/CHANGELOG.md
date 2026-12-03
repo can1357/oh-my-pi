@@ -7,6 +7,7 @@
 
 ### Added
 
+- Added `freeformText` to the generated Cursor `AskQuestionSuccess_Answer`, carrying typed answers to a native `AskQuestion` ([#18696](https://github.com/can1357/oh-my-pi/pull/18696) by [@morali](https://github.com/morali))
 - Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - Bundled local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2, 21 languages) ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
 

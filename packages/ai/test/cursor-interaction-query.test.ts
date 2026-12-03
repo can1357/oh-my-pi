@@ -1,10 +1,21 @@
 import { describe, expect, it } from "bun:test";
 import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
+import { CursorExecOrder } from "@oh-my-pi/pi-ai/providers/cursor/exec-order";
+import type {
+	AssistantMessage,
+	CursorExecHandlers,
+	CursorToolResultHandler,
+	ToolResultMessage,
+} from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
 	AgentClientMessageSchema,
 	AgentServerMessageSchema,
+	type AskQuestionArgs,
+	AskQuestionArgs_OptionSchema,
+	AskQuestionArgs_QuestionSchema,
+	AskQuestionArgsSchema,
 	AskQuestionInteractionQuerySchema,
 	CreatePlanRequestQuerySchema,
 	ExaFetchRequestQuerySchema,
@@ -18,9 +29,13 @@ import {
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 
 import { assistantMessage } from "./helpers/tai8";
+import { toolResultMessage } from "./helpers/uai2";
 
 type ProtoUnknownField = { no: number; wireType: number; data: Uint8Array };
 type ProtoUnknownBag = { $unknown?: ProtoUnknownField[] };
+
+const cursorOutput = () =>
+	assistantMessage([], { api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5", timestamp: 1 });
 
 function emptyBlockState(): BlockState {
 	return {
@@ -41,7 +56,16 @@ function decodeConnectFrame(frame: Buffer): AgentClientMessage {
 	return fromBinary(AgentClientMessageSchema, frame.subarray(5));
 }
 
-async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
+async function dispatchQuery(
+	query: InteractionQuery,
+	execHandlers?: CursorExecHandlers,
+	run: {
+		onToolResult?: CursorToolResultHandler;
+		output?: AssistantMessage;
+		state?: BlockState;
+		signal?: AbortSignal;
+	} = {},
+): Promise<Buffer[]> {
 	const frames: Buffer[] = [];
 	const h2Request = {
 		write(chunk: Buffer) {
@@ -54,15 +78,19 @@ async function dispatchQuery(query: InteractionQuery): Promise<Buffer[]> {
 	});
 	await handleServerMessage(
 		serverMsg,
-		assistantMessage([], { api: "cursor-agent", provider: "cursor", model: "cursor-composer-2.5", timestamp: 1 }),
+		run.output ?? cursorOutput(),
 		new AssistantMessageEventStream(),
-		emptyBlockState(),
+		run.state ?? emptyBlockState(),
 		new Map(),
 		h2Request,
-		undefined,
-		undefined,
+		execHandlers,
+		run.onToolResult,
 		{ sawTokenDelta: false },
 		[],
+		[],
+		undefined,
+		false,
+		run.signal,
 	);
 	return frames;
 }
@@ -112,6 +140,130 @@ const cases: Array<[InteractionQuery["query"], string, unknown]> = [
 		{ result: { case: "error" } },
 	],
 ];
+const option = (id: string, label: string) => create(AskQuestionArgs_OptionSchema, { id, label });
+
+/** A repeated label, a repeated question id, and a question without options or id. */
+function askQuery(id: number, flags: Partial<AskQuestionArgs> = {}, toolCallId = "tool_ask_1"): InteractionQuery {
+	const questions = [
+		{
+			id: "db",
+			prompt: "Database?",
+			options: [option("sqlite", "SQLite"), option("pg", "Postgres"), option("pg_cloud", "Postgres")],
+		},
+		{
+			id: "db",
+			prompt: "Extras?",
+			allowMultiple: true,
+			options: [option("cache", "Cache"), option("queue", "Queue")],
+		},
+		{ prompt: "Why?" },
+	].map(question => create(AskQuestionArgs_QuestionSchema, question));
+	const value = create(AskQuestionInteractionQuerySchema, {
+		toolCallId,
+		args: create(AskQuestionArgsSchema, { title: "Pick storage", ...flags, questions }),
+	});
+	return create(InteractionQuerySchema, { id, query: { case: "askQuestionInteractionQuery", value } });
+}
+
+const askQueryForm =
+	"<form><p>Pick storage</p>" +
+	'<fieldset><legend>Database?</legend><label><input type="radio" name="cursor_q1" value="sqlite"> SQLite</label><label><input type="radio" name="cursor_q1" value="pg"> Postgres</label><label><input type="radio" name="cursor_q1" value="pg_cloud"> Postgres</label></fieldset>' +
+	'<fieldset><legend>Extras?</legend><label><input type="checkbox" name="cursor_q2" value="cache"> Cache</label><label><input type="checkbox" name="cursor_q2" value="queue"> Queue</label></fieldset>' +
+	'<fieldset><label>Why? <input type="text" name="cursor_q3"></label></fieldset>' +
+	"</form>";
+
+/** The `AskQuestionResult` Cursor receives for query `id`. */
+const askReply = async (id: number, frames: Promise<Buffer[]> | Buffer[], result: unknown) =>
+	expect(decodeConnectFrame((await frames)[0]!).message.value).toMatchObject({
+		id,
+		result: { case: "askQuestionInteractionResponse", value: { result: { result } } },
+	});
+const rejected = (reason: unknown) => ({ case: "rejected", value: { reason } });
+const askResult = (text: string, overrides: Partial<ToolResultMessage> = {}) =>
+	toolResultMessage("tool_ask_1", text, { toolName: "ask", ...overrides });
+
+describe("cursor native AskQuestion bridge", () => {
+	it("answers through the host ask handler with option ids and typed text", async () => {
+		const calls: unknown[] = [];
+		const recorded: ToolResultMessage[] = [];
+		const output = cursorOutput();
+		const data = { cursor_q1: "pg_cloud", cursor_q2: ["cache", "queue", "and a CDN"], cursor_q3: "because" };
+		const askQuestion = async (call: unknown) => (
+			calls.push(call),
+			askResult("User answers: …", { details: { data } })
+		);
+		const frames = await dispatchQuery(
+			askQuery(30),
+			{ askQuestion },
+			{ output, onToolResult: r => void recorded.push(r) },
+		);
+
+		expect(calls).toEqual([{ toolCallId: "tool_ask_1", args: { html: askQueryForm } }]);
+		expect(output.content).toMatchObject([{ type: "toolCall", id: "tool_ask_1", name: "ask" }]);
+		expect(recorded).toMatchObject([{ toolCallId: "tool_ask_1", toolName: "ask", isError: false }]);
+		await askReply(30, frames, {
+			case: "success",
+			value: {
+				answers: [
+					{ questionId: "db", selectedOptionIds: ["pg_cloud"], freeformText: "" },
+					{ questionId: "db", selectedOptionIds: ["cache", "queue"], freeformText: "and a CDN" },
+					{ questionId: "", selectedOptionIds: [], freeformText: "because" },
+				],
+			},
+		});
+	});
+
+	it("shows one question at a time; an abort pairs the open one inside the abort event and skips the queued one", async () => {
+		// The Agent finalizes an aborted turn without waiting for the handler; the resolved `ask` block is paired only
+		// if its result is reserved by then.
+		const state = emptyBlockState();
+		state.execOrder = new CursorExecOrder();
+		const controller = new AbortController();
+		const opened: string[] = [];
+		const recorded: ToolResultMessage[] = [];
+		const handlers: CursorExecHandlers = {
+			askQuestion: async (call, frame) => {
+				opened.push(call.toolCallId);
+				const aborted = Promise.withResolvers<void>();
+				frame?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+				await aborted.promise;
+				return askResult("Ask input was cancelled", { isError: true });
+			},
+		};
+		const run = { state, signal: controller.signal, onToolResult: (r: ToolResultMessage) => void recorded.push(r) };
+		const first = dispatchQuery(askQuery(40), handlers, run);
+		const second = dispatchQuery(askQuery(41, {}, "tool_ask_2"), handlers, run);
+		await Bun.sleep(0);
+		expect(opened).toEqual(["tool_ask_1"]);
+		controller.abort();
+		expect(recorded).toMatchObject([
+			{ toolCallId: "tool_ask_1", isError: true, content: [{ type: "text", text: "Question was cancelled" }] },
+		]);
+		await askReply(40, first, rejected("Ask input was cancelled"));
+		await askReply(41, second, rejected("Question was cancelled"));
+		expect(opened).toEqual(["tool_ask_1"]);
+	});
+
+	const answered = { data: { cursor_q1: "pg" } };
+	it.each<[string, Partial<AskQuestionArgs>, object, CursorToolResultHandler | undefined, unknown]>([
+		// A timeout submits whatever the form held; that is not the user's answer.
+		["a timed-out form", {}, { ...answered, timedOut: true }, undefined, "User answers: …"],
+		// A host replacement without the form data no longer carries the answer.
+		["a result the host replaced", {}, answered, () => askResult("Blocked by policy"), "Blocked by policy"],
+		// Opening the dialog would answer with the form data instead.
+		["an async question", { runAsync: true }, answered, undefined, expect.stringContaining("Async")],
+		[
+			"an async completion",
+			{ asyncOriginalToolCallId: "tool_ask_0" },
+			answered,
+			undefined,
+			expect.stringContaining("Async"),
+		],
+	])("rejects %s", async (_label, flags, details, onToolResult, reason) => {
+		const askQuestion = async () => askResult("User answers: …", { details });
+		await askReply(32, dispatchQuery(askQuery(32, flags), { askQuestion }, { onToolResult }), rejected(reason));
+	});
+});
 
 describe("cursor interaction query handshake", () => {
 	for (const [index, [query, reply, result]] of cases.entries()) {
