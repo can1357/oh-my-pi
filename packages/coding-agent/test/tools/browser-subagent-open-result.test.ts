@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -38,6 +38,16 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser open result, read by the model that opened the tab", () => {
+	// An inherited PI_BROWSER_RELAY overrides browser.relay, so clear it for these opens.
+	const savedRelay = process.env.PI_BROWSER_RELAY;
+	beforeEach(() => {
+		delete process.env.PI_BROWSER_RELAY;
+	});
+	afterEach(() => {
+		if (savedRelay === undefined) delete process.env.PI_BROWSER_RELAY;
+		else process.env.PI_BROWSER_RELAY = savedRelay;
+	});
+
 	it("tells a subagent which browser its open without app used and that the relay was skipped", async () => {
 		const text = await openText({ "browser.relay": true }, 1)(`sub-${crypto.randomUUID()}`);
 		expect(text).toContain("on omp's headless Chromium");
