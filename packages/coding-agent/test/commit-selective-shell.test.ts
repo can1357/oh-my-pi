@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
@@ -10,8 +11,11 @@ import {
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+import { touchFrame } from "./fixtures/touch-wire";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
@@ -118,6 +122,62 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		// The redirection's file is compared once the spawned program is done writing through it.
 		const late = records.filter(entry => entry.path === path.join(root, "late.txt"));
 		expect(await journal.snapshots(late)).toEqual([{ agent: "Main", before: null, after: "late\n" }]);
+	});
+
+	it("attributes subprocess and daemon writes of the same file against one baseline", async () => {
+		const root = await repoWith({ "notes.txt": "first\nmiddle\nlast\n" });
+		const file = path.join(root, "notes.txt");
+		await Bun.write(file, "user\nmiddle\nlast\n");
+		const journal = new ChangeJournal(await tempDir("omp-shell-daemon-journal-"));
+		const daemon = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(request) {
+				const route: unknown = await request.json();
+				if (!isRecord(route) || typeof route.sock !== "string" || typeof route.id !== "string") {
+					return new Response(null, { status: 400 });
+				}
+				const conn = createConnection(route.sock);
+				try {
+					const ack = Promise.withResolvers<Buffer>();
+					conn.once("data", ack.resolve);
+					conn.once("error", ack.reject);
+					conn.once("close", () => ack.reject(new Error("touch channel closed before acknowledging")));
+					conn.write(touchFrame(1, route.id, Buffer.from(file)));
+					expect(await ack.promise).toEqual(Buffer.from([1]));
+					await Bun.write(file, "user\nlocal\ndaemon\n");
+					return new Response(null, { status: 204 });
+				} finally {
+					conn.destroy();
+				}
+			},
+		});
+		try {
+			const code = [
+				'await Bun.write("notes.txt", "user\\nlocal\\nlast\\n");',
+				"const body = JSON.stringify({ sock: process.env.PI_TOUCH_SOCK, id: process.env.PI_TOUCH_ID });",
+				`const reply = await fetch(${JSON.stringify(daemon.url.href)}, { method: "POST", body });`,
+				"if (!reply.ok) process.exit(1);",
+			].join("\n");
+			await runJournaled(
+				`${quotePosixArgv([process.execPath, "-e", code])}\necho end > zz.end`,
+				root,
+				journal,
+				"zz.end",
+			);
+
+			const records = (await journal.read()).filter(entry => entry.path === file);
+			expect(await journal.snapshots(records)).toEqual([
+				{ agent: "Main", before: "user\nmiddle\nlast\n", after: "user\nlocal\ndaemon\n" },
+			]);
+			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+			expect(draft.selection().find(change => change.path === "notes.txt")).toMatchObject({
+				kind: "text",
+				after: { text: "first\nlocal\ndaemon\n" },
+			});
+		} finally {
+			await daemon.stop(true);
+		}
 	});
 
 	it.skipIf(!Bun.which("python3"))(

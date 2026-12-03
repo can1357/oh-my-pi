@@ -90,6 +90,37 @@ describe("eval file changes", () => {
 				);
 			},
 		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: snapshots the same path again in the next cell`,
+			async () => {
+				const root = await fs.realpath(sandbox.dir());
+				await initRepo(root);
+				await commitFiles(root, { "a.txt": "one\n" });
+				const tool = new EvalTool(sandbox.session());
+
+				for (const [before, after] of [
+					["one", "two"],
+					["two", "three"],
+				] as const) {
+					const value = JSON.stringify(`${after}\n`);
+					const result = await tool.execute(`call-${after}`, {
+						language,
+						code:
+							language === "py"
+								? `with open("a.txt", "w") as file: file.write(${value})`
+								: `require("node:fs").writeFileSync("a.txt", ${value})`,
+						timeout: 60,
+					});
+					expect(result.isError).not.toBe(true);
+					const changes = result.details?.changes ?? [];
+					expect(changes.map(change => [change.tool, path.basename(String(change.args?.path))])).toEqual([
+						["edit", "a.txt"],
+					]);
+					expect(changes[0]?.inner).toMatchObject({ diff: `-1|${before}\n+1|${after}` });
+				}
+			},
+		);
 	}
 
 	for (const language of ["js", "py"] as const) {

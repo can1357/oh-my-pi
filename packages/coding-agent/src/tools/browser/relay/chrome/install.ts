@@ -4,8 +4,6 @@
  */
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { unpackedExtensionId } from "../extension-files";
-import type { JsonValue } from "./canonical-json";
 import {
 	type ChromiumBrowser,
 	installedChromiumBrowsers,
@@ -13,25 +11,14 @@ import {
 	startBrowser,
 	stopBrowser,
 } from "../chromium-profiles";
-import { type AuthenticatorMode, registerUnpackedExtension } from "./secure-store";
+import { unpackedExtensionId } from "../extension-files";
+import type { JsonValue } from "./canonical-json";
+import { registerUnpackedExtension } from "./secure-store";
 
-/** Options of {@link installRelayInChrome}. */
-export interface ChromeInstallOptions {
-	/** Canonical extension directory the profile must load. */
-	dir: string;
-	/** Browser name from the installed-browser list; defaults to Google Chrome, else the first installed. */
-	browser?: string;
-	/** Profile directory name such as `Default` or `Profile 1`; defaults to the one Chrome used last. */
-	profile?: string;
-}
-
-/** One profile that now carries the extension. */
-export interface ChromeInstallReport {
-	browser: string;
+/** Browser and profile whose preferences an unattended install can update. */
+export interface ChromeInstallTarget {
+	browser: ChromiumBrowser;
 	profileDir: string;
-	authenticators: AuthenticatorMode;
-	/** Whether the browser was running, and was therefore restarted by the install. */
-	restarted: boolean;
 }
 
 /** Chrome's `creation_flags` for a manual unpacked load: symlinks, file access, modern manifest. */
@@ -100,34 +87,30 @@ async function buildRecord(dir: string): Promise<{ id: string; record: Record<st
 	};
 }
 
-function pickBrowser(browsers: readonly ChromiumBrowser[], wanted: string | undefined): ChromiumBrowser | undefined {
-	const name = wanted?.toLowerCase();
-	return (
-		(name ? browsers.find(browser => browser.name.toLowerCase().includes(name)) : undefined) ??
-		browsers.find(browser => browser.name === "Google Chrome") ??
-		browsers[0]
-	);
+/** Select Google Chrome (or the first installed browser) and resolve its requested or last-used profile. */
+export async function resolveChromeInstallTarget(profile?: string): Promise<ChromeInstallTarget | undefined> {
+	const browsers = await installedChromiumBrowsers();
+	const browser = browsers.find(browser => browser.name === "Google Chrome") ?? browsers[0];
+	if (!browser) return undefined;
+	return { browser, profileDir: path.join(browser.dir, profile ?? (await lastUsedProfile(browser.dir))) };
 }
 
 /**
- * Registers the already-staged extension in one profile of one installed Chromium browser. Chrome overwrites
- * preference files from memory, so a running browser is asked to quit and started again afterwards.
+ * Registers the already-staged extension in the selected profile and reports whether Chrome was restarted.
+ * Chrome overwrites preference files from memory, so a running browser is stopped around the write.
  */
-export async function installRelayInChrome(options: ChromeInstallOptions): Promise<ChromeInstallReport[]> {
-	const browser = pickBrowser(await installedChromiumBrowsers(), options.browser);
-	if (!browser) return [];
-	const profile = options.profile ?? (await lastUsedProfile(browser.dir));
-	const profileDir = path.join(browser.dir, profile);
+export async function installRelayInChrome(
+	dir: string,
+	{ browser, profileDir }: ChromeInstallTarget,
+): Promise<boolean> {
 	if (!(await Bun.file(path.join(profileDir, "Preferences")).exists())) {
 		throw new Error(`Chrome profile not found: ${profileDir}`);
 	}
-	const { id, record } = await buildRecord(options.dir);
+	const { id, record } = await buildRecord(dir);
 	const restarted = await stopBrowser(browser);
 	try {
-		const result = await registerUnpackedExtension(browser, profileDir, id, record);
-		return [
-			{ browser: browser.name, profileDir: result.profileDir, authenticators: result.authenticators, restarted },
-		];
+		await registerUnpackedExtension(browser, profileDir, id, record);
+		return restarted;
 	} finally {
 		if (restarted) await startBrowser(browser);
 	}
