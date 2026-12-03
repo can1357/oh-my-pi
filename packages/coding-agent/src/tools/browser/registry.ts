@@ -119,7 +119,7 @@ const browsers = new Map<string, BrowserHandle>();
 
 /** Whether `subprocess` has ended; a signal-killed process (POSIX SIGTERM/SIGKILL) keeps a null `exitCode`. */
 function hasExited(subprocess: Subprocess): boolean {
-	return subprocess.exitCode !== null || subprocess.signalCode !== null;
+	return subprocess.exitCode !== null || (subprocess.signalCode ?? null) !== null;
 }
 
 /** An application omp spawned whose last tab closed without `kill`: still omp's to reattach to and to terminate. */
