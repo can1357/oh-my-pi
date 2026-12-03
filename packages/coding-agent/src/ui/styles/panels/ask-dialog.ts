@@ -265,7 +265,11 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const term = termOf<{ model: AskDialogModel; look: string }>(node);
 	const look = term.look === undefined ? undefined : looks.get(term.look);
-	if (look) return look(node, cx);
+	// Under three rows there is no room for both borders and a body row, for the plain card and for a registered look alike.
+	const tight = (cx.height ?? Infinity) < PANEL_CHROME_ROWS + 1;
+	if (look && !tight) return look(node, cx);
+	// A look's first row is its box's top edge, carrying its own title: the same one-line title the plain card shows.
+	if (look) return { rows: look(node, cx).rows.slice(0, 1) };
 	const model = term.model;
 	if (!model || cx.width < 6) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
@@ -285,7 +289,7 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	// Under three rows there is no room for both borders and a body row: the card shrinks to its title on one row.
 	// A budget of 0 means the rest of the dock takes every row, so the card draws nothing (`slice(0, 0)`); a budget of 1
 	// is a row that is free, so the title shows. On a one-row terminal the composer takes the only row.
-	if ((cx.height ?? Infinity) < PANEL_CHROME_ROWS + 1) {
+	if (tight) {
 		const titleRow = truncate(theme.fg("accent", title(model)), cx.width, "…");
 		return { rows: terminalRows > 1 ? [titleRow].slice(0, cx.height) : [] };
 	}

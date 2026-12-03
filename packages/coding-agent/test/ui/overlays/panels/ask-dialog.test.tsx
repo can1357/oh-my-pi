@@ -6,7 +6,10 @@ import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
 } from "../../../../src/modes/view-model/overlays/ask-dialog";
+import { parseHtmlForm } from "../../../../src/tools/html-form/parse";
+import { HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../../../src/ui/forms/html-form";
 import { AskDialog, AskDialogModel, type AskDialogOptions } from "../../../../src/ui/overlays/panels/ask-dialog";
+import "../../../../src/ui/styles/panels/ask-dialog";
 import { type Driver, panelSuite } from "./harness";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
@@ -142,6 +145,53 @@ test.each([
 		if (!cut) break;
 	}
 	term.dispose();
+});
+
+const HTML_FORM = `<form><p>Which approach?</p><fieldset><legend>Approach</legend><label><input type="radio" name="approach" value="a" checked> Rewrite</label><label><input type="radio" name="approach" value="b"> Patch</label></fieldset><button type="submit">Send</button></form>`;
+const SWIPE_DECK = `<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one"><p>N+1 queries in /orders</p></card>
+    <card name="stale_badge"><p>Badge count lags after logout</p></card>
+  </booldeck>
+</form>`;
+
+test("an HTML-form ask in a two-row dock keeps the composer on the last row", () => {
+	const model = new HtmlFormModel(parseHtmlForm(HTML_FORM), { onSubmit() {}, onCancel() {} });
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<HtmlFormDialog key="ask" model={model} terminalRows={() => 2} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("a swipe-deck ask in a two-row dock keeps the composer on the last row", () => {
+	const model = new SwipeDeckModel(parseHtmlForm(SWIPE_DECK), { onSubmit() {}, onCancel() {} });
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<SwipeDeckDialog key="ask" model={model} terminalRows={() => 2} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
 });
 
 test("a dialog above other dock rows keeps its title on the screen", () => {
