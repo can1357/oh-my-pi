@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `omp auth-broker refresh [provider]` to force-refresh the stored OAuth credentials of one provider, or all, on demand; it reports each credential and exits non-zero when any refresh fails
+
 ### Fixed
 
 - Tool approvals answered in an ACP client are now saved in the session file like terminal approvals, so `omp stats` and session observers can see them and tell when a session is waiting on the client's permission dialog

@@ -11,6 +11,8 @@
  *   - `migrate --from-local [--include-env] [--include-oauth] [--dry-run]` —
  *     uploads local SQLite + env API keys to the broker, skipping anything
  *     the broker already has.
+ *   - `refresh [provider]` — force-refreshes the stored OAuth credentials of
+ *     one provider (or all) now, whatever their expiry.
  *   - `status` — health-pings the configured remote broker.
  */
 import * as fs from "node:fs/promises";
@@ -26,6 +28,7 @@ import {
 	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
+	REMOTE_REFRESH_SENTINEL,
 	matchesReplacementCredential,
 	type OAuthCredential,
 	SqliteAuthCredentialStore,
@@ -55,7 +58,16 @@ import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-ter
 import { untilShutdownSignal } from "./shutdown-signal";
 import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
-export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
+export type AuthBrokerAction =
+	| "serve"
+	| "token"
+	| "login"
+	| "logout"
+	| "status"
+	| "import"
+	| "migrate"
+	| "list"
+	| "refresh";
 
 export interface AuthBrokerCommandArgs {
 	action: AuthBrokerAction;
@@ -89,6 +101,7 @@ const ACTIONS: readonly AuthBrokerAction[] = [
 	"migrate",
 	"status",
 	"list",
+	"refresh",
 ];
 
 function getTokenFilePath(): string {
@@ -739,6 +752,65 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	}
 }
 
+async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+	const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
+	// Broker storage, not the default local one: the vault also holds managed
+	// MCP OAuth rows, which only this refresher knows how to re-mint.
+	const storage = createBrokerAuthStorage(store);
+	try {
+		await storage.credentials.reload();
+		const targets = store
+			.listAuthCredentials(flags.provider)
+			.filter(entry => entry.credential.type === "oauth" && entry.credential.refresh !== REMOTE_REFRESH_SENTINEL);
+		if (targets.length === 0) {
+			const message = flags.provider
+				? `No refreshable OAuth credentials for ${flags.provider}.`
+				: "No refreshable OAuth credentials to refresh.";
+			if (flags.json) process.stdout.write(`${JSON.stringify({ ok: true, results: [] })}\n`);
+			else process.stdout.write(`${message}\n`);
+			return;
+		}
+		const results = await Promise.all(
+			targets.map(async entry => {
+				try {
+					const refreshed = await storage.oauth.refresh(entry.id);
+					return {
+						ok: true as const,
+						provider: entry.provider,
+						id: entry.id,
+						email: refreshed.credential.type === "oauth" ? (refreshed.credential.email ?? null) : null,
+						expires: refreshed.credential.type === "oauth" ? refreshed.credential.expires : null,
+					};
+				} catch (error) {
+					return {
+						ok: false as const,
+						provider: entry.provider,
+						id: entry.id,
+						error: error instanceof Error ? error.message : String(error),
+					};
+				}
+			}),
+		);
+		if (flags.json) {
+			process.stdout.write(`${JSON.stringify({ ok: results.every(result => result.ok), results })}\n`);
+		} else {
+			for (const result of results) {
+				if (result.ok) {
+					const account = result.email ? ` ${result.email}` : "";
+					process.stdout.write(`Refreshed ${result.provider}${account} (credential #${result.id})\n`);
+				} else {
+					process.stdout.write(
+						`${chalk.red("FAILED")} ${result.provider} (credential #${result.id}): ${result.error}\n`,
+					);
+				}
+			}
+		}
+		if (!results.every(result => result.ok)) process.exitCode = 1;
+	} finally {
+		store.close();
+	}
+}
+
 async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const cfg = await resolveAuthBrokerConfig();
 	if (!cfg) {
@@ -791,6 +863,9 @@ export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<
 			return;
 		case "list":
 			await runList(cmd.flags);
+			return;
+		case "refresh":
+			await runRefresh(cmd.flags);
 			return;
 		default: {
 			// Exhaustive check.

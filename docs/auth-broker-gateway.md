@@ -54,6 +54,7 @@ omp auth-broker logout    [<provider>]
 omp auth-broker list      [--json]
 omp auth-broker import    <file|dir> [--provider=<id>] [--include-disabled] [--dry-run] [--json]
 omp auth-broker migrate   --from-local [--include-oauth] [--include-env] [--dry-run] [--json]
+omp auth-broker refresh   [<provider>] [--json]
 omp auth-broker status    [--json]
 ```
 
@@ -66,6 +67,7 @@ omp auth-broker status    [--json]
 - `list` enumerates the sign-in providers returned by `getOAuthProviders()` (visible built-ins plus `registerOAuthProvider` custom providers), not the stored accounts. `--json` emits an array of `{ id, name }`.
 - `import <file|dir>` imports CLIProxyAPI-style JSON credentials into the local SQLite store. Maps `type` field → omp provider (`claude → anthropic`, `codex → openai-codex`).
 - `migrate --from-local` uploads local SQLite credentials to the configured broker (`POST /v1/credential`). Local API keys are included by default; local OAuth rows are skipped unless `--include-oauth` is set; environment-derived API keys are skipped unless `--include-env` is set. Re-runs are idempotent against the broker snapshot.
+- `refresh [<provider>]` force-refreshes the local store's OAuth credentials now, whatever their expiry: every account of `<provider>`, or of every provider without one. The background refresher only re-mints tokens close to expiry; use this to check that stored refresh tokens still work or to pick up account changes before the next sweep. Rows whose refresh belongs to a remote broker are skipped. Prints one line per credential (`--json`: `{ ok, results }`) and exits non-zero when any refresh fails.
 - `status` health-pings the configured remote broker.
 
 ### Endpoints
