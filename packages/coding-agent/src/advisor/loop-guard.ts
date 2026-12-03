@@ -33,8 +33,10 @@ export class AdvisorLoopGuard {
 	// Switching the guard off also forgets an issued corrective.
 	readonly #guard = new SettingsToolCallLoopGuard(() => {
 		this.#redirectIssued = false;
+		this.#warnedCycle = undefined;
 	});
 	#redirectIssued = false;
+	#warnedCycle: string | undefined;
 
 	constructor(host: AdvisorLoopGuardHost) {
 		this.#host = host;
@@ -44,30 +46,39 @@ export class AdvisorLoopGuard {
 	reset(): void {
 		this.#guard.reset();
 		this.#redirectIssued = false;
+		this.#warnedCycle = undefined;
 	}
 	/** Records one completed advisor turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
 		const detection = this.#guard.recordTurn(this.#host.settings, context);
 		if (!detection) return;
-		if (this.#redirectIssued) {
+		const cycle = detection.kind === "tool_call_cycle";
+		const loopDetails = cycle
+			? { period: detection.period }
+			: { toolName: detection.toolName, count: detection.count };
+		const warned = cycle ? this.#warnedCycle === detection.fingerprints : this.#redirectIssued;
+		if (warned) {
 			logger.warn("advisor ignored tool-call loop redirect; aborting update", {
 				advisor: this.#host.name,
-				toolName: detection.toolName,
-				count: detection.count,
+				...loopDetails,
 			});
-			this.#host.abort(new Error(`Advisor repeated ${detection.toolName} after a loop redirect`));
+			const target = cycle ? "a tool-call cycle" : detection.toolName;
+			this.#host.abort(new Error(`Advisor repeated ${target} after a loop redirect`));
 			this.reset();
 			return;
 		}
 		logger.warn("advisor tool-call loop detected", {
 			advisor: this.#host.name,
-			toolName: detection.toolName,
-			count: detection.count,
+			...loopDetails,
 		});
-		this.#redirectIssued = true;
-		// Re-arm after the first corrective. If it is ignored, the same bound
-		// trips again and hard-stops this update instead of running forever.
-		this.#guard.reset();
+		// Re-arm after the corrective. A cycle corrective preserves the existing streak counters.
+		if (cycle) {
+			this.#warnedCycle = detection.fingerprints;
+			this.#guard.resetCycles();
+		} else {
+			this.#redirectIssued = true;
+			this.#guard.reset();
+		}
 		// A `user` message, not the primary's custom one: the advisor agent runs
 		// the default LLM converter, which keeps only LLM-native roles — a custom
 		// message would be dropped before the request and correct nothing.
