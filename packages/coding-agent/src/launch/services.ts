@@ -220,7 +220,10 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 				.then(result => {
 					// The name now holds a different unit (another session's replacement): it is not ours to keep.
 					if (result.unit.id !== id) {
-						serviceState(session).unownedLeases.delete(key);
+						// Only forget the entry this retake was for: a service this session started under the
+						// same name while the retake was pending is tracked under its own id and stays.
+						const leases = serviceState(session).unownedLeases;
+						if (leases.get(key)?.id === id) leases.delete(key);
 						if (result.lease !== undefined) {
 							void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
 						}
