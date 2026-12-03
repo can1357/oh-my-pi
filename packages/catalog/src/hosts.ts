@@ -278,14 +278,6 @@ export function isBedrockOpenAIUrl(baseUrl: string | undefined): boolean {
 	return isBedrockRouteUrl(baseUrl, "openai");
 }
 
-/** Alibaba DashScope consumer `compatible-mode` endpoint (rejects multimodal arrays for some text-only SKUs). */
-export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
-	const normalized = baseUrl.toLowerCase();
-	return (
-		normalized.includes("dashscope") && normalized.includes("aliyuncs.com") && normalized.includes("/compatible-mode")
-	);
-}
-
 /**
  * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
  * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
