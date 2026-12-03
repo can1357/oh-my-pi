@@ -421,6 +421,7 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
 	"PI_TOUCH_SOCK",
+	"PI_TOUCH_ID",
 	"PI_TOUCH_ROOTS",
 	"PI_TOUCH_SKIP",
 	"PI_TOUCH_SYNC",
@@ -432,8 +433,8 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
-	/** Touch channel of the cell (`PI_TOUCH_SOCK`: Unix-domain socket or Windows named pipe; see `touch-log.ts`). */
-	touchSock?: string;
+	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
+	touchRoute?: { sock: string; id: string };
 	/** Worktree scope of the cell's touch log (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`). */
 	touchScope?: TouchScopeVars | null;
 }
@@ -451,7 +452,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
-	const hasTouch = Boolean(options.touchSock);
+	const route = options.touchRoute;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -462,13 +463,14 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
-		if (options.touchSock) patch.PI_TOUCH_SOCK = options.touchSock;
-		if (hasTouch) Object.assign(patch, touchScopeEnv(options.touchScope, { sync: true }));
+		if (route) {
+			patch.PI_TOUCH_SOCK = route.sock;
+			patch.PI_TOUCH_ID = route.id;
+			Object.assign(patch, touchScopeEnv(options.touchScope, { sync: true }));
+		}
 		return patch;
 	}
-	const scopeVars: Record<string, string | undefined> = hasTouch
-		? touchScopeEnv(options.touchScope, { sync: true })
-		: {};
+	const scopeVars: Record<string, string | undefined> = route ? touchScopeEnv(options.touchScope, { sync: true }) : {};
 	return {
 		PI_SESSION_FILE: options.sessionFile ?? null,
 		PI_ARTIFACTS_DIR: options.artifactsDir ?? null,
@@ -476,7 +478,8 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
-		PI_TOUCH_SOCK: options.touchSock ?? null,
+		PI_TOUCH_SOCK: route?.sock ?? null,
+		PI_TOUCH_ID: route?.id ?? null,
 		PI_TOUCH_ROOTS: scopeVars.PI_TOUCH_ROOTS ?? null,
 		PI_TOUCH_SKIP: scopeVars.PI_TOUCH_SKIP ?? null,
 		PI_TOUCH_SYNC: scopeVars.PI_TOUCH_SYNC ?? null,
