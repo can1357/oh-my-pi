@@ -4648,8 +4648,8 @@ const ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS = new Set([
 	"uuid",
 ]);
 // Not `bash`: strict decoding fixes property order, dropping optional keys declared earlier.
-// `submit_judgment`: judgment answers, one property per question id (chat.ts).
-const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield", "submit_judgment"]);
+// `submit_judgment_answers`: per-question judgment answer tool, one property per question id (chat.ts).
+const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield", "submit_judgment_answers"]);
 const MAX_ANTHROPIC_STRICT_TOOLS = 20;
 const MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS = 24;
 const MAX_ANTHROPIC_STRICT_UNION_PARAMETERS = 16;
