@@ -20,7 +20,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import type { ToolSession } from "../tools";
 import { parseReadUrlTarget } from "../tools/fetch";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
-import { ReadTool, splitImageQuestionTarget } from "../tools/read";
+import { expandFileUrlTarget, ReadTool, splitImageQuestionTarget } from "../tools/read";
 import { splitVideoUrlQuestionTarget } from "../utils/video-question";
 import { renderError } from "../tools/tool-errors";
 import { parseXUrl } from "../web/x";
@@ -101,7 +101,7 @@ export async function runReadCommand(cmd: ReadCommandArgs): Promise<void> {
 		// (issue #11338), and X reads report missing xAI credentials.
 		const urlTarget = parseReadUrlTarget(cmd.path);
 		if (
-			splitImageQuestionTarget(cmd.path).question ||
+			splitImageQuestionTarget(expandFileUrlTarget(cmd.path)).question ||
 			splitVideoUrlQuestionTarget(cmd.path) ||
 			(urlTarget && parseXUrl(urlTarget.path))
 		) {

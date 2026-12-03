@@ -68,6 +68,17 @@ function session(models: Model<Api>[], roles: Record<string, string> = {}): Tool
 	} as ToolSession;
 }
 
+/** A session journal that keeps each model-usage entry it is handed. */
+function usageLedger(entries: unknown[]): ToolSession["sessionManager"] {
+	return {
+		appendModelUsage: (entry: unknown) => {
+			entries.push(entry);
+		},
+		getSessionId: () => "session-1",
+		getLeafId: () => null,
+	} as unknown as ToolSession["sessionManager"];
+}
+
 interface RecordedCall {
 	payload: unknown;
 	options: { reasoning?: unknown };
@@ -438,12 +449,14 @@ describe("askVideoQuestion", () => {
 			throw new Error(`unexpected request ${url}`);
 		};
 		const recorded: number[] = [];
+		const journaled: { stopReason?: string; usage: { input: number } }[] = [];
 		const toolSession: ToolSession = {
 			...session([aiStudio]),
 			costGate: {
 				admit: () => {},
 				record: (cost: number) => recorded.push(cost),
 			} as unknown as ToolSession["costGate"],
+			sessionManager: usageLedger(journaled),
 		};
 		const startedAt = performance.now();
 		await expect(
@@ -460,6 +473,29 @@ describe("askVideoQuestion", () => {
 		// 1M input at $0.75/M plus 100k output at $3.75/M.
 		expect(recorded).toHaveLength(1);
 		expect(recorded[0]).toBeCloseTo(1.125);
+		// Session totals and `omp stats` read the journal, so the billed call is recorded there too.
+		expect(journaled).toMatchObject([{ stopReason: "aborted", usage: { input: 1_000_000 } }]);
 		expect(requests).toContain("POST https://generativelanguage.googleapis.com/v1beta/interactions/int-4/cancel");
+	});
+
+	it("journals the billed usage when polling an agentic question fails", async () => {
+		const fetchImpl: FetchImpl = async (input, init = {}) => {
+			const url = String(input);
+			if (url.endsWith("/interactions") && init.method === "POST") {
+				return Response.json({ id: "int-5", status: "in_progress", usage: { total_input_tokens: 2_000 } });
+			}
+			if (init.method === "GET") return new Response("bad request", { status: 400 });
+			return new Response(null, { status: 200 });
+		};
+		const journaled: { stopReason?: string; usage: { input: number } }[] = [];
+		const toolSession: ToolSession = { ...session([aiStudio]), sessionManager: usageLedger(journaled) };
+		await expect(
+			askVideoQuestion(toolSession, { model: aiStudio, selectedPattern: undefined }, youtube(), "?", undefined, {
+				completeImpl: completion(geminiPayload).fn,
+				fetchImpl,
+				interactionPollMs: 1,
+			}),
+		).rejects.toThrow();
+		expect(journaled).toMatchObject([{ stopReason: "error", usage: { input: 2_000 } }]);
 	});
 });

@@ -11104,6 +11104,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resolvePlanReview: () => false,
 			getPendingPlanReview: () => undefined,
 			openPlanReview: async () => false,
+			resolveToolApproval: () => false,
+			getPendingToolApprovals: () => [],
 			getContextUsage: () => this.getContextUsage(),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
 			cancelAsyncJob: id => this.cancelAsyncJob(id),

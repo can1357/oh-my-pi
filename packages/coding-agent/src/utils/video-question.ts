@@ -621,7 +621,32 @@ async function askAgentic(
 	};
 
 	session.costGate?.admit();
+	const journal = journalCompletion(session.sessionManager, { purpose: "video-question" });
 	const startedAt = Date.now();
+	/** Records billed usage in the cost gate and the session journal, which `omp stats` and session totals read. */
+	const bill = (
+		usage: Usage,
+		stopReason: AssistantMessage["stopReason"],
+		text: string,
+		errorMessage?: string,
+	): void => {
+		session.costGate?.record(usage.cost.total);
+		journal?.(
+			{
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				usage,
+				stopReason,
+				...(errorMessage !== undefined && { errorMessage }),
+				duration: Date.now() - startedAt,
+				timestamp: startedAt,
+				content: text ? [{ type: "text", text }] : [],
+			},
+			question,
+		);
+	};
 	let interaction = await request(`${base}/interactions`, { method: "POST", body: JSON.stringify(body) });
 	const id = interaction.id;
 	if (!id) throw new ToolError("Gemini Interactions API returned no interaction id.");
@@ -640,7 +665,15 @@ async function askAgentic(
 		}
 	} catch (error) {
 		// The background interaction already billed whatever the last poll reported.
-		if (interaction.usage) session.costGate?.record(usageOf(interaction.usage).cost.total);
+		if (interaction.usage) {
+			const aborted = signal?.aborted === true;
+			bill(
+				usageOf(interaction.usage),
+				aborted ? "aborted" : "error",
+				"",
+				aborted ? undefined : error instanceof Error ? error.message : String(error),
+			);
+		}
 		if (signal?.aborted) {
 			await fetchImpl(`${base}/interactions/${id}/cancel`, { method: "POST", headers }).catch(() => undefined);
 			throw signal.reason;
@@ -649,7 +682,6 @@ async function askAgentic(
 	}
 
 	const usage = usageOf(interaction.usage);
-	session.costGate?.record(usage.cost.total);
 	const text = (interaction.steps ?? [])
 		.filter(step => step.type === "model_output")
 		.flatMap(step => step.content ?? [])
@@ -657,20 +689,11 @@ async function askAgentic(
 		.join("")
 		.trim();
 	const failed = interaction.status !== "completed";
-	journalCompletion(session.sessionManager, { purpose: "video-question" })?.(
-		{
-			role: "assistant",
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage,
-			stopReason: failed ? "error" : "stop",
-			...(failed && { errorMessage: interaction.error?.message ?? `status ${interaction.status}` }),
-			duration: Date.now() - startedAt,
-			timestamp: startedAt,
-			content: text ? [{ type: "text", text }] : [],
-		},
-		question,
+	bill(
+		usage,
+		failed ? "error" : "stop",
+		text,
+		failed ? (interaction.error?.message ?? `status ${interaction.status}`) : undefined,
 	);
 	if (failed) {
 		throw new ToolError(

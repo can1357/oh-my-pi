@@ -193,6 +193,15 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(question).toEqual({ text: "question" });
 	});
 
+	it("answers ?q= on a file:// URL instead of returning a preview", async () => {
+		const stub = recordingCompletion("A color test pattern.");
+		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
+			path: `${Bun.pathToFileURL(clipPath).href}:2s-5s?q=What is shown?`,
+		});
+		expect(textOf(result)).toBe("A color test pattern.");
+		expect(stub.calls).toHaveLength(1);
+	});
+
 	it("answers ?q= on a single timestamp as an image question about that frame", async () => {
 		const stub = recordingCompletion("A test pattern frame.");
 		const result = await new ReadTool(makeQuestionSession(testDir), stub.fn).execute("call", {
