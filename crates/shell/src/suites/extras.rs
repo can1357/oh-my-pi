@@ -483,22 +483,31 @@ async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
 }
 
 /// Turning `xtrace` off for a callout keeps `$-` and `$SHELLOPTS` in sync
-/// for shell code the callout runs itself (`env eval`) without rewriting an
+/// for shell code the callout runs itself (`env eval`), also behind a
+/// wrapper callout (`env env eval`, `xargs env eval`), without rewriting an
 /// explicitly exported `SHELLOPTS` handed to a real program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callout_xtrace_reset_syncs_shellopts_without_rewriting_exported_value() {
+	let show = "'printf \"%s\\n\" \"$-\" \"$SHELLOPTS\"'";
 	for prefix in ["set -x", "set -x; export SHELLOPTS"] {
-		let line = format!("{prefix}; env eval 'printf \"%s\\n\" \"$-\" \"$SHELLOPTS\"'");
-		let ran = run(&mut session(), &line).await;
-		assert_eq!(ran.status, 0, "{prefix}: {}", ran.stderr);
-		let lines: Vec<&str> = ran.stdout.lines().collect();
-		assert_eq!(lines.len(), 2, "{prefix}: {:?}", ran.stdout);
-		assert!(!lines[0].contains('x'), "{prefix}: $- still has x: {:?}", lines[0]);
-		assert!(
-			!lines[1].split(':').any(|opt| opt == "xtrace"),
-			"{prefix}: SHELLOPTS still lists xtrace: {:?}",
-			lines[1]
-		);
+		// `xargs` appends its input word, which `:` takes.
+		for command in [
+			format!("env eval {show}"),
+			format!("env env eval {show}"),
+			format!("echo x | xargs env eval {show} ';' :"),
+		] {
+			let line = format!("{prefix}; {command}");
+			let ran = run(&mut session(), &line).await;
+			assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+			let lines: Vec<&str> = ran.stdout.lines().collect();
+			assert_eq!(lines.len(), 2, "{line}: {:?}", ran.stdout);
+			assert!(!lines[0].contains('x'), "{line}: $- still has x: {:?}", lines[0]);
+			assert!(
+				!lines[1].split(':').any(|opt| opt == "xtrace"),
+				"{line}: SHELLOPTS still lists xtrace: {:?}",
+				lines[1]
+			);
+		}
 	}
 
 	let ran = run(&mut session(), "set -x; export SHELLOPTS; env /usr/bin/env").await;

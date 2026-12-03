@@ -2004,24 +2004,32 @@ fn option_lists<E>(mut on: impl FnMut(OptId) -> Result<bool, E>) -> Result<(BStr
 	Ok((set, shopt))
 }
 
-/// Turn `opt` off in `image`. When `sync_shellopts` is true and `opt` was
-/// on in the bash dialect, refresh the cached readonly `SHELLOPTS` in place
-/// while preserving its attributes (including `EXPORT`) so later `export`,
-/// `export -n`, and `set` changes inside the subshell act on the single live
-/// variable.
+/// Turn `opt` off in `image`. When `sync_shellopts` is true, in the bash
+/// dialect, refresh the cached readonly `SHELLOPTS` in place whenever its
+/// value differs from the options, whether or not `opt` was on (a program's
+/// subshell this one forked from turned `opt` off and kept the caller's
+/// value), while preserving its attributes (including `EXPORT`) so later
+/// `export`, `export -n`, and `set` changes inside the subshell act on the
+/// single live variable.
 pub fn clear_image_option(image: &mut Image, dialect: Dialect, opt: OptId, sync_shellopts: bool) {
-	if !opt_value(opt, image.get(Key::Opt(opt))) {
-		return;
+	if opt_value(opt, image.get(Key::Opt(opt))) {
+		image.put(Key::Opt(opt), Record::Opt(false));
 	}
-	image.put(Key::Opt(opt), Record::Opt(false));
 	if !sync_shellopts || dialect != Dialect::Bash {
 		return;
 	}
-	let attrs = image
-		.var(b"SHELLOPTS")
-		.map_or(Attrs::READONLY, |v| v.attrs.with(Attrs::READONLY));
 	let Ok((set, _)) =
 		option_lists::<core::convert::Infallible>(|o| Ok(opt_value(o, image.get(Key::Opt(o)))));
+	let current = image.var(b"SHELLOPTS");
+	// Already right (the usual case: no `set -x`): no write, as
+	// `sync_option_vars` does.
+	let unchanged = current.is_some_and(|v| {
+		v.attrs.contains(Attrs::READONLY) && matches!(&v.value, VarValue::Str(s) if *s == set)
+	});
+	if unchanged {
+		return;
+	}
+	let attrs = current.map_or(Attrs::READONLY, |v| v.attrs.with(Attrs::READONLY));
 	image.set_var(b"SHELLOPTS", Some(Var::scalar(set, attrs)));
 }
 
