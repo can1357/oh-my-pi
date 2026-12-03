@@ -213,6 +213,14 @@ export interface AsyncJob {
 	 */
 	foreground?: boolean;
 	/**
+	 * Wave key shared by the jobs one `task` call started with `wake: "all"`.
+	 * While any job of the same owner and key is still running, the completion
+	 * push of every settled one is held. The last to settle, or to be cancelled
+	 * (a cancelled job delivers nothing, so its run need not finish unwinding),
+	 * releases them all in registration order, so the owner wakes once for the wave.
+	 */
+	deliveryGroup?: string;
+	/**
 	 * Disposal closure for a detached spawn's temporary artifacts directory
 	 * that `runStructuredSubagent()` retained past completion (so a
 	 * delayed `agent://<id>` handle in an `async-result` delivery still
@@ -353,6 +361,8 @@ export interface AsyncJobRegisterOptions {
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
 	widgetInputs?: JobWidgetInputs;
+	/** See {@link AsyncJob.deliveryGroup}. */
+	deliveryGroup?: string;
 }
 
 /**
@@ -646,6 +656,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
@@ -687,7 +698,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.status = "completed";
 					job.resultText = text;
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, text);
+					if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
 				}
 			} catch (error) {
 				job.endTime = Date.now();
@@ -697,9 +708,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (job.status !== "cancelled") {
 					job.status = "failed";
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, errorText);
+					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
 				}
 			}
+			// A cancelled job released its wave when it was cancelled.
+			if (job.deliveryGroup && job.status !== "cancelled") this.#releaseWave(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -812,6 +825,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
+		if (job.deliveryGroup) this.#releaseWave(job);
 		return true;
 	}
 
@@ -917,6 +931,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 			}
 		}
+		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
 		return removed;
 	}
 
@@ -987,6 +1003,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
+			if (job.deliveryGroup) this.#releaseWave(job);
 		}
 	}
 
@@ -1417,6 +1434,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
+		const row = this.#jobs.get(jobId);
+		if (row && this.#waveRowOwed(row)) return;
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1424,6 +1443,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			const current = this.#jobs.get(jobId);
+			if (current && this.#waveRowOwed(current)) {
+				// Owed again since this timer was armed: whoever takes the result arms it anew.
+				this.#evictionTimers.delete(jobId);
+				return;
+			}
 			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId)?.promise;
 			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId, "expired");
@@ -1524,12 +1549,42 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
+	/** Whether a job of `job`'s wave and owner is still running, holding the wave's completion pushes. */
+	#waveOpen(job: AsyncJob): boolean {
+		if (job.deliveryGroup === undefined) return false;
+		for (const member of this.#jobs.values()) {
+			if (member.status !== "running" || member.ownerId !== job.ownerId) continue;
+			if (member.deliveryGroup === job.deliveryGroup) return true;
+		}
+		return false;
+	}
+
+	/** Once no job of `settled`'s wave runs, queue every held push back to back and re-arm eviction. */
+	#releaseWave(settled: AsyncJob): void {
+		if (this.#waveOpen(settled)) return;
+		for (const member of this.#jobs.values()) {
+			if (member.deliveryGroup !== settled.deliveryGroup || member.ownerId !== settled.ownerId) continue;
+			const consumed = this.#consumedJobResults.has(member.id);
+			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
+			if (deliverable && !this.isDeliveryPending(member.id)) {
+				this.#enqueueDelivery(
+					member.id,
+					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
+				);
+			}
+			// A job whose run has not settled (`settled` itself, or one still unwinding a cancel) arms its own eviction.
+			if (member === settled || member.endTime === undefined) continue;
+			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
+		}
+	}
+
 	#enqueueDelivery(jobId: string, text: string): void {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
 			return;
 		}
 		const job = this.#jobs.get(jobId);
+		if (job && this.#waveOpen(job)) return;
 		this.#queueDelivery({
 			jobId,
 			text,
@@ -1621,17 +1676,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#armWaveEviction(delivery.jobId);
 			return delivery.promise;
 		}
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
-				await sink(
+				const receipt = sink(
 					delivery.jobId,
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
+				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
+				this.#armWaveEviction(delivery.jobId);
+				await receipt;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
@@ -1669,9 +1728,33 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#armWaveEviction(delivery.jobId);
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/**
+	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows when the
+	 * first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its open wave,
+	 * then its result until something takes it: its first delivery attempt starts (retention then bounds the
+	 * receipt, as for any job), a snapshot consumes it, or the `wait` watching it ends.
+	 */
+	#waveRowOwed(row: AsyncJob): boolean {
+		if (row.deliveryGroup === undefined) return false;
+		if (this.#waveOpen(row)) return true;
+		if (this.#consumedJobResults.has(row.id)) return false;
+		return (
+			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||
+			this.#watchedJobs.has(row.id)
+		);
+	}
+
+	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. */
+	#armWaveEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (row?.deliveryGroup === undefined || this.#evictionTimers.has(jobId)) return;
+		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 
 	/**

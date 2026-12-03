@@ -30,6 +30,7 @@
 - `/resume` shows the provider and model of each session's last reply when available and lets you search by either ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev)).
 - Native frontends distinguish queued steering messages from messages waiting for the turn to yield with send and clock icons ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix)).
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
+- Batch `task` calls take `wake: "all"` (call-wide or per item) to deliver their background results together in one follow-up once the last finishes ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
