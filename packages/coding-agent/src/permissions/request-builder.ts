@@ -397,6 +397,8 @@ export interface BuildToolRequestOptions {
 	hasUI?: boolean;
 	autoApprove?: boolean;
 	acpBypass?: boolean;
+	acpExplicitYolo?: boolean;
+	basePolicy?: ApprovalPolicy;
 	privateApproval?: boolean;
 	projectArgs?: unknown;
 	projectCommand?: string;
@@ -405,6 +407,7 @@ export interface BuildToolRequestOptions {
 	legacyPolicyName?: string;
 	shell?: string;
 	toolCommands?: readonly string[];
+	extraRestrictionPaths?: readonly string[];
 	kind?: PermissionSubjectRequest["kind"];
 	tierOverride?: ToolTier;
 	toolHintOverride?: ToolApprovalHint;
@@ -431,7 +434,16 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 
 	const { targets, coveringFolder, targetLabel, targetAlwaysLabel, restrictionPaths } =
 		buildToolTargetsAndRestrictions(tool, args, cwd);
-
+	if (options.extraRestrictionPaths && options.extraRestrictionPaths.length > 0) {
+		const seen = new Set(restrictionPaths.map(rp => rp.path));
+		for (const rp of options.extraRestrictionPaths) {
+			if (rp && !seen.has(rp)) {
+				seen.add(rp);
+				restrictionPaths.push({ path: rp, recursive: false });
+			}
+		}
+	}
+	const toolCommands = options.toolCommands ?? (isBash ? tool.approvalToolCommands?.() : undefined);
 	const rawCommand = isBash && isRecord(args) && typeof args.command === "string" ? args.command : undefined;
 	const serviceName =
 		isBash && isRecord(args) && typeof args.name === "string" && args.name.trim().length > 0
@@ -450,7 +462,8 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 		...(rawCommand !== undefined ? { command: rawCommand } : {}),
 		...(options.shell ? { shell: options.shell } : {}),
 		...(serviceName ? { service_name: serviceName } : {}),
-		...(options.toolCommands?.length ? { tool_commands: [...options.toolCommands] } : {}),
+		...(toolCommands?.length ? { tool_commands: [...toolCommands] } : {}),
+		...(options.basePolicy ? { base_policy: options.basePolicy } : {}),
 	};
 
 	return {
@@ -468,6 +481,7 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 		has_ui: options.hasUI ?? false,
 		auto_approve: options.autoApprove ?? false,
 		acp_bypass: options.privateApproval ? false : (options.acpBypass ?? false),
+		...(options.acpExplicitYolo ? { acp_explicit_yolo: true } : {}),
 		...(options.privateApproval ? { private_approval: true } : {}),
 		...(options.projectArgs !== undefined ? { project_args: options.projectArgs } : {}),
 		...(options.projectCommand !== undefined ? { project_command: options.projectCommand } : {}),

@@ -6759,10 +6759,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				autoApprove: this.#autoApprove,
 				aliases: ctx.tool.customWireName ? [ctx.tool.customWireName] : undefined,
 				shell: ctx.tool.name === "bash" ? this.settings.getShellConfig().shell : undefined,
-				toolCommands:
-					ctx.tool.name === "bash"
-						? (ctx.tool as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
-						: undefined,
 			}),
 			{ settings: this.settings, cwd: runner.cwd, pluginDiscovery },
 		);

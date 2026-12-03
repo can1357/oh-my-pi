@@ -2,7 +2,7 @@ import type { AgentToolContext, AgentToolResult, ToolCallContext, ToolTier } fro
 import type { Settings } from "../config/settings";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
-import type { ApprovalBroker } from "./approval";
+import type { ApprovalBroker } from "../permissions";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
 

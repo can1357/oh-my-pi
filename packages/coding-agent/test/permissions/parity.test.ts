@@ -12,8 +12,6 @@ import {
 } from "../../src/permissions";
 import { PermissionService } from "../../src/permissions/service";
 import type { PermissionRequest } from "../../src/permissions/types";
-import { approvalRestrictions, type ResolvedApproval, resolveApproval } from "../../src/tools/approval";
-import { clearApprovalGrants, getApprovalGrants } from "../../src/tools/approval-cache";
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix = "omp-perm-parity-"): string {
@@ -177,7 +175,7 @@ describe("PermissionService bash & tool interceptor parity", () => {
 	});
 });
 
-describe("Differential parity: PermissionService vs legacy resolveApproval", () => {
+describe("PermissionService mode, tier, override, restriction, and cached-grant matrix", () => {
 	function makePathTool(name: string, tier: ToolTier): AgentTool {
 		return {
 			name,
@@ -193,12 +191,7 @@ describe("Differential parity: PermissionService vs legacy resolveApproval", () 
 		};
 	}
 
-	function legacyAction(resolved: ResolvedApproval): "approve" | "prompt" | "deny" {
-		if (resolved.policy === "deny") return "deny";
-		return resolved.policy === "prompt" ? "prompt" : "approve";
-	}
-
-	it("matches resolveApproval across modes, tiers, overrides, restricted folders, and cached grants", async () => {
+	it("enforces expected decisions across modes, tiers, overrides, restricted folders, and cached grants", async () => {
 		const root = makeTempDir();
 		const secretDir = path.join(root, "secrets");
 		const workDir = path.join(root, "work");
@@ -209,6 +202,31 @@ describe("Differential parity: PermissionService vs legacy resolveApproval", () 
 		fs.writeFileSync(normalFile, "ok");
 		fs.writeFileSync(secretFile, "secret");
 
+		const expected: Record<
+			ApprovalMode,
+			Record<string, { normal: "approve" | "prompt" | "deny"; secret: "approve" | "prompt" | "deny" }>
+		> = {
+			"always-ask": {
+				read: { normal: "approve", secret: "prompt" },
+				write: { normal: "prompt", secret: "prompt" },
+				exec_tool: { normal: "deny", secret: "deny" },
+			},
+			"always-ask-cached": {
+				read: { normal: "prompt", secret: "prompt" },
+				write: { normal: "prompt", secret: "prompt" },
+				exec_tool: { normal: "deny", secret: "deny" },
+			},
+			write: {
+				read: { normal: "approve", secret: "prompt" },
+				write: { normal: "approve", secret: "prompt" },
+				exec_tool: { normal: "deny", secret: "deny" },
+			},
+			yolo: {
+				read: { normal: "approve", secret: "prompt" },
+				write: { normal: "approve", secret: "prompt" },
+				exec_tool: { normal: "deny", secret: "deny" },
+			},
+		};
 		const modes: ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
 		const tools = [makePathTool("read", "read"), makePathTool("write", "write"), makePathTool("exec_tool", "exec")];
 		const service = new PermissionService();
@@ -221,37 +239,32 @@ describe("Differential parity: PermissionService vs legacy resolveApproval", () 
 					restrictedFolders: [secretDir],
 				},
 			});
-			const restrictions = approvalRestrictions(settings, root);
-			const grants = getApprovalGrants(root, `s-diff-${mode}`);
-
 			for (const tool of tools) {
-				for (const targetFile of [normalFile, secretFile]) {
-					const args = { path: targetFile };
-					const legacy = resolveApproval(tool, args, mode, { exec_tool: "deny" }, grants, restrictions);
+				for (const [kind, targetFile] of [
+					["normal", normalFile],
+					["secret", secretFile],
+				] as const) {
 					const req = buildToolPermissionRequest({
 						sessionId: `s-diff-${mode}`,
 						tool,
-						args,
+						args: { path: targetFile },
 						cwd: root,
 						hasUI: true,
 					});
 					const rego = await service.evaluate(req, { settings, cwd: root, agentDir: root });
-					expect(rego.action, `mode=${mode} tool=${tool.name} file=${path.basename(targetFile)}`).toBe(
-						legacyAction(legacy),
+					expect(rego.action, `mode=${mode} tool=${tool.name} file=${kind}`).toBe(
+						expected[mode][tool.name]![kind],
 					);
 				}
 			}
 		}
 
-		// Verify cached grant parity in always-ask-cached for both normal and restricted paths
+		// Cached grants approve normal paths in always-ask-cached, while restricted folders still prompt.
 		const cachedSettings = makeSettings(root, {
 			tools: { approvalMode: "always-ask-cached", restrictedFolders: [secretDir] },
 		});
 		const writeTool = makePathTool("write", "write");
 		const sessionId = "s-diff-cached";
-		const grants = getApprovalGrants(root, sessionId);
-		grants.record(approvalGrantKey("write", approvalCacheKeyForPath(normalFile)), "write", "session");
-		grants.record(approvalGrantKey("write", approvalCacheKeyForPath(secretFile)), "write", "session");
 		service.recordGrants(
 			sessionId,
 			[
@@ -269,33 +282,19 @@ describe("Differential parity: PermissionService vs legacy resolveApproval", () 
 			cachedSettings,
 			root,
 		);
-		const restrictions = approvalRestrictions(cachedSettings, root);
-		for (const targetFile of [normalFile, secretFile]) {
-			const args = { path: targetFile };
-			const legacy = resolveApproval(writeTool, args, "always-ask-cached", {}, grants, restrictions);
+		for (const [targetFile, expectedAction] of [
+			[normalFile, "approve"],
+			[secretFile, "prompt"],
+		] as const) {
 			const req = buildToolPermissionRequest({
 				sessionId,
 				tool: writeTool,
-				args,
+				args: { path: targetFile },
 				cwd: root,
 				hasUI: true,
 			});
 			const rego = await service.evaluate(req, { settings: cachedSettings, cwd: root, agentDir: root });
-			expect(rego.action, `cached file=${path.basename(targetFile)}`).toBe(legacyAction(legacy));
+			expect(rego.action, `cached file=${path.basename(targetFile)}`).toBe(expectedAction);
 		}
-	});
-
-	it("keeps anonymous ApprovalGrants session entries out of Rust GrantStore and clears them on clearAllGrants", () => {
-		const root = makeTempDir();
-		const anonA = getApprovalGrants(root);
-		const anonB = getApprovalGrants(root);
-		const key = approvalGrantKey("write", path.join(root, "file.ts"));
-
-		anonA.record(key, "write", "session");
-		expect(anonA.present([key]).has(key)).toBe(true);
-		expect(anonB.present([key]).has(key)).toBe(false);
-
-		clearApprovalGrants(root);
-		expect(anonA.present([key]).has(key)).toBe(false);
 	});
 });

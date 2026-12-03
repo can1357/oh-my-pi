@@ -525,6 +525,7 @@ impl PermissionRuntime {
 			has_ui: request.has_ui,
 			auto_approve: request.auto_approve,
 			acp_bypass: request.acp_bypass,
+			acp_explicit_yolo: request.acp_explicit_yolo,
 			covering_folder: request.covering_folder.as_ref(),
 			target_label: request.target_label.as_deref(),
 			target_always_label: request.target_always_label.as_deref(),
@@ -736,6 +737,7 @@ struct RegoInput<'a> {
 	has_ui: bool,
 	auto_approve: bool,
 	acp_bypass: bool,
+	acp_explicit_yolo: bool,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	covering_folder: Option<&'a CoveringFolder>,
 	#[serde(skip_serializing_if = "Option::is_none")]

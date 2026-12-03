@@ -18,8 +18,7 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
-import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker, permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";

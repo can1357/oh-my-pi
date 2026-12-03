@@ -151,6 +151,7 @@ export type PromptToolSubject = Pick<
 > & {
 	readonly legacyName?: string;
 	readonly approvalDelegatedToPermissions?: boolean;
+	readonly approvalToolCommands?: () => string[];
 };
 
 /** Cache targets a tool reports for this call, blanks dropped. */

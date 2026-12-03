@@ -9,7 +9,7 @@ import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from
 import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/permissions";
 import { rejectionOf } from "./helpers/rejection";
 
 function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSession {

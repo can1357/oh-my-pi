@@ -15,15 +15,17 @@ import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test"
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { DeleteArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
+import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import type {
 	ExtensionApprovalAnswer,
 	ExtensionApprovalPrompt,
@@ -42,8 +44,15 @@ import { presentApproval } from "@oh-my-pi/pi-coding-agent/permissions";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type {
+	ClientBridge,
+	ClientBridgePermissionOutcome,
+	ClientBridgePermissionToolCall,
+} from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-control";
+import { CodingAgentSpeculativeExecutionHost } from "@oh-my-pi/pi-coding-agent/speculation/host";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -829,6 +838,179 @@ deny contains {
 		expect(secondCfg!.isError).toBe(false);
 		expect(cfgAdvisorEnabled.get(session.settings)).toBe(false);
 		expect(cfgPrompts).toEqual(["advisor.enabled"]);
+	}, 30_000);
+
+	it("enforces the same operator Rego policy across ACP ClientBridge, eval preludes, Cursor direct writes, and speculation launches", async () => {
+		const ws = makeWorkspace();
+		fs.writeFileSync(
+			path.join(ws.agentDir, "config.yml"),
+			["tools:", "  approvalMode: yolo", "browser:", "  enabled: true", "  headless: true"].join("\n") + "\n",
+		);
+		fs.writeFileSync(
+			path.join(ws.agentDir, "policies", "multi-surface.rego"),
+			`package omp.permissions
+import rego.v1
+
+deny contains {
+	"rule_id": "op.deny_acp_rm",
+	"reason": "Policy blocks ACP rm command",
+} if {
+	input.channel == "acp"
+	input.subject.kind == "bash"
+	bash_analysis.single.argv[0] == "rm"
+}
+
+prompt contains {
+	"rule_id": "op.prompt_acp_echo",
+	"reason": "Policy requires ACP approval for gated_acp",
+} if {
+	input.channel == "acp"
+	input.subject.kind == "bash"
+	contains(input.subject.command, "gated_acp")
+}
+
+deny contains {
+	"rule_id": "op.deny_browser_prelude",
+	"reason": "Browser prelude blocked by policy",
+} if {
+	input.subject.kind == "prelude"
+	input.subject.name == "browser"
+}
+
+deny contains {
+	"rule_id": "op.deny_cursor_protected",
+	"reason": "Cursor direct delete blocked on protected file",
+} if {
+	input.channel == "cursor"
+	some t in input.targets
+	omp.glob_star("*/protected.txt", t.path)
+}
+`,
+		);
+
+		// ── Surface A: ACP ClientBridge ─────────────────────────────────────────
+		const acpRequests: ClientBridgePermissionToolCall[] = [];
+		let acpOutcome: ClientBridgePermissionOutcome = {
+			outcome: "selected",
+			optionId: "allow_once",
+			kind: "allow_once",
+		};
+		const bridge: ClientBridge = {
+			capabilities: { requestPermission: true },
+			async requestPermission(toolCall) {
+				acpRequests.push(toolCall);
+				return acpOutcome;
+			},
+		};
+		const { session: acpSession } = await openSession({ ws, toolNames: ["bash"] });
+		acpSession.setClientBridge(bridge);
+		await acpSession.setActiveToolsByName(["bash"]);
+
+		// Denied ACP command never invokes bridge.requestPermission.
+		const [acpDeny] = await runToolTurn(acpSession, [{ name: "bash", arguments: { command: "rm -f /tmp/nope" } }]);
+		expect(acpDeny!.isError).toBe(true);
+		expect(resultText(acpDeny!)).toContain("Policy blocks ACP rm command");
+		expect(acpRequests).toHaveLength(0);
+
+		// Prompted ACP command invokes bridge.requestPermission and runs when approved.
+		const [acpAllowed] = await runToolTurn(acpSession, [
+			{ name: "bash", arguments: { command: "echo gated_acp_ok" } },
+		]);
+		expect(acpAllowed!.isError).toBe(false);
+		expect(resultText(acpAllowed!)).toContain("gated_acp_ok");
+		expect(acpRequests).toHaveLength(1);
+
+		// Rejecting at ACP bridge prevents execution.
+		acpOutcome = { outcome: "selected", optionId: "reject_once", kind: "reject_once" };
+		const [acpRejected] = await runToolTurn(acpSession, [
+			{ name: "bash", arguments: { command: "echo gated_acp_blocked" } },
+		]);
+		expect(acpRejected!.isError).toBe(true);
+		expect(acpRequests).toHaveLength(2);
+
+		// ── Surface B: Eval prelude (real eval JS kernel calling browser prelude) ─
+		const { uiContext } = makeUiContext(() => ({ kind: "once" }));
+		const { session: evalSession } = await openSession({ ws, uiContext, toolNames: ["eval"] });
+		const browserPrelude = evalSession.getEvalPreludes().find(p => p.name === "browser");
+		expect(browserPrelude).toBeDefined();
+		let browserInvoked = 0;
+		browserPrelude!.invoke = async () => {
+			browserInvoked++;
+			return { content: [{ type: "text", text: "opened" }], details: {} };
+		};
+		const [evalRes] = await runToolTurn(evalSession, [
+			{
+				name: "eval",
+				arguments: { language: "js", code: 'await browser.open({ name: "t", url: "https://a.test" })' },
+			},
+		]);
+		expect(evalRes!.isError).toBe(true);
+		expect(resultText(evalRes!)).toContain("Browser prelude blocked by policy");
+		expect(browserInvoked).toBe(0);
+
+		// ── Surface C: Cursor direct write (delete frame) ───────────────────────
+		const protectedPath = path.join(ws.cwd, "protected.txt");
+		const deletablePath = path.join(ws.cwd, "deletable.txt");
+		fs.writeFileSync(protectedPath, "keep me");
+		fs.writeFileSync(deletablePath, "remove me");
+		const cursorSettings = await Settings.loadReadOnly({ cwd: ws.cwd, agentDir: ws.agentDir });
+		const cursorBridge = new CursorExecHandlers({
+			cwd: ws.cwd,
+			tools: new Map(),
+			getToolContext: () => ({ settings: cursorSettings }) as AgentToolContext,
+		});
+
+		const refusedDelete = await cursorBridge.delete(create(DeleteArgsSchema, { path: "protected.txt" }));
+		expect(refusedDelete.isError).toBe(true);
+		expect(resultText(refusedDelete)).toContain("Cursor direct delete blocked on protected file");
+		expect(fs.existsSync(protectedPath)).toBe(true);
+
+		const allowedDelete = await cursorBridge.delete(create(DeleteArgsSchema, { path: "deletable.txt" }));
+		expect(allowedDelete.isError).toBe(false);
+		expect(fs.existsSync(deletablePath)).toBe(false);
+
+		// ── Surface D: Speculation host launch gate ─────────────────────────────
+		await permissionService.loadPluginPoliciesWithStatus(ws.cwd);
+		const toolSession = { cwd: ws.cwd, settings: cursorSettings } as unknown as ToolSession;
+		const specHost = new CodingAgentSpeculativeExecutionHost(cursorSettings, toolSession, {
+			hasHandlers: () => false,
+		});
+		const taskToolRef = { name: "task", approval: "exec" as const };
+		const taskToolCall = { type: "toolCall" as const, id: "spec-1", name: "task", arguments: {} };
+
+		// Custom policies present -> speculation vetoes early launch.
+		const vetoed = specHost.authorizeLaunch({ tool: taskToolRef, toolCall: taskToolCall, args: {} });
+		expect(vetoed.allowed).toBe(false);
+		if (!vetoed.allowed) {
+			expect(vetoed.reason).toContain("custom permission policies");
+		}
+
+		// Clean workspace with no custom policies: always-ask vetoes launch, yolo allows launch.
+		const cleanWs = makeWorkspace("omp-perm-e2e-spec-", { createPoliciesDir: false });
+		fs.writeFileSync(path.join(cleanWs.agentDir, "config.yml"), "tools:\n  approvalMode: always-ask\n");
+		const askSettings = await Settings.loadReadOnly({ cwd: cleanWs.cwd, agentDir: cleanWs.agentDir });
+		await permissionService.loadPluginPoliciesWithStatus(cleanWs.cwd);
+		const askHost = new CodingAgentSpeculativeExecutionHost(
+			askSettings,
+			{ cwd: cleanWs.cwd, settings: askSettings } as unknown as ToolSession,
+			{ hasHandlers: () => false },
+		);
+		const askVeto = askHost.authorizeLaunch({ tool: taskToolRef, toolCall: taskToolCall, args: {} });
+		expect(askVeto.allowed).toBe(false);
+		if (!askVeto.allowed) {
+			expect(askVeto.reason).toContain("auto-allow");
+		}
+
+		fs.writeFileSync(path.join(cleanWs.agentDir, "config.yml"), "tools:\n  approvalMode: yolo\n");
+		const cleanSettings = await Settings.loadReadOnly({ cwd: cleanWs.cwd, agentDir: cleanWs.agentDir });
+		const cleanHost = new CodingAgentSpeculativeExecutionHost(
+			cleanSettings,
+			{ cwd: cleanWs.cwd, settings: cleanSettings } as unknown as ToolSession,
+			{ hasHandlers: () => false },
+		);
+		expect(cleanHost.authorizeLaunch({ tool: taskToolRef, toolCall: taskToolCall, args: {} })).toEqual({
+			allowed: true,
+		});
 	}, 30_000);
 
 	it("enforces restricted folders through symlinks, fails closed without UI, and re-gates extension tool_call input rewrites", async () => {

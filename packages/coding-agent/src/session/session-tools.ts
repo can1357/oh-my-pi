@@ -2,7 +2,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
-import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	logger,
+	prompt,
+	stringProperty,
+	structuredCloneJSON,
+	toError,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
@@ -50,20 +58,18 @@ import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" wit
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
 import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
-import type { ApprovalMode } from "../permissions";
 import {
-	approvalRestrictions,
-	denyError,
-	resolveApproval,
-	resolveApprovalFromContext,
-	restrictedFolderReason,
-} from "../tools/approval";
-import { getApprovalGrants } from "../tools/approval-cache";
+	type ApprovalMode,
+	buildToolPermissionRequest,
+	createAiPermissionJudge,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	permissionService,
+} from "../permissions";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
-import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -79,7 +85,6 @@ import {
 	extractPermissionLocations,
 	getPermissionIntent,
 	PERMISSION_OPTIONS,
-	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
@@ -101,9 +106,6 @@ import {
 import { cfgStartupQuiet } from "../modes/settings";
 import {
 	cfgSecurityEnabled,
-	cfgToolInterceptorEnabled,
-	cfgToolInterceptorRules,
-	cfgToolsApproval,
 	cfgToolsApprovalMode,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
@@ -645,6 +647,7 @@ export class SessionTools {
 	 */
 	#promptSurface: PromptSurface;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
+	#acpClearAllGeneration = permissionService.clearAllGeneration;
 
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
 		this.#host = host;
@@ -1389,27 +1392,22 @@ export class SessionTools {
 	}
 
 	/**
-	 * Wrap a tool with a permission-gate proxy when an ACP client is connected.
-	 * Only wraps tools whose name is in PERMISSION_REQUIRED_TOOLS and only when
-	 * the bridge exposes `requestPermission`. No-ops for all other cases.
+	 * Wrap a tool with a permission-gate proxy when an ACP client is connected and
+	 * the bridge exposes `requestPermission`. No-ops otherwise.
 	 *
-	 * Bash follows its own approval resolution, including pattern allows, denials,
-	 * and critical overrides. The schema's implicit yolo default retains ACP's
-	 * client permission gate for unmatched bash commands; explicitly selecting
-	 * yolo opts out. Other tools keep their existing ACP gate behavior.
+	 * Every wrapped tool evaluates through `permissionService` on the `"acp"`
+	 * channel so dynamic policies, denials, nudges, and tightened prompts apply
+	 * uniformly; built-in mode-default prompts gate `PERMISSION_REQUIRED_TOOLS`
+	 * (retaining ACP's client gate under the schema's implicit `yolo` default
+	 * unless `yolo` was explicitly configured by the operator).
 	 */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		const bridge = this.#host.clientBridge();
 		// Match the capability+method gating pattern used by read/write/bash.
+		// Always install the proxy when the ACP bridge supports permissions so dynamic
+		// ACP-channel policies installed after wrap time (on any tool, even under yolo)
+		// are evaluated at execution time rather than permanently bypassed.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
-		if (PERMISSION_REQUIRED_TOOLS[tool.name] !== true) return tool;
-		// Default-config ACP sessions still ask for executable calls even though
-		// the schema defaults to yolo; explicit yolo is an intentional opt-in.
-		if (tool.name !== "bash" && this.#isExplicitAutoApproveMode()) {
-			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.#host.settings);
-			const toolPolicy = userPolicies[tool.name];
-			if (!toolPolicy || toolPolicy === "allow") return tool;
-		}
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return target[prop as keyof T];
@@ -1420,270 +1418,444 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
-					// A restricted call is approved per call: a remembered ACP answer never covers it.
-					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
-					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-					const { approvalMode, userPolicies } = resolveApprovalFromContext({
-						autoApprove: this.#autoApprove,
-						settings: this.#host.settings,
-					});
-					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
-					const acpResolved = resolveApproval(
-						target,
-						isRecord(args) ? { ...args } : args,
-						mode,
-						userPolicies,
-						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
-						restrictions,
-						ctx,
-					);
-					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
-					if (target.name === "bash") {
-						if (acpResolved.policy === "allow") {
-							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
+					const cwd = this.#host.sessionManager.getCwd();
+					const sessionId = this.#host.sessionManager.getSessionId();
+					const effectiveSettings = ctx?.settings ?? this.#host.settings;
+					const acpExplicitYolo = this.#isExplicitYoloMode(effectiveSettings);
+					const toolAliases = target.customWireName ? [target.customWireName] : undefined;
+					const secrets = ctx?.toolSecrets;
+					const sanitizeText = typeof secrets?.sanitizeText === "function" ? secrets.sanitizeText : undefined;
+					const sanitizeProxyError = (error: unknown): unknown => {
+						if (!sanitizeText) return error;
+						const original = toError(error);
+						const message = sanitizeText(original.message);
+						const name = sanitizeText(original.name);
+						const stack = original.stack === undefined ? undefined : sanitizeText(original.stack);
+						if (
+							message === original.message &&
+							name === original.name &&
+							stack === original.stack &&
+							original.cause === undefined
+						) {
+							return error;
 						}
-						// A prompt forced by a critical command or an explicit pattern
-						// remains per-call, even after the client selects Always allow.
-						cacheable = !acpResolved.override;
-					}
-					const permissionIntent = getPermissionIntent(target.name, args);
-					if (!permissionIntent) {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
-					}
-					// Preserve the exact arguments authorized by a selected or
-					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
-					const command =
-						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
-							? stringProperty(args, "command")
-							: undefined;
-					const commandContent = command
-						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
-						: undefined;
-					// Short-circuit on persisted decisions.
-					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
-					if (persisted === "reject_always") {
-						throw new ToolError(`Tool call rejected by user (preference)`);
-					}
-					if (signal?.aborted) {
-						throw new ToolAbortError("Permission request cancelled");
-					}
-					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
-						const aliases = [acpResolved.policyKey, target.customWireName].filter(
-							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
+						const safe = new Error(message);
+						safe.name = name;
+						safe.stack = stack;
+						return safe;
+					};
+					const syncAcpClearAll = (): void => {
+						if (this.#acpClearAllGeneration !== permissionService.clearAllGeneration) {
+							this.#acpPermissionDecisions.clear();
+							this.#acpClearAllGeneration = permissionService.clearAllGeneration;
+						}
+					};
+					const runGate = async (): Promise<AgentToolContext | undefined> => {
+						const privateParams =
+							typeof secrets?.prepareArguments === "function" && isRecord(args)
+								? secrets.prepareArguments(args, target.name)
+								: args;
+						const observableArgs =
+							typeof secrets?.sanitizeArguments === "function" && isRecord(args)
+								? secrets.sanitizeArguments(args, target.name)
+								: args;
+						const privateApproval = privateParams !== args || observableArgs !== args;
+						const projectCommand =
+							privateApproval && target.name === "bash"
+								? isRecord(observableArgs) && typeof observableArgs.command === "string"
+									? observableArgs.command
+									: ""
+								: undefined;
+						syncAcpClearAll();
+						const toolPermissionIntent =
+							PERMISSION_REQUIRED_TOOLS[target.name] === true
+								? getPermissionIntent(target.name, observableArgs)
+								: undefined;
+						const cachedToolWideDecision =
+							!privateApproval && toolPermissionIntent
+								? this.#acpPermissionDecisions.get(toolPermissionIntent.cacheKey)
+								: undefined;
+						const req = buildToolPermissionRequest({
+							sessionId,
+							channel: "acp",
+							tool: target,
+							args: isRecord(privateParams) ? { ...privateParams } : privateParams,
+							cwd,
+							availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
+							hasUI: true,
+							autoApprove: this.#autoApprove === true,
+							acpExplicitYolo,
+							privateApproval,
+							...(privateApproval ? { projectArgs: observableArgs } : {}),
+							...(projectCommand !== undefined ? { projectCommand } : {}),
+							...(cachedToolWideDecision === "allow_always" ? { basePolicy: "allow" as const } : {}),
+							context: ctx,
+							aliases: toolAliases,
+							shell: target.name === "bash" ? effectiveSettings.getShellConfig().shell : undefined,
+						});
+						const judge = createAiPermissionJudge(
+							() => this.#host.extensionRunner()?.getJudge("tool-interceptor", effectiveSettings),
+							target.name,
+							observableArgs,
+							{
+								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(effectiveSettings),
+								warnScope: effectiveSettings,
+								sanitizeText,
+							},
 						);
-						const interception = await untilAborted(signal, () =>
-							checkToolInterception(target.name, args, {
-								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
-								toolAliases: aliases,
-								policy: persisted === "allow_always" ? "allow" : "prompt",
-								rules: cfgToolInterceptorRules.get(this.#host.settings),
-								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
-								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
-								warnScope: this.#host.settings,
-								signal,
-							}),
-						);
-						if (interception.block) {
-							throw denyError(
-								{
-									policy: "deny",
-									tier: acpResolved.tier,
-									override: true,
-									source: "tool",
-									reason: formatInterceptionDenyReason(interception),
-									...(acpResolved.policyKey ? { policyKey: acpResolved.policyKey } : {}),
-								},
-								target.name,
-							);
+						if (signal?.aborted) {
+							throw new ToolAbortError("Permission request cancelled");
 						}
-					}
-					if (persisted === "allow_always") {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
-					}
-					type PermissionRaceResult =
-						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
-						| { kind: "aborted" }
-						| { kind: "steered" };
-					const { promise: abortPromise, resolve: resolveAbort } = Promise.withResolvers<PermissionRaceResult>();
-					const onAbort = () => resolveAbort({ kind: "aborted" });
-					signal?.addEventListener("abort", onAbort, { once: true });
-					// The tool call's loop-owned steer signal: aborted when a
-					// queued steer is detected while this batch runs, gated on
-					// `interruptMode` ("wait" spares side-effecting work — the
-					// dialog then simply waits, and the message injects at the
-					// next boundary). Racing it instead of a session-level third
-					// signal keeps the gate on the loop's own policy. Direct
-					// executors without a loop context (e.g. the Cursor bridge)
-					// fall back to the session's steering-arrival signal.
-					const steeringSignal = ctx?.toolCall?.steeringSignal ?? this.#host.steeringArrivalSignal();
-					// Park marker: only arrivals fired after this snapshot
-					// belong to this dialog's supersede window — a steer
-					// that fired before the dialog opened must keep its
-					// natural queue position, not ride this promotion.
-					const arrivalParkSeq = this.#host.steeringArrivalSeq();
-					// The message that supersedes this dialog delivers at the
-					// next batch boundary ahead of older queued steers, so the
-					// agent reads the question that stopped the call first —
-					// the same "denying steer first" semantics as the TUI
-					// approval dialog (agent.prioritizeSteering, #15642).
-					// Promote exactly the group whose admission fired the
-					// session arrival signal — never whatever else appeared on
-					// the queue in the same window: an agent-authored steer
-					// enqueued after the dialog opened does not fire it, and
-					// promoting it along would deliver it first under the
-					// one-at-a-time boundary, making the user's superseding
-					// message wait another boundary. Identity-based promotion:
-					// text matching could hit an older equal-looking steer.
-					const { promise: steerPromise, resolve: resolveSteer } = Promise.withResolvers<PermissionRaceResult>();
-					// Only user steering may supersede the dialog. The
-					// loop-owned signal aborts — once per run — for ANY queued
-					// steering source (agent-authored asides, IRC interrupts
-					// included), none of which the user asked to preempt
-					// their own dialog, so re-check the arrival channel at
-					// the loop abort and only then classify the dialog as
-					// superseded. The loop's own interruptMode policy is
-					// untouched: a queued non-user steer still injects at
-					// the next batch boundary once the call this dialog
-					// guards finishes normally.
-					const userSteering = new AbortController();
-					let superseded = false;
-					const finishSteer = (arrived: readonly AgentMessage[]): void => {
-						const queued = new Set(this.#host.agent.peekSteeringQueue());
-						const promotable = arrived.filter(message => queued.has(message));
-						if (promotable.length > 0) {
-							this.#host.agent.prioritizeSteering(promotable);
-						}
-						userSteering.abort();
-						resolveSteer({ kind: "steered" });
-						superseded = true;
-					};
-					const onLoopSteer = () => {
-						if (superseded) return;
-						const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-						// Empty window: agent-authored or IRC steering. Keep
-						// waiting — the arrival listener below still catches a
-						// user steer admitted later.
-						if (arrived.length === 0) {
-							return;
-						}
-						finishSteer(arrived);
-					};
-					// The arrival channel re-arms on every user-steering
-					// admission, so it also covers the case where an
-					// agent-authored steer already spent the loop's single
-					// soft abort: the loop signal being aborted is the proof
-					// the interruptMode policy allowed an interrupt this
-					// batch, so a user steer admitted afterwards still
-					// supersedes. In "wait" mode the loop signal never
-					// aborts and this listener stays inert, preserving the
-					// policy.
-					const arrivalSignal = this.#host.steeringArrivalSignal();
-					const onArrival = () => {
-						if (superseded) return;
-						if (!steeringSignal.aborted) return;
-						const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-						if (arrived.length === 0) return;
-						finishSteer(arrived);
-					};
-					if (steeringSignal.aborted) {
-						onLoopSteer();
-					} else {
-						steeringSignal.addEventListener("abort", onLoopSteer);
-					}
-					if (arrivalSignal.aborted) {
-						onArrival();
-					} else {
-						arrivalSignal.addEventListener("abort", onArrival);
-					}
-					const settleApproval = await this.#announceAcpApproval(
-						toolCallId,
-						target.name,
-						mode,
-						acpResolved.reason,
-						permissionIntent.title,
-						ctx,
-					);
-					try {
-						let raced: PermissionRaceResult;
+						let acpDecision;
 						try {
-							raced = await this.#host.waitForUser(() => {
-								const permissionPromise = bridge.requestPermission!(
-									{
-										toolCallId,
-										toolName: target.name,
-										title: permissionIntent.title,
-										...(target.name === "bash" ? { kind: "execute" } : {}),
-										status: "pending",
-										rawInput: args,
-										...(commandContent ? { content: commandContent } : {}),
-										locations: extractPermissionLocations(
-											args,
-											this.#host.sessionManager.getCwd(),
-											permissionIntent.paths,
-										),
-									},
-									PERMISSION_OPTIONS,
+							acpDecision = await untilAborted(signal, () =>
+								permissionService.evaluate(req, {
+									settings: effectiveSettings,
+									cwd,
+									judge,
 									signal,
-									// The bridge cancels its pending wire dialog when the
-									// steer wins; the gate's own race above classifies the
-									// outcome either way. The derived signal keeps the wire
-									// cancel on user steering only — an agent-authored or
-									// IRC steer that aborted the loop signal leaves the
-									// client's dialog open.
-									userSteering.signal,
-								).then(outcome => ({ kind: "permission" as const, outcome }));
-								return Promise.race([permissionPromise, abortPromise, steerPromise]);
-							});
-						} finally {
-							signal?.removeEventListener("abort", onAbort);
-							steeringSignal.removeEventListener("abort", onLoopSteer);
-							arrivalSignal.removeEventListener("abort", onArrival);
-							// The dialog is over; its park window can no longer
-							// read. Idempotent when a supersede's drain already
-							// released it.
-							this.#host.steeringArrivalRelease(arrivalParkSeq);
+									...(sanitizeText ? { sanitizeText } : {}),
+								}),
+							);
+						} catch (error) {
+							if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
+							throw error;
 						}
-						if (raced.kind === "steered") {
-							throw new ToolAbortError("Permission request superseded by user steering");
+						if (acpDecision.action === "deny") throw new PermissionDeniedError(acpDecision, target.name);
+						if (acpDecision.action === "nudge") {
+							const nudgeKey = permissionService.recordDecisionNudge(
+								sessionId,
+								acpDecision,
+								target.name,
+								effectiveSettings,
+							);
+							throw new PermissionNudgeError(acpDecision, nudgeKey);
 						}
-						if (raced.kind === "aborted" || signal?.aborted) {
+						syncAcpClearAll();
+						// Uncacheable, restricted, secret-bearing, or override-prompted calls are approved per call:
+						// a remembered ACP answer never covers them. Prompts require explicit `cacheable: true`.
+						const cacheable =
+							!privateApproval &&
+							acpDecision.source !== "restriction" &&
+							!acpDecision.override &&
+							(acpDecision.action === "approve" || acpDecision.prompt?.cacheable === true);
+						// Every approved path, automatic or prompted, binds the tier this gate authorized to the exact
+						// arguments it authorized (inner handlers may mutate `args` in place) and carries `acpApprovedArgs`
+						// so the inner wrapper trusts this gate's decision (including any `toolInterceptor` judge checks)
+						// unless an extension rewrites the input or secret masking applies.
+						const acpAuthorization = {
+							args: structuredCloneJSON(args),
+							tier: acpDecision.tier ?? req.subject.tier,
+						};
+						const authorizedCtx = (): AgentToolContext => ({
+							...(ctx ?? this.#getCustomToolContext()),
+							acpAuthorization,
+							acpApprovedArgs: acpAuthorization.args,
+						});
+						if (acpDecision.action === "approve") {
+							return authorizedCtx();
+						}
+						const policyGrantOptions = (acpDecision.prompt?.options ?? []).filter(opt =>
+							Boolean(opt.always_grants?.length || opt.grants?.length),
+						);
+						// Only expose `allow_always` when either:
+						// (a) the runtime marks the prompt tool-wide reusable (built-in mode / tools.approval
+						//     prompts only; any tightening contributor clears it) on a permission-gated tool, or
+						// (b) a custom policy prompt offers a single unambiguous grant option whose exact
+						//     grants can be recorded into the runtime (never widening to tool-wide cache).
+						const canRememberToolWide =
+							!privateApproval &&
+							acpDecision.prompt?.tool_wide_reusable === true &&
+							cacheable &&
+							PERMISSION_REQUIRED_TOOLS[target.name] === true;
+						const policyAlwaysOption =
+							!privateApproval && !canRememberToolWide && cacheable && policyGrantOptions.length === 1
+								? policyGrantOptions[0]
+								: undefined;
+						const acpOptions = canRememberToolWide
+							? PERMISSION_OPTIONS
+							: policyAlwaysOption
+								? PERMISSION_OPTIONS.filter(
+										opt =>
+											opt.kind === "allow_once" || opt.kind === "allow_always" || opt.kind === "reject_once",
+									)
+								: PERMISSION_OPTIONS.filter(opt => opt.kind === "allow_once" || opt.kind === "reject_once");
+						const sanitizedReason =
+							acpDecision.reason === undefined
+								? undefined
+								: (sanitizeText?.(acpDecision.reason) ?? acpDecision.reason);
+						const permissionIntent: { title: string; cacheKey: string; paths?: string[] } | null =
+							toolPermissionIntent ??
+							(acpDecision.action === "prompt" &&
+							(acpDecision.source !== "mode" || acpDecision.prompt?.tool_wide_reusable !== true)
+								? {
+										title: sanitizedReason
+											? `Allow ${target.name}: ${sanitizedReason}`
+											: `Allow ${target.name}`,
+										cacheKey: `policy:${target.name}`,
+									}
+								: null);
+						if (!permissionIntent) {
+							return ctx;
+						}
+						const command =
+							target.name === "bash" && isRecord(observableArgs)
+								? stringProperty(observableArgs, "command")
+								: undefined;
+						const commandContent = command
+							? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
+							: undefined;
+						// Short-circuit on persisted decisions ONLY for built-in default mode prompts;
+						// policy-issued grants are evaluated by the runtime directly.
+						const persisted =
+							!privateApproval && canRememberToolWide
+								? this.#acpPermissionDecisions.get(permissionIntent.cacheKey)
+								: undefined;
+						if (persisted === "reject_always") {
+							throw new ToolError(`Tool call rejected by user (preference)`);
+						}
+						if (signal?.aborted) {
 							throw new ToolAbortError("Permission request cancelled");
 						}
-						const outcome = raced.outcome;
-						if (outcome.outcome === "cancelled") {
-							throw new ToolAbortError("Permission request cancelled");
+						if (persisted === "allow_always") {
+							return authorizedCtx();
 						}
-						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
-						if (!selectedOption) {
-							throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
+						type PermissionRaceResult =
+							| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
+							| { kind: "aborted" }
+							| { kind: "steered" }
+							| { kind: "timed_out" };
+						const { promise: abortPromise, resolve: resolveAbort } =
+							Promise.withResolvers<PermissionRaceResult>();
+						const onAbort = () => resolveAbort({ kind: "aborted" });
+						signal?.addEventListener("abort", onAbort, { once: true });
+						// The tool call's loop-owned steer signal: aborted when a
+						// queued steer is detected while this batch runs, gated on
+						// `interruptMode` ("wait" spares side-effecting work — the
+						// dialog then simply waits, and the message injects at the
+						// next boundary). Racing it instead of a session-level third
+						// signal keeps the gate on the loop's own policy. Direct
+						// executors without a loop context (e.g. the Cursor bridge)
+						// fall back to the session's steering-arrival signal.
+						const steeringSignal = ctx?.toolCall?.steeringSignal ?? this.#host.steeringArrivalSignal();
+						// Park marker: only arrivals fired after this snapshot
+						// belong to this dialog's supersede window — a steer
+						// that fired before the dialog opened must keep its
+						// natural queue position, not ride this promotion.
+						const arrivalParkSeq = this.#host.steeringArrivalSeq();
+						// The message that supersedes this dialog delivers at the
+						// next batch boundary ahead of older queued steers, so the
+						// agent reads the question that stopped the call first —
+						// the same "denying steer first" semantics as the TUI
+						// approval dialog (agent.prioritizeSteering, #15642).
+						// Promote exactly the group whose admission fired the
+						// session arrival signal — never whatever else appeared on
+						// the queue in the same window: an agent-authored steer
+						// enqueued after the dialog opened does not fire it, and
+						// promoting it along would deliver it first under the
+						// one-at-a-time boundary, making the user's superseding
+						// message wait another boundary. Identity-based promotion:
+						// text matching could hit an older equal-looking steer.
+						const { promise: steerPromise, resolve: resolveSteer } =
+							Promise.withResolvers<PermissionRaceResult>();
+						// Only user steering may supersede the dialog. The
+						// loop-owned signal aborts — once per run — for ANY queued
+						// steering source (agent-authored asides, IRC interrupts
+						// included), none of which the user asked to preempt
+						// their own dialog, so re-check the arrival channel at
+						// the loop abort and only then classify the dialog as
+						// superseded. The loop's own interruptMode policy is
+						// untouched: a queued non-user steer still injects at
+						// the next batch boundary once the call this dialog
+						// guards finishes normally.
+						const userSteering = new AbortController();
+						let superseded = false;
+						const finishSteer = (arrived: readonly AgentMessage[]): void => {
+							const queued = new Set(this.#host.agent.peekSteeringQueue());
+							const promotable = arrived.filter(message => queued.has(message));
+							if (promotable.length > 0) {
+								this.#host.agent.prioritizeSteering(promotable);
+							}
+							userSteering.abort();
+							resolveSteer({ kind: "steered" });
+							superseded = true;
+						};
+						const onLoopSteer = () => {
+							if (superseded) return;
+							const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
+							// Empty window: agent-authored or IRC steering. Keep
+							// waiting — the arrival listener below still catches a
+							// user steer admitted later.
+							if (arrived.length === 0) {
+								return;
+							}
+							finishSteer(arrived);
+						};
+						// The arrival channel re-arms on every user-steering
+						// admission, so it also covers the case where an
+						// agent-authored steer already spent the loop's single
+						// soft abort: the loop signal being aborted is the proof
+						// the interruptMode policy allowed an interrupt this
+						// batch, so a user steer admitted afterwards still
+						// supersedes. In "wait" mode the loop signal never
+						// aborts and this listener stays inert, preserving the
+						// policy.
+						const arrivalSignal = this.#host.steeringArrivalSignal();
+						const onArrival = () => {
+							if (superseded) return;
+							if (!steeringSignal.aborted) return;
+							const arrived = this.#host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
+							if (arrived.length === 0) return;
+							finishSteer(arrived);
+						};
+						if (steeringSignal.aborted) {
+							onLoopSteer();
+						} else {
+							steeringSignal.addEventListener("abort", onLoopSteer);
 						}
-						if (cacheable && selectedOption.kind === "allow_always") {
-							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
-						} else if (cacheable && selectedOption.kind === "reject_always") {
-							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
+						if (arrivalSignal.aborted) {
+							onArrival();
+						} else {
+							arrivalSignal.addEventListener("abort", onArrival);
 						}
-						if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
-							throw new ToolError(`Tool call rejected by user (${target.name})`);
+						const rawApprovalMode = cfgToolsApprovalMode.get(effectiveSettings);
+						const effectiveApprovalMode: ApprovalMode =
+							this.#autoApprove === true
+								? "yolo"
+								: rawApprovalMode === "yolo" && !acpExplicitYolo
+									? "always-ask"
+									: rawApprovalMode;
+						const settleApproval = await this.#announceAcpApproval(
+							toolCallId,
+							target.name,
+							effectiveApprovalMode,
+							acpDecision.reason,
+							permissionIntent.title,
+							ctx,
+						);
+						try {
+							const promptTimeoutMs =
+								acpDecision.prompt?.timeout_ms && acpDecision.prompt.timeout_ms > 0
+									? acpDecision.prompt.timeout_ms
+									: undefined;
+							const { promise: timeoutPromise, resolve: resolveTimeout } =
+								Promise.withResolvers<PermissionRaceResult>();
+							let timeoutTimer: Timer | undefined;
+							const wireCancel = new AbortController();
+							const onUserSteerCancel = () => wireCancel.abort();
+							if (userSteering.signal.aborted) {
+								wireCancel.abort();
+							} else {
+								userSteering.signal.addEventListener("abort", onUserSteerCancel, { once: true });
+							}
+							if (promptTimeoutMs !== undefined) {
+								timeoutTimer = setTimeout(() => {
+									wireCancel.abort();
+									resolveTimeout({ kind: "timed_out" });
+								}, promptTimeoutMs);
+							}
+							let raced: PermissionRaceResult;
+							try {
+								raced = await this.#host.waitForUser(() => {
+									const permissionPromise = bridge.requestPermission!(
+										{
+											toolCallId,
+											toolName: target.name,
+											title: permissionIntent.title,
+											...(target.name === "bash" ? { kind: "execute" } : {}),
+											status: "pending",
+											rawInput: observableArgs,
+											...(commandContent ? { content: commandContent } : {}),
+											locations: extractPermissionLocations(
+												observableArgs,
+												this.#host.sessionManager.getCwd(),
+												permissionIntent.paths,
+											),
+										},
+										acpOptions,
+										signal,
+										// The bridge cancels its pending wire dialog when the
+										// steer or policy timeout wins; the gate's own race above
+										// classifies the outcome either way. The derived signal keeps
+										// the wire cancel on user steering / timeout only — an
+										// agent-authored or IRC steer that aborted the loop signal
+										// leaves the client's dialog open.
+										wireCancel.signal,
+									).then(outcome => ({ kind: "permission" as const, outcome }));
+									const racers: Promise<PermissionRaceResult>[] = [
+										permissionPromise,
+										abortPromise,
+										steerPromise,
+									];
+									if (promptTimeoutMs !== undefined) racers.push(timeoutPromise);
+									return Promise.race(racers);
+								});
+							} finally {
+								clearTimeout(timeoutTimer);
+								userSteering.signal.removeEventListener("abort", onUserSteerCancel);
+								signal?.removeEventListener("abort", onAbort);
+								steeringSignal.removeEventListener("abort", onLoopSteer);
+								arrivalSignal.removeEventListener("abort", onArrival);
+								// The dialog is over; its park window can no longer
+								// read. Idempotent when a supersede's drain already
+								// released it.
+								this.#host.steeringArrivalRelease(arrivalParkSeq);
+							}
+							if (raced.kind === "timed_out") {
+								throw new ToolError(`Tool call approval timed out (${target.name})`);
+							}
+							if (raced.kind === "steered") {
+								throw new ToolAbortError("Permission request superseded by user steering");
+							}
+							if (raced.kind === "aborted" || signal?.aborted) {
+								throw new ToolAbortError("Permission request cancelled");
+							}
+							const outcome = raced.outcome;
+							if (outcome.outcome === "cancelled") {
+								throw new ToolAbortError("Permission request cancelled");
+							}
+							// Only the options sent with this request are valid answers.
+							const selectedOption = acpOptions.find(opt => opt.optionId === outcome.optionId);
+							if (!selectedOption) {
+								throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
+							}
+							if (canRememberToolWide && selectedOption.kind === "allow_always") {
+								this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
+							} else if (canRememberToolWide && selectedOption.kind === "reject_always") {
+								this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
+							} else if (policyAlwaysOption && selectedOption.kind === "allow_always") {
+								const grantsToRecord = policyAlwaysOption.always_grants?.length
+									? policyAlwaysOption.always_grants
+									: (policyAlwaysOption.grants ?? []);
+								if (grantsToRecord.length > 0) {
+									permissionService.recordGrants(sessionId, grantsToRecord, effectiveSettings);
+								}
+							}
+							if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
+								throw new ToolError(`Tool call rejected by user (${target.name})`);
+							}
+						} catch (error) {
+							await settleApproval(false, error instanceof Error ? error.message : String(error));
+							throw error;
 						}
+						await settleApproval(true);
+						return authorizedCtx();
+					};
+					let authorized: AgentToolContext | undefined;
+					try {
+						authorized = await runGate();
 					} catch (error) {
-						await settleApproval(false, error instanceof Error ? error.message : String(error));
-						throw error;
+						throw sanitizeProxyError(error);
 					}
-					await settleApproval(true);
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					return await target.execute(toolCallId, args as never, signal, onUpdate, authorized as never);
 				};
 			},
 		}) as T;
 	}
 
-	#isExplicitAutoApproveMode(): boolean {
-		return (
-			this.#autoApprove ||
-			(cfgToolsApprovalMode.isConfigured(this.#host.settings) &&
-				cfgToolsApprovalMode.get(this.#host.settings) === "yolo")
-		);
+	#isExplicitYoloMode(settings: Settings): boolean {
+		const authority = settings.grantAuthority();
+		return cfgToolsApprovalMode.isConfigured(authority) && cfgToolsApprovalMode.get(authority) === "yolo";
 	}
 
 	/**

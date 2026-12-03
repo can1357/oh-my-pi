@@ -335,10 +335,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				: cfgToolsApprovalMode.get(approvalSettings);
 		const toolAliases = this.tool.customWireName ? [this.tool.customWireName] : undefined;
 		const bashShell = this.tool.name === "bash" ? approvalSettings?.getShellConfig().shell : undefined;
-		const bashToolCommands =
-			this.tool.name === "bash"
-				? (this.tool as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
-				: undefined;
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>
@@ -434,7 +430,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context,
 				aliases: toolAliases,
 				shell: bashShell,
-				toolCommands: bashToolCommands,
 				...extras,
 			});
 		const loadPluginDiscovery = async () =>

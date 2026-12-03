@@ -71,13 +71,17 @@ builtin_decisions contains {
 	input.acp_bypass == true
 }
 
-# Approval mode used by a layer. An explicit caller auto-approve forces yolo. `yolo` is not
-# honored on the ACP channel (treated as `always-ask`), so ACP clients still see permission requests.
+# Approval mode used by a layer. An explicit caller auto-approve forces yolo. On the ACP channel,
+# schema-default (implicit) `yolo` is treated as `always-ask` so ACP clients still see permission
+# requests; operator-configured explicit `yolo` (`input.acp_explicit_yolo`) stays `yolo` on the
+# operator layer while stricter project modes (`always-ask`, `write`, `always-ask-cached`) still
+# tighten on the project layer.
 effective_mode_for(raw_mode) := "yolo" if {
 	input.auto_approve == true
 } else := "always-ask" if {
 	raw_mode == "yolo"
 	input.channel == "acp"
+	not input.acp_explicit_yolo
 } else := raw_mode
 
 effective_mode := effective_mode_for(data.config.approval_mode)
