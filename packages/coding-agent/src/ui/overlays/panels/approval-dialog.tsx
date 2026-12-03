@@ -133,7 +133,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
 	const grants = options.grants ?? [];
-	const expanded = signal(options.expanded === true);
+	const expanded = signal(options.expanded === true && full !== undefined);
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -199,7 +199,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const totalDetailLines = (): number => {
 		const lines = details();
 		const size = options.terminalSize?.();
-		if (!expanded() || !size || size.columns <= 8) return lines.length;
+		if (!expanded() || !size || size.columns < 8) return lines.length;
 		const inner = size.columns - 4;
 		const wrapped = lines.reduce((sum, line) => sum + wrap(line, inner).length, 0);
 		if (wrapped <= detailRows()) return wrapped;
