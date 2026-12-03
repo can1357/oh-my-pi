@@ -939,8 +939,8 @@ async function focusTextEntryTarget(
 					focus?: () => void;
 					matches(selector: string): boolean;
 					contains(other: unknown): boolean;
-					addEventListener(type: "focus", listener: () => void): void;
-					removeEventListener(type: "focus", listener: () => void): void;
+					addEventListener?(type: "focus", listener: () => void): void;
+					removeEventListener?(type: "focus", listener: () => void): void;
 					getRootNode(): {
 						activeElement?: {
 							isContentEditable?: boolean;
@@ -948,6 +948,7 @@ async function focusTextEntryTarget(
 							localName?: string;
 							type?: string;
 							contains(other: unknown): boolean;
+							closest?(selector: string): unknown;
 						} | null;
 					};
 					ownerDocument: {
@@ -970,9 +971,9 @@ async function focusTextEntryTarget(
 				const onFocus = () => {
 					tookFocus = true;
 				};
-				node.addEventListener("focus", onFocus);
+				node.addEventListener?.("focus", onFocus);
 				node.focus?.();
-				node.removeEventListener("focus", onFocus);
+				node.removeEventListener?.("focus", onFocus);
 				if (node.isConnected === false) return { refusal: "detached" as const };
 				if (node.matches(":disabled")) return { refusal: "disabled" as const };
 				if (node.readOnly) return { refusal: "read-only" as const };
@@ -1001,6 +1002,9 @@ async function focusTextEntryTarget(
 						tookFocus &&
 						!!active &&
 						!active.contains(node) &&
+						// A modal dialog is no picker field: it makes the target inert. Its root is the active
+						// element's own, which the page-level modal check cannot see into when it is a shadow root.
+						!active.closest?.("dialog:modal") &&
 						active.namespaceURI === namespace &&
 						(active.localName === "textarea" ||
 							(active.localName === "input" && !!active.type && textTypes.includes(active.type)));
