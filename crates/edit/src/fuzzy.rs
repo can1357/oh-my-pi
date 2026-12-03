@@ -1323,7 +1323,8 @@ pub fn replace_text(
 				.iter()
 				.map(|replacement| ExcludedRange {
 					start_index: replacement.start,
-					end_index:   replacement.end,
+					// Exclude a zero-width match on the next search, even at EOF.
+					end_index:   replacement.end.max(replacement.start + 1),
 				})
 				.collect();
 			let outcome =
@@ -1363,10 +1364,7 @@ pub fn replace_text(
 			}
 			replacements.push(Replacement {
 				start: matched.start_index,
-				// JavaScript's `substring` clamps this synthetic one-byte span
-				// when an empty fuzzy window lands at EOF.
-				end:   (matched.start_index + matched.actual_text.len().max(1))
-					.min(normalized_content.len()),
+				end:   matched.start_index + matched.actual_text.len(),
 				text:  adjusted,
 			});
 		}
@@ -1783,6 +1781,15 @@ mod tests {
 			),
 			ReplaceResult { content: format!("{new}\n{new}"), count: 2 }
 		);
+	}
+
+	#[test]
+	fn fuzzy_replace_all_replaces_each_empty_window_once_without_eating_newlines() {
+		for (content, expected) in [("", "x"), ("a\n", "a\nx"), ("\n🦀", "x\n🦀")] {
+			let result = replaced(replace_text(content, "\t", "x", true, true, None).unwrap());
+			assert_eq!(result.content, expected, "{content:?}");
+			assert_eq!(result.count, 1, "{content:?}");
+		}
 	}
 
 	#[test]
