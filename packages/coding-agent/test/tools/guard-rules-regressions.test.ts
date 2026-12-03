@@ -1058,7 +1058,7 @@ describe("guard rule regressions", () => {
 			const tool = new BashTool(createSession(cwd));
 			const approval = tool.approval as (args: unknown, ctx?: AgentToolContext) => ToolApprovalDecision;
 			const ctx = callContext();
-			// `pgrep -x` matches the kernel's comm, which a `process.title` write elsewhere replaces.
+			// `pgrep -x` matches the kernel's comm, which the CLI entry's `setProcessName` replaces.
 			const comm = fs.existsSync(`/proc/${process.pid}/comm`)
 				? fs.readFileSync(`/proc/${process.pid}/comm`, "utf8").trim()
 				: path.basename(process.execPath).slice(0, 15);

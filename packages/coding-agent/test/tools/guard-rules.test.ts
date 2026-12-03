@@ -380,8 +380,9 @@ describe.skipIf(process.platform === "win32")("kills_harness", () => {
 	// On macOS and FreeBSD, pgrep skips its own ancestors, this test process included: a `pkill`
 	// probe never lists it there, as the `pkill` would spare it. `killall` probes ask with `-a`.
 	const bsd = process.platform === "darwin" || process.platform === "freebsd";
-	// The name `pgrep -x` matches: the kernel's comm, which an earlier `process.title` write (the CLI
-	// entry sets it) replaces, so it is read when each test runs rather than taken from the executable.
+	// The name `pgrep -x` matches: the kernel's comm, which the CLI entry's `setProcessName` (prctl)
+	// replaces once a test ran it in this process, so it is read when each test runs rather than taken
+	// from the executable.
 	const ownName = (): string => {
 		try {
 			return fs.readFileSync(`/proc/${process.pid}/comm`, "utf8").trim();
