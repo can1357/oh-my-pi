@@ -11548,10 +11548,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#steeringArrivalController = new AbortController();
 
-	/** User steering groups retained until every permission waiter parked before them has left. */
+	/** User arrivals retained for active waiters and already-promoted queued groups. */
 	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
 	#steeringArrivalFireCount = 0;
-	/** Already promoted groups remain part of the shared prefix until all waiters leave. */
+	/** Promoted groups remain in the prefix until their queued messages are drained. */
 	#steeringArrivalPromoted = new Set<number>();
 	/** Several concurrent permission requests can park at the same sequence. */
 	#steeringArrivalParkSnapshots = new Map<number, number>();
@@ -11567,16 +11567,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#pruneSteeringArrivals(): void {
-		if (this.#steeringArrivalParkSnapshots.size === 0) {
-			this.#steeringArrivalPendingGroups.length = 0;
-			this.#steeringArrivalPromoted.clear();
-			return;
-		}
+		const queued = new Set(this.agent.peekSteeringQueue());
 		let oldest = Infinity;
 		for (const snapshot of this.#steeringArrivalParkSnapshots.keys()) oldest = Math.min(oldest, snapshot);
-		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(
-			entry => entry.seq > oldest || this.#steeringArrivalPromoted.has(entry.seq),
-		);
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => {
+			if (this.#steeringArrivalPromoted.has(entry.seq)) {
+				if (entry.group.some(message => queued.has(message))) return true;
+				this.#steeringArrivalPromoted.delete(entry.seq);
+			}
+			return entry.seq > oldest;
+		});
 	}
 
 	#steeringArrivalRelease(seq: number): void {
@@ -12385,6 +12385,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		| undefined;
 
 	#emitQueueUpdateIfChanged(): void {
+		this.#pruneSteeringArrivals();
 		const snapshot = this.getQueuedMessages();
 		const last = this.#lastEmittedQueueSnapshot;
 		const unchanged =
