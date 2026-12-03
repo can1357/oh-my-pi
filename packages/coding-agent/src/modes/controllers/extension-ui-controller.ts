@@ -93,6 +93,7 @@ import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays
 import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
 import { successLineView } from "./command-views";
 import { extensionOverlay } from "./extension-ui-blocks";
+import { cfgDisplayApprovalDetails, shouldExpandApprovalDetails } from "../settings";
 
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
 function guestAskHelpText(enterAction: string, extra = ""): string {
@@ -628,6 +629,11 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										expanded: shouldExpandApprovalDetails(
+											cfgDisplayApprovalDetails.get(session.settings),
+											this.ctx.toolActivity,
+										),
+										terminalSize: () => this.ctx.shell.size(),
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
