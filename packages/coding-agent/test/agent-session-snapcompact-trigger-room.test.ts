@@ -32,12 +32,19 @@ const WINDOW_FIT = 1_000_000 - 16_384;
 const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
 const OPUS_200K = pinnedModel("anthropic", "claude-opus-5-5");
 const SMALL_TRIGGER = { "compaction.thresholdTokens": 12_000 };
+// Reads an archive's text in place of its frames (catalog `snapcompact-text-archive`).
+const DEEPSEEK = pinnedModel("opencode-go", "deepseek-v4.1-flash", 1_000_000);
 
 const harness = useSnapcompactSessions();
 
 /** What the frame cap charges per frame of `model`'s shape. */
 function framePrice(model: Model): number {
 	return snapcompact.plannedFrameTokens(snapcompact.resolveShape(model));
+}
+
+/** What the frame cap charges per frame of `model`'s shape for a reader of its text: the text a frame holds. */
+function textPrice(model: Model): number {
+	return Math.ceil((snapcompact.geometry(snapcompact.resolveShape(model)).capacity * 1.15) / 4);
 }
 
 function payloadCap(model: Model): number {
@@ -246,6 +253,16 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(atPrice.frames).toBeLessThan(payloadCap(verified));
 	});
 
+	it("divides the room by the text a frame holds for a reader of the archive's text", async () => {
+		// The room for two frames' worth of text; priced as images, the payload cap would decide.
+		const thresholdTokens = 40_000;
+		const { frames, session } = await planFrames(DEEPSEEK, { "compaction.thresholdTokens": thresholdTokens });
+		const fixed = fixedTokens(session, DEEPSEEK);
+		const room = Math.min(SHARE * (thresholdTokens - fixed), TARGET * thresholdTokens - fixed);
+		expect(frames).toBe(Math.floor(room / textPrice(DEEPSEEK)));
+		expect(frames).toBeLessThan(Math.min(Math.floor(room / framePrice(DEEPSEEK)), payloadCap(DEEPSEEK)));
+	});
+
 	it("commits a manual archive with no room under the trigger, but hands an automatic one to the next method", async () => {
 		// Manual `/compact` keeps only its reduction and window-fit checks: a one-frame archive above a tiny trigger lands.
 		const manual = createSession(OPUS, SMALL_TRIGGER).session;
@@ -369,6 +386,26 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expect(last).toBeLessThan(30);
 		expect(latestArchive(session)?.frames.length).toBe(last);
 		expectInTargetBand(session);
+	});
+
+	it("cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots", async () => {
+		const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500);
+		const compact = snapcompact.compact;
+		const calls: number[] = [];
+		vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
+			calls.push(options?.maxFrames ?? -1);
+			return compact(preparation, calls.length === 1 ? { ...options, maxFrames: 30 } : options);
+		});
+
+		await session.compact(undefined, { mode: "snapcompact" });
+
+		// Measured as the text it reads, the overshoot is cut back under the target...
+		expect(calls.length).toBeGreaterThanOrEqual(2);
+		expect(compactions(session).at(-1)?.tokensAfter).toBeLessThanOrEqual(TARGET * 100_000);
+		// ...at the text each frame holds, so it keeps the frames the plan fit, not one.
+		const [planned = 0] = calls;
+		expect(planned).toBeGreaterThan(1);
+		expect(latestArchive(session)?.frames.length).toBeGreaterThanOrEqual(planned);
 	});
 
 	it("lands a real archive under the target, priced as the trigger counts it", async () => {

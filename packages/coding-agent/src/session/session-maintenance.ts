@@ -651,7 +651,10 @@ export interface SessionMaintenanceHost {
 interface ArchiveReader {
 	/** Its classifier refuses quoted reasoning ({@link snapcompact.readerIncludesThinking}). */
 	excludeThinking: boolean;
-	/** It takes no image input, so frames would reach it as placeholders. */
+	/**
+	 * It reads the archive's kept text in place of the frames: it takes no image input, so frames would reach it
+	 * as placeholders, or its catalog rule says it reads that text better ({@link snapcompact.readerTakesArchiveText}).
+	 */
 	withoutFrames: boolean;
 	/** Both flags as one value, for caches and scan bookkeeping. */
 	key: `${boolean}:${boolean}`;
@@ -659,8 +662,26 @@ interface ArchiveReader {
 
 function archiveReader(model: Model): ArchiveReader {
 	const excludeThinking = !snapcompact.readerIncludesThinking(model);
-	const withoutFrames = !sendsImageInputOnWire(model);
+	const withoutFrames = !sendsImageInputOnWire(model) || snapcompact.readerTakesArchiveText(model);
 	return { excludeThinking, withoutFrames, key: `${excludeThinking}:${withoutFrames}` };
+}
+
+/**
+ * Tokens `chars` of archive text cost: ~4 chars per token, with 15% for denser content
+ * (dense JSON, tool-result blobs).
+ */
+function archiveTextTokens(chars: number): number {
+	return Math.ceil((chars * 1.15) / 4);
+}
+
+/**
+ * Tokens one archive frame of `shape` costs `model`: its image price, or for a reader of text in
+ * place of frames, the text a full frame holds, which is what that reader gets instead.
+ */
+function snapcompactFrameCost(model: Model | undefined, shape: snapcompact.Shape): number {
+	return model && archiveReader(model).withoutFrames
+		? archiveTextTokens(snapcompact.geometry(shape).capacity)
+		: snapcompact.plannedFrameTokens(shape);
 }
 
 /**
@@ -723,7 +744,7 @@ export class SessionMaintenance {
 	#experimentalNotesReminderBoundaryId: string | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
-	/** Each archive's text view for readers without image input, keyed by reader, model and text budget
+	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
 	 *  (`null`: the original already reads as text). */
 	readonly #withoutFramesViews = new WeakMap<CompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
 	/** The compaction entry behind each archive summary message, once found. */
@@ -3135,7 +3156,16 @@ export class SessionMaintenance {
 		const standingSummary = this.#replacesStandingSummary(preparation)
 			? this.#host.messages().find(message => message.role === "compactionSummary")
 			: undefined;
-		if (standingSummary) tokens += this.#tokenizer.countMessage(standingSummary);
+		if (standingSummary) {
+			// A reader of text in place of frames is charged the text it reads, as the result is, even
+			// before a model call has swapped that text in (a resumed session's first pass).
+			const model = this.#model;
+			tokens += this.#tokenizer.countMessages(
+				model && archiveReader(model).withoutFrames
+					? this.#messagesAsRead([standingSummary], this.#host.sessionManager.getBranchView(), model)
+					: [standingSummary],
+			);
+		}
 		tokens += this.#tokenizer.countMessages(preparation.messagesToSummarize, opts);
 		tokens += this.#tokenizer.countMessages(preparation.turnPrefixMessages, opts);
 		tokens += this.#tokenizer.countMessages(preparation.recentMessages, opts);
@@ -4370,7 +4400,9 @@ export class SessionMaintenance {
 	 * window. Charges each frame {@link snapcompact.plannedFrameTokens}, never
 	 * less than the per-frame price the tokenizer will bill, so picking
 	 * `maxFrames` from this helper makes
-	 * {@link #projectSnapcompactContextTokens} succeed by construction.
+	 * {@link #projectSnapcompactContextTokens} succeed by construction. A reader
+	 * of text in place of frames is charged the text each frame holds instead
+	 * ({@link snapcompactFrameCost}), which bounds the archive's kept source.
 	 *
 	 * Skip vs. cap use different reserves on purpose. The **skip** decision
 	 * (return `0`) trips only when kept-recent plus non-message tokens already
@@ -4435,11 +4467,11 @@ export class SessionMaintenance {
 		//   1932px ~21k, Gemini 8on22-bw 2048px ~23.8k, OpenAI 1568px ~13.9k.
 		// - tiktoken cl100k ≈ 4 chars/token on ASCII (verified empirically
 		//   for prose, code, and JSON); a 1.15 multiplier absorbs tokenizer
-		//   drift on denser content (e.g. dense JSON / tool-result blobs).
+		//   drift on denser content ({@link archiveTextTokens}).
 		// - Summary template (intro + FILES section + grid notes) bills
 		//   ~2k tokens for typical sessions.
 		const edgeCap = snapcompact.geometry(shape).capacity;
-		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
+		const textEdgeTokens = archiveTextTokens(2 * edgeCap);
 		const SUMMARY_TEMPLATE_TOKENS = 2000;
 		const capReserve = textEdgeTokens + SUMMARY_TEMPLATE_TOKENS;
 		const thresholdTokens = resolveThresholdTokens(ctxWindow, settings);
@@ -4455,7 +4487,7 @@ export class SessionMaintenance {
 			SNAPCOMPACT_POST_COMPACTION_TARGET * thresholdTokens - fixedTokens,
 		);
 		const frameBudget = Math.min(totalBudget - baseTokens - capReserve, roomBudget);
-		const frameCost = snapcompact.plannedFrameTokens(shape);
+		const frameCost = snapcompactFrameCost(this.#model, shape);
 		if (roomBudget < frameCost) {
 			logger.warn("Snapcompact archive has no room under the compaction trigger", {
 				model: this.#model?.id,
@@ -4526,7 +4558,8 @@ export class SessionMaintenance {
 	 * - {@link SNAPCOMPACT_POST_COMPACTION_TARGET} of the threshold, counting
 	 *   `pendingTokens` (a pre-prompt pass's prompt, not yet in the session):
 	 *   the cap reserves text from an estimate that can run short, so the fit
-	 *   drops the measured excess at the archive's mean frame price.
+	 *   drops the measured excess at the archive's mean frame price (for a
+	 *   reader of text in place of frames, the text a frame holds).
 	 * A single frame cannot shrink further, so 60% is a sizing target, not a
 	 * guarantee. A payload still over budget is logged and rejected (`undefined`), and
 	 * passes that need the recovery band reject a context above it
@@ -4546,6 +4579,7 @@ export class SessionMaintenance {
 			ctxWindow > 0
 				? Math.floor(SNAPCOMPACT_POST_COMPACTION_TARGET * resolveThresholdTokens(ctxWindow, settings))
 				: Number.POSITIVE_INFINITY;
+		const readsFrames = !this.#model || !archiveReader(this.#model).withoutFrames;
 		for (let rerender = 0; rerender < 2; rerender++) {
 			const archive = snapcompact.getPreservedArchive(result.preserveData);
 			if (!archive) break;
@@ -4558,7 +4592,9 @@ export class SessionMaintenance {
 				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
 				pendingTokens;
 			if (projected > targetTokens && frames > 1) {
-				const perFrame = this.#snapcompactArchiveFrameTokens(archive) / frames;
+				const perFrame = readsFrames
+					? this.#snapcompactArchiveFrameTokens(archive) / frames
+					: archiveTextTokens(archive.frames.reduce((sum, frame) => sum + frame.chars, 0) / frames);
 				maxFrames = Math.min(maxFrames, Math.max(1, frames - Math.ceil((projected - targetTokens) / perFrame)));
 			}
 			if (maxFrames < 1 || maxFrames >= frames) break;
@@ -4626,23 +4662,32 @@ export class SessionMaintenance {
 
 	/**
 	 * Project the post-compaction context size of a snapcompact result: kept
-	 * recent messages + the summary message with its re-attached frames + the
-	 * fixed non-message overhead (system prompt + tools). Mirrors how the
-	 * compacted context is rebuilt, so the estimate matches the wire shape, and
-	 * lets the caller decide whether snapcompact brought the context under the
-	 * window or should fall back to an LLM summary.
+	 * recent messages + the summary message as the active model reads it (with
+	 * its re-attached frames, or the archive's whole text in their place for a
+	 * reader of text, which {@link #archiveTextBudget} leaves whole once it fits
+	 * the target) + the fixed non-message overhead (system prompt + tools).
+	 * Mirrors how the compacted context is rebuilt, so the estimate matches the
+	 * wire shape, and lets the caller decide whether snapcompact brought the
+	 * context under the window or should fall back to an LLM summary.
 	 */
 	#projectSnapcompactContextTokens(
 		preparation: CompactionPreparation,
 		result: snapcompact.CompactionResult,
 		options?: MessageCountOptions,
 	): number {
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
+		const original = snapcompact.getPreservedArchive(result.preserveData);
+		const model = this.#model;
+		const reader = model && archiveReader(model);
+		const view =
+			original && reader?.withoutFrames
+				? snapcompact.viewWithoutFrames(result.summary, original, { includeThinking: !reader.excludeThinking })
+				: undefined;
+		const archive = view?.archive ?? original;
 		const blocks = archive
-			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
+			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(model) })
 			: undefined;
 		const summaryMessage = createCompactionSummaryMessage(
-			result.summary,
+			view?.summary ?? result.summary,
 			result.tokensBefore,
 			new Date().toISOString(),
 			{
@@ -4942,7 +4987,7 @@ export class SessionMaintenance {
 		// turn comes off it at the active model's count. The local floor counts
 		// what `model` itself would be sent: another reader drops the active
 		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader without image input gets each archive as text.
+		// a reader of text in place of frames gets each archive as text.
 		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
@@ -5177,10 +5222,10 @@ export class SessionMaintenance {
 			this.#host.settings.revision,
 		);
 		const edgeCap = snapcompact.geometry(shape).capacity;
-		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
+		const textEdgeTokens = archiveTextTokens(2 * edgeCap);
 		const SUMMARY_TEMPLATE_TOKENS = 2000;
 		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS;
-		const frameCost = snapcompact.plannedFrameTokens(shape);
+		const frameCost = snapcompactFrameCost(this.#model, shape);
 		if (frameBudget < frameCost) return 0;
 		// Same hard caps as #computeSnapcompactMaxFrames: a threshold-derived
 		// count above the per-request payload or provider image budget would
@@ -5386,7 +5431,9 @@ export class SessionMaintenance {
 	 *   archive's no-reasoning view instead.
 	 * - A model that takes no image input would read every frame as an
 	 *   image-omitted placeholder; it gets the archive's kept source as text in
-	 *   place of the frames ({@link snapcompact.viewWithoutFrames}).
+	 *   place of the frames ({@link snapcompact.viewWithoutFrames}), as does a
+	 *   model whose catalog rule says it reads that text better than frames
+	 *   ({@link snapcompact.readerTakesArchiveText}).
 	 * Any other model gets the original.
 	 *
 	 * Runs on every model change and before every model call; side requests
@@ -5491,9 +5538,9 @@ export class SessionMaintenance {
 
 	/**
 	 * `messages`, rebuilt from `entries`, with each snapcompact summary in the form
-	 * `model` (the active model by default) reads when it takes no image input,
-	 * the way {@link renderArchiveForModel} will send it, so a local count
-	 * measures that request; for a reader with image input, a text copy goes back
+	 * `model` (the active model by default) reads when it reads text in place of
+	 * frames, the way {@link renderArchiveForModel} will send it, so a local count
+	 * measures that request; for a reader of frames, a text copy goes back
 	 * to its original frames. Synchronous: the no-reasoning frames of an image
 	 * reader are left to {@link messagesForModel}.
 	 */
@@ -5590,7 +5637,7 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Tokens of archive text a reader without image input gets in `model`'s
+	 * Tokens of archive text a reader of text in place of frames gets in `model`'s
 	 * window: the share snapcompact sizes an imaged archive to
 	 * ({@link SNAPCOMPACT_POST_COMPACTION_TARGET} of its compaction threshold),
 	 * so an archive built for a larger window still leaves the reader room to
@@ -5604,7 +5651,7 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * `entry`'s archive as `model`, a reader without image input, reads it
+	 * `entry`'s archive as `model`, a reader of text in place of frames, reads it
 	 * ({@link snapcompact.viewWithoutFrames}), derived from its kept source once
 	 * per entry, reader and budget; `undefined` when that is the original. Text
 	 * past {@link #archiveTextBudget} loses its middle.
