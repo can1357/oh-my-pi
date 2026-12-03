@@ -917,7 +917,11 @@ describe("tool guard", () => {
 			git("config", "diff.lock.textconv", "./convert");
 			await guard.check(bash, { command: "git log -p" }, "exec");
 			await guard.check(bash, { command: "git reflog -p" }, "exec");
-			expect(judge.requests).toHaveLength(4);
+			git("config", "--unset", "diff.lock.textconv");
+			// A submodule's own config can name drivers that git status runs inside it.
+			git("config", "submodule.lib.url", "../lib");
+			await guard.check(bash, { command: "git status" }, "exec");
+			expect(judge.requests).toHaveLength(5);
 		});
 	});
 

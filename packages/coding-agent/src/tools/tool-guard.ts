@@ -754,11 +754,12 @@ async function readScript(file: string): Promise<string> {
  * smudge and process filters (`git status`, `git diff`), diff textconv and external diff commands (`git diff`,
  * `git log -p`), an fsmonitor hook, and a signature verifier (`gpg.program`, `gpg.<format>.program`), with the
  * config that makes a commit log verify signatures on its own (`log.showSignature`, a `%G` placeholder in
- * `format.pretty` or a `pretty.<name>` alias).
+ * `format.pretty` or a `pretty.<name>` alias). An initialized submodule (`submodule.<name>.url`) counts too: `git
+ * status` and `git diff` recurse into it and run the drivers its own config names, which this probe does not read.
  */
 const GIT_PROGRAM_CONFIG =
 	"^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.(textconv|command)|diff\\.external|core\\.fsmonitor|" +
-	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+)$";
+	"gpg\\.(.+\\.)?program|log\\.showsignature|format\\.pretty|pretty\\..+|submodule\\..+\\.url)$";
 /** Driver values that run no program of the repository's choosing: git-lfs, and fsmonitor's built-in daemon or none. */
 const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
 /** Git's false booleans; a key with no value is true. */
@@ -785,6 +786,7 @@ async function gitReadRunsPrograms(read: GitRead, dir: string): Promise<boolean>
 			const newline = entry.indexOf("\n");
 			const key = newline === -1 ? entry : entry.slice(0, newline);
 			const value = newline === -1 ? undefined : entry.slice(newline + 1);
+			if (key.startsWith("submodule.")) return true;
 			if (key.startsWith("gpg.")) verifier = true;
 			else if (key === "log.showsignature") showSignature = value === undefined || !GIT_FALSE.test(value.trim());
 			else if (key === "format.pretty" || key.startsWith("pretty."))
