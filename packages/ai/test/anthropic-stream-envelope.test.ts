@@ -413,13 +413,21 @@ describe("anthropic stream envelope handling", () => {
 		[
 			"unwraps literal thinking tags and drops the unsigned block on replay",
 			`<thinking>\n<thinking>${signedThinking}</thinking></thinking>`,
-			[{ type: "thinking", thinking: signedThinking.trim() }],
+			[{ type: "thinking", thinking: signedThinking.trim(), duration: expect.any(Number) }],
 			[],
 		],
 		[
 			"preserves signed thinking bytes when no literal thinking envelope is present",
 			signedThinking,
-			[{ type: "thinking", thinking: signedThinking, thinkingSignature: "sig_thinking" }],
+			[
+				{
+					type: "thinking",
+					thinking: signedThinking,
+					thinkingSignature: "sig_thinking",
+					duration: expect.any(Number),
+				},
+			],
+			// The measured duration stays home: the replayed wire block is exactly what Anthropic signed.
 			[[{ type: "thinking", thinking: signedThinking, signature: "sig_thinking" }]],
 		],
 	])("%s", async (_case, streamed, content, replayedAssistants) => {
@@ -731,6 +739,28 @@ describe("anthropic stream envelope handling", () => {
 		},
 	);
 
+	it.each([
+		// An `error` frame with no data line: nothing in it to quote.
+		[
+			"an error frame without a payload",
+			() => rawSse(["event: error\n\n"]),
+			"Anthropic stream error frame without a payload",
+		],
+		// A rejection whose error has an empty message but keeps its status and type.
+		[
+			"a rejection with an empty message",
+			() => new AIError.ProviderHttpError("", 403, { code: "permission_error" }),
+			"anthropic request failed: HTTP 403, permission_error",
+		],
+	] as const)("names the cause of %s", async (_label, reply, expected) => {
+		stubCreate(() => reply());
+
+		const { result } = await run({ providerRetryWait: async () => {} });
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(expected);
+	});
+
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)
 		const bodies = stubCreate(attempt => (attempt === 1 ? [messageStart()] : textEvents("recovered")));
@@ -956,6 +986,68 @@ describe("anthropic stream envelope handling", () => {
 				expect(sent).toContain(kept);
 			}
 			expect(result.stopReason).toBe("error");
+			expect(result.demotedReasoningBlocks).toBeUndefined();
+		});
+
+		it("counts and omits reasoning a Codex model wrote as <think> text", async () => {
+			// Official Codex streams are not healed, so a GPT turn that wrote its reasoning
+			// inline is stored as one text block.
+			const thinkTextContext: Context = {
+				messages: [
+					{ role: "user", content: "Plan the migration", timestamp: 0 },
+					assistant("openai-codex-responses", "openai-codex", "gpt-5.5", [
+						{ type: "text", text: "<think>\ncodex inline plan\n</think>\n\nCodex answer" },
+					]),
+					{ role: "user", content: "Ship it", timestamp: 0 },
+				],
+			};
+
+			const sent = refusingClient();
+			const refused = await streamAnthropic(model, thinkTextContext, { client: sent.client }).result();
+			expect(sentBody(sent.calls)).toContain("codex inline plan");
+			expect(refused.demotedReasoningBlocks).toBe(1);
+
+			const omitted = refusingClient();
+			await streamAnthropic(model, thinkTextContext, {
+				client: omitted.client,
+				omitDemotedReasoning: true,
+			}).result();
+			const body = sentBody(omitted.calls);
+			expect(body).not.toContain("codex inline plan");
+			expect(body).not.toContain("<think>");
+			expect(body).toContain("Codex answer");
+		});
+
+		const thinkTextTurn = (text: string): Context => ({
+			messages: [
+				{ role: "user", content: "Plan the migration", timestamp: 0 },
+				assistant("openai-codex-responses", "openai-codex", "gpt-5.5", [{ type: "text", text }]),
+				{ role: "user", content: "Ship it", timestamp: 0 },
+			],
+		});
+
+		it.each([
+			["prose that opens with another tag", "<b>Note</b>: the parser strips <think>...</think> spans."],
+			["a leading span left open", "<think>\nplan\n</think>\n<think>\nsecond plan never closed"],
+			["a span after the answer began", "<think>\nplan\n</think>\n\nThe parser strips <think>x</think> spans."],
+		])("keeps %s as written", async (_, text) => {
+			const { client, calls } = refusingClient();
+			const result = await streamAnthropic(model, thinkTextTurn(text), {
+				client,
+				omitDemotedReasoning: true,
+			}).result();
+			expect(sentBody(calls)).toContain(JSON.stringify(text).slice(1, -1));
+			expect(result.demotedReasoningBlocks).toBeUndefined();
+		});
+
+		it("leaves <think> text untouched for a non-Claude model on the Anthropic API", async () => {
+			const text = "<think>\ncodex inline plan\n</think>\n\nCodex answer";
+			const { client, calls } = refusingClient();
+			const result = await streamAnthropic(umansModel, thinkTextTurn(text), {
+				client,
+				omitDemotedReasoning: true,
+			}).result();
+			expect(sentBody(calls)).toContain(JSON.stringify(text).slice(1, -1));
 			expect(result.demotedReasoningBlocks).toBeUndefined();
 		});
 

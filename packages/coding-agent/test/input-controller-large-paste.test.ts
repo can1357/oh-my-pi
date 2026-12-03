@@ -87,28 +87,24 @@ describe("InputController.presentLargePasteMenu actions", () => {
 	it("wraps the paste in attachment XML collapsed to a chip, and submits the wrapped expansion", async () => {
 		const t = createContext({ choice: "Attach as a wrapped block" });
 		await t.controller.presentLargePasteMenu("line one\nline two", 2);
-		expect(t.insertTextAttachment).toHaveBeenCalledWith(
-			"line one\nline two",
-			"<attachment>\nline one\nline two\n</attachment>",
-		);
+		expect(t.editor.richText()).toEqual([{ type: "paste", n: 1, content: "line one\nline two", wrapped: true }, " "]);
 		const submitted = vi.fn();
 		t.editor.onSubmit = submitted;
 		t.editor.submit();
-		expect(submitted.mock.calls[0]?.[0].trim()).toBe("<attachment>\nline one\nline two\n</attachment>");
+		expect(submitted.mock.calls[0]?.[0].trim()).toBe('<ATT id="1">\nline one\nline two\n</ATT>');
 	});
 
 	// A cancelled menu pastes inline so the content is not lost.
 	it.each(["Paste inline", undefined])("pastes inline for choice %p", async choice => {
 		const t = createContext({ choice });
 		await t.controller.presentLargePasteMenu("payload", 1);
-		expect(t.insertTextAttachment).toHaveBeenCalledWith("payload");
+		expect(t.editor.richText()).toEqual([{ type: "paste", n: 1, content: "payload" }, " "]);
 	});
 
 	it("inserts the raw text as editable text when selected", async () => {
 		const t = createContext({ choice: "Insert as editable text" });
 		await t.controller.presentLargePasteMenu("line one\nline two", 2);
-		expect(t.insertText).toHaveBeenCalledWith("line one\nline two");
-		expect(t.insertTextAttachment).not.toHaveBeenCalled();
+		expect(t.editor.richText()).toEqual(["line one\nline two"]);
 	});
 });
 

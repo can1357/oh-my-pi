@@ -44,6 +44,7 @@ import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../sessi
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
+import { reconcileYamlConfig } from "./yaml-reconcile";
 import {
 	type AnySetting,
 	all as allSettings,
@@ -496,6 +497,18 @@ function migrateRetiredSpeechSettings(raw: RawSettings): void {
 		if (isRecord(rootObj) && leaf in rootObj) rootObj[leaf] = migrate(rootObj[leaf]);
 		const dotted = `${root}.${leaf}`;
 		if (dotted in raw) raw[dotted] = migrate(raw[dotted]);
+	}
+}
+
+function migrateBooleanSecretsEnabled(raw: RawSettings): void {
+	const secrets = raw.secrets;
+	if (Object.hasOwn(raw, "secrets.enabled") && !(isRecord(secrets) && Object.hasOwn(secrets, "enabled"))) {
+		setByPath(raw, ["secrets", "enabled"], raw["secrets.enabled"]);
+	}
+	delete raw["secrets.enabled"];
+	const canonical = raw.secrets;
+	if (isRecord(canonical) && typeof canonical.enabled === "boolean") {
+		canonical.enabled = canonical.enabled ? "on" : "off";
 	}
 }
 
@@ -3550,6 +3563,12 @@ export class Settings {
 			delete raw["power.preventDisplaySleep"];
 		}
 
+		// `images.autoResize` became the opt-out `images.noAutoResize`. An old value is dropped, not carried
+		// over: full-size images are an explicit opt-in under the new key.
+		const images = raw.images;
+		if (isRecord(images)) delete images.autoResize;
+		delete raw["images.autoResize"];
+
 		// Migration for renamed settings grep.* from search.*. (`find.*` is no
 		// longer migrated to `glob.*`: `find` is the semantic search tool now.)
 		// 1. Nested settings: search -> grep (per-property merge to avoid clobbering)
@@ -3739,6 +3758,7 @@ export class Settings {
 		);
 
 		migrateRetiredSpeechSettings(raw);
+		migrateBooleanSecretsEnabled(raw);
 
 		// BM25 tool discovery removal: tools.discoveryMode / tools.essentialOverride /
 		// mcp.discoveryMode / mcp.discoveryDefaultServers are gone with no
@@ -4229,8 +4249,10 @@ export class Settings {
 				if (shouldWrite) {
 					// Merging pending changes can reproduce the file exactly (a change reverted before the
 					// debounce fired, an external edit that already holds the value): leave it untouched.
-					const content = stringifyYamlConfig(current);
-					if (loaded.generation.kind !== "content" || loaded.generation.source !== content) {
+					// Otherwise edit the text read under the lock, so the rest of the file keeps its comments.
+					const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+					const content = reconcileYamlConfig(writePath, source, current);
+					if (content !== source) {
 						await this.#writeYamlAtomically(writePath, content);
 					}
 				}
@@ -4393,7 +4415,8 @@ export class Settings {
 					setByPath(projectSettings, ["modelRoles", role], value);
 				}
 
-				await this.#writeYamlAtomically(writePath, stringifyYamlConfig(projectSettings));
+				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
+				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(writePath, source, projectSettings));
 				this.#projectFileSettings = structuredClone(projectSettings);
 				this.#quarantinedYamlTargets.delete(projectConfigPath);
 			});
@@ -4461,7 +4484,11 @@ export class Settings {
 	 * definition: `validate` throws, unknown `items` warn. Defaults to the live layers.
 	 */
 	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
-		for (const setting of allSettings()) setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+		for (const setting of allSettings()) {
+			const raw = getByPath(merged, setting.segments);
+			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
+			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
+		}
 	}
 
 	/**

@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
 import {
 	isEnoent,
+	isRecord,
 	logger,
 	pathIsWithinLexical,
 	postmortem,
@@ -15,7 +16,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getConfig } from "./config";
+import { getIdleTimeoutMs } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -29,6 +30,7 @@ import {
 	LSP_STARTUP_MAX_MS,
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireResult,
+	type LspIdentitySplit,
 	type LspUnitParams,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
@@ -44,6 +46,7 @@ import {
 	type LspJsonRpcRequest,
 	type LspJsonRpcResponse,
 	type LspTransport,
+	type LspWorkProgress,
 	type LspWriteSink,
 	type PublishDiagnosticsParams,
 	type ServerConfig,
@@ -84,6 +87,7 @@ export class LspRequestTimeoutError extends Error {
 // =============================================================================
 
 const clients = new Map<string, LspClient>();
+const clientExitErrors = new WeakMap<LspClient, Error>();
 interface PendingClient {
 	promise: Promise<LspClient>;
 	cwd: string;
@@ -190,7 +194,11 @@ const EXIT_TAIL_BYTES = 4 * MUX_SERVER_EXIT_STDERR_BYTES;
  * when the final frame reports them, else code 0 (the daemon went away).
  * `release` drops the unit lease once the tunnel is gone.
  */
-function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTransport {
+function tunnelTransport(
+	tunnel: DaemonTunnel,
+	release: () => void,
+	identitySplit: LspIdentitySplit | undefined,
+): LspTransport {
 	const exited = Promise.withResolvers<number>();
 	let exitCode: number | null = null;
 	let serverExit: MuxServerExit | undefined;
@@ -246,6 +254,7 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
 		},
 		pid: tunnel.unit.pids[0],
 		sharedMux: true,
+		identitySplit,
 		kill() {
 			tunnel.close();
 		},
@@ -283,7 +292,7 @@ async function connectSharedLspTransport(opts: {
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
 		// reservation or lease this process can never drop. Abort is checked between steps.
 		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
-		const { scope, key, token } = reservation;
+		const { scope, key, token, identitySplit } = reservation;
 		let lease: string | undefined;
 		const release = () => {
 			if (lease) void daemon.release(lease).catch(() => {});
@@ -294,7 +303,7 @@ async function connectSharedLspTransport(opts: {
 			const opened = await daemon.open({ kind: LSP_MODULE_KIND, scope, key, params });
 			lease = opened.lease;
 			opts.signal?.throwIfAborted();
-			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release);
+			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release, identitySplit);
 		} catch (error) {
 			release();
 			// Without this the instance stays reserved and the next acquire starts a duplicate server.
@@ -314,7 +323,7 @@ async function connectSharedLspTransport(opts: {
 
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its workspace config (`getConfig(client.cwd).idleTimeoutMs`).
+ * When unset, each client evaluates against its workspace config (`getIdleTimeoutMs(client.cwd)`).
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
@@ -344,11 +353,11 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
 	if (client) {
-		const timeoutMs = getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = getIdleTimeoutMs(client.cwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	for (const c of clients.values()) {
-		const timeoutMs = getConfig(c.cwd).idleTimeoutMs;
+		const timeoutMs = getIdleTimeoutMs(c.cwd);
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
@@ -358,14 +367,6 @@ function maybeStartIdleChecker(client?: LspClient): void {
 	if (hasConfiguredIdleTimeout(client)) {
 		startIdleChecker();
 	}
-}
-
-/**
- * Whether the background idle checker interval is currently active.
- * Exported for tests.
- */
-export function isIdleCheckerRunning(): boolean {
-	return idleCheckInterval !== null;
 }
 
 /**
@@ -394,7 +395,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getConfig(client.cwd).idleTimeoutMs;
+		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -730,12 +731,22 @@ async function startMessageReader(client: LspClient): Promise<void> {
 							client.diagnosticsVersion += 1;
 							if (typeof params.version === "number") client.publishesDocumentVersions = true;
 						} else if (message.method === "$/progress" && message.params) {
-							const params = message.params as { token: string | number; value?: { kind?: string } };
+							const params = message.params as {
+								token: string | number;
+								value?: { kind?: string; title?: unknown; message?: unknown; percentage?: unknown };
+							};
 							if (params.value?.kind === "begin") {
 								progressReportingClients.add(client);
-								client.activeProgressTokens.add(params.token);
+								const progress: LspWorkProgress = {
+									title: typeof params.value.title === "string" ? params.value.title : "",
+								};
+								updateWorkProgress(progress, params.value);
+								client.activeProgressTokens.set(params.token, progress);
 								clearTimeout(projectQuietTimers.get(client));
 								countFolderLoad(client, -1);
+							} else if (params.value?.kind === "report") {
+								const progress = client.activeProgressTokens.get(params.token);
+								if (progress) updateWorkProgress(progress, params.value);
 							} else if (params.value?.kind === "end") {
 								client.activeProgressTokens.delete(params.token);
 								if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
@@ -749,6 +760,23 @@ async function startMessageReader(client: LspClient): Promise<void> {
 							if (params.state === "idle") status.idleSeq = seq;
 							else status.busySeq = seq;
 							buildStatus.set(params.uri, status);
+						} else if (message.method === "window/logMessage" && isTypeScriptLanguageServerClient(client)) {
+							const params = message.params;
+							// The wrapper may stay alive and return empty success after tsserver exits.
+							// Its error notification distinguishes that from a healthy empty response.
+							if (
+								isRecord(params) &&
+								params.type === 1 &&
+								typeof params.message === "string" &&
+								TSSERVER_EXIT_LOG.test(params.message)
+							) {
+								client.status = "error";
+								recordClientExit(
+									client,
+									new Error(`${params.message} Run lsp reload to restart TypeScript analysis.`),
+								);
+								client.resolveProjectLoaded();
+							}
 						}
 					}
 				} else if ("id" in message && message.id !== undefined) {
@@ -806,6 +834,26 @@ async function startMessageReader(client: LspClient): Promise<void> {
 			client.proc.kill();
 		}
 	}
+}
+
+function updateWorkProgress(progress: LspWorkProgress, value: { message?: unknown; percentage?: unknown }): void {
+	if (typeof value.message === "string") progress.message = value.message;
+	if (typeof value.percentage === "number") progress.percentage = value.percentage;
+}
+
+/**
+ * Describe the server's open work-done progress (project import, indexing), e.g.
+ * `importing Gradle project (45%)`; `undefined` when the server reports none.
+ */
+export function describeActiveProgress(client: LspClient): string | undefined {
+	if (client.activeProgressTokens.size === 0) return undefined;
+	const parts: string[] = [];
+	for (const { title, message, percentage } of client.activeProgressTokens.values()) {
+		let text = [title, message].filter(Boolean).join(": ") || "working";
+		if (percentage !== undefined) text += ` (${Math.round(percentage)}%)`;
+		parts.push(text);
+	}
+	return parts.join("; ");
 }
 
 /** Workspace folders a client gained after `initialize`. */
@@ -1385,6 +1433,28 @@ export function isRustAnalyzerClient(client: LspClient): boolean {
 	);
 }
 
+const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;
+
+/** `typescript-language-server`'s error log line when its tsserver child exits. */
+const TSSERVER_EXIT_LOG = /^\[tsclient\] \[tsserver\] Exited(?:\. Code: | with error\. )/;
+
+export function isTypeScriptLanguageServerClient(client: LspClient): boolean {
+	const { command, resolvedCommand } = client.config;
+	return (
+		TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(command)) ||
+		(resolvedCommand !== undefined && TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(resolvedCommand)))
+	);
+}
+
+function recordClientExit(client: LspClient, error: Error): void {
+	const failure = clientExitErrors.get(client) ?? error;
+	clientExitErrors.set(client, failure);
+	for (const pending of client.pendingRequests.values()) {
+		pending.reject(failure);
+	}
+	client.pendingRequests.clear();
+}
+
 const CLANGD_BASENAME_RE = /^clangd(?:-\d+)?(?:\.exe)?$/i;
 
 /** True when the configured or resolved binary is clangd (`clangd`, `clangd-18`, `clangd.exe`). */
@@ -1710,37 +1780,32 @@ export async function getOrCreateClient(
 			lastActivity: Date.now(),
 			startedAt: Date.now(),
 			writeQueue: Promise.resolve(),
-			activeProgressTokens: new Set(),
+			activeProgressTokens: new Map(),
 			...projectLoad.signal,
 		};
 		projectLoadExtenders.set(client, projectLoad.extend);
 
 		// Register crash recovery - remove client on process exit
 		proc.exited.then(() => {
+			// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
+			// — they are startup noise, not actionable errors.
+			const stderr = proc
+				.peekStderr()
+				.trim()
+				.split("\n")
+				.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
+				.join("\n")
+				.trim();
+			const code = proc.exitCode;
+			const err = new Error(
+				stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
+			);
 			if (clients.get(key) === client) clients.delete(key);
 			maybeStopIdleChecker();
 			client.resolveProjectLoaded();
 			client.watchedFiles?.close();
 
-			// Reject any pending requests — the server is gone, they will never complete.
-			if (client.pendingRequests.size > 0) {
-				// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
-				// — they are startup noise, not actionable errors.
-				const rawStderr = proc.peekStderr().trim();
-				const stderr = rawStderr
-					.split("\n")
-					.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
-					.join("\n")
-					.trim();
-				const code = proc.exitCode;
-				const err = new Error(
-					stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
-				);
-				for (const pending of client.pendingRequests.values()) {
-					pending.reject(err);
-				}
-				client.pendingRequests.clear();
-			}
+			recordClientExit(client, err);
 		});
 
 		// Start background message reader. The client is shared by every session
@@ -2704,13 +2769,15 @@ function sendRequestOnce(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	// Atomically increment and capture request ID
-	const id = ++client.requestId;
 	if (signal?.aborted) {
 		const reason = signal.reason instanceof Error ? signal.reason : new ToolAbortError();
 		return Promise.reject(reason);
 	}
+	// A caller can still hold the client after exit cleanup drained its pending requests.
+	const exitError = clientExitErrors.get(client);
+	if (exitError) return Promise.reject(exitError);
 
+	const id = ++client.requestId;
 	const request: LspJsonRpcRequest = {
 		jsonrpc: "2.0",
 		id,
@@ -2854,6 +2921,10 @@ export interface LspServerStatus {
 	status: "connecting" | "ready" | "error";
 	fileTypes: string[];
 	error?: string;
+	/** Open work-done progress (import, indexing) while the server is still analyzing; see {@link describeActiveProgress}. */
+	progress?: string;
+	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
+	identitySplit?: LspIdentitySplit;
 }
 
 /**
@@ -2864,6 +2935,8 @@ export function getActiveClients(): LspServerStatus[] {
 		name: client.config.command,
 		status: client.status,
 		fileTypes: client.config.fileTypes,
+		progress: describeActiveProgress(client),
+		identitySplit: client.proc.identitySplit,
 	}));
 }
 

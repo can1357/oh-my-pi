@@ -55,9 +55,9 @@ describe("InteractiveMode live settings", () => {
 		term = createModeTerminal();
 		await term.start();
 		const driver = term.frame.shell.host!.driver;
-		const identity = driver.identity;
+		const capabilities = driver.capabilities;
 		let glyphs = false;
-		Object.defineProperty(driver, "identity", { configurable: true, get: () => ({ ...identity, glyphs }) });
+		Object.defineProperty(driver, "capabilities", { configurable: true, get: () => ({ ...capabilities, glyphs }) });
 		const listeners: (() => void)[] = [];
 		vi.spyOn(driver, "onCapabilities").mockImplementation(listener => {
 			const notify = () => listener(driver.capabilities);

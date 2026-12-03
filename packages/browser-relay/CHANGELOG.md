@@ -2,14 +2,26 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Added
 
-- The side panel’s session switcher lists your previous chats; pick one to continue it.
+- Track Chrome downloads started in popups and new tabs, and wait for a specific file by name. The extension now requests Chrome’s `contentSettings` permission so a site can download multiple files without prompting.
 
 ### Fixed
 
-- New chat no longer shows “omp is working in another tab” for the chat you just left; the new chat takes the tab over. A tab another chat has now offers “New chat here” as well as “Open chat”.
-- The side panel no longer repeats a running step’s label in the working row below it.
+- Tabs that open a PDF or another extension’s page no longer stay hidden until their URL changes. Once the page loads, omp reports the tab’s destination to the agent.
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.
+
+### Fixed
+
+- Fixed starting a new chat showing "omp is working in another tab" for the chat you just left. The new chat now takes over the tab, and a tab already in use by another chat offers both "New chat here" and "Open chat".
+- Fixed the side panel repeating a running step's label in the working row below it.
 
 ## [19.2.0] - 2026-11-25
 

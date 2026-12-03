@@ -11,7 +11,13 @@
  * following the highlighted row.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, EMPTY_BLOCK, type Painter } from "@oh-my-pi/pi-tui/term/paint";
+import {
+	type Block,
+	defineRolePainter,
+	EMPTY_BLOCK,
+	type PaintContext,
+	type Painter,
+} from "@oh-my-pi/pi-tui/term/paint";
 import { highlightCode } from "@oh-my-pi/pi-tui/text/highlight";
 import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -250,7 +256,10 @@ export function defineAskCardLook(look: string, painter: Painter): void {
 	looks.set(look, painter);
 }
 
-defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
+// An ask takes room from the transcript but may still be fitted into the rows the rest of the dock leaves.
+defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
+
+function paintAskCard(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const term = termOf<{ model: AskDialogModel; look: string }>(node);
 	const look = term.look === undefined ? undefined : looks.get(term.look);
@@ -310,4 +319,4 @@ defineRolePainter("col", "omp.ask.card", (node: UiNode, cx): Block => {
 	if (skip)
 		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
 	return { rows: boxRows(theme, title(model), content, cx.width) };
-});
+}

@@ -33,6 +33,7 @@ import type { McpUpstreamStatus } from "../../mcp/host/contract";
 import {
 	addMCPServer,
 	readDisabledServers,
+	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
 	setServerDisabled,
@@ -65,7 +66,7 @@ import { parseCommandArgs } from "../../utils/command-args";
 import type { InteractiveModeContext } from "../types";
 import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
 import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
-import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
+import { cfgMcpAllowedServers, cfgMcpEnableProjectConfig } from "../../mcp/settings";
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
@@ -662,7 +663,7 @@ export class MCPCommandController {
 		]);
 	}
 
-	/** /mcp list: configured, discovered, disabled, and built-in-replaced servers. */
+	/** /mcp list: configured, discovered, mounted, disabled, and built-in-replaced servers. */
 	async #handleList(): Promise<void> {
 		const cwd = getProjectDir();
 		const userPath = getMCPConfigPath("user", cwd);
@@ -678,12 +679,15 @@ export class MCPCommandController {
 		const configServerNames = new Set(configured.flatMap(c => Object.keys(c.servers)));
 		const disabledServerNames = new Set(userConfig.disabledServers ?? []);
 
-		// Runtime-discovered servers not in config files
 		const manager = this.#ctx.mcpManager;
+		// Servers `o2ctl mcp mount` connected for this process
+		const mountedServers = manager?.listServers().filter(server => server.origin === "mounted") ?? [];
+		const mountedNames = new Set(mountedServers.map(server => server.name));
+		// Runtime-discovered servers not in config files
 		const discoveredServers: { name: string; source: SourceMeta }[] = [];
 		if (manager) {
 			for (const name of await collectMcpServerNames(this.#ctx, { userConfig, projectConfig })) {
-				if (configServerNames.has(name) || disabledServerNames.has(name)) continue;
+				if (configServerNames.has(name) || disabledServerNames.has(name) || mountedNames.has(name)) continue;
 				const source = manager.getSource(name);
 				if (source) discoveredServers.push({ name, source });
 			}
@@ -693,6 +697,7 @@ export class MCPCommandController {
 		if (
 			configServerNames.size === 0 &&
 			discoveredServers.length === 0 &&
+			mountedServers.length === 0 &&
 			disabledServerNames.size === 0 &&
 			!builtinDrops?.size
 		) {
@@ -731,19 +736,29 @@ export class MCPCommandController {
 				items.map(({ name }) => `  ${fg("accent", name)}${statusOf(name)}`),
 			);
 		}
+		section(
+			"Mounted",
+			" (o2ctl mcp mount, not saved):",
+			mountedServers.map(
+				server => `  ${fg("accent", server.name)}${statusOf(server.name)} ${fg("dim", `[${server.transport}]`)}`,
+			),
+		);
 		// Third-party servers disabled via /mcp disable
 		const disabledRows = [...disabledServerNames]
 			.filter(name => !configServerNames.has(name))
 			.map(name => `  ${fg("accent", name)}${fg("warning", " ◌ disabled")}`);
 		section("Disabled", " (discovered servers):", disabledRows);
-		// Servers a built-in transform left unconnected, with the way back
-		const replacedRows = builtinDrops
-			? [...builtinDrops].map(([name, drop]) => {
-					const detail = `${drop.reason} (${shortenPath(drop.source.path)})`;
-					return `  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${fg("dim", detail)}`;
-				})
-			: [];
+		// Servers discovery left unconnected, with the way back
+		const replacedRows: string[] = [];
+		const platformRows: string[] = [];
+		for (const [name, drop] of builtinDrops ?? []) {
+			const detail = fg("dim", `${drop.reason} (${shortenPath(drop.source.path)})`);
+			if (drop.kind === "platform")
+				platformRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ skipped:")} ${detail}`);
+			else replacedRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${detail}`);
+		}
 		section("Replaced by built-ins", " (/mcp enable <name> connects one anyway):", replacedRows);
+		section("Other platforms", " (/mcp enable <name> connects one anyway):", platformRows);
 		this.#showReport("Configured MCP Servers", lines.join("\n"));
 	}
 
@@ -878,8 +893,17 @@ export class MCPCommandController {
 		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
 		const found = await this.#findServer(name);
 		let scopeSuffix = "";
-		if (found) {
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) return showAlready();
+		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
+		if (found && !(enabled && dropped?.kind === "platform")) {
+			// An earlier `/mcp enable` past `platforms` left an allowlist entry that outranks `enabled: false`;
+			// drop it first so the disable sticks, including for a config already stuck in that state.
+			let forced = false;
+			if (!enabled) {
+				const userConfigPath = getMCPConfigPath("user", getProjectDir());
+				forced = (await readEnabledServers(userConfigPath)).includes(name);
+				if (forced) await setServerForceEnabled(userConfigPath, name, false);
+			}
+			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped) && !forced) return showAlready();
 			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
 			scopeSuffix = ` (${found.scope} config)`;
 		} else {
@@ -1049,6 +1073,7 @@ export class MCPCommandController {
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		const config = configs[name];
 		if (!config) {
@@ -1087,6 +1112,7 @@ export class MCPCommandController {
 				evalActive: session.getActiveToolNames().includes("eval"),
 			}),
 			extensionRoots: session.effectiveExtensionRoots,
+			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});
 		this.#showMCPConnectionErrors(result.errors);
 	}

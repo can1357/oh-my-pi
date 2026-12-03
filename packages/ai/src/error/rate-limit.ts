@@ -561,6 +561,8 @@ export function isUsageLimitOutcome(status: number | undefined, message: string 
  */
 export function isOpaqueStatusBody(message: string): boolean {
 	const cleaned = message
+		// The `<provider> request failed:` prefix finalize() puts on a blank body.
+		.replace(/^\S+ request failed:/, "")
 		.replace(/\b(?:429|402)\b/g, "")
 		.replace(/\b(?:http|https|status|error|code|response|message)\b/gi, "")
 		.replace(/\(?\bno body\b\)?/gi, "");
@@ -622,6 +624,51 @@ export function matchesUsageLimitText(errorMessage: string): boolean {
  */
 export function isAccountScopedCapText(message: string): boolean {
 	return ACCOUNT_SCOPED_403_PATTERN.test(message);
+}
+
+// A limit the provider states for the requested model alone. Devin answers
+// "You have reached the rate limit for this model. Please try again later or
+// switch to a different model. Your limit will reset in 20 hours" while the
+// account's quota is untouched and its other models still serve. Its "Reached
+// free model rate limit. Please switch to a different model." stays
+// account-wide: Devin does not say whether that cap is per model or pooled
+// across every free model on the login, and model-scoping a pooled cap would
+// cost one refused request per free model before rotation settles. Only wording
+// that names "this model" is model-scoped.
+const MODEL_SCOPED_LIMIT_PATTERN = /\blimit for this model\b/i;
+
+/**
+ * Whether a usage-limit refusal's text names only the requested model. For
+ * providers that state a per-model cap only in prose (Devin), which then
+ * {@link markModelScopedLimit} the error they raise.
+ */
+export function isModelScopedLimitText(message: string): boolean {
+	return MODEL_SCOPED_LIMIT_PATTERN.test(message);
+}
+
+/**
+ * Marks `error` as a usage limit the provider stated for the requested model
+ * alone (a per-model quota pool), so credential bookkeeping blocks only that
+ * model and the credential's other models keep serving. Providers mark the
+ * error they raise; `finalize` carries the mark to
+ * `AssistantMessage.errorModelScoped`.
+ */
+export function markModelScopedLimit<E extends object>(error: E): E {
+	Object.defineProperty(error, "errorModelScoped", { value: true, enumerable: false, configurable: true });
+	return error;
+}
+
+/**
+ * Whether `failure` (a raised error or a failed `AssistantMessage`) is a usage
+ * limit scoped to its model; see {@link markModelScopedLimit}.
+ */
+export function isModelScopedLimit(failure: unknown): boolean {
+	return (
+		typeof failure === "object" &&
+		failure !== null &&
+		"errorModelScoped" in failure &&
+		failure.errorModelScoped === true
+	);
 }
 
 /**

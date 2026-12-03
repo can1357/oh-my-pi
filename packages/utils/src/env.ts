@@ -1,6 +1,6 @@
-import * as os from "node:os";
 import * as path from "node:path";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { dotenvFileNames, foldEnvName, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -222,11 +222,11 @@ export function getDotenvEnvValues(
 	return [...values];
 }
 
-// Eagerly parse the user's $HOME/.env and the current project's .env (from cwd)
-const homeEnv = parseEnvFile(path.join(os.homedir(), ".env"));
+// Eagerly parse the user's $HOME/.env and the launch project's .env
+const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(getProjectDir(), ".env"));
+const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];

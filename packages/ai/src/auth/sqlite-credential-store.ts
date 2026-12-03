@@ -173,6 +173,23 @@ export function serializeCredential(provider: string, credential: AuthCredential
 	return null;
 }
 
+/**
+ * Whether `credential` serializes to the same stored `data` as `expectedData`, the
+ * compare-and-set guard of `tryDisableAuthCredentialIfMatches`/`tryUpdateAuthCredentialIfMatches`.
+ * Re-serializing drops fields kept in columns (`type`) and fixes spacing; the parsed
+ * comparison then ignores key order.
+ */
+export function credentialDataMatches(provider: string, credential: AuthCredential, expectedData: string): boolean {
+	const canonical = serializeCredential(provider, credential)?.data;
+	if (!canonical) return false;
+	if (canonical === expectedData) return true;
+	try {
+		return Bun.deepEquals(JSON.parse(canonical), JSON.parse(expectedData));
+	} catch {
+		return false;
+	}
+}
+
 function deserializeCredential(row: AuthRow): AuthCredential | null {
 	let parsed: unknown;
 	try {
@@ -731,8 +748,31 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					}
 					this.#db.run("UPDATE auth_credentials SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
 				}
+				if (this.#hasUserSecretsTable()) {
+					const secretRows = this.#db
+						.query<{ id: string; data: string; salt: string }, []>(
+							"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
+						)
+						.all();
+					for (const row of secretRows) {
+						let data: string;
+						try {
+							data = cipher.open(row);
+						} catch {
+							continue;
+						}
+						this.#db.run("UPDATE user_secrets SET data = ?, salt = NULL WHERE id = ?", [data, row.id]);
+					}
+				}
 			})
 			.immediate();
+	}
+
+	#hasUserSecretsTable(): boolean {
+		return (
+			this.#db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_secrets' LIMIT 1").get() !==
+			null
+		);
 	}
 
 	/**
@@ -772,6 +812,34 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					row.id,
 				]);
 				resealed++;
+			}
+			if (this.#hasUserSecretsTable()) {
+				const secretRows = this.#db
+					.query<{ id: string; data: string; salt: string }, []>(
+						"SELECT id, data, salt FROM user_secrets WHERE salt IS NOT NULL",
+					)
+					.all();
+				for (const row of secretRows) {
+					let plaintext: string | undefined;
+					for (const cipher of [this.#cipher, next]) {
+						if (!cipher || plaintext !== undefined) continue;
+						try {
+							plaintext = cipher.open(row);
+						} catch {}
+					}
+					if (plaintext === undefined) {
+						throw new Error(
+							`Named secret ${row.id} is sealed under a key that is neither the current nor the new one`,
+						);
+					}
+					const sealed = next.seal(plaintext);
+					this.#db.run("UPDATE user_secrets SET data = ?, salt = ? WHERE id = ?", [
+						sealed.data,
+						sealed.salt,
+						row.id,
+					]);
+					resealed++;
+				}
 			}
 			this.#cipher = await storeCredentialMasterKey(masterKey);
 			this.#db.run("COMMIT");
@@ -1890,6 +1958,17 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Whether `row`'s opened `data` is the credential `expectedData` serializes. An external writer
+	 * can store the same credential with other formatting (Python `json.dumps()` spacing,
+	 * pretty-printing, key order); comparing bytes alone would refuse every CAS against such a row.
+	 */
+	#rowDataMatches(id: number, row: CredentialStateRow, expectedData: string): boolean {
+		if (row.data === expectedData) return true;
+		const credential = deserializeCredential({ id, ...row });
+		return credential !== null && credentialDataMatches(row.provider, credential, expectedData);
+	}
+
 	tryUpdateAuthCredentialIfMatches(
 		id: number,
 		expectedData: string,
@@ -1902,7 +1981,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		const matched = this.#db
 			.transaction((): boolean => {
 				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || row.data !== expectedData) return false;
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
 				const serialized = serializeCredential(row.provider, credential);
 				if (!serialized) return false;
@@ -1944,7 +2023,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		return this.#db
 			.transaction((): boolean => {
 				const row = this.#credentialState(id);
-				if (!row || row.disabled_cause !== null || row.data !== expectedData) return false;
+				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
 				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
 			})

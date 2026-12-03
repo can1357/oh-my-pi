@@ -1,4 +1,16 @@
-import { clearSubmittedText } from "./helpers/draft";
+import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
+import { reportTextView } from "../modes/controllers/command-views";
+import { numberedChipLabel } from "../atoms/format";
+import { isUnsafeSecretName } from "../secrets/detect";
+import { normalizeSecretId } from "../secrets/id";
+import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../secrets/settings";
+import {
+	formatScheduledConfirmation,
+	formatScheduledList,
+	parseScheduleCommand,
+	type PromptScheduler,
+	resolveScheduleWhen,
+} from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
@@ -35,14 +47,76 @@ import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
-import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
-const SESSION_INPUT_HINT = "[info|delete|pin [account]]";
+const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
+const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
+const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
+const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
+/** Longest `/schedule reset` waits on a usage refresh before answering from what it already knows. */
+const SCHEDULE_RESET_LOOKUP_MS = 10_000;
+
+/** `/schedule cancel <id>|all`. */
+function scheduleCancelReply(target: string, scheduler: PromptScheduler): string {
+	if (target === "all") {
+		const count = scheduler.cancelAll();
+		return count === 0
+			? "No scheduled prompts to cancel."
+			: `Cancelled ${count} scheduled prompt${count === 1 ? "" : "s"}.`;
+	}
+	const id = Number(target.replace(/^#/, ""));
+	if (!target || !Number.isSafeInteger(id)) return "Usage: /schedule cancel <id>|all";
+	return scheduler.cancel(id)
+		? `Cancelled scheduled prompt #${id}.`
+		: `No scheduled prompt #${id}; /schedule lists them.`;
+}
+
+/**
+ * `/schedule`: list, cancel, or schedule the prompt written after the time. A prompt that
+ * cannot be scheduled stays in the editor so a long draft is never lost to a typo in the time.
+ */
+async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	const scheduler = ctx.session.scheduledPrompts;
+	const parsed = parseScheduleCommand(command.args);
+	if (parsed.kind === "list") {
+		clearSubmittedText(runtime);
+		const text = formatScheduledList(scheduler.prompts, Date.now());
+		if (scheduler.prompts.length === 0) ctx.showStatus(text);
+		else ctx.showCommandReport({ title: "Scheduled prompts", body: () => reportTextView(text) });
+		return;
+	}
+	if (parsed.kind === "cancel") {
+		clearSubmittedText(runtime);
+		ctx.showStatus(scheduleCancelReply(parsed.target, scheduler));
+		return;
+	}
+	if (refuseImages(command, runtime)) return;
+	// Submitting already took the draft out of the editor; newer typing stays after it.
+	const keepDraft = (message: string): void => {
+		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);
+		ctx.showWarning(message);
+	};
+	if (!parsed.text) {
+		keepDraft(`Write the prompt after the time, on the same or following lines. ${SCHEDULE_USAGE}`);
+		return;
+	}
+	const when = await resolveScheduleWhen(parsed.when, Date.now(), () =>
+		ctx.session.resolveRateLimitResetAt(AbortSignal.timeout(SCHEDULE_RESET_LOOKUP_MS)),
+	);
+	if ("message" in when) {
+		keepDraft(when.message);
+		return;
+	}
+	clearSubmittedText(runtime);
+	const prompt = scheduler.add(parsed.text, when.dueAt);
+	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
+}
 
 /** `/usage reset [target]`: list saved rate-limit resets, or spend the one `arg` names. */
 async function usageResetReply(arg: string, session: AgentSession): Promise<string> {
@@ -132,6 +206,25 @@ async function sessionPinReply(arg: string, session: AgentSession): Promise<stri
 	return `Pinned ${account.label} to this session for ${providerName}.`;
 }
 
+/** `/session unpin`: drop this session's pinned OAuth account so OMP picks the provider account again. */
+async function sessionUnpinReply(session: AgentSession): Promise<string> {
+	if (session.isStreaming) return "Cannot unpin an account while the session is streaming.";
+	let accountList: SessionOAuthAccountList | undefined;
+	try {
+		accountList = await session.listCurrentProviderOAuthAccounts();
+	} catch (error) {
+		return `Could not load provider accounts: ${errorMessage(error)}`;
+	}
+	if (!accountList) return "Select a model before unpinning a provider account.";
+	const { provider } = accountList;
+	const providerName = getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
+	const pinned = toSessionPinAccounts(accountList.accounts).find(account => account.active);
+	if (!session.unpinCurrentProviderOAuthAccount()) return `No ${providerName} account is pinned to this session.`;
+	return pinned
+		? `Unpinned ${pinned.label}; ${providerName} account selection is automatic again.`
+		: `Unpinned the ${providerName} account; selection is automatic again.`;
+}
+
 /**
  * Start (or reuse) the stats dashboard for this session. The Frustration page
  * judges through this session's settings and registry; its cost lands on this
@@ -191,7 +284,127 @@ function renderJobsText(session: AgentSession, full: boolean): string {
 	return ["Background Jobs", `Running: ${tree.running.length}`, "", `${fence}text`, body, fence].join("\n");
 }
 
+async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	clearSubmittedText(runtime);
+	const [action, name, extra] = command.args.trim().split(/\s+/, 3);
+	if (
+		extra !== undefined ||
+		(action === "list" && name !== undefined) ||
+		(action === "rm" && name === undefined) ||
+		(action && action !== "list" && action !== "add" && action !== "rm")
+	) {
+		ctx.showWarning(SECRETS_USAGE);
+		return;
+	}
+
+	try {
+		if (!action || action === "list") {
+			const store = await ctx.session.userSecretStore;
+			const saved = store.listMeta().map(({ id }) => `  @s:${id}`);
+			const lock = currentTheme().symbols.symbol("chip.secret");
+			const ephemeral = (ctx.session.obfuscator?.getNamedSecrets() ?? [])
+				.filter(entry => entry.ephemeral && entry.n !== undefined)
+				.map(({ n }) => `  ${numberedChipLabel(lock, n)}`);
+			const source = store.encrypted ? "OS keychain" : "agent.db (OS keychain unavailable)";
+			const text = [
+				`Storage: ${source}`,
+				"Saved secrets:",
+				...(saved.length ? saved : ["  None"]),
+				"Session-only secrets:",
+				...(ephemeral.length ? ephemeral : ["  None"]),
+			].join("\n");
+			ctx.showCommandReport({ title: "Secrets", body: () => reportTextView(text) });
+			return;
+		}
+
+		if (action === "rm") {
+			const id = normalizeSecretId(name!);
+			if (!id || isUnsafeSecretName(name!, "")) {
+				ctx.showWarning("Invalid or unsafe secret name.");
+				return;
+			}
+			const store = await ctx.session.userSecretStore;
+			if (!store.delete(id)) {
+				ctx.showWarning("Saved secret not found.");
+				return;
+			}
+			ctx.session.obfuscator?.removeNamedSecret(id);
+			ctx.invalidateSecretsAutocomplete();
+			ctx.showStatus(`Removed @s:${id}`);
+			return;
+		}
+
+		if (!isSecretsPasteEnabled(cfgSecretsEnabled.get(ctx.settings))) {
+			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
+			return;
+		}
+		const rawName = name ?? (await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }));
+		if (rawName === undefined) return;
+		const id = normalizeSecretId(rawName);
+		if (!id || isUnsafeSecretName(rawName, "")) {
+			ctx.showWarning("Invalid or unsafe secret name.");
+			return;
+		}
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true });
+		if (value === undefined) return;
+		if (!value) {
+			ctx.showWarning("A secret value cannot be empty.");
+			return;
+		}
+		if (id === normalizeSecretId(value) || isUnsafeSecretName(rawName, value)) {
+			ctx.showWarning("The name resembles a secret value. Choose a different name.");
+			return;
+		}
+		const store = await ctx.session.userSecretStore;
+		if (store.has(id) && store.get(id) !== value) {
+			if (!(await ctx.showHookConfirm("Overwrite secret?", `Replace the saved value for @s:${id}?`))) return;
+		}
+		store.set(id, value);
+		ctx.invalidateSecretsAutocomplete();
+		try {
+			await ctx.session.registerNamedSecret(id, value);
+		} catch {
+			ctx.showWarning("Secret saved, but it could not be activated in this session.");
+			return;
+		}
+		if (!store.encrypted) ctx.showWarning("Saved in agent.db (OS keychain unavailable).");
+		ctx.showStatus(`Saved @s:${id}`);
+	} catch {
+		ctx.showWarning("Could not access saved secrets.");
+	}
+}
+
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
+	{
+		name: "secrets",
+		icon: "lock",
+		description: "Manage saved and session secrets (list, add, rm)",
+		subcommands: subcommands({
+			list: "List saved and session-only secrets",
+			add: "Save a secret using hidden input",
+			rm: "Remove a saved secret",
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: handleSecretsTui,
+	},
+	{
+		name: "schedule",
+		icon: "history",
+		description: "Send a prompt later: after a duration, at a time, or when the rate limit resets",
+		subcommands: subcommands({
+			list: "List scheduled prompts",
+			cancel: ["Cancel a scheduled prompt", "<id>|all"],
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const count = runtime.ctx.session.scheduledPrompts.prompts.length;
+			return count === 0 ? undefined : `Scheduled: ${count}`;
+		},
+		handleTui: handleScheduleTui,
+	},
 	{
 		name: "todo",
 		icon: "todo",
@@ -232,6 +445,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			info: "Show session info and stats",
 			delete: "Delete current session and return to selector",
 			pin: ["Pin a stored OAuth account to the current provider for this session", "[account]"],
+			unpin: "Unpin the current provider's account so it is selected automatically again",
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -250,6 +464,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (verb === "pin") {
 				await runtime.output(await sessionPinReply(rest, session));
+				return;
+			}
+			if (verb === "unpin" && !rest) {
+				await runtime.output(await sessionUnpinReply(session));
 				return;
 			}
 			if (verb !== "delete" || rest) return usage(SESSION_USAGE, runtime);
@@ -290,7 +508,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(await sessionPinReply(rest, ctx.session));
 				ctx.statusLine.refresh();
 			} else if (verb === "pin") await ctx.showSessionPinSelector();
-			else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
+			else if (verb === "unpin" && !rest) {
+				ctx.showStatus(await sessionUnpinReply(ctx.session));
+				ctx.statusLine.refresh();
+			} else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
 			else ctx.showStatus(SESSION_USAGE);
 			clearSubmittedText(runtime);
 		},
@@ -446,7 +667,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},
 		handle: async (_command, runtime) => {
-			await runtime.output(buildContextReportText(runtime));
+			await runtime.output(await buildContextReportText(runtime));
 		},
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},

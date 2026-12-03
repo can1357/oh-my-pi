@@ -37,6 +37,7 @@ import {
 	loadAllMCPConfigs,
 	validateServerConfig,
 } from "./config";
+import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
 import type { HostLinkReattach } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
@@ -56,7 +57,7 @@ import type {
 	MCPAuthChallenge,
 	MCPGetPromptResult,
 	MCPPrompt,
-	MCPRequestOptions,
+	MCPInputRequestOptions,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourceTemplate,
@@ -247,6 +248,8 @@ export interface MCPDiscoverOptions {
 	extensionRoots?: EffectiveExtensionRoots;
 	/** What the session offers natively, for built-in transforms; omitted: none applies. */
 	builtinTransforms?: MCPTransformContext;
+	/** The session's server allow-list (`mcp.allowedServers`, `--only-mcp`); omitted or empty: none applies. */
+	allowedServers?: readonly string[];
 	/** Called when MCP server connection state changes. */
 	onStatus?: (event: McpConnectionStatusEvent) => void;
 	/** Non-blocking discovery window in milliseconds; environment override wins. */
@@ -327,12 +330,61 @@ export interface MCPManagerApi {
 	readServerResource(
 		name: string,
 		uri: string,
-		options?: MCPRequestOptions,
+		options?: MCPInputRequestOptions,
 	): Promise<MCPResourceReadResult | undefined>;
 	/** Server-provided instructions by server name. */
 	getServerInstructions(): Map<string, string>;
 	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
 	reconcileBrowserFilter(enabled: boolean): Promise<void>;
+	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
+	mountServer(name: string, config: MCPServerConfig | undefined, options?: MCPMountOptions): Promise<MCPServerSummary>;
+	/** Disconnect and forget a mounted server; rejects for configured or unknown names. */
+	unmountServer(name: string): Promise<void>;
+	/** Manual reconnect (`/mcp reconnect` semantics: restart upstream, reload tools); rejects when it fails. */
+	restartServer(name: string): Promise<MCPServerSummary>;
+	/** Every configured, connected, and mounted server, sorted by name. */
+	listServers(): MCPServerSummary[];
+	/** One server's detail, undefined when unknown. */
+	describeServer(name: string): MCPServerDetail | undefined;
+}
+
+/** Where a server in {@link MCPManagerApi.listServers} comes from. */
+export type MCPServerOrigin = "config" | "mounted";
+
+/** One server a manager knows: `o2ctl mcp list`, `/mcp list`. Plain data (crosses worker threads). */
+export interface MCPServerSummary {
+	name: string;
+	origin: MCPServerOrigin;
+	transport: "stdio" | "http" | "sse";
+	status: "connected" | "connecting" | "disconnected";
+	/** Registry names of the server's tools (`mcp__…`), sorted. */
+	tools: string[];
+	/** Newest connect failure, while not connected. */
+	error?: string;
+}
+
+/** {@link MCPServerSummary} plus what `o2ctl mcp status` shows. */
+export interface MCPServerDetail extends MCPServerSummary {
+	resources: number;
+	resourceTemplates: number;
+	prompts: number;
+	/** Upstream state the host last reported (`getServerRuntime`). */
+	runtime?: McpUpstreamStatus;
+	/** Server-provided instructions, when the config keeps them. */
+	instructions?: string;
+}
+
+/** Options of {@link MCPManagerApi.mountServer}. */
+export interface MCPMountOptions {
+	/** Replace a mounted server of the same name (never a configured one). */
+	replace?: boolean;
+	/** Aborts the connect; nothing stays mounted or leased. */
+	signal?: AbortSignal;
+}
+
+/** A server mounted at runtime: the config it connects with, in memory only. */
+interface MountedServer {
+	readonly config: MCPServerConfig;
 }
 
 /** Process-global MCP manager accessors a subagent worker installs in place of its own (empty) slot. */
@@ -473,6 +525,8 @@ export class MCPManager implements MCPManagerApi {
 	#pendingReconnections = new Map<string, Promise<MCPServerConnection | null>>();
 	/** Preserved configs for reconnection after connection loss. */
 	#serverConfigs = new Map<string, MCPServerConfig>();
+	/** Servers mounted at runtime ({@link mountServer}), by name; kept across {@link disconnectAll}, never written to config. */
+	#mounts = new Map<string, MountedServer>();
 	#discoverOptions: MCPDiscoverOptions | undefined;
 	#browserFilterMutationTail: Promise<void> = Promise.resolve();
 	/** Settles when the latest {@link MCPManager.discoverAndConnect} call does; reconciles wait on it. */
@@ -842,6 +896,7 @@ export class MCPManager implements MCPManagerApi {
 				filterBrowser: options?.filterBrowser,
 				extensionRoots: options?.extensionRoots,
 				builtinTransforms: options?.builtinTransforms,
+				allowedServers: options?.allowedServers,
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -852,7 +907,7 @@ export class MCPManager implements MCPManagerApi {
 		}
 		const { configs, exaApiKeys, sources } = loadedConfigs;
 		const result = await this.connectServers(
-			configs,
+			await this.#withMounts(configs),
 			sources,
 			options?.onStatus,
 			options?.startupTimeoutMs,
@@ -860,6 +915,26 @@ export class MCPManager implements MCPManagerApi {
 		);
 		result.exaApiKeys = exaApiKeys;
 		return result;
+	}
+
+	/**
+	 * `configs` plus every mount not connected now, so mounts outlive `/mcp reload`. A mount whose
+	 * name the config now defines is dropped: the config entry wins.
+	 */
+	async #withMounts(configs: Record<string, MCPServerConfig>): Promise<Record<string, MCPServerConfig>> {
+		if (this.#mounts.size === 0) return configs;
+		const merged = { ...configs };
+		for (const [name, mount] of this.#mounts) {
+			if (name in configs) {
+				logger.warn("MCP config now defines a mounted server; the config entry replaces the mount", {
+					path: `mcp:${name}`,
+				});
+				await this.#forgetMount(name);
+				continue;
+			}
+			merged[name] = mount.config;
+		}
+		return merged;
 	}
 
 	/** Load configs and remember which servers built-in transforms dropped. */
@@ -908,6 +983,7 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: options.filterBrowser,
 			extensionRoots: options.extensionRoots,
 			builtinTransforms: options.builtinTransforms,
+			allowedServers: options.allowedServers,
 		});
 		// Every server whose resolution depends on the flag: project-level ones
 		// known now, plus project-level ones the enabled load resolves.
@@ -918,6 +994,7 @@ export class MCPManager implements MCPManagerApi {
 		for (const name in loaded.sources) {
 			if (loaded.sources[name]?.level === "project") affected.add(name);
 		}
+		for (const name of this.#mounts.keys()) affected.delete(name);
 		if (affected.size === 0) return;
 		await Promise.all([...affected].map(name => this.disconnectServer(name)));
 		const configs: Record<string, MCPServerConfig> = {};
@@ -943,12 +1020,13 @@ export class MCPManager implements MCPManagerApi {
 			filterBrowser: false,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 		});
 		const browserConfigs: Record<string, MCPServerConfig> = {};
 		const browserSources: Record<string, SourceMeta> = {};
 		for (const name in loaded.configs) {
 			const config = loaded.configs[name];
-			if (!config || !isBrowserMCPServer(name, config)) continue;
+			if (!config || this.#mounts.has(name) || !isBrowserMCPServer(name, config)) continue;
 			browserConfigs[name] = config;
 			const source = loaded.sources[name];
 			if (source) browserSources[name] = source;
@@ -963,7 +1041,7 @@ export class MCPManager implements MCPManagerApi {
 		const names = new Set<string>();
 		for (const name in browserConfigs) names.add(name);
 		for (const [name, config] of this.#serverConfigs) {
-			if (isBrowserMCPServer(name, config)) names.add(name);
+			if (!this.#mounts.has(name) && isBrowserMCPServer(name, config)) names.add(name);
 		}
 		await Promise.all([...names].map(name => this.disconnectServer(name)));
 		this.#discoverOptions = { ...options, filterBrowser: true };
@@ -1536,7 +1614,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Servers the newest config load left unconnected because a built-in
-	 * transform dropped them, by name. `/mcp list` and the extensions dashboard
+	 * transform dropped them or their `platforms` omit this OS, by name. `/mcp list` and the extensions dashboard
 	 * report them; connecting one by name removes it.
 	 */
 	getBuiltinDrops(): ReadonlyMap<string, MCPDroppedServer> {
@@ -1645,12 +1723,206 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Get all known server names (connected, connecting, or discovered).
+	 * Get all known server names (connected, connecting, discovered, or mounted).
 	 */
 	getAllServerNames(): string[] {
 		return Array.from(
-			new Set([...this.#sources.keys(), ...this.#connections.keys(), ...this.#pendingConnections.keys()]),
+			new Set([
+				...this.#sources.keys(),
+				...this.#connections.keys(),
+				...this.#pendingConnections.keys(),
+				...this.#mounts.keys(),
+			]),
 		);
+	}
+
+	/** Whether `name` is a server this manager knows: configured, connected, connecting, or mounted. */
+	#isKnown(name: string): boolean {
+		return (
+			this.#mounts.has(name) ||
+			this.#sources.has(name) ||
+			this.#serverConfigs.has(name) ||
+			this.#connections.has(name) ||
+			this.#pendingConnections.has(name)
+		);
+	}
+
+	listServers(): MCPServerSummary[] {
+		const names = new Set([...this.getAllServerNames(), ...this.#serverConfigs.keys()]);
+		return [...names]
+			.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+			.map(name => this.#summarize(name));
+	}
+
+	describeServer(name: string): MCPServerDetail | undefined {
+		if (!this.#isKnown(name)) return undefined;
+		const connection = this.#connections.get(name);
+		const detail: MCPServerDetail = {
+			...this.#summarize(name),
+			resources: connection?.resources?.length ?? 0,
+			resourceTemplates: connection?.resourceTemplates?.length ?? 0,
+			prompts: connection?.prompts?.length ?? 0,
+		};
+		const runtime = this.#runtimes.get(name);
+		if (runtime) detail.runtime = runtime;
+		if (connection && connection.config.instructions !== false && connection.instructions) {
+			detail.instructions = connection.instructions;
+		}
+		return detail;
+	}
+
+	#summarize(name: string): MCPServerSummary {
+		const config = this.getServerConfig(name) ?? this.#mounts.get(name)?.config;
+		const status = this.getConnectionStatus(name);
+		const summary: MCPServerSummary = {
+			name,
+			origin: this.#mounts.has(name) ? "mounted" : "config",
+			transport: config?.type ?? "stdio",
+			status,
+			// `#tools` is kept sorted by name.
+			tools: this.#tools.filter(tool => tool.mcpServerName === name).map(tool => tool.name),
+		};
+		const error = status === "connected" ? undefined : this.#lastConnectErrors.get(name);
+		if (error !== undefined) summary.error = error;
+		return summary;
+	}
+
+	async mountServer(
+		name: string,
+		config: MCPServerConfig | undefined,
+		options: MCPMountOptions = {},
+	): Promise<MCPServerSummary> {
+		const { replace = false, signal } = options;
+		const nameError = validateServerName(name);
+		if (nameError) throw new Error(nameError);
+		signal?.throwIfAborted();
+		const activate = config === undefined;
+		this.#assertMountable(name, activate, replace);
+		const resolved = config ?? (await this.#loadInactiveConfig(name));
+		const configErrors = validateServerConfig(name, resolved);
+		if (configErrors.length > 0) throw new Error(configErrors.join("; "));
+		signal?.throwIfAborted();
+		// The lookup awaited: a discovery or another mount may have claimed the name since.
+		this.#assertMountable(name, activate, replace);
+
+		const mount: MountedServer = { config: resolved };
+		const replacing = this.#mounts.has(name);
+		this.#mounts.set(name, mount);
+		let dropping: Promise<void> | undefined;
+		const drop = (): Promise<void> => {
+			dropping ??= this.#mounts.get(name) === mount ? this.#forgetMount(name) : Promise.resolve();
+			return dropping;
+		};
+		const onAbort = (): void => void drop();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			if (replacing) await this.#teardownServer(name);
+			if (this.#mounts.get(name) !== mount) throw new Error(`MCP mount "${name}" was replaced while connecting`);
+			signal?.throwIfAborted();
+			if (activate) this.#builtinDrops.delete(name);
+			await this.#connectMount(name, mount);
+			signal?.throwIfAborted();
+		} catch (error) {
+			await drop();
+			throw signal?.aborted ? signal.reason : error;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+		return this.#summarize(name);
+	}
+
+	async unmountServer(name: string): Promise<void> {
+		if (!this.#mounts.has(name)) {
+			throw new Error(
+				this.#isKnown(name)
+					? `"${name}" is a configured MCP server, not a mount`
+					: `MCP server "${name}" is not mounted`,
+			);
+		}
+		await this.#forgetMount(name);
+		await this.#ownerToolsRun?.catch(() => {});
+	}
+
+	async restartServer(name: string): Promise<MCPServerSummary> {
+		if (!this.#isKnown(name)) throw new Error(`Unknown MCP server "${name}"`);
+		// A mount outlives `disconnectAll`, which forgets the config a reconnect reads.
+		const mount = this.#mounts.get(name);
+		if (mount && !this.#serverConfigs.has(name)) this.#serverConfigs.set(name, mount.config);
+		const connection = await this.reconnectServer(name, { manual: true });
+		if (!connection) {
+			const reason = this.#lastConnectErrors.get(name);
+			throw new Error(`Failed to restart MCP server "${name}"${reason ? `: ${reason}` : ""}`);
+		}
+		await this.#ownerToolsRun?.catch(() => {});
+		return this.#summarize(name);
+	}
+
+	/** Reject a mount of `name` that would shadow a configured server or, without `replace`, another mount. */
+	#assertMountable(name: string, activate: boolean, replace: boolean): void {
+		if (this.#mounts.has(name)) {
+			if (!replace) throw new Error(`"${name}" is already mounted; replace it to swap its config`);
+			return;
+		}
+		if (!this.#isKnown(name)) return;
+		if (activate && this.getConnectionStatus(name) !== "disconnected") {
+			throw new Error(`"${name}" is already connected`);
+		}
+		throw new Error(`"${name}" is a configured MCP server`);
+	}
+
+	/**
+	 * Config of server `name` as discovery finds it while ignoring that it is inactive (`enabled: false`,
+	 * user `disabledServers`, built-in drop), with the discovery's project-config opt-out. Writes nothing.
+	 */
+	async #loadInactiveConfig(name: string): Promise<MCPServerConfig> {
+		const options = this.#discoverOptions;
+		const loaded = await this.loadConfigs(this.cwd, {
+			enableProjectConfig: options?.enableProjectConfig,
+			filterExa: false,
+			filterBrowser: false,
+			extensionRoots: options?.extensionRoots,
+			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
+			activate: name,
+		});
+		const config = loaded.configs[name];
+		if (!config) throw new Error(`"${name}" is not a configured MCP server; give a command or URL to mount it`);
+		return config;
+	}
+
+	/**
+	 * Connect `mount` as `name` now, outside the startup window and without a background retry; settles
+	 * once its tools are published and the owner's tools-changed handler has seen them.
+	 */
+	async #connectMount(name: string, mount: MountedServer): Promise<void> {
+		this.#serverConfigs.set(name, mount.config);
+		this.#emitConnectionStatus({ type: "connecting", serverNames: [name] });
+		const attempt = this.#connectAndWireServer(name, mount.config, undefined, this.#epoch);
+		// Registered as the server's reconnect: status reads `connecting`, and waiters join it.
+		const pending = attempt.catch(() => null);
+		this.#pendingReconnections.set(name, pending);
+		try {
+			await attempt;
+		} catch (error) {
+			const scope = this.#serverScopes.get(name);
+			if (this.#mounts.get(name) === mount && !(scope && isAbortedHandshake(scope.signal, error))) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.#emitConnectionStatus({ type: "failed", serverName: name, error: message });
+			}
+			throw error;
+		} finally {
+			if (this.#pendingReconnections.get(name) === pending) this.#pendingReconnections.delete(name);
+		}
+		this.#emitConnectionStatus({ type: "connected", serverName: name });
+		// The connect started the owner's refresh without awaiting it.
+		await this.#ownerToolsRun?.catch(() => {});
+	}
+
+	/** Forget mount `name` and tear its server down. */
+	#forgetMount(name: string): Promise<void> {
+		this.#mounts.delete(name);
+		this.#lastConnectErrors.delete(name);
+		return this.#teardownServer(name);
 	}
 
 	/**
@@ -1683,9 +1955,15 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Disconnect from a specific server.
+	 * Disconnect from a specific server; a mounted one is forgotten too.
 	 */
-	async disconnectServer(name: string): Promise<void> {
+	disconnectServer(name: string): Promise<void> {
+		if (this.#mounts.has(name)) return this.#forgetMount(name);
+		return this.#teardownServer(name);
+	}
+
+	/** Disconnect `name` and drop everything known about its connection; a mount record stays. */
+	async #teardownServer(name: string): Promise<void> {
 		this.#startupServers.delete(name);
 		this.#startupFailures.delete(name);
 		this.#startupUpdates.delete(name);
@@ -1897,19 +2175,24 @@ export class MCPManager implements MCPManagerApi {
 
 	/**
 	 * Discover the server again and replace everything memoized from it: tools
-	 * now, resources and prompts in the background. The server is not ready
-	 * while this runs, and stays so when it fails.
+	 * now, resources and prompts in the background through the returned
+	 * `catalog`, which never rejects. The server is not ready while the tools
+	 * reload, and stays so when it fails.
 	 */
-	async #reloadServer(name: string, connection: HostedMCPConnection, signal?: AbortSignal): Promise<void> {
+	async #reloadServer(
+		name: string,
+		connection: HostedMCPConnection,
+		signal?: AbortSignal,
+	): Promise<{ catalog: Promise<void> }> {
 		this.#ready.delete(name);
 		await discoverServer(connection, { signal });
 		const serverTools = await listTools(connection, { signal });
-		if (this.#connections.get(name) !== connection) return;
+		if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
 		this.#publishServerTools(name, connection, serverTools);
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
-		void this.#loadServerResourcesAndPrompts(name, connection);
+		return { catalog: this.#loadServerResourcesAndPrompts(name, connection) };
 	}
 
 	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
@@ -1965,7 +2248,9 @@ export class MCPManager implements MCPManagerApi {
 	 * The link took a new attachment (the host was replaced, a credential
 	 * refresh or a reconnect retargeted it): what the server offers may differ,
 	 * so reload it, unless a reconnect in flight does. The returned promise
-	 * settles with that reload, which is what the link counts as the recovery.
+	 * settles with that reload and the catalog load it starts, which is what
+	 * the link counts as the recovery: a listing refused on refreshed
+	 * credentials ends it instead of refreshing them again.
 	 */
 	#linkReattached(name: string, change: HostLinkReattach): Promise<void> | undefined {
 		const connection = this.#connections.get(name);
@@ -1981,9 +2266,11 @@ export class MCPManager implements MCPManagerApi {
 		}
 		logger.debug("MCP host link re-attached", { path: `mcp:${name}` });
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
+		let catalog: Promise<void> = Promise.resolve();
 		const reload: Promise<void> = this.#reloadServer(name, connection, signal)
 			.then(
-				() => {
+				loaded => {
+					catalog = loaded.catalog;
 					if (this.#ready.has(name)) this.#emitConnectionStatus({ type: "connected", serverName: name });
 				},
 				error => {
@@ -1997,7 +2284,7 @@ export class MCPManager implements MCPManagerApi {
 				if (this.#pendingReloads.get(name) === reload) this.#pendingReloads.delete(name);
 			});
 		this.#pendingReloads.set(name, reload);
-		return reload;
+		return reload.then(() => catalog);
 	}
 
 	/** Wire a stored connection's link: one reconnect when the link cannot re-attach by itself. */
@@ -2295,7 +2582,7 @@ export class MCPManager implements MCPManagerApi {
 	async readServerResource(
 		name: string,
 		uri: string,
-		options?: MCPRequestOptions,
+		options?: MCPInputRequestOptions,
 	): Promise<MCPResourceReadResult | undefined> {
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;
@@ -2318,7 +2605,7 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		promptName: string,
 		args?: Record<string, string>,
-		options?: MCPRequestOptions,
+		options?: MCPInputRequestOptions,
 	): Promise<MCPGetPromptResult | undefined> {
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;

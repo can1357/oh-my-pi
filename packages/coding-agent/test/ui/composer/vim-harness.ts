@@ -136,11 +136,6 @@ export class VimComposer {
 		return this.composer.completing();
 	}
 
-	/** Insert an atom (a chip the draft shows as `label`) at the caret, followed by a space. */
-	insertAtom(label: string): void {
-		this.composer.insertAtom(label, `<${label}>`);
-	}
-
 	/** An edit the terminal made in the field itself (a native caret move, Tern's own typing). */
 	applyHostEdit(edit: { len: number; from: number; to: number; cursor: number; text: string }): void {
 		const { node, field } = this.composer;

@@ -5,6 +5,7 @@ import {
 	getActiveOrPendingClient,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	isTypeScriptLanguageServerClient,
 	listCargoManifests,
 	type LspServerStatus,
 	notifySaved,
@@ -15,7 +16,7 @@ import {
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getServersForFile, type LspConfig, loadConfig } from "./config";
+import { getConfig, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
 import type { LspClient, ServerConfig } from "./types";
 
 /**
@@ -55,9 +56,10 @@ export interface LspWarmupOptions {
 
 export function discoverStartupLspServers(
 	cwd: string,
+	sourcePolicy: LspSourcePolicy,
 	status: LspStartupServerInfo["status"] = "connecting",
 ): LspStartupServerInfo[] {
-	const config = loadConfig(cwd);
+	const config = getConfig(cwd, sourcePolicy);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
 		status,
@@ -73,8 +75,12 @@ export function discoverStartupLspServers(
  * @param options - Optional callbacks for progress reporting
  * @returns Status of each server that was started
  */
-export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = loadConfig(cwd);
+export async function warmupLspServers(
+	cwd: string,
+	sourcePolicy: LspSourcePolicy,
+	options?: LspWarmupOptions,
+): Promise<LspWarmupResult> {
+	const config = getConfig(cwd, sourcePolicy);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -260,6 +266,11 @@ export function reloadConfigurationParams(config: ServerConfig): { settings: Rec
 
 export async function reloadServer(client: LspClient, serverName: string, signal?: AbortSignal): Promise<string> {
 	throwIfAborted(signal);
+	if (serverName === "typescript-language-server" || isTypeScriptLanguageServerClient(client)) {
+		// The wrapper can still acknowledge writes after its tsserver child dies.
+		// Replacing the wrapper, not refreshing its settings, recovers that child.
+		return restartServer(client, serverName);
+	}
 	// Gate on the binary: some servers (Roslyn) crash on an unknown method (#8571).
 	if (isRustAnalyzerClient(client) || serverName === "rust-analyzer") {
 		// reloadWorkspace refreshes only the projects found at initialize; a new crate needs a restart.

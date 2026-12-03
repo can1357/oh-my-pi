@@ -5,6 +5,7 @@ import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { getSessionOwnersDir, getSessionsDir, getTestTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import {
+	acquireFileLockSync,
 	type FileLockHandle,
 	isFileLockHeld,
 	tryAcquireFileLock,
@@ -580,6 +581,9 @@ const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; 
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
+/** Suffix of the draft marker written beside a claimed session's lease. */
+const DRAFT_MARKER_SUFFIX = ".draft.json";
+
 /**
  * A test run never touches the real state dir for session ownership leases:
  * bun test processes use one per-user directory in the OS temp dir. It is
@@ -684,9 +688,27 @@ export function probeSessionLeases(sessionIds: readonly string[]): SessionLeaseR
 
 /** Serialize draft registration against project moves in this profile. */
 export function tryAcquireProjectMoveLock(): FileLockHandle | null {
+	return tryAcquireFileLock(projectMoveLockPath());
+}
+
+/**
+ * The project-move lock for registering a draft. Another session start holds it
+ * for milliseconds, so concurrent starts take turns; a project move holds it
+ * for its whole run, so a start during one fails.
+ */
+function acquireDraftMoveLock(): FileLockHandle {
+	const lockPath = projectMoveLockPath();
+	try {
+		return acquireFileLockSync(lockPath, { retries: 40, retryDelayMs: 25 });
+	} catch {
+		throw new Error("Cannot start an OMP session during a project move; retry shortly");
+	}
+}
+
+function projectMoveLockPath(): string {
 	const sessions = getSessionsDir();
 	fs.mkdirSync(sessions, { recursive: true });
-	return tryAcquireFileLock(path.join(sessions, ".project-move"));
+	return path.join(sessions, ".project-move");
 }
 
 /** Check draft ownership while the caller holds the project-move lock. */
@@ -700,8 +722,15 @@ export function findActiveSessionDraft(affected: (cwd: string) => boolean): stri
 		throw error;
 	}
 	for (const name of names) {
-		if (!name.endsWith(".draft.json")) continue;
+		if (!name.endsWith(DRAFT_MARKER_SUFFIX)) continue;
 		const file = path.join(dir, name);
+		try {
+			// The marker's basename is the lease path's basename, including hashed IDs.
+			// A dead owner can leave a stale or partially written marker; don't open it.
+			if (!isFileLockHeld(file.slice(0, -DRAFT_MARKER_SUFFIX.length))) continue;
+		} catch {
+			// An indeterminate probe must not let a move proceed past a live draft.
+		}
 		try {
 			const draft: { id?: unknown; cwd?: unknown; directories?: unknown } = JSON.parse(
 				fs.readFileSync(file, "utf-8"),
@@ -1083,6 +1112,11 @@ export class FileSessionStorage implements SessionStorage {
 		const target = sessionPublishTarget(fpath);
 		const dir = path.dirname(target);
 		this.ensureDirSync(dir);
+		// Check freshness before staging: when the file already diverged, the
+		// locked re-check below can only fail, so a staged temp would be written
+		// only to be discarded. Session sizes reach hundreds of MB, so a
+		// contested publish must not pay a full-body write on every attempt.
+		this.#assertExpectedSize(target, options?.expectedSize);
 		const tempPath = sessionStagingPath(target);
 		try {
 			stage(tempPath);
@@ -1212,8 +1246,13 @@ export class FileSessionStorage implements SessionStorage {
 		// its referent, so the rename does not replace the link.
 		const target = sessionPublishTarget(fpath);
 		const dir = path.resolve(target, "..");
-		const tempPath = sessionStagingPath(target);
 		await fs.promises.mkdir(dir, { recursive: true });
+		// As {@link #publishSync}: check freshness before staging so a publish
+		// that is already doomed does not write a full-body temp only to
+		// discard it. A superseded rewrite skips staging for the same reason.
+		if (options?.commitGuard && !options.commitGuard()) return;
+		this.#assertExpectedSize(target, options?.expectedSize);
+		const tempPath = sessionStagingPath(target);
 		try {
 			await stage(tempPath);
 		} catch (err) {
@@ -1405,12 +1444,11 @@ export class FileSessionStorage implements SessionStorage {
 		if (!held) {
 			let lease: FileLockHandle | null;
 			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
-			const moveLock = draftCwd === undefined ? undefined : tryAcquireProjectMoveLock();
-			if (moveLock === null) throw new Error("Cannot start an OMP session during a project move; retry shortly");
+			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
 				lease = tryAcquireSessionLease(sessionId);
 				if (lease && draftCwd !== undefined) {
-					const marker = `${sessionLeasePath(sessionId, true)}.draft.json`;
+					const marker = `${sessionLeasePath(sessionId, true)}${DRAFT_MARKER_SUFFIX}`;
 					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
 					try {
 						fs.writeFileSync(

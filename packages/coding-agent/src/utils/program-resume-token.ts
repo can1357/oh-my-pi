@@ -1,7 +1,8 @@
 // Import only side-effect-free modules here: `cli.ts` loads this file before `--profile` is applied, and
 // `@oh-my-pi/pi-utils` (barrel) or `pi-utils/env` would load the default profile's `.env` first.
 import * as path from "node:path";
-import { dotenvDefinesKey, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
+import { deleteEnvName, dotenvDefinesKey, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 
 /** Environment variable carrying the per-terminal OSC 7577 token. */
 export const OSC_7577_TOKEN_ENV = "OSC7577_TOKEN";
@@ -52,7 +53,7 @@ function parseResumePrefix(raw: string): string[] | undefined {
 }
 
 /**
- * Capture `OMP_RESUME_PREFIX` once and delete it from `process.env`. Later calls
+ * Capture `OMP_RESUME_PREFIX` once and remove it from `process.env` and the OS environment. Later calls
  * do nothing. A value a project dotenv file supplied is rejected, since the
  * terminal would run it on restore: it must be in the environment omp was
  * exec'd with. `readLaunch` supplies that environment (a seam for tests); when it
@@ -67,9 +68,7 @@ export function captureProgramResumePrefix(
 	if (raw === undefined) return;
 	// Read the launch environment before deleting: without procfs it is a snapshot of this very env.
 	const launched = readLaunch();
-	try {
-		delete process.env[RESUME_PREFIX_ENV];
-	} catch {}
+	unsetEnv([RESUME_PREFIX_ENV]);
 	const fromLauncher = launched
 		? launched.get(RESUME_PREFIX_ENV) === raw
 		: !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
@@ -77,16 +76,15 @@ export function captureProgramResumePrefix(
 }
 
 /**
- * Capture `OSC7577_TOKEN` from `process.env` into memory and immediately delete
- * it from `process.env`. Safe to call multiple
+ * Capture `OSC7577_TOKEN` from `process.env` into memory and immediately remove
+ * it from `process.env` and the OS environment so no child process (native
+ * shell, PTY, `ptree`/`child_process` spawns) inherits it. Safe to call multiple
  * times; a newly set env value replaces any previously captured token.
  */
 export function captureProgramResumeToken(): string | undefined {
 	const raw = process.env[OSC_7577_TOKEN_ENV];
 	if (raw !== undefined) {
-		try {
-			delete process.env[OSC_7577_TOKEN_ENV];
-		} catch {}
+		unsetEnv([OSC_7577_TOKEN_ENV]);
 		token = TOKEN_PATTERN.test(raw) ? raw : undefined;
 	}
 	return token;
@@ -107,6 +105,23 @@ export function getProgramResumeToken(): string | undefined {
  */
 export function getProgramResumePrefix(): readonly string[] | undefined {
 	return prefix;
+}
+
+/**
+ * Environment for the replacement omp on this PTY (`/restart`, the Windows
+ * restart launcher): `process.env` with the captured token and launcher prefix put back.
+ */
+export function programResumeChildEnv(): Record<string, string> {
+	const env: Record<string, string> = {};
+	for (const key in process.env) {
+		const value = process.env[key];
+		if (value !== undefined) env[key] = value;
+	}
+	// A dotenv file can put the prefix back into process.env after startup; only the captured value may reach the replacement.
+	deleteEnvName(env, RESUME_PREFIX_ENV);
+	if (token) env[OSC_7577_TOKEN_ENV] = token;
+	if (prefix) env[RESUME_PREFIX_ENV] = JSON.stringify(prefix);
+	return env;
 }
 
 /** Reset bootstrap state between isolated CLI sessions in tests. */

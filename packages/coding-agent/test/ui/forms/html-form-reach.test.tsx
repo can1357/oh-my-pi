@@ -3,7 +3,6 @@ import { expect, test } from "bun:test";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
-import "../../../src/ui/styles/dock/covering";
 import "../../../src/ui/styles/panels/ask-dialog";
 
 const paragraph = "Keep this context readable while moving between questions. ".repeat(20);
@@ -91,9 +90,7 @@ test.each(CASES)(
 					dock === "bare"
 						? dialog("form")
 						: [
-								<col key="ask" role="omp.dock.covering">
-									{dialog("form")}
-								</col>,
+								dialog("ask"),
 								<col key="widgets">
 									{Array.from({ length: 10 }, (_, i) => (
 										<text key={`w${i}`} spans={[{ t: `widget ${i + 1}` }]} />
@@ -111,8 +108,7 @@ test.each(CASES)(
 			return JSON.stringify([visible, model.active(), model.row(), model.dropdown()]);
 		};
 		try {
-			const root = term.surface.dock()[0]!;
-			term.focus(dock === "widgets" ? root.children()[0]! : root);
+			term.focus(term.surface.dock()[0]!);
 			capture();
 			for (let presses = 0; presses < 400 && model.active() !== "submit"; presses++) {
 				term.press("down");

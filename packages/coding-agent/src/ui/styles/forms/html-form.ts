@@ -14,33 +14,25 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
+import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
+import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import {
-	padTo,
-	replaceTabs,
-	sliceCells,
-	sliceColumns,
-	spaces,
-	truncate,
-	visibleWidth,
-	wrap,
-} from "@oh-my-pi/pi-tui/text/width";
+import { padTo, sliceCells, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
-import { type Active, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
+import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
 import type { LineState } from "../../overlays/settings/line-edit";
 import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { actionKey, formatKeyHint } from "../../keys/hints";
+import { actionKey, formatKeyHint, formatKeyHints } from "../../keys/hints";
 
 /** Terminal facts of the dialog card. */
 export type HtmlFormLook = {
@@ -53,6 +45,8 @@ export type HtmlFormLook = {
 	readonly skipNotice?: string;
 	/** Time left before the draft is sent (ms). */
 	readonly remaining?: number;
+	/** The terminal's cursor marks the caret (`showHardwareCursor`): editors draw none of their own. */
+	readonly terminalCursor?: boolean;
 };
 
 const HEIGHT_RATIO = 0.7;
@@ -88,8 +82,10 @@ export function htmlFormKeyHints(model: HtmlFormModel): string {
 	if (model.dropdown() !== undefined) return `${upDown} highlight · ${enter} choose${note} · ${cancel} close`;
 	const next = model.sole ? "submit" : "next";
 	let action: string;
-	if (!field) action = `${enter} submit`;
-	else if (field.kind === "text") action = `${enter} ${next}`;
+	if (!field) {
+		const press = `${enter} ${model.pressed()?.label.toLowerCase() ?? "submit"}`;
+		action = model.actions.length > 0 ? `${formatKeyHints(["left", "right"])} choose · ${press}` : press;
+	} else if (field.kind === "text") action = `${enter} ${next}`;
 	else if (dropdown)
 		action = `${formatKeyHint("space")} open · ${formatKeyHint("left")}/${formatKeyHint("right")} change · ${enter} ${next}`;
 	else if (!option) action = `type your own · ${enter} ${next}`;
@@ -107,7 +103,11 @@ export function htmlFormKeyHints(model: HtmlFormModel): string {
 	}
 	return hints.join(" · ");
 }
+/** Cells between table columns. */
+const TABLE_GAP = 2;
 const DROPDOWN_RIGHT_MARGIN = 2;
+/** Fewer cells than this after `Other: ` puts the answer on rows of its own under it. */
+const OTHER_INLINE_MIN = 8;
 /** A text block of at most this many rows right before a field is its caption: no blank row parts them. */
 const CAPTION_MAX_ROWS = 4;
 
@@ -121,6 +121,8 @@ interface View {
 	readonly dropdown: number | undefined;
 	readonly note: (NoteDisplayLine & { readonly field: number; readonly option: number }) | undefined;
 	readonly focused: boolean;
+	/** Whether editors draw their caret; off while the terminal's own cursor marks it (`showHardwareCursor`). */
+	readonly drawCaret: boolean;
 }
 
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
@@ -134,6 +136,8 @@ interface Column {
 	focusStart: number;
 	focusEnd: number;
 	overlay?: { readonly at: number; readonly rows: string[] };
+	/** The open editor's caret: a row of `lines` and its cell, reported as the hardware cursor so an IME composes there. */
+	caret?: { readonly line: number; readonly col: number };
 }
 
 /** `row` cut to `width` cells, its ellipsis in the style the cut text had. */
@@ -158,47 +162,55 @@ export function styled(theme: Theme, spans: readonly FormSpan[], base: string): 
 		.join("");
 }
 
-/** Crop a styled input around the caret, marking the edges with more text. */
-function caretViewport(theme: Theme, line: string, width: number, caretEnd: number, caretWidth: number): string {
-	if (width < caretWidth) return theme.style("inverse", " ");
-	line = replaceTabs(line);
-	const cells = visibleWidth(line);
-	if (cells <= width) return line;
-	if (width === caretWidth) return sliceColumns(line, caretEnd - caretWidth, caretEnd);
-	const left = caretEnd >= width;
-	const room = width - Number(left);
-	const start = left ? Math.min(cells - room, Math.max(1, caretEnd - Math.max(caretWidth, Math.ceil(room / 2)))) : 0;
-	const right = start + room < cells && caretEnd < start + room;
-	const leading = left ? theme.fg("dim", "‹") : "";
-	const trailing = right ? theme.fg("dim", "›") : "";
-	return leading + sliceColumns(line, start, start + room - Number(right)) + trailing;
-}
-
 /**
- * A one-line box: the text with its caret (an inverted cell), or a Vim Visual `selection` inverted
- * instead. A line break Vim put in the box (`o`, a linewise put) shows as a space.
+ * A one-line answer wrapped to `width` cells, one kept for the caret at a row's end: the text with its caret (an
+ * inverted cell, when `draw`), or a Vim Visual `selection` inverted instead. A line break Vim put in the box (`o`, a
+ * linewise put) or a raw CR or tab shows as a space. Returns the rows and the caret's row and cell.
  */
-function caretLine(
+function caretRows(
 	theme: Theme,
+	layouts: TextareaLayouts,
 	text: string,
 	cursor: number,
+	width: number,
+	draw: boolean,
 	placeholder?: string,
 	selection?: { readonly from: number; readonly to: number } | null,
-	width?: number,
-): string {
-	const flat = text.replaceAll("\n", " ");
+): { rows: string[]; caret: { row: number; col: number } } {
+	const flat = text.replace(/[\n\r\t]/g, " ");
+	if (!flat) {
+		const hint = placeholder ? theme.fg("dim", truncate(placeholder, Math.max(0, width - 1), "…")) : "";
+		return { rows: [`${draw ? theme.style("inverse", " ") : " "}${hint}`], caret: { row: 0, col: 0 } };
+	}
 	const at = Math.max(0, Math.min(cursor, flat.length));
-	const grapheme = segmentGraphemes(flat).containing(at);
+	const layout = textareaRows(layouts, flat, editorWrapWidth(width, 0));
+	const caretRow = rowOf(layout, at);
+	// Past the row's text (its end, or a space a soft break swallowed) the caret is a blank cell; inside a grapheme
+	// (a ZWJ sequence, a combining mark), it is on the grapheme's start.
+	const grapheme = at < layout[caretRow]!.textEnd ? segmentGraphemes(flat).containing(at) : undefined;
 	const start = grapheme?.index ?? at;
-	const ch = grapheme?.segment ?? " ";
-	const before = flat.slice(0, start);
-	const line =
-		selection && selection.to > selection.from
-			? `${flat.slice(0, selection.from)}${theme.style("inverse", flat.slice(selection.from, selection.to))}${flat.slice(selection.to)}`
-			: `${before}${theme.style("inverse", ch)}${flat.slice(start + ch.length)}${!flat && placeholder ? theme.fg("dim", placeholder) : ""}`;
-	if (width === undefined) return line;
-	const caretWidth = Math.max(1, visibleWidth(ch));
-	return caretViewport(theme, line, width, visibleWidth(before) + caretWidth, caretWidth);
+	const marked = selection && selection.to > selection.from ? selection : undefined;
+	const rows = layout.map((row, r) => {
+		const part = (from: number, to: number) => flat.slice(Math.max(from, row.start), Math.min(to, row.textEnd));
+		if (marked) {
+			const inside = part(marked.from, marked.to);
+			return `${part(row.start, marked.from)}${inside && theme.style("inverse", inside)}${part(marked.to, row.textEnd)}`;
+		}
+		if (r !== caretRow || !draw) return part(row.start, row.textEnd);
+		const ch = grapheme?.segment ?? " ";
+		return `${part(row.start, start)}${theme.style("inverse", ch)}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
+	});
+	return { rows, caret: { row: caretRow, col: caretColumn(flat, layout[caretRow]!, at) } };
+}
+
+/** Cells before the caret cell: a caret inside a grapheme (a ZWJ sequence, a combining mark) is drawn on its start. */
+function caretColumn(text: string, row: EditorRow, caret: number): number {
+	if (caret >= row.textEnd) return columnOf(text, row, caret);
+	return columnOf(
+		text,
+		row,
+		row.start + segmentGraphemes(text.slice(row.start, row.textEnd)).containing(caret - row.start)!.index,
+	);
 }
 
 /** Paint the caret after wrapping so moving it cannot change word breaks. */
@@ -213,24 +225,28 @@ function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: numbe
 	);
 }
 
-/** Add an editor, returning the row after its caret for viewport anchoring. */
+/**
+ * Add an editor, its caret drawn when `draw`; returns the row after its caret for viewport anchoring and the caret's
+ * row and cell in `lines`.
+ */
 function appendWrappedEditorRows(
 	lines: string[],
 	theme: Theme,
 	line: LineState,
 	width: number,
 	layouts: TextareaLayouts,
-): number {
+	draw: boolean,
+): { end: number; caret: { line: number; col: number } } {
 	const { text, cursor } = line;
 	const indent = Math.min(4, Math.max(0, width - 3));
 	const gutter = spaces(indent);
 	const rows = textareaRows(layouts, text, editorWrapWidth(width, indent));
 	const caretRow = rowOf(rows, cursor);
-	const focusEnd = lines.length + caretRow + 1;
+	const caret = { line: lines.length + caretRow, col: indent + caretColumn(text, rows[caretRow]!, cursor) };
 	for (let i = 0; i < rows.length; i++) {
-		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow ? cursor : undefined));
+		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined));
 	}
-	return focusEnd;
+	return { end: caret.line + 1, caret };
 }
 
 // ─── Content blocks ─────────────────────────────────────────────────────────
@@ -263,25 +279,45 @@ export function blockLines(
 		case "mermaid":
 			return mermaidRows(block.source, width, theme) ?? codeLines(theme, block.source, width);
 		case "table": {
+			// Columns take their widest line when the table fits, else shrink toward their longest
+			// word as markdown tables do; each cell wraps in its column (keeping `<br>` breaks) and a
+			// row is as tall as its tallest cell.
 			const cols = Math.max(0, ...block.rows.map(row => row.length));
-			const widths = Array.from({ length: cols }, (_, j) =>
-				Math.max(0, ...block.rows.map(row => visibleWidth(spansText(row[j] ?? [])))),
-			);
-			const line = (row: readonly FormSpan[][], head: boolean): string =>
-				truncate(
-					row
-						.map((cell, j) => {
-							const pad = j === cols - 1 ? "" : " ".repeat(widths[j]! - visibleWidth(spansText(cell)) + 2);
-							const text = styled(theme, cell, head ? "text" : "muted");
-							return `${head ? theme.style("strong", text) : text}${pad}`;
-						})
-						.join(""),
-					width,
-					"…",
+			const natural = Array.from({ length: cols }, () => 0);
+			const words = Array.from({ length: cols }, () => 1);
+			for (const row of block.rows) {
+				row.forEach((cell, j) => {
+					const text = spansText(cell);
+					for (const part of text.split("\n")) natural[j] = Math.max(natural[j]!, visibleWidth(part));
+					words[j] = Math.max(words[j]!, longestWord(text));
+				});
+			}
+			const available = width - TABLE_GAP * Math.max(0, cols - 1);
+			const widths =
+				natural.reduce((a, b) => a + b, 0) <= available ? natural : fitColumns(natural, words, available);
+			const rowLines = (row: readonly FormSpan[][], head: boolean): string[] => {
+				const cells = widths.map((w, j) => {
+					const text = styled(theme, row[j] ?? [], head ? "text" : "muted");
+					const lines = wrap(head ? theme.style("strong", text) : text, Math.max(1, w));
+					while (lines.length > 1 && lines.at(-1) === "") lines.pop();
+					return lines;
+				});
+				const height = Math.max(1, ...cells.map(lines => lines.length));
+				return Array.from({ length: height }, (_, i) =>
+					clip(
+						cells
+							.map((lines, j) => {
+								const line = lines[i] ?? "";
+								return j === cols - 1 ? line : `${padTo(line, widths[j]!)}${spaces(TABLE_GAP)}`;
+							})
+							.join(""),
+						width,
+					),
 				);
+			};
 			const out: string[] = [];
 			block.rows.forEach((row, r) => {
-				out.push(line(row, r < block.headerRows));
+				out.push(...rowLines(row, r < block.headerRows));
 				if (r === block.headerRows - 1) out.push(theme.fg("dim", "─".repeat(width)));
 			});
 			return out;
@@ -354,7 +390,8 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 
 // ─── The open field ─────────────────────────────────────────────────────────
 
-function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: View, width: number): string {
+/** The open field's label, wrapped under the focus pointer so a long question stays readable in full. */
+function labelLines(theme: Theme, field: FormField, view: View, width: number): string[] {
 	const pointer = view.focused ? theme.fg("accent", "❯ ") : "  ";
 	let label = styled(theme, field.label, view.focused ? "accent" : "text");
 	if (field.required) label += theme.fg("error", " *");
@@ -367,7 +404,9 @@ function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: V
 					: `≤ ${field.max}`;
 		label += theme.fg("dim", `  ${range}`);
 	}
-	return truncate(`${pointer}${label}`, width, "…");
+	const rows = wrap(label, Math.max(1, width - 2));
+	if (rows.length === 0) return [clip(pointer, width)];
+	return rows.map((row, i) => clip(`${i === 0 ? pointer : "  "}${row}`, width));
 }
 
 function optionRows(
@@ -386,6 +425,8 @@ function optionRows(
 	for (const row of rows) {
 		const selected = view.focused && view.row === row;
 		if (selected) column.focusStart = lines.length;
+		/** The row after the Other box's caret, kept in view while it is edited. */
+		let caretEnd: number | undefined;
 		const cursor = selected ? theme.fg("accent", "❯ ") : "  ";
 		if (row === OTHER_ROW) {
 			const checked = answer.otherChosen;
@@ -396,19 +437,23 @@ function optionRows(
 			const label = theme.fg(selected ? "accent" : on ? "muted" : "text", "Other: ");
 			const head = `${cursor}${theme.fg(on ? "success" : "dim", glyph)} ${label}`;
 			if (editing) {
-				const room = width - visibleWidth(head);
-				if (room <= 0) lines.push(clip(head, width));
-				else {
-					const text = caretLine(
-						theme,
-						answer.other.text,
-						answer.other.cursor,
-						"type your own",
-						model.vim({ kind: "other", field: index })?.selection(),
-						room,
-					);
-					lines.push(head + text);
-				}
+				// Too narrow after the label: the answer goes under it, indented like a note.
+				const below = width - visibleWidth(head) < OTHER_INLINE_MIN;
+				if (below) lines.push(clip(head, width));
+				const indent = below ? Math.min(4, Math.max(0, width - 3)) : visibleWidth(head);
+				const other = caretRows(
+					theme,
+					layouts,
+					answer.other.text,
+					answer.other.cursor,
+					width - indent,
+					view.drawCaret,
+					"type your own",
+					model.vim({ kind: "other", field: index })?.selection(),
+				);
+				column.caret = { line: lines.length + other.caret.row, col: indent + other.caret.col };
+				caretEnd = lines.length + other.caret.row + 1;
+				other.rows.forEach((text, i) => lines.push(`${i === 0 && !below ? head : spaces(indent)}${text}`));
 			} else {
 				const text = answer.other.text
 					? theme.fg(on ? "muted" : "text", answer.other.text.replaceAll("\n", " "))
@@ -434,11 +479,13 @@ function optionRows(
 				lines.push(truncate(`${head}${part}${i === wrapped.length - 1 ? marker : ""}`, width, "…"));
 			});
 		}
-		if (selected) column.focusEnd = lines.length;
+		if (selected) column.focusEnd = caretEnd ?? lines.length;
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
 			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width));
-			column.focusEnd = appendWrappedEditorRows(lines, theme, view.note, width, layouts);
+			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret);
+			column.focusEnd = note.end;
+			column.caret = note.caret;
 		}
 	}
 }
@@ -517,10 +564,10 @@ function openFieldLines(
 	const error = model.error(index);
 	column.focusStart = lines.length;
 	if (field.kind === "choice" && !isDropdown(field)) {
-		if (field.label.length > 0) lines.push(labelLine(theme, model, field, view, width));
+		if (field.label.length > 0) lines.push(...labelLines(theme, field, view, width));
 		optionRows(theme, model, index, field, view, width, column, layouts);
 	} else if (field.kind === "choice") {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const chosen = [...model.answer(index).checked][0] ?? 0;
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		const counter = `  ${chosen + 1}/${field.options.length}`;
@@ -532,11 +579,13 @@ function openFieldLines(
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
 			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width)];
-			column.focusEnd = lines.length + appendWrappedEditorRows(rows, theme, view.note, width, layouts);
+			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret);
+			column.focusEnd = lines.length + note.end;
+			column.caret = { line: lines.length + note.caret.line, col: note.caret.col };
 			column.overlay = { at: lines.length, rows };
 		} else if (view.dropdown !== undefined) column.overlay = { at: lines.length, rows: [] };
 	} else {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const answer = model.answer(index);
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		if (field.multiline) {
@@ -548,22 +597,27 @@ function openFieldLines(
 			const shown = Math.max(4, rows.length);
 			for (let r = 0; r < shown; r++) {
 				const row = rows[r];
+				const onCaret = r === caretRow;
 				let content = row
-					? paintEditorRow(theme, text, row, r === caretRow && view.focused ? cursor : undefined)
+					? paintEditorRow(theme, text, row, onCaret && view.focused && view.drawCaret ? cursor : undefined)
 					: theme.fgResolved("text", "");
+				if (onCaret) column.caret = { line: lines.length, col: 4 + (row ? caretColumn(text, row, cursor) : 0) };
 				if (r === 0 && text === "") {
 					// The placeholder sits at the right edge, a cell in from it; it goes when it does not fit.
 					const placeholder = field.placeholder ?? "";
 					const gap = room - 1 - visibleWidth(placeholder);
-					content = theme.fgResolved("text", `▏${gap >= 1 ? `${" ".repeat(gap)}${placeholder}` : ""}`);
+					const caret = view.drawCaret ? "▏" : " ";
+					content = theme.fgResolved("text", `${caret}${gap >= 1 ? `${" ".repeat(gap)}${placeholder}` : ""}`);
 				}
 				lines.push(truncate(`  ${bar} ${content}`, width, "…"));
 				// A textarea taller than the box scrolls to the caret's row.
 				if (r === caretRow) column.focusEnd = lines.length;
 			}
 		} else {
-			const head = `  ${bar} `;
-			const room = width - visibleWidth(head);
+			// Too narrow to leave 3 cells (a wide character and the end caret), the bar gives up its indent.
+			const head = `${width < 7 ? "" : "  "}${bar} `;
+			const indent = visibleWidth(head);
+			const room = width - indent;
 			if (room <= 0) lines.push(clip(head, width));
 			else {
 				let { text, cursor } = answer.text;
@@ -575,8 +629,10 @@ function openFieldLines(
 					if (selection) selection = { from: masked(selection.from), to: masked(selection.to) };
 					text = "•".repeat(Array.from(text).length);
 				}
-				const line = caretLine(theme, text, cursor, field.placeholder || undefined, selection, room);
-				lines.push(head + line);
+				const placeholder = field.placeholder || undefined;
+				const box = caretRows(theme, layouts, text, cursor, room, view.drawCaret, placeholder, selection);
+				column.caret = { line: lines.length + box.caret.row, col: indent + box.caret.col };
+				for (const row of box.rows) lines.push(head + row);
 			}
 		}
 		if (error) lines.push(clip(`    ${theme.fg("error", error)}`, width));
@@ -661,15 +717,18 @@ function buildColumn(
 	const submitFocused = view.active === "submit" && view.focused;
 	if (view.active === "submit") column.groupStart = column.focusStart = lines.length;
 	const fix = errors > 0 ? theme.fg("error", `  ${errors} flagged`) : "";
-	lines.push(
-		truncate(
-			submitFocused
-				? `${theme.style("strong", theme.fg("accent", "❯ Submit"))}${fix}`
-				: `${theme.fg("muted", "  Submit")}${fix}`,
-			width,
-			"…",
-		),
-	);
+	// Submit, then a form's actions and Cancel in ←/→ order; the one Enter presses is highlighted while focused.
+	const pressed = model.pressed();
+	const entries = model.actions.length > 0 ? [undefined, ...model.actions, CANCEL_ENTRY] : [undefined];
+	const buttons = entries
+		.map(entry => {
+			const label = entry?.label ?? "Submit";
+			return submitFocused && entry === pressed
+				? theme.style("strong", theme.fg("accent", `❯ ${label}`))
+				: theme.fg("muted", `  ${label}`);
+		})
+		.join("  ");
+	lines.push(truncate(`${buttons}${fix}`, width, "…"));
 	if (view.active === "submit") column.groupEnd = column.focusEnd = lines.length;
 	// Apply the note at its overlay position before counting rows. The picker itself needs the viewport height.
 	if (column.overlay) {
@@ -708,7 +767,7 @@ function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 	return { text: sample.slice(from, to).replace(NOTE_CONTROL, " "), cursor: at - from, omittedBefore, omittedAfter };
 }
 
-function currentView(model: HtmlFormModel): View {
+function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 	const note = model.note();
 	return {
 		active: model.active(),
@@ -716,6 +775,7 @@ function currentView(model: HtmlFormModel): View {
 		dropdown: model.dropdown(),
 		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line) } : undefined,
 		focused: model.focused(),
+		drawCaret,
 	};
 }
 
@@ -725,7 +785,9 @@ function tallest(cx: PaintContext, look: HtmlFormLook, width: number, current: V
 	const views: View[] = [{ ...current, active: "submit", dropdown: undefined, note: undefined }];
 	look.model.fields.forEach((_, index) => {
 		const rows = look.model.rows(index);
-		views.push({ ...current, active: index, row: rows[0] ?? 0, dropdown: undefined, note: undefined });
+		// An Other answer wraps only while it is edited, so measure the field with it open.
+		const row = rows.includes(OTHER_ROW) ? OTHER_ROW : (rows[0] ?? 0);
+		views.push({ ...current, active: index, row, dropdown: undefined, note: undefined });
 	});
 	for (const view of views) max = Math.max(max, buildColumn(cx, look, view, width, layouts).lines.length);
 	return max;
@@ -751,7 +813,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		};
 	}
 	const inner = cx.width - 4;
-	const view = currentView(model);
+	const view = currentView(model, !look.terminalCursor);
 	const skip = look.skipNotice
 		? wrap(theme.fg("warning", `${theme.symbols.symbol("status.warning")} ${flattenLine(look.skipNotice)}`), inner)
 		: [];
@@ -764,14 +826,15 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	const layouts: TextareaLayouts = new Map();
 	let column = buildColumn(cx, look, view, inner, layouts);
 	const body = Math.min(tallest(cx, look, inner, view, layouts), limit);
-	// A warning must leave at least one row for the form itself (a narrower column is never shorter).
+	// A warning must leave at least one row for the form itself.
 	skip.length = Math.min(skip.length, Math.max(0, body - 1));
 	// The notice takes its rows from the body, so measure the column against what it leaves.
 	let rows = body - skip.length;
 	const overflow = column.lines.length > rows;
 	if (overflow) {
 		column = buildColumn(cx, look, view, inner - 1, layouts);
-		rows = Math.min(tallest(cx, look, inner - 1, view, layouts), limit) - skip.length;
+		// Narrower, an answer can move under its label and the column get shorter: the card keeps its height.
+		rows = Math.max(body, Math.min(tallest(cx, look, inner - 1, view, layouts), limit)) - skip.length;
 	}
 	// Up/Down in a textarea step through the rows drawn here.
 	model.wrapWidth = editorWrapWidth(overflow ? inner - 1 : inner);
@@ -795,6 +858,8 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 			: column.focusEnd - column.focusStart <= 1
 				? column.focusStart
 				: column.focusEnd - rows;
+	// The open box's caret row stays in view, so the terminal cursor (and an IME's text) lands in it.
+	if (column.caret) offset = Math.min(Math.max(offset, column.caret.line - rows + 1), column.caret.line);
 	offset = Math.max(0, Math.min(offset, maxOffset));
 	let boundaryUp = column.groupStart;
 	let boundaryDown = column.groupEnd;
@@ -831,7 +896,18 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	content.push(...skip);
 	const omissions = `${view.note?.omittedBefore ? "‹" : ""}${view.note?.omittedAfter ? "›" : ""}`;
 	const head = title(look);
-	return { rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width) };
+	// The caret as the hardware cursor: past the top border, past `│ ` on its row, and left of a scroll bar. Only
+	// while the form holds the keys and the card the terminal's focus: an overlay holding them keeps its own cursor.
+	const caret = view.focused && cx.focused(node) ? column.caret : undefined;
+	const caretAt = caret ? caret.line - offset : -1;
+	const cursor =
+		caret && caretAt >= 0 && caretAt < rows
+			? { row: 1 + caretAt, col: 2 + Math.min(caret.col, inner - 1 - Number(scrolls)) }
+			: undefined;
+	return {
+		rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width),
+		...(cursor ? { cursor } : {}),
+	};
 }
 
 /** A hidden (alt+h) ask card's one row: `title hidden: summary · ⌥H/⏎ show · ⎋ composer`. */

@@ -138,7 +138,7 @@ const readTool: Tool = {
 };
 
 // OpenRouter-hosted Kimi K2: the model-id gate engages without the kimi-code OAuth paths.
-const kimi = getBundledModel<"openai-completions">("openrouter", "moonshotai/kimi-k2");
+const kimi = model("openai-completions", "openrouter", "moonshotai/kimi-k2", "https://openrouter.ai/api/v1");
 const nanoDeepseek = getBundledModel<"openai-completions">("nanogpt", "deepseek/deepseek-v4-pro");
 const kimiSection = (...calls: [string, unknown][]) =>
 	`<|tool_calls_section_begin|>${calls
@@ -706,6 +706,7 @@ describe("OpenAI completions MiniMax thinking healing", () => {
 		thinking,
 		thinkingSignature,
 		summary: false,
+		duration: expect.any(Number),
 	});
 
 	it.each<[string, Model<"openai-completions">, string[], AssistantMessage["content"]]>([
