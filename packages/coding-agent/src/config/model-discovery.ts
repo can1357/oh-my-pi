@@ -42,6 +42,7 @@ import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
+import { resolveProviderEndpointType } from "./provider-endpoint-type";
 
 // Default cap on `max_tokens` for auto-discovered models that do not advertise
 // their own output limit (OpenAI-models-list, Ollama, llama.cpp, new-api/
@@ -200,6 +201,8 @@ export interface DiscoveryProviderConfig {
 	compat?: ModelSpec<Api>["compat"];
 	remoteCompaction?: RemoteCompactionConfig<Api>;
 	discovery: ProviderDiscovery;
+	/** Explicit endpoint type; otherwise `discovery.type` may imply one. */
+	type?: string;
 	optional?: boolean;
 	/**
 	 * Extra roots probed in order when `baseUrl` yields no reachable server.
@@ -533,6 +536,12 @@ function extractLlamaCppInputCapabilities(payload: Record<string, unknown>): ("t
 	return modalities.vision === true ? ["text", "image"] : ["text"];
 }
 
+/** Build a discovered row under its provider's endpoint type, when the provider has one. */
+function buildProviderModel(providerConfig: DiscoveryProviderConfig, spec: ModelSpec<Api>): Model<Api> {
+	const providerType = resolveProviderEndpointType(providerConfig.provider, providerConfig);
+	return providerType ? buildDiscoveredModel(spec, providerType) : buildModel(spec);
+}
+
 export function discoverModelsByProviderType(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -574,16 +583,13 @@ async function discoverOpenRouterModels(
 	const models: Model<Api>[] = [];
 	for (const spec of specs) {
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildDiscoveredModel(
-				{
-					...spec,
-					api: providerConfig.api,
-					provider: providerConfig.provider,
-					baseUrl: providerConfig.baseUrl ?? OPENROUTER_BASE_URL,
-					headers: providerConfig.headers,
-				},
-				"openrouter",
-			),
+			buildProviderModel(providerConfig, {
+				...spec,
+				api: providerConfig.api,
+				provider: providerConfig.provider,
+				baseUrl: providerConfig.baseUrl ?? OPENROUTER_BASE_URL,
+				headers: providerConfig.headers,
+			}),
 		);
 		if (model) models.push(model);
 	}
@@ -704,7 +710,7 @@ export async function discoverOllamaModels(
 	);
 	return entries.map(entry => {
 		const metadata = metadataById.get(entry.id);
-		return buildModel({
+		return buildProviderModel(providerConfig, {
 			id: entry.id,
 			name: entry.name,
 			api: providerConfig.api,
@@ -1367,14 +1373,11 @@ export async function discoverOpenAIModelsList(
 		);
 		if (prepared) specs.push(prepared);
 	}
-	// `discovery.type: "litellm"` keeps LiteLLM provider policy under any alias.
-	const build =
-		providerConfig.discovery.type === "litellm"
-			? (spec: ModelSpec<Api>) => buildDiscoveredModel(spec, "litellm")
-			: (spec: ModelSpec<Api>) => buildModel(spec);
 	const built: Model<Api>[] = [];
 	for (const spec of specs) {
-		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () => build(spec));
+		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+			buildProviderModel(providerConfig, spec),
+		);
 		if (model) built.push(model);
 	}
 	return built;
@@ -1452,7 +1455,7 @@ export async function discoverLiteLLMModels(
 	const built: Model<Api>[] = [];
 	for (const spec of richModels) {
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-			buildDiscoveredModel({ ...spec, headers: baseHeaders }, "litellm"),
+			buildProviderModel(providerConfig, { ...spec, headers: baseHeaders }),
 		);
 		if (model) built.push(model);
 	}
@@ -1591,7 +1594,7 @@ export async function discoverProxyModels(
 					},
 		} as ModelSpec<Api>;
 		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildModel(withAdvertisedEfforts(spec, advertised, isAnthropic)),
+			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
 		);
 		if (model) discovered.push(model);
 	}

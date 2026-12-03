@@ -461,9 +461,10 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text)) {
+		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
 				optimistic: true,
@@ -475,6 +476,7 @@ export async function submitInteractiveInput(
 			try {
 				forwarded = await session.prompt(input.text, {
 					submittedAt: input.submittedAt,
+					...(input.richText && { richText: input.richText }),
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,

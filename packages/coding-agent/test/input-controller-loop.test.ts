@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 const ORIGINAL = "original loop prompt";
 
@@ -107,7 +107,7 @@ describe("loop mode interjections", () => {
 		const t = createLoopContext(options);
 		if (outcome === "local") t.session.prompt.mockResolvedValueOnce(false);
 		if (outcome === "reject") t.session.prompt.mockRejectedValueOnce(new Error("attachment too large"));
-		t.editor.onSubmit?.(input);
+		submitDraft(t.editor, input);
 		await t.controller.waitForSubmissionDispatches();
 
 		expect(t.ctx.loopPrompt).toBe(loopPrompt);

@@ -14,6 +14,7 @@ import { FilesMentionSource } from "./sources/files";
 import { GitMentionSource } from "./sources/git";
 import { McpMentionSource } from "./sources/mcp";
 import { ModelsMentionSource, type ModelsMentionHost } from "./sources/models";
+import { SecretsMentionSource, type SecretsMentionHost } from "./sources/secrets";
 import { SshMentionSource } from "./sources/ssh";
 import { GitRefsMentionPart } from "./sources/vcs";
 import {
@@ -42,6 +43,7 @@ export interface UnifiedMentionEngineOptions {
 	readonly getBasePath: () => string;
 	readonly getCurrentSessionId?: () => string | undefined;
 	readonly models?: ModelsMentionHost;
+	readonly secrets?: SecretsMentionHost;
 	readonly recentFiles?: () => readonly string[];
 	/** Custom sources for testing; overrides default built-in sources when supplied. */
 	readonly sources?: readonly MentionSource[];
@@ -59,6 +61,7 @@ export class UnifiedMentionEngine {
 	readonly #sourceMetas: readonly MentionSourceMeta[];
 	readonly #modelsSource?: ModelsMentionSource;
 	readonly #filesSource?: FilesMentionSource;
+	readonly #secretsSource?: SecretsMentionSource;
 	#lastPrefix?: string;
 	#lastResults?: ReadonlyMap<MentionCategoryId, MentionSourceResult>;
 	/**
@@ -102,6 +105,10 @@ export class UnifiedMentionEngine {
 			new McpMentionSource(),
 			new SshMentionSource({ getCwd: options.getBasePath }),
 		);
+		if (options.secrets) {
+			this.#secretsSource = new SecretsMentionSource(options.secrets);
+			sources.push(this.#secretsSource);
+		}
 		this.#filesSource = filesSource;
 		this.#sources = sources;
 		this.#sourceMetas = sources.map(s => ({ id: s.id, label: s.label }));
@@ -110,6 +117,14 @@ export class UnifiedMentionEngine {
 	/** Pre-warm background caches (cwd dir listing, VCS snapshot, GitHub index). */
 	warm(): void {
 		for (const source of this.#sources) source.warm?.();
+	}
+
+	/**
+	 * Forget saved secret metadata after the store changes.
+	 */
+	invalidateSecrets(): void {
+		this.#secretsSource?.invalidate();
+		this.#syncPass = undefined;
 	}
 
 	/**
@@ -318,6 +333,8 @@ export class UnifiedMentionEngine {
 			(query.prefix.startsWith(last) || last.startsWith(query.prefix));
 
 		for (const source of this.#sources) {
+			// A secret id is not a candidate path, remote lookup, or other mention query.
+			if (explicitLock === "secrets" && source.id !== "secrets") continue;
 			let res: MentionSourceResult;
 			try {
 				res = source.querySync(query);
@@ -329,8 +346,8 @@ export class UnifiedMentionEngine {
 			// last hits that still match, in their order, rather than what the sync tier finds alone
 			// (dirty files matching anywhere in their paths, or nothing): the rows narrow and widen as
 			// you type instead of being replaced twice per keystroke.
-			// Chat already ranks cached history and a fresh peer roster for this exact query.
-			if (continues && res.loading && source.id !== "chat") {
+			// Chat and Secrets already rank fresh session metadata for this exact query.
+			if (continues && res.loading && source.id !== "chat" && source.id !== "secrets") {
 				const prev = this.#lastResults!.get(source.id);
 				if (prev && prev.items.length > 0) {
 					const qLower = query.query.toLowerCase();
