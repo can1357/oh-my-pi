@@ -765,6 +765,13 @@ export interface AnthropicCompat {
 	/** Whether effort can change through a per-message `output_config`. */
 	supportsPerMessageEffort?: boolean;
 	/**
+	 * Whether the model writes progress updates between tool calls and the
+	 * endpoint accepts `thinking.display: "updates"` (beta
+	 * `thinking-display-updates-2026-08-18`), which returns those updates as
+	 * text while keeping reasoning omitted.
+	 */
+	supportsThinkingDisplayUpdates?: boolean;
+	/**
 	 * Whether the endpoint accepts `thinking.block_binding` and reports
 	 * `input_transformations` under the thinking-binding-controls beta.
 	 */

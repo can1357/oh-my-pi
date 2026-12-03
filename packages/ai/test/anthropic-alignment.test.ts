@@ -39,6 +39,7 @@ import type {
 	TJsonSchema,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
+import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
@@ -69,6 +70,7 @@ type Payload = {
 	output_config?: unknown;
 	fallbacks?: unknown;
 	anthropic_beta?: string[];
+	diagnostics?: unknown;
 };
 
 const ANTHROPIC_MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
@@ -99,8 +101,13 @@ const ADAPTIVE: ThinkingConfig = {
 const OPUS_47 = model({ id: "claude-opus-4-7", thinking: ADAPTIVE });
 const VERTEX_URL =
 	"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models";
+const OPUS_55 = model({ id: "claude-opus-5-5", thinking: ADAPTIVE });
+/**
+ * Claude Code 2.1.336's captured main-request betas for Opus 5.5 with a 1h cache, plus omp's
+ * fallback credit. Deferred tools add `advanced-tool-use-2025-11-20` per request.
+ */
 const CC_OAUTH_BETAS =
-	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,fallback-credit-2026-06-01";
+	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fallback-credit-2026-06-01";
 // Read lazily: a version-too-old retry adopts a newer version for the rest of the process.
 const ccUserAgent = () => `claude-cli/${getClaudeCodeVersion()} (external, cli)`;
 const SESSION_ID = "167ec5b4-e711-4169-879f-84fa52679d9c";
@@ -239,13 +246,16 @@ describe("Anthropic request fingerprint alignment", () => {
 		for (const [input, expected] of arch) expect<string>(mapStainlessArch(input)).toBe(expected);
 	});
 
-	it("matches Claude Code OAuth header defaults", () => {
+	it("matches Claude Code's OAuth main-request headers", () => {
 		const { defaultHeaders: headers } = clientOptions({
+			model: OPUS_55,
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,
 			hasTools: true,
+			extendedCacheTtl: true,
 			thinkingEnabled: true,
 			sessionId: SESSION_ID,
+			claudeCodeTurn: resolveClaudeCodeTurn([user("Hi")], { agentRequest: true, sessionId: SESSION_ID }),
 		});
 
 		expect(headers).toMatchObject({
@@ -258,7 +268,12 @@ describe("Anthropic request fingerprint alignment", () => {
 			"X-Stainless-Timeout": "600",
 			"X-Claude-Code-Session-Id": SESSION_ID,
 			"anthropic-beta": CC_OAUTH_BETAS,
+			"x-claude-1p-request-class": "main",
+			"x-claude-code-request-class": "main",
+			"x-claude-code-sandy-plover": "[]",
 		});
+		expect(headers["x-claude-code-prompt-id"]).toMatch(UUID);
+		expect(headers["x-client-request-id"]).toMatch(UUID);
 		expect(Object.keys(headers)).toEqual([
 			"Accept",
 			"Content-Type",
@@ -277,9 +292,93 @@ describe("Anthropic request fingerprint alignment", () => {
 			"anthropic-version",
 			"Authorization",
 			"x-app",
+			"x-claude-1p-request-class",
+			"x-claude-code-prompt-id",
+			"x-claude-code-request-class",
+			"x-claude-code-sandy-plover",
+			"x-client-request-id",
 			"Connection",
 			"Accept-Encoding",
 		]);
+	});
+
+	it("attributes an agent-loop request to its prompt, previous response, and used tools", async () => {
+		const answered = {
+			...assistant([{ type: "text", text: "Hello" }]),
+			requestId: "req_011A",
+			responseId: "msg_011A",
+		};
+		const toolTurn = {
+			...assistant([{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }], "toolUse"),
+			requestId: "req_011B",
+			responseId: "msg_011B",
+		};
+		const failed = { ...assistant([], "error"), requestId: "req_011C", responseId: "msg_011C" };
+		const prompt = [{ ...user("Hi"), timestamp: 1 }, answered, { ...user("Use the tool"), timestamp: 2 }];
+		const loop = [
+			...prompt,
+			toolTurn,
+			{
+				role: "toolResult" as const,
+				toolCallId: "tool-1",
+				toolName: "lookup",
+				content: [{ type: "text" as const, text: "found" }],
+				details: {},
+				isError: false,
+				timestamp: 3,
+			},
+			failed,
+		];
+		const options = { apiKey: "sk-ant-oat-test", isOAuth: true, sessionId: SESSION_ID };
+
+		// Opus 5.5 declares inactive tools as deferred.
+		const first = await send(
+			OPUS_55,
+			ctx({ tools: [LOOKUP], inactiveTools: [tool("later")], messages: prompt }),
+			options,
+		);
+		expect(first.body.tools?.map(wire => wire.name)).toContain(applyClaudeToolPrefix("later"));
+		expect(first.beta).toContain("advanced-tool-use-2025-11-20");
+		const { headers, body } = await send(ANTHROPIC_MODEL, ctx({ tools: [LOOKUP], messages: loop }), options);
+
+		const promptId = headers.get("x-claude-code-prompt-id");
+		expect(promptId).toMatch(UUID);
+		// One prompt id spans the whole tool loop; an errored response is not a previous one.
+		expect(first.headers.get("x-claude-code-prompt-id")).toBe(promptId);
+		expect(body.system?.[0]?.text).toMatch(
+			new RegExp(
+				`; cch=[0-9a-f]{5}; cc_prev_req=req_011B; cc_prompt_id=${promptId}; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;$`,
+			),
+		);
+		expect(first.body.diagnostics).toEqual({ previous_message_id: "msg_011A" });
+		expect(body.diagnostics).toEqual({ previous_message_id: "msg_011B" });
+		expect(first.headers.get("x-claude-code-sandy-plover")).toBe("[]");
+		expect(headers.get("x-claude-code-sandy-plover")).toBe(`[{"name":"${applyClaudeToolPrefix("lookup")}"}]`);
+	});
+
+	it("keeps side queries out of the prompt attribution", async () => {
+		const { headers, body } = await send(ANTHROPIC_MODEL, ctx(), { apiKey: "sk-ant-oat-test", isOAuth: true });
+
+		expect(headers.get("x-claude-code-request-class")).toBe("auxiliary");
+		expect(headers.get("x-claude-1p-request-class")).toBe("summary-extraction");
+		expect(headers.get("x-claude-code-prompt-id")).toBeNull();
+		expect(headers.get("anthropic-beta")).toContain("claude-code-side-query-2026-09-29");
+		expect(body.system?.[0]?.text).toMatch(/; cch=[0-9a-f]{5};$/);
+		expect(body.diagnostics).toBeUndefined();
+	});
+
+	it.each([
+		["Opus 5.5", OPUS_55, "updates", true],
+		["Opus 4.7, which writes no progress updates", OPUS_47, "summarized", false],
+	] as const)("asks %s for progress updates only where it writes them", async (_, m, display, beta) => {
+		const { body, beta: betas } = await send(m, ctx(), {
+			apiKey: "sk-ant-api-test",
+			thinkingEnabled: true,
+			thinkingDisplay: "updates",
+		});
+
+		expect(body.thinking?.display).toBe(display);
+		expect(betas.includes("thinking-display-updates-2026-08-18")).toBe(beta);
 	});
 
 	it("omits the legacy redact-thinking beta from Claude Code requests", () => {
@@ -300,7 +399,8 @@ describe("Anthropic request fingerprint alignment", () => {
 			hasTools: true,
 			thinkingEnabled: true,
 		});
-		expect(beta).toBe(CC_OAUTH_BETAS);
+		expect(beta).toContain("oauth-2025-04-20");
+		expect(beta).not.toContain("context-1m-2025-08-07");
 	});
 
 	it.each([
@@ -452,19 +552,16 @@ describe("Anthropic request fingerprint alignment", () => {
 	});
 
 	it.each([
-		// OAuth defaults to 1h retention, but Anthropic honors `ttl: "1h"` there without the beta,
-		// and the header must match Claude Code's fingerprint.
+		// OAuth defaults to 1h retention and, like Claude Code 2.1.336, advertises the beta for it.
 		["API-key default", ANTHROPIC_MODEL, "sk-ant-api-test", undefined, false],
 		["API-key long", ANTHROPIC_MODEL, "sk-ant-api-test", "long" as const, true],
-		["OAuth default", ANTHROPIC_MODEL, "sk-ant-oat-test", undefined, false],
+		["OAuth default", ANTHROPIC_MODEL, "sk-ant-oat-test", undefined, true],
+		["OAuth short", ANTHROPIC_MODEL, "sk-ant-oat-test", "short" as const, false],
 		["proxy long", UMANS_ANTHROPIC_MODEL, "sk-umans-test", "long" as const, false],
-	])(
-		"sends the extended-cache-ttl beta only for 1h API-key caching (%s)",
-		async (_, m, apiKey, cacheRetention, on) => {
-			const { beta } = await send(m, ctx(), { apiKey, cacheRetention });
-			expect(beta.includes("extended-cache-ttl-2025-04-11")).toBe(on);
-		},
-	);
+	])("sends the extended-cache-ttl beta only with 1h caching (%s)", async (_, m, apiKey, cacheRetention, on) => {
+		const { beta } = await send(m, ctx(), { apiKey, cacheRetention });
+		expect(beta.includes("extended-cache-ttl-2025-04-11")).toBe(on);
+	});
 
 	it("uses 1h cache TTL on Vertex without sending the extended-cache beta", async () => {
 		const vertex = model({
