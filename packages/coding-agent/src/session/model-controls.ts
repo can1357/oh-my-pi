@@ -1058,17 +1058,20 @@ export class ModelControls {
 	}
 
 	/**
-	 * Apply `role`'s `modelRoleFast` preference to the active model's service-tier family, as a
-	 * role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast` still wins
-	 * until the next role switch. Returns whether the tier changed (and was recorded).
+	 * Apply `role`'s `modelRoleFast` preference to `model`'s service-tier family (the active model by
+	 * default), as a role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast`
+	 * still wins until the next role switch. Returns whether the tier changed (and was recorded).
 	 */
-	applyRoleFastMode(role: string): boolean {
-		const model = this.#model;
+	applyRoleFastMode(role: string, model: Model | undefined = this.#model): boolean {
 		if (!model) return false;
 		const fast = this.#host.settings.getRoleSwitchFast(role);
 		if (fast === undefined) return false;
-		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) !== this.#serviceTierByFamily) {
-			return this.setFastMode(fast);
+		const next = withRoleFastTier(this.#serviceTierByFamily, model, fast);
+		if (next !== this.#serviceTierByFamily) {
+			const family = serviceTierFamily(model);
+			if (!family) return false;
+			this.setFamilyFastTier(model, next[family] === "priority" ? "priority" : undefined);
+			return true;
 		}
 		// The family already runs a fast tier the model takes: turn it back on as `/fast` does, so a
 		// cached credential refusal, a withheld mark or Anthropic's fast-mode fallback does not keep the

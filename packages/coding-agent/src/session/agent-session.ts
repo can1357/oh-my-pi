@@ -13647,11 +13647,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
-			// explicit tier option pins the active model's family.
-			const family = this.model ? serviceTierFamily(this.model) : undefined;
+			// explicit tier option pins the carried model's family. The preference goes to the carried model's
+			// family: a fallback still serving may run another family, which resume does not go back to.
+			const family = carriedModel ? serviceTierFamily(carriedModel) : undefined;
 			const seedRoleFast =
 				this.#seedRoleFast && family !== undefined && !this.#explicitServiceTierFamilies.includes(family);
-			if (!seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole)) {
+			if (!seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole, carriedModel)) {
 				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 			}
 

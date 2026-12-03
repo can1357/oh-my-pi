@@ -656,6 +656,29 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it.each([
+		{ fast: false, expected: undefined },
+		{ fast: true, expected: "priority" },
+	])(
+		"seeds a /new transcript from the role's fast preference ($fast) on the carried primary's family, not the fallback's",
+		async ({ fast, expected }) => {
+			const { session, sessionManager } = h.fallback({
+				chains: [MINI],
+				settings: { modelRoleFast: { default: fast } },
+				session: { seedRoleFast: true },
+				respond: { [SONNET]: [RATE_LIMITED] },
+			});
+			if (!fast) expect(session.setFastMode(true)).toBe(true);
+			await turn(session, "Rate limit hops to the fallback");
+			expect(sel(session.model!)).toBe(MINI);
+
+			expect(await session.newSession()).toBe(true);
+			expect(sessionManager.buildSessionContext().serviceTier ?? {}).toEqual(
+				expected ? { anthropic: expected } : {},
+			);
+		},
+	);
+
 	const SOFT_TOOL_ABORT =
 		"Soft tool requirement 'bash' was not satisfied after 3 forced turns; aborting to avoid an unbounded force loop.";
 	it.each([
