@@ -1577,9 +1577,9 @@ export type SessionModeRequest =
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
 	| { mode: "loop"; action: "exit" };
 
-/** Detached snapshot of the built-in session modes. `paused` states come from the slash commands or a goal pause. */
+/** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
-	plan: { status: "inactive" | "active" | "paused"; planFilePath?: string };
+	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
@@ -2436,7 +2436,8 @@ export interface ProviderConfig extends Pick<
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
+	 * provider name): a successful roster is reused for two hours, a failed or partial
+	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
 	 * alongside the live catalog.
 	 */

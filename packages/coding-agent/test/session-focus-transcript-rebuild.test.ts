@@ -23,7 +23,6 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
-import { initTheme } from "../src/ui/theme/service";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -186,6 +185,10 @@ function makeSession(
 			return streaming;
 		},
 		retryAttempt: 0,
+		get messages() {
+			return messages;
+		},
+		modelMentions: [],
 		agent: {
 			get state() {
 				return { streamMessage: liveMessage };
@@ -335,7 +338,6 @@ const startEnd = (stub: SessionStub, message: AgentMessage) => [
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
-	initTheme();
 });
 
 afterEach(() => {

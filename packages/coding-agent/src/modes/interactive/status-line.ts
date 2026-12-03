@@ -96,7 +96,7 @@ interface ActiveMeter {
 
 /** Modes and badges the interactive mode pushes. */
 export interface StatusModes {
-	plan?: { enabled: boolean; paused: boolean };
+	plan?: boolean;
 	goal?: { enabled: boolean; paused: boolean };
 	vibe?: boolean;
 	loop?: { state: "waiting" | "running" | "paused"; limit?: LoopLimitRuntime; condition?: LoopConditionConfig };
@@ -520,7 +520,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	#attach(session: AgentViewSession): void {
 		this.#unsubscribe?.();
-		this.#unsubscribe = session.subscribe(event => {
+		const unsubscribeEvents = session.subscribe(event => {
 			// Every delta would rebuild the facts (account, context usage, compaction) hundreds of times a second.
 			if (event.type === "message_update") {
 				this.#queueStreamBump();
@@ -534,6 +534,14 @@ export class SessionStatusLine implements StatusLineModel {
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
 		});
+		// A run can settle before its agent_end is dispatched, or be abandoned without one.
+		const unsubscribeRunState = session.subscribeRunState(state => {
+			if (state === "idle") this.markActivityEnd();
+		});
+		this.#unsubscribe = () => {
+			unsubscribeRunState();
+			unsubscribeEvents();
+		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
 	}
@@ -697,7 +705,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...vcsFacts,
 			...(segments.includes("hostname") ? { hostname: (shortHostname ??= os.hostname().split(".")[0]) } : {}),
 			now,
-			...(modes.plan ? { plan: modes.plan } : {}),
+			...(modes.plan ? { plan: true } : {}),
 			...(session.getPrewalkState() ? { prewalk: true } : {}),
 			...(modes.goal
 				? {

@@ -7,6 +7,7 @@ import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { SecretObfuscator } from "../../../../src/secrets/obfuscator";
 import { SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "../../../../src/session/messages";
 import type { TurnUsageSummary } from "../../../../src/modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../../src/session/transcript/cache-invalidation-marker";
@@ -303,6 +304,32 @@ test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async (
 
 	renderSvg.set(false);
 	expect(view.paint()).toContain("viewBox");
+});
+
+test("assistant Markdown masks placeholders in prose and inline code in both renderers", async () => {
+	const obfuscator = new SecretObfuscator([], "K".repeat(43));
+	const named = obfuscator.registerNamedSecret("deploy-token", "never-shown-secret-value");
+	const unknown = "$$C2FFEE$$";
+	const partial = "$$C2FFE$";
+	const message = signal(
+		assistant([{ type: "text", text: `Both \`echo ${named}\` and ${unknown}, then ${partial}` }], 10),
+	);
+	const ui = await nativeShell();
+	await using _ = ui;
+	const model = { message, transient: true, obfuscator: () => obfuscator };
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={model} />);
+
+	const node = ui.node("md", "t0").p;
+	expect(node.text).toContain("#deploy-token`");
+	expect(node.text).not.toContain("C2FFE");
+	expect(node.marks).toMatchObject([{ s: "warning strong" }, { s: "warning strong" }]);
+	expect(JSON.stringify(node)).not.toContain(named);
+
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const rows = paintNode(env, single(<AssistantMessageBlock model={model} />), 80).rows.join("\n");
+	expect(stripEscapes(rows)).toContain("#deploy-token");
+	expect(rows).not.toContain("C2FFE");
+	expect(rows).not.toContain("never-shown-secret-value");
 });
 
 test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {

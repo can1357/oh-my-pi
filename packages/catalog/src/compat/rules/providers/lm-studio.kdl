@@ -1,6 +1,9 @@
 // Provider-wire compat for "lm-studio".
 
 provider "lm-studio" {
+	endpoint-type "engine" {
+		detect owned-by="organization_owner" entry-keys="id object owned_by"
+	}
 	default-model "llama-3-8b"
 	env "LM_STUDIO_API_KEY"
 	allow-unauthenticated #true

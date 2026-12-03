@@ -18,6 +18,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
+import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -162,7 +163,7 @@ export function resolveRestartCmd(): string[] {
 	if (!isCompiledBinary()) return resolveCliEntryCmd();
 	const executable = resolveExecutablePath();
 	const running = stripWindowsExtendedLengthPathPrefix(process.execPath);
-	const argv0 = stripWindowsExtendedLengthPathPrefix(process.argv0);
+	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath
 		? isFullyQualifiedPath(argv0)

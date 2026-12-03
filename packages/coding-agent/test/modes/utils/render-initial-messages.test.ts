@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } fro
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
@@ -187,8 +188,8 @@ describe("UiHelpers.renderInitialMessages", () => {
 		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
 		expect(harness.ctx.hud.queue.groups()).toEqual([
-			{ kind: "steering", messages: ["steer now"] },
-			{ kind: "follow-up", messages: ["queued one", "queued two"] },
+			{ kind: "steering", messages: [legacyTextToRichText("steer now")] },
+			{ kind: "follow-up", messages: [legacyTextToRichText("queued one"), legacyTextToRichText("queued two")] },
 		]);
 	});
 

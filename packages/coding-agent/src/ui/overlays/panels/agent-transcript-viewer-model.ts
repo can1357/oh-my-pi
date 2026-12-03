@@ -10,12 +10,14 @@
  * read-only.
  */
 import type * as fs from "node:fs";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
 	AgentTranscriptEntry,
@@ -100,6 +102,8 @@ export interface AgentTranscriptViewerDeps {
 	readonly initialEntryId?: string;
 	/** Transcript controls; blocks only show them with a handler. */
 	readonly actions?: ViewerTranscriptActions;
+	/** Local view secret identities, when the registry can supply them. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	/** The terminal's clock (`hour12`) prompt times follow; the locale default when undefined. */
 	readonly hour12?: Accessor<boolean | undefined>;
 	/** Opens the inspector of a bash card's command. */
@@ -114,15 +118,12 @@ export interface AgentTranscriptViewerDeps {
 
 /** One block of the transcript. */
 export type ViewerBlock =
-	| {
+	| (SentPrompt & {
 			readonly kind: "user";
 			readonly id: string;
-			readonly text: string;
 			readonly synthetic: boolean;
-			readonly timestamp: number;
 			readonly liveSteered: boolean;
-			readonly images: readonly ImageContent[];
-	  }
+	  })
 	| {
 			readonly kind: "parentIrc";
 			readonly id: string;
@@ -531,16 +532,18 @@ export class AgentTranscriptViewerModel {
 						});
 						break;
 					}
-					const text = textContent(message.content);
-					if (!text) break;
+					const richText = message.richText ?? legacyTextToRichText(textContent(message.content));
+					const images = imageContent(message.content);
+					if (richText.length === 0 && images.length === 0) break;
 					added.push({
 						kind: "user",
 						id: entry.id,
-						text,
+						text: richTextToPlainCopy(richText),
+						richText,
 						synthetic: message.synthetic ?? false,
 						timestamp: message.timestamp,
 						liveSteered: message.liveSteered === true,
-						images: imageContent(message.content),
+						images,
 					});
 					break;
 				}
@@ -550,6 +553,7 @@ export class AgentTranscriptViewerModel {
 					for (const part of message.content) {
 						if (part.type !== "toolCall") continue;
 						const call = new ToolCall({
+							obfuscator: this.deps.obfuscator,
 							id: part.id,
 							name: part.name,
 							args: part.arguments,
@@ -578,7 +582,7 @@ export class AgentTranscriptViewerModel {
 					);
 					call.seal();
 					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
-						const card = fileChangeToolCall(change, message.timestamp);
+						const card = fileChangeToolCall(change, message.timestamp, this.deps.obfuscator);
 						card.setExpanded(untrack(this.expanded));
 						this.#tools.set(change.id, card);
 						added.push({ kind: "tool", id: change.id, call: card });

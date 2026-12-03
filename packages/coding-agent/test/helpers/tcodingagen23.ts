@@ -88,10 +88,9 @@ export function userPrompt(context: Context): CapturedPrompt {
 /** Answers every completion with `text`, reporting the attempt and recording each user prompt. */
 export function captureCompletions(text: string, cost = 0) {
 	const prompts: CapturedPrompt[] = [];
-	const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {
+	const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 		prompts.push(userPrompt(context));
 		const message = assistant({ text, cost });
-		options?.onAttempt?.(message);
 		return message;
 	});
 	return { prompts, spy };

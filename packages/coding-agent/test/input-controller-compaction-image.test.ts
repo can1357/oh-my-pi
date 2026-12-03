@@ -7,6 +7,7 @@
  */
 import { beforeAll, describe, expect, test, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { CompactionQueuedMessage, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -35,7 +36,9 @@ function makeCtx(
 		getQueuedMessages: () => ({ steering: [], followUp: [] }),
 		clearQueue: () => ({ steering: sessionQueue[0], followUp: sessionQueue[1] }),
 		dropQueuedMessages: () => {},
-		prompt: vi.fn(async (_text: string, _options?: { images?: ImageContent[] }) => {}),
+		prompt: vi.fn(
+			async (_text: string, _options?: { images?: ImageContent[]; richText?: readonly RichTextPart[] }) => {},
+		),
 		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 	};
 	const ctx = {
@@ -72,6 +75,18 @@ describe("compaction queue image forwarding", () => {
 		// Pending state is consumed so the next message does not resend the image.
 		expect(composer.pendingImages).toEqual([]);
 		expect(composer.pendingImageLinks).toEqual([]);
+	});
+
+	test("queues safe text and still delivers an anonymous secret atom after compaction", async () => {
+		const { ctx, session } = makeCtx();
+		const richText = ["use ", { type: "secret", id: "", ref: "opaque-token" }] as const;
+		const helpers = new UiHelpers(ctx);
+		helpers.queueCompactionMessage("use $$opaque-token$$", "steer", undefined, { richText });
+
+		expect(ctx.compactionQueuedMessages[0]?.text).toBe("use ");
+		await helpers.flushCompactionQueue();
+		expect(session.prompt.mock.calls[0]?.[0]).toBe("use ");
+		expect(session.prompt.mock.calls[0]?.[1]?.richText).toEqual(richText);
 	});
 
 	test("flush forwards images via session.prompt, or session.followUp on a willRetry flush", async () => {
@@ -134,7 +149,7 @@ describe("restoreQueuedMessagesToEditor image marker alignment", () => {
 			[{ text: "look [Image #1, 800x600] now", images: [queuedImg] }],
 		);
 		// The draft image keeps slot 0; the queued image is appended at slot 1, so its marker becomes #2.
-		expect(composer.expandedText()).toBe("look [Image #2, 800x600] now\n\n[Image #1, 100x100] draft");
+		expect(composer.expandedText()).toBe('look <IMG id="2" size="800x600"/> now\n\n[Image #1, 100x100] draft');
 		expect(composer.pendingImages).toEqual([draftImg, queuedImg]);
 	});
 
@@ -148,14 +163,16 @@ describe("restoreQueuedMessagesToEditor image marker alignment", () => {
 				{ text: "second [Image #1] and [Image #2]", images: [q2a, q2b] },
 			],
 		);
-		expect(composer.expandedText()).toBe("first [Image #2]\n\nsecond [Image #3] and [Image #4]\n\nsee [Image #1]");
+		expect(composer.expandedText()).toBe(
+			'first <IMG id="2"/>\n\nsecond <IMG id="3"/> and <IMG id="4"/>\n\nsee [Image #1]',
+		);
 		expect(composer.pendingImages).toEqual([draftImg, q1, q2a, q2b]);
 	});
 
 	test("leaves the queued text untouched when the draft has no pending images", () => {
 		const queuedImg = img("cXVldWVk");
 		const composer = restoreOver("", [], [{ text: "[Image #1] queued", images: [queuedImg] }]);
-		expect(composer.expandedText()).toBe("[Image #1] queued");
+		expect(composer.expandedText()).toBe('<IMG id="1"/> queued');
 		expect(composer.pendingImages).toEqual([queuedImg]);
 	});
 });

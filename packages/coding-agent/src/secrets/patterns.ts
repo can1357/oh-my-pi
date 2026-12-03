@@ -1,5 +1,11 @@
 import { SENSITIVE_TOKEN_RE } from "@oh-my-pi/pi-ai/providers/transform-messages";
 
+/** Environment variable name fragments that indicate secret values. */
+export const SECRET_ENV_PATTERNS = /(?:KEY|SECRET|TOKEN|PASSWORD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH)(?:_|$)/i;
+
+/** Extracts the password group from a `scheme://user:password@host` value. */
+export const CONNECTION_URL_PASSWORD_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/:@?#\s]*:([^/?#\s]+)@/i;
+
 export interface CredentialPattern {
 	/** Model-visible friendly label for reversible placeholders. */
 	name: string;
