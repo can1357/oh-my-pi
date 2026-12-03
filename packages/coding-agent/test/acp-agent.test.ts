@@ -19,6 +19,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
+import * as statsDashboard from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
 	AcpAgent,
@@ -2263,6 +2264,86 @@ describe("ACP agent", () => {
 			).toHaveLength(1);
 		} finally {
 			release.resolve();
+		}
+	});
+
+	it("drops a cancelled slash command's late output after the next prompt starts", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		const nextStarted = Promise.withResolvers<void>();
+		const nextRelease = Promise.withResolvers<void>();
+		const launch = spyOn(statsDashboard, "launchStatsDashboard").mockImplementation(async () => {
+			blocked.resolve();
+			await release.promise;
+			return {
+				url: "http://localhost",
+				get message() {
+					resumed.resolve();
+					return "late dashboard result";
+				},
+			};
+		});
+		try {
+			const { harness, sessionId, session } = await openSession();
+			session.prompt = async () => {
+				nextStarted.resolve();
+				await nextRelease.promise;
+				session.finishTurn();
+				return true;
+			};
+			const first = promptText(harness, sessionId, "/stats");
+			await blocked.promise;
+			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
+			const cancel = harness.agent.cancel({ sessionId });
+			const next = promptText(harness, sessionId, "next turn");
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			await nextStarted.promise;
+			release.resolve();
+			await resumed.promise;
+			await Bun.sleep(0);
+			expect(chunkTexts(harness, sessionId)).not.toContain("late dashboard result");
+			nextRelease.resolve();
+			await next;
+		} finally {
+			nextRelease.resolve();
+			release.resolve();
+			launch.mockRestore();
+		}
+	});
+
+	it("drains an in-flight slash command chunk before the cancelled response", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const launch = spyOn(statsDashboard, "launchStatsDashboard").mockResolvedValue({
+			url: "http://localhost",
+			message: "dashboard",
+		});
+		try {
+			const { harness, sessionId } = await openSession({
+				sessionUpdateHook: async ({ update }) => {
+					if (
+						update.sessionUpdate === "agent_message_chunk" &&
+						update.content.type === "text" &&
+						update.content.text === "Syncing session files..."
+					) {
+						blocked.resolve();
+						await release.promise;
+					}
+				},
+			});
+			const first = promptText(harness, sessionId, "/stats");
+			await blocked.promise;
+			const cancel = harness.agent.cancel({ sessionId });
+			expect(await settlesThisTick(first)).toBe(false);
+			release.resolve();
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			expect(chunkTexts(harness, sessionId)).toContain("Syncing session files...");
+		} finally {
+			release.resolve();
+			launch.mockRestore();
 		}
 	});
 
