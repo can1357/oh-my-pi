@@ -106,10 +106,11 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
-	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`): `\` may be a separator even after a `/`
-	// root (`C:/Photos\#2026\shot.png`), so the path stays literal; `resolveReadPath` tries the literal path
-	// first and its shell-unescaped form (`C:\\Photos\\My\ Shot.png`) only when the literal one is missing.
-	if (isFullyQualifiedPath(unquoted, "win32")) return unquoted;
+	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`) or a `.\`/`..\` start: `\` may be a
+	// separator even after a `/` root (`C:/Photos\#2026\shot.png`, `.\shots\,draft\image.png`), so the path stays
+	// literal; `resolveReadPath` tries the literal path first and its shell-unescaped form
+	// (`C:\\Photos\\My\ Shot.png`) only when the literal one is missing.
+	if (isFullyQualifiedPath(unquoted, "win32") || /^\.\.?\\/.test(unquoted)) return unquoted;
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 

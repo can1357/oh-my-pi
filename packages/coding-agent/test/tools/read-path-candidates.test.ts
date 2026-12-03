@@ -6,6 +6,7 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		["C:\\\\Photos\\\\My\\ Shot.png", "C:\\Photos\\My Shot.png"],
 		["C:\\\\Photos\\\\a\\,b.png", "C:\\Photos\\a,b.png"],
 		["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\server\\share\\My Shot.png"],
+		["C:/shots/image\\,\\ 1.png", "C:/shots/image, 1.png"],
 		["/tmp/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Shot 2026-12-02, at 1.28.04 PM.png"],
 	])("tries %s literally, then its shell-unescaped form", (pasted, unescaped) => {
 		expect([...readPathCandidates(pasted)].slice(0, 2)).toEqual([pasted, unescaped]);
