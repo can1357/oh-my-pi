@@ -42,6 +42,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerPauseReason, refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
@@ -772,7 +773,8 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 	try {
 		await storage.credentials.reload();
 		// The rows the broker sweep would refresh: renewable (a long-lived login stores no refresh token),
-		// owned here rather than by a remote broker, and of a provider that is not paused.
+		// owned here rather than by a remote broker, of a provider that is not paused, and one this process
+		// can refresh: a managed MCP row or a built-in login (extension providers are not loaded here).
 		const targets = store
 			.listAuthCredentials(flags.provider)
 			.filter(
@@ -780,7 +782,9 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 					entry.credential.type === "oauth" &&
 					entry.credential.refresh !== "" &&
 					entry.credential.refresh !== REMOTE_REFRESH_SENTINEL &&
-					providerPauseReason(entry.provider) === undefined,
+					providerPauseReason(entry.provider) === undefined &&
+					(isManagedMCPOAuthCredentialId(entry.provider) ||
+						getProviderDefinition(entry.provider)?.login !== undefined),
 			);
 		if (targets.length === 0) {
 			const message = flags.provider

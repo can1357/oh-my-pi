@@ -104,9 +104,11 @@ describe("auth-broker refresh", () => {
 		expect(process.exitCode).toBe(0);
 	});
 
-	test("skips logins without a refresh token and rows a remote broker refreshes", async () => {
+	test("skips logins without a refresh token, rows a remote broker refreshes and extension providers", async () => {
 		await seed("anthropic", { "alice@example.com": "r-alice", "long-lived@example.com": "" });
 		await seed("openai-codex", { "carol@example.com": REMOTE_REFRESH_SENTINEL });
+		// A login an extension registered; this process never loads it, so it has no refresher here.
+		await seed("extension-oauth", { "dave@example.com": "r-dave" });
 		const anthropic = stubRefresh("anthropic", rotate);
 		stubRefresh("openai-codex", () => {
 			throw new Error("a remote broker owns this refresh");
