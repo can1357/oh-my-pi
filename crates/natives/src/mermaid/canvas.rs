@@ -96,14 +96,17 @@ impl Cell {
 		}
 	}
 
+	/// These read the one byte that encodes the code point, so they decode
+	/// nothing.
 	#[inline]
-	pub fn is_space(&self) -> bool {
-		*self == ' '
+	pub const fn is_space(&self) -> bool {
+		matches!(self, Self::Char { buf: [b' ', ..], len: 1 })
 	}
 
 	#[inline]
-	pub fn is_wide_pad(&self) -> bool {
-		*self == WIDE_PAD
+	pub const fn is_wide_pad(&self) -> bool {
+		const PAD: u8 = WIDE_PAD as u8;
+		matches!(self, Self::Char { buf: [PAD, ..], len: 1 })
 	}
 
 	/// Display width in terminal columns (1 or 2).
