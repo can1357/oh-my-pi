@@ -114,6 +114,9 @@ export interface NoteRef {
 	readonly annotationIndex: number;
 }
 
+/** The body geometry the annotation cursor is placed in. */
+type CursorFrame = Pick<PlanFrame, "maxOffset" | "regionRows" | "body">;
+
 /** What a new note is on: a body row or a whole section (`row` null). */
 export type NoteTarget = BodyAnchor | { readonly sectionIndex: number; readonly row: null; readonly context: null };
 
@@ -230,14 +233,13 @@ export class PlanReviewModel {
 	/** The terminal face at `width` × `height`. */
 	frame(width: number, height: number, theme: Theme): PlanFrame {
 		this.#settle();
-		const frame = planFrame(this, width, height, theme);
+		const first = planFrame(this, width, height, theme);
 		// A resize or reflow moves the rows the cursor counted from: the annotation goes back to the top visible row.
-		const geometry = `${width}x${height}x${frame.body.anchors.length}`;
-		if (geometry !== this.#geometry) {
-			this.#geometry = geometry;
-			this.#inView = 0;
-		}
-		return frame;
+		const geometry = `${width}x${height}x${first.body.anchors.length}`;
+		if (geometry === this.#geometry) return first;
+		this.#geometry = geometry;
+		this.#inView = 0;
+		return planFrame(this, width, height, theme);
 	}
 
 	/** Run the pending scroll to the Contents cursor (deletes and undos made since the last draw). */
@@ -277,7 +279,7 @@ export class PlanReviewModel {
 	}
 
 	/** The last body row a view whose top row is `top` shows. */
-	#viewBottom(frame: PlanFrame, top: number): number {
+	#viewBottom(frame: CursorFrame, top: number): number {
 		return Math.min(frame.body.anchors.length - 1, top + Math.max(0, frame.regionRows - 1));
 	}
 
@@ -285,7 +287,7 @@ export class PlanReviewModel {
 	 * The body row the annotation cursor is on. It starts at the top row and stays inside the view. The scroll
 	 * stops at the last page, so the cursor walks the rows below the top to reach the plan's final lines.
 	 */
-	#cursorRow(frame: PlanFrame): number {
+	cursorRow(frame: CursorFrame): number {
 		const top = this.offsetIn(frame);
 		return Math.max(top, Math.min(this.#viewBottom(frame, top), top + this.#inView));
 	}
@@ -298,7 +300,7 @@ export class PlanReviewModel {
 	/** Scroll the body by `delta` rows and move the annotation cursor by the same amount, kept inside the view. */
 	#moveBody(delta: number): void {
 		const frame = this.reference();
-		const row = this.#cursorRow(frame) + delta;
+		const row = this.cursorRow(frame) + delta;
 		const top = Math.max(0, Math.min(this.offsetIn(frame) + delta, frame.maxOffset));
 		this.#scrollTo(frame, top);
 		this.#setNote(frame, top, row);
@@ -964,14 +966,14 @@ export class PlanReviewModel {
 		if (id === "right" || text === "l" || id === "enter") return this.#setFocus("actions");
 		if (isUpKey(id, text)) {
 			const frame = this.reference();
-			const row = this.#cursorRow(frame);
+			const row = this.cursorRow(frame);
 			if (this.offsetIn(frame) <= 0 && row <= 0 && this.sidebarShown()) this.#setFocus("toc");
 			else this.#moveBody(-1);
 			return;
 		}
 		if (isDownKey(id, text)) {
 			const frame = this.reference();
-			const row = this.#cursorRow(frame);
+			const row = this.cursorRow(frame);
 			if (this.offsetIn(frame) >= frame.maxOffset && row >= frame.body.anchors.length - 1) this.#setFocus("actions");
 			else this.#moveBody(1);
 			return;
@@ -1090,7 +1092,7 @@ export class PlanReviewModel {
 		const frame = this.reference();
 		const anchors = frame.body.anchors;
 		if (anchors.length === 0) return undefined;
-		return anchors[this.#cursorRow(frame)];
+		return anchors[this.cursorRow(frame)];
 	}
 
 	#annotateBody(): void {
