@@ -471,6 +471,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 */
 	delete(id: number): void {
 		void this.#drain.flush();
+		// A failed repair leaves no store to delete from; the next write repairs it again.
+		if (!this.#connected) {
+			logger.warn("HistoryStorage delete skipped: the store is not open", { id });
+			return;
+		}
 		if (id >= 0) {
 			this.#db.query("DELETE FROM history WHERE id = ?").run(id);
 			return;

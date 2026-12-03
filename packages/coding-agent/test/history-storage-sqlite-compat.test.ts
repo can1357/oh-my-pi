@@ -390,15 +390,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 
 	zeroFtsRootPage(dbPath);
 
-	// Another process holding the files open makes Windows refuse to unlink them.
-	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
-	const unlink = fs.unlinkSync.bind(fs);
-	vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
-		if (held.has(file.toString())) {
-			throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${file}'`), { code: "EBUSY" });
-		}
-		return unlink(file);
-	});
+	holdStoreFiles(dbPath);
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
 	const dir = tempDir.path();
@@ -424,3 +416,49 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	expect(storage.search("alpha", 100)).toHaveLength(30);
 	expect(backups()).toHaveLength(1);
 });
+
+it("skips a delete while a damaged store cannot be reopened, and repairs it on a later write", async () => {
+	tempDir = TempDir.createSync("@omp-history-damage-unreachable-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	// An undecodable row atop the recent window makes reopening the damaged store as it is fail too.
+	const peer = new Database(dbPath);
+	peer.run("INSERT INTO history (prompt, created_at) VALUES ('undecodable', 'not a time')");
+	peer.close();
+
+	zeroFtsRootPage(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	holdStoreFiles(dbPath);
+	try {
+		// The picker lists a still-queued prompt; deleting an entry writes that prompt first, which
+		// finds the damage and, unable to repair or reopen the store, leaves it closed.
+		void storage.add("beta prompt while held", "/project", "session-b");
+		const target = storage.getRecent(100).find(entry => entry.prompt === "alpha prompt 0")!;
+		storage.delete(target.id);
+	} finally {
+		vi.restoreAllMocks();
+	}
+	expect(failures).toHaveLength(1);
+
+	await storage.add("gamma prompt after release", "/project", "session-c");
+	expect(storage.search("gamma", 10)).toMatchObject([
+		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
+	]);
+	// The skipped delete left its prompt in place.
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
+
+/** Makes unlinking the store at `dbPath` fail as on Windows while another process holds its files open. */
+function holdStoreFiles(dbPath: string): void {
+	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
+	const unlink = fs.unlinkSync.bind(fs);
+	vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+		if (held.has(file.toString())) {
+			throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${file}'`), { code: "EBUSY" });
+		}
+		return unlink(file);
+	});
+}
