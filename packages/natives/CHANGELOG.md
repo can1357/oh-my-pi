@@ -5,10 +5,12 @@
 ### Added
 
 - `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
-- `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession`, `resolveTouchScope()` and `hasSeccompTracking()`.
+- `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession` and `hasSeccompTracking()`.
 
 ### Breaking Changes
 
+- `TouchOwner` now receives file reports for `TouchSession` directly; `reportTouch()` and the JSON touch socket protocol were removed.
+- `resolveTouchScope()` and `TouchScope` were removed. `TouchSession` and `ShellFilesystem.onFileChange` now filter at the destination rather than by launch directory; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
 - `resolveSnapcompactFont()` returns a promise and runs on a worker; the first lookup reads only each face's `cmap` table instead of the whole font file once per face ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
 
 ### Changed
@@ -18,6 +20,7 @@
 ### Fixed
 
 - Commits made by the commit helper take their identity and run their hooks from the file `GIT_CONFIG_GLOBAL` names, as `git commit` does ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Hooks the commit helper runs itself now see `GIT_EXEC_PATH` and the Git exec directory first on `PATH`, as under `git commit`, so formatters that detect hook mode by `GIT_EXEC_PATH` no longer stage unselected files into a selective commit ([#21464](https://github.com/can1357/oh-my-pi/issues/21464))
 - Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
 - `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))

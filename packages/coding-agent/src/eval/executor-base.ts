@@ -17,7 +17,6 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
-import { type TouchScopeVars, touchScopeEnv } from "./touch-hook/env";
 import type { EvalDisplayOutput } from "./types";
 import type { FileChange } from "../tools/file-changes";
 
@@ -421,8 +420,7 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
 	"PI_TOUCH_SOCK",
-	"PI_TOUCH_ROOTS",
-	"PI_TOUCH_SKIP",
+	"PI_TOUCH_ID",
 	"PI_TOUCH_SYNC",
 ] as const;
 
@@ -432,10 +430,8 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
-	/** Touch channel of the cell (`PI_TOUCH_SOCK`: Unix-domain socket or Windows named pipe; see `touch-log.ts`). */
-	touchSock?: string;
-	/** Worktree scope of the cell's touch log (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`). */
-	touchScope?: TouchScopeVars | null;
+	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
+	touchRoute?: { sock: string; id: string };
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -451,7 +447,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
-	const hasTouch = Boolean(options.touchSock);
+	const route = options.touchRoute;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -462,13 +458,13 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
-		if (options.touchSock) patch.PI_TOUCH_SOCK = options.touchSock;
-		if (hasTouch) Object.assign(patch, touchScopeEnv(options.touchScope, { sync: true }));
+		if (route) {
+			patch.PI_TOUCH_SOCK = route.sock;
+			patch.PI_TOUCH_ID = route.id;
+			patch.PI_TOUCH_SYNC = "1";
+		}
 		return patch;
 	}
-	const scopeVars: Record<string, string | undefined> = hasTouch
-		? touchScopeEnv(options.touchScope, { sync: true })
-		: {};
 	return {
 		PI_SESSION_FILE: options.sessionFile ?? null,
 		PI_ARTIFACTS_DIR: options.artifactsDir ?? null,
@@ -476,10 +472,9 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
-		PI_TOUCH_SOCK: options.touchSock ?? null,
-		PI_TOUCH_ROOTS: scopeVars.PI_TOUCH_ROOTS ?? null,
-		PI_TOUCH_SKIP: scopeVars.PI_TOUCH_SKIP ?? null,
-		PI_TOUCH_SYNC: scopeVars.PI_TOUCH_SYNC ?? null,
+		PI_TOUCH_SOCK: route?.sock ?? null,
+		PI_TOUCH_ID: route?.id ?? null,
+		PI_TOUCH_SYNC: route ? "1" : null,
 	};
 }
 
@@ -632,6 +627,7 @@ export async function executeWithKernelBase<
 					shieldedSignal: abortShield.signal,
 					emitStatus,
 					onReply: options.onReply,
+					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
 					syncFileChanges: options.syncFileChanges,
 					abortRequested: () => {
@@ -663,9 +659,11 @@ export async function executeWithKernelBase<
 			const timedOut = result.timedOut || abortShield.timedOut;
 			const annotation = timedOut
 				? formatKernelTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs, result.kernelKilled ?? false)
-				: result.kernelKilled && !abortShield.abortRequested
-					? "kernel died mid-cell; completion uncertain, not replayed"
-					: undefined;
+				: !result.kernelKilled
+					? undefined
+					: abortShield.abortRequested
+						? "interrupted; kernel killed, state gone"
+						: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
