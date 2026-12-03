@@ -63,6 +63,20 @@ describe("plan review body annotation reaches the tail", () => {
 		expect(contextOf(annotations[0])).toContain(`step ${STEPS}`);
 	});
 
+	it("an external plan edit puts the annotation back on the top row", () => {
+		const model = openReview();
+		press(model, "up");
+		press(model, "end");
+		model.setPlanContent(PLAN);
+		press(model, "a");
+		type(model, "after edit");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(contextOf(annotations[0])).toContain("Plan");
+	});
+
 	it("annotates every plan line by walking up from the final line", () => {
 		const annotated = new Set<string>();
 		for (let up = 0; up < STEPS; up++) {
