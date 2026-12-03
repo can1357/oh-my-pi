@@ -842,10 +842,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		stream: {
 			open: async context => {
 				if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;
-				if (!context.coordinator.authorizeLaunch) return undefined;
 				const id = context.parentToolCallId;
 				const session = new TaskLaunchSession({
-					sink: context.coordinator,
+					authorizer: context.coordinator,
 					tool: this,
 					launcher: this.#launcher,
 					onClose: () => {
