@@ -5252,7 +5252,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				streamModel.transport !== "pi-native" &&
 				!getProviderHooks(streamModel.provider)?.stream &&
 				getCustomApi(streamModel.api) !== undefined;
-			const outbound = directContext ? secretWire?.projectContext(context) ?? context : context;
+			const outbound = directContext ? (secretWire?.projectContext(context) ?? context) : context;
 			const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
 				settingsBoundStreamFn(streamModel, outbound, {
 					...streamOptions,
