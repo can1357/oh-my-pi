@@ -122,12 +122,10 @@ import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
-	assertSessionIdAvailable,
-	assertSessionIdFormat,
 	findSessionContinuation,
-	hasSessionFile,
 	type PickerListing,
 	readSessionInfo,
+	resolveExplicitSessionId,
 	resolveResumeTarget,
 	resolveResumableSession,
 	type SessionContinuation,
@@ -135,6 +133,7 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -461,9 +460,10 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text)) {
+		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
 				optimistic: true,
@@ -475,6 +475,7 @@ export async function submitInteractiveInput(
 			try {
 				forwarded = await session.prompt(input.text, {
 					submittedAt: input.submittedAt,
+					...(input.richText && { richText: input.richText }),
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
@@ -1017,14 +1018,14 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 		);
 	}
 	try {
-		assertSessionIdFormat(sessionId);
-		const opens = !parsed.fork && !parsed.noSession;
-		if (opens && (await hasSessionFile(sessionId, parsed.sessionDir))) {
+		const action = await resolveExplicitSessionId(sessionId, {
+			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
+			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
+		});
+		if (action === "resume") {
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
-			return;
 		}
-		await assertSessionIdAvailable(sessionId, parsed.sessionDir);
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 		throw err;
