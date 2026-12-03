@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- A queued peer IRC now raises `ToolCallContext.steeringSignal` for running tools with `interruptMode: "wait"` too; that mode only governs steering
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))
 
 ## [19.4.1] - 2026-12-01
