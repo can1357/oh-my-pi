@@ -59,6 +59,20 @@ describe("foreign thinking context estimate", () => {
 		expect(tokenizer.countMessage(foreign)).toBe(answerAndToolCount(tokenizer, foreign));
 	});
 
+	test("does not count a Copilot turn's opaque reasoning summary for Claude", () => {
+		const target = reader("anthropic-messages", "anthropic", "claude-opus-4-8");
+		const copilot = turn("openai-completions", "github-copilot", "gemini-4-neon");
+		const signature = JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state".repeat(300) });
+		const foreign: AssistantMessage = {
+			...copilot,
+			content: [{ type: "thinking", thinking: THINKING, thinkingSignature: signature }, answer, toolCall],
+		};
+		const tokenizer = new Tokenizer(target);
+
+		// The request drops another model's thinking before the encoder reads its opaque state.
+		expect(tokenizer.countMessage(foreign)).toBe(answerAndToolCount(tokenizer, foreign));
+	});
+
 	test("does not count another wire on the same provider", () => {
 		const target = reader("anthropic-messages", "model-gateway", "claude-opus-5-5", {
 			replayUnsignedThinking: false,

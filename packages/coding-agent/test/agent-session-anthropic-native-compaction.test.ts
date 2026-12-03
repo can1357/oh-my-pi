@@ -235,7 +235,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		);
 	});
 
-	it("leaves other models' reasoning out of the first request, its refusal retry and compaction", async () => {
+	it("keeps another model's thinking out of every request, and its <think> text out after a refusal", async () => {
 		const refusal = sse("msg_refused", [thinking("Considering")], {
 			stop_reason: "refusal",
 			stop_details: { type: "refusal", category: "reasoning_extraction", explanation: null },
@@ -243,11 +243,12 @@ describe("AgentSession Anthropic native compaction", () => {
 		const [refused, live, compaction] = await record(
 			request => (request === 1 ? refusal : request === 2 ? answer(request) : captured()),
 			async ({ session }) => {
-				// An earlier Kimi turn: Claude receives none of its reasoning, from the first request on.
+				// An earlier Kimi turn: Claude receives none of its thinking block. Its leading `<think>`
+				// text reaches Claude as demoted reasoning until a refusal strips it from the session.
 				const kimiTurn = assistantMessage(
 					[
 						{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "sig-kimi" },
-						{ type: "text", text: "Kimi answer" },
+						{ type: "text", text: "<think>kimi inline plan</think>\nKimi answer" },
 					],
 					{ provider: "kimi-code", model: "k3" },
 				);
@@ -259,9 +260,12 @@ describe("AgentSession Anthropic native compaction", () => {
 				await expect(session.compact()).rejects.toThrow("captured");
 			},
 		);
+		expect(JSON.stringify(refused.messages)).toContain("kimi inline plan");
 		expect(JSON.stringify(refused.messages)).not.toContain("kimi private plan");
-		expect(JSON.stringify(live.messages)).not.toContain("kimi private plan");
+		for (const request of [live, compaction]) {
+			expect(JSON.stringify(request.messages)).not.toContain("kimi inline plan");
+			expect(JSON.stringify(request.messages)).not.toContain("kimi private plan");
+		}
 		expectPrefix(compaction, live);
-		expect(JSON.stringify(compaction.messages)).not.toContain("kimi private plan");
 	});
 });
