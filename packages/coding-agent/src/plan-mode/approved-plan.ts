@@ -1,6 +1,4 @@
-import { prompt } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls/router";
-import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import { ToolError } from "../tools/tool-errors";
 
 /** Shape forwarded from the plan-proposal handler to InteractiveMode's
@@ -108,17 +106,6 @@ export function humanizePlanTitle(title: string): string {
 	const spaced = title.replace(/[-_]+/g, " ").trim();
 	if (!spaced) return "";
 	return spaced.charAt(0).toUpperCase() + spaced.slice(1);
-}
-
-/** The execution directive sent once a plan is approved. `tools` are the session's enabled tool
- *  names; the `todo` tracking instructions render only when `todo` is among them. */
-export function renderApprovedPlanPrompt(args: {
-	planFilePath: string;
-	planContent: string;
-	contextPreserved: boolean;
-	tools: readonly string[];
-}): string {
-	return prompt.render(planModeApprovedPrompt, args);
 }
 
 /** The `local://` URL a plan slug maps to. The agent writes the plan here and
