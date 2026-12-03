@@ -59,6 +59,28 @@ describe("LRUCache", () => {
 		});
 	});
 
+	test("rejects entries too large for the entire cache without evicting other keys", () => {
+		const disposed: [number, string, string][] = [];
+		const cache = new LRUCache<string, number>({
+			maxSize: 2,
+			maxEntrySize: 3,
+			sizeCalculation: value => value,
+			dispose: (value, key, reason) => disposed.push([value, key, reason]),
+		});
+		cache.set("oversized", 3);
+		expect(cache.calculatedSize).toBe(0);
+		expect(cache.has("oversized")).toBe(false);
+
+		cache.set("a", 1).set("b", 1).set("a", 3);
+		expect([...cache.keys()]).toEqual(["b"]);
+		expect(cache.calculatedSize).toBe(1);
+		expect(disposed).toEqual([[1, "a", "set"]]);
+
+		cache.set("c", 2);
+		expect([...cache.keys()]).toEqual(["c"]);
+		expect(cache.calculatedSize).toBe(2);
+	});
+
 	describe("TTL", () => {
 		let now: number;
 		beforeEach(() => {
