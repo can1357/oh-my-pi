@@ -56,5 +56,37 @@ describe("/marketplace plugin picker search", () => {
 		const filtered = paint();
 		expect(filtered).toContain("plugin-27");
 		expect(filtered).not.toContain("plugin-00");
+		expect(filtered).toContain("> plugin-27");
+		// The caret sits after the typed text: an inverse-video cell on the query row.
+		const queryRow = paintNode(env, root, 80, 16).rows.find(row => stripEscapes(row).includes("> plugin-27"));
+		expect(queryRow).toContain("\x1b[7m ");
+	});
+
+	test("a query that matches nothing paints the no-match copy in place of the generic empty copy", () => {
+		const env = corpusEnvironment("dark");
+		const root = createRoot(
+			() =>
+				(
+					<PluginSelector
+						marketplaceCount={1}
+						plugins={plugins}
+						installedIds={new Set()}
+						callbacks={{ onSelect: () => {}, onCancel: () => {} }}
+					/>
+				) as UiNode,
+		);
+		const picker = findKind(root, "picker");
+		if (!picker) throw new Error("the plugin selector mounts no picker");
+		const paint = (): string => paintNode(env, root, 80, 16).rows.map(stripEscapes).join("\n");
+		for (const ch of "nomatch-zzz") {
+			const key = decodeKey(ch, KEY_CONTEXT);
+			if (!key) throw new Error(`undecodable key ${ch}`);
+			bubbleKey(pathTo([root], picker), key);
+		}
+
+		const frame = paint();
+		expect(frame).toContain("> nomatch-zzz");
+		expect(frame).toContain("No matching plugins");
+		expect(frame).not.toContain("No items");
 	});
 });
