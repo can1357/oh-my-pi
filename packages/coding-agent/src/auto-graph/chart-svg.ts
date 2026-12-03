@@ -130,8 +130,11 @@ const WIDE_LABEL_WIDTH = 260;
 const MAX_GROUP_CHARS = 20;
 /** Vertical space parting consecutive groups of category rows. */
 const GROUP_GAP = 8;
-/** Semibold text sets this much wider than {@link measure} estimates for regular text (DejaVu Sans Bold over Book). */
-const SEMIBOLD_WIDTH = 1.15;
+/**
+ * Bound on how much wider semibold text sets than {@link measure} estimates for regular text: DejaVu Sans
+ * Bold over the Book advances {@link ASCII_ADVANCE} holds reaches 1.24 (`I`, `J`), so no bold label outgrows it.
+ */
+const SEMIBOLD_WIDTH = 1.25;
 /** Opacity of marks beside an emphasized one. */
 const RECEDE = 0.4;
 /** Categories beyond which grouped bars pack tighter ({@link barMetrics}). */
