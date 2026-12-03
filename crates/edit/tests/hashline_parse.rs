@@ -776,6 +776,9 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		actual_file_hash:   "3C4D".into(),
 		file_lines:         vec!["one".into(), "two".into(), "three".into()],
 		anchor_lines:       vec![2],
+		moved_anchors:      Vec::new(),
+		changed_anchors:    Vec::new(),
+		removed_anchors:    Vec::new(),
 		hash_recognized:    true,
 		tag_origin_paths:   Vec::new(),
 	};
@@ -795,6 +798,9 @@ fn mismatch_messages_distinguish_stale_and_unrecognized_hashes() {
 		actual_file_hash:   "3C4D".into(),
 		file_lines:         vec!["one".into(), "two".into(), "three".into()],
 		anchor_lines:       vec![2],
+		moved_anchors:      Vec::new(),
+		changed_anchors:    Vec::new(),
+		removed_anchors:    Vec::new(),
 		hash_recognized:    false,
 		tag_origin_paths:   vec!["/build/x/wt/crates/a/mcp.rs".into()],
 	};
@@ -814,6 +820,9 @@ fn unknown_tag_rejection_offers_resend_only_for_shown_rows_of_this_file() {
 		actual_file_hash:   "3C4D".into(),
 		file_lines:         vec!["one".into(), "two".into()],
 		anchor_lines:       anchors,
+		moved_anchors:      Vec::new(),
+		changed_anchors:    Vec::new(),
+		removed_anchors:    Vec::new(),
 		hash_recognized:    false,
 		tag_origin_paths:   origins,
 	};

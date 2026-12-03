@@ -1,7 +1,6 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
-import { cfgReadToolResultPreview } from "../tools/settings";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import {
@@ -344,15 +343,16 @@ export const cfgTerminalShowImages = register({
 	},
 });
 
-export const cfgImagesAutoResize = register({
-	id: "images.autoResize",
+export const cfgImagesNoAutoResize = register({
+	id: "images.noAutoResize",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Auto-Resize Images",
-		description: "Resize large images to 2000x2000 max for better model compatibility",
+		label: "Keep Original Image Size",
+		description:
+			"Stop resizing large images to 1568px max for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
 	},
 });
 
@@ -1022,17 +1022,6 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 			{ value: "5", label: "5 lines" },
 		],
 	},
-});
-/** Transcript display preferences the shell applies to its tool, message and image blocks. */
-export const cfgTranscriptDisplay = combine({
-	toolActivity: cfgDisplayToolActivity,
-	shellVisualization: cfgDisplayShellVisualization,
-	readToolResultPreview: cfgReadToolResultPreview,
-	showImages: cfgTerminalShowImages,
-	cacheMissMarker: cfgDisplayCacheMissMarker,
-	showTokenUsage: cfgDisplayShowTokenUsage,
-	showTurnTime: cfgDisplayShowTurnTime,
-	advisorCollapsedLines: cfgDisplayAdvisorCollapsedLines,
 });
 
 export const cfgDisplayCollapseCompacted = register({

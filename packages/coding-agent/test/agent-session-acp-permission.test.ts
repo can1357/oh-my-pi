@@ -145,6 +145,7 @@ interface SessionOptions {
 	getApiKey?: () => Promise<string> | string;
 	/** Run tool calls under a ctx carrying this steering signal, the path the production loop wires. */
 	loopSteeringSignal?: AbortSignal;
+	extensionRunner?: ExtensionRunner;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -174,6 +175,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		toolRegistry,
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
+		extensionRunner: options.extensionRunner,
 	});
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
@@ -370,6 +372,46 @@ it.each<[string, Record<string, unknown>, number, Record<string, unknown>]>([
 
 	expect(bridge.requests).toHaveLength(expectedRequests);
 	expect(tool.executeCalls).toBe(1);
+});
+
+it("emits approval events to extensions while an ACP permission request waits, without holding the dialog", async () => {
+	const events: Array<{ type: string; approved?: boolean }> = [];
+	const requestedHeld = Promise.withResolvers<void>();
+	const runner = {
+		consumeToolCallEmitted: () => false,
+		hasUI: () => false,
+		hasSessionApproval: () => false,
+		sessionId: "acp-permission-test",
+		runScoped: <T>(fn: () => T): T => fn(),
+		hasHandlers: (type: string) => type === "tool_approval_requested" || type === "tool_approval_resolved",
+		async emit(event: { type: string; approved?: boolean }) {
+			events.push(
+				event.type === "tool_approval_resolved"
+					? { type: event.type, approved: event.approved }
+					: { type: event.type },
+			);
+			if (event.type === "tool_approval_requested") await requestedHeld.promise;
+		},
+	} as unknown as ExtensionRunner;
+	const bashTool = makeFakeTool("bash");
+	const { bridge, opened } = dialogBridge();
+	const settings = { "tools.approvalMode": "always-ask" };
+	await createSession([new ExtensionToolWrapper(bashTool, runner) as unknown as AgentTool], {
+		bridge,
+		settings,
+		extensionRunner: runner,
+	});
+	await session!.setActiveToolsByName(["bash"]);
+
+	const call = run("bash", { command: "echo hi" }, { ctx: { settings: Settings.isolated(settings) } as never });
+	// The client dialog opens while the extension's requested handler still holds.
+	await opened;
+	expect(events).toEqual([{ type: "tool_approval_requested" }]);
+	openDialogs.at(-1)!.resolve(selected("allow_once"));
+	await withTimeout(call, 1_000, "ACP-approved call waited on a held extension handler");
+	expect(bashTool.executeCalls).toBe(1);
+	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
+	requestedHeld.resolve();
 });
 
 it("rejects intercepted bash command before invoking ACP requestPermission", async () => {

@@ -3,6 +3,7 @@ import type { Api, ImageContent, Message, Model, UserMessage } from "@oh-my-pi/p
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import {
@@ -104,7 +105,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 	test.each(["ollama-cloud", "anthropic"] as const)("normalizes image encoding for %s", async provider => {
 		const [model] = getBundledModels(provider);
 		const webp = { type: "image" as const, data: await makeRedWebP(200, 200), mimeType: "image/webp" };
-		const result = await normalizeModelContextImages([webp], { model });
+		const result = await normalizeModelContextImages([webp], { model, autoResize: true });
 		const expected = provider === "anthropic" ? ["image/webp"] : ["image/png", "image/jpeg"];
 		expect(result).toHaveLength(1);
 		expect(expected).toContain(result![0]!.mimeType);
@@ -117,10 +118,12 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		const first = await normalizeModelContextImages([webp], {
 			model,
 			resize: { maxWidth: 120, maxHeight: 120, minDimension: 1 },
+			autoResize: true,
 		});
 		const second = await normalizeModelContextImages([webp], {
 			model,
 			resize: { maxWidth: 60, maxHeight: 60, minDimension: 1 },
+			autoResize: true,
 		});
 		const firstMetadata = await new Bun.Image(Buffer.from(first![0]!.data, "base64")).metadata();
 		const secondMetadata = await new Bun.Image(Buffer.from(second![0]!.data, "base64")).metadata();
@@ -132,6 +135,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 	test("preserves an undecodable WebP attachment slot for provider-boundary omission", async () => {
 		const result = await normalizeModelContextImages([corrupt], {
 			model: stb,
+			autoResize: true,
 		});
 
 		expect(result).toEqual([corrupt]);
@@ -152,6 +156,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		};
 		const boundary = new SessionProviderBoundary({
 			model: () => stb,
+			settings: Settings.isolated(),
 		} as never);
 
 		const normalized = await boundary.normalizeAgentMessageImages(message);
@@ -171,7 +176,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 			detail: "original" as const,
 		};
 		const messages = [persistedToolResult([{ type: "text", text: "screenshot" }, original])];
-		const result = await normalizeModelContextMessages(messages, stb);
+		const result = await normalizeModelContextMessages(messages, stb, true);
 		const resultMessage = result[0]!;
 		expect(resultMessage.role).toBe("toolResult");
 		if (resultMessage.role !== "toolResult") throw new Error("Expected tool result message");
@@ -208,7 +213,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 			providerPayload,
 			timestamp: 1,
 		};
-		const messages = await normalizeModelContextMessages([message], model);
+		const messages = await normalizeModelContextMessages([message], model, true);
 		const normalized = messages[0];
 		if (normalized?.role !== "user") throw new Error("Expected user message");
 		expect(normalized.providerPayload).not.toBe(providerPayload);
@@ -230,10 +235,35 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		expect(wire).not.toContain(webp.data);
 	});
 
+	test("keeps a WebP retained only in native Responses history at full size when autoResize is off", async () => {
+		const model = buildStbVisionModel("managed-primary", "openai-responses");
+		const webp = await makeRedWebP(2048, 1024);
+		const providerPayload = {
+			type: "openaiResponsesHistory" as const,
+			provider: model.provider,
+			dt: true,
+			items: [
+				{
+					type: "message",
+					role: "user",
+					content: [{ type: "input_image", image_url: `data:image/webp;base64,${webp}` }],
+				},
+			],
+		};
+		const message: Message = { role: "user", content: "inspect native image", providerPayload, timestamp: 1 };
+
+		const messages = await normalizeModelContextMessages([message], model, false);
+		const replayed = new RegExp("data:(image/[a-z]+);base64,([A-Za-z0-9+/=]+)").exec(JSON.stringify(messages[0]));
+		if (!replayed) throw new Error("Expected a replayed native image");
+		expect(replayed[1]).not.toBe("image/webp");
+		const metadata = await new Bun.Image(Buffer.from(replayed[2]!, "base64")).metadata();
+		expect({ width: metadata.width, height: metadata.height }).toEqual({ width: 2048, height: 1024 });
+	});
+
 	test("replaces undecodable historical WebP with an omission even with malformed MIME metadata", async () => {
 		const images = [corrupt, ...[undefined, null, 42].map(mimeType => ({ ...corrupt, mimeType }))];
 		const messages = [persistedToolResult(images)];
-		const result = await normalizeModelContextMessages(messages, stb);
+		const result = await normalizeModelContextMessages(messages, stb, true);
 		expect(result[0]).toMatchObject({
 			role: "toolResult",
 			content: images.map(() => ({
@@ -247,7 +277,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 	test("does not throw or modify persisted blocks with nonstring data", async () => {
 		const images = [undefined, null, 42].map(data => ({ ...corrupt, data }));
 		const messages = [persistedToolResult(images)];
-		expect(await normalizeModelContextMessages(messages, stb)).toBe(messages);
+		expect(await normalizeModelContextMessages(messages, stb, true)).toBe(messages);
 		expect<unknown>(messages[0]?.content).toBe(images);
 	});
 });

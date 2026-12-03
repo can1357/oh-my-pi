@@ -60,7 +60,7 @@ pub use crate::sys::{
 	park::Parker,
 	relay::{ByteDecoder, OutputDecoding},
 	spawn::{
-		Exits, Leftover, NativeSpawner, Sessions, SpawnConfig, dispositions_changed,
+		Exits, Leftover, NativeSpawner, Sessions, SpawnChanges, SpawnConfig, dispositions_changed,
 		has_seccomp_tracking,
 	},
 };

@@ -2,10 +2,12 @@ import * as crypto from "node:crypto";
 import { scheduler } from "node:timers/promises";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
+	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
 	isVertexRawPredictUrl,
 	resolveVertexEndpointHost,
+	vertexUrlTemplateValues,
 } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	defaultSupportedEffort,
@@ -355,18 +357,13 @@ function transformVertexAnthropicBody(bodyText: string): string {
 }
 
 function resolveVertexRequest(input: string | URL | Request): string | URL | Request {
-	const project = $env.GOOGLE_CLOUD_PROJECT || $env.GCP_PROJECT || $env.GCLOUD_PROJECT;
-	const location = $env.GOOGLE_VERTEX_LOCATION || $env.GOOGLE_CLOUD_LOCATION || $env.VERTEX_LOCATION;
-	if (!project || !location) return input;
+	const values = vertexUrlTemplateValues();
+	if (!values) return input;
+	const { project, location } = values;
 
 	const rewriteUrl = (url: string): string => {
-		const hasPlaceholder =
-			url.includes("{project}") ||
-			url.includes("{location}") ||
-			url.includes("%7Bproject%7D") ||
-			url.includes("%7Blocation%7D");
 		const host = resolveVertexEndpointHost(location);
-		const rewritten = hasPlaceholder
+		const rewritten = hasVertexUrlTemplate(url)
 			? url
 					.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
 					.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
@@ -730,6 +727,7 @@ function createAssistantAuthError(message: AssistantMessage): Error {
 		status === undefined
 			? new AIError.ProviderResponseError(text, { kind: "runtime" })
 			: new ProviderHttpError(text, status);
+	if (AIError.isModelScopedLimit(message)) AIError.markModelScopedLimit(error);
 	return typeof message.errorId === "number" ? AIError.attach(error, message.errorId) : error;
 }
 

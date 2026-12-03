@@ -146,7 +146,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: `${message}\n${draft.summary()}`, details: undefined };
 			}
 			case "commit": {
-				const { agent, artifactsDir } = context(signal);
 				const outcome = await commitSelection(
 					draft,
 					{
@@ -157,8 +156,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						noVerify: params.noVerify,
 					},
 					{
-						journal: artifactsDir ? ChangeJournal.at(artifactsDir) : null,
-						agent: { agent, parent: AgentRegistry.global().get(agent)?.parentId },
 						hookSession: {
 							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 							PI_TOOL_CALL_ID: toolCallId,

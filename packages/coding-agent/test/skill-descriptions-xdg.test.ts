@@ -15,11 +15,11 @@ import { type DownloadActivity, onDownloadActivity } from "../src/downloads/acti
 import {
 	createSkillDescriptionCompressor,
 	previewSkillDescription,
-	SkillDescriptionCatalog,
-	type SkillDescriptionCompressor,
+	RoutingHintCatalog,
+	type RoutingHintRequest,
 	SkillDescriptionStore,
+	type SkillDescriptionCompressor,
 } from "../src/extensibility/skill-descriptions";
-import type { Skill } from "../src/extensibility/skills";
 import type { AuthStorage } from "../src/session/auth-storage";
 import { CostCapError, type CostGateApi } from "../src/session/cost-gate";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -85,15 +85,16 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	},
 );
 
-describe("skill description failure caching and shutdown", () => {
+describe("routing hint failure caching and shutdown", () => {
 	let tempDir: string;
 	const authStorages: AuthStorage[] = [];
 	const description =
 		"Use when planning or reviewing multi-step data migrations across services, checking rollout dependencies, preserving data consistency, and preparing safe rollback procedures.";
 	const compressed = "Use for planning and reviewing data migrations.";
+	const ACTIVITY = "Optimizing MCP: migrations";
 
 	beforeEach(async () => {
-		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-skill-description-failures-"));
+		tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-routing-hint-failures-"));
 	});
 
 	afterEach(async () => {
@@ -102,13 +103,14 @@ describe("skill description failure caching and shutdown", () => {
 		await fs.promises.rm(tempDir, { recursive: true, force: true });
 	});
 
-	function skill(name = "migrations"): Skill {
+	function request(name = "migrations", text = description, activity?: string): RoutingHintRequest {
 		return {
+			key: `hint:${name}:${text}`,
 			name,
-			description,
-			filePath: path.join(tempDir, name, "SKILL.md"),
-			baseDir: path.join(tempDir, name),
-			source: "native:project",
+			description: text,
+			placeholder: previewSkillDescription(text),
+			activity,
+			render: () => `Condense ${name}: ${text}`,
 		};
 	}
 
@@ -144,10 +146,10 @@ describe("skill description failure caching and shutdown", () => {
 
 	const openStore = () => SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
 
-	async function renderSettled(catalog: SkillDescriptionCatalog, entries: Skill[]) {
-		const rendered = catalog.render(entries);
+	async function hintsSettled(catalog: RoutingHintCatalog, requests: RoutingHintRequest[]) {
+		const hints = catalog.hints(requests);
 		await catalog.waitForPending();
-		return rendered;
+		return hints;
 	}
 
 	it.each([
@@ -155,62 +157,49 @@ describe("skill description failure caching and shutdown", () => {
 		["multiple lines", () => fast(async () => "Bad\nanswer"), undefined],
 		["length stop", () => modelCompressor("length"), undefined],
 		["new model", () => fast(async () => "Bad\nanswer"), "model"],
-		["edited skill", () => fast(async () => "Bad\nanswer"), "skill"],
-	] as const)("caches unusable answers by skill and model (%s)", async (_label, invalid, changed) => {
+		["edited hint", () => fast(async () => "Bad\nanswer"), "skill"],
+	] as const)("caches unusable answers by hint and model (%s)", async (_label, invalid, changed) => {
 		using store = openStore();
-		const entry = skill();
+		const entry = request();
 		const compressor = invalid();
-		await renderSettled(new SkillDescriptionCatalog({ store, compress: compressor }), [entry]);
+		await hintsSettled(new RoutingHintCatalog({ store, compress: compressor }), [entry]);
 		const retry = vi.fn(async () => compressed);
-		const next =
-			changed === "skill" ? { ...entry, description: `${entry.description} Also inspect indexes.` } : entry;
+		const next = changed === "skill" ? request("migrations", `${description} Also inspect indexes.`) : entry;
 		const nextCompressor = {
 			modelKey: changed === "model" ? () => "test/new" : compressor.modelKey,
 			compress: retry,
 		};
-		const catalog = new SkillDescriptionCatalog({ store, compress: nextCompressor });
-		expect((await renderSettled(catalog, [next]))[0].description).toBe(previewSkillDescription(next.description));
+		const catalog = new RoutingHintCatalog({ store, compress: nextCompressor });
+		expect((await hintsSettled(catalog, [next]))[0]).toBe(next.placeholder);
 		expect(retry).toHaveBeenCalledTimes(changed ? 1 : 0);
-		expect(new SkillDescriptionCatalog({ store }).render([next])[0].description).toBe(
-			changed ? compressed : previewSkillDescription(next.description),
-		);
+		expect(new RoutingHintCatalog({ store }).hints([next])[0]).toBe(changed ? compressed : next.placeholder);
 	});
 
 	it("stores answers over the word target that fit the character budget", async () => {
 		using store = openStore();
-		const entry = skill();
+		const entry = request();
 		const answer =
 			"Use for planning, reviewing, or rolling back multi-service data migrations; not for schema-only changes.";
-		await renderSettled(new SkillDescriptionCatalog({ store, compress: fast(async () => answer) }), [entry]);
-		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(answer);
-	});
-
-	it("does not schedule compression for a description already within budget", async () => {
-		using store = openStore();
-		const entry = { ...skill(), description: "Use for reviewing pull-request diffs." };
-		const compress = vi.fn(async () => compressed);
-		const [rendered] = await renderSettled(new SkillDescriptionCatalog({ store, compress: fast(compress) }), [entry]);
-		expect(rendered.description).toBe(entry.description);
-		expect(compress).not.toHaveBeenCalled();
-		expect(storedDescriptions(store.path)).toEqual([]);
+		await hintsSettled(new RoutingHintCatalog({ store, compress: fast(async () => answer) }), [entry]);
+		expect(new RoutingHintCatalog({ store }).hints([entry])[0]).toBe(answer);
 	});
 
 	it.each(["transport", "error", "aborted"] as const)(
 		"leaves a %s failure uncached for the next session",
 		async reason => {
 			using store = openStore();
-			const entry = skill();
+			const entry = request();
 			const compressor =
 				reason === "transport"
 					? fast(async () => {
 							throw new Error("connection reset");
 						})
 					: modelCompressor(reason);
-			await renderSettled(new SkillDescriptionCatalog({ store, compress: compressor }), [entry]);
+			await hintsSettled(new RoutingHintCatalog({ store, compress: compressor }), [entry]);
 			expect(storedDescriptions(store.path)).toEqual([]);
 			const retry = vi.fn(async () => compressed);
-			await renderSettled(
-				new SkillDescriptionCatalog({ store, compress: { modelKey: compressor.modelKey, compress: retry } }),
+			await hintsSettled(
+				new RoutingHintCatalog({ store, compress: { modelKey: compressor.modelKey, compress: retry } }),
 				[entry],
 			);
 			expect(retry).toHaveBeenCalledTimes(1);
@@ -218,17 +207,17 @@ describe("skill description failure caching and shutdown", () => {
 		},
 	);
 
-	it("resolves the compression model once for every skill a render leaves uncached", async () => {
+	it("resolves the compression model once for every hint a render leaves uncached", async () => {
 		using store = openStore();
-		const entries = Array.from({ length: 5 }, (_, index) => skill(`migrations-${index}`));
-		const first = new SkillDescriptionCatalog({ store, compress: fast(async () => "Bad\nanswer") });
-		first.render(entries);
+		const entries = Array.from({ length: 5 }, (_, index) => request(`migrations-${index}`));
+		const first = new RoutingHintCatalog({ store, compress: fast(async () => "Bad\nanswer") });
+		first.hints(entries);
 		await first.waitForPending();
 
 		const modelKey = vi.fn(() => "test/fast");
 		const retry = vi.fn(async () => compressed);
-		const second = new SkillDescriptionCatalog({ store, compress: { modelKey, compress: retry } });
-		second.render(entries);
+		const second = new RoutingHintCatalog({ store, compress: { modelKey, compress: retry } });
+		second.hints(entries);
 		await second.waitForPending();
 		expect(modelKey).toHaveBeenCalledTimes(1);
 		expect(retry).toHaveBeenCalledTimes(0);
@@ -236,19 +225,19 @@ describe("skill description failure caching and shutdown", () => {
 
 	it("holds deferred compression until started, then compresses later renders immediately", async () => {
 		using store = openStore();
-		const held = skill("held");
-		const later = skill("later");
+		const held = request("held");
+		const later = request("later");
 		const modelKey = vi.fn(() => "test/fast");
 		const compress = vi.fn<SkillDescriptionCompressor["compress"]>(async () => compressed);
-		const catalog = new SkillDescriptionCatalog({ store, compress: { modelKey, compress }, deferCompression: true });
-		catalog.render([held]);
+		const catalog = new RoutingHintCatalog({ store, compress: { modelKey, compress }, deferCompression: true });
+		catalog.hints([held]);
 		await catalog.waitForPending();
 		expect(modelKey).toHaveBeenCalledTimes(0);
 		expect(compress).toHaveBeenCalledTimes(0);
 
 		catalog.startCompression();
 		await catalog.waitForPending();
-		catalog.render([later]);
+		catalog.hints([later]);
 		await catalog.waitForPending();
 		expect(compress.mock.calls.map(([name]) => name)).toEqual(["held", "later"]);
 		expect(storedDescriptions(store.path)).toEqual([compressed, compressed]);
@@ -259,14 +248,14 @@ describe("skill description failure caching and shutdown", () => {
 		[5, false],
 		[1, true],
 	] as const)(
-		"closes with %i scheduled skills (in-flight reply hangs: %s)",
+		"closes with %i scheduled hints (in-flight reply hangs: %s)",
 		async (count, hangs) => {
 			const store = openStore();
 			const started = Promise.withResolvers<void>();
 			const reply = Promise.withResolvers<string>();
 			const called: string[] = [];
 			const active = Math.min(4, count);
-			const catalog = new SkillDescriptionCatalog({
+			const catalog = new RoutingHintCatalog({
 				store,
 				compress: fast(async name => {
 					called.push(name);
@@ -274,8 +263,8 @@ describe("skill description failure caching and shutdown", () => {
 					return reply.promise;
 				}),
 			});
-			const entries = Array.from({ length: count }, (_, index) => skill(`migrations-${index}`));
-			catalog.render(entries);
+			const entries = Array.from({ length: count }, (_, index) => request(`migrations-${index}`));
+			catalog.hints(entries);
 			await started.promise;
 			let closed = false;
 			const beforeClose = performance.now();
@@ -296,43 +285,42 @@ describe("skill description failure caching and shutdown", () => {
 		6_000,
 	);
 
-	it("counts only the skills it sends to the model in the Optimizing skills activity", async () => {
+	it("counts only the hints it sends to the model in the Optimizing MCP activity", async () => {
 		using store = openStore();
-		const cached = skill("cached");
-		const warm = new SkillDescriptionCatalog({ store, compress: fast(async () => compressed) });
-		warm.render([cached]);
+		const cached = request("cached");
+		const warm = new RoutingHintCatalog({ store, compress: fast(async () => compressed) });
+		warm.hints([cached]);
 		await warm.waitForPending();
 
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
 		try {
-			const modelless = new SkillDescriptionCatalog({
+			const modelless = new RoutingHintCatalog({
 				store,
 				compress: { modelKey: () => undefined, compress: async () => compressed },
 			});
-			modelless.render([skill("first")]);
+			modelless.hints([request("first", description, ACTIVITY)]);
 			await modelless.waitForPending();
 			expect(seen).toEqual([]);
 
 			const asked = Promise.withResolvers<void>();
 			const reply = Promise.withResolvers<string>();
 			let requests = 0;
-			const catalog = new SkillDescriptionCatalog({
+			const catalog = new RoutingHintCatalog({
 				store,
 				compress: fast(async () => {
 					if (++requests === 2) asked.resolve();
 					return reply.promise;
 				}),
 			});
-			catalog.render([
-				cached,
-				{ ...skill("short"), description: "Use for short things." },
-				skill("first"),
-				skill("second"),
+			catalog.hints([
+				request("cached", description, ACTIVITY),
+				request("first", description, ACTIVITY),
+				request("second", description, ACTIVITY),
 			]);
 			await asked.promise;
 			expect(seen.at(-1)).toMatchObject({
-				label: "Optimizing skills",
+				label: ACTIVITY,
 				unit: "steps",
 				loaded: 0,
 				total: 2,
@@ -341,7 +329,7 @@ describe("skill description failure caching and shutdown", () => {
 
 			reply.resolve(compressed);
 			await catalog.waitForPending();
-			expect(seen.at(-1)).toMatchObject({ label: "Optimizing skills", state: "done" });
+			expect(seen.at(-1)).toMatchObject({ label: ACTIVITY, state: "done" });
 		} finally {
 			stop();
 		}
@@ -349,11 +337,11 @@ describe("skill description failure caching and shutdown", () => {
 
 	it("does not ask the model for a hint another process stored while it waited for the lock", async () => {
 		using store = openStore();
-		const entry = skill();
+		const entry = request();
 		const elsewhere = "Use for migrations, as another process condensed it.";
 		let released = 0;
 		const compress = vi.fn<SkillDescriptionCompressor["compress"]>(async () => compressed);
-		const catalog = new SkillDescriptionCatalog({
+		const catalog = new RoutingHintCatalog({
 			store,
 			compress: fast(compress),
 			// The process that held the lock stored its answer before letting go.
@@ -364,38 +352,67 @@ describe("skill description failure caching and shutdown", () => {
 				};
 			},
 		});
-		catalog.render([entry]);
+		catalog.hints([entry]);
 		await catalog.waitForPending();
 
 		expect(compress).toHaveBeenCalledTimes(0);
 		expect(released).toBe(1);
-		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(elsewhere);
+		expect(new RoutingHintCatalog({ store }).hints([entry])[0]).toBe(elsewhere);
 	});
 
-	it("releases the lock and reports why the Optimizing skills activity failed", async () => {
+	it("releases the lock and reports why the Optimizing MCP activity failed", async () => {
 		using store = openStore();
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
 		const release = vi.fn();
 		try {
-			const catalog = new SkillDescriptionCatalog({
+			const catalog = new RoutingHintCatalog({
 				store,
 				lock: async () => release,
 				compress: fast(async () => {
 					throw new Error("connection reset");
 				}),
 			});
-			catalog.render([skill()]);
+			catalog.hints([request("migrations", description, ACTIVITY)]);
 			await catalog.waitForPending();
 
 			expect(release).toHaveBeenCalledTimes(1);
 			expect(seen.at(-1)).toMatchObject({
-				label: "Optimizing skills",
+				label: ACTIVITY,
 				state: "failed",
 				error: "connection reset",
 			});
 		} finally {
 			stop();
+		}
+	});
+
+	// #13291: a session with no hint to serve (no MCP eval namespace) created skill-descriptions.db at startup.
+	it("creates its database only when a hint is first looked up", async () => {
+		const dbPath = path.join(tempDir, "hints.db");
+		let opened: SkillDescriptionStore | undefined;
+		let opens = 0;
+		const catalog = new RoutingHintCatalog({
+			store: () => {
+				opens++;
+				opened = SkillDescriptionStore.open(dbPath);
+				return opened;
+			},
+			compress: fast(async () => compressed),
+		});
+		try {
+			expect(catalog.hints([])).toEqual([]);
+			catalog.startCompression();
+			await catalog.waitForPending();
+			expect(fs.existsSync(dbPath)).toBe(false);
+
+			catalog.hints([request()]);
+			catalog.hints([request("other")]);
+			await catalog.waitForPending();
+			expect(opens).toBe(1);
+			expect(storedDescriptions(dbPath)).toEqual([compressed, compressed]);
+		} finally {
+			await opened?.close();
 		}
 	});
 });

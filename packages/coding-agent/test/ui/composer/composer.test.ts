@@ -192,6 +192,31 @@ test("undo: typing is one step per word and its blanks; ctrl+- undoes it", () =>
 	expect(composer.text()).toBe("");
 });
 
+test.each(["\x1e", "\x1b[54:94;6u"])("redo: %j restores an undone edit until a new edit replaces it", redo => {
+	const { composer, type } = make({ text: "ac" });
+	type("\x1b[D", "b", "\x1f", "\x1b[D", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["abc", 1]);
+	type("\x1f", "x", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["axc", 2]);
+});
+
+test("redo: keeps the caret within the draft after redoing a deletion", () => {
+	const { composer, type } = make({ text: "abc" });
+	type("\x7f", "\x1f", "\x1e");
+	expect([composer.text(), composer.cursor()]).toEqual(["ab", 2]);
+});
+
+test("undo and redo keep live dictation out of history", () => {
+	const { composer, type } = make();
+	type("one two", "\x1f");
+	composer.setVolatileText("preview");
+	type("\x1e", "\x1f");
+	expect(composer.text()).toBe("one preview");
+	composer.clearVolatileText();
+	type("\x1e");
+	expect(composer.text()).toBe("one two");
+});
+
 describe("the space a Tab word accept adds", () => {
 	/** Tab-accept `er` after `The weath`, then type `keys`; `setup` runs on the composer first. */
 	const accept = (keys: string[], setup?: (composer: Composer) => void): Composer => {

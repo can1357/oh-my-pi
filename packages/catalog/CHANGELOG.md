@@ -5,6 +5,11 @@
 - `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
 - Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
 
+### Added
+
+- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- Bundled local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2, 21 languages) ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
+
 ### Changed
 
 - Changed the default model for the google and google-vertex providers to gemini-4-neon
@@ -12,7 +17,13 @@
 
 ### Fixed
 
+- Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- Corrected cache-write pricing, output limits, and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4) ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - ai& models are named by their upstream model name instead of their description; the description shows in model details
+- Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))
+- GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and can use the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens))
+- OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`) are priced at OpenAI's long-context rates (2x input and cache, 1.5x output) above 272K input tokens; `gpt-6-astra-healthcare` no longer charges a long-context cache-write rate its card lacks
+- Web search from OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6-astra-healthcare`) runs on the healthcare model itself, so it searches the dedicated clinical index instead of the general web via `gpt-6-luna`
 
 ## [19.4.1] - 2026-12-01
 

@@ -1,11 +1,11 @@
 /**
  * The single per-user omp daemon process (`__omp_worker_daemon`): one
- * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
- * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
- * re-exec into a newer client's build on `upgrade`.
+ * control listener with hello/token auth, dispatch into the {@link UnitTable},
+ * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
+ * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
@@ -19,6 +19,7 @@ import {
 	daemonLockPath,
 	daemonTcpAddress,
 	daemonTokenPath,
+	daemonTouchEndpoint,
 } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -175,6 +176,7 @@ class Daemon {
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
+	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
@@ -210,6 +212,8 @@ class Daemon {
 
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
+		// A successful control handshake also signals that the local touch endpoint is ready.
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
@@ -221,6 +225,7 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
+			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			try {
@@ -239,6 +244,8 @@ class Daemon {
 	async #closeTransport(): Promise<void> {
 		await this.#server?.close();
 		this.#server = undefined;
+		await this.#touch?.close();
+		this.#touch = undefined;
 		for (const connection of this.#connections) connection.connection.destroy();
 		this.#connections.clear();
 	}
@@ -395,6 +402,7 @@ class Daemon {
 				return this.#upgrade(state);
 			case "shutdown":
 				this.#closing = true;
+				this.#touch?.stopAccepting();
 				return {} satisfies DaemonResults["shutdown"];
 			default: {
 				const unknown: { op: string } = request;
@@ -407,6 +415,7 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
+		if (this.#touch && !this.#touch.stopIfIdle()) return { reexec: false };
 		this.#closing = true;
 		return { reexec: true };
 	}
@@ -468,9 +477,13 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
-	/** Exit once nothing is connected and no unit but `hold: "detached"` ones is live. */
+	#keepsDaemonAlive(): boolean {
+		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
+	}
+
+	/** Exit once no control connection, touch route, or managed unit needs the daemon. */
 	#scheduleIdleExit(): void {
-		if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) {
+		if (this.#closing || this.#keepsDaemonAlive()) {
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			return;
@@ -478,7 +491,7 @@ class Daemon {
 		if (this.#idleTimer) return;
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
-			if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) return;
+			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
 			void this.shutdown();
 		}, this.#idleExitGraceMs);
 	}

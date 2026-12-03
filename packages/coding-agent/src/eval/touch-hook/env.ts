@@ -4,10 +4,10 @@
  *
  * The hook directory (`stage.ts`) holds a `sitecustomize` for Python (`_omp_pyhook.py`) and a preload
  * for Node and Bun (`_omp_preload.cjs` → `_omp_touch.cjs`); {@link touchHookEnv} puts them on
- * `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS`. Each client reads {@link TOUCH_SOCK_ENV} at every
- * change, and the scope {@link touchScopeEnv} sets (roots, skipped names, sync). The embedded shell
- * applies the same contract to the programs it launches
- * (`crates/shell/src/host/touch.rs`); keep them in step.
+ * `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS`. Each client reads {@link TOUCH_SOCK_ENV},
+ * {@link TOUCH_ID_ENV} and the scope {@link touchScopeEnv} sets (roots, skipped names, sync) at every
+ * change. The embedded shell applies the same contract to the programs it launches
+ * (`crates/shell/src/host/touch.rs`).
  *
  * No host-only imports: the JS eval worker uses this too.
  */
@@ -19,8 +19,10 @@ export const TOUCH_ROOTS_ENV = "PI_TOUCH_ROOTS";
 export const TOUCH_SKIP_ENV = "PI_TOUCH_SKIP";
 /** `"1"` in eval cells: the host may flush mid-run, so clients must not dedupe repeated paths. */
 export const TOUCH_SYNC_ENV = "PI_TOUCH_SYNC";
-/** The touch channel the host snapshots touched paths through: a Unix socket (POSIX) or named pipe (Windows). */
+/** The daemon's shared touch channel: a Unix socket (POSIX) or named pipe (Windows). */
 export const TOUCH_SOCK_ENV = "PI_TOUCH_SOCK";
+/** The current step's capability to request pre-write snapshots over the shared touch channel. */
+export const TOUCH_ID_ENV = "PI_TOUCH_ID";
 /** The Node and Bun preload in the hook directory. */
 export const TOUCH_PRELOAD = "_omp_preload.cjs";
 /** The tracker the preload loads, which the JS eval worker loads itself. */

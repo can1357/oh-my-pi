@@ -1,5 +1,5 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -265,38 +265,69 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.sent().reasoning_effort).toBeUndefined();
 	});
 
-	it.each([true, false])("reprobes an unfinished preferred format with accepted tiers=%s", async alreadyAccepted => {
+	it("caches accepted tiers of a partially failed ladder briefly instead of reprobing every turn", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
-		const incomplete = alreadyAccepted ? "medium" : "high";
-		let failedOnce = false;
 		const test = probe(temp, body => {
-			if (!isCapabilityProbe(body)) return chatSuccess();
-			if (body.reasoning_effort !== undefined) return rejection();
-			const effort = nested(body, "reasoning").effort;
-			if (effort === incomplete && !failedOnce) {
-				failedOnce = true;
-				return transientFailure();
+			if (isCapabilityProbe(body) && body.reasoning_effort === "medium") {
+				return Response.json({ error: { message: "bad gateway" } }, { status: 502 });
 			}
-			if (typeof effort === "string")
-				return effort === "high" || effort === incomplete ? chatSuccess() : rejection();
-			if (isRecord(body.thinking)) return chatSuccess();
-			return body.enable_thinking || body.chat_template_kwargs ? rejection() : chatSuccess();
+			return chatSuccess();
 		});
-		expect((await test.run(Effort.Max)).stopReason).toBe("stop");
-		expect(failedOnce).toBe(true);
-		expect(test.saved()).toBeUndefined();
-		expect(test.sent().reasoning).toEqual(alreadyAccepted ? { effort: "high" } : undefined);
-		expect(test.sent().thinking).toEqual(alreadyAccepted ? undefined : { type: "enabled" });
-		expect(test.sent().reasoning_effort).toBeUndefined();
-
-		expect((await test.run(alreadyAccepted ? Effort.Medium : Effort.Max)).stopReason).toBe("stop");
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(8);
 		expect(test.saved()).toMatchObject({
-			format: "openrouter",
-			efforts: alreadyAccepted ? [Effort.Medium, Effort.High] : [Effort.High],
+			format: "openai",
+			efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.XHigh, Effort.Max],
+			partial: true,
 		});
-		expect(test.sent().reasoning).toEqual({ effort: incomplete });
-		expect(test.sent().thinking).toBeUndefined();
+
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(9);
+		expect(test.sent().reasoning_effort).toBe("low");
 	});
+
+	it.each([true, false])(
+		"reprobes an unfinished preferred format after the retry window with accepted tiers=%s",
+		async alreadyAccepted => {
+			await using temp = await TempDir.create("@thinking-probe-");
+			const incomplete = alreadyAccepted ? "medium" : "high";
+			let failedOnce = false;
+			const test = probe(temp, body => {
+				if (!isCapabilityProbe(body)) return chatSuccess();
+				if (body.reasoning_effort !== undefined) return rejection();
+				const effort = nested(body, "reasoning").effort;
+				if (effort === incomplete && !failedOnce) {
+					failedOnce = true;
+					return transientFailure();
+				}
+				if (typeof effort === "string")
+					return effort === "high" || effort === incomplete ? chatSuccess() : rejection();
+				if (isRecord(body.thinking)) return chatSuccess();
+				return body.enable_thinking || body.chat_template_kwargs ? rejection() : chatSuccess();
+			});
+			expect((await test.run(Effort.Max)).stopReason).toBe("stop");
+			expect(failedOnce).toBe(true);
+			expect(test.saved()).toMatchObject({ format: alreadyAccepted ? "openrouter" : "zai", partial: true });
+			expect(test.sent().reasoning).toEqual(alreadyAccepted ? { effort: "high" } : undefined);
+			expect(test.sent().thinking).toEqual(alreadyAccepted ? undefined : { type: "enabled" });
+			expect(test.sent().reasoning_effort).toBeUndefined();
+
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 60_000);
+			try {
+				expect((await test.run(alreadyAccepted ? Effort.Medium : Effort.Max)).stopReason).toBe("stop");
+				const saved = test.saved();
+				expect(saved).toMatchObject({
+					format: "openrouter",
+					efforts: alreadyAccepted ? [Effort.Medium, Effort.High] : [Effort.High],
+				});
+				expect(saved?.partial).toBeUndefined();
+			} finally {
+				clock.mockRestore();
+			}
+			expect(test.sent().reasoning).toEqual({ effort: incomplete });
+			expect(test.sent().thinking).toBeUndefined();
+		},
+	);
 
 	it("uses an accepted effort from an unfinished ladder and does not repeat a rejected format", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
@@ -319,7 +350,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await test.run(Effort.Max);
 		expect(result.stopReason).toBe("stop");
 		expect(sawTransient).toBe(true);
-		expect(test.saved()).toBeUndefined();
+		expect(test.saved()).toMatchObject({ format: "openrouter", efforts: [Effort.High], partial: true });
 		expect(test.sent().reasoning).toEqual({ effort: "high" });
 		expect(test.sent().reasoning_effort).toBeUndefined();
 	});
