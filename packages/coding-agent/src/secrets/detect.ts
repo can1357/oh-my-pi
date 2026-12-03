@@ -27,7 +27,17 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
-const IDENTIFIER_RE = /^[a-z]+(?:[-_][a-z]+)*$/i;
+/**
+ * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase, UPPERCASE, or camel/Pascal-case
+ * word (each capitalized part has 2+ lowercase letters), a number, or a `v2` version tag. Short mixed-case or
+ * letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ */
+const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|v\d+)$/;
+// A suffix can support a filename match, but does not make an opaque stem readable.
+const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
+const FILE_STEM_WORD_RE = /(?:^|[-_.])[a-z]{4,}(?=$|[-_.])/i;
+const FILE_STEM_TAG_RE = /^(?:[a-z]\d{1,4}|\d{3,4}[a-z])$/i;
+const NAME_SEPARATOR_RE = /[-_.]+/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
@@ -94,8 +104,9 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		EMAIL_RE.test(value) ||
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
-		((length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value)) ||
-		IDENTIFIER_RE.test(value)
+		isHexDigest(value) ||
+		value.split(NAME_SEPARATOR_RE).every(segment => segment === "" || NAME_SEGMENT_RE.test(segment)) ||
+		hasFilenameShape(value)
 	) {
 		return;
 	}
@@ -125,6 +136,24 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	if (entropy < 3.6) return;
 	const start = text.length - text.trimStart().length;
 	return { start, end: start + length, value, kind: "high-entropy", label: "High-entropy token" };
+}
+
+function isHexDigest(value: string): boolean {
+	const length = value.length;
+	return (length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value);
+}
+
+function hasFilenameShape(value: string): boolean {
+	const extension = FILE_EXTENSION_RE.exec(value);
+	if (!extension) return false;
+	const stem = value.slice(0, extension.index);
+	return (
+		isHexDigest(stem) ||
+		(FILE_STEM_WORD_RE.test(stem) &&
+			stem
+				.split(NAME_SEPARATOR_RE)
+				.every(segment => segment === "" || NAME_SEGMENT_RE.test(segment) || FILE_STEM_TAG_RE.test(segment)))
+	);
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {
