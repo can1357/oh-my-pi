@@ -172,23 +172,6 @@ export function clampVeracity(raw: unknown, context = "veracity"): Veracity {
 	console.warn(`${context} received unknown veracity ${JSON.stringify(rawForLog)}; clamping to 'unknown'`);
 	return "unknown";
 }
-export function aggregateVeracity(sourceVeracities: readonly string[] | null | undefined): Veracity {
-	if (sourceVeracities === null || sourceVeracities === undefined || sourceVeracities.length === 0) return "unknown";
-	const valid = sourceVeracities.filter(isVeracity);
-	if (valid.length === 0) return "unknown";
-	const nonUnknown = valid.filter(v => v !== "unknown");
-	const candidates = nonUnknown.length === 0 ? valid : nonUnknown;
-	const counts = new Map<Veracity, number>();
-	for (const value of candidates) counts.set(value, (counts.get(value) ?? 0) + 1);
-	let max = 0;
-	for (const count of counts.values()) if (count > max) max = count;
-	let winner: Veracity | null = null;
-	for (const [value, count] of counts) {
-		if (count !== max) continue;
-		if (winner === null || VERACITY_WEIGHTS[value] < VERACITY_WEIGHTS[winner]) winner = value;
-	}
-	return winner ?? "unknown";
-}
 export class VeracityConsolidator {
 	readonly conn: Database;
 	readonly dbPath: DatabasePath;
