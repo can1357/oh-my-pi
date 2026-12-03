@@ -1060,7 +1060,7 @@ For a custom status line, set `statusLine.preset: custom` and configure `statusL
 
 The `path` segment abbreviates the home directory to `~`. On Windows, shared path formatting recognizes both the long home name and its existing 8.3 aliases (such as `ADMINI~1`), including in tool labels and error text. Only the home prefix is abbreviated; remaining path components keep their spelling, and formatting does not change the working directory or environment. Set `statusLine.segmentOptions.path.abbreviate: false` to keep the full path in the status line.
 
-The `usage` segment (in the `full` and `nerd` presets) shows the active account's subscription quota windows (`5h 2% (4h 47m)`) and, when the account has saved resets, a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. It shows nothing for accounts without a quota report.
+The `usage` segment (in the `full` and `nerd` presets) shows the active account's subscription quota windows (`5h 2% (4h 47m)`) and, when the account has saved resets, a `✦ 2 exp 12d 5h` badge. Set `statusLine.segmentOptions.usage.showResetCredits: false` to hide the badge and keep the windows. For a provider without a quota report, a usage-limit refusal that states its reset (retry-after) shows how many of its stored accounts are stopped for the active model, and when the first frees up: `limited 1/2 (10h 42m)`. Otherwise it shows nothing for accounts without a quota report.
 
 The `pi` segment tags the brand with the active named profile (`π-work`; see [Profiles](config-usage.md#profiles)). Set `statusLine.segmentOptions.pi.showProfile: false` to hide the tag.
 
