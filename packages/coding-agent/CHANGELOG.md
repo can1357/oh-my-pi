@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed each finished or parked subagent leaving a settings-change forwarder behind in its parent's settings for the rest of the session.
+- Fixed each finished or parked subagent leaving a settings-change forwarder behind in its parent's settings for the rest of the session ([#21153](https://github.com/can1357/oh-my-pi/pull/21153) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.2] - 2026-12-03
 
