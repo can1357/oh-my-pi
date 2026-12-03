@@ -438,6 +438,8 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/** Fallback candidates the context-fit guard skipped in the latest `#tryRetryModelFallback` call. */
+	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
@@ -2514,6 +2516,7 @@ export class TurnRecovery {
 			sameModelRetryAvailable?: boolean;
 		},
 	): Promise<boolean> {
+		this.#contextFitRejections = [];
 		const ceiling = this.#host.thinkingLevelCeiling();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
@@ -2620,6 +2623,7 @@ export class TurnRecovery {
 				// failed assistant is excluded only when retry removes it; preserved
 				// unexecuted-tool turns remain part of the request (issue #8065).
 				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
 				// A session restricted to an OAuth account pool throws for a provider
@@ -3457,6 +3461,11 @@ export class TurnRecovery {
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
+			// Name the fallbacks the context guard skipped, so the wait is not the only reason shown.
+			const fitSkipped =
+				this.#contextFitRejections.length > 0
+					? ` Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
+					: "";
 			await this.#closeRetrySaga(
 				{
 					success: false,
@@ -3465,7 +3474,7 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms). Original error: ${errorMessage}`,
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped} Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);
