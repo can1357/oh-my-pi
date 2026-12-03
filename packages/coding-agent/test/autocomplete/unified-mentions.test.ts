@@ -28,6 +28,7 @@ import {
 } from "../../src/autocomplete/mentions";
 import { type MentionMesh, PeerMentions } from "../../src/autocomplete/mentions/sources/agents";
 import { GithubMentionPart } from "../../src/autocomplete/mentions/sources/forge";
+import type { SlashCommand } from "../../src/autocomplete/autocomplete";
 import { createPromptActionAutocompleteProvider } from "../../src/autocomplete/prompt-actions";
 import * as ghCommon from "../../src/tools/gh-common";
 import { KeybindingsManager } from "../../src/config/keybindings/keybindings";
@@ -144,11 +145,28 @@ describe("parseMentionQuery", () => {
 
 	it.each<[string, Partial<MentionQuery>]>([
 		["ask @", { trigger: "@", prefix: "@", query: "" }],
-		["ask ^opus:h", { trigger: "^", prefix: "^opus:h", query: "opus", syntaxLock: "models", modelEffortSuffix: "h" }],
+		[
+			"ask ^opus:h",
+			{
+				trigger: "^",
+				prefix: "^opus:h",
+				query: "opus",
+				syntaxLock: "models",
+				modelSuffix: { typed: "h", literal: "opus:h" },
+			},
+		],
+		[
+			"ask ^opus:high:f",
+			{
+				query: "opus",
+				modelSuffix: { typed: "f", fixed: { kind: "effort", effort: Effort.High }, literal: "opus:high:f" },
+			},
+		],
+		["ask ^qwen3:8b:fa", { query: "qwen3:8b", modelSuffix: { typed: "fa", literal: "qwen3:8b:fa" } }],
 		["see #3164", { trigger: "#", prefix: "#3164", query: "3164", syntaxLock: "vcs", subKind: "github" }],
 		["see pr #42", { trigger: "#", prefix: "pr #42", query: "42", syntaxLock: "vcs", subKind: "pr" }],
 		["@chat:auth", { syntaxLock: "chat", query: "auth" }],
-		["@m:opus:high", { syntaxLock: "models", query: "opus", modelEffortSuffix: "high" }],
+		["@m:opus:high", { syntaxLock: "models", query: "opus", modelSuffix: { typed: "high", literal: "opus:high" } }],
 		["@git:main", { syntaxLock: "vcs", query: "main" }],
 		["@git:branch:feat/x", { syntaxLock: "vcs", subKind: "branch", query: "feat/x" }],
 		["@git:diff:", { syntaxLock: "vcs", subKind: "diff", query: "" }],
@@ -485,10 +503,13 @@ describe("mention scope bar in Composer", () => {
 	});
 
 	/** A composer over `sources`: by default one file, one model with thinking levels, and an empty Chat scope. */
-	function mentionComposer(sources: readonly MentionSource[] = [fileSource, modelSource, chatSource]) {
+	function mentionComposer(
+		sources: readonly MentionSource[] = [fileSource, modelSource, chatSource],
+		commands: SlashCommand[] = [],
+	) {
 		const noop = () => {};
 		const provider = createPromptActionAutocompleteProvider({
-			commands: [],
+			commands,
 			basePath: process.cwd(),
 			unifiedMentions: new UnifiedMentionEngine({ getBasePath: () => process.cwd(), sources }),
 			keybindings: KeybindingsManager.inMemory(),
@@ -607,6 +628,26 @@ describe("mention scope bar in Composer", () => {
 			expect(ui.popup().join("\n")).toContain("Thinking:");
 			ui.tab();
 			expect(ui.composer.text()).toBe("^anthropic/claude-opus-4-6:high ");
+		});
+	});
+
+	it("completes a /model or /switch argument from the model palette with the bare selector", () => {
+		createRoot(() => {
+			const ui = mentionComposer(undefined, [
+				{ name: "model", allowArgs: true, modelArgument: true },
+				{ name: "switch", allowArgs: true, modelArgument: true },
+			]);
+			ui.type("/switch c");
+			expect(ui.popup().join("\n")).toContain("Claude Opus 4.6");
+			// No scope bar: switching scope would rewrite the argument into an `@` token.
+			expect(ui.picker()?.scopes).toEqual([]);
+			ui.press("shift+right");
+			ui.press("shift+right");
+			ui.tab();
+			expect(ui.composer.text()).toBe("/switch anthropic/claude-opus-4-6:high ");
+			ui.retype("/model ^c");
+			ui.tab();
+			expect(ui.composer.text()).toBe("/model anthropic/claude-opus-4-6 ");
 		});
 	});
 
