@@ -24,7 +24,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
+import { formatModelSelectorValue } from "../config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -32,6 +32,7 @@ import {
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ModelLookupRegistry,
+	resolveExplicitModelRole,
 	resolveModelFromString,
 	resolveModelOverride,
 	resolveModelRoleValue,
@@ -71,7 +72,7 @@ const TIER_TO_PATTERN: Record<CompletionTier, string> = {
 
 const completionArgsSchema = type({
 	prompt: "string>0",
-	// A tier name, or a user-tagged model agent (`m<N>`); see {@link isCompletionTier}.
+	// A tier name, a model role (`@role`), or a user-tagged model agent (`m<N>`); see {@link isCompletionTier}.
 	"model?": "string",
 	"system?": "string",
 	"schema?": { "[string]": "unknown" },
@@ -598,28 +599,31 @@ export async function runEvalCompletion(
 	}
 	const { prompt, model: modelArg, system, schema } = parsed;
 	const requested = modelArg ?? "default";
-	const role = requested.startsWith("@")
-		? splitThinkingSuffix(requested, 1, MAX_THINKING_SUFFIX_OPTIONS).base.slice(1)
-		: undefined;
 	const tier = requestedTier(requested);
+	const roleRequested = tier === undefined && requested.startsWith("@");
+	// Only a built-in or configured role: an unknown `@name` must not fall through to matching model ids.
+	const role = roleRequested ? resolveExplicitModelRole(requested, options.session.settings) : tier;
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
-		: role !== undefined
-			? resolveRoleCandidates(requested, role, options.session)
+		: roleRequested
+			? role === undefined
+				? []
+				: resolveRoleCandidates(requested, role, options.session)
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
-		if (role !== undefined && tier === undefined) {
+		if (roleRequested) {
+			const name = role ?? requested.slice(1);
 			throw new ToolError(
-				`completion() could not resolve model role "${role}". Configure modelRoles.${role} with a model that is available.`,
+				`completion() could not resolve model role "${name}". Configure modelRoles.${name} with a model that is available.`,
 			);
 		}
 		throw new ToolError(
 			tier
 				? `completion() could not resolve a model for the "${tier}" tier. Configure modelRoles.${tier === "default" ? "default" : tier} or ensure a provider is available.`
-				: `completion() could not resolve model "${requested}". Pass a tier ("smol"|"default"|"slow") or the name of a user-tagged model agent ("m<N>").`,
+				: `completion() could not resolve model "${requested}". Pass a tier ("smol"|"default"|"slow"), a model role ("@role"), or the name of a user-tagged model agent ("m<N>").`,
 		);
 	}
-	const journalRole = role ?? tier;
+	const journalRole = role;
 
 	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
 		const rawBuffer = new RawSseDebugBuffer();

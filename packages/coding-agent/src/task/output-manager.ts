@@ -18,8 +18,6 @@ import type { Settings } from "../config/settings";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { cfgTaskCrossInstance } from "./settings";
-/** HUD expander click target reserved by the allocator so it cannot name a subagent. */
-export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 
 /**
  * Manages agent output ID allocation to ensure uniqueness.
@@ -62,9 +60,6 @@ export class AgentOutputManager {
 		// write `<id>.jsonl`, clobbering the advisor's `__advisor.jsonl` in the same
 		// artifacts dir. Reserving bumps such a request to `__advisor-2`.
 		this.#taken.add(ADVISOR_TRANSCRIPT_STEM.toLowerCase());
-		// Reserve the pinned-HUD toggle sentinel the same way: a colliding agent
-		// id would be indistinguishable from the expander row in click routing.
-		this.#taken.add(PINNED_HUD_TOGGLE_ID.toLowerCase());
 		// Reserve each fixed entry of the session folder: an id equal to one would
 		// write into it or take it as its own folder, and a `/tan` clone that fails
 		// to start removes its folder. A prefixed id `<parent>.<name>` always holds a
@@ -157,13 +152,13 @@ export class AgentOutputManager {
 	 * Allocate a unique ID.
 	 *
 	 * The name is first cleaned to `A-Za-z0-9_-` (a path part such as `./` would let it
-	 * name an entry of the session folder, or a path outside it); a name that cleans to
-	 * nothing gets a generated one.
+	 * name an entry of the session folder, or a path outside it); a missing name, or one
+	 * that cleans to nothing, gets a generated one.
 	 *
 	 * @param id Requested ID (e.g., "Anna")
 	 * @returns Unique ID ("Anna" first, then "Anna-2", "Anna-3", …)
 	 */
-	async allocate(id: string): Promise<string> {
+	async allocate(id: string | undefined): Promise<string> {
 		await this.#ensureInitialized();
 		const name = sanitizeAgentId(id) ?? generateTaskName();
 		const usePrefix = /^\d+$/.test(name) && this.#settings && cfgTaskCrossInstance.get(this.#settings);
