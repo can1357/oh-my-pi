@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- `--session-id` now reopens sessions in the current project's symlinked session directory instead of starting a duplicate.
-
 
 ## [19.4.2] - 2026-12-03
 
