@@ -993,7 +993,7 @@ async function focusTextEntryTarget(
 						active.namespaceURI === namespace &&
 						(active.localName === "textarea" ||
 							(active.localName === "input" && !!active.type && textTypes.includes(active.type)));
-					if (handedOff) return { customHost: false };
+					if (handedOff) return { customHost: false, handedOff: true };
 					return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
 				}
 				// A control inside a custom element (a date picker) may show text its host never submits; the caller
@@ -1023,6 +1023,8 @@ async function focusTextEntryTarget(
 			HTML_NAMESPACE,
 		),
 	);
+	// A modal dialog makes the field behind it inert and may hold focus in its own field: that is no handoff.
+	if (state.handedOff) await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
 		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 		if (state.refusal === "field-unfocused") throw new ToolError(`${label}: the field did not take focus`);
