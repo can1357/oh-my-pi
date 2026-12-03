@@ -37,7 +37,39 @@ const MAX_EFFORT_CANDIDATE_MODELS = 3;
 export type ModelMentionCandidateSource = ((query: string) => ReadonlyArray<ModelBrowserItem>) & {
 	availableModelIds?: () => ReadonlySet<string>;
 	retryDiscovery?: () => Promise<void> | undefined;
+	/** Configured role ids and their raw configured values, for `@role` rows. */
+	roles?: () => ReadonlyArray<{ role: string; name: string; value: string }>;
 };
+
+/**
+ * Role rows for the `^` menu: one per configured role whose name matches the `@`-typed query.
+ * Rows are insertion text only — a role whose model is unavailable inserts a mention that
+ * simply never resolves, the same failure mode as a hand-typed selector; validation lives
+ * exclusively in `ModelMentionRegistry.resolve`.
+ */
+function roleRows(query: string, candidates: ModelMentionCandidateSource): AutocompleteItem[] {
+	const list = candidates.roles?.();
+	if (!list || list.length === 0) return [];
+	const trimmed = query.trim();
+	const { base, suffix } = splitModelSuffix(trimmed);
+	// Roles surface only for an explicit `@` query or a bare one; a concrete-model query
+	// (`opus`, `anthropic/x`) stays purely models so roles never crowd out ids.
+	if (base && !base.startsWith("@")) return [];
+	const needle = base.startsWith("@") ? base.slice(1).toLowerCase() : "";
+	const typedSuffix = suffix ? suffix.literal.slice(base.length) : "";
+	const rows: AutocompleteItem[] = [];
+	for (const { role, name, value } of list) {
+		if (needle && !role.toLowerCase().startsWith(needle)) continue;
+		rows.push({
+			value: `@${role}${typedSuffix}`,
+			label: `@${role}`,
+			description: `${name} → ${value}`,
+			icon: currentTheme().symbols.symbol("mention.model"),
+			iconName: "model",
+		});
+	}
+	return rows;
+}
 
 /** Model catalog that can retry provider discovery which failed earlier in the session. */
 export interface DiscoveryRetryRegistry extends ModelBrowserRegistry {
@@ -97,6 +129,7 @@ function mentionRow(value: string, description: string): AutocompleteItem {
  * so literal matches are listed before level rows.
  */
 function mentionRows(query: string, candidates: ModelMentionCandidateSource): AutocompleteItem[] {
+	const roles = roleRows(query, candidates);
 	const { base, suffix } = splitModelSuffix(query);
 	if (suffix) {
 		const available = candidates.availableModelIds?.();
@@ -118,12 +151,15 @@ function mentionRows(query: string, candidates: ModelMentionCandidateSource): Au
 				}
 			}
 			const literalValues = new Set(literalRows.map(row => row.value));
-			return [...literalRows, ...levelRows.filter(row => !literalValues.has(row.value))];
+			return [...roles, ...literalRows, ...levelRows.filter(row => !literalValues.has(row.value))];
 		}
 	}
-	return candidates(query)
-		.slice(0, MAX_MODEL_MENTION_SUGGESTIONS)
-		.map(item => mentionRow(item.selector, modelMentionDisplayName(item.model)));
+	return [
+		...roles,
+		...candidates(query)
+			.slice(0, MAX_MODEL_MENTION_SUGGESTIONS)
+			.map(item => mentionRow(item.selector, modelMentionDisplayName(item.model))),
+	];
 }
 
 /** Build model mention choices for the whitespace-delimited token at the cursor. */
@@ -196,7 +232,22 @@ export function createModelMentionSource(host: {
 		}
 		return availableIds;
 	};
-	return Object.assign(rank, { availableModelIds, retryDiscovery: () => host.registry.retryUnavailableDiscovery() });
+	const roles = (): ReadonlyArray<{ role: string; name: string; value: string }> => {
+		const rows: Array<{ role: string; name: string; value: string }> = [];
+		for (const role of host.source.knownRoleIds) {
+			const value = host.source.getModelRole(role);
+			if (!value) continue;
+			const info = host.source.getRoleInfo(role);
+			if (info.hidden) continue;
+			rows.push({ role, name: info.name, value });
+		}
+		return rows;
+	};
+	return Object.assign(rank, {
+		availableModelIds,
+		retryDiscovery: () => host.registry.retryUnavailableDiscovery(),
+		roles,
+	});
 }
 
 function sameModels(previous: readonly Model[] | undefined, next: readonly Model[]): boolean {

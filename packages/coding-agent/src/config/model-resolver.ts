@@ -1483,6 +1483,136 @@ function resolveConfiguredRolePattern(
 
 	return thinkingLevel ? resolved.map(pattern => `${pattern}:${thinkingLevel}`) : resolved;
 }
+/**
+ * A concrete leaf pattern from role-chain resolution, carrying the outermost hop
+ * thinking suffix on the path that produced it. `hopHasLevel` is the presence bit:
+ * a hop `:auto` carries no concrete level payload but must still override the leaf's
+ * own configured suffix, exactly as flattened `:auto` text would downstream.
+ */
+export interface RoleChainLeaf {
+	/** Verbatim leaf pattern — never flattened with hop suffixes. */
+	pattern: string;
+	/** Outermost hop thinking suffix on this leaf's path, when one was present. */
+	hopLevel?: ConfiguredThinkingLevel;
+	/** Whether any hop on the path carried a thinking suffix (including `:auto`). */
+	hopHasLevel: boolean;
+}
+
+/**
+ * Resolve a role alias chain into ordered leaves with per-path modifier provenance.
+ *
+ * Mirrors {@link resolveConfiguredRolePattern} exactly — same alias grammar (`@role`,
+ * `pi/role`, `*`), same resolution order (configured value, configured-fallback chain,
+ * default inheritance, priority defaults), same cycle substitution — except hop
+ * thinking suffixes stay structured data per leaf instead of flattening onto the
+ * leaf text. Consumers that need to distinguish a hop modifier from a literal id
+ * tail (model mentions, where `d/r:max` is a real model) use this; role selection
+ * keeps the flattened spelling.
+ *
+ * Outermost hop suffixes win per path, matching how the flattened form's rightmost
+ * suffix wins downstream: the first hop-with-suffix encountered walking inward sets
+ * the leaf's level, and deeper hops yield to it.
+ */
+export function resolveRoleChainLeaves(value: string, settings?: ModelRoleLookup): RoleChainLeaf[] | undefined {
+	return resolveRolePatternLeaves(value, settings, new Set());
+}
+
+/**
+ * Stamp `level` onto every leaf, overwriting deeper claims — the frame's own suffix is
+ * outermost relative to everything it expanded, mirroring how the flattened form appends
+ * it last and the rightmost suffix wins downstream.
+ */
+function stampHopLevel(leaves: RoleChainLeaf[], level: ConfiguredThinkingLevel | undefined): RoleChainLeaf[] {
+	if (level === undefined) return leaves;
+	return leaves.map(leaf => ({ ...leaf, hopLevel: level, hopHasLevel: true }));
+}
+
+function resolveNestedPatternLeaves(
+	value: string | string[],
+	roleDefaults: RoleChainLeaf[],
+	settings: ModelRoleLookup | undefined,
+	visited: Set<string>,
+): RoleChainLeaf[] {
+	const resolved: RoleChainLeaf[] = [];
+	for (const pattern of normalizeModelPatternList(value)) {
+		const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
+			pattern,
+			modelRoleAliasPrefixLength(pattern) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+			MAX_THINKING_SUFFIX_OPTIONS,
+		);
+		const aliasRole = getModelRoleAlias(aliasCandidate, settings);
+		if (!aliasRole) {
+			// Not alias-shaped at all: a verbatim leaf, suffixes and all — literal ids can
+			// end in level spellings, so no modifier interpretation happens here.
+			resolved.push({ pattern, hopHasLevel: false });
+			continue;
+		}
+		if (visited.has(aliasRole)) {
+			// Cycle inside a configured list substitutes the current role's already-expanded
+			// defaults, with the cyclic hop's suffix claiming them — mirroring the flattener's
+			// substitution, where the suffix appends over whatever the defaults spell.
+			resolved.push(...stampHopLevel(roleDefaults, thinkingLevel));
+			continue;
+		}
+		const recursed = resolveRolePatternLeaves(pattern, settings, new Set(visited));
+		if (recursed) resolved.push(...recursed);
+	}
+	return resolved;
+}
+
+function resolveRolePatternLeaves(
+	value: string,
+	settings: ModelRoleLookup | undefined,
+	visited: Set<string>,
+): RoleChainLeaf[] | undefined {
+	const normalized = value.trim();
+	if (!normalized) return undefined;
+
+	const { base: aliasCandidate, level: thinkingLevel } = splitThinkingSuffix(
+		normalized,
+		modelRoleAliasPrefixLength(normalized) ?? LEGACY_MODEL_ROLE_ALIAS_PREFIX.length,
+		MAX_THINKING_SUFFIX_OPTIONS,
+	);
+	const role = getModelRoleAlias(aliasCandidate, settings);
+	if (!role) return [{ pattern: normalized, hopHasLevel: false }];
+	if (visited.has(role)) return undefined;
+	visited.add(role);
+
+	const configured = settings?.getModelRole(role)?.trim();
+	const configuredDefault = settings?.getModelRole(DEFAULT_MODEL_ROLE)?.trim();
+	// Priority defaults chain to other roles (judge: `@tiny`) — expanded structurally
+	// with the same rules, never treated as leaf text.
+	const roleDefaults = isModelRole(role)
+		? resolveNestedPatternLeaves(rolePriorityDefaults(role), [], settings, visited)
+		: [];
+	const configuredFallback = isModelRole(role) ? ROLE_CONFIGURED_FALLBACK[role] : undefined;
+	const fallbackPatterns =
+		configured ||
+		!configuredFallback ||
+		(configuredFallback.configuredOnly && !settings?.getModelRole(configuredFallback.role)?.trim())
+			? undefined
+			: resolveRolePatternLeaves(formatModelRoleAlias(configuredFallback.role), settings, new Set(visited));
+	let resolved: RoleChainLeaf[];
+	if (configured) {
+		resolved = resolveNestedPatternLeaves(configured, roleDefaults, settings, visited);
+	} else if (fallbackPatterns) {
+		resolved = fallbackPatterns;
+	} else if (isModelRole(role) && shouldInheritDefaultBeforePriority(role) && configuredDefault) {
+		resolved = resolveNestedPatternLeaves(configuredDefault, roleDefaults, settings, visited);
+	} else {
+		resolved = roleDefaults;
+	}
+	if (resolved.length === 0) {
+		resolved = roleDefaults;
+	}
+	if (resolved.length === 0) {
+		return undefined;
+	}
+	// This role's own hop suffix flattens over everything beneath it in the string form;
+	// here it overwrites every leaf's claim, because the frame's suffix is outermost
+	// relative to its expansion — matching the flattened spelling's rightmost-wins parse.
+	return stampHopLevel(resolved, thinkingLevel);
+}
 
 /**
  * Expand a role alias like "@smol" to the configured model string.

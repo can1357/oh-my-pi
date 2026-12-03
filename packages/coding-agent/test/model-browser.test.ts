@@ -235,6 +235,65 @@ describe("createModelMentionSource", () => {
 			"a/glm:high",
 		]);
 	});
+
+	test("offers configured roles as `@role` rows for `@` queries, never for concrete-model queries", () => {
+		const settings = Settings.isolated({
+			modelRoles: { swe: "a/glm:xhigh", terra: "a/glm:high" },
+		});
+		const candidates = mentionSource(settings, () => [makeModel("a/glm")]);
+		const values = (text: string) => {
+			const completion = getModelMentionSuggestions(text, candidates);
+			return completion.kind === "matched" ? completion.suggestions.items.map(item => item.value) : [];
+		};
+		// `@` query: matching roles lead, narrowed by the typed prefix.
+		expect(values("^@")).toEqual(["@swe", "@terra", "a/glm"]);
+		expect(values("^@sw")).toEqual(["@swe"]);
+		// No `@`: the role never crowds out concrete model matching.
+		expect(values("^swe")).toEqual([]);
+		expect(values("^glm")).toEqual(["a/glm"]);
+	});
+
+	test("omits unconfigured roles and roles hidden from the picker", () => {
+		const settings = Settings.isolated({
+			modelRoles: { swe: "a/glm" },
+			modelTags: { swe: { name: "SWE", hidden: true } },
+		});
+		const candidates = mentionSource(settings, () => [makeModel("a/glm")]);
+		const completion = getModelMentionSuggestions("^@", candidates);
+		const values = completion.kind === "matched" ? completion.suggestions.items.map(item => item.value) : [];
+		// Hidden configured roles stay out; unconfigured built-ins (slow, smol) never appear.
+		expect(values).toEqual(["a/glm"]);
+	});
+
+	test("the palette's model source inserts `^@role` for role rows under the `^` trigger, bare model under `@`", () => {
+		// Role name deliberately unrelated to the target's id and display name, so neither row can
+		// appear through ordinary model search — only the role-matching path can produce them.
+		const swe = makeModel("cliproxy/zz-unrelated", { name: "ZZZ" });
+		const settings = Settings.isolated({
+			modelRoles: { swe: "cliproxy/zz-unrelated:xhigh", terra: "cliproxy/zz-unrelated:high" },
+		});
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(settings),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [swe],
+				getAll: () => [swe],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [swe],
+		});
+		const rows = (text: string) =>
+			models.querySync(parseMentionQuery(text)!).items.map(item => [item.value, item.insertText]);
+		// `^@swe` (or a prefix) offers the role mention itself; `@swe` keeps the legacy bare-model row.
+		expect(rows("^@swe")).toContainEqual(["@swe", "^@swe"]);
+		expect(rows("^@sw")).toContainEqual(["@swe", "^@swe"]);
+		expect(rows("@swe")).toContainEqual(["cliproxy/zz-unrelated", "^cliproxy/zz-unrelated"]);
+		// Two roles sharing one target model each get their own row: they mean different efforts.
+		expect(rows("^@")).toContainEqual(["@swe", "^@swe"]);
+		expect(rows("^@")).toContainEqual(["@terra", "^@terra"]);
+		// A typed modifier suffix survives acceptance instead of reverting to the configured effort.
+		expect(rows("^@swe:high")).toContainEqual(["@swe:high", "^@swe:high"]);
+	});
 });
 
 describe("ModelBrowser search ranking", () => {

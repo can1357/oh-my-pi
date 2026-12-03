@@ -9,11 +9,13 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
+import { resolveConfiguredModelPatterns } from "../../../config/model-resolver";
 import {
 	buildSearchAffinity,
 	buildSessionModelScope,
 	compactModelSearchText,
 	type ModelBrowserItem,
+	type ModelBrowserRoleInfo,
 	type ModelBrowserSource,
 	ModelItemRanker,
 	ModelSearchIndex,
@@ -28,6 +30,7 @@ import {
 	type ModelMentionModifiers,
 	modelMentionDisplayName,
 	modelMentionName,
+	parseModelMentionModifier,
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../../thinking/levels";
@@ -186,6 +189,73 @@ function buildModelItem(
 }
 
 /**
+ * A `^@role` row: inserts the role mention itself (`^@swe`), which the mention registry
+ * resolves to the role's configured model at its configured effort. The row shows the role
+ * name with the concrete target so the user sees both the alias and what it currently means.
+ */
+function buildRoleMentionItem(
+	role: string,
+	info: ModelBrowserRoleInfo,
+	browserItem: ModelBrowserItem,
+	typedSuffix?: string,
+): MentionItem {
+	const displayName = modelMentionDisplayName(browserItem.model);
+	const mention = `@${role}`;
+	// The insertion preserves a modifier suffix the user already typed (`^@swe:high` keeps its
+	// `:high`): the engine replaces the whole live token, so a row inserting the bare role
+	// would silently erase the override and tag the role's configured effort instead.
+	const insertion = typedSuffix ? `${mention}${typedSuffix}` : mention;
+	const ctx = formatContextShort(browserItem.model.contextWindow);
+	return {
+		category: "models",
+		tier: MATCH_TIER.Exact,
+		value: insertion,
+		insertText: `^${insertion}`,
+		label: mention,
+		description: `${info.name} → ${browserItem.selector}`,
+		nativeDetail: browserItem.provider,
+		icon: currentTheme().symbols.symbol("mention.model"),
+		iconName: "model",
+		pickerItem: {
+			id: `model-role:${role}`,
+			label: `${mention} · ${displayName}`,
+			detail: browserItem.selector,
+			mark: providerMark(browserItem.provider),
+			...(ctx ? { facts: { meta: ctx } } : {}),
+		},
+	};
+}
+
+/**
+ * The verbatim `:modifier…` tail the user typed after the role base (`suffix.literal` is the
+ * full body as typed and always starts with the base), or `undefined` when no suffix was typed.
+ */
+function roleTypedSuffix(q: MentionQuery): string | undefined {
+	if (!q.modelSuffix) return undefined;
+	return q.modelSuffix.literal.slice(q.query.trim().length) || undefined;
+}
+
+/** Find the first configured exact model identity, peeling recognized modifier tails as the registry does. */
+function roleTarget(
+	value: string,
+	source: ModelBrowserSource,
+	items: ReadonlyMap<string, ModelBrowserItem>,
+): ModelBrowserItem | undefined {
+	for (const pattern of resolveConfiguredModelPatterns(value, source)) {
+		let base = pattern;
+		for (let round = 0; round <= 4; round++) {
+			const item = items.get(base);
+			if (item) return item;
+			if (round === 4) break;
+			const colon = base.lastIndexOf(":");
+			if (colon <= 0 || !parseModelMentionModifier(base.slice(colon + 1))) break;
+			base = base.slice(0, colon);
+		}
+	}
+	return undefined;
+}
+
+/**
  * Unified model + thinking mention source backed by the session's model browser scope
  * and `ModelItemRanker`. Exposes {@link hasProviderPrefix} for slash disambiguation.
  */
@@ -278,7 +348,7 @@ export class ModelsMentionSource implements MentionSource {
 		// Handle typed `:effort`/`:speed` suffixes (e.g. `@opus:h`, `^anthropic/claude-opus-4-6:high:f`),
 		// keeping literal colon model ids (`qwen3:8b`, `glm-4.7:max`) ahead of modifier rows.
 		const suffix = q.modelSuffix;
-		if (suffix !== undefined) {
+		if (suffix !== undefined && !(q.trigger === "^" && trimmed.startsWith("@"))) {
 			const available = this.#availableIds();
 			const baseCandidates = trimmed ? ranker.rank(trimmed, this.#searchIndex) : scope.items;
 			const levelItems: MentionItem[] = [];
@@ -334,22 +404,48 @@ export class ModelsMentionSource implements MentionSource {
 		const roleItems: MentionItem[] = [];
 		const itemBySelector = new Map<string, ModelBrowserItem>();
 		for (const item of scope.items) itemBySelector.set(item.selector, item);
+		const scoped = this.#host.scopedModels();
+		const roleModels = scoped.length > 0 ? scoped : this.#host.registry.getAvailable();
+		const roleItemBySelector = new Map<string, ModelBrowserItem>();
+		for (const model of roleModels) {
+			const selector = `${model.provider}/${model.id}`;
+			if (!roleItemBySelector.has(selector)) {
+				roleItemBySelector.set(selector, { provider: model.provider, id: model.id, model, selector });
+			}
+		}
 
 		for (const role of this.#host.source.knownRoleIds) {
-			const assignment = scope.roles[role];
-			if (!assignment) continue;
 			const info = this.#host.source.getRoleInfo(role);
 			if (info.hidden) continue;
 			const tag = (info.tag ?? role).toLowerCase();
-			if (role.toLowerCase() === lowerQuery || tag === lowerQuery) {
-				const selector = `${assignment.model.provider}/${assignment.model.id}`;
-				const browserItem = itemBySelector.get(selector);
-				if (browserItem && !roleMatchedSelectors.has(selector)) {
-					roleMatchedSelectors.add(selector);
-					// The role names the model only: like every default mention it inherits thinking,
-					// so `@opus` with `opus: claude-opus-5-5:high` inserts the bare model.
-					roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
-				}
+			const roleName = role.toLowerCase();
+			// The `^` trigger narrows roles by prefix (`^@sw` → `@swe`); the unlocked `@` palette
+			// keeps exact-only matching so role rows never crowd out workspace files.
+			const matches =
+				q.trigger === "^" && trimmed.startsWith("@")
+					? roleName.startsWith(lowerQuery.slice(1))
+					: roleName === lowerQuery || tag === lowerQuery;
+			if (!matches) continue;
+			const roleMention = q.trigger === "^" && trimmed.startsWith("@");
+			const configured = roleMention ? this.#host.source.getModelRole(role) : undefined;
+			const assignment = roleMention ? undefined : scope.roles[role];
+			const browserItem = roleMention
+				? configured && roleTarget(configured, this.#host.source, roleItemBySelector)
+				: assignment && itemBySelector.get(`${assignment.model.provider}/${assignment.model.id}`);
+			if (!browserItem) continue;
+			const selector = browserItem.selector;
+			// `@`-trigger rows keep the legacy contract: the role names the model only, the
+			// mention inherits session thinking, and one shared row covers roles pointing at the
+			// same model. `^@role` rows insert the role mention itself, which resolves through
+			// ModelMentionRegistry to the role's configured model AND its configured effort —
+			// the point of naming the role rather than the model — so each role is its own row:
+			// `@swe` at xhigh and `@terra` at high may share a model yet mean different work.
+			if (roleMention) {
+				roleMatchedSelectors.add(selector);
+				roleItems.push(buildRoleMentionItem(role, info, browserItem, roleTypedSuffix(q)));
+			} else if (!roleMatchedSelectors.has(selector)) {
+				roleMatchedSelectors.add(selector);
+				roleItems.push(buildModelItem(browserItem, MATCH_TIER.Exact, scope.roles, this.#host.source));
 			}
 		}
 
