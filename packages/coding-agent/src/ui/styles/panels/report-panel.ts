@@ -1,9 +1,10 @@
 /** The report panel: a titled box with its scrolled body and key hint, cut to the panel's rows. */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { boxRows, termOf } from "./common";
 
-/** How far the report body scrolls: written by each terminal paint, read by the panel's scroll keys. */
+/** How far the report body scrolls: written by each terminal paint, read by the panel's scroll handlers. */
 export interface ReportGeometry {
 	/** Largest body offset that still fills the viewport (0 when the body fits). */
 	maxOffset: number;
@@ -15,6 +16,7 @@ interface ReportTerm {
 	readonly offset: number;
 	readonly maxRows?: number;
 	readonly geometry?: ReportGeometry;
+	readonly scrollBy: (delta: number) => void;
 }
 
 /** Rows around the body: top border, blank, blank, hint, bottom border. */
@@ -47,5 +49,20 @@ defineRolePainter("col", "omp.report", (node, cx): Block => {
 	const hint = `${overflow ? "PgUp/PgDn scroll · " : ""}${term.closeKey ?? "Esc"} to close`;
 	const content = ["", ...rows, "", theme.fg("muted", hint)];
 	const box = boxRows(theme, (term.title ?? "").replace(/\s*\n\s*/g, " "), content, cx.width);
-	return { rows: term.maxRows === undefined ? box : box.slice(0, Math.max(0, term.maxRows)) };
+	const shown = term.maxRows === undefined ? box : box.slice(0, Math.max(0, term.maxRows));
+	return overflow
+		? { rows: shown, hits: [{ row: 2, col: 0, width: cx.width, height: rows.length, node }] }
+		: { rows: shown };
+});
+
+defineRoleWidget("col", "omp.report", {
+	mouse(node, mouse) {
+		if (mouse.action !== "press") return false;
+		const { scrollBy } = termOf<ReportTerm>(node);
+		if (!scrollBy) return false;
+		if (mouse.button === "wheel-up") scrollBy(-1);
+		else if (mouse.button === "wheel-down") scrollBy(1);
+		else return false;
+		return true;
+	},
 });

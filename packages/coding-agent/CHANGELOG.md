@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The mouse wheel now scrolls full-page reports such as `/changelog`, `/tools`, and `/context` in plain terminals ([#21585](https://github.com/can1357/oh-my-pi/issues/21585)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

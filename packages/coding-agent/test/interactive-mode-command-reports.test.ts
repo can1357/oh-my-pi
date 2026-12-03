@@ -63,6 +63,41 @@ describe("InteractiveMode command reports", () => {
 		expect(mode.shell.transcript.blocks()).toEqual([streamedReply]);
 	});
 
+	it("scrolls a full-page changelog in both directions with terminal wheel input", async () => {
+		const { mode, term } = h;
+		await mode.handleChangelogCommand("last");
+		await term.waitFor(screen => screen.some(row => row.includes("Last Release")));
+		expect(term.engine.isMainScreen).toBe(false);
+		const top = term.screen();
+
+		term.mouse({ x: 5, y: 6, button: "wheel-down" });
+		await term.waitFor(screen => screen[2] !== top[2]);
+		expect(term.screen()[2]).toBe(top[3]);
+		term.mouse({ x: 5, y: 6, button: "wheel-up" });
+		await term.waitFor(screen => screen[2] === top[2]);
+		expect(term.screen()).toEqual(top);
+
+		term.press("escape");
+		await term.waitFor(() => term.engine.isMainScreen);
+	});
+
+	it("scrolls the open /context entry without leaving it", async () => {
+		const { mode, session, term } = h;
+		session.agent.setSystemPrompt([Array.from({ length: 60 }, (_, i) => `Context source line ${i}`).join("\n")]);
+		await mode.handleContextCommand();
+		await term.waitFor(screen => screen.some(row => row.includes("Context ·")));
+		term.press("enter");
+		await term.waitFor(screen => screen.some(row => row.includes("Context source line 0")));
+		const top = term.screen();
+
+		term.mouse({ x: 5, y: 5, button: "wheel-down" });
+		await term.waitFor(screen => screen[1]?.includes("Context source line 0"));
+		expect(term.screen()[2]).toContain("Context source line 1");
+		term.mouse({ x: 5, y: 5, button: "wheel-up" });
+		await term.waitFor(screen => screen[1] === top[1]);
+		expect(term.screen()).toEqual(top);
+	});
+
 	it("natively opens reports as focused sheets like /usage whose long bodies scroll; Esc closes them", async () => {
 		const { mode, term } = h;
 		goNative();

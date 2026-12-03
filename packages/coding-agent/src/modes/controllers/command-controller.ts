@@ -272,7 +272,7 @@ export class CommandController {
 		const { focus, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
-			mouse: "off",
+			mouse: frame.page ? "click" : "off",
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;

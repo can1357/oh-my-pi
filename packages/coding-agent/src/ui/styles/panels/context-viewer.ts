@@ -8,6 +8,7 @@
  * the hints and the bottom border, in that priority.
  */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
+import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import {
@@ -262,7 +263,23 @@ defineRolePainter("col", "omp.context", (node, cx): Block => {
 	const box = theme.symbols.box;
 	const ruleAt = rows.findIndex(row => row.includes("\u0000"));
 	rows[ruleAt] = theme.fg("border", `${box.teeRight}${box.horizontal.repeat(cx.width - 2)}${box.teeLeft}`);
-	if (terminalRows >= 4) return { rows };
+	if (terminalRows >= 4) {
+		return height > 0
+			? { rows, hits: [{ row: 1 + summary.length, col: 0, width: cx.width, height, node }] }
+			: { rows };
+	}
 	if (terminalRows === 3) return { rows: [rows[0]!, rows.at(-2)!, rows.at(-1)!] };
 	return { rows: terminalRows === 2 ? [rows[0]!, rows.at(-1)!] : [rows.at(-1)!] };
+});
+
+defineRoleWidget("col", "omp.context", {
+	mouse(node, mouse) {
+		if (mouse.action !== "press") return false;
+		const { model } = termOf<{ model: ContextViewerModel }>(node);
+		if (!model) return false;
+		if (mouse.button === "wheel-up") model.navigate(-1);
+		else if (mouse.button === "wheel-down") model.navigate(1);
+		else return false;
+		return true;
+	},
 });

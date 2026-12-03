@@ -491,30 +491,30 @@ export class ContextViewerModel {
 		else this.onClose();
 	}
 
+	/** Move the selection, or scroll one line in the open entry. */
 	navigate(delta: -1 | 1): void {
 		if (this.state === "overview") {
 			const selectable = this.rows.filter(row => row.category);
 			const at = selectable.findIndex(row => row.key === this.overviewKey);
 			const next = selectable[at + delta];
-			if (next) {
-				this.overviewKey = next.key;
-				return;
+			if (next) this.overviewKey = next.key;
+			else {
+				// Past the last selectable row only unselectable ones remain: reveal the legend's edge.
+				const target = delta > 0 ? this.rows.at(-1) : this.rows[0];
+				if (target)
+					this.edgeReveal = { key: target.key, at: delta > 0 ? "end" : "start", n: (this.edgeReveal?.n ?? 0) + 1 };
 			}
-			// Past the last selectable row only unselectable ones remain: reveal the legend's edge.
-			const target = delta > 0 ? this.rows.at(-1) : this.rows[0];
-			if (target)
-				this.edgeReveal = { key: target.key, at: delta > 0 ? "end" : "start", n: (this.edgeReveal?.n ?? 0) + 1 };
-			return;
-		}
-		if (this.state === "category") {
+		} else if (this.state === "category") {
 			const entries = this.category!.entries;
 			const at = entries.findIndex(entry => entry.id === this.entryId);
 			const next = entries[at + delta];
 			if (next) this.entryId = next.id;
+		} else {
+			this.entryOffset = Math.max(0, this.entryOffset + delta);
+			this.#scroll(delta > 0 ? "line-down" : "line-up");
 			return;
 		}
-		this.entryOffset = Math.max(0, this.entryOffset + delta);
-		this.#scroll(delta > 0 ? "line-down" : "line-up");
+		this.touch();
 	}
 
 	page(direction: -1 | 1): void {
@@ -534,10 +534,10 @@ export class ContextViewerModel {
 				break;
 			case "up":
 				this.navigate(-1);
-				break;
+				return true;
 			case "down":
 				this.navigate(1);
-				break;
+				return true;
 			case "pageUp":
 				this.page(-1);
 				break;
