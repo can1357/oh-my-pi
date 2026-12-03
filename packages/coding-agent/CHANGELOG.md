@@ -28,7 +28,7 @@
 - MCP elicitation forms display server-provided choice labels and render Markdown emphasis and code in messages ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015)).
 - Added `local/gigaam-multilingual-v2` for local dictation in 21 languages, including Russian, Kazakh, Uzbek and Tatar, with punctuation ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH)).
 - `/resume` shows the provider and model of each session's last reply when available and lets you search by either ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev)).
-- Added per-call `model` selectors for configured chat roles (`@review[:level]`) and ordered candidate lists, choosing the first available approved model with credentials at spawn without runtime fallback; `task.perCallModelAllow` also accepts configured roles and scoped globs that only narrow grants ([#19921](https://github.com/can1357/oh-my-pi/pull/19921) by [@Xytronix](https://github.com/Xytronix))
+- Per-call `model` accepts configured `@role[:level]` selectors and ordered candidate lists, and `task.perCallModelAllow` accepts roles and scoped globs ([#19921](https://github.com/can1357/oh-my-pi/pull/19921) by [@Xytronix](https://github.com/Xytronix)).
 - Native frontends distinguish queued steering messages from messages waiting for the turn to yield with send and clock icons ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix)).
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
 
@@ -43,7 +43,6 @@
 - The all-projects `/resume` view ranks sessions by recency or search relevance rather than grouping them by folder. Each result still names its folder, and compatible Tern clients can scroll large session lists more quickly.
 - Bash `pgrep`, `pkill` and `pidwait` treat unquoted pattern words as a single phrase rather than matching each word separately.
 - Grouped providers in `/login` now show whether any of their sign-in methods is connected.
-- `TaskItem.model` and `TaskParams.model` widen to `string | string[]` and document configured `@role` selectors and ordered candidate lists for per-call selection ([#19921](https://github.com/can1357/oh-my-pi/pull/19921) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
