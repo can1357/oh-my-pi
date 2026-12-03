@@ -16,7 +16,7 @@ Contains file operations. Each MUST have an action header:
 
 `*** Update File: <path>`: patch existing file in place; optional immediate `*** Move to: <new path>` renames it; then one or more `@@` hunks (optional hunk header). Omit hunks only for a content-preserving move. Hunk lines start with space, `-`, or `+`.
 
-Old/context lines must match complete file lines; whitespace and Unicode punctuation are normalized, and prefix, substring or similar-text matching is only a fuzzy fallback (on by default); NEVER rely on it.
+Old/context lines must match complete file lines, allowing only whitespace and Unicode punctuation normalization, not substrings or similar text.
 
 Context: default 3 code lines immediately before and after each change. Changes within 3 lines: do NOT duplicate first change's context-after lines as second change's context-before lines. If 3 lines do not uniquely identify code in the file, use `@@` with its class/function; if one `@@` plus 3 context lines still cannot uniquely identify repeated code in a class/function, use multiple `@@` lines to reach it:
 ```
