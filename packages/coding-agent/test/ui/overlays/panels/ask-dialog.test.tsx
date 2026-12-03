@@ -1,7 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
+import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
@@ -106,6 +108,33 @@ panelSuite({
 			},
 		};
 	},
+});
+
+test("a folded answer highlights only the picked option, not the other choices or overflow", () => {
+	const theme = loadThemeSync("dark");
+	const model = new AskDialogModel(
+		[
+			{
+				id: "attendance",
+				question: "How will you attend?",
+				options: ["In person", "Online", "Hybrid", "Phone", "Recording"].map(label => ({ label })),
+			},
+			{ id: "followup", question: "Need a follow-up?", options: [{ label: "Yes" }, { label: "No" }] },
+		],
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{},
+	);
+	const term = createTestTerminal(() => ({ dock: <AskDialog model={model} /> }), { theme });
+	try {
+		term.focus(term.surface.dock()[0]!);
+		term.press("enter");
+		const summary = cellGrid(term.rows()).find(row => row.map(cell => cell.ch).join("").includes("✓ In person"));
+		const filled = summary?.filter(cell => cell.bg !== "");
+		expect(filled?.map(cell => cell.ch).join("").trim()).toBe("✓ In person");
+		expect(new Set(filled?.map(cell => cell.bg))).toEqual(new Set([theme.hex("selectedBg")]));
+	} finally {
+		term.dispose();
+	}
 });
 
 test("Submit sends with an earlier multi-select left empty instead of reopening it", () => {
