@@ -355,6 +355,21 @@ describe("advisor tool-call loop guard", () => {
 		if (redirects > 0) expect(JSON.stringify(messages[0])).toContain("tool_call_loop_detected");
 	});
 
+	it("warns before aborting when the advisor switches to a different cycle", () => {
+		let aborts = 0;
+		const { guard, messages } = loopGuard(2, [], () => aborts++);
+		const paths = ["a", "b", "a", "b", "c", "d", "c", "d", "c", "d", "c", "d"];
+		for (const [index, path] of paths.entries()) {
+			guard.recordTurn(messages, {
+				message: assistant(TEST_MODEL, [{ ...READ_MISSING, id: `read-${index}`, arguments: { path } }]),
+				toolResults: [],
+				willContinue: true,
+			});
+		}
+		expect(messages).toHaveLength(2);
+		expect(aborts).toBe(1);
+	});
+
 	it("starts repetition counting fresh after an advisor context reset", () => {
 		const { guard, messages } = loopGuard(3);
 		const turn = (id: string) =>

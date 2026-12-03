@@ -1,11 +1,12 @@
 import {
 	type Agent,
 	type AgentEvent,
+	AgentLoopError,
 	type AgentMessage,
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
-import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { ToolCallLoopDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
@@ -186,23 +187,41 @@ export class StreamingEditGuard {
 /** Detects cross-turn tool loops. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
-	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	#warnedCycle: string | undefined;
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard(() => {
+		this.#warnedCycle = undefined;
+	});
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
 	}
 
-	/** Records a completed turn and injects a redirect when calls repeat. */
-	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
-		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
+	/** Release tool-call history and redirect state at a request or session boundary. */
+	resetToolCallLoop(): void {
+		this.#toolCallLoopGuard.resetCycles();
+		this.#warnedCycle = undefined;
 	}
 
-	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
+	/** Records a completed turn and injects a redirect when calls repeat. */
+	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
+		const detection = this.#toolCallLoopGuard.recordTurnWithCycles(this.#host.settings, context);
+		if (!detection) return;
+		if (detection.kind === "tool_call_cycle") {
+			this.#toolCallLoopGuard.resetCycles();
+			if (this.#warnedCycle === detection.fingerprints) {
+				throw new AgentLoopError("Tool-call cycle continued after a loop redirect. Stopped the current request.");
+			}
+			this.#warnedCycle = detection.fingerprints;
+		}
+		this.#injectToolCallLoopRedirect(messages, detection);
+	}
+
+	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: ToolCallLoopDetection): void {
 		logger.warn("cross-turn tool-call loop detected", {
 			kind: detection.kind,
-			toolName: detection.toolName,
-			count: detection.count,
+			...(detection.kind === "tool_call_cycle"
+				? { period: detection.period }
+				: { toolName: detection.toolName, count: detection.count }),
 		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);

@@ -30,8 +30,23 @@ export interface ToolCallLoopTurn {
 	readonly unresolvedToolCallIds?: readonly string[];
 }
 
+interface CycleTurn {
+	readonly hash: bigint;
+	readonly index: number;
+	readonly previous: CycleTurn | undefined;
+	readonly previousVisit: CycleTurn | undefined;
+	next: CycleTurn | undefined;
+}
+
+interface ActiveCycle {
+	readonly first: CycleTurn;
+	readonly last: CycleTurn;
+	next: CycleTurn;
+	count: number;
+}
+
 /**
- * Details needed to steer the model away from a tool-call loop.
+ * Details needed to steer the model away from a consecutive tool-call loop.
  *
  * `repeated_tool_call`: the same calls repeated across consecutive turns.
  * `unresolved_tool_call`: consecutive turns called only tools that do not
@@ -44,6 +59,17 @@ export interface RepeatedToolCallDetection {
 	readonly resultSummary: string;
 	readonly argumentsSummary: string;
 }
+
+/** @internal A confirmed multi-turn cycle. */
+export interface ToolCallCycleDetection {
+	readonly kind: "tool_call_cycle";
+	readonly period: number;
+	/** Ordered hex fingerprints for one rotation. Kept in memory for escalation. */
+	readonly fingerprints: string;
+}
+
+/** @internal Detection result for the coding agent's cycle-aware entry point. */
+export type ToolCallLoopDetection = RepeatedToolCallDetection | ToolCallCycleDetection;
 
 function canonicalizeToolCallValue(value: unknown): unknown {
 	if (Array.isArray(value)) {
@@ -124,8 +150,7 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 }
 
 /**
- * Detects tool-call loops across model turns: consecutive identical calls, and
- * consecutive turns whose every call failed to resolve to a tool.
+ * Detects consecutive identical calls, periodic cycles, and streaks of unresolved calls.
  */
 export class ToolCallLoopGuard {
 	#threshold: number;
@@ -136,6 +161,11 @@ export class ToolCallLoopGuard {
 	#lastNormalizedHash: string | undefined;
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
+	#pausedAssistantText = "";
+	#cycleTail: CycleTurn | undefined;
+	#visitBeforeSameHashRun: CycleTurn | undefined;
+	#activeCycle: ActiveCycle | undefined;
+	readonly #cycleVisits = new Map<bigint, CycleTurn>();
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
@@ -156,15 +186,53 @@ export class ToolCallLoopGuard {
 		return this.#isExempt(call) && toolResults.find(result => result.toolCallId === call.id)?.noop !== true;
 	}
 
-	/** Records one completed turn and reports repetitions at or beyond the threshold. */
+	/** Records one completed turn and reports consecutive repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
+		return this.#recordTurn(turn, false);
+	}
+
+	/** @internal Records consecutive repeats and multi-turn cycles for the coding agent. */
+	recordTurnWithCycles(turn: ToolCallLoopTurn): ToolCallLoopDetection | null {
+		return this.#recordTurn(turn, true);
+	}
+
+	/** @internal Clears multi-turn history while preserving consecutive streaks. */
+	resetCycles(): void {
+		this.#pausedAssistantText = "";
+		this.#cycleTail = undefined;
+		this.#visitBeforeSameHashRun = undefined;
+		this.#activeCycle = undefined;
+		this.#cycleVisits.clear();
+	}
+
+	#resetStreaks(): void {
+		this.#lastHash = undefined;
+		this.#count = 0;
+		this.#lastNormalizedHash = undefined;
+		this.#lastAssistantText = undefined;
+		this.#unresolvedCount = 0;
+	}
+
+	#recordTurn(turn: ToolCallLoopTurn, trackCycles: false): RepeatedToolCallDetection | null;
+	#recordTurn(turn: ToolCallLoopTurn, trackCycles: true): ToolCallLoopDetection | null;
+	#recordTurn(turn: ToolCallLoopTurn, trackCycles: boolean): ToolCallLoopDetection | null {
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
 		if (toolCalls.length === 0) {
-			this.#lastHash = undefined;
-			this.#count = 0;
-			this.#lastNormalizedHash = undefined;
-			this.#lastAssistantText = undefined;
-			this.#unresolvedCount = 0;
+			this.#resetStreaks();
+			if (!trackCycles) return null;
+			// A provider can send commentary separately before the next tool batch.
+			if (
+				turn.message.stopReason === "stop" &&
+				turn.message.stopDetails?.type === "pause_turn" &&
+				!turn.injectedContext
+			) {
+				const text = normalizeAssistantText(turn.message);
+				if (text) {
+					this.#pausedAssistantText = this.#pausedAssistantText ? `${this.#pausedAssistantText} ${text}` : text;
+				}
+				return null;
+			}
+			this.resetCycles();
 			return null;
 		}
 		const unresolvedIds = turn.unresolvedToolCallIds;
@@ -182,12 +250,10 @@ export class ToolCallLoopGuard {
 			const idle =
 				!turn.injectedContext &&
 				toolCalls.every(tc => turn.toolResults.find(result => result.toolCallId === tc.id)?.useless === true);
+			if (trackCycles) this.#pausedAssistantText = "";
 			if (!idle) {
-				this.#lastHash = undefined;
-				this.#count = 0;
-				this.#lastNormalizedHash = undefined;
-				this.#lastAssistantText = undefined;
-				this.#unresolvedCount = 0;
+				this.#resetStreaks();
+				if (trackCycles) this.resetCycles();
 			}
 			return null;
 		} else {
@@ -223,14 +289,117 @@ export class ToolCallLoopGuard {
 		this.#lastNormalizedHash = assistantText.length > 0 ? normalizedHash : undefined;
 		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
 
+		const cycle = trackCycles ? this.#recordCycle(turn, assistantText, turnHash) : undefined;
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
 			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
 		}
-		if (this.#count < this.#threshold) return null;
-		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		// A confirmed multi-turn cycle can end with an identical-call streak.
+		if (cycle) return cycle;
+		if (this.#count >= this.#threshold) {
+			const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
+			return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		}
+		return null;
+	}
+
+	/**
+	 * Records an XXH64 fingerprint of the assistant text and canonical tool
+	 * calls. Adjacent paused commentary is part of that text. The list preserves
+	 * output order and links visits to the same hash.
+	 * The map only indexes the latest node for each hash.
+	 *
+	 * A past visit suggests a period. Two adjacent copies must match
+	 * fingerprint by fingerprint before they count as two completed rotations.
+	 * While the cycle holds, advance through its second copy in order and count
+	 * only complete rotations. A mismatch clears the active count. The search
+	 * can then verify a longer overlapping cycle in the retained history.
+	 *
+	 * Searching n recorded outputs costs O(n^2) time per call in the worst
+	 * case, excluding hashing. Tracking a confirmed cycle takes O(1) time
+	 * per matching output. Reporting a detection serializes one rotation.
+	 * The history uses O(n) space.
+	 */
+	#recordCycle(
+		turn: ToolCallLoopTurn,
+		assistantText: string,
+		canonicalCalls: string,
+	): ToolCallCycleDetection | undefined {
+		if (turn.injectedContext || turn.unresolvedToolCallIds?.length) {
+			this.resetCycles();
+			return undefined;
+		}
+		const pausedText = this.#pausedAssistantText;
+		this.#pausedAssistantText = "";
+		const cycleText = pausedText ? `${pausedText} ${assistantText}`.trimEnd() : assistantText;
+		// Hash only model output. Sorted calls omit provider IDs and intent metadata.
+		const hash = Bun.hash.xxHash64(JSON.stringify([cycleText, canonicalCalls]));
+		const previous = this.#cycleTail;
+		const current: CycleTurn = {
+			hash,
+			index: (previous?.index ?? -1) + 1,
+			previous,
+			previousVisit: this.#cycleVisits.get(hash),
+			next: undefined,
+		};
+		if (previous) previous.next = current;
+		this.#cycleTail = current;
+		this.#cycleVisits.set(hash, current);
+		if (previous?.hash !== hash) this.#visitBeforeSameHashRun = current.previousVisit;
+
+		const active = this.#activeCycle;
+		if (active && active.next.hash === hash) {
+			if (active.next !== active.last) {
+				active.next = active.next.next!;
+				return undefined;
+			}
+			active.next = active.first;
+			return ++active.count >= this.#threshold ? this.#cycleDetection(active) : undefined;
+		}
+		this.#activeCycle = undefined;
+
+		// A visit inside the trailing same-hash run can only yield a period-one
+		// repeat. Search older visits nearest to farthest for multi-turn cycles.
+		const threshold = Math.max(2, this.#threshold);
+		for (let prior = this.#visitBeforeSameHashRun; prior; prior = prior.previousVisit) {
+			const period = current.index - prior.index;
+			// Once a cycle is ready to track, only longer cycles that could
+			// already have reached the threshold can supersede it.
+			if (period * (this.#activeCycle ? threshold : 2) > current.index + 1) break;
+
+			// The current block supplies the first rotation. Each full block of
+			// matching pairs proves another contiguous rotation of this period.
+			let recent: CycleTurn | undefined = current;
+			let older: CycleTurn | undefined = prior;
+			let count = 1;
+			let remaining = period;
+			while (count < threshold && recent && older && recent.hash === older.hash) {
+				if (--remaining === 0) {
+					count++;
+					remaining = period;
+				}
+				recent = recent.previous;
+				older = older.previous;
+			}
+			if (count < 2) continue;
+			if (count >= threshold || !this.#activeCycle) {
+				const first = prior.next!;
+				const confirmed = { first, last: current, next: first, count };
+				this.#activeCycle = confirmed;
+				if (count >= threshold) return this.#cycleDetection(confirmed);
+			}
+		}
+		return undefined;
+	}
+
+	#cycleDetection(cycle: ActiveCycle): ToolCallCycleDetection {
+		const fingerprints: string[] = [];
+		for (let node = cycle.first; ; node = node.next!) {
+			fingerprints.push(node.hash.toString(16));
+			if (node === cycle.last) break;
+		}
+		return { kind: "tool_call_cycle", period: fingerprints.length, fingerprints: fingerprints.join(",") };
 	}
 
 	#detection(

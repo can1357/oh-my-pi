@@ -1,5 +1,10 @@
 import type { AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
-import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import {
+	type RepeatedToolCallDetection,
+	type ToolCallLoopDetection,
+	ToolCallLoopGuard,
+	type ToolCallLoopTurn,
+} from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import type { Settings } from "../config/settings";
 import { toolCommandCallName } from "../tools/tool-commands";
 import {
@@ -29,17 +34,32 @@ export class SettingsToolCallLoopGuard {
 		this.#settingsKey = undefined;
 	}
 
+	/** Clear only the multi-turn detector's history. */
+	resetCycles(): void {
+		this.#guard?.resetCycles();
+	}
+
 	/** Records one finished assistant turn; returns the repeat it completes, if any. */
 	recordTurn(settings: Settings, context: AgentTurnEndContext | undefined): RepeatedToolCallDetection | null {
-		if (context?.message.role !== "assistant") return null;
-		return (
-			this.#active(settings)?.recordTurn({
-				message: context.message,
-				toolResults: context.toolResults,
-				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
-				unresolvedToolCallIds: context.unresolvedToolCallIds,
-			}) ?? null
-		);
+		const turn = this.#assistantTurn(context);
+		return turn ? (this.#active(settings)?.recordTurn(turn) ?? null) : null;
+	}
+
+	/** Records one finished assistant turn; returns the repeat or multi-turn cycle it completes, if any. */
+	recordTurnWithCycles(settings: Settings, context: AgentTurnEndContext | undefined): ToolCallLoopDetection | null {
+		const turn = this.#assistantTurn(context);
+		return turn ? (this.#active(settings)?.recordTurnWithCycles(turn) ?? null) : null;
+	}
+
+	/** The finished assistant turn, or undefined when the event did not complete one. */
+	#assistantTurn(context: AgentTurnEndContext | undefined): ToolCallLoopTurn | undefined {
+		if (context?.message.role !== "assistant") return undefined;
+		return {
+			message: context.message,
+			toolResults: context.toolResults,
+			injectedContext: (context.additionalMessages?.length ?? 0) > 0,
+			unresolvedToolCallIds: context.unresolvedToolCallIds,
+		};
 	}
 
 	#active(settings: Settings): ToolCallLoopGuard | undefined {

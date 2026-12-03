@@ -246,6 +246,65 @@ describe("ToolCallLoopGuard multi-call turns", () => {
 		const turns = [batchA(), [bash("echo b")], batchA(), [bash("echo b")]];
 		expect(turns.map(calls => guard.recordTurn(turn(calls)))).toEqual([null, null, null, null]);
 	});
+
+	test("detects a cycle once two alternating batches have both repeated", () => {
+		const guard = guardOf(2);
+		expect(guard.recordTurnWithCycles(turn(batchA()))).toBeNull();
+		expect(guard.recordTurnWithCycles(turn([bash("echo b")]))).toBeNull();
+		expect(guard.recordTurnWithCycles(turn(batchA()))).toBeNull();
+		expect(guard.recordTurnWithCycles(turn([bash("echo b")]))).toMatchObject({ kind: "tool_call_cycle", period: 2 });
+	});
+	test("keeps a single repeated fingerprint in the consecutive-call guard", () => {
+		const guard = guardOf(2);
+		expect(guard.recordTurnWithCycles(turn([bash("git status")]))).toBeNull();
+		for (let count = 2; count <= 8; count++) {
+			expect(guard.recordTurnWithCycles(turn([bash("git status")]))).toMatchObject({
+				kind: "repeated_tool_call",
+				count,
+			});
+		}
+	});
+
+	test("counts only full consecutive rotations after confirming a cycle", () => {
+		const guard = guardOf(3);
+		const rotations = ["a", "b", "c", "d"];
+		const repeat = () => rotations.map(command => turn([bash(command)]));
+		const broken = [turn([bash("a")]), turn([bash("x")])];
+		const beforeThreshold = [...repeat(), ...repeat(), ...broken, ...repeat(), ...repeat(), ...repeat().slice(0, -1)];
+
+		for (const t of beforeThreshold) expect(guard.recordTurnWithCycles(t)).toBeNull();
+		expect(guard.recordTurnWithCycles(turn([bash("d")]))).toMatchObject({ kind: "tool_call_cycle", period: 4 });
+	});
+
+	test("finds an overlapping long cycle when a shorter candidate keeps breaking", () => {
+		const guard = guardOf(5);
+		const block = "0010010100101";
+		const detections = `${block.repeat(6)}`
+			.split("")
+			.map(symbol => guard.recordTurnWithCycles(turn([bash(`echo ${symbol}`)])));
+
+		expect(detections.slice(0, block.length * 5 - 1).every(detection => detection === null)).toBe(true);
+		expect(detections).toContainEqual(expect.objectContaining({ kind: "tool_call_cycle", period: block.length }));
+	});
+	test("keeps a paused turn as a boundary for consecutive-call counts", () => {
+		const guard = guardOf(2);
+		const check = () => turn([bash("git status")]);
+		const pause = turn([], "Checking the next step.");
+		pause.message.stopReason = "stop";
+		pause.message.stopDetails = { type: "pause_turn" };
+
+		expect([check(), pause, check()].map(t => guard.recordTurnWithCycles(t))).toEqual([null, null, null]);
+		expect(guard.recordTurnWithCycles(check())).toMatchObject({ kind: "repeated_tool_call", count: 2 });
+	});
+
+	test("clearing cycle history preserves consecutive-call counts", () => {
+		const guard = guardOf(2);
+		const check = () => turn([bash("git status")]);
+
+		expect(guard.recordTurnWithCycles(check())).toBeNull();
+		guard.resetCycles();
+		expect(guard.recordTurnWithCycles(check())).toMatchObject({ kind: "repeated_tool_call", count: 2 });
+	});
 });
 
 describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {

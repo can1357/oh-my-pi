@@ -5380,8 +5380,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
-		if (event.type === "agent_end" && this.#activeAgentContinue) {
-			this.#activeAgentContinue.turnEnded = true;
+		if (event.type === "agent_end") {
+			this.#loopGuards.resetToolCallLoop();
+			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -7372,6 +7373,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#unsubscribeAgent();
 			this.#unsubscribeAgent = undefined;
 			this.#disconnectedMessageCount = this.agent.state.messages.length;
+			// A session transition can detach before abort emits agent_end.
+			this.#loopGuards.resetToolCallLoop();
 		}
 		if (this.#unsubscribeQueueChange) {
 			this.#unsubscribeQueueChange();
@@ -10563,6 +10566,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				// A queued task can start inside the same agent run, without agent_end.
+				this.#loopGuards.resetToolCallLoop();
 				const nudges = [this.#autoParallel.apply(plan), this.#prewalk.applyAuto(decision)].filter(
 					nudge => nudge !== undefined,
 				);
