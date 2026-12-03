@@ -2228,13 +2228,16 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					Target::Native(native)
 				} else {
-					// What `execvp` returns: `EACCES` once a candidate was
-					// denied, else the last candidate's error.
+					// What `execvp` returns ([`crate::sys::execvp_end`]);
+					// `ENOENT` is the refusal's default.
 					#[cfg(unix)]
-					if let Some(errno) = denied
-						.then_some(libc::EACCES)
-						.or_else(|| last_error.map(std::num::NonZeroI32::get))
-						&& matches!(exec.control, Some(Transfer::Exec))
+					if let Some(errno) = crate::sys::execvp_end(
+						denied,
+						last_error.map(std::num::NonZeroI32::get),
+						Some(libc::EACCES),
+						Some,
+						None,
+					) && matches!(exec.control, Some(Transfer::Exec))
 						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
 					{
 						k.exec_refusals.insert(run.id, errno);

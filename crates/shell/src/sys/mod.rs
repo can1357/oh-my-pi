@@ -88,6 +88,25 @@ pub(crate) const fn execvp_fatal(_err: &std::io::Error) -> Option<i32> {
 	None
 }
 
+/// What `execvp` fails with when no `PATH` candidate runs, as glibc ends
+/// its search: `EACCES` once a candidate was `denied`, else the `last`
+/// candidate's error (one it passed over, such as `ENOTDIR`), else `ENOENT`,
+/// as when nothing has the name. The caller says how it writes each of the
+/// three: `eacces`, `error(last)` and `enoent`.
+pub(crate) fn execvp_end<T>(
+	denied: bool,
+	last: Option<i32>,
+	eacces: T,
+	error: impl FnOnce(i32) -> T,
+	enoent: T,
+) -> T {
+	match (denied, last) {
+		(true, _) => eacces,
+		(false, Some(errno)) => error(errno),
+		(false, None) => enoent,
+	}
+}
+
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.
 #[cfg(unix)]

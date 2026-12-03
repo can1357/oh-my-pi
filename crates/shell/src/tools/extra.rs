@@ -595,11 +595,13 @@ impl Lookup {
 				None => last = None,
 			}
 		}
-		Err(match (denied, last) {
-			(true, _) => io::ErrorKind::PermissionDenied.into(),
-			(false, Some(errno)) => io::Error::from_raw_os_error(errno),
-			(false, None) => io::ErrorKind::NotFound.into(),
-		})
+		Err(crate::sys::execvp_end(
+			denied,
+			last,
+			io::ErrorKind::PermissionDenied.into(),
+			io::Error::from_raw_os_error,
+			io::ErrorKind::NotFound.into(),
+		))
 	}
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
