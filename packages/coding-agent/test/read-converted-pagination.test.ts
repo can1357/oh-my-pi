@@ -1,10 +1,15 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test, vi } from "bun:test";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/sdk";
+import * as hashlineFormat from "../src/tools/hashline-format";
 import { postProcessToolResult } from "../src/tools/output-meta";
 import { buildInMemoryTextResult } from "../src/tools/read-format";
 import { cfgToolsArtifactSpillThreshold } from "../src/tools/settings";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const spillContext = (settings: Settings, saveArtifact: (text: string) => Promise<string>) =>
 	({ settings, sessionManager: { saveArtifact } }) as AgentToolContext;
@@ -104,4 +109,32 @@ test("formatting slack does not turn a complete in-memory read into an artifact 
 	);
 	expect(textOutput(result)).toContain(source);
 	expect(spills).toBe(0);
+});
+
+test("two reads of one large text share its lines, and a changed text gets new lines", async () => {
+	const { session } = reader(50);
+	const lineCount = 20_000;
+	const source = Array.from({ length: lineCount }, (_, i) => `line ${i + 1} ${"a".repeat(52)}`).join("\n");
+	expect(source.length).toBeGreaterThanOrEqual(1024 * 1024);
+
+	const splitSpy = vi.spyOn(hashlineFormat, "splitAddressableFileLines");
+	const splitsFor = (text: string) => splitSpy.mock.calls.filter(([arg]) => arg === text).length;
+	const readSlice = (text: string, offset: number, limit: number) =>
+		buildInMemoryTextResult(session, text, offset, limit, {
+			details: {},
+			sourcePath: "/tmp/shared-lines.txt",
+			entityLabel: "file",
+		});
+
+	const [first, second] = await Promise.all([readSlice(source, 10, 3), readSlice(source, 10, 3)]);
+	expect(splitsFor(source)).toBe(1);
+	expect(textOutput(second)).toBe(textOutput(first));
+	expect(textOutput(first)).toContain(`10:line 10 ${"a".repeat(52)}`);
+	expect(textOutput(first)).toContain(`12:line 12 ${"a".repeat(52)}`);
+
+	const changed = `${source}\nline ${lineCount + 1} ${"b".repeat(52)}`;
+	const updated = await readSlice(changed, lineCount + 1, 1);
+	expect(splitsFor(changed)).toBe(1);
+	expect(splitsFor(source)).toBe(1);
+	expect(textOutput(updated)).toContain(`${lineCount + 1}:line ${lineCount + 1} ${"b".repeat(52)}`);
 });
