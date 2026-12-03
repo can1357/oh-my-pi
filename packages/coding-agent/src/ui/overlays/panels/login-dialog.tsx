@@ -149,7 +149,7 @@ export class LoginDialogState {
 			{ kind: "url", url, ...(label ? { label } : {}) },
 			{
 				kind: "text",
-				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click the link below to open`,
+				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
 				style: "dim",
 				href: url,
 			},

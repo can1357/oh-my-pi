@@ -1,11 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { signal } from "@oh-my-pi/pi-tui";
 import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { LoginDialog, LoginDialogState } from "../../../src/ui/overlays/panels/login-dialog";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { LoginDialog, LoginDialogState } from "../../../src/ui/overlays/panels/login-dialog";
+import { signInScene } from "../../../src/ui/setup/scenes/sign-in";
+import { fakeHost, sceneContext } from "../../ui/setup/host";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -133,6 +136,56 @@ describe("login dialog", () => {
 			expect(copied).toBe(authorizationUrl);
 		} finally {
 			term.dispose();
+		}
+	});
+
+	it("keeps the setup code prompt and input visible when the wrapped URL cannot fit", async () => {
+		const providers = spyOn(oauth, "getOAuthProviders").mockReturnValue([
+			{ id: "openai-codex", name: "ChatGPT subscription", available: true },
+		]);
+		const host = fakeHost();
+		const url = `https://accounts.example.com/authorize?state=${"a".repeat(280)}`;
+		let submitted: string | undefined;
+		const login = spyOn(host.authStorage.oauth, "login").mockImplementation(async (_provider, callbacks) => {
+			callbacks.onAuth({ url });
+			const answer = callbacks.onManualCodeInput!(callbacks.signal);
+			callbacks.onProgress?.("Waiting for the callback");
+			submitted = await answer;
+			return undefined;
+		});
+		const budget = signal(6);
+		const view = signInScene.mount({ ...sceneContext(host, undefined), maxLines: budget });
+		const theme = loadThemeSync("dark");
+		const term = createTestTerminal(() => ({ layer: view.body }), { columns: 48, rows: 24, theme });
+		const focus = () => term.focus(view.focusTarget?.(term.surface.layer()[0]!) ?? null);
+		try {
+			focus();
+			term.press("enter");
+			focus();
+			term.paste("example-code");
+
+			const prompt = "Paste the address from your browser";
+			const compact = term.screen().join("\n");
+			expect(compact).toContain(prompt);
+			expect(compact).toContain("> example-code");
+			expect(compact).toContain(theme.symbols.box.bottomRight);
+			expect(compact).not.toContain("https://accounts.example.com");
+
+			budget.set(14);
+			term.render();
+			const expanded = term.screen();
+			const firstLink = expanded.findIndex(row => row.startsWith("https://accounts.example.com"));
+			expect(firstLink).toBeGreaterThan(0);
+			expect(expanded.slice(firstLink).join("")).toBe(url);
+			expect(expanded.join("\n")).toContain("> example-code");
+			term.press("enter");
+			await Promise.resolve();
+			expect(submitted).toBe("example-code");
+		} finally {
+			term.dispose();
+			view.dispose?.();
+			login.mockRestore();
+			providers.mockRestore();
 		}
 	});
 });
