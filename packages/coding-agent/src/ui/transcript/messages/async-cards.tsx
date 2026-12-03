@@ -132,41 +132,49 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 
 /**
  * Rows of an `async-result` message; `indent` pads them (default 1). A job run whose receipt is in
- * the transcript (`receipted`, by {@link jobRunKey}: a subagent's result card) draws no rows here.
+ * the transcript (`receipted`, by {@link jobRunKey}: a subagent's result card) draws no outcome row
+ * here, only its notes.
  */
 export function asyncResultRows(
 	details: AsyncResultDetails | undefined,
 	indent?: number,
 	receipted?: (run: string) => boolean,
 ): StatusRow[] {
-	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
-		if (receipted && job.jobId !== undefined && job.endTime !== undefined) {
-			if (receipted(jobRunKey(job.jobId, job.endTime))) continue;
-		}
-		const jobId = job.jobId ?? "unknown";
-		const type = job.type ?? "job";
-		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
-		const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
-		rows.push({
-			parts: [
-				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
-				{ text: `[${type}]`, color: "dim" },
-				{ text: jobId, color: "accent" },
-				duration ? { text: `(${duration})`, color: "dim" } : undefined,
-			],
-			indent,
-			native: {
-				tone: outcome.tone,
-				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
-			},
-		});
+		const hasReceipt =
+			receipted !== undefined &&
+			job.jobId !== undefined &&
+			job.endTime !== undefined &&
+			receipted(jobRunKey(job.jobId, job.endTime));
+		if (!hasReceipt) rows.push(jobOutcomeRow(job, indent));
 		rows.push(...jobNotes(job, indent));
 	}
 	const note = deliveryNote(details, indent);
 	if (note) rows.push(note);
 	return rows;
+}
+
+/** A finished job's `✔ Background job completed [type] id (duration)` row. */
+function jobOutcomeRow(job: AsyncResultJob, indent: number | undefined): StatusRow {
+	const symbols = currentTheme().symbols;
+	const jobId = job.jobId ?? "unknown";
+	const type = job.type ?? "job";
+	const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+	const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
+	return {
+		parts: [
+			{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
+			{ text: `[${type}]`, color: "dim" },
+			{ text: jobId, color: "accent" },
+			duration ? { text: `(${duration})`, color: "dim" } : undefined,
+		],
+		indent,
+		native: {
+			tone: outcome.tone,
+			message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
+		},
+	};
 }
 
 /** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
@@ -193,8 +201,9 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
  * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
  * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden. The terminal skips a job run whose
- * receipt is in the transcript as well: that receipt is its one result card.
+ * draws nothing; a delivery with nothing else is hidden. The terminal skips the outcome row of a
+ * job run whose receipt is in the transcript as well (that receipt is its one result card), but
+ * keeps the run's notes.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
