@@ -1103,5 +1103,63 @@ describe("extension transcript presenters", () => {
 			await term.waitFor(() => screen().includes("Answer here."));
 			expect(summaries()).toEqual(["Ran 3 commands"]);
 		});
+
+		it("restores read image media when a presenter draws a read in full under grouped mode", async () => {
+			const PNG_1X1 =
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+			let fullRead = false;
+			const { runner } = await installExtensions(
+				presenter(block => (block.type === "toolCall" && block.id === "r1" && fullRead ? "full" : undefined)),
+			);
+			session.sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "r1", name: "read", arguments: { path: "shot.png" } }], "toolUse", 10),
+			);
+			session.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "r1",
+				toolName: "read",
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+				],
+				isError: false,
+				timestamp: 11,
+			});
+			appendToolCall("b1", 20);
+			await start();
+			mode.toolActivity = "grouped";
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("2 tool calls"));
+			expect(buffer()).not.toContain("image/png");
+
+			fullRead = true;
+			runner.getUIContext().refreshTranscript(["r1"]);
+			await term.waitFor(() => screen().includes("shot.png"));
+			expect(chat()).toContain("image/png");
+		});
+
+		it("skips hidden grouped members in TranscriptReplica visibility until expanded", async () => {
+			session.sessionManager.appendMessage({ role: "user", content: "Check files", timestamp: 5 });
+			appendToolCall("call1", 10);
+			appendToolCall("call2", 20);
+			appendReply("Done.", 30);
+			await start();
+			mode.toolActivity = "grouped";
+			const entries = session.sessionManager.getEntries().filter(entry => entry.type === "message");
+			const replica = mode.createTranscriptReplica(entries, false);
+			try {
+				expect(replica.turns).toHaveLength(4);
+				// User prompt, run head (call1), hidden run member (call2), final reply.
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
+
+				replica.expanded.set(true);
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, true, true]);
+
+				replica.expanded.set(false);
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
+			} finally {
+				replica.dispose();
+			}
+		});
 	});
 });

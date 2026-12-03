@@ -60,11 +60,12 @@ export interface TranscriptBlock extends ViewEntry {
 }
 
 /**
- * Whether `node` draws something: a layout `col`/`row` only through a child that does. Selectors
- * over transcript turns (`/rewind`) step over a turn whose blocks draw nothing, such as the empty
- * reply a user interrupt leaves.
+ * Whether `node` draws something: a hidden node draws nothing, and a layout `col`/`row` only
+ * through a child that does. Selectors over transcript turns (`/rewind`) step over a turn whose
+ * blocks draw nothing, such as the empty reply a user interrupt leaves or a hidden grouped member.
  */
 export function showsAnything(node: UiNode): boolean {
+	if ((node.props() as { readonly hidden?: boolean }).hidden) return false;
 	if (node.kind !== "col" && node.kind !== "row") return true;
 	return node.children().some(showsAnything);
 }
