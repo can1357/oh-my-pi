@@ -9,7 +9,6 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
-import { bindConfiguredLeaf, resolveRoleChainLeaves } from "../../../config/model-resolver";
 import {
 	buildSearchAffinity,
 	buildSessionModelScope,
@@ -32,9 +31,8 @@ import {
 	modelMentionName,
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import { AUTO_THINKING, parseEffort } from "../../../thinking/levels";
-import { type DiscoveryRetryRegistry, modelSuffixCompletions } from "../../model-mention";
+import { AUTO_THINKING } from "../../../thinking/levels";
+import { type DiscoveryRetryRegistry, modelSuffixCompletions, resolveRoleMentionTarget } from "../../model-mention";
 import {
 	bestMatchTier,
 	MATCH_TIER,
@@ -227,37 +225,6 @@ function buildRoleMentionItem(
 }
 
 /**
- * Find the display model for a `^@role` row by walking the chain from the role alias
- * itself — the same root `ModelMentionRegistry` uses when the mention resolves, so a
- * cycle in the role graph substitutes the same priority defaults in both places.
- * Leaves bind through the shared configured-leaf binder, so the row can never
- * advertise a model strict parsing would reject at accept time.
- */
-function roleTarget(
-	role: string,
-	source: ModelBrowserSource,
-	items: ReadonlyMap<string, ModelBrowserItem>,
-): { item: ModelBrowserItem; inherited: ModelMentionModifiers } | undefined {
-	for (const leaf of resolveRoleChainLeaves(`@${role}`, source) ?? []) {
-		const binding = bindConfiguredLeaf(leaf.pattern, selector => items.get(selector));
-		if (!binding) continue;
-		// Mirror the mention registry's effort cascade: an outermost hop suffix wins over
-		// the leaf-configured level, and `:auto`/`:inherit` mean no explicit effort. What
-		// the chain settles here is what every completion composes its typed overrides
-		// onto — collision checks that skip it test spellings resolution never produces.
-		const inherited: ModelMentionModifiers = {};
-		if (binding.speed) inherited.speed = binding.speed;
-		const winner = leaf.hopLevels.at(-1) ?? binding.configuredLevel;
-		if (winner !== undefined && winner !== AUTO_THINKING && winner !== ThinkingLevel.Inherit) {
-			const effort = parseEffort(winner);
-			if (effort) inherited.effort = effort;
-		}
-		return { item: binding.target, inherited };
-	}
-	return undefined;
-}
-
-/**
  * Unified model + thinking mention source backed by the session's model browser scope
  * and `ModelItemRanker`. Exposes {@link hasProviderPrefix} for slash disambiguation.
  */
@@ -432,10 +399,11 @@ export class ModelsMentionSource implements MentionSource {
 			const configured = roleMention ? this.#host.source.getModelRole(role) : undefined;
 			const assignment = roleMention ? undefined : scope.roles[role];
 			const resolved = roleMention
-				? configured && roleTarget(role, this.#host.source, roleItemBySelector)
+				? configured &&
+					resolveRoleMentionTarget(role, this.#host.source, selector => roleItemBySelector.get(selector))
 				: undefined;
 			const browserItem = roleMention
-				? resolved && resolved.item
+				? resolved && resolved.target
 				: assignment && itemBySelector.get(`${assignment.model.provider}/${assignment.model.id}`);
 			if (!browserItem) continue;
 			const selector = browserItem.selector;

@@ -267,6 +267,36 @@ export function applyModelMentionCompletion(
 }
 
 /**
+ * Resolve a `^@role` mention's completion target: walk the chain from the role alias
+ * itself — the same root `ModelMentionRegistry` uses when the mention resolves, so a
+ * cycle in the role graph substitutes the same priority defaults in both places — and
+ * bind the first available leaf through the shared configured-leaf binder. The chain's
+ * settled modifiers come along, mirroring the registry's effort cascade: an outermost
+ * hop suffix wins over the leaf-configured level, and `:auto`/`:inherit` mean no
+ * explicit effort. Every completion surface composes typed overrides onto these, so
+ * the settlement policy lives exactly once.
+ */
+export function resolveRoleMentionTarget<T>(
+	role: string,
+	source: ModelBrowserSource,
+	lookup: (selector: string) => T | undefined,
+): { target: T; inherited: ModelMentionModifiers } | undefined {
+	for (const leaf of resolveRoleChainLeaves(`@${role}`, source) ?? []) {
+		const binding = bindConfiguredLeaf(leaf.pattern, lookup);
+		if (!binding) continue;
+		const inherited: ModelMentionModifiers = {};
+		if (binding.speed) inherited.speed = binding.speed;
+		const winner = leaf.hopLevels.at(-1) ?? binding.configuredLevel;
+		if (winner !== undefined && winner !== AUTO_THINKING && winner !== ThinkingLevel.Inherit) {
+			const effort = parseEffort(winner);
+			if (effort) inherited.effort = effort;
+		}
+		return { target: binding.target, inherited };
+	}
+	return undefined;
+}
+
+/**
  * Create a session-scoped model candidate lookup using picker ordering. The
  * scope and its prepared ranker are reused across queries until their inputs change.
  */
@@ -322,33 +352,15 @@ export function createModelMentionSource(host: {
 			if (!value) continue;
 			const info = host.source.getRoleInfo(role);
 			if (info.hidden) continue;
-			// The row's target walks the role chain from the alias root, exactly as the
-			// mention registry will at accept time, so completions generate against the
-			// model the mention actually resolves to. The chain's settled modifiers come
-			// along: collision checks compose each completion over them exactly as
-			// resolution does.
-			let target: ModelBrowserItem | undefined;
-			let inherited: ModelMentionModifiers | undefined;
-			for (const leaf of resolveRoleChainLeaves(`@${role}`, host.source) ?? []) {
-				const binding = bindConfiguredLeaf(leaf.pattern, selector => itemBySelector.get(selector));
-				if (binding) {
-					target = binding.target;
-					inherited = {};
-					if (binding.speed) inherited.speed = binding.speed;
-					const winner = leaf.hopLevels.at(-1) ?? binding.configuredLevel;
-					if (winner !== undefined && winner !== AUTO_THINKING && winner !== ThinkingLevel.Inherit) {
-						const effort = parseEffort(winner);
-						if (effort) inherited.effort = effort;
-					}
-					break;
-				}
-			}
+			// The row's target resolves through the shared chain settlement, exactly as
+			// the mention registry will at accept time, so completions generate against
+			// the model — and the inherited modifiers — the mention actually resolves to.
+			const resolved = resolveRoleMentionTarget(role, host.source, selector => itemBySelector.get(selector));
 			rows.push({
 				role,
 				name: info.name,
 				value,
-				...(target ? { target } : {}),
-				...(inherited ? { inherited } : {}),
+				...(resolved ? { target: resolved.target, inherited: resolved.inherited } : {}),
 			});
 		}
 		return rows;
