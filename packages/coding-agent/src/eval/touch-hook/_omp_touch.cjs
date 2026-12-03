@@ -4,14 +4,14 @@
  *
  * `install(getRoute)` wraps, once per realm, the functions that change files: `node:fs`'s
  * (sync, callback and `fs.promises`), `Bun.write`, and a `Bun.file()`'s `write`, `writer`, `delete`
- * and `unlink`. Before the process changes a host path, the wrapper sends a binary Touch frame
- * to the daemon's touch channel and waits for a one-byte ACK, sent after the host snapshots the path.
+ * and `unlink`. Before the process changes a candidate path, the wrapper sends a FilteredTouch
+ * frame to the daemon's touch channel and waits for the host's one-byte snapshot decision.
  * The channel is a Unix socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)`
  * opens either, from the worker thread `_omp_touch_worker.cjs`. `_omp_pyhook.py` speaks the same wire.
  *
- * Only cache, VCS and dependency directory names are filtered here. The host chooses which paths
- * to snapshot. Eval cells (a route provider or `PI_TOUCH_SYNC=1`) may flush mid-run, so every
- * write is reported, not only a path's first.
+ * Skip bulk directory names, paths outside a checkout, and directories the host has rejected.
+ * The host evaluates Git ignore rules. Eval cells (a route provider or `PI_TOUCH_SYNC=1`)
+ * may flush mid-run, so every eligible write is reported, not only a path's first.
  *
  * Two loaders: `_omp_preload.cjs` (every Node or Bun process the host launches, through
  * `NODE_OPTIONS`/`BUN_OPTIONS`; the route comes from `PI_TOUCH_SOCK` and `PI_TOUCH_ID`) and the JS
@@ -37,6 +37,8 @@ const SKIPPED_PART = new RegExp(
 	FOLD_CASE ? "i" : "",
 );
 const POSIX_PARENT = /(?:^|\/)\.\.(?:\/|$)/;
+const POLICY_FILE = new RegExp(`${SEP}\\.git(?:ignore)?(?:${SEP})?$`, FOLD_CASE ? "i" : "");
+const GIT_MARKER = new RegExp(`${SEP}\\.git(?:${SEP})?$`, FOLD_CASE ? "i" : "");
 
 // What each write function is about to change, from its arguments (and `this`, for a Bun file):
 // A directory is walked by the host.
@@ -48,6 +50,15 @@ const FS_TARGETS = {
 	truncate: first,
 	unlink: first,
 	rm: first,
+	// Ordinary mkdirs need no snapshot; creating a checkout marker changes cached membership.
+	mkdir: args => {
+		try {
+			const file = hostPath(args[0]);
+			return file !== undefined && GIT_MARKER.test(file) ? first(args) : [];
+		} catch {
+			return []; // Let mkdir itself handle invalid path arguments.
+		}
+	},
 	rmdir: first,
 	rename: args => [args[0], args[1]],
 	copyFile: second,
@@ -68,9 +79,10 @@ function install(getRoute) {
 	if (installed) return;
 	installed = true;
 	for (const name in FS_TARGETS) {
-		wrap(fs, name, FS_TARGETS[name]);
-		wrap(fs, `${name}Sync`, FS_TARGETS[name]);
-		wrap(fs.promises, name, FS_TARGETS[name]);
+		const directoryOp = name === "rm" || name === "rmdir" || name === "rename" || name === "cp";
+		wrap(fs, name, FS_TARGETS[name], directoryOp);
+		wrap(fs, `${name}Sync`, FS_TARGETS[name], directoryOp);
+		wrap(fs.promises, name, FS_TARGETS[name], directoryOp);
 	}
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
@@ -94,7 +106,7 @@ function trackedBuiltin(specifier, namespace) {
 	return module ? { ...namespace, ...module, default: module } : namespace;
 }
 
-function wrap(owner, name, targets) {
+function wrap(owner, name, targets, directoryOp = false) {
 	const original = owner[name];
 	if (typeof original !== "function") return;
 	const logged = function (...args) {
@@ -102,7 +114,8 @@ function wrap(owner, name, targets) {
 			const route = activeRoute ? activeRoute() : process.env;
 			const sock = activeRoute ? route?.sock : route.PI_TOUCH_SOCK;
 			const id = activeRoute ? route?.id : route.PI_TOUCH_ID;
-			if (sock && id) logTargets(sock, id, targets(args, this), Boolean(activeRoute) || route.PI_TOUCH_SYNC === "1");
+			if (sock && id)
+				logTargets(sock, id, targets(args, this), Boolean(activeRoute) || route.PI_TOUCH_SYNC === "1", directoryOp);
 		}
 		return Reflect.apply(original, this, args);
 	};
@@ -146,6 +159,94 @@ let routeSock;
 let routeId;
 let routeFailed = false;
 const seen = new Set();
+// Only physical directory names. Never reuse a previous realpath of a logical spelling.
+const directories = new Map();
+const MAX_DIRECTORIES = 4096;
+
+function forgetPolicy() {
+	directories.clear();
+	seen.clear();
+}
+
+function rememberDirectory(dir, eligible) {
+	if (directories.size >= MAX_DIRECTORIES && !directories.has(dir)) directories.clear();
+	directories.set(dir, eligible);
+}
+
+// Unix path keys are latin1-encoded bytes. Pass ASCII directly, but don't let fs UTF-8 encode a byte name.
+function nativePath(file) {
+	return FOLD_CASE || !/[^\x00-\x7f]/.test(file) ? file : Buffer.from(file, "latin1");
+}
+
+function physical(dir) {
+	return fs.realpathSync.native(nativePath(dir), { encoding: FOLD_CASE ? "utf8" : "latin1" });
+}
+
+function eligibleDirectory(dir) {
+	let eligible = directories.get(dir);
+	if (eligible !== undefined) return eligible;
+	// The logical path check may not see a bulk directory hidden behind a symlink.
+	if (SKIPPED_PART.test(dir)) {
+		rememberDirectory(dir, false);
+		return false;
+	}
+	const visited = [];
+	for (;;) {
+		visited.push(dir);
+		const marker = fs.statSync(nativePath(path.join(dir, ".git")), { throwIfNoEntry: false });
+		if (marker && (marker.isDirectory() || marker.isFile())) {
+			eligible = true;
+			break;
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) {
+			eligible = false;
+			break;
+		}
+		dir = parent;
+		eligible = directories.get(dir);
+		if (eligible !== undefined) break;
+	}
+	for (let i = visited.length - 1; i >= 0; i--) rememberDirectory(visited[i], eligible);
+	return eligible;
+}
+
+/** false: skip. null: ambiguous, defer to the host without learning. Otherwise the physical parent. */
+function candidateParent(file, directoryOp) {
+	try {
+		// File-only operations need only the physical parent. The host checks the
+		// leaf before ACK 3; only structural operations may target a checkout itself.
+		const entry = directoryOp ? fs.lstatSync(nativePath(file), { throwIfNoEntry: false }) : undefined;
+		if (entry?.isDirectory()) return eligibleDirectory(physical(file)) ? null : false;
+		if (entry && !entry.isFile()) return null;
+		const immediate = path.dirname(file);
+		let dir = immediate;
+		for (;;) {
+			let real;
+			try {
+				real = physical(dir);
+			} catch (error) {
+				// A writer can create missing parent directories. Inherit from the nearest
+				// existing one, but don't cache the missing suffix or a hint on its behalf.
+				if (
+					error.code !== "ENOENT" ||
+					path.basename(dir) === ".." ||
+					fs.lstatSync(nativePath(dir), { throwIfNoEntry: false })
+				)
+					return null;
+				const parent = path.dirname(dir);
+				if (parent === dir) return null;
+				dir = parent;
+				continue;
+			}
+			if (!eligibleDirectory(real)) return false;
+			return dir === immediate && (!directoryOp || entry) ? real : null;
+		}
+	} catch {
+		// Inaccessible path, marker or parent. Never turn uncertainty into a negative cache entry.
+		return null;
+	}
+}
 // The worker owns a reusable connection while the writing thread waits on the shared ACK state.
 let relay;
 const ACK_TIMEOUT_MS = 2000;
@@ -155,25 +256,43 @@ const MAX_PATH_BYTES = 65536;
  * Send each target to the host's touch channel and wait for its ACK: the host snapshots the
  * file (or every file below a directory) before the write goes ahead. Never throws.
  */
-function logTargets(sock, id, targets, sync) {
+function logTargets(sock, id, targets, sync, directoryOp) {
 	if (targets.length === 0) return;
 	logging = true;
+	let policyChanged = false;
 	try {
 		if (sock !== routeSock || id !== routeId) {
 			routeSock = sock;
 			routeId = id;
 			routeFailed = typeof id !== "string" || id.length < 1 || id.length > 64 || /[^A-Za-z0-9_-]/.test(id);
-			seen.clear();
+			forgetPolicy();
 		}
 		if (routeFailed) return;
 		for (const target of targets) {
 			const file = hostPath(target);
-			if (file === undefined || skipped(file)) continue;
-			if (!sync) {
-				if (seen.has(file)) continue;
-				seen.add(file);
+			if (file === undefined) continue;
+			const skip = skipped(file);
+			if (POLICY_FILE.test(file) && (!skip || !skipped(path.dirname(file)))) {
+				// Re-report each rule edit, even in a previously ignored directory. File-only
+				// ignores got ACK 1 and may also stop being ignored after this mutation.
+				policyChanged = true;
+				forgetPolicy();
 			}
-			if (!report(sock, id, file)) {
+			if (skip) continue;
+			const parent = candidateParent(file, directoryOp);
+			if (parent === false) continue;
+			const key = !sync && parent !== null ? path.join(parent, path.basename(file)) : undefined;
+			if (key !== undefined && seen.has(key)) continue;
+			const ack = report(sock, id, file);
+			if (ack === 3 && parent !== null) {
+				// A symlinked parent might have been retargeted while awaiting the host.
+				try {
+					if (physical(path.dirname(file)) === parent) rememberDirectory(parent, false);
+				} catch {
+					// Parent disappeared; discard the hint, but still process the next target.
+				}
+			} else if (ack === 1 && key !== undefined) seen.add(key);
+			else if (ack === 2) {
 				routeFailed = true;
 				break;
 			}
@@ -181,6 +300,9 @@ function logTargets(sock, id, targets, sync) {
 	} catch {
 		// Best effort: an operation must not fail because reporting did.
 	} finally {
+		// In particular, a rename has two pre-mutation targets. Neither one's old
+		// rules should seed tracking for the filesystem after that rename.
+		if (policyChanged) forgetPolicy();
 		logging = false;
 	}
 }
@@ -209,16 +331,16 @@ function stopRelay(client) {
 	void client.worker.terminate().catch(() => {});
 }
 
-/** One request/ACK round trip; false only when the connection failed or timed out. */
+/** One request/ACK round trip. 2 is a local transport failure, never a wire ACK. */
 function report(sock, id, file) {
 	const size = FOLD_CASE ? Buffer.byteLength(file) : file.length;
-	if (size === 0 || size > MAX_PATH_BYTES || file.includes("\0")) return true;
+	if (size === 0 || size > MAX_PATH_BYTES || file.includes("\0")) return 0;
 	const length = 3 + id.length + size;
 	// Unpooled so the worker can take ownership of exactly this frame.
 	const frame = Buffer.allocUnsafeSlow(4 + length);
 	frame.writeUInt32LE(length, 0);
 	frame[4] = 1; // version
-	frame[5] = 1; // Touch
+	frame[5] = 10; // FilteredTouch
 	frame[6] = id.length;
 	frame.write(id, 7, id.length, "ascii");
 	frame.write(file, 7 + id.length, size, FOLD_CASE ? "utf8" : "latin1");
@@ -229,10 +351,9 @@ function report(sock, id, file) {
 	if (Atomics.wait(ack, 0, -1, ACK_TIMEOUT_MS) === "timed-out") {
 		// A late ACK must not satisfy the next route's request.
 		stopRelay(client);
-		return false;
+		return 2;
 	}
-	// A refusal only rejects this request, not the shared connection.
-	return Atomics.load(ack, 0) !== 2;
+	return Atomics.load(ack, 0);
 }
 
 // POSIX keys map each filesystem byte to one character. `/`, `.` and `..` still work

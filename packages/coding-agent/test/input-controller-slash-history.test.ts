@@ -4,7 +4,6 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
-	isQueuedMessageList,
 	queueShorthandMarks,
 	splitQueuedMessages,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
@@ -295,7 +294,6 @@ describe("yield queue list parsing", () => {
 			"second",
 		]);
 		expect(splitQueuedMessages("1. first\n3. third")).toEqual(["1. first\n3. third"]);
-		expect(isQueuedMessageList("1. first\n2. second\n3. third\n4.")).toBe(true);
 		expect(splitQueuedMessages("1. first\n2. second\n3. third\n4.")).toEqual(["first", "second", "third"]);
 	});
 

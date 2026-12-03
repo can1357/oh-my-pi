@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `getForeignConfigReviewedPath` and `getTaskAgentsCachePath` to locate the migration review marker and task-agent cache in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `getForeignConfigReviewedPath()` and `getTaskAgentsCachePath()` to locate the migration review marker and task-agent cache, respectively, in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ## [19.4.1] - 2026-12-01
 

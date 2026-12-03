@@ -17,6 +17,7 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import type { CellTouchLog } from "./touch-log";
 import type { EvalDisplayOutput } from "./types";
 import type { FileChange } from "../tools/file-changes";
 
@@ -89,8 +90,8 @@ export interface KernelExecutorBaseOptions {
 	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
-	/** Journal the cell's file changes that are otherwise reported only when it ends (its Python's own I/O). */
-	syncFileChanges?: () => Promise<void>;
+	/** Host collector shared by this cell's I/O and bridged writes. */
+	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -431,7 +432,7 @@ interface ManagedKernelEnvOptions {
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
 	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
-	touchRoute?: { sock: string; id: string };
+	touchLog?: { sock: string; id: string };
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -447,7 +448,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
-	const route = options.touchRoute;
+	const route = options.touchLog;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -629,7 +630,7 @@ export async function executeWithKernelBase<
 					onReply: options.onReply,
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
-					syncFileChanges: options.syncFileChanges,
+					touchLog: options.touchLog,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},

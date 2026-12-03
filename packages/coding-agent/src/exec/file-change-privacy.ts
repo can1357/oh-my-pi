@@ -15,7 +15,6 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { daemonDir } from "../daemon/paths";
-import { localSpillDir } from "../internal-urls/local-root";
 import type { ResolveContext } from "../internal-urls/types";
 
 /** Locations, not filename rules: native collectors also check resolved paths and built-in credential names. */
@@ -53,7 +52,9 @@ export function getFileChangePrivacy({
 	add(session?.getArtifactsDir?.());
 	// Subagents may pin local:// to their parent's artifacts while writing a different transcript.
 	add((localProtocolOptions ?? session?.localProtocolOptions)?.getArtifactsDir?.());
-	add(localSpillDir());
+	// Temp roots are always excluded, even when a worktree lives inside one.
+	// The native policy checks both their logical and physical spellings.
+	add(os.tmpdir());
 
 	// Exact files for mixed-purpose locations (e.g. CARGO_HOME); never hide a
 	// credential file's parent or treat an arbitrary GIT_CONFIG_GLOBAL as a secret.
@@ -113,6 +114,8 @@ export function getFileChangePrivacy({
 	if (process.platform === "win32") {
 		const roaming = env.APPDATA || path.join(home, "AppData", "Roaming");
 		const localApp = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+		add(path.join(localApp, "Temp"));
+		if (env.SystemRoot) add(path.join(env.SystemRoot, "Temp"));
 		add(path.join(roaming, "gcloud"));
 		add(path.join(roaming, "gnupg"));
 		for (const dir of [roaming, localApp]) {
@@ -122,6 +125,8 @@ export function getFileChangePrivacy({
 			add(path.join(dir, "glab-cli", "config.yml"));
 		}
 	} else {
+		add("/tmp");
+		add("/var/tmp");
 		for (const file of ["/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-", "/etc/master.passwd"])
 			add(file);
 		if (process.platform === "darwin") {

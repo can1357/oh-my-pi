@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import { isBareMathEnvironment, latexToUnicode, renderMathInText } from "@oh-my-pi/pi-tui/text/latex";
+import { latexToUnicode } from "@oh-my-pi/pi-tui/text/latex";
 
 const FG_RESET = "\x1b[39m";
 const BG_RESET = "\x1b[49m";
@@ -35,12 +35,6 @@ describe("latexToUnicode ANSI colors", () => {
 		expect(latexToUnicode(String.raw`\textcolor{#C5FFD6}{x}`, { trueColor: false })).toBe(
 			`${fg("#C5FFD6", "ansi-256")}x${FG_RESET}`,
 		);
-	});
-
-	it("converts bare color command lines in prose", () => {
-		const rendered = renderMathInText(String.raw`\textcolor{red}{alert}`);
-		expect(stripVTControlCharacters(rendered)).toBe("alert");
-		expect(rendered).toContain(fg("#ff0000"));
 	});
 
 	it.each([
@@ -119,58 +113,7 @@ it("maps glyphs, scripts, fractions and operators", () => {
 	expect(latexToUnicode(String.raw`x' + f''(x) \not\in \sqrt[3]{x}`)).toBe("x′ + f″(x) ∉ ∛x");
 });
 
-describe("isBareMathEnvironment", () => {
-	it("accepts display-math environments (incl. starred variants)", () => {
-		for (const env of ["cases", "align*", "pmatrix", "equation*"]) {
-			expect(isBareMathEnvironment(env)).toBe(true);
-		}
-	});
-
-	it("rejects text-mode table/list/float environments", () => {
-		for (const env of ["tabular*", "itemize", "verbatim"]) {
-			expect(isBareMathEnvironment(env)).toBe(false);
-		}
-	});
-});
-
 describe("renderMathInText", () => {
-	it("converts inline and display delimiters", () => {
-		expect(renderMathInText("Inline math $E = mc^2$ and $\\alpha + \\beta \\leq \\gamma$ in prose.")).toBe(
-			"Inline math E = mc² and α + β ≤ γ in prose.",
-		);
-		expect(renderMathInText("Also \\(a^2 + b^2 = c^2\\) and $$x_1$$ and \\[y^2\\].")).toBe(
-			"Also a² + b² = c² and x₁ and y².",
-		);
-	});
-
-	it("converts a bare math environment without $$ delimiters", () => {
-		const out = renderMathInText("\\begin{align}\na &= b + c \\\\\nx &= y\n\\end{align}");
-		expect(out).not.toContain("\\begin{align}");
-		expect(out).toContain("=");
-	});
-
-	it("pulls a preceding plain `lhs =` line into the converted block", () => {
-		const out = renderMathInText("f(x) =\n\\begin{cases}\n1 & x > 0 \\\\\n0 & x \\le 0\n\\end{cases}");
-		expect(out).not.toContain("\\begin{cases}");
-		expect(out).toContain("f(x) =");
-		expect(out).not.toContain("f(x) =\n");
-	});
-
-	it("leaves a non-math environment verbatim, shielding its body", () => {
-		const verbatim = "\\begin{verbatim}\n\\frac{a}{b}\n\\end{verbatim}";
-		expect(renderMathInText(verbatim)).toBe(verbatim);
-	});
-
-	it("leaves a bare itemize list verbatim", () => {
-		const list = "Here:\n\\begin{itemize}\n\\item first\n\\item second\n\\end{itemize}\nDone.";
-		expect(renderMathInText(list)).toBe(list);
-	});
-
-	it("does not treat a prose dollar amount as math", () => {
-		expect(renderMathInText("I paid \\$5 for it.")).toBe("I paid $5 for it.");
-		expect(renderMathInText("Costs $5 and $10 today")).toBe("Costs $5 and $10 today");
-	});
-
 	it("omits SGR 3 for italic commands when italics are disabled", () => {
 		for (const cmd of ["\\emph{hi}", "\\textit{hi}", "\\textsl{hi}"]) {
 			expect(latexToUnicode(cmd)).toContain("\x1b[3m");

@@ -11,6 +11,7 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import { checkPythonKernelAvailability } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "../helpers/tcodingagen38";
+import { trackedFilesPrefix } from "../helpers/tracked-files";
 
 const PY_KERNEL = (await checkPythonKernelAvailability(process.cwd(), undefined, { forceProbe: true })).ok;
 
@@ -55,7 +56,7 @@ describe("eval write() journaling", () => {
 		it.skipIf(language === "py" && !PY_KERNEL)(
 			`${language}: preselects what write() created and overwrote`,
 			async () => {
-				const root = await tempDir("omp-eval-write-journal-");
+				const root = await tempDir(trackedFilesPrefix("omp-eval-write-journal-"));
 				await initRepo(root);
 				await commitFiles(root, { "keep.txt": "one\n" });
 				const journal = new ChangeJournal(await tempDir("omp-eval-write-journal-artifacts-"));
@@ -92,7 +93,7 @@ describe("eval write() journaling", () => {
 		it.skipIf(language === "py" && !PY_KERNEL)(
 			`${language}: commit.draft() in the cell that wrote the files preselects them`,
 			async () => {
-				const root = await tempDir("omp-eval-io-commit-");
+				const root = await tempDir(trackedFilesPrefix("omp-eval-io-commit-"));
 				await initRepo(root);
 				await commitFiles(root, { "keep.txt": "one\n" });
 				const artifacts = await tempDir("omp-eval-io-commit-artifacts-");
@@ -128,7 +129,7 @@ describe("eval write() journaling", () => {
 	}
 
 	it.skipIf(!PY_KERNEL)("py: preselects what the cell's own file I/O and its Python children wrote", async () => {
-		const root = await tempDir("omp-eval-io-journal-");
+		const root = await tempDir(trackedFilesPrefix("omp-eval-io-journal-"));
 		await initRepo(root);
 		await commitFiles(root, { "keep.txt": "one\n", "gone.txt": "gone\n" });
 		const journal = new ChangeJournal(await tempDir("omp-eval-io-journal-artifacts-"));
