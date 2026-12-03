@@ -109,7 +109,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		const rows = foldRows(ctx);
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toContain("Bash ×2");
+		expect(rows[0]).toContain(" · 3 steps");
 		// The prompts and the current turn's card stay; the folded output is gone.
 		expect(shows(ctx, "first")).toBe(true);
 		expect(shows(ctx, "second")).toBe(true);
@@ -183,7 +183,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		// Two rows, one per run of activity around the reply; the reply's prose shows.
 		expect(foldRows(ctx)).toHaveLength(2);
-		expect(foldRows(ctx).every(row => row.includes("Bash ×1"))).toBe(true);
+		expect(foldRows(ctx).every(row => row.includes(" · 1 step"))).toBe(true);
 		expect(shows(ctx, "the answer")).toBe(true);
 	});
 
@@ -202,7 +202,7 @@ describe("fold groups", () => {
 
 		ctx.collapseOlderToolActivity();
 		expect(foldRows(ctx)).toHaveLength(1);
-		expect(foldRows(ctx)[0]).toMatch(/^• Worked for \d+(\.\d)?m?s · Bash ×3$/);
+		expect(foldRows(ctx)[0]).toMatch(/^• Worked for (\d+\.\ds|\d+m \d\ds) · 3 steps$/);
 		expect(shows(ctx, "all done")).toBe(true);
 	});
 
@@ -280,8 +280,7 @@ describe("fold groups", () => {
 		ctx.presentMessage(prompt("second"));
 		const rows = foldRows(ctx);
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toContain("Bash ×2");
-		expect(rows[0]).toContain("IRC ×1");
+		expect(rows[0]).toContain(" · 3 steps");
 	});
 
 	it("does not nest groups on a second collapse", () => {
@@ -298,7 +297,7 @@ describe("fold groups", () => {
 		ctx.collapseOlderToolActivity();
 		// Same rows, same count: no group swallowed another.
 		expect(foldRows(ctx)).toHaveLength(2);
-		expect(foldRows(ctx)[0]).toContain("Bash ×1");
+		expect(foldRows(ctx)[0]).toContain(" · 1 step");
 	});
 
 	it("keeps a card the user opened visible under the automatic rule", () => {
@@ -455,8 +454,8 @@ describe("the fold row over Tern", () => {
 	});
 });
 
-describe("the row's breakdown", () => {
-	it("names the kinds with counts in Tern's own fold idiom", () => {
+describe("the row's step count", () => {
+	it("counts the steps in Tern's own idiom", () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		bash(ctx, "one");
@@ -468,11 +467,10 @@ describe("the row's breakdown", () => {
 		ctx.collapseOlderToolActivity();
 		const row = foldRows(ctx)[0]!;
 		expect(row).toContain("Worked for");
-		expect(row).toContain("Bash ×2");
-		expect(row).toContain("Read ×1");
+		expect(row).toContain(" · 3 steps");
 	});
 
-	it("sends the breakdown as the card meta over Tern", async () => {
+	it("sends the step count as the card meta over Tern", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		bash(ctx, "one");
@@ -486,8 +484,7 @@ describe("the row's breakdown", () => {
 			for (const node of doc.nodes.values())
 				if ((node.p as { role?: string }).role === "omp.fold-group") row = node as { p: Record<string, unknown> };
 		expect(row).toBeDefined();
-		expect(String(row!.p.meta)).toContain("Bash ×1");
-		expect(String(row!.p.meta)).toContain("Read ×1");
+		expect(row!.p.meta).toBe("2 steps");
 	});
 });
 
@@ -738,7 +735,7 @@ describe("span times across a transcript replay", () => {
 			mode: "none",
 		} as unknown as SessionContext);
 		ctx.collapseOlderToolActivity();
-		return renderTranscript(ctx).filter(row => /Worked for|Folded/.test(row));
+		return renderTranscript(ctx).filter(row => row.startsWith("• Worked"));
 	}
 
 	it("one agent run of tool-only requests folds into one row spanning the whole run", () => {
@@ -751,7 +748,7 @@ describe("span times across a transcript replay", () => {
 			result("b3", "bash", T + 181_000),
 		]);
 		// The tool-only requests ride in the row unseen: they are no activity of their own.
-		expect(rows).toEqual(["• Worked for 3m · Bash ×3"]);
+		expect(rows).toEqual(["• Worked for 3m 00s · 3 steps"]);
 	});
 
 	it("a replayed read group ends at its last result, not at the rebuild", () => {
@@ -759,7 +756,7 @@ describe("span times across a transcript replay", () => {
 			turn([call("r1", "read", { path: "/a.ts" })], T + 1_000),
 			result("r1", "read", T + 61_000),
 		]);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m · Read ×1")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 00s · 1 step")]);
 	});
 
 	it("a replayed `!` run in the span ends at its recorded time, not at the rebuild", () => {
@@ -776,7 +773,7 @@ describe("span times across a transcript replay", () => {
 				timestamp: T + 90_000,
 			} as AgentMessage,
 		]);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m29s")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 29s")]);
 	});
 
 	it("a replayed call the turn's error answered ends with that turn, not at the rebuild", () => {
@@ -811,6 +808,6 @@ describe("span times across a transcript replay", () => {
 				},
 			},
 		);
-		expect(rows).toEqual([expect.stringContaining("Worked for 1m · Bash ×1")]);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m 00s · 1 step")]);
 	});
 });
