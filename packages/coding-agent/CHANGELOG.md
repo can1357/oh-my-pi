@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the TUI throwing `undefined is not an object (evaluating 't.notes.map')` when a `read` of a URL-led `;` path list (or a URL read without URL details) rendered ([#21579](https://github.com/can1357/oh-my-pi/issues/21579))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

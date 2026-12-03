@@ -5,7 +5,7 @@ Reply format: exactly one line, `<title>3 to 6 words</title>`. The reply ends at
 Title rules:
 - MUST be imperative, built from the user's own key words: the feature, component, file, or error they name.
 - MUST name the goal; numbered steps collapse into the one goal they serve.
-- NEVER mention `<IMG .../>`, `$$IMG1$$`, or `[Image #N, WxH]` markers or guess what an image shows.
+- NEVER mention `<IMG …/>`, `$$IMG1$$`, or `[Image #N, WxH]` markers or guess what an image shows.
 - In a `<chat>` block, title the goal of the first `<user>` turn unless later turns clearly moved to a new task.
 - Greeting, acknowledgement, gibberish, or a request with no subject ("help", "fix this"): `<title>none</title>`.
 - No quotes, no trailing punctuation.
