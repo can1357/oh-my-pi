@@ -10,6 +10,7 @@
  * one replaces the prediction once the interactive mode attaches.
  */
 import * as os from "node:os";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	CONTEXT_LINE_MODE_VALUES,
@@ -17,7 +18,13 @@ import {
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
 } from "../../config/status-line-schema";
-import type { StatusContext, StatusFacts, StatusLineSettings, StatusModel } from "../../ui/status/facts";
+import {
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	type StatusModel,
+	statusModel,
+} from "../../ui/status/facts";
 import type { StatusLineView } from "../types";
 
 /** The facts a fresh session's bar shows before the session reports anything. */
@@ -38,6 +45,42 @@ export type PredictedStatusFacts = Pick<
 export interface StatusPrediction {
 	readonly settings: StatusLineSettings;
 	readonly facts: PredictedStatusFacts;
+}
+
+/** A fresh session's status-bar inputs on the configured default role (`resolveStartupDefaultStatus`). */
+export interface StartupDefaultStatus {
+	readonly model: Model;
+	readonly thinkingLevel: string | undefined;
+	readonly autoThinking: boolean;
+	readonly usingSubscription: boolean;
+}
+
+/**
+ * `prediction` with the resolved default model in place of the cached one. The fast tier and the
+ * compaction boundaries belong to the cached model, so they drop when the model changes, and the
+ * fresh session's occupancy is measured against the new model's window.
+ */
+export function withStartupDefault(prediction: StatusPrediction, update: StartupDefaultStatus): StatusPrediction {
+	const { model } = update;
+	const previous = prediction.facts.model;
+	const changed = previous?.id !== model.id || previous?.provider !== model.provider;
+	const { thinkingLevel: _level, compaction, fastTier, context, ...facts } = prediction.facts;
+	const window = model.contextWindow ?? 0;
+	return {
+		settings: prediction.settings,
+		facts: {
+			...facts,
+			model: statusModel(model),
+			...(update.thinkingLevel !== undefined ? { thinkingLevel: update.thinkingLevel } : {}),
+			autoThinking: update.autoThinking,
+			usingSubscription: update.usingSubscription,
+			...(!changed && fastTier ? { fastTier } : {}),
+			...(!changed && compaction ? { compaction } : {}),
+			context: changed
+				? { tokens: context.tokens, window, percent: window ? (context.tokens / window) * 100 : null }
+				: context,
+		},
+	};
 }
 
 /** The predicted bar for `cwd`, as the composer chrome draws a status line. */
