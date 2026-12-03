@@ -774,7 +774,8 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		await storage.credentials.reload();
 		// The rows the broker sweep would refresh: renewable (a long-lived login stores no refresh token),
 		// owned here rather than by a remote broker, of a provider that is not paused, and one this process
-		// can refresh: a managed MCP row or a built-in login (extension providers are not loaded here).
+		// can actually re-mint: a managed MCP row or a built-in login with a token refresher (extension
+		// providers are not loaded here; logins like Devin's never refresh and would report a no-op).
 		const targets = store
 			.listAuthCredentials(flags.provider)
 			.filter(
@@ -784,7 +785,7 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 					entry.credential.refresh !== REMOTE_REFRESH_SENTINEL &&
 					providerPauseReason(entry.provider) === undefined &&
 					(isManagedMCPOAuthCredentialId(entry.provider) ||
-						getProviderDefinition(entry.provider)?.login !== undefined),
+						getProviderDefinition(entry.provider)?.refreshToken !== undefined),
 			);
 		if (targets.length === 0) {
 			const message = flags.provider
