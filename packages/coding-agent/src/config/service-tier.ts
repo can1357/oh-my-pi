@@ -2,7 +2,12 @@ import type { Model, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from 
 // Setting declarations (`session/settings.ts`) pull this module into CLI startup; import the classifier
 // from the dependency-free types module so the `pi-ai` index (and the native
 // addon behind it) stays lazy.
-import { SERVICE_TIER_FAMILIES, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import {
+	realizesPriorityServiceTier,
+	SERVICE_TIER_FAMILIES,
+	serviceTierFamily,
+	shouldSendServiceTier,
+} from "@oh-my-pi/pi-ai/types";
 import type { SubmenuOption } from "./settings-defs";
 
 /** Service tiers that the session displays as Fast or Ultrafast. */
@@ -209,6 +214,20 @@ export function serviceTierForAllFamilies(tier: ServiceTier | undefined): Servic
 export function resolveSubagentServiceTier(setting: string, inherited: ServiceTierByFamily): ServiceTierByFamily {
 	if (setting === "inherit") return inherited;
 	return serviceTierForAllFamilies(serviceTierSettingToTier(setting));
+}
+
+/**
+ * Whether {@link resolveAgentServiceTierOverride} changes what a subagent on `model` sends for
+ * `setting`: the model needs a tier family, and a concrete tier needs that family's knob and the
+ * model's serving path. Model mentions offer only the speeds that pass (`^model:fast`).
+ */
+export function realizesAgentServiceTier(setting: ServiceTierInheritSettingValue, model: Model): boolean {
+	const family = serviceTierFamily(model);
+	if (!family) return false;
+	const tier = serviceTierSettingToTier(setting);
+	if (!tier) return true;
+	if (!isServiceTierForFamily(family, tier)) return false;
+	return tier === "priority" ? realizesPriorityServiceTier(tier, model) : shouldSendServiceTier(tier, model);
 }
 
 /**
