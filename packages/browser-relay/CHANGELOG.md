@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added download tracking from Chrome's own download list, so omp sees downloads started in popups and new tabs, can name the file it waits for, and asks for the "contentSettings" permission to let a site download several files without Chrome's prompt.
+
+### Fixed
+
+- Fixed a tab that opened a PDF or another extension's page staying hidden from omp until its address changed; omp now retries it when the page finishes loading and tells the agent where the tab went.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

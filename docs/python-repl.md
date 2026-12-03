@@ -35,7 +35,7 @@ Current tool input:
 }
 ```
 
-The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. The tool is `concurrency = "exclusive"` for foreground scheduling. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
+The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
 
 ## Kernel lifecycle
 
@@ -117,7 +117,7 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
 - `session` (default)
    - Reuses kernel sessions keyed by namespaced eval session id plus normalized cwd and interpreter.
    - Multiple owners can share the same retained kernel for that key.
-   - Foreground calls through the tool use exclusive scheduling; background cells and kernel-defined tool requests are separate.
+   - Foreground calls through the tool run in batch order; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
 - `per-call`

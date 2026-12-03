@@ -2,9 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `CursorExecHandlers`' MCP concurrency classifier is replaced by `mcpEffect(call)`, which returns the call's `ToolEffect` (`undefined` when it runs nothing)
+
 ### Added
 
+- `ToolEffect` and `effectWaitsFor` exports: which earlier tool calls of a message a call waits for
 - `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
+
+### Changed
+
+- Cursor exec frames are ordered by their effect, like local tool calls: reads run together, shells run together, a read waits for an earlier shell, and file writes wait for and hold back every other call
 
 ### Fixed
 
@@ -20,6 +29,7 @@
 - With an auth broker, a failed OAuth refresh no longer disables an account another session has rotated, even when this client has not received the rotation yet; brokers older than this release still disable it in that case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
 - Workers AI decision models (`workers-ai-systemone`, such as Clef) declared with a base URL that has no `<account>` placeholder, such as a proxy, no longer require `CLOUDFLARE_ACCOUNT_ID`, and accept the bare System One response such proxies return ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
 - Antigravity CLI sessions keep their live agy conversation when omp prunes stale or uneventful tool results, instead of replaying the whole history into a new conversation every turn, where agy could truncate away the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
+- Google Vertex's 30 MB request-size rejection ("The message size (N bytes) exceeds 30.000MB limit"), including when relayed by OpenRouter, now triggers compaction recovery instead of ending the session
 
 ## [19.4.1] - 2026-12-01
 

@@ -104,6 +104,8 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		db.run("CREATE TABLE history(prompt TEXT, cwd TEXT); CREATE TABLE session_recaps(recap TEXT, cwd TEXT)");
 		db.run("INSERT INTO history VALUES (?, ?), (?, ?)", [witness, cwd, witness, `${source}-neighbor`]);
 		db.run("INSERT INTO session_recaps VALUES (?, ?)", [witness, cwd]);
+		db.run("CREATE TABLE composer_prediction_offers (session_path TEXT NOT NULL, session_id TEXT NOT NULL)");
+		db.run("INSERT INTO composer_prediction_offers VALUES (?, ?)", [journal, id]);
 	}
 	{
 		using db = new Database(getTranscriptIndexDbPath(agentDir));
@@ -159,6 +161,12 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		recap: witness,
 		cwd: newCwd,
 	});
+	expect(getRow(getHistoryDbPath(agentDir), "SELECT session_path,session_id FROM composer_prediction_offers")).toEqual(
+		{
+			session_path: relocatedJournal,
+			session_id: id,
+		},
+	);
 	expect(getRow(getTranscriptIndexDbPath(agentDir), "SELECT path,cwd,indexed FROM files")).toEqual({
 		path: relocatedJournal,
 		cwd: newCwd,
