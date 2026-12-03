@@ -1,6 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { realizesAgentServiceTier, type ServiceTierInheritSettingValue } from "../config/service-tier";
+import { type ModelSpeed, parseModelSpeed } from "../config/service-tier";
 import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 
 /** Whitespace-delimited token; groups are leading delimiter and selector. Reset lastIndex before reuse. */
@@ -32,32 +32,6 @@ export function resolveModelMentionToken<T>(
 
 /** Submitted mention; groups are agent pseudonym and display name. */
 export const MODEL_MENTION_TAG_RE = /<model agent="(m\d+)" name="([^"]*)"\/>/g;
-
-const MODEL_SPEEDS = ["fast", "ultrafast", "slow", "std"] as const;
-
-/** A `:<speed>` suffix on a mention (`^opus:fast`): the service tier its subagent runs on. */
-export type ModelSpeed = (typeof MODEL_SPEEDS)[number];
-
-/** Service-tier setting each speed gives the mention's subagent; `std` drops inherited tiers. */
-export const MODEL_SPEED_TIERS: Readonly<Record<ModelSpeed, ServiceTierInheritSettingValue>> = {
-	fast: "priority",
-	ultrafast: "ultrafast",
-	slow: "flex",
-	std: "none",
-};
-
-/** Parse a `:<speed>` segment, accepting unambiguous abbreviations of two or more characters like efforts do. */
-export function parseModelSpeed(value: string): ModelSpeed | undefined {
-	const exact = MODEL_SPEEDS.find(speed => speed === value);
-	if (exact || value.length < 2) return exact;
-	const matches = MODEL_SPEEDS.filter(speed => speed.startsWith(value));
-	return matches.length === 1 ? matches[0] : undefined;
-}
-
-/** Speeds a subagent on `model` realizes, in suffix-completion order. */
-export function supportedModelSpeeds(model: Model): ModelSpeed[] {
-	return MODEL_SPEEDS.filter(speed => realizesAgentServiceTier(MODEL_SPEED_TIERS[speed], model));
-}
 
 /** Effort and speed a mention tags onto its model. */
 export interface ModelMentionModifiers {

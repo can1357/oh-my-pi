@@ -8,7 +8,8 @@
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
-import type { ModelMentionModifier, ModelSpeed } from "../../session/model-mention-syntax";
+import type { ModelSpeed } from "../../config/service-tier";
+import type { ModelMentionModifier } from "../../session/model-mention-syntax";
 import type { AutocompleteItem } from "../autocomplete";
 
 /** Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub items alike. */

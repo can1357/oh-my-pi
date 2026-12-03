@@ -10,6 +10,7 @@
 
 ### Added
 
+- `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
 - Model mentions (`@model` / `^model`) take a speed after the thinking level, in either order: `^opus:fast`, `^gpt-5.5:xhigh:ultrafast`, `^gemini-pro:slow` (flex), or `:std` to run standard even while `/fast` is on; the tagged subagent uses that service tier, and speeds the model cannot use stay plain text
 - Browser `tab.form(selector?)` summarizes a form (or every form plus the controls outside them): fields with resolved labels and current values (passwords masked), radio groups and select options, hidden inputs, form-associated custom elements and submit buttons, without raw HTML
 - Browser `fill`/`type` into a field inside a custom element (a date picker such as `duet-date-picker`) checks that the form's submitted values followed; when they did not, it sets the component's `value` (ISO `yyyy-mm-dd` for a date picker) and, if that does not take either, prints a warning naming the unchanged hidden fields and resolves to it
