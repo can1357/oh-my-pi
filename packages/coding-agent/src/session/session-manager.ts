@@ -104,7 +104,6 @@ import {
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
-	assertSessionIdAvailable,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -115,6 +114,7 @@ import {
 	listSessionsForPicker,
 	movesConversation,
 	type PickerListing,
+	resolveExplicitSessionId,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -3634,13 +3634,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * {@link assertSessionIdAvailable} for a session this manager would start: in `sessionDir`, else its own
+	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
-	assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
-		return assertSessionIdAvailable(
+	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		await resolveExplicitSessionId(
 			sessionId,
-			this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
 			this.#storage,
 		);
 	}
