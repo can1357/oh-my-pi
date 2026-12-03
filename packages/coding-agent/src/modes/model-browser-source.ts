@@ -70,11 +70,8 @@ export function createModelBrowserSource(
 			return sessionFastTiers?.byFamily();
 		},
 		...(sessionFastTiers ? { fastTierFor: sessionFastTiers.realized } : {}),
-		// The layer `F` on a /models role row edits, as role assignments do.
-		getModelRoleFast: role =>
-			cfgModelRoleStorage.get(settings) === "project"
-				? settings.getProjectModelRoleFast(role)
-				: settings.getGlobalModelRoleFast(role),
+		// What a switch to the role applies; `F` on a /models role row steps it.
+		getModelRoleFast: role => settings.getModelRoleFast(role),
 		get disabledProviders() {
 			return cfgDisabledProviders.get(settings);
 		},

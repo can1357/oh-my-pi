@@ -18,7 +18,7 @@ export interface ModelHubSource extends ModelBrowserSource {
 	readonly serviceTiers?: ServiceTierByFamily;
 	/** The fast tier a request to `model` realizes now (the statusline's mark); absent hosts show no fast marks. */
 	fastTierFor?(model: Model): FastServiceTier | undefined;
-	/** `role`'s `modelRoleFast` preference in the `modelRoleStorage` layer; undefined when that layer sets none. */
+	/** `role`'s effective `modelRoleFast` preference, the one a switch to it applies; undefined when no layer sets one. */
 	getModelRoleFast?(role: string): boolean | undefined;
 }
 
@@ -67,7 +67,10 @@ export interface ModelHubCallbacks {
 	 * `model` is the row's model, which may not be the active one; enabling re-arms the tier for it.
 	 */
 	onServiceTierChange?: (model: Model, tier: FastServiceTier | undefined) => void;
-	/** Persist `role`'s `modelRoleFast` preference in `scope`'s layer (`undefined` clears it): `F` on a role row. */
+	/**
+	 * Persist `role`'s `modelRoleFast` preference (`undefined` clears it): `F` on a role row. `scope` is the
+	 * `modelRoleStorage` layer; a project entry that shadows the global one takes the edit instead.
+	 */
 	onRoleFastChange?: (role: string, fast: boolean | undefined, scope: ModelRoleSelectionScope) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */
 	onFallbackChainChange?: (role: string, chain: string[]) => void;

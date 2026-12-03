@@ -398,6 +398,7 @@ export type SettingsMirrorWrite =
 	| { readonly op: "setModelRoleFast"; readonly role: string; readonly fast: boolean | undefined }
 	| { readonly op: "setProjectModelRoleFast"; readonly role: string; readonly fast: boolean }
 	| { readonly op: "clearProjectModelRoleFast"; readonly role: string }
+	| { readonly op: "unsetProjectModelRoleFast"; readonly role: string }
 	| { readonly op: "overrideModelRoleFast"; readonly fast: ReadOnlyDict<boolean | null> }
 	| {
 			readonly op: "overrideModelRolesWhole";
@@ -2487,10 +2488,15 @@ export class Settings {
 		this.#fireIfChanged(cfgModelRoleFast, prev);
 	}
 
+	/** Whether `layer` owns `role`'s fast-mode preference (a value, a `null` tombstone or an unset marker). */
+	#modelRoleFastLayerOwns(layer: RawSettings, role: string): boolean {
+		const fast = getByPath(layer, ["modelRoleFast"]);
+		return isRecord(fast) && Object.hasOwn(fast, role);
+	}
+
 	/** Whether the runtime layer owns `role`'s fast-mode preference (a value or a `null` tombstone). */
 	#runtimeOwnsModelRoleFast(role: string): boolean {
-		const runtime = getByPath(this.#overrides, ["modelRoleFast"]);
-		return isRecord(runtime) && Object.hasOwn(runtime, role);
+		return this.#modelRoleFastLayerOwns(this.#overrides, role);
 	}
 
 	/** Rewrites `role`'s runtime fast-mode override when the runtime layer owns it; `undefined` drops it. */
@@ -2564,6 +2570,18 @@ export class Settings {
 	}
 
 	/**
+	 * Mask `role`'s global fast-mode preference from the current project's layer with a
+	 * {@link MODEL_ROLE_FAST_UNSET} entry: the role reads unset here, where
+	 * {@link clearProjectModelRoleFast} falls back to global.
+	 */
+	unsetProjectModelRoleFast(role: string): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "unsetProjectModelRoleFast", role });
+		this.#setProjectModelRoleFastValue(role, MODEL_ROLE_FAST_UNSET);
+		this.#captureRuntimeModelRoleFastOverride(role);
+		this.#updateRuntimeModelRoleFastOverride(role, undefined);
+	}
+
+	/**
 	 * Override fast-mode preferences on the runtime layer (not persisted). `null` is an explicit
 	 * tombstone: it masks the persisted preference, so {@link getModelRoleFast} reads unset.
 	 */
@@ -2590,11 +2608,8 @@ export class Settings {
 			const value = Object.hasOwn(fast, role) ? fast[role] : undefined;
 			if (project) {
 				if (value !== undefined) this.setProjectModelRoleFast(role, value);
-				else if (this.getGlobalModelRoleFast(role) !== undefined) {
-					this.#setProjectModelRoleFastValue(role, MODEL_ROLE_FAST_UNSET);
-					this.#captureRuntimeModelRoleFastOverride(role);
-					this.#updateRuntimeModelRoleFastOverride(role, undefined);
-				} else if (this.getProjectModelRoleFast(role) !== undefined || this.#runtimeOwnsModelRoleFast(role)) {
+				else if (this.getGlobalModelRoleFast(role) !== undefined) this.unsetProjectModelRoleFast(role);
+				else if (this.getProjectModelRoleFast(role) !== undefined || this.#runtimeOwnsModelRoleFast(role)) {
 					this.clearProjectModelRoleFast(role);
 				}
 			} else if (
@@ -2639,6 +2654,19 @@ export class Settings {
 	/** `role`'s fast-mode preference from only the current project layer (an {@link overlay}'s own, else its parent's). */
 	getProjectModelRoleFast(role: string): boolean | undefined {
 		return this.#layerModelRoleFast(this.#project, role) ?? this.#parent?.getProjectModelRoleFast(role);
+	}
+
+	/**
+	 * Layer that decides `role`'s fast-mode preference, by key presence in merge order (runtime →
+	 * config overlay → project → global → overlay parent), as {@link getModelRoleProvenance} does for
+	 * roles. A cleared (`null`) project entry falls through to global; an `unset` one owns the role.
+	 */
+	getModelRoleFastProvenance(role: string): SettingProvenance {
+		if (this.#runtimeOwnsModelRoleFast(role)) return "runtime";
+		if (this.#modelRoleFastLayerOwns(this.#configOverlay, role)) return "overlay";
+		if (this.#modelRoleFastLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
+		if (this.#modelRoleFastLayerOwns(this.#global, role)) return "global";
+		return this.#parent?.getModelRoleFastProvenance(role) ?? "default";
 	}
 
 	/** Every effective fast-mode preference; a runtime `null` tombstone hides its role. */

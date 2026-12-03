@@ -1293,4 +1293,62 @@ describe("ModelHub fast mode", () => {
 		expect(rowWith(hub, "SMOL")).not.toContain("role ");
 		expect(settings.getModelRolesFast()).toEqual({});
 	});
+
+	test.each([
+		["global", {}],
+		["project", { modelRoleStorage: "project" }],
+	] as const)("%s storage: a role row shows and F steps the preference role switches apply", async (_, storage) => {
+		await using ui = await nativeShell();
+		const settings = Settings.isolated({ modelRoles: { default: "openai/gpt-5.5" }, ...storage });
+		// The project layer shadows the global preference: switches to `default` apply `false`.
+		settings.setModelRoleFast("default", true);
+		settings.setProjectModelRoleFast("default", false);
+		const applyRoleFastMode = vi.fn();
+		const showWarning = vi.fn();
+		const ctx = {
+			shell: ui.shell,
+			session: {
+				model: GPT_55,
+				modelRegistry: makeRegistry(() => [GPT_55]),
+				scopedModels: [{ model: GPT_55 }],
+				serviceTierByFamily: {},
+				effectiveServiceTier: () => undefined,
+				realizedFastTier: () => undefined,
+				applyRoleFastMode,
+				refreshScopedModels: async () => {},
+			},
+			sessionManager: { getLastModelChangeRole: () => "default" },
+			settings,
+			statusLine: { refresh: () => {} },
+			showStatus: () => {},
+			showWarning,
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+		} as unknown as InteractiveModeContext;
+		new SelectorController(ctx).showModelSelector();
+		const picker = ui.node("picker");
+		const shown = (): TspPickerProps => ui.node("picker").p;
+		const roles = shown().scopes!.find(scope => scope.id === "roles")!;
+		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: roles.id });
+		ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "role:default" });
+		const badges = () =>
+			(shown().items!.find(item => item.id === "role:default")!.badges ?? []).map(badge => badge.text);
+		const fastAction = () => shown().actions!.find(action => action.id === "roles:fast")!.label;
+		expect(badges()).toContain("role standard");
+		expect(fastAction()).toBe("Clear fast");
+		// Each step lands on the preference a switch to the role applies, and re-applies it to the session.
+		for (const [label, applied, badge] of [
+			["Run fast", undefined, undefined],
+			["Run standard", true, "role fast"],
+			["Clear fast", false, "role standard"],
+		] as const) {
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "roles:fast" });
+			expect(settings.getModelRoleFast("default")).toBe(applied);
+			expect(fastAction()).toBe(label);
+			expect(badges().filter(text => text.startsWith("role "))).toEqual(badge ? [badge] : []);
+		}
+		expect(applyRoleFastMode).toHaveBeenCalledTimes(3);
+		expect(showWarning).not.toHaveBeenCalled();
+	});
 });

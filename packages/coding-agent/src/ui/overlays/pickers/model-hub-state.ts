@@ -583,7 +583,7 @@ export class ModelHubState {
 		return model && this.takesTierToggle() ? nextFastServiceTier(model, this.source.serviceTiers) : undefined;
 	}
 
-	/** `role`'s `modelRoleFast` preference in the `modelRoleStorage` layer (what `F` edits). */
+	/** `role`'s effective `modelRoleFast` preference: what a switch to it applies, and what `F` steps. */
 	roleFast(role: string): boolean | undefined {
 		return this.source.getModelRoleFast?.(role);
 	}
@@ -620,7 +620,7 @@ export class ModelHubState {
 		if (model && step) this.callbacks.onServiceTierChange?.(model, step.tier);
 	}
 
-	/** `F` on a role row: its `modelRoleFast` preference in the storage layer, none → fast → standard → none. */
+	/** `F` on a role row: step its effective `modelRoleFast` preference, none → fast → standard → none. */
 	#cycleRoleFast(role: string): void {
 		if (!this.canSetRoleFast(role)) return;
 		const fast = this.roleFast(role);

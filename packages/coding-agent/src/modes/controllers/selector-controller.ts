@@ -1236,22 +1236,37 @@ export class SelectorController {
 			},
 			onRoleFastChange: (role, fast, scope) => {
 				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
-				const targetScope = configuredStorage === "project" ? scope : "global";
+				// The row steps the effective preference: a project entry shadowing the global one takes the edit.
+				const targetScope =
+					(configuredStorage === "project" && scope === "project") ||
+					this.ctx.settings.getModelRoleFastProvenance(role) === "project"
+						? "project"
+						: "global";
 				try {
-					if (targetScope === "project") {
-						if (fast === undefined) this.ctx.settings.clearProjectModelRoleFast(role);
-						else this.ctx.settings.setProjectModelRoleFast(role, fast);
-					} else this.ctx.settings.setModelRoleFast(role, fast);
+					if (targetScope === "global") this.ctx.settings.setModelRoleFast(role, fast);
+					else if (fast !== undefined) this.ctx.settings.setProjectModelRoleFast(role, fast);
+					// A cleared project entry falls back to the global preference: mask it so the role reads unset.
+					else if (this.ctx.settings.getGlobalModelRoleFast(role) !== undefined)
+						this.ctx.settings.unsetProjectModelRoleFast(role);
+					else this.ctx.settings.clearProjectModelRoleFast(role);
 					// The active role's switch already happened: its new preference takes effect now.
 					if ((this.ctx.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default") === role) {
 						this.ctx.session.applyRoleFastMode(role);
 						this.ctx.statusLine.refresh();
 					}
-					const roleInfo = getRoleInfo(role, settings);
+					const roleInfo = getRoleInfo(role, this.ctx.settings);
 					const scopeLabel =
-						configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
-					const state = fast === undefined ? "unset" : fast ? "on" : "off";
-					this.ctx.showStatus(`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} fast mode: ${state}`);
+						targetScope === "project" ? "Project " : configuredStorage === "project" ? "Global " : "";
+					const message = `${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} fast mode: ${fast === undefined ? "unset" : fast ? "on" : "off"}`;
+					// A `--config` or session override above the edited layer keeps deciding role switches.
+					const applied = this.ctx.settings.getModelRoleFast(role);
+					if (applied === fast) this.ctx.showStatus(message);
+					else {
+						const owner = this.ctx.settings.getModelRoleFastProvenance(role);
+						this.ctx.showWarning(
+							`${message}; ${owner === "overlay" ? "--config" : `${owner} settings`} keep it ${applied === undefined ? "unset" : applied ? "on" : "off"}`,
+						);
+					}
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				}
