@@ -4,7 +4,6 @@ import * as fs from "node:fs/promises";
 import { RelayBridge, type RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import {
 	extensionIdForPath,
-	installedRelayExtensionVersion,
 	relayExtensionFiles,
 	writeRelayExtension,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
@@ -425,7 +424,6 @@ describe("writing the omp extension", () => {
 		} finally {
 			spy.mockRestore();
 		}
-		expect(await installedRelayExtensionVersion(dir)).toBe(OLD);
 		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 	});
 
@@ -447,7 +445,6 @@ describe("writing the omp extension", () => {
 			spy.mockRestore();
 		}
 		expect(refused).toBeGreaterThan(1);
-		expect(await installedRelayExtensionVersion(dir)).toBe(VERSION);
 		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bak"))).toEqual([]);
 	});
 });

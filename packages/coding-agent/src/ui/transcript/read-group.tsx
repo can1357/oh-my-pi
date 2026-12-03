@@ -3,12 +3,14 @@
  * A run of consecutive `read` calls shown as one transcript block.
  *
  * One file reads `Read src/a.ts:1-20`; several read `Read (N)` (natively
- * `Read N files`) over one row per file. Reads of one file in one request
+ * `Read a.ts, b.rs`) over one row per file. Reads of one file in one request
  * share a row with their selectors merged (`src/a.ts:1-20,40-50`); a row's
  * status is its worst read's (error over warning over pending). A request's
  * usage hangs under the last row its reads land on. With content previews on,
  * each read with content shows it (numbered code or rendered Markdown,
- * clamped while folded) instead of a row.
+ * clamped while folded) instead of a row. A read that returned a picture
+ * previews it on hover from its row (one file: its head), as the read gallery
+ * does, so it still previews when the gallery folded away with the work.
  *
  * Extension presenters may draw a read as a compact row of its own or hide
  * it, and `display.toolActivity: concise` draws each read as its concise
@@ -21,13 +23,14 @@ import * as path from "node:path";
 import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspCardStatus, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
-import { fileHref } from "../tools/file-common";
+import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
+import { readPeek } from "./messages/read-gallery";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./tool-block";
 
@@ -804,13 +807,22 @@ function FileRow(props: { readonly row: SummaryRow }): JSXNode {
 				? [{ s: "muted", t: `corrected from ${shortenPath(corrected)}` }]
 				: undefined;
 	return (
-		<row key={row.targetPath} role="omp.tool.file" tone={tone}>
+		<row key={row.targetPath} role="omp.tool.file" tone={tone} hovercard={rowPeek(row)}>
 			<icon name={status === "error" ? "x-circle" : filePath.endsWith("/") ? "folder" : "file"} tone={tone} />
 			<text spans={spans} lines={1} truncate="middle" shrink={1} title={error ?? filePath} />
 			{conflicts ? <badge text={`${conflicts} conflict${conflicts === 1 ? "" : "s"}`} /> : undefined}
 			{detail ? <text spans={detail} lines={1} truncate="end" shrink={1} /> : undefined}
 		</row>
 	);
+}
+
+/** The peek of the first picture a row's reads returned ({@link readPeek}): it shows on hover, as in the gallery. */
+function rowPeek(row: SummaryRow): TspPropNode | undefined {
+	for (const { entry } of row.targets) {
+		const card = entry.result && !entry.result.isError ? readPeek(entry.result) : undefined;
+		if (card) return card;
+	}
+	return undefined;
 }
 
 function UsageText(props: { readonly usage: ReadUsageRow; readonly nodeKey: string }): JSXNode {
@@ -870,7 +882,7 @@ interface GroupNodeProps {
 
 /**
  * The reads as one inline `tool`: one file heads `Read path:13-36` (a
- * failure's message after it); several `Read N files` over a row per file
+ * failure's message after it); several `Read a.ts, b.rs` over a row per file
  * and a section per previewed read.
  */
 function GroupNode(props: GroupNodeProps): JSXNode {
@@ -886,6 +898,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 		href?: string;
 		meta?: TspText[];
 		badges?: { text: string; tone: TspTone }[];
+		peek?: TspPropNode;
 	};
 	if (rows.length <= 1) {
 		const row = rows[0];
@@ -896,10 +909,12 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			const corrected = rowCorrectedFrom(row);
 			const conflicts = rowConflicts(row);
 			const href = fileHref(rowLink(row)) ?? urlHref(split.path);
+			const peek = rowPeek(row);
 			head = {
 				target: filePath ? `${filePath}${split.sel ? `:${split.sel}` : ""}` : "…",
 				targetKind: "path",
 				...(href ? { href } : {}),
+				...(peek ? { peek } : {}),
 				...(corrected ? { meta: [`corrected from ${shortenPath(corrected)}`] } : {}),
 				...(conflicts
 					? {
@@ -931,7 +946,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			body.push(<UsageText usage={usage} nodeKey={`u${i}`} />);
 		});
 	} else {
-		head = { target: `${rows.length} files`, targetKind: "text" };
+		head = { target: fileNames(rows.map(row => shortenPath(rowSplit(row).path))), targetKind: "text" };
 		const listed = group.rows(entries.filter(entry => !previews.includes(entry)));
 		const usage = group.usageFor(listed);
 		listed.forEach((row, index) => {
@@ -975,6 +990,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				target={compact.label ?? head.target}
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
+				hovercard={compact.label !== undefined ? undefined : head.peek}
 				meta={head.meta}
 				badges={head.badges}
 				preview={compactRows.length > 0 ? { lines: compactRows.length } : "none"}
@@ -1002,6 +1018,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			target={head.target}
 			targetKind={head.targetKind}
 			href={head.href}
+			hovercard={head.peek}
 			meta={head.meta}
 			badges={head.badges}
 			tone={status === "error" ? "error" : undefined}
