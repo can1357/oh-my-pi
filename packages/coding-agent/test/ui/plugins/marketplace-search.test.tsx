@@ -89,4 +89,35 @@ describe("/marketplace plugin picker search", () => {
 		expect(frame).toContain("No matching plugins");
 		expect(frame).not.toContain("No items");
 	});
+
+	test("a Backspace that widens the match keeps the highlight on the plugin already selected", () => {
+		const env = corpusEnvironment("dark");
+		const root = createRoot(
+			() =>
+				(
+					<PluginSelector
+						marketplaceCount={1}
+						plugins={plugins}
+						installedIds={new Set()}
+						callbacks={{ onSelect: () => {}, onCancel: () => {} }}
+					/>
+				) as UiNode,
+		);
+		const picker = findKind(root, "picker");
+		if (!picker) throw new Error("the plugin selector mounts no picker");
+		const paint = (): string => paintNode(env, root, 80, 40).rows.map(stripEscapes).join("\n");
+		const press = (text: string): void => {
+			const key = decodeKey(text, KEY_CONTEXT);
+			if (!key) throw new Error(`undecodable key ${JSON.stringify(text)}`);
+			bubbleKey(pathTo([root], picker), key);
+		};
+
+		for (const ch of "plugin-27") press(ch);
+		expect(paint()).toContain("❯ plugin-27");
+		press("\x7f");
+		const widened = paint();
+		expect(widened).toContain("plugin-20");
+		expect(widened).toContain("❯ plugin-27");
+		expect(widened).not.toContain("❯ plugin-20");
+	});
 });
