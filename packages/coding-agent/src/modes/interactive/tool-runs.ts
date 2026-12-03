@@ -51,9 +51,14 @@ export function sameRuns(
 	b: ReadonlyMap<RunMember | UsageMark, ToolRun>,
 ): boolean {
 	if (a.size !== b.size) return false;
+	// Every member of a run maps to the same array: compare each run once.
+	const compared = new Set<ToolRun>();
 	for (const [key, run] of a) {
 		const other = b.get(key);
-		if (!other || !sameRunItem(run, other)) return false;
+		if (!other) return false;
+		if (compared.has(run)) continue;
+		if (!sameRunItem(run, other)) return false;
+		compared.add(run);
 	}
 	return true;
 }
@@ -84,19 +89,19 @@ function runStatus(statuses: readonly TspCardStatus[]): TspCardStatus {
 	return statuses.includes("cancelled") ? "cancelled" : "done";
 }
 
-const COUNTED: Readonly<Record<string, readonly [verb: string, noun: string]>> = {
-	bash: ["Ran", "command"],
-	read: ["Read", "file"],
-	grep: ["Searched", "pattern"],
-	edit: ["Edited", "file"],
-	write: ["Wrote", "file"],
-};
+const COUNTED: ReadonlyMap<string, readonly [verb: string, noun: string]> = new Map([
+	["bash", ["Ran", "command"]],
+	["read", ["Read", "file"]],
+	["grep", ["Searched", "pattern"]],
+	["edit", ["Edited", "file"]],
+	["write", ["Wrote", "file"]],
+]);
 
 const counted = (count: number, noun: string): string => `${count} ${noun}${count === 1 ? "" : "s"}`;
 
 function headingOf(calls: readonly RunMember[], oneTool: boolean): string {
 	if (!oneTool) return counted(calls.length, "tool call");
-	const words = COUNTED[calls[0]!.tool];
+	const words = COUNTED.get(calls[0]!.tool);
 	return words ? `${words[0]} ${counted(calls.length, words[1])}` : counted(calls.length, `${title(calls[0]!)} call`);
 }
 
@@ -105,18 +110,24 @@ const TARGET_WIDTH = 24;
 /** Targets a one-tool run names. */
 const NAMED_TARGETS = 2;
 
-const TARGET_ARG: Readonly<Record<string, string>> = { bash: "command", grep: "pattern" };
+const TARGET_ARG: ReadonlyMap<string, string> = new Map([
+	["bash", "command"],
+	["grep", "pattern"],
+]);
 
 function target(member: RunMember): string {
 	const args = member.args();
-	const own = isRecord(args) ? args[TARGET_ARG[member.tool] ?? "path"] : undefined;
+	const own = isRecord(args) ? args[TARGET_ARG.get(member.tool) ?? "path"] : undefined;
 	const text = typeof own === "string" && own.trim() ? own : toolCallSummary(member.tool, args).summary;
 	const line = sanitizeDisplaySingleLine(text.trim().split("\n", 1)[0] ?? "");
-	return member.tool in TARGET_ARG ? line : shortenPath(line);
+	return TARGET_ARG.has(member.tool) ? line : shortenPath(line);
 }
 
+/** A call's name in the row; an extension or MCP tool's label loses its control sequences. */
 function title(member: RunMember): string {
-	return member.label === member.tool ? member.tool.charAt(0).toUpperCase() + member.tool.slice(1) : member.label;
+	const name =
+		member.label === member.tool ? member.tool.charAt(0).toUpperCase() + member.tool.slice(1) : member.label;
+	return sanitizeDisplaySingleLine(name);
 }
 
 function tally(members: readonly RunMember[]): string {

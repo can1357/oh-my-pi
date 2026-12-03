@@ -381,4 +381,64 @@ describe("grouped tool activity", () => {
 		ui.send({ ev: "toggle", sf: ui.sf, id: row.id, collapsed: false });
 		expect(shown().map(node => node.p.target)).toEqual(["one", "two"]);
 	});
+
+	it("keeps a lone call opened in Tern open when a second call joins", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		await turn(controller, [bash("a", "one")]);
+		await using ui = await nativeShell(ctx.shell);
+		const lone = shownTools(ui)[0]!;
+		ui.send({ ev: "toggle", sf: ui.sf, id: lone.id, collapsed: false });
+		await turn(controller, [bash("b", "two")], 2);
+		const tools = shownTools(ui);
+		expect(tools).toHaveLength(2);
+		expect(tools[0]!.p.collapsed).not.toBe(true);
+		expect(JSON.stringify(tools.map(node => node.p.target))).not.toContain("Ran 2 commands");
+	});
+
+	it("folds a run opened in Tern again after a mode switch", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		await turn(controller, [bash("a", "one"), bash("b", "two")]);
+		await using ui = await nativeShell(ctx.shell);
+		ui.send({ ev: "toggle", sf: ui.sf, id: shownTools(ui)[0]!.id, collapsed: false });
+		expect(shownTools(ui)).toHaveLength(2);
+		contextDisplay(ctx).toolActivity.set("concise");
+		contextDisplay(ctx).toolActivity.set("grouped");
+		expect(shownTools(ui)).toHaveLength(1);
+	});
+
+	it("heads a run of a tool named like an Object method by its own name", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		const call = (id: string): ToolCall => ({ type: "toolCall", id, name: "constructor", arguments: {} });
+		await turn(controller, [call("a"), call("b")]);
+		const drawn = rows(ctx);
+		expect(drawn).toHaveLength(1);
+		expect(drawn[0]).toContain("2 Constructor calls");
+		expect(drawn[0]).not.toContain("undefined");
+	});
+
+	it("strips control characters from a tool's name in the tally", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		const call = (id: string, name: string): ToolCall => ({ type: "toolCall", id, name, arguments: {} });
+		await turn(controller, [call("a", "evil\x1b]0;title\x07tool"), bash("b", "two")]);
+		const drawn = rows(ctx);
+		expect(drawn).toHaveLength(1);
+		expect(drawn[0]).toContain("2 tool calls");
+		expect(drawn[0]).not.toContain("\x07");
+	});
 });
+
+/** The tool rows Tern shows, in order. */
+function shownTools(ui: Awaited<ReturnType<typeof nativeShell>>): NativeNode[] {
+	const tools: NativeNode[] = [];
+	const walk = (id: string): void => {
+		const found = ui.get(id);
+		if (found.k === "tool" && found.p.hidden !== true) tools.push(found);
+		found.c.forEach(walk);
+	};
+	ui.surface().main.forEach(found => walk(found.id));
+	return tools;
+}

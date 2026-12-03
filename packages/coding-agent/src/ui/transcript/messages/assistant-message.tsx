@@ -575,8 +575,9 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
+	// A text renderer can turn a reply into nothing: such a part draws no row.
 	const drawn = (): boolean =>
-		parts().size > 0 ||
+		[...parts().values()].some(part => part.kind !== "text" || part.source !== "" || part.native.trim() !== "") ||
 		[model.servedModelMismatch, model.cacheInvalidation, model.turnUsage, model.rewound].some(
 			marker => marker !== undefined && Boolean(read<unknown>(marker)),
 		);
