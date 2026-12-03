@@ -2082,6 +2082,27 @@ describe("ACP agent", () => {
 		return { blocked: blocked.promise, release: () => release.resolve() };
 	}
 
+	it("skips async-delivery drain passes when cancelled during the agent end idle wait", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const idle = blockIdle(session);
+		let drainCalls = 0;
+		session.asyncJobDrain = async () => {
+			drainCalls++;
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "cancel during idle");
+		await idle.blocked;
+		try {
+			await harness.agent.cancel({ sessionId });
+			expect(await settlesThisTick(prompt)).toBe(false);
+			idle.release();
+			expect((await prompt).stopReason).toBe("cancelled");
+			expect(drainCalls).toBe(0);
+		} finally {
+			idle.release();
+		}
+	});
+
 	it("waits for AgentSession idle cleanup after agent_end and serializes prompts queued meanwhile", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const idle = blockIdle(session);

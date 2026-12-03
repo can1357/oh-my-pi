@@ -203,6 +203,7 @@ type PromptTurnState = {
 	cancelRequested: boolean;
 	settled: boolean;
 	settlementClaimed: boolean;
+	settlementHandler: Promise<void> | undefined;
 	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
 	deliveryExpired: boolean;
 	promptEventHandlers: Set<Promise<void>>;
@@ -1308,6 +1309,7 @@ export class AcpAgent implements Agent {
 					cancelRequested: false,
 					settled: false,
 					settlementClaimed: false,
+					settlementHandler: undefined,
 					latestTerminalOutcome: undefined,
 					deliveryExpired: false,
 					promptEventHandlers: new Set(),
@@ -1350,7 +1352,10 @@ export class AcpAgent implements Agent {
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
-					if (record.promptTurn !== owningTurn || owningTurn.cancelRequested || owningTurn.settled) return;
+					if (!this.#ownsSettlement(record, owningTurn)) {
+						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
+						return;
+					}
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1407,13 +1412,22 @@ export class AcpAgent implements Agent {
 		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
 		const owner = event.type === "agent_end" && !turn.settlementClaimed;
 		if (owner) turn.settlementClaimed = true;
-		const self: { promise?: Promise<void> } = {};
-		const handling = this.#handlePromptEvent(record, turn, event, owner, self).catch((error: unknown) => {
+		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
-		self.promise = handling;
+		if (owner) turn.settlementHandler = handling;
 		turn.promptEventHandlers.add(handling);
 		void handling.finally(() => turn.promptEventHandlers.delete(handling));
+	}
+
+	/** Whether a turn can still send a subsequent ACP update. */
+	#canDeliver(record: ManagedSessionRecord, turn: PromptTurnState): boolean {
+		return record.promptTurn === turn && !turn.deliveryExpired;
+	}
+
+	/** Whether this active turn can settle normally rather than through cancellation. */
+	#ownsSettlement(record: ManagedSessionRecord, turn: PromptTurnState | undefined): turn is PromptTurnState {
+		return turn !== undefined && record.promptTurn === turn && !turn.cancelRequested && !turn.settled;
 	}
 
 	async #waitForPromptEventHandlers(turn: PromptTurnState | undefined, exclude?: Promise<void>): Promise<void> {
@@ -1526,12 +1540,12 @@ export class AcpAgent implements Agent {
 				if (!residualAgentInvoked) {
 					await this.#waitForExtensionUserMessages(record, residualBaseline);
 					await this.#waitForPromptEventHandlers(promptTurn);
-					if (record.promptTurn !== promptTurn || !promptTurn || promptTurn.cancelRequested) return;
+					if (!this.#ownsSettlement(record, promptTurn)) return;
 					this.#finishPrompt(record, { stopReason: "end_turn" });
 				}
 				return;
 			}
-			if (record.promptTurn !== promptTurn || !promptTurn || promptTurn.cancelRequested) return;
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(
@@ -1553,7 +1567,7 @@ export class AcpAgent implements Agent {
 		if (!agentInvoked) {
 			await this.#waitForExtensionUserMessages(record, extensionPromptBaseline);
 			await this.#waitForPromptEventHandlers(promptTurn);
-			if (record.promptTurn !== promptTurn || !promptTurn || promptTurn.cancelRequested) return;
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, { stopReason: "end_turn" });
 		}
 	}
@@ -2181,7 +2195,6 @@ export class AcpAgent implements Agent {
 		promptTurn: PromptTurnState,
 		event: AgentSessionEvent,
 		settlementOwner: boolean,
-		self: { promise?: Promise<void> },
 	): Promise<void> {
 		if (record.promptTurn !== promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
@@ -2212,7 +2225,7 @@ export class AcpAgent implements Agent {
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
-			if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+			if (!this.#canDeliver(record, promptTurn)) return;
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
@@ -2226,7 +2239,7 @@ export class AcpAgent implements Agent {
 			}
 			await delivery;
 		}
-		if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+		if (!this.#canDeliver(record, promptTurn)) return;
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
 		}
@@ -2234,14 +2247,14 @@ export class AcpAgent implements Agent {
 
 		if (event.type === "agent_end") {
 			await this.#flushMissedFinalAssistantText(record, event);
-			if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+			if (!this.#canDeliver(record, promptTurn)) return;
 			await this.#flushUnreportedTurnError(record, promptTurn, event);
-			if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+			if (!this.#canDeliver(record, promptTurn)) return;
 			await this.#emitEndOfTurnUpdates(record, promptTurn);
 			if (!settlementOwner) return;
 			await this.#waitForAcpPromptIdle(record, promptTurn);
 			if (promptTurn.cancelRequested) return;
-			await this.#waitForPromptEventHandlers(promptTurn, self.promise);
+			await this.#waitForPromptEventHandlers(promptTurn, promptTurn.settlementHandler);
 			if (promptTurn.cancelRequested) return;
 			// Cancellation may have settled this prompt while the owner was waiting.
 			// Never reset or settle a subsequent prompt's state.
@@ -2325,7 +2338,7 @@ export class AcpAgent implements Agent {
 		if (streamedDelivery && (await streamedDelivery)) {
 			return;
 		}
-		if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+		if (!this.#canDeliver(record, promptTurn)) return;
 		const lastAssistant = [...event.messages]
 			.reverse()
 			.find((message): message is AssistantMessage => message.role === "assistant");
@@ -2348,8 +2361,9 @@ export class AcpAgent implements Agent {
 
 	async #waitForAcpPromptIdle(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		for (let pass = 0; pass < ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES; pass++) {
+			if (promptTurn.settled || promptTurn.cancelRequested) return;
 			await record.session.waitForIdle();
-			if (promptTurn.settled) return;
+			if (promptTurn.settled || promptTurn.cancelRequested) return;
 			const delivered = await record.session.drainAsyncJobDeliveriesForAcp({
 				timeoutMs: ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS,
 			});
@@ -2358,7 +2372,7 @@ export class AcpAgent implements Agent {
 			}
 		}
 
-		await record.session.waitForIdle();
+		if (!promptTurn.settled && !promptTurn.cancelRequested) await record.session.waitForIdle();
 	}
 
 	#prepareLiveAssistantMessage(record: ManagedSessionRecord, event: AgentSessionEvent): void {
@@ -2957,7 +2971,7 @@ export class AcpAgent implements Agent {
 		const contextUsage = record.session.getContextUsage();
 		if (contextUsage) {
 			const cost = await this.#sessionTreeCost(record);
-			if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+			if (!this.#canDeliver(record, promptTurn)) return;
 			await this.#connection.sessionUpdate({
 				sessionId,
 				update: {
@@ -2969,7 +2983,7 @@ export class AcpAgent implements Agent {
 			});
 		}
 
-		if (promptTurn.deliveryExpired || record.promptTurn !== promptTurn) return;
+		if (!this.#canDeliver(record, promptTurn)) return;
 		await this.#connection.sessionUpdate({
 			sessionId,
 			update: {
