@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ExtensionApprovalAnswer } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ApprovalBroker, type ApprovalRequestSubject } from "@oh-my-pi/pi-coding-agent/tools/approval";
 
 const prompt = { full: "Allow tool: probe", compact: "Allow tool: probe", session: "Approve probe for this session" };
+const buildPrompt = async () => prompt;
 const subject = (approvalId: string): ApprovalRequestSubject => ({
 	sessionId: "session",
 	approvalId,
@@ -11,6 +13,11 @@ const subject = (approvalId: string): ApprovalRequestSubject => ({
 	approvalMode: "always-ask",
 	safetyChecks: false,
 });
+/** A broker reporting to no handlers and a throwaway journal. */
+const newBroker = () => {
+	const journal = SessionManager.inMemory();
+	return new ApprovalBroker({ hasHandlers: () => false, emit: async () => {}, records: () => journal });
+};
 
 /** A dialog the test answers, recording the signal it was opened with. */
 function dialog() {
@@ -29,9 +36,9 @@ function dialog() {
 
 describe("ApprovalBroker", () => {
 	it("settles once on the dialog's answer: a later extension answer is refused, not accepted and dropped", async () => {
-		const broker = new ApprovalBroker();
+		const broker = newBroker();
 		const { ui, opened, answer } = dialog();
-		const outcome = broker.request(ui, prompt, { subject: subject("a"), answerable: true });
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("a"), answerable: true });
 		await opened;
 		answer.resolve("deny");
 		expect(await outcome).toEqual({ answer: "deny", by: "local" });
@@ -41,9 +48,9 @@ describe("ApprovalBroker", () => {
 	});
 
 	it("an extension answer racing the dialog's is applied exactly when it was accepted", async () => {
-		const broker = new ApprovalBroker();
+		const broker = newBroker();
 		const { ui, opened, answer } = dialog();
-		const outcome = broker.request(ui, prompt, { subject: subject("b"), answerable: true });
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("b"), answerable: true });
 		const dialogSignal = await opened;
 		answer.resolve("deny");
 		const accepted = broker.resolve("b", "session");
@@ -54,10 +61,14 @@ describe("ApprovalBroker", () => {
 	});
 
 	it("aborting rejects the request, closes the dialog and turns a late answer away", async () => {
-		const broker = new ApprovalBroker();
+		const broker = newBroker();
 		const { ui, opened } = dialog();
 		const turn = new AbortController();
-		const outcome = broker.request(ui, prompt, { subject: subject("c"), answerable: true, signal: turn.signal });
+		const outcome = broker.request(ui, buildPrompt, {
+			subject: subject("c"),
+			answerable: true,
+			signal: turn.signal,
+		});
 		const dialogSignal = await opened;
 		expect(broker.list().map(open => open.approvalId)).toEqual(["c"]);
 		turn.abort();

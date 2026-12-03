@@ -179,36 +179,37 @@ async function approvePreludeInvocation(
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
 	if (resolved.policy !== "prompt") return;
 
-	const ui = context.context?.ui;
-	if (!ui || context.context?.hasUI === false) {
-		throw new Error(
-			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
-				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
-		);
-	}
-	// Through the session's broker an extension may answer it too, as `ctx.getPendingToolApprovals()` lists it.
+	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
+	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
+	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
 	const answer = await untilAborted(context.signal, () =>
 		requestApproval(ui, subject, parameters, {
 			reason: resolved.reason,
 			signal: context.signal,
-			...(broker && {
-				broker: {
-					broker,
-					subject: {
-						sessionId: context.session.getSessionId?.() ?? "",
-						approvalId: crypto.randomUUID(),
-						toolCallId: context.toolCallId,
-						toolName: definition.name,
-						...(resolved.reason ? { reason: resolved.reason } : {}),
-						approvalMode: mode,
-						safetyChecks: false,
-					},
-					answerable: extensionAnswerable(resolved, { hasUI: true, safetyChecks: false }),
-				},
-			}),
+			broker: broker
+				? {
+						broker,
+						subject: {
+							sessionId: context.session.getSessionId?.() ?? "",
+							approvalId: crypto.randomUUID(),
+							toolCallId: context.toolCallId,
+							toolName: definition.name,
+							...(resolved.reason ? { reason: resolved.reason } : {}),
+							approvalMode: mode,
+							safetyChecks: false,
+						},
+						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
+					}
+				: null,
 		}),
 	);
+	if (!ui) {
+		throw new Error(
+			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
+				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
+		);
+	}
 	if (answer === "deny") throw new Error(`Eval prelude call denied by user: ${definition.name}`);
 }
 
