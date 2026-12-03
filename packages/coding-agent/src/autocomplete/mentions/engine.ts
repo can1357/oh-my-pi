@@ -288,7 +288,9 @@ export class UnifiedMentionEngine {
 		if (item.modelEffort && effortOverride !== undefined) {
 			const { selector, speed } = item.modelEffort;
 			const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
-			insertText = modelMentionToken(withMentionModifiers(selector, { effort, speed }));
+			const tagged = withMentionModifiers(selector, { effort, speed });
+			// A slash command's model argument (`/model opus`) takes the bare selector, a mention its `^` token.
+			insertText = insertText.startsWith("^") ? modelMentionToken(tagged) : tagged;
 		}
 		const suffix = item.appendSpace === false || item.isDirectory || item.isNamespaceShortcut ? "" : " ";
 		const replacement = `${insertText}${suffix}`;

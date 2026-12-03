@@ -119,6 +119,7 @@
 
 ### Changed
 
+- `/model` and `/switch` complete their model argument with the same picker as `@m:` (provider, context, price and role chips, the Thinking slider), including thinking-level and speed suffixes (`/switch opus:high:fast`); `@role` arguments still list role aliases
 - The shell's `find` walks large directory trees up to 1.8× faster
 - The eval `commit` helper's `amend=True` can amend any HEAD commit the draft was made on, including your own, instead of only commits it made in the same session; it refuses when HEAD moved after the draft
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own

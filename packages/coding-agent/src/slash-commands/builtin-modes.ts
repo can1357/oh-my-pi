@@ -372,6 +372,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		acpDescription: "Show current model selection",
 		inlineHint: "[model]",
 		allowArgs: true,
+		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
 			if (!command.args) {
@@ -412,6 +413,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		acpInputHint: "[model]",
 		inlineHint: "[model]",
 		allowArgs: true,
+		modelArgument: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
 			const selector = command.args.trim();
