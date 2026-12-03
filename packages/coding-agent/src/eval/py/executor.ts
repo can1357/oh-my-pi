@@ -138,8 +138,8 @@ export interface PythonExecutorOptions {
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
 	bridge?: { url: string; token: string };
-	/** @internal The cell's touch channel (`PI_TOUCH_SOCK`), set by `executePython`. */
-	touchSock?: string;
+	/** @internal Shared endpoint and cell route (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`). */
+	touchRoute?: { sock: string; id: string };
 	/** @internal The cell's touch log worktree scope (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`), set by `executePython`. */
 	touchScope?: TouchScopeVars | null;
 	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
@@ -578,12 +578,12 @@ export async function executePython(code: string, options?: PythonExecutorOption
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
 	// What the cell's Python writes is recorded as the agent's edits.
-	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd);
+	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd, options?.parentToolCallId);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
 		deadlineMs,
-		touchSock: touchLog?.sock,
+		touchRoute: touchLog,
 		touchScope: touchLog?.scope,
 		syncFileChanges: touchLog?.sync,
 	};
