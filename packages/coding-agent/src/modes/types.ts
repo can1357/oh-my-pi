@@ -310,10 +310,10 @@ export interface ToolCallSpec {
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
 	/**
-	 * A replayed call only: when its card first appeared (wall-clock ms, its message time), the start
-	 * of the card's elapsed. A live card leaves it unset and measures from its mount.
+	 * Drawn from history, which keeps no time for when the card first appeared: no mount is
+	 * recorded, so its elapsed runs from the call's persisted execution start.
 	 */
-	readonly mountedAt?: number;
+	readonly replayed?: boolean;
 }
 
 /**

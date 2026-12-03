@@ -297,12 +297,9 @@ export class ToolCall {
 		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
 	}
 
-	/**
-	 * The card's block mounted (the transcript calls it once), at `at` (wall-clock ms: a replayed
-	 * call's recorded time; default now); the display elapsed measures from here.
-	 */
-	recordMount(at?: number): void {
-		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(at ?? this.#now());
+	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
+	recordMount(): void {
+		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
 	}
 
 	/** The args as they are now. */

@@ -664,7 +664,7 @@ export class UiHelpers {
 						id: content.id,
 						cwd: ctx.viewSession.sessionManager.getCwd(),
 						timestamp: message.timestamp,
-						mountedAt: message.timestamp,
+						replayed: true,
 					});
 					// Persisted args are final: settle a reply's text now. Cards keep their own args-complete timing.
 					if (!partialJson && pending.reply) pending.setArgsComplete(content.id);
