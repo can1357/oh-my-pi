@@ -18,30 +18,7 @@ export { envBool, envDisabled, envFloat, envInt, envOneOf, envOptionalString, en
 export const DEFAULT_DATA_DIR = join(homedir(), ".hermes", "mnemopi", "data");
 export const DEFAULT_DB_FILENAME = "mnemopi.db";
 
-export const DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5";
 export const DEFAULT_EMBEDDING_API_URL = "https://openrouter.ai/api/v1";
-
-export type VecType = "float32" | "int8" | "bit";
-
-export const EMBEDDING_DIMS: Readonly<Record<string, number>> = {
-	"BAAI/bge-small-en-v1.5": 384,
-	"BAAI/bge-base-en-v1.5": 768,
-	"BAAI/bge-large-en-v1.5": 1024,
-	"BAAI/bge-small-zh-v1.5": 512,
-	"BAAI/bge-base-zh-v1.5": 768,
-	"BAAI/bge-large-zh-v1.5": 1024,
-	"intfloat/multilingual-e5-small": 384,
-	"intfloat/multilingual-e5-base": 768,
-	"intfloat/multilingual-e5-large": 1024,
-	"BAAI/bge-m3": 1024,
-	"BAAI/bge-multilingual-gemma2": 3584,
-	"openai/text-embedding-3-small": 1536,
-	"openai/text-embedding-3-large": 3072,
-	"text-embedding-3-small": 1536,
-	"text-embedding-3-large": 3072,
-	"jina-embeddings-v5-omni-nano": 768,
-	"jina-embeddings-v5-omni-small": 1024,
-};
 
 export const VERACITY_WEIGHT_DEFAULTS = {
 	stated: 1.0,
@@ -57,16 +34,6 @@ export function dataDir(env: Env = process.env): string {
 
 export function dbPath(env: Env = process.env): string {
 	return join(dataDir(env), DEFAULT_DB_FILENAME);
-}
-
-export function embeddingModel(env: Env = process.env): string {
-	return envString("MNEMOPI_EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL, env);
-}
-
-export function embeddingDim(env: Env = process.env): number {
-	const explicit = envInt("MNEMOPI_EMBEDDING_DIM", NaN, env);
-	if (Number.isFinite(explicit)) return explicit;
-	return EMBEDDING_DIMS[embeddingModel(env)] ?? 384;
 }
 
 export function embeddingApiKey(env: Env = process.env): string {
@@ -150,10 +117,6 @@ export function importedWeight(env: Env = process.env): number {
 
 export function unknownWeight(env: Env = process.env): number {
 	return envFloat("MNEMOPI_UNKNOWN_WEIGHT", VERACITY_WEIGHT_DEFAULTS.unknown, env);
-}
-
-export function vecType(env: Env = process.env): VecType {
-	return envOneOf("MNEMOPI_VEC_TYPE", ["float32", "int8", "bit"] as const, "int8", env);
 }
 
 export function vectorWeight(env: Env = process.env): number {

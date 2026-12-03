@@ -402,26 +402,6 @@ export class VeracityConsolidator {
 		}));
 	}
 
-	getConsolidatedFacts(subject?: string | null, minConfidence = 0.5): ConsolidatedFact[] {
-		const rows =
-			subject !== undefined && subject !== null
-				? (this.conn
-						.query(`
-							SELECT * FROM consolidated_facts
-							WHERE subject = ? AND confidence >= ? AND superseded_by IS NULL
-							ORDER BY confidence DESC, mention_count DESC
-						`)
-						.all(subject, minConfidence) as ConsolidatedFactRow[])
-				: (this.conn
-						.query(`
-							SELECT * FROM consolidated_facts
-							WHERE confidence >= ? AND superseded_by IS NULL
-							ORDER BY confidence DESC, mention_count DESC
-						`)
-						.all(minConfidence) as ConsolidatedFactRow[]);
-		return rows.map(rowToConsolidatedFact);
-	}
-
 	/**
 	 * Active facts whose subject equals one of `subjects`, ignoring ASCII case, so a
 	 * lower-case query word finds `PostgreSQL` or `Alice`.
@@ -438,49 +418,6 @@ export class VeracityConsolidator {
 			`)
 			.all(...lowered, minConfidence) as ConsolidatedFactRow[];
 		return rows.map(rowToConsolidatedFact);
-	}
-
-	getHighConfidenceSummary(subject: string, threshold = 0.8): string {
-		const facts = this.getConsolidatedFacts(subject, threshold);
-		if (facts.length === 0) return `No high-confidence facts about ${subject}.`;
-		const lines = [`High-confidence facts about ${subject}:`];
-		for (const fact of facts) {
-			lines.push(
-				`  - ${fact.subject} ${fact.predicate} ${fact.object} (conf: ${fact.confidence.toFixed(2)}, mentions: ${fact.mention_count})`,
-			);
-		}
-		return lines.join("\n");
-	}
-
-	runConsolidationPass(): void {
-		this.serializedWrite(() => {
-			const primaryRows = this.conn
-				.query(`
-					SELECT * FROM consolidated_facts
-					WHERE mention_count > 2 AND superseded_by IS NULL
-					ORDER BY mention_count DESC
-				`)
-				.all() as ConsolidatedFactRow[];
-			for (const row of primaryRows) {
-				const conflicts = this.conn
-					.query(`
-						SELECT * FROM consolidated_facts
-						WHERE subject = ? AND predicate = ? AND object != ? AND superseded_by IS NULL
-					`)
-					.all(row.subject, row.predicate, row.object) as ConsolidatedFactRow[];
-				for (const conflict of conflicts) {
-					if (row.confidence > conflict.confidence) this.resolveConflictByFacts(row.id, conflict.id);
-				}
-			}
-		});
-	}
-
-	resolveConflictByFacts(winningId: string, losingId: string): void {
-		this.serializedWrite(() => {
-			this.conn
-				.query("UPDATE consolidated_facts SET superseded_by = ?, updated_at = ? WHERE id = ?")
-				.run(winningId, nowIso(), losingId);
-		});
 	}
 
 	getStats(): ConsolidationStats {
