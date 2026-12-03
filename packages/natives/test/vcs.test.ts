@@ -435,6 +435,27 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		expect(await Bun.file(path.join(wt.path, "env")).text()).toBe("unset|unset");
 	});
 
+	test("a relative GIT_EXEC_PATH is exported as given and anchored on PATH, as git does", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "exec-path");
+		const given = await hooksDirWith(
+			// oxlint-disable-next-line no-template-curly-in-string -- shell parameter expansion, not a JS template
+			'#!/bin/sh\nprintf "%s|%s" "$GIT_EXEC_PATH" "${PATH%%:*}" > "$PWD/exec"\n',
+		);
+		const previous = process.env.GIT_EXEC_PATH;
+		process.env.GIT_EXEC_PATH = "relative-git-exec";
+		try {
+			await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: given });
+		} finally {
+			if (previous === undefined) delete process.env.GIT_EXEC_PATH;
+			else process.env.GIT_EXEC_PATH = previous;
+		}
+
+		expect(await Bun.file(path.join(wt.path, "exec")).text()).toBe(
+			`relative-git-exec|${path.join(wt.path, "relative-git-exec")}`,
+		);
+	});
+
 	test("findPostCheckoutHook ignores a hook file that is not executable", async () => {
 		const dir = tempDir("pi-natives-hooks-");
 		await Bun.write(path.join(dir, "post-checkout"), "#!/bin/sh\n");

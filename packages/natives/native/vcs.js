@@ -264,14 +264,17 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 	}
 	const file = await findPostCheckoutHook(path.resolve(worktreeRoot, hooksDir));
 	if (!file) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
-	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
+	const execPath = await gitExecPath();
 	const env = {
 		// A caller that pinned the directory (`pr_checkout`) gets no repository-location variables; the
 		// directory-less `/wt` fallback keeps the process environment as it always had.
 		...(givenHooksDir ? envWithoutGitLocation() : process.env),
-		GIT_EXEC_PATH: execPath,
 		GIT_PREFIX: "",
-		PATH: execPath ? `${execPath}${path.delimiter}${process.env.PATH}` : process.env.PATH,
+		// Git exports the exec path as given but anchors its PATH entry, so it survives the hook changing directory.
+		...(execPath && {
+			GIT_EXEC_PATH: execPath,
+			PATH: `${path.resolve(worktreeRoot, execPath)}${path.delimiter}${process.env.PATH}`,
+		}),
 	};
 	const args = [nullOid, head, "1"];
 	try {
@@ -281,6 +284,17 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnHook(["sh", file, ...args], worktreeRoot, env);
 		throw error;
 	}
+}
+
+/**
+ * Git's exec directory as `git --exec-path` resolves it: a non-empty `GIT_EXEC_PATH` as given, else
+ * the installation's built-in directory; undefined when git reports none, or one that is not UTF-8
+ * (the captured text would hold it lossily), leaving the inherited variables alone.
+ */
+async function gitExecPath() {
+	if (process.env.GIT_EXEC_PATH) return process.env.GIT_EXEC_PATH;
+	const builtIn = (await $`git --exec-path`.quiet().nothrow().text()).trim();
+	return builtIn && !builtIn.includes("\uFFFD") ? builtIn : undefined;
 }
 
 /** Spawn a hook with no stdin and collect its exit status and output. */
