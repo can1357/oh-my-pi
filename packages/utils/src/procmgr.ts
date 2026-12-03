@@ -1,7 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Process } from "@oh-my-pi/pi-natives";
-import type { Subprocess } from "bun";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
 import { getDotenvProjectDir } from "./dotenv-pin";
 import { $env, filterChildShellEnv } from "./env";
@@ -253,15 +251,4 @@ function resolveDefaultShell(): string {
 
 	// 4. Fallback: use basic shell
 	return resolveBasicShell() ?? "sh";
-}
-
-export async function onProcessExit(proc: Subprocess | number, abortSignal?: AbortSignal): Promise<boolean> {
-	if (typeof proc !== "number") {
-		return proc.exited.then(
-			() => true,
-			() => true,
-		);
-	}
-
-	return (await Process.fromPid(proc)?.waitForExit({ signal: abortSignal })) ?? true;
 }

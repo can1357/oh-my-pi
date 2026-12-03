@@ -439,19 +439,6 @@ export class EpisodicGraph {
 			[edge.source, edge.target, edge.edgeType, clampWeight(edge.weight), edge.timestamp],
 		);
 	}
-	getEdges(source: string | null = null): GraphEdge[] {
-		const rows =
-			source === null
-				? (this.db
-						.query("SELECT source, target, edge_type, weight, timestamp FROM graph_edges ORDER BY id")
-						.all() as EdgeRow[])
-				: (this.db
-						.query(
-							"SELECT source, target, edge_type, weight, timestamp FROM graph_edges WHERE source = ? OR target = ? ORDER BY id",
-						)
-						.all(source, source) as EdgeRow[]);
-		return rows.map(edgeFromRow);
-	}
 	findRelatedMemories(memoryId: string, depth = 2, edgeType = "", minWeight = 0): RelatedMemory[] {
 		const results: RelatedMemory[] = [];
 		let currentLevel = new Set([memoryId]);

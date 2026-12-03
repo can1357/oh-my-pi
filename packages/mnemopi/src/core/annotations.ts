@@ -54,12 +54,7 @@ const ENTITY_STOP_WORD_VALUES = [
 	"work",
 ] as const;
 
-const ANNOTATION_KIND_VALUES = ["mentions", "fact", "occurred_on", "has_source"] as const;
-
-export type AnnotationKind = (typeof ANNOTATION_KIND_VALUES)[number] | (string & {});
-
 export const ENTITY_STOP_WORDS: ReadonlySet<string> = new Set(ENTITY_STOP_WORD_VALUES);
-export const ANNOTATION_KINDS: ReadonlySet<string> = new Set(ANNOTATION_KIND_VALUES);
 
 export interface AnnotationRow {
 	readonly id: number;

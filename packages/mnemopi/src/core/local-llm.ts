@@ -19,16 +19,9 @@ import {
 	type MnemopiLlmCompletion,
 } from "./runtime-options";
 
-const ENV_MODEL_REPO = process.env.MNEMOPI_LLM_REPO ?? "";
 export interface RemoteLlmOptions {
 	fetch?: FetchImpl;
 }
-
-const ENV_MODEL_FILE = process.env.MNEMOPI_LLM_FILE ?? "";
-export const DEFAULT_MODEL_REPO =
-	ENV_MODEL_REPO !== "" && ENV_MODEL_FILE !== "" ? ENV_MODEL_REPO : "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF";
-export const DEFAULT_MODEL_FILE =
-	ENV_MODEL_REPO !== "" && ENV_MODEL_FILE !== "" ? ENV_MODEL_FILE : "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf";
 
 function activeLlmOptions() {
 	return getMnemopiRuntimeOptions()?.llm;
@@ -254,10 +247,6 @@ export async function callRemoteLlm(
 	} catch {
 		return null;
 	}
-}
-
-export function localGgufAvailable(): false {
-	return false;
 }
 
 export async function callLocalLlm(_prompt: string): Promise<string | null> {

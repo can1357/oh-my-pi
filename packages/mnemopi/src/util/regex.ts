@@ -29,9 +29,3 @@ export function matchesWordForm(left: string, right: string): boolean {
 	if (shorter.endsWith("y")) return FINAL_Y_ENDINGS.includes(ending);
 	return false;
 }
-
-export function minimumRecallRelevance(queryTokens: readonly string[]): number {
-	if (queryTokens.length >= 4) return 0.3;
-	if (queryTokens.length === 3) return 0.5;
-	return 0.15;
-}
