@@ -764,15 +764,23 @@ const GIT_PROGRAM_CONFIG =
 const SAFE_GIT_DRIVER = /^(?:git-lfs (?:clean|smudge|filter-process)\b.*|true|false|yes|no|on|off|[01])$/i;
 /** Git's false booleans; a key with no value is true. */
 const GIT_FALSE = /^(?:false|no|off|0|)$/i;
+/** How long the config probe may take; a probe that times out counts as a program that runs. */
+const GIT_PROBE_TIMEOUT_MS = 5_000;
 
-/** Whether `read`, run in `dir`, runs a program its repository's config names; any error counts as one. */
-async function gitReadRunsPrograms(read: GitRead, dir: string): Promise<boolean> {
+/**
+ * Whether `read`, run in `dir`, runs a program its repository's config names; any error counts as one. The probe
+ * ends at the call's abort or {@link GIT_PROBE_TIMEOUT_MS}, so a stalled `git config` cannot hold the call.
+ */
+async function gitReadRunsPrograms(read: GitRead, dir: string, signal?: AbortSignal): Promise<boolean> {
 	try {
 		const child = Bun.spawn(["git", ...read.globals, "config", "-z", "--get-regexp", GIT_PROGRAM_CONFIG], {
 			cwd: dir,
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "ignore",
+			timeout: GIT_PROBE_TIMEOUT_MS,
+			killSignal: "SIGKILL",
+			...(signal && { signal }),
 		});
 		const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 		if (code === 1) return false; // no such key
@@ -800,7 +808,7 @@ async function gitReadRunsPrograms(read: GitRead, dir: string): Promise<boolean>
 }
 
 /** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
-export async function needsJudgement(call: GuardedCall, cwd: string): Promise<boolean> {
+export async function needsJudgement(call: GuardedCall, cwd: string, signal?: AbortSignal): Promise<boolean> {
 	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
 	// Only the built-in bash runs `command` as a shell command; an extension's `bash` may do anything with it.
 	if (call.toolName === "bash" && !call.extension) {
@@ -813,7 +821,7 @@ export async function needsJudgement(call: GuardedCall, cwd: string): Promise<bo
 		// reads only without them.
 		const dir = processDirectory(command, stringArg(call.args, "cwd"), cwd);
 		for (const read of gitReads) {
-			if (await gitReadRunsPrograms(read, dir)) return true;
+			if (await gitReadRunsPrograms(read, dir, signal)) return true;
 		}
 		return false;
 	}
@@ -1096,7 +1104,7 @@ export class ToolGuard {
 		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
-			judged = await needsJudgement(call, cwd);
+			judged = await needsJudgement(call, cwd, signal);
 		} catch {
 			judged = true; // a command the scanner cannot follow is judged
 		}

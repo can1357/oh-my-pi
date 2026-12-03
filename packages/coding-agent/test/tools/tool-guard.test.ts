@@ -29,6 +29,7 @@ import {
 	type GuardJudge,
 	guardVerdict,
 	isReadOnlyCommand,
+	needsJudgement,
 	scriptsRun,
 	ToolGuard,
 	type ToolGuardHost,
@@ -923,6 +924,19 @@ describe("tool guard", () => {
 			await guard.check(bash, { command: "git status" }, "exec");
 			expect(judge.requests).toHaveLength(5);
 		});
+	});
+
+	it("judges a git read whose config probe stalls once the call aborts, without waiting for git", async () => {
+		// `git config` blocks opening a repository config that is a FIFO nobody writes.
+		const gitDir = path.join(cwd, "stalled.git");
+		fs.mkdirSync(path.join(gitDir, "objects"), { recursive: true });
+		fs.mkdirSync(path.join(gitDir, "refs"));
+		fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+		expect(Bun.spawnSync(["mkfifo", path.join(gitDir, "config")]).exitCode).toBe(0);
+		const started = performance.now();
+		const call = { toolName: "bash", tier: "exec" as const, args: { command: "git --git-dir stalled.git status" } };
+		expect(await needsJudgement(call, cwd, AbortSignal.timeout(100))).toBe(true);
+		expect(performance.now() - started).toBeLessThan(3_000);
 	});
 
 	it("judges a git read that runs the signature verifier the repository configures", async () => {
