@@ -76,6 +76,7 @@ import { createModelBrowserSource } from "../model-browser-source";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
+	cfgConfirmExit,
 	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
@@ -309,6 +310,8 @@ export class InputController {
 	// (>= LEFT_DOUBLE_TAP_MAX_GAP_MS) starts a fresh sequence. See
 	// #detectLeftDoubleTap.
 	#leftTapCount = 0;
+	/** Arms the `input.confirmExit: double` gate; the tap window matches the Ctrl+C double-press. */
+	#lastExitTapTime = 0;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -1891,7 +1894,36 @@ export class InputController {
 		// Editor text (if any) is snapshotted at the start of shutdown() and
 		// persisted as a draft for the next resume. Empty text is also fine —
 		// shutdown clears any stale sidecar in that case.
+		if (this.#gateExit()) return;
 		void this.ctx.shutdown();
+	}
+
+	/**
+	 * The opt-in `input.confirmExit` gate for the exit chord on an empty editor.
+	 * `double` reuses the Ctrl+C double-press pattern (a hint on the first press,
+	 * quit on a second one inside the 500ms window); `confirm` asks before
+	 * quitting and any answer but an explicit yes keeps the session. Both are
+	 * skipped once shutdown is already running or teardown has failed — the same
+	 * force-quit ladder as Ctrl+C must stay reachable (#12238).
+	 */
+	#gateExit(): boolean {
+		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
+		const mode = cfgConfirmExit.get(settings);
+		if (mode === "off") return false;
+		if (mode === "double") {
+			const now = Date.now();
+			if (now - this.#lastExitTapTime < 500) {
+				this.#lastExitTapTime = 0;
+				return false;
+			}
+			this.#lastExitTapTime = now;
+			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`);
+			return true;
+		}
+		void this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(confirmed => {
+			if (confirmed) void this.ctx.shutdown();
+		});
+		return true;
 	}
 
 	handleCtrlZ(): void {
