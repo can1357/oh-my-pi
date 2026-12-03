@@ -895,10 +895,11 @@ export async function requestApproval(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
-	const { reason, appendix = [], sessionSubject, signal } = options;
+	const { reason, appendix = [], sessionSubject, sanitizeText, signal } = options;
 	const header = approvalHeader(tool, reason);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
@@ -920,8 +921,8 @@ export async function requestApproval(
 		].join("\n");
 		const answer = await ui.approve(
 			{
-				full,
-				compact,
+				full: sanitizeText?.(full) ?? full,
+				compact: sanitizeText?.(compact) ?? compact,
 				...(session ? { session } : {}),
 				...(grants.length > 0 ? { grants } : {}),
 			},
@@ -934,7 +935,10 @@ export async function requestApproval(
 		return "deny";
 	}
 	const choices = { ...(session ? { session } : {}), ...(grants.length > 0 ? { grants } : {}) };
-	return approvalAnswerForChoice(choices, await ui.select(full, approvalChoiceLabels(choices), dialogOptions));
+	return approvalAnswerForChoice(
+		choices,
+		await ui.select(sanitizeText?.(full) ?? full, approvalChoiceLabels(choices), dialogOptions),
+	);
 }
 
 /** The approve-this-call-only label: "Approve", or "Approve Once" beside grants that remember more. */
