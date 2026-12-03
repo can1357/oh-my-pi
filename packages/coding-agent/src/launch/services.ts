@@ -74,7 +74,7 @@ interface ServiceSession extends ToolSession {
 		 * (`launch.ownerNotifications: false`): no owner events track them, but the
 		 * lease must still be retaken after a daemon reconnect, by key → scope.
 		 */
-		unownedLeases: Map<string, UnitScope>;
+		unownedLeases: Map<string, { scope: UnitScope; id: string }>;
 		listeners: Set<() => void>;
 		subscribed: boolean;
 	};
@@ -163,7 +163,7 @@ function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
 	// An owned, non-lease or ended unit under this name is no longer ours to keep leased.
 	if (unit.owner !== undefined || unit.policy.hold !== "leases" || TERMINAL_STATES[unit.state])
 		leases.delete(unit.key);
-	else leases.set(unit.key, unit.scope);
+	else leases.set(unit.key, { scope: unit.scope, id: unit.id });
 }
 
 function notifyListeners(session: ToolSession): void {
@@ -214,12 +214,20 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 				});
 		}
 		// Retaken without an owner, so opting out of owner notifications stays in force.
-		for (const [key, scope] of serviceState(session).unownedLeases) {
+		for (const [key, { scope, id }] of serviceState(session).unownedLeases) {
 			client
 				.open({ kind: SERVICE_KIND, scope, key, awaitReady: false })
 				.then(result => {
+					// The name now holds a different unit (another session's replacement): it is not ours to keep.
+					if (result.unit.id !== id) {
+						serviceState(session).unownedLeases.delete(key);
+						if (result.lease !== undefined) {
+							void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+						}
+						return;
+					}
 					trackUnownedLease(session, result.unit);
-					// The name now holds another session's service or no longer lives on leases: give the lease back.
+					// The unit turned owned or stopped living on leases: give the lease back.
 					if (
 						result.lease !== undefined &&
 						(result.unit.owner !== undefined || result.unit.policy.hold !== "leases")
