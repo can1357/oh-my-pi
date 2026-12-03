@@ -31,6 +31,7 @@ import { FleetReceipt, FleetSent } from "../src/ui/fleet/thread";
 import type { AgentThread, FleetView } from "../src/ui/fleet/types";
 import { sheetView } from "../src/ui/overlays/sheet";
 import { taskPresenter } from "../src/ui/tools/task";
+import { AsyncResult } from "../src/ui/transcript/messages/async-cards";
 import { toolNodeProps } from "../src/ui/transcript/tool-block";
 
 /** The scenario's clock: minute 0, and now (minute 12). */
@@ -398,6 +399,7 @@ function scenario(main: (model: TrayModel) => JSXNode = () => undefined, dock?: 
 		input: () => inputAt(now),
 		main: () => "waiting",
 		focusAgent: () => {},
+		showAgentHub: () => {},
 		showJobsSheet: () => {},
 		steer: () => {},
 		stopTurn: () => {},
@@ -432,7 +434,8 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	return {
 		status: id => known.get(id)?.status,
 		marks: text => fleetMarks(text, known),
-		openThread: () => {},
+		openMention: () => {},
+		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
 			if (!open.has(id)) return undefined;
 			const item = model.items.peek().find(candidate => candidate.ref === id);
@@ -610,7 +613,6 @@ async function main(): Promise<void> {
 				scenario(() => [
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxCharts:1",
 							ref: "UxCharts",
 							kind: "agent",
 							name: "UxCharts",
@@ -624,7 +626,6 @@ async function main(): Promise<void> {
 					}),
 					jsx(FleetReceipt, {
 						details: {
-							fleetId: "receipt:UxSettings:2",
 							ref: "UxSettings",
 							kind: "agent",
 							name: "UxSettings",
@@ -635,6 +636,37 @@ async function main(): Promise<void> {
 							cost: 0.58,
 							summary: "Added Files & Editor settings page; 14/14 prefs tests pass.",
 						},
+					}),
+					// Two commands finishing together: one delivery, its receipts one list.
+					jsx(AsyncResult, {
+						message: {
+							customType: "async-result",
+							content: "",
+							details: {
+								jobs: [
+									{
+										jobId: "bg_2",
+										type: "bash",
+										status: "completed",
+										label: "cargo nextest run -p stencil-surface stylesheets_parse",
+										intent: "Does the stylesheet parse test pass with the new rules?",
+										durationMs: 2 * MIN + 55_000,
+									},
+									{
+										jobId: "bg_4",
+										type: "bash",
+										status: "failed",
+										label: "just check-windows",
+										intent: "Windows clippy",
+										exitCode: 101,
+										durationMs: 6 * MIN + 12_000,
+										meta: { artifactError: "write" },
+									},
+								],
+							},
+						},
+						expanded: false,
+						visible: true,
 					}),
 				]),
 			),
@@ -655,7 +687,7 @@ async function main(): Promise<void> {
 				scenario(
 					() =>
 						jsx(FleetSent, {
-							details: { fleetId: "sent:1", ref: "UxDialogs", text: "use the 260px alert width from the audit" },
+							details: { ref: "UxDialogs", text: "use the 260px alert width from the audit" },
 						}),
 					() => composer.node,
 				),

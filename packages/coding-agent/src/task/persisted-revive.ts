@@ -102,11 +102,18 @@ export interface PersistedReviveSpec {
 	 * function a worker calls synchronously, and the mirror of a worker-homed revival evaluates on main.
 	 */
 	readonly extensionRoots: () => EffectiveExtensionRoots;
+	/**
+	 * Id of the main session whose subagent tree the revived agent and its spawns join: the one its record names
+	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
+	 */
+	readonly rootSessionId: string;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
 	readonly artifactManager: ArtifactManagerApi | undefined;
 	readonly preparedExtensions: readonly PreparedExtension[] | undefined;
+	/** {@link root}'s `allowRestrictedExtensionTools` policy, applied when the revived contract is restricted. */
+	readonly allowRestrictedExtensionTools: boolean;
 	readonly authStorage: AuthStorage;
 	readonly modelRegistry: ModelRegistry;
 	readonly settings: Settings;
@@ -210,10 +217,12 @@ export function createPersistedSubagentReviverFactory(
 				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
+				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
 				preparedExtensions: ctx.session.preparedExtensions,
+				allowRestrictedExtensionTools: ctx.session.allowRestrictedExtensionTools,
 				authStorage: ctx.authStorage,
 				modelRegistry: ctx.modelRegistry,
 				settings: ctx.settings,
@@ -434,6 +443,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			parentTaskPrefix: ref.id,
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
+			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort ceiling the spawn ran under.
@@ -450,6 +460,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
+			cacheWarming: "streaming",
 			toolNames: init.tools,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
@@ -457,6 +469,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			outputSchema: init.outputSchema,
 			outputSchemaMode: init.outputSchemaMode,
 			restrictToolNames: restrictToolNames || undefined,
+			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			systemPrompt: () => [...init.systemPrompt],
 			// Inherit current owner policy, never extension authority from a transcript.
@@ -479,6 +492,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpManager,
 						mcpTools: mcpProxyTools.length > 0 ? mcpProxyTools : undefined,
 						mcpToolScope: mcpFollower?.scope,
+						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
 		}));
 	} catch (error) {

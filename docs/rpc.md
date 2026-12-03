@@ -39,6 +39,8 @@ Behavior notes:
 
 Protocol v1 stdout frames are a single JSON object followed by `\n`. The server caps each physical stdout frame at 1 MiB, including the newline. Inbound frames are always one unchunked JSONL object; clients SHOULD keep them within the advertised physical-frame limit. Input is not reassembled from `rpc_chunk` frames.
 
+A stdin record over the ready frame's `maxReassembledFrameBytes` (64 MiB) is reported as a `parse` error once it passes that cap, and its bytes are skipped through its newline, so the next record still runs. A record that is not valid UTF-8 is reported as a `parse` error and is not run.
+
 The initial ready frame uses protocol v1 and advertises the opt-in lossless transport:
 
 ```json
@@ -139,9 +141,9 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "abort_and_deliver_queue" }`
 - `{ id?, type: "resume" }`
-- `{ id?, type: "new_session", parentSession?: string }`
+- `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
-- `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
+- `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
 
 ### Protocol
 
@@ -249,7 +251,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
-- `{ id?, type: "switch_session", sessionPath: string, provider?: string, modelId?: string }`
+- `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
 - `{ id?, type: "branch", entryId: string }`
 - `{ id?, type: "fork", entryId?: string }`
 - `{ id?, type: "navigate_tree", entryId: string, summarize?: boolean, customInstructions?: string }` → `data: { cancelled: boolean, aborted?: true, editorText?: string }`
@@ -392,6 +394,8 @@ Wait on `prompt_result` to present a turn's answer; wait on `session_settled` (o
 ```json
 { "cancelled": false, "resumed": true, "sessionId": "01a0...", "sessionFile": "/srv/threads/t1/2026-...jsonl" }
 ```
+
+With `sessionId` (a lowercase UUID), it opens the session carrying that id instead: found as `switch_session` finds it, or only in `sessionDir` when that is given too. When none is found it starts a fresh session under that id, in `sessionDir` when given. This lets a host key conversations by its own ids and send the same `open_session` whether or not the conversation exists yet. It fails without changing anything when the id is malformed, or when no session is found but one outside `sessionDir` carries it.
 
 `resumed` is `false` when a fresh session was started. The command fails when the process runs without persistence (`--no-session`).
 
@@ -1296,7 +1300,7 @@ That means:
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
 
-If omitted during streaming, prompt fails.
+If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.

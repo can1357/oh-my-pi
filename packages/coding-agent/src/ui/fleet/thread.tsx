@@ -14,7 +14,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import { TRAY_GLYPHS } from "../dock/tray";
-import type { AgentThread, FleetReceiptDetails, FleetSentDetails } from "./types";
+import type { AgentThread, FleetSentDetails, Receipt } from "./types";
 
 /** A fleet row's button: `act` is `<act>=<ref>`. */
 export interface FleetButton {
@@ -45,12 +45,12 @@ export function FleetButtons(props: { readonly buttons: readonly FleetButton[]; 
 	);
 }
 
-/** Agent `id`'s thread actions: Steer, Stop turn while under way, Kill…, Fold (Esc). */
+/** Agent `id`'s thread actions: View (its own chat), Stop turn while under way, Kill, Fold (Esc). */
 export function agentThreadButtons(id: string, live: boolean): FleetButton[] {
 	return [
-		{ key: "steer", text: `Steer @${id}`, act: `agent.steer=${id}`, variant: "primary" },
+		{ key: "view", text: "View", act: `tray.open=${id}`, variant: "primary" },
 		...(live ? [{ key: "stop", text: "Stop turn", act: `tray.stop=${id}` }] : []),
-		{ key: "kill", text: "Kill…", act: `tray.kill=${id}` },
+		{ key: "kill", text: "Kill", act: `tray.kill=${id}` },
 		{ key: "fold", text: "Fold", act: `agent.fold=${id}`, variant: "quiet", keys: ["escape"] },
 	];
 }
@@ -91,35 +91,52 @@ export function jobThreadButtons(id: string, live: boolean): FleetButton[] {
 	];
 }
 
-const RECEIPT_VERBS: Readonly<Record<FleetReceiptDetails["status"], string>> = {
+const RECEIPT_VERBS: Readonly<Record<Receipt["status"], string>> = {
 	done: "finished",
 	failed: "failed",
 	stopped: "stopped",
 };
 
-/** `+184 −41 · 12m · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
-export function receiptMeta(details: FleetReceiptDetails): string {
+/** Longest line a receipt carries; the host ellipsizes it to its width anyway. */
+const RECEIPT_LINE_MAX = 240;
+
+/** `text` as a receipt's line: whitespace runs as one space, capped at {@link RECEIPT_LINE_MAX}. */
+export function receiptLine(text: string): string {
+	const line = text.replace(/\s+/g, " ").trim();
+	return line.length > RECEIPT_LINE_MAX ? `${line.slice(0, RECEIPT_LINE_MAX - 1)}…` : line;
+}
+
+/** `+184 −41 · 12m · exit 1 · $0.58`: what a receipt's head adds after the verb; empty when nothing is known. */
+export function receiptMeta(details: Receipt): string {
 	const parts: string[] = [];
 	if (details.added || details.removed) parts.push(`+${details.added ?? 0} −${details.removed ?? 0}`);
 	if (details.durationMs !== undefined && details.durationMs > 0) parts.push(formatDuration(details.durationMs));
+	if (details.exitCode) parts.push(`exit ${details.exitCode}`);
 	if (details.cost !== undefined && details.cost > 0) parts.push(formatCost(details.cost));
 	return parts.join(" · ");
 }
 
 /** The receipt's one-line text: what the terminal and a copy read. */
-export function receiptText(details: FleetReceiptDetails): string {
+export function receiptText(details: Receipt): string {
 	const meta = receiptMeta(details);
 	const head = `${TRAY_GLYPHS[details.status]} ${details.name} ${RECEIPT_VERBS[details.status]}${meta ? ` · ${meta}` : ""}`;
 	return details.summary ? `${head}\n${details.summary}` : head;
 }
 
-/** A finished background agent's receipt. */
-export function FleetReceipt(props: { readonly details: FleetReceiptDetails }): JSXNode {
+/**
+ * A finished background agent's or job's receipt: Show (an agent's chat, a job's tool card) and,
+ * once it failed, Retry (Re-run for a job).
+ */
+export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
 	const details = props.details;
 	const meta = receiptMeta(details);
-	const buttons: FleetButton[] = [{ key: "goto", text: "Goto", act: `tray.open=${details.ref}` }];
+	const job = details.kind === "job";
+	const buttons: FleetButton[] = [
+		{ key: "show", text: "Show", act: `${job ? "tray.thread" : "tray.open"}=${details.ref}` },
+	];
 	if (details.status === "failed") {
-		buttons.push({ key: "retry", text: "Retry", act: `tray.retry=${details.ref}`, variant: "primary" });
+		const text = job ? "Re-run" : "Retry";
+		buttons.push({ key: "retry", text, act: `tray.retry=${details.ref}`, variant: "primary" });
 	}
 	return (
 		<col
@@ -138,7 +155,7 @@ export function FleetReceipt(props: { readonly details: FleetReceiptDetails }): 
 				)}
 			</row>
 			{details.summary !== "" && (
-				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="word" lines={2} />
+				<text key="line" role="omp.fleet.receipt.line" text={details.summary} wrap="none" />
 			)}
 			<FleetButtons buttons={buttons} role="omp.fleet.receipt.acts" />
 		</col>

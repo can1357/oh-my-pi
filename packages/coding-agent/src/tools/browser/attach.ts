@@ -614,11 +614,21 @@ export interface CdpTarget {
 	url: string;
 	/** Whether it is the active tab of its Chrome window; only the relay reports it. */
 	shown?: boolean;
+	/** The relay listing the page, when several run: one per Chrome profile with the omp extension. */
+	relay?: string;
 }
 
 /** The adoptable pages among CDP `/json` entries; malformed, discarded, and internal entries are skipped. */
 export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
-	const targets: CdpTarget[] = [];
+	return cdpTargetEntries(entries).map(entry => entry.target);
+}
+
+/**
+ * {@link cdpTargets} with each page's target id. The omp relay derives it from the extension's instance, the
+ * browser run and Chrome's tab id, so every relay a Chrome profile is linked to names the same tab by the same id.
+ */
+function cdpTargetEntries(entries: readonly unknown[]): Array<{ id: string; target: CdpTarget }> {
+	const targets: Array<{ id: string; target: CdpTarget }> = [];
 	for (const raw of entries) {
 		if (!isRecord(raw) || raw.type !== "page" || typeof raw.url !== "string") continue;
 		const entry: RelayJsonEntry = {
@@ -632,7 +642,7 @@ export function cdpTargets(entries: readonly unknown[]): CdpTarget[] {
 		if (!isAdoptableRelayEntry(entry)) continue;
 		const target: CdpTarget = { target: entry.url, title: entry.title, url: entry.url };
 		if (entry.active !== undefined) target.shown = entry.active === "true";
-		targets.push(target);
+		targets.push({ id: entry.id, target });
 	}
 	return targets;
 }
@@ -648,9 +658,59 @@ export function describeCdpTargets(targets: readonly CdpTarget[], source: string
 
 /** The pages of the CDP browser at `cdpUrl` (its HTTP discovery endpoint, the relay's included) `target` can adopt. */
 export async function listCdpTargets(cdpUrl: string, signal?: AbortSignal): Promise<CdpTarget[]> {
+	return (await listCdpTargetEntries(cdpUrl, signal)).map(entry => entry.target);
+}
+
+/** {@link listCdpTargets} with each page's target id, by which pages several relays list are told apart. */
+export async function listCdpTargetEntries(
+	cdpUrl: string,
+	signal?: AbortSignal,
+): Promise<Array<{ id: string; target: CdpTarget }>> {
 	const entries = await fetchRelayEntries(cdpUrl, signal);
 	if (!entries) throw new ToolError(`The browser at ${cdpUrl} did not list its pages (GET /json failed).`);
-	return cdpTargets(entries);
+	return cdpTargetEntries(entries);
+}
+
+/**
+ * The pages of several relays' listings, in order, each Chrome tab once: a Chrome profile linked to more than one
+ * relay (a side panel's besides its discovery relay) lists every tab in each, under the same target id. A tab stays
+ * with the first relay listing it.
+ */
+export function dedupeRelayTargets<T extends { targets: Array<{ id: string; target: CdpTarget }> }>(
+	listings: readonly T[],
+): Array<T & { pages: CdpTarget[] }> {
+	const seen = new Set<string>();
+	return listings.map(listing => ({
+		...listing,
+		pages: listing.targets
+			.filter(({ id }) => {
+				if (!id) return true;
+				if (seen.has(id)) return false;
+				seen.add(id);
+				return true;
+			})
+			.map(({ target }) => target),
+	}));
+}
+
+/**
+ * The first relay in `cdpUrls` whose Chrome has an adoptable page matching `matcher` (a target id, a URL or a title
+ * substring, as `target` takes one), or null when none lists one. Discarded and internal pages do not count: the
+ * listing hides them, and a match there would send the open to a relay that then refuses the page. A relay that
+ * does not answer is passed over.
+ */
+export async function findRelayForTarget(
+	cdpUrls: readonly string[],
+	matcher: string,
+	signal?: AbortSignal,
+): Promise<string | null> {
+	const listings = await Promise.all(cdpUrls.map(cdpUrl => fetchRelayEntries(cdpUrl, signal)));
+	const index = listings.findIndex(entries =>
+		entries?.some(
+			entry => entry.type === "page" && isAdoptableRelayEntry(entry) && relayEntryMatches(entry, matcher),
+		),
+	);
+	return index < 0 ? null : (cdpUrls[index] ?? null);
 }
 
 function relayEntryMatches(entry: RelayJsonEntry, matcher: string): boolean {

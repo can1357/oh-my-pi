@@ -13,13 +13,18 @@
 //! Unlike o200k, the contraction is a standalone *leading* alternate
 //! (words split as `that` + `'s`) and letter runs are plain `\p{L}+`
 //! (marks excluded, no case split).
+//!
+//! The Qwen 2 vocabulary (Qwen 2 – 3.0, Xiaomi `MiMo`) spells the same pattern
+//! with a single-codepoint `\p{N}`; `DIGITS` is the `\p{N}` run limit (3 for
+//! cl100k and GLM-5, 1 for Qwen 2).
 
 use xutf::Unit;
 
 use super::{cls, contraction_end, decode_at, digits_end, punct_end, ws_end};
 
-/// End of the piece starting at `pos` (`pos < units.len()`).
-pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
+/// End of the piece starting at `pos` (`pos < units.len()`), with digit
+/// runs of at most `DIGITS` codepoints.
+pub fn next_piece<const DIGITS: usize, U: Unit>(units: &[U], pos: usize) -> usize {
 	let e = contraction_end(units, pos);
 	if e > pos {
 		return e;
@@ -27,7 +32,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 	if let Some(e) = word(units, pos) {
 		return e;
 	}
-	if let Some(e) = digits_end(units, pos) {
+	if let Some(e) = digits_end(units, pos, DIGITS) {
 		return e;
 	}
 	if let Some(e) = punct_end(units, pos, false) {

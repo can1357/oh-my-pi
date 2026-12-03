@@ -530,6 +530,28 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	usage.cost.total = reportedCost;
 }
 
+/** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
+export interface ResponsesCacheWriteTtlDetails {
+	ttl_30m_tokens?: number | null;
+	ttl_12h_tokens?: number | null;
+}
+
+/**
+ * Cache writes reported by OpenAI Responses-family usage: the scalar
+ * `input_tokens_details.cache_write_tokens` wins; otherwise the TTL buckets sum.
+ */
+function responsesCacheWriteTokens(
+	cacheWriteTokens: number | null | undefined,
+	ttlDetails: ResponsesCacheWriteTtlDetails | null | undefined,
+): number | undefined {
+	if (typeof cacheWriteTokens === "number") return cacheWriteTokens;
+	// The Responses payload is unvalidated JSON: a non-number bucket counts as absent.
+	const ttl30m = ttlDetails?.ttl_30m_tokens;
+	const ttl12h = ttlDetails?.ttl_12h_tokens;
+	const total = (typeof ttl30m === "number" ? ttl30m : 0) + (typeof ttl12h === "number" ? ttl12h : 0);
+	return total > 0 ? total : undefined;
+}
+
 export interface OpenAIUsageAccountingInput {
 	promptTokens: number;
 	outputTokens: number;
@@ -1401,13 +1423,6 @@ export function applyChatCompletionsReasoningParams(
 	params.reasoning = { ...params.reasoning, max_tokens: budget };
 }
 
-export function disableChatCompletionsReasoningForDialect(
-	params: OpenAICompletionsParams,
-	compat: ResolvedOpenAICompat,
-): void {
-	encodeChatCompletionsDisabledReasoning(params, compat.reasoningDisableMode);
-}
-
 /**
  * Z.AI/GLM-5.2 reasoning-effort dialect predicate. GLM-5.2 models served on a
  * Z.AI-format host (thinkingFormat "zai") accept `reasoning_effort`, stream tool
@@ -1652,16 +1667,6 @@ function responseInputCallId(item: ResponseInput[number]): string | undefined {
 	return typeof item.call_id === "string" ? item.call_id : undefined;
 }
 
-export function collectKnownCallIds(messages: ResponseInput): Set<string> {
-	const knownCallIds = new Set<string>();
-	for (const item of messages) {
-		if (responsesToolCallKind(item.type) === undefined) continue;
-		const callId = responseInputCallId(item);
-		if (callId) knownCallIds.add(callId);
-	}
-	return knownCallIds;
-}
-
 /**
  * Recover executable tool-call blocks omitted from a turn's stored native Responses items.
  *
@@ -1700,28 +1705,6 @@ export function pickUnrecordedResponsesToolCalls(
 		missing.push(block);
 	}
 	return missing;
-}
-
-/** Scan replay items for call_ids that were originally custom tool calls. */
-export function collectCustomCallIds(messages: ResponseInput): Set<string> {
-	const customCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "custom_tool_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) customCallIds.add(callId);
-	}
-	return customCallIds;
-}
-
-/** Scan replay items for call_ids that were originally native computer calls. */
-export function collectComputerCallIds(messages: ResponseInput): Set<string> {
-	const computerCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "computer_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) computerCallIds.add(callId);
-	}
-	return computerCallIds;
 }
 
 /**
@@ -4600,9 +4583,11 @@ export function populateResponsesUsageFromResponse(
 				input_tokens_details?: {
 					cached_tokens?: number | null;
 					cache_write_tokens?: number | null;
+					cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 					orchestration_input_tokens?: number | null;
 					orchestration_input_cached_tokens?: number | null;
 				} | null;
+				cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 				output_tokens_details?: {
 					reasoning_tokens?: number | null;
 					orchestration_output_tokens?: number | null;
@@ -4636,7 +4621,10 @@ export function populateResponsesUsageFromResponse(
 		outputTokens: Math.max(0, reportedOutputTokens - (primaryIncludesOrchestration ? orchestrationOutputTokens : 0)),
 		cachedTokens: Math.max(0, reportedCachedTokens - (primaryIncludesOrchestration ? orchestrationInputCached : 0)),
 		reasoningTokens: outputDetails?.reasoning_tokens ?? 0,
-		cacheWriteOpenRouter: details?.cache_write_tokens ?? undefined,
+		cacheWriteOpenRouter: responsesCacheWriteTokens(
+			details?.cache_write_tokens,
+			details?.cache_write_tokens_details ?? usage.cache_write_tokens_details,
+		),
 		cacheWriteDeepSeek: usage.prompt_cache_miss_tokens ?? undefined,
 		hasDeepSeekCacheHitAndMiss:
 			usage.prompt_cache_hit_tokens !== undefined && usage.prompt_cache_miss_tokens !== undefined,
@@ -4787,14 +4775,15 @@ export function isOpenAIResponsesStalePreviousResponseError(error: unknown): boo
  * The server refused a replayed `encrypted_content` blob it no longer honors:
  * issued under another key or credential (Meta: "reasoning `encrypted_content`
  * was not issued to this caller", also behind gateways that prefix their own
- * wording), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
+ * wording, and Bedrock with "encrypted reasoning was created for a different
+ * account or provider"), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
  * Resending the same history fails the same way; one without the blobs does not.
  */
 export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	if ("code" in error && error.code === "invalid_encrypted_content") return true;
 	if (!("message" in error) || typeof error.message !== "string") return false;
-	return /encrypted[ _]content\b.*?\b(?:was not issued to this caller|has expired|could not be verified)/i.test(
+	return /encrypted[ _](?:content|reasoning)\b.*?\b(?:was not issued to this caller|has expired|could not be verified|was created for a different account or provider)/i.test(
 		error.message,
 	);
 }

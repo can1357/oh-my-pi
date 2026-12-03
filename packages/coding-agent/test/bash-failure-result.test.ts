@@ -15,7 +15,7 @@ afterEach(() => {
 	mock.restore();
 });
 
-function makeSession(): ToolSession {
+function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -30,6 +30,7 @@ function makeSession(): ToolSession {
 			"astEdit.enabled": false,
 			"grep.enabled": false,
 			"glob.enabled": false,
+			...settings,
 		}),
 		getClientBridge: () => undefined,
 	} as unknown as ToolSession;
@@ -194,6 +195,7 @@ describe("BashTool execution results", () => {
 					workingDir: process.cwd(),
 					movedCwd: false,
 					errexit: false,
+					exited: false,
 					minimized: { filter: "lint", text, originalText, inputBytes, outputBytes },
 				};
 			});
@@ -237,6 +239,28 @@ describe("BashTool execution results", () => {
 			expect(result.isError).toBeUndefined();
 			expect(stdout).toBe(scenario.expected);
 		}
+	});
+});
+
+describe("BashTool exit/errexit notice", () => {
+	it.each([
+		// The segmented-chain runner and the single-run path both carry the flag up.
+		["set -e; false; echo after", {}, true, "[exit code 1]"],
+		["set -e; false; echo after", { "shellMinimizer.enabled": false }, true, "[exit code 1]"],
+		["echo before; exit 0; echo after", {}, undefined, "before"],
+		["printf done; exit 3", {}, true, "[exit code 3]"],
+	] as const)("marks %j as ended by exit/errexit", async (command, settings, isError, kept) => {
+		const result = await new BashTool(makeSession(settings)).execute("call", { command });
+		expect(result.isError).toBe(isError);
+		expect(output(result)).toContain(kept);
+		expect(output(result)).toContain("[ended by exit/errexit]");
+		expect(output(result)).not.toContain("after");
+	});
+
+	it("leaves a command that ran to its end unmarked", async () => {
+		const result = await new BashTool(makeSession()).execute("call", { command: "false; echo after" });
+		expect(output(result)).toContain("after");
+		expect(output(result)).not.toContain("[ended by exit/errexit");
 	});
 });
 

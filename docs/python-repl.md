@@ -35,7 +35,7 @@ Current tool input:
 }
 ```
 
-The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. The tool is `concurrency = "exclusive"` for foreground scheduling. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
+The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
 
 ## Kernel lifecycle
 
@@ -117,7 +117,7 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
 - `session` (default)
    - Reuses kernel sessions keyed by namespaced eval session id plus normalized cwd and interpreter.
    - Multiple owners can share the same retained kernel for that key.
-   - Foreground calls through the tool use exclusive scheduling; background cells and kernel-defined tool requests are separate.
+   - Foreground calls through the tool run in batch order; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
 - `per-call`
@@ -171,7 +171,7 @@ The runner accepts a `{"type": "tool", "id", "op": "describe"|"call", ...}` requ
 
 ### Cell timeout
 
-`timeout` is in seconds and defaults to 30. `0` disables the cell timeout; nonzero values are clamped to `1..3600` seconds and by a positive `tools.maxTimeout` ceiling before being passed to `IdleTimeout`. The timeout is suspended while a host-side `wait()` on `agent()` / `completion()` handles is in flight: those calls emit reference-counted pause/resume events through `withBridgeTimeoutPause`, and a fresh timeout window begins when control returns.
+`timeout` is in seconds and defaults to 30. `0` disables the cell timeout unless a positive `tools.maxTimeout` caps it; nonzero values are clamped to `1..3600` seconds and by a positive `tools.maxTimeout` ceiling before being passed to `IdleTimeout`. The timeout is suspended while a host-side `wait()` on `agent()` / `completion()` handles is in flight: those calls emit reference-counted pause/resume events through `withBridgeTimeoutPause`, and a fresh timeout window begins when control returns.
 
 The pause/resume events are the sole mechanism that suspends the budget; `%pip` emits them while pip runs too. Compute, `stdout`/`stderr`, `log()`/`phase()`, and ordinary tool calls count against it. The tool combines caller, session, and watchdog abort signals with `AbortSignal.any(...)`; the backend does not arm a competing deadline. Backend availability discovery is also bounded by the cell's resolved timeout and cancellation signal.
 
@@ -183,7 +183,7 @@ The pause/resume events are the sole mechanism that suspends the budget; `%pip` 
 
 On abort/timeout:
 
-- The host sends `kill("SIGINT")` to the runner subprocess.
+- The host writes `{"type":"interrupt","id":…}` naming the cell, then interrupts it. On POSIX it sends `kill("SIGINT")` to the runner subprocess. On Windows, where Bun's `kill("SIGINT")` terminates the process, it sets a named auto-reset event (passed to the runner as `PI_PYTHON_INTERRUPT_EVENT`) that a runner thread turns into an in-process `SIGINT`.
 - The runner's exec-time signal handler raises `KeyboardInterrupt` inside the user code.
 - Result includes `cancelled=true`; a kernel timeout is annotated as `[timed out after <n>s; kernel interrupted, state kept]`, or `[timed out after <n>s; kernel killed, state gone]` when the kernel ignored the interrupt.
 - Between requests the runner installs `SIG_IGN` for SIGINT so a stray cancel does not tear down the kernel.

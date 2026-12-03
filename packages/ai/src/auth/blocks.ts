@@ -55,6 +55,19 @@ export function modelAccountPolicyBlockScope(modelId: string | undefined): strin
 	return `${MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX}${modelId}`;
 }
 
+const MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX = "model-limit:";
+
+/**
+ * Scope key for a usage or rate limit the provider stated for one model only
+ * (Devin "rate limit for this model"), keyed like {@link modelAccountPolicyBlockScope}.
+ * Unlike a policy refusal it carries a reset, so a sibling blocked under it
+ * still offers a retry time.
+ */
+export function modelUsageLimitBlockScope(modelId: string | undefined): string | undefined {
+	if (!modelId || modelId.includes("\0")) return undefined;
+	return `${MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX}${modelId}`;
+}
+
 const SERVICE_TIER_BLOCK_SCOPE_PREFIX = "service-tier:";
 
 /**
@@ -72,16 +85,18 @@ export function serviceTierBlockScope(
 	return `${SERVICE_TIER_BLOCK_SCOPE_PREFIX}${serviceTier}:${modelId}`;
 }
 
-/** Scope keys that a request must check, including model-policy constraints. */
+/** Scope keys that a request must check, including model-policy and model-limit constraints. */
 export function credentialBlockScopesForRequest(
 	strategy: CredentialRankingStrategy | undefined,
 	rankingContext: CredentialRankingContext,
 	blockScope: string | undefined,
 ): readonly string[] {
 	const scopes = strategy?.blockScopes?.(rankingContext) ?? (blockScope ? [blockScope] : []);
-	const modelPolicyScope = modelAccountPolicyBlockScope(rankingContext.modelId);
-	if (!modelPolicyScope || scopes.includes(modelPolicyScope)) return scopes;
-	return [...scopes, modelPolicyScope];
+	const modelScopes = [
+		modelAccountPolicyBlockScope(rankingContext.modelId),
+		modelUsageLimitBlockScope(rankingContext.modelId),
+	].filter((scope): scope is string => scope !== undefined && !scopes.includes(scope));
+	return modelScopes.length === 0 ? scopes : [...scopes, ...modelScopes];
 }
 
 /**
@@ -142,6 +157,14 @@ export class BlockStoreHealth {
 			{ err, store },
 		);
 	}
+}
+
+/** One live usage-limit block of a stored credential, as {@link CredentialBlocks.usageLimitBlocks} lists it. */
+export interface UsageLimitBlock {
+	credentialId: number;
+	/** The one model the provider limited; undefined for an account-wide limit. */
+	modelId?: string;
+	blockedUntilMs: number;
 }
 
 /** Dependencies for persisted rate-limit blocks and usage-report healing. */
@@ -391,6 +414,35 @@ export class CredentialBlocks implements BlocksApi {
 		return credentialId !== undefined && this.#exactBlockedUntil(credentialId, providerKey, blockScope) !== undefined;
 	}
 
+	/**
+	 * Live usage-limit blocks of every stored `provider` credential: the
+	 * unscoped (account-wide) and {@link modelUsageLimitBlockScope} scopes,
+	 * merged across this process and the persisted store. Auth, policy and
+	 * service-tier refusals are left out: they say nothing about quota.
+	 */
+	usageLimitBlocks(provider: string): UsageLimitBlock[] {
+		const blocks: UsageLimitBlock[] = [];
+		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			const providerKey = providerTypeKey(provider, credential.type);
+			const persisted = this.#readPersistedCredentialBlockScopes(id, providerKey);
+			const scopes = new Set<string>(persisted?.keys());
+			scopes.add("");
+			const scopedPrefix = `${providerKey}\0`;
+			for (const key of this.#credentialBackoff.keys()) {
+				if (key.startsWith(scopedPrefix)) scopes.add(key.slice(scopedPrefix.length));
+			}
+			for (const scope of scopes) {
+				const modelId = scope.startsWith(MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX)
+					? scope.slice(MODEL_USAGE_LIMIT_BLOCK_SCOPE_PREFIX.length)
+					: undefined;
+				if (scope !== "" && modelId === undefined) continue;
+				const blockedUntilMs = this.#exactBlockedUntil(id, providerKey, scope, persisted);
+				if (blockedUntilMs !== undefined) blocks.push({ credentialId: id, modelId, blockedUntilMs });
+			}
+		}
+		return blocks;
+	}
+
 	/** Explain a restricted pool with an org rejection and no unblocked account. */
 	describeOrgPolicyPoolExhaustion(
 		provider: string,
@@ -609,6 +661,21 @@ export class CredentialBlocks implements BlocksApi {
 		const providerKey = providerTypeKey(provider, "oauth");
 		if (this.#exactBlockedUntil(credentialId, providerKey, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE) !== undefined) {
 			this.clearScope(provider, credentialId, providerKey, OAUTH_REFRESH_FAILURE_BLOCK_SCOPE);
+		}
+	}
+
+	/**
+	 * A fresh interactive login supersedes the auth and policy verdicts recorded
+	 * against the old authorization (auth, refresh-failure, account and org
+	 * policy). Quota blocks stay: usage is per account, not per token. A still
+	 * denied account is re-blocked by its next refused request.
+	 */
+	clearForLogin(provider: string, credentialId: number): void {
+		const providerKey = providerTypeKey(provider, "oauth");
+		const persisted = this.#readPersistedCredentialBlockScopes(credentialId, providerKey);
+		for (const scope of PROTECTED_BLOCK_SCOPES) {
+			if (this.#exactBlockedUntil(credentialId, providerKey, scope, persisted) === undefined) continue;
+			this.clearScope(provider, credentialId, providerKey, scope);
 		}
 	}
 

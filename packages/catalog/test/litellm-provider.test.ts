@@ -417,14 +417,21 @@ describe("LiteLLM provider discovery", () => {
 		}
 	});
 
-	const discoverDeploymentLadders = async (ladders: readonly (readonly string[])[], api: Api = "openai-completions") => {
+	const discoverDeploymentLadders = async (
+		ladders: readonly (readonly string[])[],
+		api: Api = "openai-completions",
+	) => {
 		const deployments = ladders.map(levels => ({
 			model_name: api === "anthropic-messages" ? "claude-opus-4-7" : "coding-pro",
 			model_info: { reasoning_effort_levels: levels },
 		}));
 		const { models } = await rich(
 			{
-				[GROUP]: rows({ model_group: deployments[0]?.model_name, supports_vision: false, supports_reasoning: true }),
+				[GROUP]: rows({
+					model_group: deployments[0]?.model_name,
+					supports_vision: false,
+					supports_reasoning: true,
+				}),
 				[INFO]: rows(...deployments),
 			},
 			{ api, resolveApi: () => api },
@@ -435,8 +442,20 @@ describe("LiteLLM provider discovery", () => {
 	};
 
 	test.each([
-		["first order", [["low", "high", "none"], ["low", "max", "none"]]],
-		["reverse order", [["low", "max", "none"], ["low", "high", "none"]]],
+		[
+			"first order",
+			[
+				["low", "high", "none"],
+				["low", "max", "none"],
+			],
+		],
+		[
+			"reverse order",
+			[
+				["low", "max", "none"],
+				["low", "high", "none"],
+			],
+		],
 	] as const)("offers only the levels every deployment of a group accepts (%s)", async (_order, ladders) => {
 		const model = await discoverDeploymentLadders(ladders);
 		expect(model.thinking?.efforts).toEqual([Effort.Low]);
@@ -444,7 +463,14 @@ describe("LiteLLM provider discovery", () => {
 	});
 
 	test.each([
-		["both accept none", [["high", "none"], ["max", "none"]], "none"],
+		[
+			"both accept none",
+			[
+				["high", "none"],
+				["max", "none"],
+			],
+			"none",
+		],
 		["one omits none", [["high", "none"], ["max"]], undefined],
 	] as const)(
 		"keeps no effort dial when a group's deployments share no level (%s)",
@@ -787,21 +813,33 @@ describe("LiteLLM provider discovery", () => {
 		]);
 	});
 
-	test("uses LiteLLM tool support metadata when rich endpoints succeed", async () => {
-		const { byId } = await discover({
-			[MODELS]: ids("no-tools", "params-tools"),
+	test("reads LiteLLM tool support, ignoring /model_group/info defaulted false (#21061)", async () => {
+		// LiteLLM's ModelGroupInfo coerces unknown capability bools to `false` and params to `[]`.
+		const grouped = await discover({
+			[MODELS]: ids("unmapped", "provider-tools", "no-tool-params"),
 			[GROUP]: rows(
 				{
-					model_group: "no-tools",
-					providers: ["openai"],
-					supports_vision: false,
+					model_group: "unmapped",
+					providers: ["deepseek"],
 					supports_function_calling: false,
+					supported_openai_params: [],
 				},
-				{ model_group: "params-tools", supports_vision: false, supported_openai_params: ["tools"] },
+				{ model_group: "provider-tools", supports_function_calling: false, supported_openai_params: ["tools"] },
+				{
+					model_group: "no-tool-params",
+					supports_function_calling: false,
+					supported_openai_params: ["temperature"],
+				},
 			),
 		});
-		expect(byId("no-tools")?.supportsTools).toBe(false);
-		expect(byId("params-tools")?.supportsTools).toBe(true);
+		expect(grouped.byId("unmapped")?.supportsTools).toBeUndefined();
+		expect(grouped.byId("provider-tools")?.supportsTools).toBe(true);
+		expect(grouped.byId("no-tool-params")?.supportsTools).toBe(false);
+		const deployed = await discover({
+			[MODELS]: ids("deployment-no-tools"),
+			[V2]: rows({ model_name: "deployment-no-tools", model_info: { supports_function_calling: false } }),
+		});
+		expect(deployed.byId("deployment-no-tools")?.supportsTools).toBe(false);
 	});
 
 	test.each([

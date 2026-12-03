@@ -41,6 +41,7 @@ import {
 	clampsContextOverride,
 	resolveMaxContextWindow,
 } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { hasVertexUrlTemplate, vertexUrlTemplateValues } from "@oh-my-pi/pi-catalog/hosts";
 import { getBundledModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/bundled";
 import { applyCatalogMetrics, CatalogMetricsIndex, catalogMetricsOf } from "@oh-my-pi/pi-catalog/identity/metrics";
 import {
@@ -756,7 +757,29 @@ export class ModelRegistry {
 			if (learned === models) learned = models.slice();
 			learned[index] = projected;
 		}
-		return this.#orderImplicitProvidersLast(applyCatalogMetrics(learned, this.#catalogMetrics));
+		return this.#orderImplicitProvidersLast(
+			this.#dropUnaddressableModels(applyCatalogMetrics(learned, this.#catalogMetrics)),
+		);
+	}
+
+	/**
+	 * Rows no request can address. A Vertex partner-model row carries its address
+	 * as a template (`https://{location}-aiplatform.googleapis.com/v1/projects/{project}/…`),
+	 * and only `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT` or `GCLOUD_PROJECT` with
+	 * `GOOGLE_VERTEX_LOCATION`, `GOOGLE_CLOUD_LOCATION` or `VERTEX_LOCATION` fill
+	 * it (`resolveVertexRequest`). With either unset the request goes to the host
+	 * `{location}-aiplatform.googleapis.com`, which resolves to nothing, so the
+	 * row cannot be used and is not offered.
+	 *
+	 * A row whose api composes its own URL from the same values (`google-vertex`,
+	 * which raises a configuration error naming what is missing, and serves an
+	 * API key without a project at all) is addressed without the template and
+	 * stays.
+	 */
+	#dropUnaddressableModels(models: Model<Api>[]): Model<Api>[] {
+		if (vertexUrlTemplateValues()) return models;
+		const kept = models.filter(model => model.api === "google-vertex" || !hasVertexUrlTemplate(model.baseUrl));
+		return kept.length === models.length ? models : kept;
 	}
 
 	/**
@@ -3421,6 +3444,8 @@ export class ModelRegistry {
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
 			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
 			// read from per-deployment `model_info`.
 			// rich-v8 invalidates rosters the `/v1/models` fallback cached before the
@@ -3431,7 +3456,7 @@ export class ModelRegistry {
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v9`;
+			return `${providerConfig.provider}:litellm-rich-v10`;
 		}
 		return providerConfig.provider;
 	}

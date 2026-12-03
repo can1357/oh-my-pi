@@ -118,6 +118,7 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	timedOut: false,
 	movedCwd: false,
 	errexit: false,
+	exited: false,
 	...over,
 });
 

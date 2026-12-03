@@ -28,50 +28,23 @@ use std::{
 	cell::RefCell,
 	cmp::Reverse,
 	collections::{BinaryHeap, HashMap},
-	hash::{BuildHasherDefault, Hash, Hasher},
+	hash::{Hash, Hasher},
 	sync::atomic::{AtomicU32, Ordering},
 };
 
 use xutf::Unit;
 
-use crate::utok::{
-	chars, decode, lossy,
-	pretoken::{self, Splitter},
-	utf8_units,
+use crate::{
+	utils::Fx,
+	utok::{
+		chars, decode, lossy,
+		pretoken::{self, Splitter},
+		utf8_units,
+	},
 };
 
-/// Firefox/rustc Fx hash: multiplicative word-at-a-time mixing. Rank
-/// lookups hash short byte keys on every merge step; `SipHash` is the
+/// Rank lookups hash short byte keys on every merge step; `SipHash` is the
 /// dominant cost there (~30% end-to-end at the default hasher).
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl Hasher for FxHasher {
-	#[inline]
-	fn write(&mut self, bytes: &[u8]) {
-		const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-		let mut h = self.0;
-		let (words, mut b) = bytes.as_chunks::<8>();
-		for &chunk in words {
-			h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(SEED);
-		}
-		if let Some((&chunk, rest)) = b.split_first_chunk::<4>() {
-			h = (h.rotate_left(5) ^ u64::from(u32::from_le_bytes(chunk))).wrapping_mul(SEED);
-			b = rest;
-		}
-		for &byte in b {
-			h = (h.rotate_left(5) ^ u64::from(byte)).wrapping_mul(SEED);
-		}
-		self.0 = h;
-	}
-
-	#[inline]
-	fn finish(&self) -> u64 {
-		self.0
-	}
-}
-
-type Fx = BuildHasherDefault<FxHasher>;
 type FxMap = HashMap<Box<[u8]>, u32, Fx>;
 
 const SHORT_MAX: usize = 15;
@@ -477,10 +450,10 @@ pub struct BpeEncoding {
 	/// Apply Unicode NFC to input before splitting (Qwen3).
 	pub nfc:           bool,
 	/// HF `ignore_merges`: whole-piece vocab hit bypasses the merge loop
-	/// (GLM-5). The engine already short-circuits whole-piece hits, which
-	/// is proven equivalent for GLM-5 (see GLM tests); flag kept for
+	/// (GLM-5, Llama 4). The engine already short-circuits whole-piece hits,
+	/// which is proven equivalent for GLM-5 (see GLM tests); flag kept for
 	/// documentation and any future divergence.
-	#[allow(dead_code, reason = "retained to document the GLM-5 tokenizer behavior")]
+	#[allow(dead_code, reason = "retained to document the GLM-5 and Llama 4 tokenizer behavior")]
 	pub ignore_merges: bool,
 }
 

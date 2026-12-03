@@ -911,11 +911,13 @@ fn build_matcher(
 ) -> Result<Engine, String> {
 	// In the C locale each byte is a character, as GNU grep reads it: `.` and
 	// a bracket expression match one byte, and the classes, word edges and
-	// case folding are ASCII. A pattern byte that is not UTF-8 reaches grep as
-	// U+FFFD (the shell's and `-f`'s lossy reading), which only the Unicode
-	// matcher reads as one character, as before.
-	let ctype_utf8 = locale::ctype_is_utf8(host);
-	let utf8 = ctype_utf8
+	// case folding are ASCII. grep is in the C locale where any category the
+	// shell names cannot load, whatever `LC_CTYPE` names
+	// ([`locale::locale_is_utf8`]). A pattern byte that is not UTF-8 reaches
+	// grep as U+FFFD (the shell's and `-f`'s lossy reading), which only the
+	// Unicode matcher reads as one character, as before.
+	let locale_utf8 = locale::locale_is_utf8(host);
+	let utf8 = locale_utf8
 		|| patterns.iter().any(|pattern| pattern.contains(char::REPLACEMENT_CHARACTER));
 	let encoding = if utf8 { bre::Encoding::Utf8 } else { bre::Encoding::Bytes };
 	if mode == MatchMode::Perl {
@@ -940,7 +942,7 @@ fn build_matcher(
 
 	// GNU reads `-i` by the locale: glibc's case rules in a UTF-8 one, its
 	// dfa's in the C locale ([`bre::RangeCase`]).
-	let utf8_fold = ignore_case && ctype_utf8;
+	let utf8_fold = ignore_case && locale_utf8;
 	let case = if utf8_fold {
 		bre::RangeCase::Folded
 	} else if ignore_case {
@@ -993,7 +995,7 @@ fn build_matcher(
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
-		if ctype_utf8
+		if locale_utf8
 			&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 			&& let Ok(matcher) =
 				build_default_matcher(&utf8_classes_builder(&builder), &letters, patterns, utf8)
@@ -1017,7 +1019,7 @@ fn build_matcher(
 				.map_err(|error| error.gnu_message().to_owned())
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	if ctype_utf8
+	if locale_utf8
 		&& let Some(letters) = utf8_letter_patterns(&patterns, ignore_case)
 		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&letters)
 	{
@@ -3390,6 +3392,34 @@ mod tests {
 			}
 		}
 		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// GNU grep's `setlocale(LC_ALL, "")` keeps the C locale when any
+	/// category the shell names cannot load, whatever `LC_CTYPE` names: each
+	/// matcher that reads characters (classes, `.`, `-i`, `-F -i`) then sees
+	/// `é` as two bytes. Failure mode: grep matched `é` as one letter where GNU
+	/// grep 3.11 does not.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_unloadable_category_leaves_grep_in_the_c_locale() {
+		const MISSING: &str = "xx_YY.UTF-8";
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) || crate::locale::locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
+			eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
+			return;
+		}
+		for args in [&["-c", "[[:alpha:]]"][..], &["-c", "^.$"], &["-ci", "É"], &["-Fic", "É"]] {
+			for (collate, expected) in [(None, (0, "1\n")), (Some(MISSING), (1, "0\n"))] {
+				let (mut host, capture) = Host::for_test_async("grep", "é\n", "/");
+				host.set_test_var("LC_CTYPE", "C.UTF-8");
+				if let Some(collate) = collate {
+					host.set_test_var("LC_COLLATE", collate);
+				}
+				let code = run_parsed(args, &mut host).await;
+				assert_eq!((code, capture.out().as_str()), expected, "LC_COLLATE={collate:?} grep {args:?}");
+			}
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

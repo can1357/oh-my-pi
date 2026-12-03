@@ -167,6 +167,8 @@ export class TerminalImages {
 	readonly #kittyReady: Accessor<boolean>;
 	readonly #screenRows: Accessor<number>;
 	readonly #encoding = new Set<Promise<unknown>>();
+	/** `#encoding`'s size, reactive (see {@link pending}). */
+	readonly #encodingCount = signal(0);
 
 	constructor(options: TerminalImagesOptions) {
 		this.#capabilities = options.capabilities;
@@ -390,6 +392,25 @@ export class TerminalImages {
 		while (this.#encoding.size > 0) await Promise.allSettled(this.#encoding);
 	}
 
+	/**
+	 * Whether a kitty PNG conversion or SIXEL encode is running, so rows painted now may show an
+	 * image pending (reactive). The terminal backend keeps settled blocks out of history meanwhile:
+	 * rows written there are never painted again.
+	 */
+	pending(): boolean {
+		return this.#encodingCount() > 0;
+	}
+
+	/** Count `work` as running until it settles (see {@link pending}, {@link whenEncoded}). */
+	#track(work: Promise<unknown>): void {
+		this.#encoding.add(work);
+		this.#encodingCount.set(this.#encoding.size);
+		void work.finally(() => {
+			this.#encoding.delete(work);
+			this.#encodingCount.set(this.#encoding.size);
+		});
+	}
+
 	#acquire(source: ImageSource): Entry {
 		let entry = this.#entries.get(source.key);
 		if (!entry) {
@@ -461,8 +482,7 @@ export class TerminalImages {
 				result.set(null);
 			},
 		);
-		this.#encoding.add(encoding);
-		void encoding.finally(() => this.#encoding.delete(encoding));
+		this.#track(encoding);
 		return result;
 	}
 
@@ -495,8 +515,7 @@ export class TerminalImages {
 					result.set(null);
 				},
 			);
-			this.#encoding.add(converting);
-			void converting.finally(() => this.#encoding.delete(converting));
+			this.#track(converting);
 		}
 		return track ? entry.png() : entry.png.peek();
 	}

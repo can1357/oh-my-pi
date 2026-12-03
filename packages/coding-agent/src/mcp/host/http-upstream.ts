@@ -253,11 +253,13 @@ export class HttpUpstream implements MCPTransport {
 
 	/**
 	 * Legacy mode: open the optional GET stream for server-initiated messages.
-	 * Resolves once the stream is established, refused, the startup bound
-	 * passed or `signal` aborted, which gives up on a stream still being
-	 * opened and leaves an established one alone; reading continues in the
-	 * background and `onClose` fires when an established stream ends. No-op in
-	 * modern mode, which has no GET stream.
+	 * Resolves once the stream is established, refused (405, any other non-2xx,
+	 * or a body that is not `text/event-stream`), the startup bound passed or
+	 * `signal` aborted, which gives up on a stream still being opened and
+	 * leaves an established one alone; reading continues in the background.
+	 * The stream ending only drops the listener: the server may close it at any
+	 * time, and a lost session shows as a 404 on the next POST. No-op in modern
+	 * mode, which has no GET stream.
 	 */
 	async startSSEListener(signal?: AbortSignal): Promise<void> {
 		if (this.#mode !== "legacy" || !this.#connected || this.#sseConnection || signal?.aborted) return;
@@ -305,19 +307,16 @@ export class HttpUpstream implements MCPTransport {
 			await response.body?.cancel();
 			return;
 		}
-		if (response.status === 405 || !response.ok || !response.body) {
+		const contentType = response.headers.get("Content-Type") ?? "";
+		if (!response.ok || !response.body || !contentType.includes("text/event-stream")) {
 			await response.body?.cancel();
 			if (this.#sseConnection === connection) this.#sseConnection = null;
 			return;
 		}
 
-		// Established: read in the background. A stream that ends on its own
-		// (server restart, network drop) means the session is gone.
 		this.#trackBackgroundDrain(
 			this.#runSSEListener(response.body, this.#operationSignal(connection.signal)).finally(() => {
-				const wasConnected = this.#connected;
 				if (this.#sseConnection === connection) this.#sseConnection = null;
-				if (wasConnected) this.onClose?.();
 			}),
 		);
 	}

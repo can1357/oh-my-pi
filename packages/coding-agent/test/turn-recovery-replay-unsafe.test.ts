@@ -447,11 +447,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
-			const failed = msg([], { errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000" });
+			const failed = msg([], {
+				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				errorModelScoped: true,
+			});
 			expect(await rec().recordUsageLimitOutcome(failed)).toBe(true);
 			expect(mark).toHaveBeenCalledWith("anthropic", "test-session", {
 				retryAfterMs: expect.any(Number),
 				providerTimed: true,
+				modelScoped: true,
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 				signal: expect.any(AbortSignal),

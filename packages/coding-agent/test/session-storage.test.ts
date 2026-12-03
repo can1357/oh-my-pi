@@ -296,6 +296,14 @@ describe("deleteSessionWithArtifacts", () => {
 			const name = table.split(" ")[0];
 			db.run(`INSERT INTO ${name} (session_id, ${value}) VALUES (?, 'old'), ('other-session', 'live')`, [sessionId]);
 		}
+		db.run(`
+CREATE TABLE composer_prediction_offers (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL);
+CREATE TABLE composer_prediction_accepts (
+	offer_id INTEGER PRIMARY KEY REFERENCES composer_prediction_offers(id) ON DELETE CASCADE
+);
+		`);
+		db.run("INSERT INTO composer_prediction_offers VALUES (1, ?), (2, 'other-session')", [sessionId]);
+		db.run("INSERT INTO composer_prediction_accepts VALUES (1), (2)");
 		db.close();
 		// Nested subagent transcript under the artifacts dir, like a real run leaves.
 		const nestedPath = path.join(artifactsDir(), "subagent.jsonl");
@@ -316,6 +324,8 @@ describe("deleteSessionWithArtifacts", () => {
 		expect(column(historyDbPath, "SELECT prompt FROM history")).toEqual(["other prompt"]);
 		expect(column(historyDbPath, "SELECT session_id FROM session_titles")).toEqual(["other-session"]);
 		expect(column(historyDbPath, "SELECT session_id FROM session_recaps")).toEqual(["other-session"]);
+		expect(column(historyDbPath, "SELECT session_id FROM composer_prediction_offers")).toEqual(["other-session"]);
+		expect(column(historyDbPath, "SELECT CAST(offer_id AS TEXT) FROM composer_prediction_accepts")).toEqual(["2"]);
 		const ftsSql = "SELECT h.prompt FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?";
 		expect(column(historyDbPath, ftsSql, `"${marker}"`)).toEqual([]);
 		for (const table of statsTables) expect(column(statsDbPath, `SELECT session_file FROM ${table}`)).toEqual([keep]);
@@ -444,6 +454,59 @@ describe("FileSessionStorage.writeTextSync", () => {
 		expect(() => storage.writeTextSync(sessionPath, "replacement\n")).toThrow(message);
 		vi.restoreAllMocks();
 		expect(fs.statSync(sessionPath).ino).toBe(original.ino);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("rejects a stale expectedSize before staging the replacement", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		// A publish whose freshness token is already wrong can only fail the
+		// locked re-check, so it must not stage the full body first: on a
+		// multi-hundred-MB transcript every contested attempt would otherwise
+		// pay a whole-file temp write.
+		const write = fs.writeFileSync;
+		let staged = 0;
+		vi.spyOn(fs, "writeFileSync").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			write(file, content, options);
+		});
+		expect(() => storage.writeTextSync(sessionPath, "replacement\n", { expectedSize: 1 })).toThrow(
+			SessionWriteConflictError,
+		);
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("rejects a stale expectedSize before staging on the atomic path", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		const write = fs.promises.writeFile;
+		let staged = 0;
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			return write.call(fs.promises, file, content, options);
+		});
+		await expect(storage.writeTextAtomic(sessionPath, "replacement\n", { expectedSize: 1 })).rejects.toBeInstanceOf(
+			SessionWriteConflictError,
+		);
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
+		expect(read()).toBe("original\n");
+		await expectOnlySession();
+	});
+
+	it("skips staging when the commit guard is already superseded", async () => {
+		storage.writeTextSync(sessionPath, "original\n");
+		const write = fs.promises.writeFile;
+		let staged = 0;
+		vi.spyOn(fs.promises, "writeFile").mockImplementation((file, content, options) => {
+			if (typeof file === "string" && path.dirname(file) === tempDir && file.endsWith(".tmp")) staged++;
+			return write.call(fs.promises, file, content, options);
+		});
+		await storage.writeTextAtomic(sessionPath, "replacement\n", { commitGuard: () => false });
+		vi.restoreAllMocks();
+		expect(staged).toBe(0);
 		expect(read()).toBe("original\n");
 		await expectOnlySession();
 	});

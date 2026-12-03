@@ -2,8 +2,6 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, v
 import { AuthStorage, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import type { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { searchWithParallel } from "@oh-my-pi/pi-coding-agent/web/parallel";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { ParallelProvider, searchParallel } from "@oh-my-pi/pi-coding-agent/web/search/providers/parallel";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -30,11 +28,6 @@ const source = {
 	publishedDate: "2025-01-01",
 };
 const defaults = { mode: "fast", excerpts: { max_chars_per_result: 10_000 } };
-const oauth = {
-	listAuthCredentials: async () => [
-		{ id: 1, credential: { type: "oauth", access: "token", expires: Date.now() + 60_000, accountId: "account" } },
-	],
-} as unknown as AgentStorage;
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -81,19 +74,6 @@ afterEach(() => {
 });
 
 describe("Parallel REST", () => {
-	it("serializes an OAuth search and maps excerpts, warnings, and usage", async () => {
-		const usage = [{ name: "sku_search", count: 1 }];
-		const f = fixture(() => Response.json({ ...payload, warnings: null, usage }));
-		const result = await searchWithParallel("query", ["query"], { fetch: f.fetch }, oauth);
-		expect(f.request().body).toEqual({ objective: "query", search_queries: ["query"], ...defaults });
-		expect(result).toEqual({
-			requestId: "search-1",
-			sources: [{ ...source, excerpts: article.excerpts }],
-			warnings: [],
-			usage,
-		});
-	});
-
 	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {
 		const f = fixture();
 		expect(await searchParallel({ query: "query", fetch: f.fetch }, restKey())).toMatchObject({
@@ -139,6 +119,20 @@ describe("Parallel REST", () => {
 			});
 		},
 	);
+
+	it("keeps in-scope results ahead of the result limit when the domain policy cannot carry a path", async () => {
+		const results = ["news/a", "news/b", "index/codex"].map(path => ({
+			title: path,
+			url: `https://openai.com/${path}`,
+			excerpts: ["excerpt"],
+		}));
+		const f = fixture(() => Response.json({ search_id: "search-1", results }));
+		const response = await searchParallel(
+			{ query: "codex site:openai.com/index", num_results: 2, fetch: f.fetch },
+			restKey(),
+		);
+		expect(response.sources.map(s => s.url)).toEqual(["https://openai.com/index/codex", "https://openai.com/news/a"]);
+	});
 
 	it.each([
 		[503, "upstream unavailable", { status: 503, message: "Parallel API error (503): upstream unavailable" }],

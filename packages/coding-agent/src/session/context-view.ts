@@ -421,7 +421,7 @@ function finalizeToolOutputGroups(state: SnapshotBuildState): void {
 /** Sample once on open without session hooks, provider transforms, or file I/O. */
 export function buildSessionContextView(
 	session: AgentSession,
-	breakdown: ContextBreakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true }),
+	breakdown: ContextBreakdown = computeSessionContextBreakdown(session),
 ): ContextViewData {
 	const categories: ContextViewCategory[] = CONTEXT_CATEGORIES.map(({ id, label }) => ({
 		id,

@@ -6,6 +6,7 @@ import {
 	hyperlinksDefault,
 	hyperlinksOverride,
 	imageProtocolFromEnv,
+	italicsDefault,
 	rawBackspaceIsCtrl,
 	synchronizedOutputDefault,
 	synchronizedOutputOverride,
@@ -211,6 +212,7 @@ describe("images from the environment", () => {
 		["trueColor", {}, direct, null],
 		["warp", {}, { ...direct, platform: "win32" as const }, null],
 		["warp", {}, { ...direct, platform: "linux" as const, wsl: true }, null],
+		["warp", {}, direct, "iterm"],
 		["ghostty", { HERDR_ENV: "1" }, direct, null],
 		["kitty", { PASEO_TERMINAL_ID: "t" }, direct, null],
 		["base", { TERM: "screen-256color" }, direct, "kitty"],
@@ -277,5 +279,21 @@ describe("raw 0x08 backspace", () => {
 		[{ SSH_CONNECTION: "a", PI_TUI_RAW_BACKSPACE_IS_CTRL: "1" }, true],
 	] as const)("%j → %s", (env, expected) => {
 		expect(rawBackspaceIsCtrl(env)).toBe(expected);
+	});
+});
+
+describe("italics support", () => {
+	it.each([
+		[{ TERM: "screen" }, false],
+		[{ TERM: "screen-256color" }, false],
+		[{ TERM: "screen.xterm-256color" }, false],
+		[{ TERM: "xterm-256color", BYOBU_TERM: "screen-256color", TMUX: "/tmp/tmux-1000/default,1,0" }, false],
+		[{ TERM: "tmux-256color" }, true],
+		[{ TERM: "tmux-256color", BYOBU_TERM: "tmux-256color", TMUX: "/tmp/tmux-1000/default,1,0" }, true],
+		[{ TERM: "xterm-256color" }, true],
+		[{}, true],
+	] as const)("%j → %s", (env, expected) => {
+		expect(italicsDefault(env)).toBe(expected);
+		expect(capabilitiesFromEnv(env, { id: "base", ...direct }).italics).toBe(expected);
 	});
 });

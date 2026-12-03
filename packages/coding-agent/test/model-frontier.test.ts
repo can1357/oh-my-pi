@@ -65,7 +65,8 @@ describe("frontierModels", () => {
 			family: "Claude",
 			price: 10,
 			int: 70,
-			tps: 60,
+			// The preferred route's speed, not the fastest reseller's.
+			tps: 50,
 		});
 		expect(point!.routes).toHaveLength(3);
 		expect(point!.providers).toHaveLength(3);
@@ -80,6 +81,19 @@ describe("frontierModels", () => {
 			{ providerOrder: ["openrouter"] },
 		);
 		expect(point!.id).toBe("openrouter/anthropic/claude-opus-4.5");
+	});
+
+	test("the point's Int and t/s are the preferred route's, else the next scored route's", () => {
+		const fable = { input: 5, output: 25 };
+		const [point] = frontierModels(
+			items(
+				model("openrouter/anthropic/claude-fable-5.1", { ...fable, int: 65.7, tps: 66 }),
+				model("anthropic/claude-fable-5-1", { ...fable, int: 49.3 }),
+				model("kilo/anthropic/claude-fable-5.1", { ...fable, int: 49.3, tps: 89 }),
+			),
+			{ providerOrder: ["anthropic", "kilo"] },
+		);
+		expect(point).toMatchObject({ id: "anthropic/claude-fable-5-1", int: 49.3, tps: 89 });
 	});
 
 	test("distinct models sharing a prefix stay apart", () => {
@@ -105,8 +119,8 @@ describe("frontierModels", () => {
 		);
 		expect(points.map(point => [point.id, point.int])).toEqual([
 			// The plain row is preferred over a variant of the same provider.
-			["openai/gpt-5.5", 68],
-			["zai/glm-4.6", 50],
+			["openai/gpt-5.5", 60],
+			["zai/glm-4.6", 48],
 		]);
 		expect(points[0]!.name).toBe("GPT-5.5");
 	});

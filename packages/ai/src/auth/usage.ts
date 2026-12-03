@@ -48,6 +48,7 @@ import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } from "./types";
 import {
+	blockUsageReports,
 	dedupeUsageReports,
 	isUsageLimitExhausted,
 	scopedUsageLimits,
@@ -424,6 +425,7 @@ export class UsageService implements UsageApi {
 			const report = await providerImpl.fetchUsage(params, {
 				fetch: this.fetch,
 				logger: this.logger,
+				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
 			});
 			// Attribute the report to the credential's organization. The orgId and
@@ -466,6 +468,23 @@ export class UsageService implements UsageApi {
 		}
 	}
 
+	/**
+	 * Hold every account on the endpoint for the provider's failure backoff, or the server's
+	 * `Retry-After` when longer. The hold lives in the shared cache, so other sessions stop probing too.
+	 */
+	#recordRateLimit(request: UsageRequestDescriptor, retryAfter: string | null): void {
+		const key = this.#deps.cache.throttleKey(request);
+		const now = Date.now();
+		const seconds = Number(retryAfter ?? Number.NaN);
+		const headerUntil = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retryAfter ?? "");
+		const expiresAt = Math.max(
+			now + (this.providerFor(request.provider)?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS),
+			Number.isFinite(headerUntil) ? headerUntil : 0,
+			this.#deps.cache.get<null>(key)?.expiresAt ?? 0,
+		);
+		this.#deps.cache.set(key, { value: null, expiresAt });
+	}
+
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
@@ -486,6 +505,10 @@ export class UsageService implements UsageApi {
 
 		const failure = this.#deps.cache.get<number | null>(failureKey);
 		if (failure && failure.expiresAt > now) {
+			return this.#deps.cache.lastGood(cacheKey);
+		}
+		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+		if (throttle && throttle.expiresAt > now) {
 			return this.#deps.cache.lastGood(cacheKey);
 		}
 
@@ -777,8 +800,14 @@ export class UsageService implements UsageApi {
 				if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				continue;
 			}
+			// Probe with the key requests send (KeyCascade): a runtime or models.yml
+			// key outranks stored rows, extension keys and env keys, and an
+			// unresolvable one fails closed instead of exposing an ambient env key.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const configKey = this.#deps.overrides.configKey(providerId);
+			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
-			if (entries.length > 0) {
+			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
 					this.#deps.pool.replace(providerId, dedupedEntries);
@@ -786,36 +815,7 @@ export class UsageService implements UsageApi {
 				entries = dedupedEntries;
 			}
 
-			// A declared OAuth bearer env list means usage probes must ignore stored
-			// API keys and borrowed API-key env aliases. Even when an API-key row
-			// exists, fall back to the provider's own OAuth env bearer.
-			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
-			if (oauthTokenEnv) {
-				let hasUsableStoredOAuthCredential = false;
-				for (const entry of entries) {
-					if (entry.credential.type !== "oauth") continue;
-					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
-					if (providerImpl.supports && !providerImpl.supports(request)) continue;
-					// Same stored-row attribution contract as the generic loop
-					// below (e.g. xai-oauth probes take this path).
-					request.credentialId = entry.id;
-					requests.push(request);
-					hasUsableStoredOAuthCredential = true;
-				}
-				const oauthToken = $pickenv(...oauthTokenEnv);
-				if (!hasUsableStoredOAuthCredential && oauthToken) {
-					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
-					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
-				}
-				continue;
-			}
-
-			if (entries.length === 0) {
-				// Probe with the key requests send (KeyCascade): a models.yml apiKey
-				// outranks extension and env keys, and an unresolvable one fails
-				// closed instead of exposing an ambient env key.
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const configKey = this.#deps.overrides.configKey(providerId);
+			if (runtimeKey || configKey !== undefined || (!oauthTokenEnv && entries.length === 0)) {
 				// A models.yml key belongs to its gateway, not necessarily to the public
 				// provider sharing its id. Only use it with an explicitly registered usage
 				// adapter. Built-in adapters can ignore baseUrl and call a fixed public host.
@@ -841,6 +841,29 @@ export class UsageService implements UsageApi {
 				const request = usageRequest(provider, { type: "api_key", apiKey }, baseUrl);
 				if (providerImpl.supports && !providerImpl.supports(request)) continue;
 				requests.push(request);
+				continue;
+			}
+
+			// A declared OAuth bearer env list means usage probes must ignore stored
+			// API keys and borrowed API-key env aliases. Even when an API-key row
+			// exists, fall back to the provider's own OAuth env bearer.
+			if (oauthTokenEnv) {
+				let hasUsableStoredOAuthCredential = false;
+				for (const entry of entries) {
+					if (entry.credential.type !== "oauth") continue;
+					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
+					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					// Same stored-row attribution contract as the generic loop
+					// below (e.g. xai-oauth probes take this path).
+					request.credentialId = entry.id;
+					requests.push(request);
+					hasUsableStoredOAuthCredential = true;
+				}
+				const oauthToken = $pickenv(...oauthTokenEnv);
+				if (!hasUsableStoredOAuthCredential && oauthToken) {
+					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+				}
 				continue;
 			}
 
@@ -982,8 +1005,35 @@ export class UsageService implements UsageApi {
 		).then(reports => reports.map((report, index) => tagReportCredentialId(report, requests[index])));
 	}
 
-	/** Fetch all providers’ current usage reports, sharing concurrent polls. */
+	/**
+	 * Fetch all providers’ current usage reports, sharing concurrent polls.
+	 * Stored providers without a usage endpoint report what their retry-after
+	 * blocks say ({@link blockUsageReports}).
+	 */
 	async reports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
+		const reports = await this.#fetchReports(options);
+		const derived = this.#blockReports(reports, options?.provider);
+		return derived.length === 0 ? reports : [...(reports ?? []), ...derived];
+	}
+
+	/**
+	 * Block-derived reports for stored providers with no usage provider. A
+	 * provider already in `reports` is skipped: a broker derives its own.
+	 */
+	#blockReports(reports: readonly UsageReport[] | null, only: Provider | undefined): UsageReport[] {
+		const reported = new Set(reports?.map(report => report.provider));
+		const nowMs = Date.now();
+		const derived: UsageReport[] = [];
+		for (const provider of this.#deps.pool.providers()) {
+			if ((only !== undefined && provider !== only) || reported.has(provider) || this.providerFor(provider))
+				continue;
+			const blocks = this.#deps.blocks.usageLimitBlocks(provider);
+			derived.push(...blockUsageReports(provider, this.#deps.pool.entries(provider), blocks, nowMs));
+		}
+		return derived;
+	}
+
+	async #fetchReports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
 		// The broker owns its providers' reports; runtime providers registered
 		// only in this process still need local per-credential probes.
 		const storeOverride = this.#deps.store.fetchUsageReports?.bind(this.#deps.store);
