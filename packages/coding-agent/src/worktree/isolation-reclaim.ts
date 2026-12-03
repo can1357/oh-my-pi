@@ -8,8 +8,9 @@
  * {@link ISOLATION_RECLAIM_INTERVAL_MS} removes the sandboxes that are
  * provably abandoned:
  * - the owner marker parses and names a process that is gone (pid plus start
- *   token), re-checked right before removal so a slot re-claimed by a new run
- *   in the meantime is kept;
+ *   token), re-checked under the slot lock new runs claim slots with
+ *   (`withIsolationSlotLock`), where the sandbox is moved out of its slot
+ *   before removal, so a slot re-claimed by a new run in the meantime is kept;
  * - the marker, written once when the sandbox was created, is at least the
  *   configured age;
  * - the dir is not a `.retained-*` workspace, kept on purpose because its
@@ -26,8 +27,15 @@ import {
 	RETAINED_IN_PLACE_FILE,
 	RETAINED_ISOLATION_INFIX,
 	readIsolationOwner,
+	withIsolationSlotLock,
 } from "../task/isolation-ownership";
-import { managedGitWorktrees } from "./git-managed";
+import { managedGitWorktrees, removeTaskIsolation } from "./git-managed";
+
+/**
+ * Infix of a sandbox moved out of its slot for removal (`<dir>.reclaim-<unique>`).
+ * It keeps its marker, so an interrupted removal is finished by a later pass.
+ */
+const RECLAIM_TOMB_INFIX = ".reclaim-";
 
 /** Minimum time between reclaim passes. Sandboxes qualify only after days, so daily is enough. */
 export const ISOLATION_RECLAIM_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -75,14 +83,39 @@ export async function reclaimAbandonedIsolations(minAgeMs: number): Promise<numb
 		if (path.basename(entry.path).includes(RETAINED_ISOLATION_INFIX)) continue;
 		if (!(await isAbandoned(entry.path, minAgeMs))) continue;
 		try {
-			await entry.remove();
-			reclaimed += 1;
+			if (await reclaimAbandonedIsolation(entry.path, minAgeMs)) reclaimed += 1;
 		} catch (error) {
 			logger.warn("Failed to reclaim abandoned task isolation", { path: entry.path, error: String(error) });
 		}
 	}
 	if (reclaimed > 0) logger.info("Reclaimed abandoned task isolations", { count: reclaimed });
 	return reclaimed;
+}
+
+/**
+ * Remove sandbox `dir` if it is still abandoned. The check and the move out of
+ * the deterministic slot happen under the slot lock a new run holds while it
+ * swaps in its own marker, so a slot re-claimed after `dir` was classified
+ * keeps its new sandbox; removal then works on the moved dir only. Returns
+ * whether the sandbox was removed.
+ */
+export async function reclaimAbandonedIsolation(dir: string, minAgeMs: number): Promise<boolean> {
+	let tomb = dir;
+	if (path.basename(dir).includes(RECLAIM_TOMB_INFIX)) {
+		// Left by an interrupted removal; no run claims this path.
+		if (!(await isAbandoned(dir, minAgeMs))) return false;
+	} else {
+		const moved = await withIsolationSlotLock(async () => {
+			if (!(await isAbandoned(dir, minAgeMs))) return undefined;
+			const target = `${dir}${RECLAIM_TOMB_INFIX}${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
+			await fs.rename(dir, target);
+			return target;
+		});
+		if (moved === undefined) return false;
+		tomb = moved;
+	}
+	await removeTaskIsolation(tomb);
+	return true;
 }
 
 /** Whether `dir`'s marker is old enough and names a recorded owner that is no longer running. */

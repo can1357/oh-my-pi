@@ -39,7 +39,7 @@ import { startDaemon } from "../ovnfs/daemon";
 import { type CheckoutRecord, OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "../ovnfs/task-record";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
 import { vacateIsolationSlot } from "./isolation-runner";
-import { writeIsolationOwner } from "./isolation-ownership";
+import { claimIsolationSlot, writeIsolationOwner } from "./isolation-ownership";
 import { captureIsolationBaseline, taskIsolationBaseDir, type WorktreeBaseline } from "./worktree";
 
 /** The part of ovnfs's `diff` reply used here. */
@@ -209,7 +209,11 @@ async function claimFreeSlot(baseDir: string): Promise<boolean> {
 export function ovnfsWorkspace(command: string, session?: string): OpenWorkspace {
 	return async (repoRoot, agentId) => {
 		const baseDir = taskIsolationBaseDir(repoRoot, agentId);
-		if (!(await claimFreeSlot(baseDir))) {
+		// A fresh slot needs no lock: a reclaimer that still saw the old slot
+		// would have made the `mkdir` fail, sending this run down the reuse path.
+		if (await claimFreeSlot(baseDir)) {
+			await writeIsolationOwner(baseDir, agentId);
+		} else {
 			// A dead run with this id may still record a checkout. Reusing the slot
 			// deletes that record, so a removal that fails has to move the record
 			// and its owner marker aside first — or leave them and refuse the slot.
@@ -233,10 +237,8 @@ export function ovnfsWorkspace(command: string, session?: string): OpenWorkspace
 					error: message,
 				});
 			}
-			await fs.rm(baseDir, { recursive: true, force: true });
-			await fs.mkdir(baseDir, { recursive: true });
+			await claimIsolationSlot(baseDir, agentId);
 		}
-		await writeIsolationOwner(baseDir, agentId);
 		const checkout = checkoutName(agentId);
 		// The record is written once the daemon is reachable and before `new`
 		// returns, so a crash or a lost reply still names the checkout. It is
