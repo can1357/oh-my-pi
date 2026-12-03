@@ -124,6 +124,38 @@ describe("rebuilt transcript turn footers", () => {
 		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
 		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
 	});
+	it("closes the turn on a TTSR-rewound reply whose rerun never came", () => {
+		const render = (after: AgentMessage[]) => {
+			const ctx = createInteractiveModeContext();
+			const helpers = new UiHelpers(ctx);
+			ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+			helpers.renderSessionContext({
+				messages: [
+					user("explain", AT),
+					{ ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage,
+					{
+						role: "custom",
+						customType: "ttsr-injection",
+						content: "Check the claim before continuing.",
+						display: false,
+						attribution: "agent",
+						details: { rules: ["verify-claims"], matched: {} },
+						timestamp: AT + 1_500,
+					} as unknown as AgentMessage,
+					...after,
+				],
+			} as unknown as SessionContext);
+			return footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		};
+
+		// The next prompt starts a new turn: the rewound request was the last of its own.
+		expect(render([user("next", AT + 10_000), assistant("next", 300, 10, AT + 11_000)])).toEqual([
+			expect.stringContaining("210 tokens"),
+			expect.stringContaining("310 tokens"),
+		]);
+		// The transcript ends there and no run streams: no rerun is coming.
+		expect(render([])).toEqual([expect.stringContaining("210 tokens")]);
+	});
 	it("keeps the footer of an Esc-aborted reply that a judged rule warning follows", () => {
 		const ctx = createInteractiveModeContext();
 		const helpers = new UiHelpers(ctx);

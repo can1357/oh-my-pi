@@ -507,6 +507,16 @@ export class UiHelpers {
 		// A clipped replay can open partway through a run: until a run starts in view, the tally would
 		// cover only the replayed part, so that run gets no totals.
 		let runStartUnseen = sessionContext.clipped === true;
+		// The TTSR-rewound reply whose rerun has not come yet: as live, the turn closes on it when the
+		// next turn starts or the transcript ends without one.
+		let rewoundReply: { view: AssistantView; message: AssistantMessage } | undefined;
+		const settleRewoundReply = () => {
+			const rewound = rewoundReply;
+			if (!rewound) return;
+			rewoundReply = undefined;
+			const summary = turnUsage.close(rewound.message, turnStartedAt);
+			if (summary && !runStartUnseen) rewound.view.turnUsage.set(summary);
+		};
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usage = pendingUsage;
@@ -707,11 +717,13 @@ export class UiHelpers {
 					);
 				}
 				// A rewound reply's run goes on in its rerun, as on the live path.
-				const turnSummary = turnUsage.add(message, turnStartedAt, { ended: !rewoundByStreamRule(messages, i) });
+				const rewound = rewoundByStreamRule(messages, i);
+				const turnSummary = turnUsage.add(message, turnStartedAt, { ended: !rewound });
 				if (turnSummary && !runStartUnseen) (lastSegment ?? assistant).turnUsage.set(turnSummary);
+				rewoundReply = rewound ? { view: lastSegment ?? assistant, message } : undefined;
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
-				if (message.stopReason !== "toolUse") runStartUnseen = false;
+				if (message.stopReason !== "toolUse" && !rewound) runStartUnseen = false;
 				pendingUsage =
 					cfgDisplayShowTokenUsage.get(ctx.settings) && assistantUsageIsBilled(message.usage)
 						? message.usage
@@ -830,6 +842,7 @@ export class UiHelpers {
 				// Only genuinely user-attributed prompts anchor the delta; a mid-run
 				// agent-attributed `user` message (advisor tool-loop redirect) must not.
 				if (message.role === "user" && message.attribution !== "agent") {
+					settleRewoundReply();
 					turnStartedAt = message.timestamp;
 					turnUsage.reset();
 					runStartUnseen = false;
@@ -840,6 +853,7 @@ export class UiHelpers {
 				// continuation reminders (todo, plan) are persisted developer messages
 				// WITHOUT the synthetic marker, so their anchor survives the rebuild.
 				if (message.role === "developer" && message.synthetic) {
+					settleRewoundReply();
 					// A deliberate operator action (`.`, `c` continue shortcut) is the
 					// turn's own prompt: anchor the delta to it instead of clearing.
 					turnStartedAt = message.userInitiated ? message.timestamp : undefined;
@@ -847,6 +861,7 @@ export class UiHelpers {
 					runStartUnseen = false;
 				}
 				if (message.role === "custom" && isUserTurnInitiator(message as CustomMessage)) {
+					settleRewoundReply();
 					turnStartedAt = message.timestamp;
 					turnUsage.reset();
 					runStartUnseen = false;
@@ -855,6 +870,8 @@ export class UiHelpers {
 			}
 		}
 		flushPendingUsage();
+		// An idle transcript has no rerun coming; a streaming one may still bring it.
+		if (!ctx.viewSession.isStreaming) settleRewoundReply();
 
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.
