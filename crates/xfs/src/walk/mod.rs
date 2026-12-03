@@ -256,6 +256,8 @@ pub enum Action {
 	Skip,
 	/// Leave the entry out and do not descend into it.
 	SkipDir,
+	/// Keep the entry but do not descend into it (fd's `--prune`).
+	Prune,
 	/// End the walk as soon as in-flight directories finish.
 	Stop,
 }
@@ -341,9 +343,10 @@ const BATCHES_PER_WORKER: usize = 4;
 /// push outputs into the vector it is given. A directory's outputs are sent
 /// as one non-empty [`Batch`] through a bounded channel: a consumer that stops
 /// polling pauses the walk, and dropping the [`Walk`] cancels it. A
-/// directory's [`Action::SkipDir`] prunes it, [`Action::Stop`] ends the walk;
-/// `Skip` and `Continue` are the same here. Unreadable directories below the
-/// root are skipped and reported by [`Walk::into_errors`].
+/// directory's [`Action::SkipDir`] or [`Action::Prune`] prunes it,
+/// [`Action::Stop`] ends the walk; `Skip` and `Continue` are the same here.
+/// Unreadable directories below the root are skipped and reported by
+/// [`Walk::into_errors`].
 ///
 /// # Errors
 /// [`WalkError::Root`] when `root` cannot be opened as a directory.
@@ -455,10 +458,11 @@ impl Collection {
 
 /// Collects the entries below `root` that `filter` keeps.
 ///
-/// The filter returns [`Action::Continue`] to keep an entry; `Skip` drops an
-/// entry, `SkipDir` drops a directory
-/// with its subtree, `Stop` ends the walk keeping what was collected. The
-/// filter runs concurrently on walker tasks and may rewrite a kept entry's
+/// The filter returns [`Action::Continue`] to keep an entry; `Prune` keeps a
+/// directory without its subtree, `Skip` drops an entry, `SkipDir` drops a
+/// directory with its subtree, `Stop` ends the walk keeping what was
+/// collected. The filter runs concurrently on walker tasks and may rewrite a
+/// kept entry's
 /// `file_type`, `size`, and `mtime` (say, to describe a symlink's target);
 /// descent still follows the listed type. With `sorted`, entries come back in
 /// byte order of their paths; otherwise in no particular order. Dropping the
