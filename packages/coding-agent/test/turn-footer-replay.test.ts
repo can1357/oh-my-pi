@@ -87,4 +87,32 @@ describe("rebuilt transcript turn footers", () => {
 			},
 		]);
 	});
+	it("keeps a TTSR-rewound reply inside its turn: one footer, on the rerun, with both requests", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const rewound = { ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage;
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				rewound,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("final", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = ctx.shell.transcript
+			.blocks()
+			.flatMap(block =>
+				withRole(block.node, "omp.turn.usage").map(footer => (footer.props() as { title?: unknown }).title),
+			);
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+	});
 });

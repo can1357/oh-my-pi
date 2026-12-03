@@ -230,6 +230,17 @@ export function imageLinksForMessage(
 	});
 }
 
+/** Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rule's reminder follows it. */
+function rewoundByStreamRule(messages: readonly AgentMessage[], index: number): boolean {
+	const reply = messages[index];
+	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
+	for (let next = index + 1; next < messages.length; next++) {
+		const message = messages[next];
+		if (message.role === "toolResult" || message.role === "developer") continue;
+		return message.role === "custom" && message.customType === "ttsr-injection";
+	}
+	return false;
+}
 export class UiHelpers {
 	/**
 	 * Tail of the transcript-replay chain. A replay stages the transcript and swaps the live block
@@ -686,7 +697,8 @@ export class UiHelpers {
 						jsx(StrippedToolCalls, { count: strippedToolCalls, visible: () => ctx.toolActivity !== "hidden" }),
 					);
 				}
-				const turnSummary = turnUsage.add(message, turnStartedAt);
+				// A rewound reply's run goes on in its rerun, as on the live path.
+				const turnSummary = turnUsage.add(message, turnStartedAt, { ended: !rewoundByStreamRule(messages, i) });
 				if (turnSummary && !runStartUnseen) (lastSegment ?? assistant).turnUsage.set(turnSummary);
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
