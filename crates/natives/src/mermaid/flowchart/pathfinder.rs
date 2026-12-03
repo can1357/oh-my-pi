@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet},
+	ops::ControlFlow,
+};
 
 use super::{GridCoord, NodeId};
 use crate::utils::Fx;
@@ -83,6 +86,9 @@ const MIN_ROUTING_MARGIN: i32 = 8;
 const AVOID_PENALTY: i32 = 1_000;
 const MIN_EXPANSION_BUDGET: i64 = 256;
 const MAX_EXPANSION_BUDGET: i64 = 50_000;
+/// A search moves to a dense store after expanding this share (1 in N) of its
+/// area.
+const DENSE_SHARE: i64 = 32;
 
 fn search_bounds_for<S: ::std::hash::BuildHasher>(
 	grid: &HashMap<GridCoord, NodeId, S>,
@@ -160,33 +166,115 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 	let bounds = search_bounds_for(grid, from, to);
 	let mut queue = MinHeap::default();
 	queue.push(QueueItem { coord: from, priority: 0 });
-
-	// Fx, not `SipHash`: hashing was most of the search time, and the expansion
-	// budget caps how many cells colliding keys could slow down.
-	let mut cells: HashMap<GridCoord, Cell, Fx> = HashMap::default();
-	cells.insert(from, Cell { cost: 0, step: None, blocked: false, avoided: false });
 	let mut expansions = 0;
-
-	while let Some(item) = queue.pop() {
-		if expansions >= bounds.expansion_limit {
-			return None;
+	let mut sparse = Sparse { cells: HashMap::default(), grid, avoid, to };
+	sparse
+		.cells
+		.insert(from, Cell { cost: 0, step: None, blocked: false, avoided: false });
+	// A dense store costs its whole area up front, so a search moves to one
+	// only once it has expanded a share of that area. The budget bounds its
+	// memory, and the store needs the source inside the clipped box.
+	let width = i64::from(bounds.max_x) - i64::from(bounds.min_x) + 1;
+	let height = i64::from(bounds.max_y) - i64::from(bounds.min_y) + 1;
+	let area = width.saturating_mul(height);
+	let pause = if inside_bounds(from, bounds) && area <= MAX_EXPANSION_BUDGET {
+		(area / DENSE_SHARE) as usize
+	} else {
+		usize::MAX
+	};
+	if let ControlFlow::Break(path) =
+		search(&mut sparse, &mut queue, &mut expansions, to, bounds, pause)
+	{
+		return path;
+	}
+	let blank = Cell { cost: i32::MAX, step: None, blocked: false, avoided: false };
+	let mut dense = Dense { cells: vec![blank; area as usize], bounds, width: width as usize };
+	for &at in grid.keys() {
+		if inside_bounds(at, bounds) {
+			dense.at(at).blocked = true;
 		}
-		expansions += 1;
+	}
+	for &at in avoid {
+		if inside_bounds(at, bounds) {
+			dense.at(at).avoided = true;
+		}
+	}
+	for (at, cell) in sparse.cells {
+		*dense.at(at) = cell;
+	}
+	search(&mut dense, &mut queue, &mut expansions, to, bounds, usize::MAX)
+		.break_value()
+		.flatten()
+}
+trait Cells {
+	fn at(&mut self, at: GridCoord) -> &mut Cell;
+}
+struct Dense {
+	cells:  Vec<Cell>,
+	bounds: SearchBounds,
+	width:  usize,
+}
+impl Cells for Dense {
+	fn at(&mut self, at: GridCoord) -> &mut Cell {
+		&mut self.cells
+			[(at.y - self.bounds.min_y) as usize * self.width + (at.x - self.bounds.min_x) as usize]
+	}
+}
+struct Sparse<'a, S, A> {
+	cells: HashMap<GridCoord, Cell, Fx>,
+	grid:  &'a HashMap<GridCoord, NodeId, S>,
+	avoid: &'a HashSet<GridCoord, A>,
+	to:    GridCoord,
+}
+impl<S: std::hash::BuildHasher, A: std::hash::BuildHasher> Cells for Sparse<'_, S, A> {
+	fn at(&mut self, next: GridCoord) -> &mut Cell {
+		self.cells.entry(next).or_insert_with(|| {
+			let blocked = self.grid.contains_key(&next);
+			Cell {
+				cost: i32::MAX,
+				step: None,
+				blocked,
+				avoided: (!blocked || next == self.to) && self.avoid.contains(&next),
+			}
+		})
+	}
+}
+/// Run A* until it finishes, or pause once it has made `pause` expansions so
+/// the caller can move its cells to another store and resume.
+fn search(
+	cells: &mut impl Cells,
+	queue: &mut MinHeap,
+	expansions: &mut usize,
+	to: GridCoord,
+	bounds: SearchBounds,
+	pause: usize,
+) -> ControlFlow<Option<Vec<GridCoord>>> {
+	loop {
+		if *expansions >= pause && !queue.items.is_empty() {
+			return ControlFlow::Continue(());
+		}
+		let Some(item) = queue.pop() else {
+			return ControlFlow::Break(None);
+		};
+		if *expansions >= bounds.expansion_limit {
+			return ControlFlow::Break(None);
+		}
+		*expansions += 1;
 		let current = item.coord;
 
 		if current == to {
 			let mut path = vec![current];
 			let mut cursor = current;
-			while let Some(step) = cells[&cursor].step {
+			while let Some(step) = cells.at(cursor).step {
 				let direction = MOVE_DIRS[usize::from(step)];
 				cursor = GridCoord::new(cursor.x - direction.x, cursor.y - direction.y);
 				path.push(cursor);
 			}
 			path.reverse();
-			return Some(path);
+			return ControlFlow::Break(Some(path));
 		}
 
-		let current_cost = cells[&current].cost;
+		let current_cost = cells.at(current).cost;
 		for (step, direction) in (0..).zip(MOVE_DIRS) {
 			let next = GridCoord::new(
 				current.x.saturating_add(direction.x),
@@ -195,15 +283,7 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 			if !inside_bounds(next, bounds) {
 				continue;
 			}
-			let cell = cells.entry(next).or_insert_with(|| {
-				let blocked = grid.contains_key(&next);
-				Cell {
-					cost: i32::MAX,
-					step: None,
-					blocked,
-					avoided: (!blocked || next == to) && avoid.contains(&next),
-				}
-			});
+			let cell = cells.at(next);
 			if cell.blocked && next != to {
 				continue;
 			}
@@ -216,8 +296,6 @@ pub fn get_path_avoiding<S: ::std::hash::BuildHasher, A: ::std::hash::BuildHashe
 			}
 		}
 	}
-
-	None
 }
 
 /// Remove intermediate coordinates along straight path segments.
