@@ -100,7 +100,10 @@ it("deletes extras while preserving an own optional __proto__ field before and a
 			const output = schema(input);
 			expect(Object.entries(output)).toEqual([["__proto__", value]]);
 			expect(Object.getPrototypeOf(output)).toBe(Object.prototype);
-			expect(Object.entries(input)).toEqual([["__proto__", value], ["extra", 1]]);
+			expect(Object.entries(input)).toEqual([
+				["__proto__", value],
+				["extra", 1],
+			]);
 		}
 	}
 });
