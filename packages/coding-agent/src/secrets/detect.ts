@@ -27,10 +27,14 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const NON_SECRET_TOKEN_RE = /^(?:@s:|[a-z][a-z0-9+.-]*:\/\/|\.{1,2}\/|~\/|[a-z]:[\\/]|[a-z_]\w*=(?=[^=]))/i;
 const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
-/** One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a word, number, or short tag such as `v2`, `x86`, `1080p`. */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|\d+|[a-z]{1,3}\d+|\d+[a-z]{1,3})$/i;
-/** Trailing file extension (`.mp4`, `.JPG`, `.tar.gz`); credentials do not end in one. */
-const FILE_EXTENSION_RE = /\.[a-z][a-z0-9]{0,4}$/i;
+/**
+ * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase, UPPERCASE, or camel/Pascal-case
+ * word (each capitalized part has 2+ lowercase letters), a number, or a `v2` version tag. Short mixed-case or
+ * letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ */
+const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|v\d+)$/;
+/** Trailing single-case file extension (`.mp4`, `.JPG`, `.docx`); credentials do not end in one. */
+const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
