@@ -21,7 +21,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { type Answer, type Question, tokenUsage } from "./types";
+import { type Answer, idMap, type Question, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
 
 /** Wire key of the question at `index` in request order. */
@@ -129,8 +129,7 @@ export const googleDecisionsWire: JudgmentWire = {
 	},
 	decode(payload, request) {
 		if (!isRecord(payload) || !isRecord(payload.answers)) return undefined;
-		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
-		const answers: Record<string, Answer> = Object.create(null);
+		const answers: Record<string, Answer> = idMap();
 		let index = 0;
 		for (const id in request.questions) {
 			const entry = payload.answers[questionKey(index++)];

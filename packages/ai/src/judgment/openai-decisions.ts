@@ -23,7 +23,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { embeddedImageDataUrl } from "../images/shared";
 import predicateTemplate from "./openai-decisions-predicate.md" with { type: "text" };
-import { type Answer, type Question, tokenUsage } from "./types";
+import { type Answer, idMap, type Question, tokenUsage } from "./types";
 import { finiteNumber, type JudgmentWire } from "./wire";
 
 type DecisionQuestion =
@@ -131,8 +131,7 @@ export const openaiDecisionsWire: JudgmentWire = {
 	},
 	decode(payload) {
 		if (!isRecord(payload) || !Array.isArray(payload.answers)) return undefined;
-		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
-		const answers: Record<string, Answer> = Object.create(null);
+		const answers: Record<string, Answer> = idMap();
 		const refused: string[] = [];
 		for (const entry of payload.answers) {
 			if (!isRecord(entry) || typeof entry.name !== "string") continue;

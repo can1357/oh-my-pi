@@ -59,6 +59,15 @@ export type Question = ChoiceQuestion | NoulQuestion | ScoreQuestion | BoxQuesti
 /** Questions keyed by caller-chosen ids; answers come back under the same ids. */
 export type Questions = Record<string, Question>;
 
+/**
+ * An empty map keyed by question id. Its prototype is null, so an id such as `__proto__` becomes an own
+ * property; a plain `{}` would take the assignment as a prototype change and drop the answer. Every
+ * id-keyed map in the judgment module is built here.
+ */
+export function idMap<T>(): Record<string, T> {
+	return Object.create(null) as Record<string, T>;
+}
+
 export interface ChoiceAnswer<L extends string = string> {
 	type: "choice";
 	/** Highest-probability option. */
