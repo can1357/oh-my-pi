@@ -222,7 +222,9 @@ class Builder {
 				for (const p of node.props) {
 					const present = `${this.lit(p.key)} in ${v}`;
 					const predicate = this.predicate(p.val, this.access(v, p.key));
-					checks.push(p.opt || p.hasDefault ? `(!(${present})||(${predicate}))` : `((${present})&&(${predicate}))`);
+					checks.push(
+						p.opt || p.hasDefault ? `(!(${present})||(${predicate}))` : `((${present})&&(${predicate}))`,
+					);
 				}
 				const stringKey = this.next("k");
 				if (node.index !== undefined) {
