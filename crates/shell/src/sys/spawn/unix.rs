@@ -407,10 +407,11 @@ struct BeforeKill {
 #[cfg(not(test))]
 struct BeforeKill;
 
-/// Where an abandon escalation records what it does ([`Escalation`]): in
-/// test builds only, a no-op otherwise.
+/// Where an abandon escalation records what it does ([`Escalation`]) and
+/// whether its KILL step is refused ([`Journal::refusing_kill`]): in test
+/// builds only, a no-op otherwise.
 #[derive(Clone)]
-struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>);
+struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>, #[cfg(test)] bool);
 
 impl Journal {
 	/// The record of the escalation of `scope`, whose `ExtProc` was dropped
@@ -423,13 +424,33 @@ impl Journal {
 			let entry =
 				Arc::new(Mutex::new(Escalation { scope: scope.id(), running, abandoned, fired: None }));
 			state.escalations.lock().push(Arc::clone(&entry));
-			Self(entry)
+			Self(entry, false)
 		}
 		#[cfg(not(test))]
 		{
 			let _ = (state, scope, running, abandoned);
 			Self()
 		}
+	}
+
+	/// This record, with a KILL step that fails with `ESRCH` (as for a scope
+	/// that is gone) instead of signalling the scope: a test that needs the
+	/// failure signals no group it reaped, whose id may be another's by then.
+	#[cfg(test)]
+	fn refusing_kill(self) -> Self {
+		Self(self.0, true)
+	}
+
+	/// The KILL step's signal to `scope`; `ESRCH` instead in test builds once
+	/// [`Journal::refusing_kill`] asked for it.
+	fn kill(&self, scope: Scope) -> io::Result<()> {
+		#[cfg(test)]
+		if self.1 {
+			return Err(io::Error::from_raw_os_error(libc::ESRCH));
+		}
+		#[cfg(not(test))]
+		let _ = self;
+		scope.signal(Signal::Kill)
 	}
 
 	/// Snapshot `scope` just before `tracker.lock()` in [`escalate`], so test
@@ -450,7 +471,7 @@ impl Journal {
 	}
 
 	/// Record the KILL step after `tracker.lock()` has been released;
-	/// `killed` is whether `Scope::signal(Signal::Kill)` actually succeeded.
+	/// `killed` is whether the KILL ([`Journal::kill`]) actually succeeded.
 	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
 	fn after_kill(&self, snap: BeforeKill, killed: bool) {
 		#[cfg(test)]
@@ -2128,7 +2149,7 @@ fn escalate_at(
 /// After `kill_at`: KILL the scope if its leader is still running (under the
 /// lock, so it is unreaped), then every straggler left in a group or session
 /// and every process of `family` and its descendants (identity-pinned).
-/// `journal` records each step.
+/// `journal` records each step, and sends the KILL ([`Journal::kill`]).
 fn escalate(
 	tracker: &Tracker,
 	scope: Scope,
@@ -2144,7 +2165,7 @@ fn escalate(
 	let killed = {
 		let mut life = tracker.lock();
 		let kill = life.take_kill(Instant::now().max(kill_at));
-		kill && scope.signal(Signal::Kill).is_ok()
+		kill && journal.kill(scope).is_ok()
 	};
 	journal.after_kill(snap, killed);
 	journal.swept(scope.sweep(family));
