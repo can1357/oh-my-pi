@@ -38,8 +38,11 @@
  *    vocabulary and name nothing concrete. Caught by a run of low-novelty,
  *    anchor-free segments; a segment naming a path/identifier resets the run, so
  *    genuine but vocabulary-repetitive work (per-file templates) is spared.
- * 4. **Gemini summary-header runaway** — handled separately by
- *    {@link GeminiHeaderRunDetector}.
+ * 4. **Gemini summary-header runaway** — distinct titled thoughts with no tool
+ *    call ({@link GeminiHeaderRunDetector}). Nothing repeats, so the cut keeps
+ *    all the reasoning and the notice asks for a tool call instead. Gemini
+ *    only, on the first attempt of a request; `loopGuard.toolCallReminder:
+ *    false` turns it off.
  *
  * The semantic heuristics (2, 3) judge prose only: code-shaped lines are dropped
  * before analysis because legitimate code repeats one keyword skeleton with
@@ -67,6 +70,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import continuationPrompt from "../prompts/thinking-loop-continuation.md" with { type: "text" };
+import planningPrompt from "../prompts/thinking-planning-continuation.md" with { type: "text" };
 import type {
 	Api,
 	AssistantMessage,
@@ -429,7 +433,7 @@ export class ThinkingLoopDetector {
  *
  * Set well above legitimate hard-problem depth: a capable model can emit ~10
  * distinct, progressing hypotheses in a single reasoning block before acting (and
- * a false trip is costly — the interrupt discards the whole reasoning turn). A
+ * a false trip still costs a follow-up request that ends the reasoning early). A
  * real narration runaway burns dozens-to-hundreds of titles, so this still trips
  * fast on the actual pathology.
  */
@@ -499,6 +503,8 @@ interface GuardConfig {
 	semantic: boolean;
 	/** Watch visible assistant text as well as native thinking. */
 	checkText: boolean;
+	/** Cut a Gemini planning-header runaway on the first attempt. */
+	headerRunaway: boolean;
 }
 
 /** Where a guarded attempt stopped making progress. */
@@ -509,6 +515,8 @@ interface LoopCut {
 	progress: string;
 	/** The loop ran in native thinking rather than visible text. */
 	inThinking: boolean;
+	/** What the continuation tells the model, after its progress. */
+	notice: string;
 	/** The provider's latest snapshot of the attempt. */
 	snapshot: AssistantMessage | undefined;
 	/** Wall-clock time of the attempt's first delta. */
@@ -545,6 +553,7 @@ export function withThinkingLoopGuard<
 	const config: GuardConfig = {
 		semantic: level === "semantic",
 		checkText: options?.loopGuard?.checkAssistantContent !== false,
+		headerRunaway: options?.loopGuard?.toolCallReminder !== false && model.identity.class === "gemini",
 	};
 	const caller = options?.signal;
 	const launch = (attemptContext: Context, attemptOptions: O) => {
@@ -564,7 +573,7 @@ export function withThinkingLoopGuard<
 				outer.push({ type: "error", reason: "error", error: prior.failed });
 				return;
 			}
-			logger.warn("Thinking loop detected; continuing from the progress before it.", {
+			logger.warn("Loop guard cut the reasoning; continuing from the progress before it.", {
 				model: model.id,
 				provider: model.provider,
 				detail: cut.detail,
@@ -602,6 +611,8 @@ async function pumpAttempt(
 ): Promise<LoopCut | undefined> {
 	const thinkingDetector = new ThinkingLoopDetector(config.semantic);
 	const textDetector = new ThinkingLoopDetector(config.semantic);
+	// A continuation is already the reminder: tripping again would only restart a long reasoning pass.
+	const headerDetector = config.headerRunaway && !prior ? new GeminiHeaderRunDetector() : undefined;
 	let thinkingArmed = true;
 	let textArmed = config.checkText;
 	let textStarted = false;
@@ -634,7 +645,25 @@ async function pumpAttempt(
 		if (event.type === "error" && AIError.is(event.error.errorId, AIError.Flag.ThinkingLoop)) {
 			// The provider stopped a repetition itself; where it began is unknown, so nothing carries over.
 			const detail = event.error.errorMessage ?? "provider reported a repetition stop";
-			return { detail, progress: "", inThinking: true, snapshot: event.error, firstDeltaAt };
+			const notice = prompt.render(continuationPrompt, { progress: false });
+			return { detail, progress: "", inThinking: true, notice, snapshot: event.error, firstDeltaAt };
+		}
+		if (headerDetector) {
+			// Leaving the reasoning channel ends a run of titled thoughts.
+			if (event.type === "thinking_start" || event.type === "text_start" || event.type === "toolcall_start") {
+				headerDetector.reset();
+			} else if (event.type === "thinking_delta" && !textStarted && headerDetector.push(event.delta)) {
+				const count = headerDetector.count;
+				const progress = `${thinking}${event.delta}`.trimEnd();
+				return {
+					detail: `${count} consecutive planning headers without a tool call`,
+					progress,
+					inThinking: true,
+					notice: prompt.render(planningPrompt, { count, progress: progress !== "" }),
+					snapshot,
+					firstDeltaAt,
+				};
+			}
 		}
 		let detail: string | null = null;
 		let inThinking = true;
@@ -677,10 +706,11 @@ async function pumpAttempt(
 			}
 		}
 		if (detail) {
-			const progress = inThinking
-				? thinking.slice(0, thinkingDetector.loopStart)
-				: text.slice(0, textDetector.loopStart);
-			return { detail, progress: progress.trimEnd(), inThinking, snapshot, firstDeltaAt };
+			const progress = (
+				inThinking ? thinking.slice(0, thinkingDetector.loopStart) : text.slice(0, textDetector.loopStart)
+			).trimEnd();
+			const notice = prompt.render(continuationPrompt, { progress: progress !== "" });
+			return { detail, progress, inThinking, notice, snapshot, firstDeltaAt };
 		}
 		outer.push(prior ? behindCut(event, prior) : event);
 		if (outer.done) return undefined;
@@ -725,12 +755,7 @@ function continuationContext(model: Model<Api>, context: Context, cut: LoopCut):
 			timestamp,
 		});
 	}
-	messages.push({
-		role: "user",
-		content: prompt.render(continuationPrompt, { progress: cut.progress !== "" }),
-		attribution: "agent",
-		timestamp,
-	});
+	messages.push({ role: "user", content: cut.notice, attribution: "agent", timestamp });
 	return { ...context, messages };
 }
 

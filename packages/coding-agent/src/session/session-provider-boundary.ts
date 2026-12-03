@@ -25,6 +25,7 @@ import type { SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
+	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersOpenrouterVariant,
@@ -272,6 +273,7 @@ export class SessionProviderBoundary {
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(this.#host.settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(this.#host.settings),
+				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(this.#host.settings),
 				...options.loopGuard,
 			},
 		};
