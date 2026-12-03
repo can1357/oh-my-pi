@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- `/commit` and `commit.draft()` no longer read every changed file or leave a loose object in `.git` for each binary or large one: paths no agent edited are listed by status and size and read when you `show` or `take` them, so a worktree holding gigabytes of untracked data drafts without growing memory or the repository
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
