@@ -200,7 +200,7 @@ Tern and WebKit tab limits:
 Lifetime:
 - Closing releases the managed tab and closes pages omp opened, never borrowed pages or adopted Tern blocks.
 - `browser.close({ all: true })` releases the tabs you opened, not other agents'.
-- `kill: true` terminates only applications spawned by this process, never reused browser processes.
+- `kill: true` terminates only applications spawned by this process, never reused browser processes. Without it, a spawned app stays running for reattach until your session ends.
 - Idle tabs auto-freeze at turn settle, unfreeze on next use, and close past the idle-close timeout.
   - `persist: true` on `open` keeps one live across turns (e.g. multi-step login).
 - Relay tabs are never frozen or idle-closed.

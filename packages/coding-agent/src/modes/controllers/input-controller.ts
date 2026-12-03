@@ -88,7 +88,9 @@ import { createModelBrowserSource } from "../model-browser-source";
 import {
 	cfgBareExitOnEmptySession,
 	cfgBareSlashCommands,
+	cfgConfirmClear,
 	cfgConfirmExit,
+	cfgConfirmInterrupt,
 	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
@@ -325,6 +327,8 @@ export class InputController {
 	#leftTapCount = 0;
 	/** Arms the `input.confirmExit: double` gate; the tap window matches the Ctrl+C double-press. */
 	#lastExitTapTime = 0;
+	/** Arms the `input.confirmClear: double` gate on a non-empty draft; same window as the exit double-press. */
+	#lastClearTapTime = 0;
 	// Sequential index for `local://paste-N.md` references created by the large-paste
 	// flow. Seeded from 0 and bumped past existing paste files.
 	#pasteCounter = 0;
@@ -368,6 +372,35 @@ export class InputController {
 
 	#abortStreamingTurn(): void {
 		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+	}
+
+	/**
+	 * The opt-in `input.confirmInterrupt` gate in front of a main-turn stop: runs `stop` at once
+	 * when the setting is off or the press came from the stop control (`confirmed`), else only
+	 * after the dialog answers yes. The dialog belongs to the turn that opened it: that turn's
+	 * `agent_end` dismisses it, so a late yes can never stop a turn started after it (loop mode).
+	 */
+	#confirmTurnStop(confirmed: boolean, stop: () => void): void {
+		if (confirmed || !cfgConfirmInterrupt.get(this.ctx.settings)) {
+			stop();
+			return;
+		}
+		const session = this.ctx.session;
+		const turnEnded = new AbortController();
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_end") turnEnded.abort();
+		});
+		this.ctx
+			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
+				signal: turnEnded.signal,
+			})
+			.then(
+				yes => {
+					if (yes && !turnEnded.signal.aborted && this.ctx.session === session) stop();
+				},
+				error => logger.warn("Stop confirmation failed; the turn keeps running", { error: String(error) }),
+			)
+			.finally(unsubscribe);
 	}
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
@@ -796,7 +829,8 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			this.handleInterrupt();
+			// The stop control is an explicit stop: it skips `input.confirmInterrupt`.
+			this.handleInterrupt({ confirmed: true });
 			return true;
 		}
 		// The viewing header: an ancestor crumb, or back to main.
@@ -960,7 +994,8 @@ export class InputController {
 	}
 
 	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
-	handleInterrupt(): void {
+	handleInterrupt(options?: { readonly confirmed?: boolean }): void {
+		const confirmed = options?.confirmed === true;
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
 		// Cancel every overlapping test before any main-turn or side-channel action.
 		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
@@ -1032,13 +1067,17 @@ export class InputController {
 			// then drop the captured prompt so the 800ms auto-resubmit never
 			// fires. Loop stays enabled (paused) — the next manual prompt
 			// resumes with a new body.
-			if (this.ctx.session.isStreaming) {
-				this.#abortStreamingTurn();
-			}
-			this.ctx.pauseLoop();
-			this.ctx.cancelPendingSubmission();
-			// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
-			this.#restoreYieldCompactionOnStop();
+			const pause = (): void => {
+				if (this.ctx.session.isStreaming) {
+					this.#abortStreamingTurn();
+				}
+				this.ctx.pauseLoop();
+				this.ctx.cancelPendingSubmission();
+				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
+				this.#restoreYieldCompactionOnStop();
+			};
+			if (this.ctx.session.isStreaming) this.#confirmTurnStop(confirmed, pause);
+			else pause();
 			return;
 		}
 		if (this.ctx.focusedAgentId) {
@@ -1070,7 +1109,9 @@ export class InputController {
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
-			this.restoreQueuedMessagesToEditor({ abort: true });
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.working === "turn") this.restoreQueuedMessagesToEditor({ abort: true });
+			});
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
 		} else if (this.ctx.isBashMode) {
@@ -1092,7 +1133,9 @@ export class InputController {
 			// land in context for the next prompt instead of starting a turn.
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
-			this.#abortStreamingTurn();
+			this.#confirmTurnStop(confirmed, () => {
+				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
+			});
 		} else if (this.ctx.cancelAsk()) {
 			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
 			this.ctx.lastEscapeTime = 0;
@@ -2038,10 +2081,42 @@ export class InputController {
 		const now = Date.now();
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
-		} else {
-			this.ctx.clearEditor();
-			this.ctx.lastSigintTime = now;
+			return;
 		}
+		if (this.#gateClear(now)) return;
+		this.ctx.clearEditor();
+		this.ctx.lastSigintTime = now;
+	}
+
+	/**
+	 * The opt-in `input.confirmClear` gate for clearing a non-empty draft. `double` hints on the
+	 * first press and clears on a second inside the 500ms window; `confirm` clears only on an
+	 * explicit yes. A gated clear never arms the double-press exit, so a burst of presses on a
+	 * full draft cannot clear it and quit in one go. An empty draft keeps the plain
+	 * clear-then-exit ladder.
+	 */
+	#gateClear(now: number): boolean {
+		const mode = cfgConfirmClear.get(this.ctx.settings);
+		if (mode === "off") return false;
+		const composer = this.ctx.composer;
+		if (!composer.text().trim() && composer.pendingImages.length === 0) return false;
+		if (mode === "double") {
+			if (now - this.#lastClearTapTime < 500) {
+				this.#lastClearTapTime = 0;
+				this.ctx.clearEditor();
+			} else {
+				this.#lastClearTapTime = now;
+				this.ctx.showStatus(`Press ${actionKey("app.clear", this.ctx.keybindings)} again to clear the prompt`);
+			}
+			return true;
+		}
+		this.ctx.showHookConfirm("Clear the prompt?", "This discards the current draft.").then(
+			yes => {
+				if (yes) this.ctx.clearEditor();
+			},
+			error => logger.warn("Clear confirmation failed; keeping the draft", { error: String(error) }),
+		);
+		return true;
 	}
 
 	handleCtrlD(): void {
@@ -2062,7 +2137,7 @@ export class InputController {
 	 */
 	#gateExit(): boolean {
 		if (this.ctx.isShuttingDown || this.ctx.teardownFailed) return false;
-		const mode = cfgConfirmExit.get(settings);
+		const mode = cfgConfirmExit.get(this.ctx.settings);
 		if (mode === "off") return false;
 		if (mode === "double") {
 			const now = Date.now();

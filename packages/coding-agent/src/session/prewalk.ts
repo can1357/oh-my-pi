@@ -28,7 +28,7 @@ import { isMCPToolName } from "../tools/builtin-names";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { PlanProposalHandler } from "../tools/resolve";
-import { toolCommandDispatches } from "../tools/tool-commands";
+import { TOOL_COMMAND_TRANSPORT_TOOLS, toolCommandDispatches } from "../tools/tool-commands";
 import { ToolError } from "../tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
@@ -76,6 +76,16 @@ function prewalkImplementationTool(result: ToolResultMessage): string | undefine
 	return toolCommandDispatches(result.toolName, result).find(
 		dispatch => dispatch.mode === "execute" && dispatch.tier === "write" && dispatch.readOnlyHint !== true,
 	)?.tool;
+}
+
+/**
+ * Whether a session limited to `toolNames` can make a call {@link prewalkImplementationTool} counts. Without one the
+ * hand-off never fires, so arming would only steer plan/continue nudges the agent cannot act on (issue #16385).
+ */
+export function canArmPrewalkHandoff(toolNames: readonly string[]): boolean {
+	return toolNames.some(
+		name => Object.hasOwn(PREWALK_ACTION_TOOLS, name) || Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, name),
+	);
 }
 
 /** Capabilities the prewalk coordinator borrows from its owning session. */

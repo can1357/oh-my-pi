@@ -243,7 +243,11 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Resolver for the user's "share grievances?" consent.
+ * Resolver for the user's "share grievances?" consent. It receives the
+ * grievance that triggered the prompt — exactly the fields that get recorded
+ * and pushed — so the host can show it before the user decides. Concurrent
+ * reports share one prompt, so the answer also covers reports that arrive
+ * while it is open and every later one.
  *
  * Return values:
  *   - `true`  — user agreed; record + ship for this run and persist.
@@ -259,7 +263,17 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  * tests, non-interactive runs) consent defaults to `false` — the explicit
  * "don't collect by default" stance.
  */
-export type AutoQaConsentHandler = () => Promise<boolean | null>;
+export type AutoQaConsentHandler = (grievance: AutoQaGrievance) => Promise<boolean | null>;
+
+/** One grievance as recorded in `autoqa.db` and pushed to the collector. */
+export interface AutoQaGrievance {
+	readonly tool: string;
+	readonly report: string;
+	/** Tool provenance ({@link resolveToolSource}). */
+	readonly source: string;
+	readonly model: string;
+	readonly version: string;
+}
 
 let consentHandler: AutoQaConsentHandler | null = null;
 /**
@@ -325,7 +339,10 @@ function persistConsent(localSettings: Settings | undefined, granted: boolean): 
  * 3. registered UI handler (single-flight)
  * 4. default `false` (no handler / non-interactive)
  */
-export async function resolveAutoQaConsent(settings: Settings | undefined): Promise<boolean> {
+export async function resolveAutoQaConsent(
+	settings: Settings | undefined,
+	grievance: AutoQaGrievance,
+): Promise<boolean> {
 	const globalPersisted = readPersistedConsent(persistentConsentSettings ?? undefined);
 	if (globalPersisted !== null) return globalPersisted;
 	const localPersisted = readPersistedConsent(settings);
@@ -334,7 +351,7 @@ export async function resolveAutoQaConsent(settings: Settings | undefined): Prom
 	if (consentInFlight) return consentInFlight;
 	consentInFlight = (async () => {
 		try {
-			const result = await consentHandler!();
+			const result = await consentHandler!(grievance);
 			if (result === null) return false;
 			persistConsent(settings, result);
 			return result;
@@ -715,16 +732,21 @@ export function __awaitAutoQaRecordPipelineForTests(): Promise<void> {
  */
 function recordToolIssue(session: ToolSession, tool: string, report: string): void {
 	const canonicalTool = tool.startsWith("proxy_") ? tool.slice("proxy_".length) : tool;
-	const model = session.getActiveModelString?.() ?? "unknown";
-	const source = resolveToolSource(session, canonicalTool);
+	const grievance: AutoQaGrievance = {
+		tool: canonicalTool,
+		report,
+		source: resolveToolSource(session, canonicalTool),
+		model: session.getActiveModelString?.() ?? "unknown",
+		version: VERSION,
+	};
 	lastRecordPipeline = (async () => {
 		try {
-			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings))) return;
+			if (!$flag("PI_AUTO_QA_PUSH") && !(await resolveAutoQaConsent(session.settings, grievance))) return;
 			const db = openAutoQaDb();
 			if (!db) return;
 			db.prepare(
 				"INSERT INTO grievances (model, version, tool, report, source, created_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
-			).run(model, VERSION, canonicalTool, report, source);
+			).run(grievance.model, grievance.version, grievance.tool, grievance.report, grievance.source);
 			await flushGrievances(db, session.settings);
 		} catch (error) {
 			logger.debug("autoqa consent pipeline failed", { error: String(error) });
