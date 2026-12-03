@@ -12,10 +12,12 @@ toolScreenSuite("find", "find", findPresenter);
 test("find previews keep rendering the query while keywords are malformed", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
 	const call = new ToolCall({ id: "find-preview", name: "find" });
-	call.updateArgs({ query: "network", grep_keywords: "timeout" });
-	const malformed = plainToolRows(call, env).join("\n");
-	expect(malformed).toContain("network");
-	expect(malformed).not.toContain("timeout");
+	for (const grepKeywords of ["timeout", ["timeout", 42]]) {
+		call.updateArgs({ query: "network", grep_keywords: grepKeywords });
+		const malformed = plainToolRows(call, env).join("\n");
+		expect(malformed).toContain("network");
+		expect(malformed).not.toContain("timeout");
+	}
 
 	call.updateArgs({ query: "network", grep_keywords: ["timeout", "retry"] });
 	expect(plainToolRows(call, env).join("\n")).toContain("timeout retry");
