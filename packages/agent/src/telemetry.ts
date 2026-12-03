@@ -1815,12 +1815,13 @@ export interface InstrumentedChatSpanOptions {
  * active span → `finishChatSpan` on success, `failChatSpan` on throw.
  *
  * Short-circuits when `telemetry` is `undefined` so cost / overhead stays at
- * zero for installations without an OTEL SDK.
+ * zero for installations without an OTEL SDK. `onAttempt` sees every
+ * completion, including failures a `retry` replaces, for billing.
  */
 export async function instrumentedCompleteSimple<TApi extends Api>(
 	model: Model<TApi>,
 	ctx: Context,
-	options: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
+	{ onAttempt, ...options }: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
 	span: InstrumentedChatSpanOptions,
 ): Promise<AssistantMessage> {
 	const { telemetry, parent, oneshotKind } = span;
@@ -1865,11 +1866,13 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
 			// the retry layer — an AssistantMessage carries none, so this is what
 			// makes `retry-after` on a real 429/529 actually honored.
-			const runOnce = () => {
+			const runOnce = async () => {
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				return complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				const message = await complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				onAttempt?.(message);
+				return message;
 			};
 			const message = span.retry
 				? await retryTransientCompletion(runOnce, {

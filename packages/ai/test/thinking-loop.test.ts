@@ -3,7 +3,7 @@ import { scheduler } from "node:timers/promises";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { complete, completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -1050,83 +1050,23 @@ describe("GeminiHeaderRunDetector", () => {
 	});
 });
 
-describe("thinking-loop retry budget (result path)", () => {
-	const loopResponse = (): { content: MockContent[] } => ({
-		content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }],
-	});
-	const geminiMock = (handler?: () => { content: MockContent[] }) =>
-		createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash", ...(handler ? { handler } : {}) });
-	beforeEach(() => {
-		registerMockApi();
-		spyOn(scheduler, "wait").mockResolvedValue(undefined);
-	});
-	afterEach(() => {
-		mock.restore();
-		clearCustomApis();
-	});
+describe("provider-reported repetition stops", () => {
+	afterEach(() => clearCustomApis());
 
-	test.each([
-		["completeSimple", completeSimple],
-		["complete", complete],
-	] as const)("%s fails closed after three guarded attempts", async (_name, run) => {
-		const mockModel = geminiMock();
-		for (let i = 0; i < 7; i++) mockModel.push(loopResponse());
-		const attempts: AssistantMessage[] = [];
-
-		const result = await run(mockModel.model, context(), { onAttempt: message => attempts.push(message) });
-
-		// Each attempt is a request plus its one continuation.
-		expect(mockModel.calls).toHaveLength(6);
-		if (run === completeSimple) expect(attempts).toHaveLength(3);
-		expectLoopError(result, false);
-		expect(mockModel.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-	});
-
-	test("a caller abort during backoff rejects instead of returning the stall", async () => {
-		const controller = new AbortController();
-		spyOn(scheduler, "wait").mockImplementation(async (_delay, opts) => {
-			controller.abort(new Error("user cancelled"));
-			opts?.signal?.throwIfAborted();
-		});
-		const mockModel = geminiMock();
-		mockModel.push(loopResponse());
-		mockModel.push(loopResponse());
-
-		await expect(completeSimple(mockModel.model, context(), { signal: controller.signal })).rejects.toThrow(
-			"user cancelled",
-		);
-		// Only the first guarded attempt (request + continuation) ran; the abort pre-empted re-sampling.
-		expect(mockModel.calls).toHaveLength(2);
-	});
-
-	test("a caller abort after the third guarded result supersedes the loop error", async () => {
-		const controller = new AbortController();
-		let attempts = 0;
-		const mockModel = geminiMock(() => {
-			if (++attempts === 6) controller.abort(new Error("cancelled after final result"));
-			return loopResponse();
-		});
-
-		await expect(completeSimple(mockModel.model, context(), { signal: controller.signal })).rejects.toThrow(
-			"cancelled after final result",
-		);
-		expect(mockModel.calls).toHaveLength(6);
-	});
-
-	test("does not retry a contentful ThinkingLoop error (replay-unsafe output)", async () => {
-		const api = "contentful-loop-test";
-		const { model: base } = createMockModel({ provider: "test", id: "test-model" });
+	test("continues a turn the provider stopped for repetition, carrying nothing over", async () => {
+		const api = "repetition-stop-test";
+		const { model: base } = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
 		const model = { ...base, api } as unknown as Model<Api>;
-		let calls = 0;
-		registerCustomApi(api, () => {
-			calls++;
+		const contexts: Context[] = [];
+		registerCustomApi(api, (_model, ctx) => {
+			contexts.push(ctx);
 			const inner = new AssistantMessageEventStream();
-			const error: AssistantMessage = {
+			const output: AssistantMessage = {
 				role: "assistant",
-				content: [{ type: "text", text: "Looping visible reasoning garbage." }],
+				content: [],
 				api,
-				provider: "test",
-				model: "test-model",
+				provider: "openrouter",
+				model: "google/gemini-3.5-flash",
 				usage: {
 					input: 0,
 					output: 0,
@@ -1135,21 +1075,38 @@ describe("thinking-loop retry budget (result path)", () => {
 					totalTokens: 0,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
-				stopReason: "error",
-				errorMessage: `${THINKING_LOOP_ERROR_MARKER}: already streamed, non-retryable`,
-				errorId: AIError.create(AIError.Flag.ThinkingLoop),
+				stopReason: "stop",
 				timestamp: Date.now(),
 			};
-			inner.push({ type: "error", reason: "error", error });
+			inner.push({ type: "start", partial: output });
+			if (contexts.length === 1) {
+				inner.push({
+					type: "error",
+					reason: "error",
+					error: {
+						...output,
+						stopReason: "error",
+						errorMessage: "Provider reported a repetition stop: finish_reason=repetition",
+						errorId: AIError.create(AIError.Flag.ThinkingLoop),
+					},
+				});
+			} else {
+				output.content.push({ type: "text", text: "Recovered." });
+				inner.push({ type: "done", reason: "stop", message: output });
+			}
 			return inner;
 		});
 
-		const result = await completeSimple(model, context());
+		const result = await streamSimple(model, context()).result();
 
-		expect(calls).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.content).toHaveLength(1);
-		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+		expect(result).toMatchObject({ stopReason: "stop", content: [{ type: "text", text: "Recovered." }] });
+		expect(contexts).toHaveLength(2);
+		// No progress to keep: the original messages, then only the notice.
+		expect(contexts[1].messages.slice(0, -1)).toEqual(contexts[0].messages);
+		expect(contexts[1].messages.at(-1)).toMatchObject({
+			role: "user",
+			content: expect.stringContaining("thinking_loop_detected"),
+		});
 	});
 });
 

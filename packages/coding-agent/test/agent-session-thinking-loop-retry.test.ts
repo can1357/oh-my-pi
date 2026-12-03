@@ -108,25 +108,7 @@ async function promptThroughLoops(failure: StreamFn, loops: number) {
 	expect(assistants[0].errorMessage).toBeUndefined();
 	expect(retryStarts).toHaveLength(loops);
 	for (const event of retryStarts) expect(AIError.is(event.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-	return {
-		contexts,
-		retryEnds,
-		redirects: messages.filter(
-			(message): message is CustomMessage =>
-				message.role === "custom" && message.customType === "thinking-loop-redirect",
-		),
-	};
-}
-
-function redirectNotices(context: Context): Message[] {
-	return context.messages.filter(
-		message =>
-			message.role === "developer" &&
-			(typeof message.content === "string"
-				? message.content
-				: message.content.map(part => (part.type === "text" ? part.text : "")).join("")
-			).includes("thinking_loop_detected"),
-	);
+	return { contexts, retryEnds };
 }
 
 describe("AgentSession thinking-loop retry", () => {
@@ -143,18 +125,10 @@ describe("AgentSession thinking-loop retry", () => {
 		expect(retryEnds[0].retryErrors).toBeArray();
 	});
 
-	it.each([1, 2])(
-		"retries an errorId-only thinking loop %i time(s), injecting a redirect notice per retry",
-		async loops => {
-			const { contexts, redirects } = await promptThroughLoops(errorIdOnlyThinkingLoop, loops);
-			expect(contexts).toHaveLength(loops + 1);
-			expect(redirectNotices(contexts[loops])).toHaveLength(loops);
-			expect(redirects).toHaveLength(loops);
-			for (const redirect of redirects) {
-				expect(redirect).toMatchObject({ display: false, attribution: "agent" });
-				expect(redirect.content).toBeString();
-				expect(redirect.content).toContain("thinking_loop_detected");
-			}
-		},
-	);
+	it("retries an errorId-only thinking loop on the unchanged context", async () => {
+		// Loop recovery (cut, notice, continue) is pi-ai's; the session only re-runs the turn.
+		const { contexts } = await promptThroughLoops(errorIdOnlyThinkingLoop, 1);
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1].messages).toEqual(contexts[0].messages);
+	});
 });

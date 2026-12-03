@@ -57,11 +57,11 @@
  * `toolcall_start`, and those deltas count as stream progress so the idle
  * watchdog never fires. Visible assistant text still latches the thinking
  * detector off. Native thinking is checked first; assistant text can also be
- * checked for providers that surface reasoning as visible prose. A request
- * continues past one loop; result-awaiting callers (`complete`,
- * `completeSimple`) re-sample a request that still ends in the stall error at
- * most three times and then fail closed. Disable detection with
- * `PI_NO_THINKING_LOOP_GUARD=1`.
+ * checked for providers that surface reasoning as visible prose. A repetition
+ * stop the provider reports itself (a `ThinkingLoop`-flagged error) is
+ * continued the same way, with nothing carried over. This guard is the only
+ * layer that recovers from loops; its stall error is an ordinary retryable
+ * failure to callers. Disable detection with `PI_NO_THINKING_LOOP_GUARD=1`.
  */
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
@@ -530,7 +530,7 @@ interface CutAttempt {
  * turn continues: `dispatch` runs again with the same options on
  * {@link continuationContext}, which only appends to `context`, and its events
  * stream on behind a restart `start`. A loop in the continuation ends the stream with the empty stall
- * error; bounding re-samples of that error lives in the result-awaiting caller.
+ * error.
  */
 export function withThinkingLoopGuard<
 	O extends { signal?: AbortSignal; loopGuard?: StreamOptions["loopGuard"] } | undefined,
@@ -630,6 +630,11 @@ async function pumpAttempt(
 			(event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta")
 		) {
 			firstDeltaAt = Date.now();
+		}
+		if (event.type === "error" && AIError.is(event.error.errorId, AIError.Flag.ThinkingLoop)) {
+			// The provider stopped a repetition itself; where it began is unknown, so nothing carries over.
+			const detail = event.error.errorMessage ?? "provider reported a repetition stop";
+			return { detail, progress: "", inThinking: true, snapshot: event.error, firstDeltaAt };
 		}
 		let detail: string | null = null;
 		let inThinking = true;
