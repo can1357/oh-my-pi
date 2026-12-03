@@ -3,6 +3,7 @@ Params: `op` plus `list`, `items`, `task`, `phase` only (no `tasks` field). Exam
 - `{"op":"init","list":[{"phase":"Investigate","items":["Read config","Reproduce bug"]},{"phase":"Fix","items":["Patch parser"]}]}`
 - `{"op":"init","items":["Read config","Patch parser"]}`
 - `{"op":"done","task":"Read config"}`
+Pass `quiet: true` on a mutation to get only the changed tasks and an `Overall` counter; errors and `view` still print the full list.
 Tasks identified by verbatim content, NEVER generated IDs (task-1). Unique, stable task/phase names; lost text: view, NEVER guess.
 `append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last phase, else a new `Tasks` phase. Supply `phase` to target another phase; an empty name is invalid.
 Before work, init for 3+ steps, requested task sets, or new instructions. MUST list EVERY user item separately (phased/numbered/bulleted/N); NEVER omit or remember leftovers.
