@@ -136,26 +136,29 @@ class "minimax" {
 			portable-reasoning #false
 		}
 	}
+	// MiniMax-M4 always thinks (`thinking.type: "disabled"` and effort `none`
+	// 400 with error 2013) on every host.
+	family "m4" {
+		thinking-requires-effort #true
+	}
 	// MiniMax's own hosts: M3.1-Flash, M3, and M4 can spiral into rephrased /
 	// near-duplicate reasoning loops at higher thinking efforts that miss `exact`
 	// cycle detection, so enable semantic loop recovery across MiniMax's four
 	// first-party providers (matching deepseek, gemini, and xai).
 	on "minimax" "minimax-cn" "minimax-code" "minimax-code-cn" {
 		thinking-loop-guard "semantic"
-		// MiniMax-M4 first-party contract (2026-12-03): always thinks
-		// (`thinking.type: "disabled"` and effort `none` 400 with error 2013),
-		// tunes depth from `low` to `max` (defaulting to `max` when omitted),
-		// ignores sampling params, expects multi-turn `reasoning_content` replay
-		// on OpenAI-compatible routes, carries its plaintext trace across
-		// MiniMax hosts, natively accepts image input, and enforces a 1M context
-		// window with a 262,144-token output ceiling (`max_tokens > 262144`
-		// returns HTTP 400 error 2013).
+		// MiniMax-M4 first-party contract (2026-12-03): tunes depth from `low`
+		// to `max` (defaulting to `max` when omitted), ignores sampling params,
+		// expects multi-turn `reasoning_content` replay on OpenAI-compatible
+		// routes, natively accepts image input, and enforces a 1M context window
+		// with a 262,144-token output ceiling (`max_tokens > 262144` returns
+		// HTTP 400 error 2013).
 		family "m4" {
-			thinking-requires-effort #true
 			thinking-efforts "low" "medium" "high" "xhigh" "max"
 			thinking-default-level "max"
 			supports-sampling-params #false
 			replay-reasoning-content #true
+			// Plaintext trace carries across MiniMax's own hosts only.
 			portable-reasoning #true
 			input-modalities "text" "image"
 			limits-patch {
