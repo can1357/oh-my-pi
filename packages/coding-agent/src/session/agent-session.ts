@@ -14283,10 +14283,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#finishTerminalYield(toolCallId: string, details: unknown): void {
 		this.#lastSuccessfulYieldToolCallId = toolCallId;
 		this.#yieldTerminationPending = true;
-		const { status, data, error, assembledData } = isRecord(details) ? details : {};
-		const aborted = status === "aborted";
-		const output = aborted ? { aborted: true, error } : data === undefined ? assembledData : data;
-		this.agent.abort(new TerminalToolResult(output, aborted));
+		const aborted = isRecord(details) && details.status === "aborted";
+		this.agent.abort(new TerminalToolResult(undefined, aborted, true));
 	}
 
 	#assistantMessageHasSuccessfulYieldToolCall(assistantMessage: AssistantMessage, toolCallId: string): boolean {

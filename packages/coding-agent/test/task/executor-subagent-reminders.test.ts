@@ -22,6 +22,8 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
+import { toolCallResponse, useSessionHarness } from "../helpers/agent-session-8";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 interface PromptCtx {
@@ -169,6 +171,8 @@ afterEach(() => {
 });
 
 describe("runSubprocess", () => {
+	const harness = useSessionHarness();
+
 	it("waits for session_start extension user messages before prompting the subagent", async () => {
 		let sendUserMessage: ExtensionActions["sendUserMessage"] | undefined;
 		let messageInFlight = false;
@@ -532,6 +536,62 @@ describe("runSubprocess", () => {
 		expect(result.exitCode).toBe(exitCode);
 		expect(result.stderr).toBe(input.stderr);
 		expect(result.rawOutput).toContain('"ok": true');
+	});
+
+	it("traces a partial terminal yield as a submission when the task rejects it", async () => {
+		const exporter = new InMemorySpanExporter();
+		const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+		try {
+			const outputSchema = {
+				type: "object",
+				required: ["summary", "notes"],
+				properties: { summary: { type: "string" }, notes: { type: "string" } },
+			};
+			const submittedSummary = "partial summary";
+			const { session, settings } = harness.create({
+				settings: { "task.workerThreads": 0 },
+				mock: {
+					responses: [
+						toolCallResponse("yield", { type: ["summary"], data: submittedSummary }, "section"),
+						toolCallResponse("yield", { type: "result" }, "finalize"),
+					],
+				},
+				tools: [
+					new YieldTool({
+						cwd: harness.cwd,
+						hasUI: false,
+						getSessionFile: () => null,
+						getSessionSpawns: () => "*",
+						settings: Settings.isolated(),
+						outputSchema,
+					}),
+				],
+				agent: { telemetry: { tracer: provider.getTracer("task-yield-test"), captureMessageContent: true } },
+			});
+			const { result } = await run(session, {
+				id: "subagent-partial-yield",
+				cwd: harness.cwd,
+				modelRegistry: harness.modelRegistry,
+				settings,
+				outputSchema,
+				outputSchemaMode: "strict",
+				outputSchemaSource: "caller",
+			});
+
+			expect(result.exitCode).toBe(1);
+			expect(JSON.parse(result.output)).toMatchObject({ error: "schema_violation", missingRequired: ["notes"] });
+
+			const spans = exporter.getFinishedSpans();
+			const invoke = spans.find(span => span.name.startsWith("invoke_agent"));
+			expect(invoke?.attributes["omp.gen_ai.agent.output.disposition"]).toBe("submitted");
+			expect(invoke?.attributes["output.value"]).toBeUndefined();
+			const section = spans.find(span => span.attributes["gen_ai.tool.call.id"] === "section");
+			expect(JSON.parse(section?.attributes["output.value"] as string)).toMatchObject({
+				details: { status: "success", data: submittedSummary },
+			});
+		} finally {
+			await provider.shutdown();
+		}
 	});
 
 	it("uses provided thinking level when model override has no explicit suffix", async () => {

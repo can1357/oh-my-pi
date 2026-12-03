@@ -50,6 +50,7 @@ import type {
 	SpanStatusCode,
 	Tracer,
 } from "@opentelemetry/api";
+import type * as OtelCore from "@opentelemetry/core";
 
 // Cached lazy loader: keeps @opentelemetry/api (~190ms of CJS require chains)
 // off CLI startup until telemetry is actually enabled or a consumer touches it.
@@ -142,6 +143,8 @@ export const enum OpenAIAttr {
 /** Project extension attributes. Kept out of the reserved `gen_ai.*` namespace. */
 export const enum OmpGenAIAttr {
 	AgentStepNumber = "omp.gen_ai.agent.step.number",
+	AgentOutputDisposition = "omp.gen_ai.agent.output.disposition",
+	AgentDeadlineAfterReply = "omp.gen_ai.agent.deadline_after_reply",
 	AgentStepCount = "omp.gen_ai.agent.step.count",
 	RequestReasoningEffort = "omp.gen_ai.request.reasoning.effort",
 	RequestToolChoice = "omp.gen_ai.request.tool.choice",
@@ -508,6 +511,18 @@ function resolveContentCapture(value: TelemetryContentCapture | undefined): Reso
 	return "none";
 }
 
+function resolveSpanParentContext(active: OtelContext, fallback: OtelContext | undefined): OtelContext {
+	if (!fallback) return active;
+	const { trace, isSpanContextValid } = otelApi();
+	const activeSpan = trace.getSpanContext(active);
+	if (activeSpan && isSpanContextValid(activeSpan)) return active;
+	const fallbackSpan = trace.getSpanContext(fallback);
+	const parent =
+		fallbackSpan && isSpanContextValid(fallbackSpan) ? trace.setSpanContext(active, fallbackSpan) : active;
+	const { isTracingSuppressed, suppressTracing } = require("@opentelemetry/core") as typeof OtelCore;
+	return isTracingSuppressed(fallback) ? suppressTracing(parent) : parent;
+}
+
 /**
  * Start a span with the standard attribute envelope (provider, operation,
  * conversation, agent identity, user-supplied extras) pre-applied. Returns
@@ -554,14 +569,11 @@ function startSpan(
 	if (dynamicAttributes) Object.assign(attrs, dynamicAttributes);
 	if (options.attributes) Object.assign(attrs, options.attributes);
 
-	const { context, trace, isSpanContextValid } = otelApi();
+	const { context, trace } = otelApi();
 	const active = context.active();
-	const activeSpan = trace.getSpanContext(active);
 	const ctx = options.parent
 		? trace.setSpan(active, options.parent)
-		: activeSpan && isSpanContextValid(activeSpan)
-			? active
-			: (telemetry.config.parentContext ?? active);
+		: resolveSpanParentContext(active, telemetry.config.parentContext);
 	const span = telemetry.tracer.startSpan(
 		name,
 		{ kind: options.spanKind, attributes: attrs, startTime: options.startTime },
@@ -1922,39 +1934,43 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 	};
 
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
-			const complete = span.completeImpl ?? completeSimple;
-			// Opt-in only (see `retry` on InstrumentedChatSpanOptions): each attempt
-			// re-issues the whole request, which is safe only for replay-safe
-			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
-			// the retry layer — an AssistantMessage carries none, so this is what
-			// makes `retry-after` on a real 429/529 actually honored.
-			const runOnce = () => {
-				// Clear first so a previous attempt's `retry-after` can never be
-				// reused for a later failure that arrived without headers.
-				capturedHeaders = undefined;
-				return complete(model, ctx, { ...options, onResponse: captureOnResponse });
-			};
-			const message = span.retry
-				? await retryTransientCompletion(runOnce, {
-						...span.retry,
-						provider: model.provider,
-						baseUrl: model.baseUrl,
-						// Framework-owned: the caller must not be able to detach the
-						// abort signal or the header source by passing them itself.
-						signal: options.signal,
-						getResponseHeaders: () => capturedHeaders,
-					})
-				: await runOnce();
-			await finishChatSpan(telemetry, chatSpan, message, {
-				stepNumber,
-				modelId: model.id,
-				serviceTier: options.serviceTier,
-				responseHeaders: capturedHeaders,
-				baseUrl: model.baseUrl,
-			});
-			return message;
-		});
+		return await runInActiveSpan(
+			chatSpan,
+			async () => {
+				const complete = span.completeImpl ?? completeSimple;
+				// Opt-in only (see `retry` on InstrumentedChatSpanOptions): each attempt
+				// re-issues the whole request, which is safe only for replay-safe
+				// oneshots. `getResponseHeaders` hands the failed attempt's headers to
+				// the retry layer — an AssistantMessage carries none, so this is what
+				// makes `retry-after` on a real 429/529 actually honored.
+				const runOnce = () => {
+					// Clear first so a previous attempt's `retry-after` can never be
+					// reused for a later failure that arrived without headers.
+					capturedHeaders = undefined;
+					return complete(model, ctx, { ...options, onResponse: captureOnResponse });
+				};
+				const message = span.retry
+					? await retryTransientCompletion(runOnce, {
+							...span.retry,
+							provider: model.provider,
+							baseUrl: model.baseUrl,
+							// Framework-owned: the caller must not be able to detach the
+							// abort signal or the header source by passing them itself.
+							signal: options.signal,
+							getResponseHeaders: () => capturedHeaders,
+						})
+					: await runOnce();
+				await finishChatSpan(telemetry, chatSpan, message, {
+					stepNumber,
+					modelId: model.id,
+					serviceTier: options.serviceTier,
+					responseHeaders: capturedHeaders,
+					baseUrl: model.baseUrl,
+				});
+				return message;
+			},
+			parent ? undefined : telemetry?.config.parentContext,
+		);
 	} catch (err) {
 		failChatSpan(telemetry, chatSpan, {
 			errorObject: err,
@@ -2122,7 +2138,8 @@ export function finishInvokeAgentSpan(
 	options: {
 		readonly stepCount: number;
 		readonly message?: AssistantMessage;
-		readonly terminalResult?: { readonly output: unknown; readonly failed: boolean };
+		readonly terminalResult?: { readonly output: unknown; readonly failed: boolean; readonly submitted?: true };
+		readonly deadlineAfterReply?: boolean;
 		readonly failure?: { readonly error: unknown } | { readonly type: string; readonly message: string };
 	},
 ): { readonly summary: AgentRunSummary; readonly coverage: AgentRunCoverage } | undefined {
@@ -2137,13 +2154,15 @@ export function finishInvokeAgentSpan(
 		}
 	}
 	const { message, terminalResult, failure } = options;
+	if (terminalResult?.submitted) span.setAttribute(OmpGenAIAttr.AgentOutputDisposition, "submitted");
+	if (options.deadlineAfterReply) span.setAttribute(OmpGenAIAttr.AgentDeadlineAfterReply, true);
 	if (span.isRecording() && telemetry && telemetry.contentCapture !== "none") {
 		const summary = telemetry.contentCapture === "summary";
 		const serializer = telemetry.config.contentSerializer;
 		if (terminalResult) {
-			if (terminalResult.output !== undefined && !(summary && serializer?.toolCallResult)) {
-				const value = summary ? summarizeTelemetryValue(terminalResult.output) : terminalResult.output;
-				setSpanValue(span, "output", stringifyJsonAttribute(value), "application/json");
+			if (!terminalResult.submitted && terminalResult.output !== undefined) {
+				const value = serializeToolCallResultForTelemetry(telemetry, terminalResult.output);
+				setSpanValue(span, "output", value, "application/json");
 			}
 		} else if (
 			message &&
@@ -2163,7 +2182,8 @@ export function finishInvokeAgentSpan(
 		const err = failure.error;
 		if (err instanceof Error) span.recordException(err);
 		span.setAttribute(GenAIAttr.ErrorType, err instanceof Error ? err.name || "Error" : "error");
-		span.setStatus({ code: SPAN_STATUS_ERROR, message: err instanceof Error ? err.message : String(err) });
+		const message = err instanceof Error ? err.message : typeof err === "string" ? err : "Agent run failed";
+		span.setStatus({ code: SPAN_STATUS_ERROR, message });
 	} else if (failure) {
 		span.setAttribute(GenAIAttr.ErrorType, failure.type);
 		span.setStatus({ code: SPAN_STATUS_ERROR, message: failure.message });
@@ -2295,10 +2315,15 @@ function applyAggregateAttributes(span: Span, summary: AgentRunSummary, coverage
  * activate it — without this wrapper, downstream spans attach to whatever
  * context was active before and the parent linkage we advertise is lost.
  */
-export function runInActiveSpan<T>(span: Span | undefined, fn: () => Promise<T>): Promise<T> {
+export function runInActiveSpan<T>(
+	span: Span | undefined,
+	fn: () => Promise<T>,
+	fallbackParent?: OtelContext,
+): Promise<T> {
 	if (!span) return fn();
 	const { context, trace } = otelApi();
-	return context.with(trace.setSpan(context.active(), span), fn);
+	const parentContext = resolveSpanParentContext(context.active(), fallbackParent);
+	return context.with(trace.setSpan(parentContext, span), fn);
 }
 
 /**

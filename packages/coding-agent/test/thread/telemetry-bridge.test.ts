@@ -7,8 +7,9 @@ import type {
 	TelemetryAttributeContext,
 	TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core";
-import { context, ROOT_CONTEXT, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
+import { type Context, context, ROOT_CONTEXT, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { suppressTracing } from "@opentelemetry/core";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { MainThreadLink } from "../../src/thread/protocol";
 import type { WorkerPeer } from "../../src/thread/services";
@@ -24,7 +25,6 @@ describe("telemetry thread service", () => {
 	let worker: Worker | undefined;
 	let link: MainThreadLink | undefined;
 	let peer: WorkerPeer;
-	let probe: TelemetryProbe;
 	let parent: Span;
 	/** Spans `onSpanStart` received; `unknown` so the exporter's `ReadableSpan`s compare by identity. */
 	let startedSpans: unknown[];
@@ -47,8 +47,14 @@ describe("telemetry thread service", () => {
 		if (contextManager) context.disable();
 	});
 
-	beforeEach(async () => {
+	beforeEach(() => {
 		exporter.reset();
+	});
+
+	async function bootWorker(
+		active: Context = ROOT_CONTEXT,
+		fallback: Context = ROOT_CONTEXT,
+	): Promise<TelemetryProbe> {
 		startedSpans = [];
 		endedKinds = [];
 		estimates = [];
@@ -87,11 +93,12 @@ describe("telemetry thread service", () => {
 			},
 		};
 		parent = tracer.startSpan("execute_tool task");
-		const workerConfig = toWorkerTelemetryConfig({
-			...config,
-			parentContext: trace.setSpan(ROOT_CONTEXT, parent),
-		});
-
+		const workerConfig = context.with(active, () =>
+			toWorkerTelemetryConfig({
+				...config,
+				parentContext: trace.setSpan(fallback, parent),
+			}),
+		);
 		const spawned = await spawnLinkedWorker(
 			new URL("../fixtures/telemetry-bridge-worker.ts", import.meta.url),
 			"main↔telemetry-fixture",
@@ -105,8 +112,8 @@ describe("telemetry thread service", () => {
 		const { promise: probed, resolve: onProbe } = Promise.withResolvers<TelemetryProbe>();
 		const test: TelemetryTestGlobals = { config: workerConfig, ready: received => onProbe(received) };
 		await mainLink.call("boot", { test });
-		probe = await probed;
-	});
+		return probed;
+	}
 
 	afterEach(async () => {
 		link?.close("test done");
@@ -124,6 +131,7 @@ describe("telemetry thread service", () => {
 	}
 
 	it("starts worker spans on main's tracer using the fallback hand-off context", async () => {
+		const probe = await bootWorker();
 		// Hook calls and span updates precede the run's reply on the port, so main has applied them all here.
 		const report = await probe.run();
 		parent.end();
@@ -169,7 +177,20 @@ describe("telemetry thread service", () => {
 		expect(endedKinds).toContain("execute_tool");
 	});
 
+	it.each(["active", "fallback"])("does not export worker spans when the %s context is suppressed", async source => {
+		const suppressed = suppressTracing(ROOT_CONTEXT);
+		const probe = await bootWorker(
+			source === "active" ? suppressed : ROOT_CONTEXT,
+			source === "fallback" ? suppressed : ROOT_CONTEXT,
+		);
+		await probe.run();
+		parent.end();
+
+		expect(exporter.getFinishedSpans().map(span => span.name)).toEqual(["execute_tool task"]);
+	});
+
 	it("hands class-instance hook arguments to main's hooks as their data", async () => {
+		const probe = await bootWorker();
 		await probe.run();
 		parent.end();
 
@@ -223,6 +244,7 @@ describe("telemetry thread service", () => {
 	});
 
 	it("ends spans a worker leaves open when the worker exits", async () => {
+		const probe = await bootWorker();
 		const spanId = await probe.startDangling();
 		expect(exporter.getFinishedSpans().some(span => span.spanContext().spanId === spanId)).toBe(false);
 
@@ -241,6 +263,5 @@ describe("telemetry thread service", () => {
 		const span = config.tracer?.startSpan("local");
 		span?.end();
 		expect(finished("local").spanContext().traceId).toBe(span?.spanContext().traceId ?? "");
-		parent.end();
 	});
 });

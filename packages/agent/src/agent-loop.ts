@@ -233,11 +233,12 @@ export function createToolScopedAbortReason(
  */
 export const TERMINAL_TOOL_RESULT_ABORT_REASON = Symbol.for("pi-agent-core.terminal-tool-result");
 
-/** A graceful terminal tool abort carrying the caller-visible result. */
+/** Gracefully ends the loop after a tool returns an output or submits it for caller validation. */
 export class TerminalToolResult {
 	constructor(
 		readonly output: unknown,
 		readonly failed = false,
+		readonly submitted?: true,
 	) {}
 }
 
@@ -1207,36 +1208,41 @@ async function runLoop(
 	let reply: LoopReply;
 	let failure: { error: unknown } | undefined;
 	try {
-		reply = await runInActiveSpan(invokeAgentSpan, () =>
-			runLoopBody(
-				currentContext,
-				newMessages,
-				config,
-				signal,
-				stream,
-				telemetry,
-				invokeAgentSpan,
-				stepCounter,
-				initialMessages,
-				streamFn,
-			),
+		reply = await runInActiveSpan(
+			invokeAgentSpan,
+			() =>
+				runLoopBody(
+					currentContext,
+					newMessages,
+					config,
+					signal,
+					stream,
+					telemetry,
+					invokeAgentSpan,
+					stepCounter,
+					initialMessages,
+					streamFn,
+				),
+			telemetry?.config.parentContext,
 		);
 	} catch (err) {
 		failure = { error: err };
 		throw err;
 	} finally {
 		if (invokeAgentSpan) {
-			const message = typeof reply === "object" ? reply : undefined;
+			const deadlineAfterReply = reply && "deadlineAfterReply" in reply ? reply.deadlineAfterReply : undefined;
+			const message = deadlineAfterReply ?? (reply && "stopReason" in reply ? reply : undefined);
 			const reason: unknown = signal?.reason;
 			const terminal = isTerminalToolResult(reason);
 			finishInvokeAgentSpan(telemetry, invokeAgentSpan, {
 				stepCount: stepCounter.count,
 				message: terminal ? undefined : message,
 				terminalResult: reason instanceof TerminalToolResult ? reason : undefined,
+				deadlineAfterReply: !terminal && deadlineAfterReply !== undefined,
 				failure:
 					failure ??
-					(!terminal && reply === "deadline_exceeded"
-						? { type: "deadline_exceeded", message: "Agent deadline exceeded" }
+					(!terminal && reply && "type" in reply
+						? reply
 						: !terminal && signal?.aborted && message?.stopReason !== "aborted"
 							? { type: "aborted", message: "Agent run aborted" }
 							: undefined),
@@ -1365,7 +1371,10 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	}
 }
 
-type LoopReply = AssistantMessage | "deadline_exceeded" | undefined;
+type LoopFailure = { readonly type: "deadline_exceeded" | "request_refused"; readonly message: string };
+type LoopReply = AssistantMessage | LoopFailure | { readonly deadlineAfterReply: AssistantMessage } | undefined;
+
+const DEADLINE_FAILURE: LoopFailure = { type: "deadline_exceeded", message: "Agent deadline exceeded" };
 
 async function runLoopBody(
 	currentContext: AgentContext,
@@ -1425,14 +1434,14 @@ async function runLoopBody(
 		newMessages.push(aborted);
 		await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-		return deadlineSignal?.aborted && signal.reason === deadlineSignal.reason ? "deadline_exceeded" : aborted;
+		return deadlineSignal?.aborted && signal.reason === deadlineSignal.reason ? DEADLINE_FAILURE : aborted;
 	};
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
 			emitInputMessages(stream, messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-			return "deadline_exceeded";
+			return DEADLINE_FAILURE;
 		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand
@@ -1522,7 +1531,7 @@ async function runLoopBody(
 				if (isDeadlineExceeded(config.deadline)) {
 					emitInputMessages(stream, messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-					return "deadline_exceeded";
+					return DEADLINE_FAILURE;
 				}
 				// Park at the turn boundary while the process-wide pause gate is
 				// engaged (host /pause). An external abort releases the park so a
@@ -1680,7 +1689,8 @@ async function runLoopBody(
 					}
 					preserveSoftRequirementState = !signal?.aborted;
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-					return deadlineStoppedGate ? "deadline_exceeded" : stopMessage;
+					if (deadlineStoppedGate) return DEADLINE_FAILURE;
+					return signal?.aborted ? stopMessage : { type: "request_refused", message: "Stopped before model call" };
 				}
 
 				if (!turnOpen) {
@@ -1848,7 +1858,7 @@ async function runLoopBody(
 					return message.stopReason === "aborted" &&
 						deadlineSignal?.aborted &&
 						signal?.reason === deadlineSignal.reason
-						? "deadline_exceeded"
+						? DEADLINE_FAILURE
 						: message;
 				}
 
@@ -1879,7 +1889,9 @@ async function runLoopBody(
 				hasMoreToolCalls = runnableStop && toolCalls.length > 0;
 
 				const deadlinePassed = isDeadlineExceeded(config.deadline);
-				if (hasMoreToolCalls && deadlinePassed) {
+				const deadlineBlockedContinuation =
+					deadlinePassed && (hasMoreToolCalls || (message.stopReason === "length" && toolCalls.length > 0));
+				if (deadlinePassed) {
 					hasMoreToolCalls = false;
 				}
 
@@ -2043,7 +2055,9 @@ async function runLoopBody(
 
 				if (isDeadlineExceeded(config.deadline)) {
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-					return "deadline_exceeded";
+					const moreWork =
+						hasMoreToolCalls || deadlineBlockedContinuation || liveAccepted.length > 0 || liveDeferred.length > 0;
+					return moreWork ? DEADLINE_FAILURE : { deadlineAfterReply: message };
 				}
 				reply = message;
 				// On external abort (user interrupt), leave the steering queue intact: the
@@ -2091,9 +2105,8 @@ async function runLoopBody(
 
 			if (isDeadlineExceeded(config.deadline)) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-				return "deadline_exceeded";
+				return reply ? { deadlineAfterReply: reply } : DEADLINE_FAILURE;
 			}
-
 			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
 			const yieldLaps = new Laps();
 			await config.onBeforeYield?.();
@@ -2101,7 +2114,8 @@ async function runLoopBody(
 
 			if (isDeadlineExceeded(config.deadline)) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
-				return "deadline_exceeded";
+				// A reply is already complete. Leave unread input queued for the next run.
+				return reply ? { deadlineAfterReply: reply } : DEADLINE_FAILURE;
 			}
 			// Skip queue drains when externally aborted (same stranding hazard as above).
 			// Re-poll steering too: a steer can land between the stop-boundary dequeue
@@ -2109,15 +2123,26 @@ async function runLoopBody(
 			// this poll it would strand in the queue until the next manual prompt.
 			const lateSteering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
 			yieldLaps.lap("steeringMs");
-			const asideMessages = signal?.aborted ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
+			const skipAsides = signal?.aborted;
+			const asideMessages = skipAsides ? [] : resolveAsides(await config.getAsideMessages?.("stop"));
 			yieldLaps.lap("asidesMs");
-			const followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
+			const skipFollowUp = signal?.aborted;
+			const followUpMessages = skipFollowUp ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
 				// Set as pending so the inner loop processes them before stopping.
 				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
 				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
 				continue;
+			}
+			if (
+				reply &&
+				deadlineSignal?.aborted &&
+				signal?.reason === deadlineSignal.reason &&
+				((skipAsides && config.getAsideMessages) || (skipFollowUp && config.getFollowUpMessages))
+			) {
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				return { deadlineAfterReply: reply };
 			}
 
 			// No more messages, exit

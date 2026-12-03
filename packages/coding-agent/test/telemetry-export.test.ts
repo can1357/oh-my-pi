@@ -128,13 +128,10 @@ it.each(["rpc", "rpc-no-content"])(
 	"exports a launcher-parented trace for a real headless RPC turn (%s)",
 	async scenario => {
 		const env = await cleanProbeEnv();
-		expect(
-			await runProbe(
-				"./otel-export-probe.ts",
-				{ ...env, OMP_TEST_TRACE_SCENARIO: scenario, OTEL_BSP_MAX_EXPORT_BATCH_SIZE: "1" },
-				true,
-			),
-		).toEqual({ code: 0, output: "PROBE: RECEIVED" });
+		expect(await runProbe("./otel-export-probe.ts", { ...env, OMP_TEST_TRACE_SCENARIO: scenario }, true)).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
 	},
 	15_000,
 );

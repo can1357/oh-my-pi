@@ -16,8 +16,6 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
-import { yieldSectionShapes } from "../task/yield-assembly";
-import { assembleYieldResult } from "../task/yield-sections";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
 import { buildOutputValidator, formatAllValidationIssues } from "./output-schema-validator";
@@ -27,8 +25,6 @@ const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure a
 export interface YieldDetails {
 	/** Successful result payload; omitted when a terminal `type` finalizes the submitted sections. */
 	data?: unknown;
-	/** Snapshot at a data-less finalize. The task executor still folds the final accepted sections. */
-	assembledData?: unknown;
 	status: "success" | "aborted";
 	error?: string;
 	/** Optional result section/classification supplied by the yield caller. */
@@ -332,7 +328,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#schemaStrict = true;
 	#schemaValidationFailures = 0;
 	#emptyResultFailures = 0;
-	readonly #sections: YieldDetails[] = [];
+	#hasSubmittedSections = false;
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
@@ -453,7 +449,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * {@link #workPoolItems}.
 	 */
 	resetTurnState(): void {
-		this.#sections.length = 0;
+		this.#hasSubmittedSections = false;
 		this.#schemaValidationFailures = 0;
 		this.#emptyResultFailures = 0;
 	}
@@ -528,7 +524,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			data === undefined &&
 			yieldType !== undefined &&
 			!isIncremental &&
-			this.#sections.length > 0;
+			this.#hasSubmittedSections;
 		if (errorMessage === undefined && data === undefined && !finalizesSections) {
 			this.#emptyResultFailures++;
 			if (this.#emptyResultFailures > MAX_EMPTY_RESULT_RETRIES) {
@@ -670,9 +666,6 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					: schemaValidationOverridden
 						? `Result submitted (schema validation overridden after ${schemaValidationFailureCount} failed attempt(s)).`
 						: "Result submitted.";
-		const assembled = finalizesSections
-			? assembleYieldResult(this.#sections, yieldSectionShapes(this.#session.outputSchema))
-			: undefined;
 		const details: YieldDetails = {
 			data,
 			status,
@@ -681,8 +674,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			complete: workPoolComplete || undefined,
 			schemaOverridden: schemaValidationOverridden || undefined,
 		};
-		if (status === "success" && isIncremental) this.#sections.push(details);
-		if (assembled) details.assembledData = assembled.data;
+		if (status === "success" && isIncremental) this.#hasSubmittedSections = true;
 		return { content: [{ type: "text", text: responseText }], details };
 	}
 

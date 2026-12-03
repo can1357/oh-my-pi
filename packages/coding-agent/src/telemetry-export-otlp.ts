@@ -220,12 +220,9 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 		if (signalConfig.trace) {
 			traceStartup = readTraceStartup();
 			const exporter = new OTLPTraceExporter();
-			// sdk-trace's standalone processor doesn't load batch settings from the environment.
-			const batchSize = Number($otelEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"));
-			const maxExportBatchSize = Number.isSafeInteger(batchSize) && batchSize > 0 ? batchSize : undefined;
 			traceProvider = new TracerProvider({
 				resource,
-				spanProcessors: [new BatchSpanProcessor({ exporter, maxExportBatchSize })],
+				spanProcessors: [new BatchSpanProcessor({ exporter })],
 			});
 			trace.setGlobalTracerProvider(traceProvider);
 			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
