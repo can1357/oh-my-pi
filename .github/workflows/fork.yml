@@ -11,6 +11,10 @@ on:
     - cron: "17 6,18 * * *"
   workflow_dispatch:
     inputs:
+      base:
+        description: Exact replay-proven upstream base (full SHA)
+        type: string
+        required: false
       force:
         description: Rebuild even when the latest release already ships this merge
         type: boolean
@@ -25,12 +29,12 @@ permissions:
 
 jobs:
   release:
-    uses: zysys/github-workflows/.github/workflows/fork.yml@05d807a0ffc4e92a9f2fb712d326dfcb5eedcbf9 # 05d807a0ffc4e92a9f2fb712d326dfcb5eedcbf9
+    uses: zysys/github-workflows/.github/workflows/fork.yml@0933686d5c602c1b68f638214dfc2d9a791c783d # 0933686d5c602c1b68f638214dfc2d9a791c783d
     permissions:
       contents: write
     secrets: inherit
     with:
-      scripts_ref: 05d807a0ffc4e92a9f2fb712d326dfcb5eedcbf9
+      scripts_ref: 0933686d5c602c1b68f638214dfc2d9a791c783d
       mirror: main
       binary: omp
       check: 'bun install --frozen-lockfile && bun run check:ts'
@@ -42,3 +46,4 @@ jobs:
         [{"target":"darwin-arm64","os":"macos-latest"},
          {"target":"linux-x64","os":"ubuntu-22.04"}]
       force: ${{ inputs.force || false }}
+      base: ${{ inputs.base || '' }}
