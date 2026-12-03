@@ -24,6 +24,7 @@
 - GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and support the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens)).
 - Corrected long-context pricing for `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, and `gpt-6.1-sol-healthcare`: above 272,000 input tokens, input and cache rates are doubled and output rates are 1.5×. Removed the unsupported long-context cache-write charge for `gpt-6-astra-healthcare`.
 - Web searches from `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, and `gpt-6-astra-healthcare` now use the healthcare models’ dedicated clinical index instead of searching the general web through `gpt-6-luna`.
+- `isVertexPublisherResponsesUrl()` now matches only Vertex AI partner-publisher Responses URLs (`/publishers/meta/v1`, `/publishers/openai/v1`) on Vertex AI hosts, so a proxy that merely contains those paths is no longer treated as a Vertex destination ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.1] - 2026-12-01
 
