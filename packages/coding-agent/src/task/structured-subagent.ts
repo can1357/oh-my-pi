@@ -721,7 +721,11 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	const skills = [...(session.skills ?? [])];
+	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
+	const hidden = session.hiddenSkillNames;
+	const skills = (session.skills ?? []).map(skill =>
+		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
+	);
 	const autoloadSkills = agent.autoloadSkills?.length
 		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
 		: [];

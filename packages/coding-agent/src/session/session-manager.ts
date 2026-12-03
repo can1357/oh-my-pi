@@ -5288,6 +5288,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
 			readSummarize: entry.readSummarize,
+			memory: entry.memory,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,

@@ -1,5 +1,14 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	onCleanup,
+	type Signal,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
@@ -16,6 +25,7 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionAskDialogResultItem,
 	ExtensionCommandContextActions,
+	ExtensionComposerVimState,
 	ExtensionContextActions,
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
@@ -292,6 +302,17 @@ export class ExtensionUiController {
 					if (id === undefined) this.ctx.syncComposerShape();
 					else this.ctx.composer.setShape(id, paddingX);
 				},
+				vimState: () => this.#vimState(),
+				onVimChange: listener =>
+					createRoot(dispose => {
+						let initial = true;
+						effect(() => {
+							const state = this.#vimState();
+							if (initial) initial = false;
+							else untrack(() => listener(state));
+						});
+						return dispose;
+					}),
 			},
 			get theme() {
 				return extensionTheme(currentTheme());
@@ -378,6 +399,8 @@ export class ExtensionUiController {
 			getContextUsage: () => session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
@@ -809,6 +832,16 @@ export class ExtensionUiController {
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
 		this.ctx.shell.focus(this.ctx.composer.field);
+	}
+
+	/** The composer's Vim state (reactive: reads its signals). */
+	#vimState(): ExtensionComposerVimState {
+		const composer = this.ctx.composer;
+		return {
+			mode: composer.vimMode(),
+			pending: composer.vimPendingText(),
+			selectedLines: composer.vimSelectedLines(),
+		};
 	}
 
 	#composerFocused(): boolean {

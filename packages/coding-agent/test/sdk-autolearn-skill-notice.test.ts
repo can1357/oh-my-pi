@@ -84,6 +84,20 @@ describe("auto-learn skill notice", () => {
 		expect(JSON.stringify(wireMessages(third).at(-2)?.content)).toContain("file a deploy ticket");
 	});
 
+	it("announces an extension-hidden skill only once it is shown again (#21279)", async () => {
+		const session = await startSession();
+		await session.setSkillHidden(SKILL, true);
+		await learnBetweenTurns(session);
+		await session.setSkillHidden(SKILL, false);
+		await session.sendUserMessage("third");
+
+		const [first, second, third] = turns() as [string, string, string];
+		expect(noticeCount(second)).toBe(0);
+		expect(noticeCount(third)).toBe(1);
+		expect(systemPrompt(second)).toBe(systemPrompt(first));
+		expect(systemPrompt(third)).toBe(systemPrompt(first));
+	});
+
 	it("sends no notice when no active tool can read skill://", async () => {
 		const session = await startSession(undefined, ["edit"]);
 		expect(session.getActiveToolNames()).toContain("manage_skill");

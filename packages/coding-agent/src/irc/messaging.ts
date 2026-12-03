@@ -6,15 +6,15 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { cfgTaskMaxRecursionDepth, cfgTaskPeerMessaging } from "../task/settings";
 
 function coordinationErrorResult(text: string, details: CoordinationDetails): AgentToolResult<CoordinationDetails> {
 	return { content: [{ type: "text", text }], details, isError: true };
 }
 
-/** Messaging is available to subagents and to top-level sessions able to spawn peers. */
+/** Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able to spawn peers. */
 export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
-	if (taskDepth > 0) return true;
+	if (taskDepth > 0) return cfgTaskPeerMessaging.get(settings);
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
 }
