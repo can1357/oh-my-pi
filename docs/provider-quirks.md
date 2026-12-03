@@ -235,7 +235,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/goog
    1. _Verbatim tail repetition_ (`EXACT_TAIL_WINDOW = 4096`, >= 180 repeated chars; >= 1024 when the cycle is long or spans a line break, since summarizers repeat status lines).
    2. _Near-duplicate segments_ (trigram Jaccard similarity >= 0.8 across last 16 segments).
    3. _Progress-lexicon stall_ (novelty <= 0.2 without new concrete reference anchors over 8 consecutive segments).
-   4. Gemini's `GEMINI_HEADER_RUNAWAY_THRESHOLD = 24` halts streams emitting excessive titled reasoning summaries without acting. Triggers emit a synthetic retryable `error` tagged with `AIError.Flag.ThinkingLoop`.
+   4. _Planning-header runaway_ (Gemini only, `loopGuard.toolCallReminder`): `GEMINI_HEADER_RUNAWAY_THRESHOLD = 64` consecutive titled reasoning summaries with no tool call. Its follow-up keeps all the reasoning and asks for a tool call instead. A trip of shapes 1–3 cuts the attempt where the repetition began and continues the turn once: a follow-up request with the same options appends the earlier output as the model's own reply plus a notice to act now, and streams on behind a restart `start`. A follow-up that loops too ends the stream with a synthetic retryable `error` tagged with `AIError.Flag.ThinkingLoop`.
 - **Finish reason mapping & incomplete streams**: `candidate.finishReason` is mapped via `mapStopReason`; `stop`/`length` reasons upgrade to `toolUse` if output contains tool calls. Drops without `finishReason` throw `ProviderResponseError` with `kind: "incomplete-stream"`.
 - **UsageMetadata accounting**: Attached to trailing chunks in `consumeGoogleStream`. `input` is calculated as `promptTokenCount - (cachedContentTokenCount || 0)`; `output` as `candidatesTokenCount + (thoughtsTokenCount || 0)`; `cacheRead` as `cachedContentTokenCount || 0`; and `reasoningTokens` as `thoughtsTokenCount`. Token costs are computed via `calculateCost(model, output.usage)`.
 
@@ -538,7 +538,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 ### Auth & usage
 
 - **Credentials & Headers**:
-   - Authenticates via `CURSOR_ACCESS_TOKEN` sent in `Authorization: Bearer <token>`.
+   - Authenticates via `CURSOR_ACCESS_TOKEN` sent in `Authorization: Bearer <token>`. The value must be a session access token (from `/login`, or the `accessToken` of a `POST https://api2.cursor.sh/auth/exchange_user_api_key` response); a raw dashboard user API key gets `NOT_LOGGED_IN`, and an env-supplied token is never refreshed.
    - Client headers: `x-ghost-mode: true`, `x-cursor-client-version: cli-2026.07.23-e383d2b`, `x-cursor-client-type: cli`, `x-request-id`.
 - **PKCE OAuth & Polling**:
    - Deep-link PKCE login generates verifier/challenge and redirects to `https://cursor.com/loginDeepControl`.
@@ -554,7 +554,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 
 ### Catalog model handling
 
-- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`.
+- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
 - **Cache Provider ID (`packages/catalog/src/provider-models/cache-provider-id.ts`)**:
    - Returns `"cursor:max-mode-v3"` to ensure context window cache invalidation.
 - **Model Discovery (`packages/catalog/src/discovery/cursor.ts`)**:
@@ -693,7 +693,7 @@ Pi Native is a lossless internal server/client transport protocol used when a pi
 - **Idle & First-Event Watchdogs**: Client wraps SSE streams with `iterateWithIdleTimeout` using `PI_STREAM_FIRST_EVENT_TIMEOUT_MS` and `PI_STREAM_IDLE_TIMEOUT_MS`. `isPiNativeProgressEvent` in `packages/ai/src/providers/pi-native-client.ts` ignores `type: "start"` events so initial setup does not reset the idle timeout.
 - **Missing terminal event**: If pi-native SSE closes without `done` or `error`, a caller abort produces a synthetic aborted error. Otherwise `streamPiNative` fails with `AIError.ProviderResponseError`, `kind: "incomplete-stream"`, rather than inventing a successful completion.
 - **Server Iterator Exception Fallback**: If the server's `encodeStream` event iterator throws, it enqueues `data: {"type":"error","reason":"error","errorMessage":"..."}\n\n` followed by `data: [DONE]\n\n` so client iterators resolve instead of hanging.
-- **Thinking loop guard**: `packages/ai/src/stream.ts` `streamSimple` wraps `streamPiNative` with `withThinkingLoopGuard` and `withProviderInFlightLimit`, ensuring Gemini, DeepSeek, and Grok runaway thinking streams abort with empty-content retryable errors.
+- **Thinking loop guard**: `packages/ai/src/stream.ts` `streamSimple` wraps every request, `streamPiNative` included, in `withThinkingLoopGuard`, so a Gemini, DeepSeek, or Grok runaway is cut and continued once, and fails with an empty-content retryable error only if the continuation loops too.
 
 ### Auth & usage
 

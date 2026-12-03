@@ -15,13 +15,15 @@ import {
 	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { textContent } from "../../../session/transcript/transcript-entry";
+import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
-import { ToolBlock, ToolCall } from "../../transcript/tool-block";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
 interface Expandable {
@@ -37,8 +39,8 @@ function TurnBlocks(props: {
 }): JSXNode {
 	const [message, ...results] = props.messages;
 	if (message?.role === "user") {
-		const text = typeof message.content === "string" ? message.content : textContent(message.content, "\n");
-		return <UserMessage model={{ text, promptZones: false }} />;
+		const richText = message.richText ?? legacyTextToRichText(textContent(message.content, "\n"));
+		return <UserMessage model={{ richText, images: imageContent(message.content), promptZones: false }} />;
 	}
 	if (message?.role !== "assistant") return null;
 	const expanded = untrack(props.expanded);
@@ -75,6 +77,12 @@ function TurnBlocks(props: {
 		}
 		props.onExpandable(call);
 		blocks.push(<ToolBlock call={call} />);
+		for (const change of result ? fileChangeCalls(part.id, part.name, result.details) : []) {
+			const card = fileChangeToolCall(change);
+			card.setExpanded(expanded);
+			props.onExpandable(card);
+			blocks.push(<ToolBlock call={card} />);
+		}
 	}
 	reads?.seal();
 	return blocks;

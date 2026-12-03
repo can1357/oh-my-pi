@@ -19,7 +19,7 @@ describe("/force slash command", () => {
 		expect(h.setForcedToolChoice).toHaveBeenCalledWith("write");
 		expect(h.showStatus).toHaveBeenCalledWith("Next turn forced to use write.");
 		expect(h.showError).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	it("shows usage when the tool name is missing", async () => {
@@ -38,7 +38,7 @@ describe("/force slash command", () => {
 		expect(await h.run("/force:write")).toBe(true);
 		expect(h.showError).toHaveBeenCalledWith('Tool "write" is not currently active.');
 		expect(h.showStatus).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 
 	const spec = (api: "ollama-chat" | "openrouter", id: string, compat?: { supportsToolChoice: boolean }) =>

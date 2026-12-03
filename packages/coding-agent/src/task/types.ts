@@ -4,6 +4,7 @@ export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd 
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
@@ -292,6 +293,8 @@ export interface AgentDefinition {
 	spawns?: string[] | "*";
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	output?: unknown;
 	blocking?: boolean;
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */

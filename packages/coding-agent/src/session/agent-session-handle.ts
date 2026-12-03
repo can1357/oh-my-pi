@@ -38,6 +38,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -207,6 +208,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
 	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
+	/** Journal alternatives for the turn at `leafId`, returning local history IDs in rank order. */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined;
+	/** Journal that the user inserted the alternative identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void;
 	/** Store a blob in the session's blob store. */
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */
@@ -386,7 +391,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether a built-in tool with this name is registered. */
 	hasBuiltInTool(name: string): boolean;
 	/** Queued steering and follow-up messages. */
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number };
+	getQueuedMessages(): QueueSnapshot;
 	/** Remove and return the newest queued message with the queue it came from. */
 	popLastQueuedMessage(): DequeuedMessage | undefined;
 	/** Resume an interrupted turn. */

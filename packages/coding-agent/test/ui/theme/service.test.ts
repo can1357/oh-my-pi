@@ -14,6 +14,7 @@ import {
 	setColorBlindMode,
 	setSymbolPreset,
 	setTerminalAppearance,
+	setTerminalSymbolPreset,
 	setTheme,
 	setThemeSlot,
 	stopThemeWatcher,
@@ -46,9 +47,10 @@ beforeEach(() => {
 	unsubscribe = onThemeChange(change => changes.push(change));
 });
 
-afterEach(() => {
+afterEach(async () => {
 	unsubscribe();
 	stopThemeWatcher();
+	await setTerminalSymbolPreset(undefined);
 });
 
 afterAll(() => {
@@ -132,6 +134,15 @@ describe("theme service", () => {
 		expect(currentTheme().symbols.preset).toBe("ascii");
 		await setColorBlindMode(true);
 		expect(currentTheme().fgSgr("toolDiffAdded")).not.toBe(added);
+		expect(currentTheme().symbols.preset).toBe("ascii");
+	});
+
+	it("keeps a terminal's symbol preset over the preference until the terminal hands it back", async () => {
+		await setTerminalSymbolPreset("nerd");
+		await setSymbolPreset("ascii");
+		initTheme({ capabilities: DARK_TRUECOLOR });
+		expect(currentTheme().symbols.preset).toBe("nerd");
+		await setTerminalSymbolPreset(undefined);
 		expect(currentTheme().symbols.preset).toBe("ascii");
 	});
 

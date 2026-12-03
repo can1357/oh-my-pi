@@ -2094,21 +2094,33 @@ impl Shell {
 
 	/// A background job's lone command was a host callout
 	/// ([`proc::BangStage::Callout`]) the host has seen: unless it handed
-	/// the job to a subshell meanwhile
-	/// ([`ShellApi::exec_subshell_in`]), the job keeps its virtual pid.
-	/// Called when the host steps the shell again.
+	/// the job to a subshell meanwhile ([`ShellApi::exec_subshell_in`]),
+	/// the job keeps its virtual pid. Called when the host steps the shell
+	/// again. A [held](ShellApi::hold_callout) callout, whose utility runs
+	/// its command on a later turn, decides when it hands over or releases;
+	/// failing both, once its call is answered.
 	fn settle_callouts(&mut self) {
-		let seen: Vec<Vpid> = self
-			.k
+		let k = &self.k;
+		// Whether `vproc` still awaits a call that has not been answered.
+		let awaits = |vproc: Vpid| {
+			self.procs.iter().filter(|p| p.vpid == vproc).any(|p| {
+				p.frames.iter().any(|f| {
+					f.scratch
+						.as_ref()
+						.and_then(|s| s.exec.as_ref())
+						.is_some_and(
+							|e| matches!(&e.waiting, Some(proc::Awaited::Call(id)) if !k.results.contains_key(id)),
+						)
+				})
+			})
+		};
+		let seen: Vec<Vpid> = k
 			.bangs
 			.iter()
-			.filter(|b| {
-				b.stage == proc::BangStage::Callout
-					&& !self
-						.k
-						.calls_out
-						.iter()
-						.any(|(_, call)| call.vpid == b.vproc)
+			.filter(|b| match b.stage {
+				proc::BangStage::Callout => !k.calls_out.iter().any(|(_, call)| call.vpid == b.vproc),
+				proc::BangStage::CalloutHeld => !awaits(b.vproc),
+				_ => false,
 			})
 			.map(|b| b.vproc)
 			.collect();

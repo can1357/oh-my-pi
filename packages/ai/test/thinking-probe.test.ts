@@ -1,11 +1,12 @@
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
 import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
 const context: Context = { messages: [{ role: "user", content: "the real task", timestamp: 1 }] };
@@ -105,12 +106,53 @@ function nested(body: Record<string, unknown>, key: string): Record<string, unkn
 	return isRecord(value) ? value : {};
 }
 
+/** A DeepSeek V4.1 Flash row as a models.yml reference supplies it, on a custom host of unknown engine. */
+function deepseekModel(spec: Partial<ModelSpec<"openai-completions">> = {}): Model<"openai-completions"> {
+	return buildModel({
+		id: "deepseek-ai/DeepSeek-V4.1-Flash",
+		name: "DeepSeek V4.1 Flash",
+		provider: "hosted-deepseek",
+		api: "openai-completions",
+		baseUrl: "https://hosted-app.example/v1",
+		reasoning: true,
+		input: ["text"],
+		contextWindow: 128_000,
+		maxTokens: 65_536,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		...spec,
+	});
+}
+
+/** Which off encoding a chat-completions body carries. */
+function offEncoding(body: Record<string, unknown>): string {
+	const kwargs = nested(body, "chat_template_kwargs");
+	if (kwargs.thinking === false && kwargs.enable_thinking === false) return "chat-template-thinking-false";
+	if (body.enable_thinking === false) return "qwen-enable-thinking-false";
+	if (nested(body, "reasoning").enabled === false) return "openrouter-enabled-false";
+	if (body.reasoning_effort === "none") return "none-effort";
+	if (body.reasoning_effort === "low") return "lowest-effort";
+	return "omit";
+}
+
+/** Probes stop reasoning only for the given encodings; real requests always succeed. */
+function honoring(...encodings: string[]) {
+	return (body: Record<string, unknown>) =>
+		!isCapabilityProbe(body) || encodings.includes(offEncoding(body)) ? chatSuccess() : chatSuccess(8);
+}
+
 function probe(
 	temp: TempDir,
 	respond: (body: Record<string, unknown>, signal?: AbortSignal) => Response | Promise<Response>,
 	api: Api = "openai-completions",
 ) {
-	const model = unknownModel(api);
+	return harness(temp, respond, unknownModel(api));
+}
+
+function harness(
+	temp: TempDir,
+	respond: (body: Record<string, unknown>, signal?: AbortSignal) => Response | Promise<Response>,
+	model: Model<Api>,
+) {
 	const dbPath = temp.join("models.db");
 	const requests: Record<string, unknown>[] = [];
 	const fetch = mockFetch((_url, init) => {
@@ -118,24 +160,117 @@ function probe(
 		requests.push(body);
 		return respond(body, init?.signal ?? undefined);
 	});
+	const run = (reasoning: Effort | undefined, options: SimpleStreamOptions = {}) =>
+		streamSimple(model, context, {
+			apiKey: "test",
+			fetch,
+			reasoning,
+			thinkingCapabilityDbPath: dbPath,
+			...options,
+		}).result();
 	return {
 		requests,
-		saved: () => readThinkingCapability(model, dbPath),
+		probes: () => requests.filter(isCapabilityProbe),
+		saved: () => readThinkingCapability(model, dbPath)?.enable,
+		stored: () => readThinkingCapability(model, dbPath),
 		sent() {
 			const body = requests.at(-1);
 			if (!body) throw new Error("Missing real request");
 			return body;
 		},
-		run: (reasoning: Effort, options: SimpleStreamOptions = {}) =>
-			streamSimple(unknownModel(api), context, {
-				apiKey: "test",
-				fetch,
-				reasoning,
-				thinkingCapabilityDbPath: dbPath,
-				...options,
-			}).result(),
+		run,
+		off: () => run(undefined, { disableReasoning: true }),
 	};
 }
+
+describe("unknown-dialect thinking off switch", () => {
+	it("learns the template-kwargs switch a host honors, sends it on the real turn, and caches it", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
+		expect((await test.off()).stopReason).toBe("stop");
+		expect(test.probes().map(offEncoding).sort()).toEqual([
+			"chat-template-thinking-false",
+			"lowest-effort",
+			"none-effort",
+			"openrouter-enabled-false",
+			"qwen-enable-thinking-false",
+		]);
+		const sent = test.sent();
+		expect(isCapabilityProbe(sent)).toBe(false);
+		expect(sent.chat_template_kwargs).toEqual({ thinking: false, enable_thinking: false });
+		expect(sent.reasoning_effort).toBeUndefined();
+		expect(test.stored()?.disable).toMatchObject({ mode: "chat-template-thinking-false" });
+		expect(test.stored()?.disable?.partial).toBeUndefined();
+
+		const probes = test.probes().length;
+		await test.off();
+		expect(test.probes()).toHaveLength(probes);
+		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
+	});
+
+	it("prefers a top-level none effort when the host honors it as well as template kwargs", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = harness(temp, honoring("none-effort", "chat-template-thinking-false"), deepseekModel());
+		await test.off();
+		expect(test.stored()?.disable?.mode).toBe("none-effort");
+		expect(test.sent().reasoning_effort).toBe("none");
+		expect(test.sent().chat_template_kwargs).toBeUndefined();
+	});
+
+	it("records that nothing stops reasoning and keeps the resolved off request", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = harness(temp, honoring(), deepseekModel());
+		await test.off();
+		expect(test.stored()?.disable?.mode).toBe("none");
+		expect(offEncoding(test.sent())).toBe("lowest-effort");
+		const probes = test.probes().length;
+		await test.off();
+		expect(test.probes()).toHaveLength(probes);
+		expect(offEncoding(test.sent())).toBe("lowest-effort");
+	});
+
+	it("caches a winner behind an unfinished preferred encoding only as partial", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const kwargs = honoring("chat-template-thinking-false");
+		const test = harness(
+			temp,
+			body => (isCapabilityProbe(body) && offEncoding(body) === "none-effort" ? transientFailure() : kwargs(body)),
+			deepseekModel(),
+		);
+		await test.off();
+		expect(test.stored()?.disable).toMatchObject({ mode: "chat-template-thinking-false", partial: true });
+		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
+	});
+
+	it.each([
+		["an endpoint type", { providerType: "sglang" }, { disableReasoning: true }],
+		["a configured off switch", { compat: { reasoningDisableMode: "none-effort" } }, { disableReasoning: true }],
+		["a forced-off utility request", {}, { forceReasoningOff: true }],
+	] satisfies [string, Partial<ModelSpec<"openai-completions">>, SimpleStreamOptions][])(
+		"sends no probes for %s",
+		async (_case, spec, options) => {
+			await using temp = await TempDir.create("@thinking-probe-");
+			const test = harness(temp, honoring(), deepseekModel(spec));
+			await test.run(undefined, options);
+			expect(test.requests).toHaveLength(1);
+			expect(test.stored()).toBeUndefined();
+		},
+	);
+
+	it("keeps a learned off switch when a later effort request learns the on controls within the known ladder", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
+		await test.off();
+		const offProbes = test.probes().length;
+		await test.run(Effort.High);
+		const onProbes = test.probes().slice(offProbes);
+		expect(new Set(onProbes.map(body => body.reasoning_effort))).toEqual(new Set(["high", "low", "max", undefined]));
+		expect(test.stored()).toMatchObject({
+			enable: { format: "openai", efforts: [Effort.Low, Effort.High, Effort.Max] },
+			disable: { mode: "chat-template-thinking-false" },
+		});
+	});
+});
 
 describe("unknown-model thinking negotiation", () => {
 	it("tests the full string ladder concurrently, persists rejections, and clamps later turns without probing again", async () => {
@@ -265,38 +400,69 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.sent().reasoning_effort).toBeUndefined();
 	});
 
-	it.each([true, false])("reprobes an unfinished preferred format with accepted tiers=%s", async alreadyAccepted => {
+	it("caches accepted tiers of a partially failed ladder briefly instead of reprobing every turn", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
-		const incomplete = alreadyAccepted ? "medium" : "high";
-		let failedOnce = false;
 		const test = probe(temp, body => {
-			if (!isCapabilityProbe(body)) return chatSuccess();
-			if (body.reasoning_effort !== undefined) return rejection();
-			const effort = nested(body, "reasoning").effort;
-			if (effort === incomplete && !failedOnce) {
-				failedOnce = true;
-				return transientFailure();
+			if (isCapabilityProbe(body) && body.reasoning_effort === "medium") {
+				return Response.json({ error: { message: "bad gateway" } }, { status: 502 });
 			}
-			if (typeof effort === "string")
-				return effort === "high" || effort === incomplete ? chatSuccess() : rejection();
-			if (isRecord(body.thinking)) return chatSuccess();
-			return body.enable_thinking || body.chat_template_kwargs ? rejection() : chatSuccess();
+			return chatSuccess();
 		});
-		expect((await test.run(Effort.Max)).stopReason).toBe("stop");
-		expect(failedOnce).toBe(true);
-		expect(test.saved()).toBeUndefined();
-		expect(test.sent().reasoning).toEqual(alreadyAccepted ? { effort: "high" } : undefined);
-		expect(test.sent().thinking).toEqual(alreadyAccepted ? undefined : { type: "enabled" });
-		expect(test.sent().reasoning_effort).toBeUndefined();
-
-		expect((await test.run(alreadyAccepted ? Effort.Medium : Effort.Max)).stopReason).toBe("stop");
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(8);
 		expect(test.saved()).toMatchObject({
-			format: "openrouter",
-			efforts: alreadyAccepted ? [Effort.Medium, Effort.High] : [Effort.High],
+			format: "openai",
+			efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.XHigh, Effort.Max],
+			partial: true,
 		});
-		expect(test.sent().reasoning).toEqual({ effort: incomplete });
-		expect(test.sent().thinking).toBeUndefined();
+
+		expect((await test.run(Effort.Low)).stopReason).toBe("stop");
+		expect(test.requests).toHaveLength(9);
+		expect(test.sent().reasoning_effort).toBe("low");
 	});
+
+	it.each([true, false])(
+		"reprobes an unfinished preferred format after the retry window with accepted tiers=%s",
+		async alreadyAccepted => {
+			await using temp = await TempDir.create("@thinking-probe-");
+			const incomplete = alreadyAccepted ? "medium" : "high";
+			let failedOnce = false;
+			const test = probe(temp, body => {
+				if (!isCapabilityProbe(body)) return chatSuccess();
+				if (body.reasoning_effort !== undefined) return rejection();
+				const effort = nested(body, "reasoning").effort;
+				if (effort === incomplete && !failedOnce) {
+					failedOnce = true;
+					return transientFailure();
+				}
+				if (typeof effort === "string")
+					return effort === "high" || effort === incomplete ? chatSuccess() : rejection();
+				if (isRecord(body.thinking)) return chatSuccess();
+				return body.enable_thinking || body.chat_template_kwargs ? rejection() : chatSuccess();
+			});
+			expect((await test.run(Effort.Max)).stopReason).toBe("stop");
+			expect(failedOnce).toBe(true);
+			expect(test.saved()).toMatchObject({ format: alreadyAccepted ? "openrouter" : "zai", partial: true });
+			expect(test.sent().reasoning).toEqual(alreadyAccepted ? { effort: "high" } : undefined);
+			expect(test.sent().thinking).toEqual(alreadyAccepted ? undefined : { type: "enabled" });
+			expect(test.sent().reasoning_effort).toBeUndefined();
+
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 60_000);
+			try {
+				expect((await test.run(alreadyAccepted ? Effort.Medium : Effort.Max)).stopReason).toBe("stop");
+				const saved = test.saved();
+				expect(saved).toMatchObject({
+					format: "openrouter",
+					efforts: alreadyAccepted ? [Effort.Medium, Effort.High] : [Effort.High],
+				});
+				expect(saved?.partial).toBeUndefined();
+			} finally {
+				clock.mockRestore();
+			}
+			expect(test.sent().reasoning).toEqual({ effort: incomplete });
+			expect(test.sent().thinking).toBeUndefined();
+		},
+	);
 
 	it("uses an accepted effort from an unfinished ladder and does not repeat a rejected format", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
@@ -319,7 +485,7 @@ describe("unknown-model thinking negotiation", () => {
 		const result = await test.run(Effort.Max);
 		expect(result.stopReason).toBe("stop");
 		expect(sawTransient).toBe(true);
-		expect(test.saved()).toBeUndefined();
+		expect(test.saved()).toMatchObject({ format: "openrouter", efforts: [Effort.High], partial: true });
 		expect(test.sent().reasoning).toEqual({ effort: "high" });
 		expect(test.sent().reasoning_effort).toBeUndefined();
 	});

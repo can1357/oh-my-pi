@@ -164,7 +164,7 @@ impl PipeTaps {
 					.and_then(|meta| meta.modified().ok())
 					.unwrap_or(SystemTime::UNIX_EPOCH),
 				producer: file.command,
-				consumer: file.path.to_string_lossy().into_owned(),
+				consumer: native_path(&file.path),
 				open:     !ended,
 				file:     true,
 				node:     file.node,
@@ -287,6 +287,23 @@ impl PipeTaps {
 			.files
 			.push(FileStream { id, command: command.to_string(), path, node });
 	}
+}
+
+/// [`native_path`] on `windows`: the engine joins a relative target onto its
+/// cwd with `/`, so a Windows path can carry both separators.
+fn native_path_on(path: &Path, windows: bool) -> String {
+	let text = path.to_string_lossy();
+	if windows && text.contains('/') {
+		text.replace('/', "\\")
+	} else {
+		text.into_owned()
+	}
+}
+
+/// A redirected file's path as its host spells it. Only the reported text
+/// changes; [`read_file`] uses the path as stored.
+fn native_path(path: &Path) -> String {
+	native_path_on(path, cfg!(windows))
 }
 
 /// The last [`RETAINED_BYTES`] of the file at `path` from offset `from` on.
@@ -434,6 +451,22 @@ mod tests {
 			taps.add_file(BStr::new("cmd"), BStr::new(path), None);
 		}
 		assert!(taps.list().is_empty(), "listed: {:?}", taps.list());
+	}
+
+	// Failure mode: on Windows a target `make >out.log` joined onto a cwd
+	// spelled `C:\project` is listed as `C:\project/out.log`.
+	#[test]
+	fn spells_a_redirected_files_path_with_the_hosts_separators() {
+		// The join the engine makes: one separator as `/`, the rest as Windows
+		// spells them.
+		assert_eq!(native_path_on(Path::new("C:\\project/out.log"), true), "C:\\project\\out.log");
+		// A pipe's consumer is command text, not a path: the listing keeps it as
+		// written.
+		let taps = PipeTaps::new();
+		taps
+			.open_pipe(BStr::new("make"), BStr::new("cat C:\\project/out.log"), None)
+			.expect("a free slot");
+		assert_eq!(taps.list()[0].consumer, "cat C:\\project/out.log");
 	}
 
 	// Failure mode: a loop of short pipelines either exhausts memory or, once

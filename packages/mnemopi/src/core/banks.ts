@@ -122,12 +122,6 @@ export function bankDbPath(name = defaultBank, dataDir?: string): string {
 	return manager.getBankDbPath(name);
 }
 
-export function setBank(bank: string): void {
-	defaultBank = bank;
-}
-export function getBank(): string {
-	return defaultBank;
-}
 export function resetBankForTests(): void {
 	defaultBank = "default";
 }

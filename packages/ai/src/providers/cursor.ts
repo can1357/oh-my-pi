@@ -84,6 +84,7 @@ import { connectProxiedSocket, getProxyForUrl, wrapFetchForProxy } from "../util
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
+import { applyFinalizeResult } from "./assistant-stream";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -119,6 +120,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "./cursor/exec-modern";
+import type { ToolEffect } from "../tool-effects";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
 
@@ -1644,18 +1646,15 @@ function streamCursorWithWireMode(
 				// Only a conversation an earlier request opened can be poisoned.
 				rotatedRejection = knownConversation;
 			}
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
+			applyFinalizeResult(output, result);
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
-			output.errorId = rotatedRejection ? AIError.create(AIError.Flag.Transient) : result.id;
+			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
 			if (error instanceof ConnectEndStreamError) {
 				output.errorClassificationMessage = result.message;
 				output.errorMessage = error.diagnosticMessage;
-			} else {
-				output.errorMessage = result.message;
 			}
 			stampTiming();
-			stream.push({ type: "error", reason: output.stopReason, error: output });
+			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();
 		} finally {
 			await (await debugResponseLogPromise)?.close();
@@ -1992,28 +1991,50 @@ async function handleShellStreamArgs(
 	log("shellStream", "done", { elapsed: performance.now() - startTs });
 }
 
-/** Frames that mutate files: omp runs `edit`, `write` and `delete` alone. */
-const EXCLUSIVE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+/** Frames that mutate files. */
+const WRITE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
 	writeArgs: true,
 	deleteArgs: true,
 	piEditArgs: true,
 	piWriteArgs: true,
 };
 
-/** Whether an MCP frame runs alone, classified by the host from the tool it will run; a throwing classifier means yes. */
-function classifyMcpExecFrame(
+/** Frames that only read files. */
+const READ_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+	readArgs: true,
+	lsArgs: true,
+	grepArgs: true,
+	diagnosticsArgs: true,
+	piReadArgs: true,
+	piGrepArgs: true,
+	piFindArgs: true,
+	piLsArgs: true,
+	readMcpResourceExecArgs: true,
+	listMcpResourcesExecArgs: true,
+};
+
+/**
+ * What an exec frame does ({@link effectWaitsFor}). An edit-owned read/write writes; an MCP call is classified by the
+ * host from the tool it will run (a throwing classifier writes); frames that run nothing (static replies, approval
+ * probes) have no effect; anything else executes.
+ */
+function execFrameEffect(
 	execMsg: proto.ExecServerMessage,
+	execCase: ExecCase,
+	editOwned: boolean,
 	execHandlers: CursorExecHandlers | undefined,
-): { exclusive: boolean; call?: CursorMcpCall } {
-	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp || !execHandlers.mcpConcurrency) {
-		return { exclusive: false };
-	}
+): { effect: ToolEffect | undefined; call?: CursorMcpCall } {
+	if (editOwned || WRITE_EXEC_CASES[execCase]) return { effect: "write" };
+	if (READ_EXEC_CASES[execCase]) return { effect: "read" };
+	if (STATIC_EXEC_REPLIES[execCase]) return { effect: undefined };
+	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp) return { effect: "exec" };
 	const call = decodeMcpCall(execMsg.message.value);
-	if (call.approvalOnly) return { exclusive: false, call };
+	if (call.approvalOnly) return { effect: undefined, call };
+	if (!execHandlers.mcpEffect) return { effect: "exec", call };
 	try {
-		return { exclusive: execHandlers.mcpConcurrency(call) === "exclusive", call };
+		return { effect: execHandlers.mcpEffect(call), call };
 	} catch {
-		return { exclusive: true, call };
+		return { effect: "write", call };
 	}
 }
 
@@ -2056,11 +2077,11 @@ async function handleExecServerMessage(execMsg: proto.ExecServerMessage, ctx: Cu
 	if (order === undefined || execCase === undefined || execCase === "requestContextArgs") {
 		return runExecServerMessage(execMsg, ctx);
 	}
-	const mcp = classifyMcpExecFrame(execMsg, ctx.execHandlers);
 	const callId = execFrameCallId(execMsg);
 	const editOwned =
 		(execCase === "readArgs" || execCase === "writeArgs") && isEditOwnedToolCallId(ctx.state, ctx.output, callId);
-	const reached = await order.enter(callId, editOwned || mcp.exclusive || EXCLUSIVE_EXEC_CASES[execCase] === true);
+	const mcp = execFrameEffect(execMsg, execCase, editOwned, ctx.execHandlers);
+	const reached = await order.enter(callId, mcp.effect);
 	try {
 		if (reached) await runExecServerMessage(execMsg, ctx, mcp.call);
 	} finally {

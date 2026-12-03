@@ -304,6 +304,37 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 	const requests = (fetch: RoutedFetch) => fetch.calls.map(call => [call.url, call.headers.get("authorization")]);
 
+	test("a Vertex row whose address no variable fills is not offered", () => {
+		// A partner-model row on Vertex carries its address as a template. The
+		// request path fills it from the environment alone; with nothing to fill
+		// it, the request goes to the host `{location}-aiplatform.googleapis.com`,
+		// which resolves to no address, so the row cannot be used.
+		const templated = getBundledModels("google-vertex").find(
+			model => model.api === "anthropic-messages" && model.baseUrl.includes("{location}"),
+		);
+		expect(templated).toBeDefined();
+		const credentials = { ["api" + "Key"]: "vertex-token" };
+		writeRawModelsJson({ "google-vertex": { ...credentials } });
+		const newRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, { fetch: async () => Response.json({}) });
+
+		using _project = withEnv("GOOGLE_CLOUD_PROJECT", undefined);
+		using _gcpProject = withEnv("GCP_PROJECT", undefined);
+		using _gcloudProject = withEnv("GCLOUD_PROJECT", undefined);
+		using _vertexLocation = withEnv("GOOGLE_VERTEX_LOCATION", undefined);
+		using _cloudLocation = withEnv("GOOGLE_CLOUD_LOCATION", undefined);
+		using _location = withEnv("VERTEX_LOCATION", undefined);
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeUndefined();
+		// Gemini rows address Vertex without the template: their api composes the
+		// URL, and an API key reaches the global endpoint with no project at all.
+		expect(newRegistry().find("google-vertex", "gemini-3.1-pro-preview")).toBeDefined();
+
+		// Control: the two variables the request path reads make the same row usable, so it is offered.
+		using _setProject = withEnv("GOOGLE_CLOUD_PROJECT", "a-project");
+		using _setLocation = withEnv("GOOGLE_CLOUD_LOCATION", "global");
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		const response = Promise.withResolvers<Response>();
@@ -414,6 +445,26 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await session.refreshIfStale()).toBe(true);
 			expect(session.find("gw", "new-model")).toBeDefined();
 			expect(session.isSelectorSuppressed("gw/old-model")).toBe(true);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("refreshIfStale refetches a configured discovery provider once its catalog is past the TTL", async () => {
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
+		let served = ["old-model"];
+		const fetch = routes({ [`${GW}/v1/models`]: () => ({ data: served.map(id => ({ id })) }) });
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			const session = newRegistry(fetch);
+			await session.refresh("online-if-uncached");
+
+			served = ["old-model", "new-model"];
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			expect(await session.refreshIfStale()).toBe(true);
+			expect(fetch.to(`${GW}/v1/models`)).toHaveLength(2);
+			expect(session.find("gw", "new-model")).toBeDefined();
 		} finally {
 			setSystemTime();
 		}
@@ -969,6 +1020,31 @@ describe("ModelRegistry runtime discovery", () => {
 		const state = cachedRegistry.getProviderDiscoveryState("custom-local");
 		expect(state?.status).toBe("unauthenticated");
 		expect(state?.models).toContain("local-coder");
+	});
+
+	test("an expired roster without credentials stays cached instead of being fetched unauthenticated", async () => {
+		const endpoint = "http://127.0.0.1:11500";
+		writeRawModelsJson({
+			"custom-local": { baseUrl: `${endpoint}/v1`, api: "openai-completions", discovery: { type: "ollama" } },
+		});
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			authStorage.keys.setRuntime("custom-local", "test-key");
+			await newRegistry(routes(ollamaRoutes(["local-coder"], endpoint))).refreshProvider("custom-local");
+
+			authStorage.keys.setRuntime("custom-local", "");
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			const fetch = routes(ollamaRoutes(["anonymous-model"], endpoint));
+			const registry = newRegistry(fetch);
+			await registry.refresh("online-if-uncached");
+
+			expect(fetch.to(endpoint)).toHaveLength(0);
+			expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+			expect(providerIds(registry, "custom-local")).toEqual(["local-coder"]);
+		} finally {
+			setSystemTime();
+		}
 	});
 
 	test.each([
@@ -1998,12 +2074,15 @@ describe("ModelRegistry runtime discovery", () => {
 			defaultLevel: Effort.High,
 			effortMap: { minimal: "high", medium: "high", xhigh: "max" },
 			requiresEffort: true,
+			// The listing advertises the ladder, not which request fields the untyped gateway honors.
+			dialectUnverified: true,
 		});
 		expect(optional?.thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.Low, Effort.High],
 			defaultLevel: Effort.Low,
 			requiresEffort: false,
+			dialectUnverified: true,
 		});
 		expect(registry.find("gw", "acme-locked-thinking")?.thinking?.requiresEffort).toBe(true);
 		expect(registry.find("gw", "acme-unlocked-thinking")?.thinking?.requiresEffort).toBe(false);
@@ -2573,7 +2652,7 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	function copilotBase() {
-		const base = getBundledModel("github-copilot", "gpt-5.6-sol");
+		const base = getBundledModel("github-copilot", "gpt-5.6-terra");
 		if (!base?.headers) throw new Error("Expected bundled Copilot base to carry transport headers");
 		return base;
 	}
@@ -2582,9 +2661,9 @@ describe("ModelRegistry runtime discovery", () => {
 	function copilotLongContextVariant(base: Model) {
 		return buildModel({
 			...(base as ModelSpec<"openai-responses">),
-			id: "gpt-5.6-sol-1m",
-			name: "GPT-5.6 Sol (1M)",
-			requestModelId: "gpt-5.6-sol",
+			id: "gpt-5.6-terra-1m",
+			name: "GPT-5.6 Terra (1M)",
+			requestModelId: "gpt-5.6-terra",
 			contextWindow: 1_050_000,
 		});
 	}
@@ -2603,7 +2682,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
@@ -2624,7 +2703,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.hydrateCredentialScopedModelCaches();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {

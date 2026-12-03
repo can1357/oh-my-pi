@@ -59,7 +59,10 @@ pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,
 	relay::{ByteDecoder, OutputDecoding},
-	spawn::{Exits, Leftover, NativeSpawner, Sessions, SpawnConfig, dispositions_changed},
+	spawn::{
+		Exits, Leftover, NativeSpawner, Sessions, SpawnChanges, SpawnConfig, dispositions_changed,
+		has_seccomp_tracking,
+	},
 };
 pub(crate) use crate::sys::{pump::End, relay::Relays};
 

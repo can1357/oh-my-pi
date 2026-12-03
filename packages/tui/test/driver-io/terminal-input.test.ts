@@ -738,7 +738,7 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(calls.at(-1)).toBe("set-option -pu -t %3 allow-set-title");
 	});
 
-	it("registers the bundled icons over the Glyph Protocol and records the confirmation", async () => {
+	it("registers the bundled icons over the Glyph Protocol and reports the late confirmation", async () => {
 		const h = setup();
 		const done = h.input.start();
 		expect(h.out()).toContain("\x1b_25a1;s\x1b\\");
@@ -746,9 +746,12 @@ describe("ProcessTerminalInput terminal quirks", () => {
 		expect(h.out()).toContain("\x1b_25a1;r;cp=");
 		expect(h.out()).toContain("\x1b_25a1;q;cp=f0d57\x1b\\\x1b[c");
 		h.settle();
-		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
 		await done;
-		expect(h.input.identity.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(false);
+		// The confirmation answers a probe sent after the startup batch: listeners hear it.
+		h.feed("\x1b_25a1;q;cp=f0d57;status=glossary\x1b\\", DA1);
+		expect(h.capabilities.at(-1)?.glyphs).toBe(true);
+		expect(h.input.capabilities.glyphs).toBe(true);
 		expect(h.received).toEqual([]);
 		expect(begin({ env: TMUX }).out()).not.toContain("\x1b_25a1;");
 		expect(begin({ env: { PI_NO_GLYPH_PROTOCOL: "1" } }).out()).not.toContain("\x1b_25a1;");

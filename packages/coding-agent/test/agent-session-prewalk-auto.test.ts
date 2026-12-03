@@ -5,11 +5,7 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, Effort, type Model, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import {
-	AUTO_PREWALK_ESCALATE_TIMEOUT_MS,
-	AUTO_PREWALK_TIMEOUT_MS,
-	type PrewalkRoute,
-} from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -22,6 +18,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import {
 	cfgPrewalkAuto,
 	cfgPrewalkAutoTarget,
+	cfgPrewalkEscalateTimeoutMs,
 	cfgPrewalkFrom,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
@@ -276,7 +273,7 @@ describe("AgentSession auto-prewalk", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
-			composer: { setText: vi.fn() },
+			composer: { setText: vi.fn(), clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		return {
@@ -843,7 +840,7 @@ describe("AgentSession auto-prewalk", () => {
 		it.each([
 			["is the active model", "anthropic/claude-sonnet-4-5", true, 0, AUTO_PREWALK_TIMEOUT_MS],
 			["cannot be resolved", "anthropic/claude-missing-9", true, 1, AUTO_PREWALK_TIMEOUT_MS],
-			["has no credential", plannerSelector, false, 1, AUTO_PREWALK_ESCALATE_TIMEOUT_MS],
+			["has no credential", plannerSelector, false, 1, cfgPrewalkEscalateTimeoutMs.default],
 		] as const)(
 			"plans on the active model, as under on, when prewalk.from %s",
 			async (_case, from, credential, warnings, budget) => {
@@ -859,7 +856,7 @@ describe("AgentSession auto-prewalk", () => {
 				// Only a planner `escalate` can move to holds setup on the short budget; otherwise the judge keeps `on`'s.
 				// The other budget times out, so each task arms only if its judge ran on `budget`.
 				expireTimeout(
-					budget === AUTO_PREWALK_TIMEOUT_MS ? AUTO_PREWALK_ESCALATE_TIMEOUT_MS : AUTO_PREWALK_TIMEOUT_MS,
+					budget === AUTO_PREWALK_TIMEOUT_MS ? cfgPrewalkEscalateTimeoutMs.default : AUTO_PREWALK_TIMEOUT_MS,
 				);
 
 				await f.session.prompt(TASK);
@@ -880,12 +877,26 @@ describe("AgentSession auto-prewalk", () => {
 		it("leaves the task where it is when the judge runs past the escalate budget", async () => {
 			stubJudge([PREWALK]);
 			const f = escalating([done("one")]);
-			expireTimeout(AUTO_PREWALK_ESCALATE_TIMEOUT_MS);
+			expireTimeout(cfgPrewalkEscalateTimeoutMs.default);
 
 			await f.session.prompt(TASK);
 
 			expect(f.requested).toEqual([f.primary.id]);
 			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
+
+		it.each([
+			["plans on prewalk.from when only the default budget expires", cfgPrewalkEscalateTimeoutMs.default, true],
+			["stays on the starting model when the raised budget expires", 2_500, false],
+		] as const)("with prewalk.escalateTimeoutMs raised, %s", async (_case, expired, moves) => {
+			stubJudge([PREWALK]);
+			const f = escalating(moves ? cycle() : [done("one")]);
+			cfgPrewalkEscalateTimeoutMs.set(f.settings, 2_500);
+			expireTimeout(expired);
+
+			await f.session.prompt(TASK);
+
+			expect(f.requested).toEqual(moves ? [planner.id, planner.id, f.target.id] : [f.primary.id]);
 		});
 
 		it("stays on the planner after an Esc, and starts the next task where the aborted one started", async () => {

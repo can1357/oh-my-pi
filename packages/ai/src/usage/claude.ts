@@ -41,6 +41,12 @@ const INACTIVE_SHARED_GATES_KEY = "inactiveSharedGates";
 const FAST_MODE_KEY = "fastMode";
 /** Usage-credit ("extra usage") spend row; fast mode bills against nothing else. */
 const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+/**
+ * Report metadata key: the profile's rate-limit tier includes no subscription
+ * usage (`*_zero`, as usage-billed Enterprise seats report), so Extra Usage is
+ * the account's quota rather than an overage wallet.
+ */
+const SPEND_ONLY_KEY = "spendOnly";
 
 /**
  * Shared gates the payload positively declares inactive: the bucket field is
@@ -352,6 +358,7 @@ async function fetchUsagePayload(
 					attempt,
 					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
 				});
+				if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
 				if (!retryable) return { payload: null, endpointAbsent: absent };
 				const retryAfter = response.headers.get("retry-after");
 				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
@@ -815,6 +822,12 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
 	]);
 	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
+	const rateLimitTier =
+		isRecord(profile) && isRecord(profile.organization) ? profile.organization.rate_limit_tier : undefined;
+	const spendOnly =
+		typeof rateLimitTier === "string"
+			? /_zero$/i.test(rateLimitTier)
+			: ctx.previousReport?.metadata?.[SPEND_ONLY_KEY];
 	const fastMode = fastModeEnabled ?? ctx.previousReport?.metadata?.[FAST_MODE_KEY];
 	if (!accountId || !email) {
 		const profileIdentity = extractProfileIdentity(profile);
@@ -838,6 +851,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		...(credential.orgId ? { orgId: credential.orgId } : {}),
 		...(plan ? { subscriptionPlan: plan } : {}),
 		...(typeof fastMode === "boolean" ? { [FAST_MODE_KEY]: fastMode } : {}),
+		...(typeof spendOnly === "boolean" ? { [SPEND_ONLY_KEY]: spendOnly } : {}),
 	};
 	return result;
 }
@@ -961,14 +975,22 @@ function scopeClaudeLimitsForModel(
 	trustGate?: (limit: UsageLimit) => boolean,
 ): UsageLimit[] {
 	const kind = getClaudeModelKind(context);
-	if (!isScopedWeeklyKind(kind)) {
-		return report.limits.filter(
-			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
-		);
+	let gates: Set<UsageLimit> | undefined;
+	if (isScopedWeeklyKind(kind)) {
+		const gateRows = scopedWeeklyGates(report, kind);
+		gates = new Set(trustGate ? gateRows.filter(trustGate) : gateRows);
 	}
-	const gateRows = scopedWeeklyGates(report, kind);
-	const gates = new Set(trustGate ? gateRows.filter(trustGate) : gateRows);
-	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
+	// Usage-billed seats have a zero rate-limit tier: no included usage, so
+	// Extra Usage is the account's wall. Elsewhere it is an overage wallet
+	// behind the 5h/7d windows, even while those are dormant, and stays out.
+	const spendIsQuota =
+		report.metadata?.[SPEND_ONLY_KEY] === true && !report.limits.some(limit => limit.scope.shared === true);
+	return report.limits.filter(
+		limit =>
+			limit.scope.shared === true ||
+			(gates ? gates.has(limit) : kind !== undefined && limit.scope.tier === kind) ||
+			(spendIsQuota && limit.id === EXTRA_USAGE_LIMIT_ID),
+	);
 }
 
 /**

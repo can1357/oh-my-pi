@@ -28,6 +28,13 @@ export interface UsageWindow {
 	resetLabel?: string;
 }
 
+/**
+ * {@link UsageWindow.id} of limits read off a provider's retry-after refusals
+ * instead of a usage endpoint. All-or-nothing: a blocked account reads
+ * exhausted until the stated reset, its unblocked siblings read 0%.
+ */
+export const RETRY_AFTER_WINDOW_ID = "retry-after";
+
 /** Quantitative usage data. */
 export interface UsageAmount {
 	/** Amount used in the given unit. */
@@ -420,6 +427,8 @@ export interface UsageFetchContext {
 	fetch: FetchImpl;
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
+	onRateLimit?: (retryAfter: string | null) => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed

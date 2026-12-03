@@ -374,6 +374,14 @@ function initializeDb(db: Database): void {
 			PRIMARY KEY (provider_id, api, endpoint, wire_model_id)
 		)
 	`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS endpoint_type_detection (
+			provider_id TEXT NOT NULL,
+			base_url TEXT NOT NULL,
+			detection TEXT NOT NULL,
+			PRIMARY KEY (provider_id, base_url)
+		)
+	`);
 	db.run(`CREATE TABLE IF NOT EXISTS composed_catalog (
 		slot INTEGER PRIMARY KEY CHECK(slot = 1), inputs TEXT NOT NULL, created_at INTEGER NOT NULL,
 		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
@@ -641,21 +649,28 @@ export interface ThinkingCapabilityCacheKey {
 	wireModelId: string;
 }
 
+const SELECT_THINKING_CAPABILITY =
+	"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?";
+
+function selectThinkingCapability(db: Database, key: ThinkingCapabilityCacheKey): string | undefined {
+	return db
+		.query<{ capability: string }, [string, string, string, string]>(SELECT_THINKING_CAPABILITY)
+		.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability;
+}
+
 /** Read raw thinking-capability metadata through the shared, corruption-recovering cache connection. */
 export function readCachedThinkingCapability(key: ThinkingCapabilityCacheKey, dbPath?: string): string | undefined {
 	try {
-		return withModelCacheDb(
-			dbPath,
-			db =>
-				db
-					.query<{ capability: string }, [string, string, string, string]>(
-						"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?",
-					)
-					.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability,
-		);
+		return withModelCacheDb(dbPath, db => selectThinkingCapability(db, key));
 	} catch {
 		return undefined;
 	}
+}
+
+/** Options for {@link writeCachedThinkingCapability}. */
+export interface ThinkingCapabilityWriteOptions {
+	/** Leave the stored row in place when this returns true; checked in the same transaction as the write. */
+	keep?: (stored: string) => boolean;
 }
 
 /** Persist validated thinking-capability JSON; storage failures never interrupt a request. */
@@ -663,16 +678,60 @@ export function writeCachedThinkingCapability(
 	key: ThinkingCapabilityCacheKey,
 	capability: string,
 	dbPath?: string,
+	options: ThinkingCapabilityWriteOptions = {},
 ): void {
+	const { keep } = options;
 	try {
 		withModelCacheDb(dbPath, db => {
-			db.run(
-				"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
-				[key.provider, key.api, key.endpoint, key.wireModelId, capability],
-			);
+			db.transaction(() => {
+				const stored = keep ? selectThinkingCapability(db, key) : undefined;
+				if (stored !== undefined && keep?.(stored)) return;
+				db.run(
+					"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
+					[key.provider, key.api, key.endpoint, key.wireModelId, capability],
+				);
+			}).immediate();
 		});
 	} catch {
 		// Capability persistence is best-effort, like model-cache persistence.
+	}
+}
+
+/** Secret-free identity of one probed provider endpoint. */
+export interface EndpointTypeCacheKey {
+	provider: string;
+	baseUrl: string;
+}
+
+/** Read raw endpoint-type detection JSON through the shared, corruption-recovering cache connection. */
+export function readCachedEndpointType(key: EndpointTypeCacheKey, dbPath?: string): string | undefined {
+	try {
+		return withModelCacheDb(
+			dbPath,
+			db =>
+				db
+					.query<{ detection: string }, [string, string]>(
+						"SELECT detection FROM endpoint_type_detection WHERE provider_id = ? AND base_url = ?",
+					)
+					.get(key.provider, key.baseUrl)?.detection,
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Persist validated endpoint-type detection JSON; storage failures never interrupt a request. */
+export function writeCachedEndpointType(key: EndpointTypeCacheKey, detection: string, dbPath?: string): void {
+	try {
+		withModelCacheDb(dbPath, db => {
+			db.run("INSERT OR REPLACE INTO endpoint_type_detection (provider_id, base_url, detection) VALUES (?, ?, ?)", [
+				key.provider,
+				key.baseUrl,
+				detection,
+			]);
+		});
+	} catch {
+		// Detection persistence is best-effort, like model-cache persistence.
 	}
 }
 

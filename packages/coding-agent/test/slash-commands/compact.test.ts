@@ -78,7 +78,7 @@ describe("/compact dispatch (TUI)", () => {
 	])("routes %j to handleCompactCommand and clears the editor", async (input, focus, mode) => {
 		const h = tui();
 		expect(await h.run(input)).toBe(true);
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode);
 	});
 

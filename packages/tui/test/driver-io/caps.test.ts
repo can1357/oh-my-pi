@@ -212,6 +212,7 @@ describe("images from the environment", () => {
 		["trueColor", {}, direct, null],
 		["warp", {}, { ...direct, platform: "win32" as const }, null],
 		["warp", {}, { ...direct, platform: "linux" as const, wsl: true }, null],
+		["warp", {}, direct, "iterm"],
 		["ghostty", { HERDR_ENV: "1" }, direct, null],
 		["kitty", { PASEO_TERMINAL_ID: "t" }, direct, null],
 		["base", { TERM: "screen-256color" }, direct, "kitty"],

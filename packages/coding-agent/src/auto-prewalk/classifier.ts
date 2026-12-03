@@ -22,9 +22,6 @@ export const AUTO_PREWALK_MIN_PROBABILITY = 0.7;
 /** A judgment slower than this gives way to the unmodified turn; an optimization never makes the user wait longer. */
 export const AUTO_PREWALK_TIMEOUT_MS = 4000;
 
-/** `escalate` budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
-export const AUTO_PREWALK_ESCALATE_TIMEOUT_MS = 1000;
-
 const ROUTES: readonly PrewalkRoute[] = ["prewalk", "primary", "direct"];
 
 const QUESTIONS = judgeQuestions(questionFile);

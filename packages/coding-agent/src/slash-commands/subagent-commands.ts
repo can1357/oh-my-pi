@@ -82,6 +82,7 @@ export const SUBAGENT_COMMANDS: Readonly<Record<string, SubagentCommandSpec>> = 
 		},
 	},
 	rename: { allow: anyArgs },
+	sampling: { allow: anyArgs },
 	session: {
 		allow: args => {
 			const { verb, rest } = parseSubcommand(args);

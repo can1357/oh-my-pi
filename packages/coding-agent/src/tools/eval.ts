@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -41,6 +42,7 @@ import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
+import { FileChanges } from "./file-changes";
 
 import {
 	cfgEvalAutoBackgroundEnabled,
@@ -216,7 +218,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
 	readonly label = "Eval";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
@@ -346,6 +347,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
+		// kernel runs one foreground cell at a time in the order the model wrote them.
+		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		if (!this.session) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
@@ -563,6 +568,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let liveChars: number | undefined = 0;
 		let updateTimer: NodeJS.Timeout | undefined;
 
+		const changes = new FileChanges();
 		/** Live snapshots copy the mutable parts; the final details hand them over. */
 		const buildDetails = (live: boolean): EvalToolDetails => {
 			const details: EvalToolDetails = {
@@ -577,6 +583,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
+			// Diffed once, for the settled card: transcripts draw the changed files after it.
+			const changed = live ? undefined : changes.dispatches();
+			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -647,6 +656,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						pushUpdate();
 						flushUpdate();
 					},
+					onFileChange: change => changes.add(change),
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();

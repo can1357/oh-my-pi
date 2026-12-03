@@ -1,8 +1,11 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { withTempDir } from "./helpers/ucatalog1";
 
@@ -103,5 +106,310 @@ it("restores the generated 1M sibling's wire id and trusted API headers offline"
 		expect(base?.reasoning).toBe(true);
 		expect(variant).toMatchObject({ requestModelId: opus, contextWindow: 1_000_000 });
 		for (const model of [base, variant]) expect(model?.headers?.["X-GitHub-Api-Version"]).toBe("2026-08-01");
+	});
+});
+
+it("routes unreviewed Copilot models from supported_endpoints and derives reasoning/efforts from supports", async () => {
+	const specs = await host(
+		{
+			id: "acme-responses-next",
+			name: "Acme Responses Next",
+			supported_endpoints: ["/responses", "ws:/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 400_000, max_prompt_tokens: 272_000, max_output_tokens: 128_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["none", "low", "medium", "high", "xhigh", "max"],
+				},
+			},
+		},
+		{
+			id: "acme-messages-next",
+			name: "Acme Messages Next",
+			supported_endpoints: ["/chat/completions", "/v1/messages"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 900_000, max_output_tokens: 64_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "medium", "high", "xhigh", "max"],
+				},
+			},
+		},
+		{
+			id: "copilot-search-x",
+			name: "Copilot Search X",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 260_000, max_prompt_tokens: 244_000, max_output_tokens: 16_000 },
+				supports: { streaming: true, tool_calls: true },
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("acme-responses-next")).toMatchObject({
+		api: "openai-responses",
+		reasoning: true,
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		},
+	});
+	expect(byId.get("acme-messages-next")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: {
+			mode: "anthropic-adaptive",
+			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
+		},
+	});
+	expect(byId.get("copilot-search-x")).toMatchObject({
+		api: "openai-completions",
+		reasoning: false,
+	});
+	expect(byId.get("copilot-search-x")?.thinking).toBeUndefined();
+});
+
+it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning flags over live endpoint/support omissions", async () => {
+	const specs = await host(
+		{
+			id: "claude-sonnet-5",
+			name: "Claude Sonnet 5",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 936_000, max_output_tokens: 64_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, adaptive_thinking: true },
+			},
+		},
+		{
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			supported_endpoints: ["/chat/completions", "/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_048_576, max_prompt_tokens: 983_040, max_output_tokens: 65_536 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["low", "medium", "high", "xhigh"],
+				},
+			},
+		},
+		{
+			id: "claude-opus-4.5",
+			name: "Claude Opus 4.5",
+			supported_endpoints: ["/v1/messages", "/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 168_000, max_output_tokens: 32_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
+			id: "claude-sonnet-4.5",
+			name: "Claude Sonnet 4.5",
+			supported_endpoints: ["/v1/messages", "/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 200_000, max_prompt_tokens: 168_000, max_output_tokens: 32_000 },
+				supports: { vision: true, streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
+			id: "grok-code-fast-1",
+			name: "Grok Code Fast 1",
+			supported_endpoints: ["/chat/completions"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 192_000, max_prompt_tokens: 128_000, max_output_tokens: 64_000 },
+				supports: { streaming: true, tool_calls: true },
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("claude-sonnet-5")?.api).toBe("anthropic-messages");
+	expect(byId.get("gemini-4-neon")?.api).toBe("openai-completions");
+	expect(byId.get("claude-opus-4.5")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: { mode: "anthropic-budget-effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("claude-sonnet-4.5")).toMatchObject({
+		api: "anthropic-messages",
+		reasoning: true,
+		thinking: { mode: "budget", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("grok-code-fast-1")).toMatchObject({
+		api: "openai-completions",
+		reasoning: true,
+	});
+	expect(byId.get("grok-code-fast-1")?.thinking).toBeDefined();
+});
+
+it("caps tiered Copilot base rows at their default-tier threshold while keeping the full window reachable", () => {
+	for (const [baseId, defaultWindow, fullWindow] of [
+		["gpt-5.6-luna", 200_000, 1_050_000],
+		["gpt-6.2-sol", 272_000, 1_050_000],
+		["claude-haiku-5.5", 100_000, 1_000_000],
+		["grok-4.7", 200_000, 500_000],
+	] as const) {
+		// An upstream row reporting the long tier's full window is capped by the KDL limits-patch.
+		const built = buildModel({ ...getBundledModel("github-copilot", baseId), contextWindow: fullWindow });
+		expect(built.contextWindow).toBe(defaultWindow);
+		expect(resolveMaxContextWindow(built)).toBe(fullWindow);
+	}
+});
+afterEach(() => vi.restoreAllMocks());
+
+it("ignores adaptive_thinking outside anthropic-messages and preserves Copilot reference thinking metadata", async () => {
+	const realCreateMap = bundledReferences.createBundledReferenceMap;
+	spyOn(bundledReferences, "createBundledReferenceMap").mockImplementation(((provider: string) => {
+		const refs = realCreateMap(provider);
+		if (provider === "github-copilot") {
+			const sol = refs.get("gpt-6-sol");
+			if (sol) {
+				refs.set("gpt-6-sol-routed", {
+					...sol,
+					id: "gpt-6-sol-routed",
+					requestModelId: "gpt-6-sol-wire",
+					thinking: {
+						mode: "effort",
+						efforts: [Effort.Low, Effort.Medium],
+						effortRouting: { high: "gpt-6-sol-wire-high" },
+					},
+				});
+				// A cross-provider reference baked for another transport.
+				refs.set("gpt-6-sol-crossref", {
+					...sol,
+					id: "gpt-6-sol-crossref",
+					provider: "anthropic",
+					thinking: {
+						mode: "anthropic-adaptive",
+						efforts: [Effort.Low, Effort.High],
+						effortMap: { high: "max" },
+						supportsDisplay: true,
+					},
+				});
+			}
+		}
+		return refs;
+	}) as typeof realCreateMap);
+
+	const specs = await host(
+		{
+			id: "gpt-6-sol",
+			name: "GPT-6 Sol",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: {
+					vision: true,
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "medium", "high"],
+				},
+			},
+		},
+		{
+			id: "acme-responses-adaptive",
+			name: "Acme Responses Adaptive",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 },
+				supports: {
+					streaming: true,
+					tool_calls: true,
+					adaptive_thinking: true,
+					reasoning_effort: ["low", "high"],
+				},
+			},
+		},
+		{
+			id: "gpt-6-sol-routed",
+			name: "GPT-6 Sol Routed",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: {
+					streaming: true,
+					tool_calls: true,
+					reasoning_effort: ["low", "medium", "high"],
+				},
+			},
+		},
+		{
+			id: "gpt-6-sol-crossref",
+			name: "GPT-6 Sol Cross",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 1_000_000, max_prompt_tokens: 872_000, max_output_tokens: 128_000 },
+				supports: { streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high"] },
+			},
+		},
+		{
+			id: "grok-4.7",
+			name: "Grok 4.7",
+			supported_endpoints: ["/responses"],
+			capabilities: {
+				type: "chat",
+				limits: { max_context_window_tokens: 500_000, max_prompt_tokens: 372_000, max_output_tokens: 128_000 },
+				supports: { streaming: true, tool_calls: true, reasoning_effort: ["low", "medium", "high", "xhigh"] },
+			},
+			billing: {
+				token_prices: {
+					batch_size: 1_000_000,
+					default: { max_prompt_tokens: 200_000, input_price: 200, output_price: 600, cache_read_price: 50 },
+					long_context: {
+						max_prompt_tokens: 372_000,
+						input_price: 400,
+						output_price: 1200,
+						cache_read_price: 100,
+					},
+				},
+			},
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	expect(byId.get("gpt-6-sol")).toMatchObject({
+		api: "openai-responses",
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] },
+	});
+	expect(byId.get("acme-responses-adaptive")).toMatchObject({
+		api: "openai-responses",
+		thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
+	});
+	expect(byId.get("gpt-6-sol-routed")).toMatchObject({
+		requestModelId: "gpt-6-sol-wire",
+		thinking: {
+			mode: "effort",
+			efforts: [Effort.Low, Effort.Medium, Effort.High],
+			effortRouting: { high: "gpt-6-sol-wire-high" },
+		},
+	});
+	// Transport metadata from a reference with another thinking mode must not leak onto the Copilot row.
+	const crossref = byId.get("gpt-6-sol-crossref");
+	expect(crossref?.thinking).toMatchObject({ mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] });
+	expect(crossref?.thinking?.effortMap?.high).not.toBe("max");
+	expect(crossref?.thinking?.supportsDisplay).toBeUndefined();
+	expect(byId.get("grok-4.7-1m")).toMatchObject({
+		name: "Grok 4.7 (500K)",
+		contextWindow: 500_000,
 	});
 });

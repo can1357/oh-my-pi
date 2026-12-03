@@ -11,7 +11,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Effort } from "../effort";
-import { MODEL_KINDS, type ThinkingControlMode } from "../types";
+import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
 import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
@@ -180,6 +180,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		"chat-template-thinking-false",
 	]),
 	"reasoning-effort-map": wire("reasoningEffortMap", OAI, "object"),
+	"reasoning-opaque-replay": wire("reasoningOpaqueReplay", ["openai"]),
 	"replay-reasoning-content": wire("replayReasoningContent", ["openai"]),
 	"synthetic-reasoning-content-fallback": wire("syntheticReasoningContentFallback", ["openai"]),
 	"requires-assistant-after-tool-result": wire("requiresAssistantAfterToolResult", ["openai"]),
@@ -336,7 +337,15 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"stream-idle-timeout-ms": wire("streamIdleTimeoutMs", [...OAI, "anthropic", "bedrock", "google"]),
 	"strip-image-input": wire("stripImageInput", [...OAI, "anthropic", "google"]),
 	"supports-forced-tool-choice": wire("supportsForcedToolChoice", [...OAI, "anthropic", "bedrock"]),
-	"supports-sampling-params": wire("supportsSamplingParams", [...OAI, "anthropic", "bedrock", "devin", "google"]),
+	"sampling-parameters": wire("samplingParameters", [...OAI, "google"], "array", SAMPLING_PARAMETER_NAMES),
+	"supports-sampling-params": wire("supportsSamplingParams", [
+		...OAI,
+		"anthropic",
+		"bedrock",
+		"devin",
+		"google",
+		"ollama",
+	]),
 
 	// ── thinking control surface ──
 	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: EFFORTS },

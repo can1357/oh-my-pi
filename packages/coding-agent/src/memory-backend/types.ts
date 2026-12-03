@@ -166,7 +166,8 @@ export interface MemoryBackend {
 	 * This is the only place a backend can affect the very first answer of a
 	 * fresh session. Context is appended to the winning base prompt at delivery;
 	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined for an ineligible or failed recall, not an empty success.
+	 * Return undefined when the turn should not count as the first one (ineligible or
+	 * cancelled); a context-less preparation consumes the turn without changing the prompt.
 	 */
 	beforeAgentStartPrompt?(
 		session: AgentSession,

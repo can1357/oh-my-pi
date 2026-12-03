@@ -11,7 +11,6 @@ import { Type } from "@sinclair/typebox";
 // the live endpoint (signatures truncated, still valid base64).
 
 const SIG_CALL = "Et4CCtsCAWkUfROH5SxXBgsP";
-const SIG_ANSWER = "EsMBCsABAWkUfRNJH9c/xHGI";
 const SIG_SUMMARY = "Es8KCswKAWkUfRNkTU24eSaE";
 const PNG = "iVBORw0KGgo=";
 
@@ -472,7 +471,7 @@ describe("Gemini Interactions errors", () => {
 		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-hydrogen")).toBe(false);
 	});
 
-	it("pauses on a daily cap: one request, a reset time, no upgrade link, and a credential-level quota", async () => {
+	it("pauses on a daily cap: one request, a reset time, no upgrade link, and a quota for that model only", async () => {
 		const { fetch, captured } = scripted([
 			() =>
 				jsonError(
@@ -490,6 +489,9 @@ describe("Gemini Interactions errors", () => {
 		expect(message.errorMessage).toContain("resets in 5h18m");
 		expect(message.errorMessage).not.toContain("ai.dev/rate-limit");
 		expect(AIError.isUsageLimit(error)).toBe(true);
+		// Each model has its own daily pool: an account-wide block would keep every
+		// login's other models from rotating until the reset.
+		expect(message.errorModelScoped).toBe(true);
 		expect(AIError.isProviderRetryableError(error)).toBe(false);
 	});
 

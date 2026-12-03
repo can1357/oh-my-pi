@@ -107,8 +107,7 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				goal: { enabled: true, paused, status, tokensUsed: 12_400, tokenBudget: 50_000, showBudget: true },
 			});
 			return [
-				{ label: "active", facts: { plan: { enabled: true, paused: false } } },
-				{ label: "warning / paused", facts: { plan: { enabled: true, paused: true } } },
+				{ label: "active", facts: { plan: true } },
 				{ label: "prewalk active", facts: { plan: undefined, prewalk: true } },
 				{ label: "vibe active", facts: { plan: undefined, vibe: true } },
 				{ label: "loop active", facts: { plan: undefined, loop: { state: "running", limit: LOOP_LIMIT } } },
