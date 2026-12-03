@@ -53,10 +53,9 @@ test("accepts high entropy only for a standalone token and preserves its trimmed
 		{ value: highEntropy, kind: "high-entropy", label: "High-entropy token", start: 2, end: 2 + highEntropy.length },
 	]);
 	expect(detectPastedSecrets(`unstructured text ${highEntropy}`)).toEqual([]);
-	const separated = "Xk3pQ9aZ_m2Rt7Lw-8vNc4Hy";
-	expect(detectPastedSecrets(separated).map(({ kind, value }) => [kind, value])).toEqual([
-		["high-entropy", separated],
-	]);
+	for (const token of ["Xk3pQ9aZ_m2Rt7Lw-8vNc4Hy", "Xk3-pQ9-aZ2-mRt-7Lw-vNc-4Hy", "mRt-vNc-kLw-pQz-aZb-xYc-qWe"]) {
+		expect(detectPastedSecrets(token).map(({ kind, value }) => [kind, value])).toEqual([["high-entropy", token]]);
+	}
 });
 
 test.each([
