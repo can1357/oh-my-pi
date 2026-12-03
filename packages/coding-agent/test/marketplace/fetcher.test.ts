@@ -30,6 +30,12 @@ describe("classifySource", () => {
 		expect(classifySource("~/my-marketplace")).toBe("local");
 	});
 
+	it("classifies '~user/' prefix as local", () => {
+		// Reachable: fetchMarketplace resolves it via expandTildeSlash's
+		// sibling-home rule. A bare '~name' (no slash) still throws below.
+		expect(classifySource("~bob/my-marketplace")).toBe("local");
+	});
+
 	it("classifies Windows absolute path as local", () => {
 		// C:\Users\me\marketplace — path.isAbsolute returns false on POSIX,
 		// so the WIN_ABS_RE fallback must handle this.

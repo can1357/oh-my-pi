@@ -98,5 +98,6 @@ describe("expandTildeSlash", () => {
 	it("leaves bare ~name, backslashes, and plain paths literal", () => {
 		expect(expandTildeSlash("~foo.txt", home, { bare: true })).toBe("~foo.txt");
 		expect(expandTildeSlash("~\\scratch", home, { bare: true })).toBe("~\\scratch");
+		expect(expandTildeSlash("~\\scratch/child", home, { bare: true })).toBe("~\\scratch/child");
 	});
 });

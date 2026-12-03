@@ -91,8 +91,11 @@ export function classifySource(source: string): MarketplaceSourceType {
 		return "github";
 	}
 
-	// Rule 4: Explicit relative or home-relative paths
-	if (source.startsWith("./") || source.startsWith("~/")) {
+	// Rule 4: Explicit relative, home-relative, or user-home paths.
+	// `~user/...` mirrors the `expandTildeSlash` sibling-home rule; a bare
+	// `~name` (no slash) stays unrecognized so the error below still guides
+	// toward './' or 'owner/repo'.
+	if (source.startsWith("./") || source.startsWith("~/") || /^~[^/\\]+\//.test(source)) {
 		return "local";
 	}
 
