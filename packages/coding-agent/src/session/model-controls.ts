@@ -31,7 +31,13 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import type { FastServiceTier } from "../config/service-tier";
+import {
+	type FastServiceTier,
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	serviceTierSettingToTier,
+	supportedModelSpeeds,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
@@ -1023,6 +1029,20 @@ export class ModelControls {
 		}
 		this.#rearmServiceTier(model, "ultrafast");
 		this.setServiceTierFamily("openai", "ultrafast");
+		return true;
+	}
+
+	/**
+	 * Set the active model family's tier from a `:<speed>` suffix (`/model opus:fast`); `std` clears it.
+	 * Returns false, leaving tiers unchanged, when the model cannot run the speed.
+	 */
+	setModelSpeed(speed: ModelSpeed): boolean {
+		const model = this.#model;
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!model || !family || !supportedModelSpeeds(model).includes(speed)) return false;
+		if (speed === "fast") return this.setFastMode(true);
+		if (speed === "ultrafast") return this.setUltrafastMode(true);
+		this.setServiceTierFamily(family, serviceTierSettingToTier(MODEL_SPEED_TIERS[speed]));
 		return true;
 	}
 

@@ -27,6 +27,7 @@ mod cork;
 mod endpoint;
 mod lines;
 mod tcp;
+mod touch;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -185,8 +186,23 @@ enum Listener {
 	Tcp(tokio::net::TcpListener),
 }
 
-impl Listener {
-	async fn accept(&mut self) -> io::Result<Stream> {
+trait Accept: Send {
+	type Peer: Send;
+	fn accept(&mut self) -> impl Future<Output = io::Result<Self::Peer>> + Send;
+}
+
+impl Accept for platform::Listener {
+	type Peer = platform::Stream;
+
+	async fn accept(&mut self) -> io::Result<Self::Peer> {
+		self.accept().await
+	}
+}
+
+impl Accept for Listener {
+	type Peer = Stream;
+
+	async fn accept(&mut self) -> io::Result<Self::Peer> {
 		match self {
 			Self::Local(listener) => listener.accept().await.map(Stream::Local),
 			Self::Tcp(listener) => tcp::accept(listener).await.map(Stream::Tcp),
@@ -383,6 +399,18 @@ impl IpcServer {
 	}
 }
 
+/// One failed accept does not end a listening service or its live connections.
+async fn accept_retry<L: Accept>(listener: &mut L) -> L::Peer {
+	loop {
+		match listener.accept().await {
+			Ok(stream) => return stream,
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
+			// Named-pipe creation and fd exhaustion can fail repeatedly.
+			Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+		}
+	}
+}
+
 async fn accept_loop(
 	mut listener: Listener,
 	state: Arc<Mutex<ServerState>>,
@@ -393,19 +421,12 @@ async fn accept_loop(
 	loop {
 		let accepted = tokio::select! {
 			() = cancel.cancelled() => return,
-			accepted = listener.accept() => accepted,
+			accepted = accept_retry(&mut listener) => accepted,
 		};
-		match accepted {
-			Ok(stream) => {
-				let connection = IpcConnection::spawn(stream, framing, max_frame_bytes);
-				let state = state.lock();
-				if let Some(callback) = &state.on_connection {
-					callback.call(connection, ThreadsafeFunctionCallMode::NonBlocking);
-				}
-			},
-			// Transient accept failures (EMFILE, aborted handshakes, a pipe
-			// instance that could not be recreated) must not spin the loop.
-			Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+		let connection = IpcConnection::spawn(accepted, framing, max_frame_bytes);
+		let state = state.lock();
+		if let Some(callback) = &state.on_connection {
+			callback.call(connection, ThreadsafeFunctionCallMode::NonBlocking);
 		}
 	}
 }
@@ -681,5 +702,26 @@ impl Drop for IpcConnection {
 		if !self.shared.is_started() {
 			self.shared.destroy();
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn accept_retry_keeps_listening_after_permission_error() {
+		struct Attempts(std::array::IntoIter<io::Result<u8>, 2>);
+		impl Accept for Attempts {
+			type Peer = u8;
+
+			async fn accept(&mut self) -> io::Result<Self::Peer> {
+				self.0.next().expect("no further accept needed")
+			}
+		}
+
+		let mut listener =
+			Attempts([Err(io::ErrorKind::PermissionDenied.into()), Ok(42)].into_iter());
+		assert_eq!(accept_retry(&mut listener).await, 42);
 	}
 }
