@@ -340,6 +340,24 @@ describe("earlier work", () => {
 		expect(drawn()).toBe(false);
 	});
 
+	it("removing the last card of a span row it stows drops that row from the turn", () => {
+		const ctx = autoCtx(1);
+		ctx.presentMessage(prompt("prompt-one"));
+		const card = bash(ctx, "one");
+		ctx.presentAssistant(reply("answer-one")).finalized.set(true);
+		ctx.presentMessage(prompt("prompt-two"));
+		expect(earlierRows(ctx)[0]).toContain("1 turn");
+
+		// A displaced snapshot goes while stowed behind its span row, itself behind Earlier work.
+		ctx.shell.transcript.remove(card.block);
+		expect(card.block.node.disposed).toBe(true);
+		// Opened, the turn draws no leftover span row standing for nothing.
+		toggle(earlierNodes(ctx)[0]!, false);
+		expect(shows(ctx, "prompt-one")).toBe(true);
+		expect(foldNodes(ctx)).toHaveLength(1);
+		expect(shows(ctx, "Worked for")).toBe(false);
+	});
+
 	it.each([
 		["a rebuild", (ctx: InteractiveModeContext) => ctx.shell.transcript.retain(new Set())],
 		["a session clear", (ctx: InteractiveModeContext) => ctx.shell.transcript.clear()],

@@ -203,12 +203,13 @@ export class TranscriptPresenter {
 		this.#host = host;
 		// Anything about to drop a group row (a rebuild, a rewind, a session clear) first hands
 		// its folded members back to the list, so they drop or stay with the transcript instead
-		// of leaking; the group ends either way. A member about to go (a displaced todo or wait
-		// card, even stowed) leaves its group, so the removal disposes it.
+		// of leaking; the group ends either way. A block about to go (a displaced todo or wait
+		// card, even stowed, or a span row its last member's removal ends inside `Earlier work`)
+		// leaves any group stowing it, so the removal disposes it.
 		host.shell.transcript.setDropHandler(block => {
 			const group = this.#foldGroups.find(candidate => candidate.block === block);
 			if (group) this.#dissolveGroup(group);
-			else for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
+			for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
 		});
 	}
 
