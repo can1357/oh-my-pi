@@ -1,16 +1,14 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type ApprovalMode, formatApprovalPrompt, truncateForPrompt } from "../../src/permissions";
 import {
-	type ApprovalMode,
 	canToolAllowAvoidPrompt,
 	denyError,
-	formatApprovalPrompt,
 	requestApproval,
 	requiresApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
-	truncateForPrompt,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
@@ -89,7 +87,7 @@ function recordingUi() {
 		select: async () => undefined,
 		approve: async (prompt: ApprovalPrompt) => {
 			prompts.push(prompt);
-			return "once" as const;
+			return { kind: "once" } as const;
 		},
 	};
 	return { ui, prompts };
@@ -225,7 +223,7 @@ describe("approval prompt formatting", () => {
 		const { ui, prompts } = recordingUi();
 		const write = tool("mcp__server__write", undefined, () => ["Path: /tmp/out", "Content:\nsecret\nbody"]);
 		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"], broker: null };
-		expect((await requestApproval(ui, write, {}, options)).answer).toBe("once");
+		expect((await requestApproval(ui, write, {}, options)).answer).toEqual({ kind: "once" });
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",

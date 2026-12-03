@@ -5,7 +5,7 @@
 import type { Judge, JudgmentState, NoulQuestion } from "@oh-my-pi/pi-ai";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { jevPrefix, JUDGED_CONTENT_MAX_TOKENS, JUDGED_RULE_THRESHOLD } from "../export/ttsr";
-import type { ApprovalPolicy } from "./approval";
+import type { ApprovalPolicy } from "../permissions";
 import type { InterceptionResult } from "./bash-interceptor";
 import { DEFAULT_TOOL_INTERCEPTOR_RULES, type ToolInterceptorRule } from "./settings";
 

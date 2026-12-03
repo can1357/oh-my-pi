@@ -618,11 +618,11 @@ describe("ExtensionUiController tool approval", () => {
 	}
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
-		const { h, pending } = approving({ session: "Approve bash for this session" });
+		const { h, pending } = approving({ options: [{ id: "session", label: "Approve bash for this session" }] });
 		expect(h.approvalSlot()).toBe(true);
 		expect(h.composerFocused()).toBe(false);
 		h.press("down", "enter");
-		expect(await pending).toBe("session");
+		expect(await pending).toEqual({ kind: "option", id: "session", always: false });
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 	});
@@ -635,7 +635,7 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.steering()).toEqual([]);
 		expect(h.approvalSlot()).toBe(true);
 		h.press("enter");
-		expect(await pending).toBe("deny");
+		expect(await pending).toEqual({ kind: "deny" });
 		expect(h.steering()).toEqual(["don't run that"]);
 	});
 
@@ -650,7 +650,7 @@ describe("ExtensionUiController tool approval", () => {
 			const deny = actions.children().find(node => node.key() === "deny")!;
 			bubbleEvent([dialog, actions, deny], { type: "action", key: "ask/actions/deny", act: "deny", mods: [] });
 		} else bubbleEvent([dialog, child("choices")], { type: "select", key: "ask/choices", item: "deny" });
-		expect(await pending).toBe("deny");
+		expect(await pending).toEqual({ kind: "deny" });
 		expect(h.steering()).toEqual([]);
 		expect(h.composer.text()).toBe("unfinished");
 		expect(h.composerFocused()).toBe(true);
@@ -674,7 +674,7 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.composer.text()).toBe("");
 		expect(h.approvalSlot()).toBe(true);
 		h.press("enter");
-		expect(await pending).toBe("once");
+		expect(await pending).toEqual({ kind: "once" });
 		expect(h.steering()).toEqual([]);
 	});
 
@@ -695,7 +695,7 @@ describe("ExtensionUiController tool approval", () => {
 		h.press("enter");
 		expect(h.approvalSlot()).toBe(true);
 		clipboard.resolve("stop this call");
-		expect(await pending).toBe("deny");
+		expect(await pending).toEqual({ kind: "deny" });
 		expect(h.steering()).toEqual(["stop this call"]);
 	});
 
@@ -713,7 +713,7 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(true);
 		h.term.type("keep the build dir");
 		h.press("enter");
-		expect(await pending).toBe("deny");
+		expect(await pending).toEqual({ kind: "deny" });
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 		expect(h.ctx.composerOwner).toBeUndefined();
@@ -729,10 +729,10 @@ describe("ExtensionUiController tool approval", () => {
 		const second = h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" });
 		h.term.type("stop");
 		h.press("enter");
-		expect(await first).toBe("deny");
-		expect(await second).toBe("deny");
+		expect(await first).toEqual({ kind: "deny" });
+		expect(await second).toEqual({ kind: "deny" });
 		expect(h.approvalSlot()).toBe(false);
-		expect(await h.controller.showCollabAwareApproval(prompt)).toBe("deny");
+		expect(await h.controller.showCollabAwareApproval(prompt)).toEqual({ kind: "deny" });
 		h.agent.clearSteeringQueue();
 		void h.controller.showCollabAwareApproval(prompt);
 		expect(h.approvalSlot()).toBe(true);
@@ -741,7 +741,9 @@ describe("ExtensionUiController tool approval", () => {
 	it("denies when the countdown runs out", async () => {
 		const h = makeHarness();
 		const onTimeout = vi.fn();
-		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
+		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toEqual({
+			kind: "timeout",
+		});
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		expect(h.approvalSlot()).toBe(false);
 	});
@@ -901,7 +903,7 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		const answer = ui.approve!({ full: command, compact: command }, { signal: abort.signal });
 		expect(writes).toEqual([blocked("permission", "Allow tool: bash Command: gh pr merge")]);
 		abort.abort();
-		expect(await answer).toBe("deny");
+		expect(await answer).toEqual({ kind: "deny" });
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
 	});
 

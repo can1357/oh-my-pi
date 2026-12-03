@@ -1,5 +1,6 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { isApprovedAnswer } from "../extensibility/extensions/types";
 import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
@@ -237,7 +238,7 @@ async function approvePreludeInvocation(
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	if (answer === "deny") {
+	if (!isApprovedAnswer(answer)) {
 		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
 	}
 }

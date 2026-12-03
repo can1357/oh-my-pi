@@ -50,8 +50,8 @@ import toolRosterNoticePrompt from "../prompts/system/tool-roster-notice.md" wit
 import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md" with { type: "text" };
 import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
+import type { ApprovalMode } from "../permissions";
 import {
-	type ApprovalMode,
 	approvalRestrictions,
 	denyError,
 	resolveApproval,

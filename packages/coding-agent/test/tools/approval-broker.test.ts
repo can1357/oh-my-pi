@@ -11,7 +11,11 @@ import {
 	type ApprovalRequestSubject,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 
-const prompt = { full: "Allow tool: probe", compact: "Allow tool: probe", session: "Approve probe for this session" };
+const prompt: ExtensionApprovalPrompt = {
+	full: "Allow tool: probe",
+	compact: "Allow tool: probe",
+	options: [{ id: "session", label: "Approve probe for this session" }],
+};
 const buildPrompt = async () => prompt;
 const subject = (approvalId: string): ApprovalRequestSubject => ({
 	sessionId: "session",
@@ -209,8 +213,8 @@ describe("ApprovalBroker", () => {
 		const { ui, opened, answer } = dialog();
 		const outcome = broker.request(ui, buildPrompt, { subject: subject("a"), answerable: true });
 		await opened;
-		answer.resolve("deny");
-		expect(await outcome).toEqual({ answer: "deny", by: "local" });
+		answer.resolve({ kind: "deny" });
+		expect(await outcome).toEqual({ answer: { kind: "deny" }, by: "local" });
 		expect(broker.resolve("a", "once")).toBe(false);
 		expect(broker.list()).toEqual([]);
 		expect(ui.notify).not.toHaveBeenCalled();
@@ -221,10 +225,10 @@ describe("ApprovalBroker", () => {
 		const { ui, opened, answer } = dialog();
 		const outcome = broker.request(ui, buildPrompt, { subject: subject("b"), answerable: true });
 		const dialogSignal = await opened;
-		answer.resolve("deny");
+		answer.resolve({ kind: "deny" });
 		const accepted = broker.resolve("b", "session");
 		expect(accepted).toBe(true);
-		expect(await outcome).toEqual({ answer: "session", by: "extension" });
+		expect(await outcome).toEqual({ answer: { kind: "option", id: "session", always: false }, by: "extension" });
 		expect(dialogSignal?.aborted).toBe(true);
 		expect(ui.notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
 	});

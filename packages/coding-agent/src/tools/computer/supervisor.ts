@@ -6,12 +6,8 @@ import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
-import {
-	type ApprovalContextSource,
-	type ApprovalPolicy,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "../approval";
+import type { ApprovalPolicy } from "../../permissions";
+import { type ApprovalContextSource, resolveApproval, resolveApprovalFromContext } from "../approval";
 import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";

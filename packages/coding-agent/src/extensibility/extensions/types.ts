@@ -117,7 +117,7 @@ import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
-import type { ApprovalMode } from "../../tools/approval";
+import type { ApprovalMode } from "../../permissions";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -372,38 +372,38 @@ export interface ExtensionComposerHooks {
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
 export type AutocompleteProviderFactory = (current: AutocompleteProvider) => AutocompleteProvider;
 
+/** One policy-supplied alternate approval choice of an {@link ExtensionApprovalPrompt}. */
+export interface ExtensionApprovalOption {
+	id: string;
+	label: string;
+	/** When present, the dialog shows a "Remember across sessions" toggle that switches to this label. */
+	alwaysLabel?: string;
+}
+
 /** The renderings of a tool-approval prompt passed to `ExtensionUIContext.approve()`. */
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
-	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
-	session?: string;
-	/**
-	 * Grants an `always-ask-cached` prompt can remember, in display order; absent otherwise. A host
-	 * that does not render them still answers `once`/`session`/`deny`.
-	 */
-	grants?: readonly ExtensionApprovalGrant[];
-}
-
-/** One remembered-approval choice of an `always-ask-cached` prompt. */
-export interface ExtensionApprovalGrant {
-	/** `folder`: the directory around the call, its own entries only; `target`: the exact file or URL. */
-	scope: "folder" | "target";
-	/** Label of the choice remembered for this session, e.g. `Approve Directory: ~/src`. */
-	label: string;
-	/** Label of the same choice remembered across sessions, e.g. `Always Approve Directory: ~/src`. */
-	alwaysLabel: string;
+	/** Policy-supplied alternate approval choices (e.g. "Allow for session", folder/file grants, custom Rego options). */
+	options?: readonly ExtensionApprovalOption[];
+	/** Override approve-once button/option label (defaults to "Approve Once" when options exist, else "Approve"). */
+	onceLabel?: string;
 }
 
 /**
- * An answer to `ExtensionUIContext.approve()`: this call only, later like calls this session too,
- * one of the prompt's {@link ExtensionApprovalPrompt.grants} (`always`: across sessions), or no.
+ * An answer to `ExtensionUIContext.approve()`: this call only, one of the prompt's
+ * {@link ExtensionApprovalPrompt.options} (`always`: across sessions), denied, or timed out.
  */
 export type ExtensionApprovalAnswer =
-	| "once"
-	| "session"
-	| "deny"
-	| { grant: ExtensionApprovalGrant["scope"]; always: boolean };
+	| { kind: "once" }
+	| { kind: "option"; id: string; always: boolean }
+	| { kind: "deny" }
+	| { kind: "timeout" };
+
+/** Whether an approval answer grants execution (`"once"` or a chosen `"option"`). */
+export function isApprovedAnswer(answer: ExtensionApprovalAnswer): boolean {
+	return answer.kind === "once" || answer.kind === "option";
+}
 
 /**
  * UI context for extensions to request interactive UI.

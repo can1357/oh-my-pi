@@ -23,6 +23,8 @@ import {
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
+import type { ExtensionApprovalOption } from "../../../extensibility/extensions/types";
+import { approvalOnceLabel, resolveChoiceOptions } from "../../../permissions/prompt";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
@@ -41,24 +43,17 @@ import { actionKeyId, cancelKbd, kbdOf } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { ActionButton } from "./common";
 
-/** A scope a grant choice approves (this session, or always once remembered). */
-export interface ApprovalGrant {
-	readonly label: string;
-	readonly alwaysLabel: string;
-}
-
 /** What the user chose to approve. */
 export type ApprovalChoice =
 	| { readonly kind: "once" }
-	| { readonly kind: "session" }
-	| { readonly kind: "grant"; readonly index: number; readonly remember: boolean };
+	| { readonly kind: "option"; readonly id: string; readonly remember: boolean };
 
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
-	readonly grants?: readonly ApprovalGrant[];
-	/** Approve every call of this kind for the session. */
-	readonly session?: { readonly label: string };
+	readonly options?: readonly ExtensionApprovalOption[];
+	/** Override approve-once button/option label (defaults to "Approve Once" when options exist, else "Approve"). */
+	readonly onceLabel?: string;
 	/** The composer draft typing goes to (deny and steer). */
 	readonly draft?: {
 		readonly hasDraft: Accessor<boolean>;
@@ -87,7 +82,7 @@ export interface ApprovalDialogProps {
 	readonly options?: ApprovalDialogOptions;
 	onApprove(choice: ApprovalChoice): void;
 	/** Deny without sending or clearing the draft. */
-	onDeny(): void;
+	onDeny(reason?: "deny" | "timeout"): void;
 }
 
 /** Prompt lines as shown: escapes stripped, tabs expanded, trailing blank lines dropped. */
@@ -125,15 +120,19 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const summary = promptLines(props.prompt);
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
-	const grants = options.grants ?? [];
+	const dialogOptions = resolveChoiceOptions({ options: options.options, onceLabel: options.onceLabel });
+	const optionById = new Map(dialogOptions.map(opt => [opt.id, opt]));
+	const alwaysOptions = dialogOptions.filter(opt => opt.alwaysLabel !== undefined);
+	const sessionOnlyOptions = dialogOptions.filter(opt => opt.alwaysLabel === undefined);
+	const hasAlwaysOption = alwaysOptions.length > 0;
 	const expanded = signal(false);
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
-		...(grants.length > 0 ? ["remember"] : []),
-		...grants.map((_, i) => `grant${i}`),
+		...(hasAlwaysOption ? ["remember"] : []),
+		...alwaysOptions.map(opt => `opt:${opt.id}`),
 		"once",
-		...(options.session ? ["session"] : []),
+		...sessionOnlyOptions.map(opt => `opt:${opt.id}`),
 		"deny",
 	];
 	const selected = signal("once");
@@ -150,30 +149,32 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		if (drafting()) navigated.set(false);
 	});
 	const current = () => (drafting() && !navigated() && !strict ? "deny" : selected());
-	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
+	const onceLabel = approvalOnceLabel({ options: dialogOptions, onceLabel: options.onceLabel });
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
 		if (id === "remember") {
 			const glyph = currentTheme().symbols.symbol(remember() ? "checkbox.checked" : "checkbox.unchecked");
 			return `${glyph} Remember across sessions`;
 		}
-		if (id.startsWith("grant")) {
-			const grant = grants[Number(id.slice(5))]!;
-			return remember() ? grant.alwaysLabel : grant.label;
+		if (id.startsWith("opt:")) {
+			const opt = optionById.get(id.slice(4))!;
+			return remember() && opt.alwaysLabel ? opt.alwaysLabel : opt.label;
 		}
 		if (id === "once") return onceLabel;
-		if (id === "session") return options.session!.label;
 		return "Deny";
 	};
 	const armed = () => now() - openedAt >= APPROVE_ARM_MS;
 	const choose = (id: string) => {
 		if (!ids.includes(id)) return;
 		if (id === "remember") remember.set(!untrack(remember));
-		else if (id === "deny") props.onDeny();
+		else if (id === "deny") props.onDeny("deny");
 		else if (!armed()) return;
 		else if (id === "once") props.onApprove({ kind: "once" });
-		else if (id === "session") props.onApprove({ kind: "session" });
-		else props.onApprove({ kind: "grant", index: Number(id.slice(5)), remember: untrack(remember) });
+		else if (id.startsWith("opt:")) {
+			const optId = id.slice(4);
+			const opt = optionById.get(optId);
+			props.onApprove({ kind: "option", id: optId, remember: Boolean(opt?.alwaysLabel) && untrack(remember) });
+		}
 	};
 	const move = (delta: number) => {
 		const at = ids.indexOf(untrack(selected));
@@ -203,7 +204,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		clearTimeout(timer);
 		timer = setTimeout(() => {
 			options.onTimeout?.();
-			props.onDeny();
+			props.onDeny("timeout");
 		}, timeout);
 	};
 	const resetCountdown = () => {
@@ -221,7 +222,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			role="omp.editor.ask.approval"
 			gap="md"
 			term={() => ({
-				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
+				title: `${title}${timeout !== undefined ? ` (${Math.round(timeout / 1000)}s)` : ""}`,
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
 				strict,
@@ -245,7 +246,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				const editing = draft?.hasDraft();
 				const bindings = getKeybindings();
 				if (matchesSelectCancel(key) && !(editing && bindings.matches(key, "app.clear"))) {
-					props.onDeny();
+					props.onDeny("deny");
 					return true;
 				}
 				if (draft && editing) {
@@ -312,7 +313,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			onAction={act => {
 				if (act === "approve") {
 					if (armed()) props.onApprove({ kind: "once" });
-				} else if (act === "deny") props.onDeny();
+				} else if (act === "deny") props.onDeny("deny");
 				else if (act === "expand") toggle();
 			}}
 		>
@@ -347,7 +348,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				))}
 			</list>
 			<row key="actions" role="omp.actions" align="center" gap="sm">
-				{options.timeout !== undefined && <elapsed format="short" age={-options.timeout} />}
+				{timeout !== undefined && <elapsed format="short" age={-timeout} />}
 				<spacer grow={1} />
 				{full && (
 					<ActionButton

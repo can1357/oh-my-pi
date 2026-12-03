@@ -23,9 +23,10 @@ import {
 import {
 	approvalDirectoryKey,
 	approvalGrantKey,
-	getApprovalGrants,
-} from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
-import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
+	approvalTargetKey,
+	approvalTreeSearchKey,
+} from "../../src/permissions";
+import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const executed = async () => ({ content: [{ type: "text" as const, text: "executed" }] });

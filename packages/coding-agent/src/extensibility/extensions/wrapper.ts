@@ -23,8 +23,8 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
-	truncateForPrompt,
 } from "../../tools/approval";
+import { truncateForPrompt } from "../../permissions";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -36,7 +36,7 @@ import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import { type ExtensionAgentIdentity, isApprovedAnswer, type RegisteredTool, type ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -603,13 +603,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
-			if (answer === "deny") {
+			if (!isApprovedAnswer(answer)) {
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
-			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
-			if (typeof answer === "object" && approvalGrants) {
-				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
+			if (answer.kind === "option" && answer.id === "session" && sessionScope) {
+				this.runner.grantSessionApproval(sessionScope.key);
+			}
+			if (answer.kind === "option" && (answer.id === "folder" || answer.id === "target") && approvalGrants) {
+				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, {
+					grant: answer.id,
+					always: answer.always,
+				});
 			}
 			if (pendingSafetyChecks.length > 0) {
 				if (!context) {
