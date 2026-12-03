@@ -7,8 +7,9 @@
  * The row is a toggle that stays: expanding inserts the members right under it,
  * folding again stows them out of the drawn list. The group's
  * {@link TranscriptBlock} holds nothing but the row: the terminal draws it
- * through the `omp.fold-group` painter (`src/ui/styles/transcript/fold-group.ts`)
- * and Tern receives a bare folding card. The members stay mounted while stowed
+ * through the `omp.fold-group` painter (`src/ui/styles/transcript/fold-group.ts`).
+ * Only the terminal's presenter forms groups: on Tern's native surface the blocks
+ * stay raw for Tern's own work fold. The members stay mounted while stowed
  * (detached, never disposed), so unfolding returns them exactly as they were.
  */
 import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";

@@ -175,6 +175,7 @@ function ScopeStats(props: { readonly details: AstEditDetails | undefined }): JS
 
 export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 	merge: true,
+	access: "write",
 	call(args): ToolView {
 		const subject = rewriteLabel(args);
 		const paths = pathsOf(args);

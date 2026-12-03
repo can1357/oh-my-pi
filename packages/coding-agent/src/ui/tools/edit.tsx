@@ -788,6 +788,7 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
 	return {
 		merge: true,
 		streamsBody: true,
+		access: "write",
 		activity(args, state): ToolActivity {
 			const context = contextOf(state, defaultMode);
 			const facts = callFacts(args ?? {}, state, context.mode);

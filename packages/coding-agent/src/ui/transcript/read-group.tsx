@@ -32,7 +32,13 @@ import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../to
 import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
-import { type CompactRow, conciseActivityLine, type ToolPresentation, tuckedPresentation } from "./tool-block";
+import {
+	callIntent,
+	type CompactRow,
+	conciseActivityLine,
+	type ToolPresentation,
+	tuckedPresentation,
+} from "./tool-block";
 
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
@@ -84,6 +90,8 @@ export interface ReadEntry {
 	readonly expanded: boolean;
 	/** Wall-clock ms the model made the call (its concise row's clock). */
 	readonly timestamp: number;
+	/** Wall-clock ms its final result arrived (the wire time on replay). */
+	readonly settledAt?: number;
 }
 
 /** How extension presenters draw a read (`undefined`: in full). */
@@ -105,6 +113,8 @@ export interface ReadResult {
 	}[];
 	readonly details?: unknown;
 	readonly isError?: boolean;
+	/** When the result arrived (the wire time on replay); now when absent. */
+	readonly timestamp?: number;
 }
 
 /** Content rows a folded preview keeps. */
@@ -525,6 +535,7 @@ export class ReadGroup {
 				...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
 				...(conflicts ? { conflictCount: conflicts } : {}),
 				status: result.isError ? "error" : suffix ? "warning" : "success",
+				settledAt: result.timestamp ?? Date.now(),
 				result: {
 					content: result.content,
 					details: result.details,
@@ -992,6 +1003,16 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 	}
 	const compact = props.compact;
 	const term = groupTerm(group, entries, compact, props.activityLine);
+	// What Tern's work fold reads off the step: its time once every read settled, and its line: the
+	// model's intent for one read, the file names for several (as Tern lists reads across files).
+	const settled = entries.length > 0 && entries.every(entry => entry.settledAt !== undefined);
+	const took = settled
+		? Math.max(...entries.map(entry => entry.settledAt!)) - Math.min(...entries.map(entry => entry.timestamp))
+		: undefined;
+	const intent =
+		entries.length > 1
+			? [...new Set(entries.map(entry => path.basename(splitTarget(entry.path).path) || entry.path))].join(", ")
+			: callIntent(entries[0]?.args);
 	if (compact) {
 		const compactRows = compact.rows ?? [];
 		return (
@@ -1005,6 +1026,9 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				collapsed
 				role="omp.tool.read"
 				at={entries[0]?.timestamp}
+				took={took}
+				intent={intent}
+				access="read"
 				target={compact.label ?? head.target}
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
@@ -1033,6 +1057,9 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			preview={collapsible ? TRIMMED_BODY_PREVIEW : undefined}
 			role="omp.tool.read"
 			at={entries[0]?.timestamp}
+			took={took}
+			intent={intent}
+			access="read"
 			target={head.target}
 			targetKind={head.targetKind}
 			href={head.href}

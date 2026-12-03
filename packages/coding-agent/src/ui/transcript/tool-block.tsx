@@ -287,8 +287,13 @@ export class ToolCall {
 				const outcome = presenter.result?.(shown, state, args);
 				view = presenter.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
-			// A presenter's frameless default applies to views that do not say.
-			return view && view.inline === undefined && presenter.inline ? { ...view, inline: true } : view;
+			if (!view) return view;
+			// A presenter's frameless default and filesystem access apply to views that do not say.
+			const inline = view.inline === undefined && presenter.inline === true;
+			const access = view.access === undefined ? presenter.access : undefined;
+			return inline || access !== undefined
+				? { ...view, ...(inline ? { inline } : {}), ...(access !== undefined ? { access } : {}) }
+				: view;
 		});
 	}
 
@@ -1066,7 +1071,7 @@ function conciseLine(call: ToolCall): HubRecentLine {
 }
 
 /** The call's intent line (`i` arg), if it gave one: its brief label (`README` of `README: reflow the intro`). */
-function callIntent(args: unknown): string | undefined {
+export function callIntent(args: unknown): string | undefined {
 	if (!isRecord(args)) return undefined;
 	const intent = args[INTENT_FIELD];
 	return typeof intent === "string" ? toolIntentLabel(intent).trim() || undefined : undefined;

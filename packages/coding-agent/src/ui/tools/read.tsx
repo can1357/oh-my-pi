@@ -422,6 +422,7 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 
 export const readPresenter: ToolPresenter<ReadArgs, ReadToolDetails> = {
 	merge: true,
+	access: "read",
 	activity: args => readActivity(args),
 	call(args, state): ToolView | undefined {
 		const rawPath = rawPathOf(args);

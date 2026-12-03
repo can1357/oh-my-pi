@@ -487,42 +487,6 @@ describe("streaming into a folded span", () => {
 		expect(foldRows(ctx)).toHaveLength(1);
 		expect(shows(ctx, "late-frame-2")).toBe(false);
 	});
-
-	it("over Tern, streaming frames into a stowed member emit no invalid document ops", async () => {
-		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		const pending = bash(ctx, "bg");
-		pending.parkAsBackground();
-		ctx.presentMessage(prompt("second"));
-		await using ui = await nativeShell(ctx.shell);
-
-		ctx.collapseOlderToolActivity();
-		ui.surface();
-		pending.updateResult({ content: [{ type: "text", text: outputOf("bg") + "\nlate" }], details: {} }, true, "bg");
-		ui.surface();
-		ctx.toolOutputExpanded = true;
-		ui.surface();
-		const tools = [...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool");
-		expect(tools).toHaveLength(1);
-	});
-});
-
-describe("the fold row over Tern", () => {
-	it("the fold card carries no terminal-style text child natively", async () => {
-		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		bash(ctx, "one");
-		ctx.presentMessage(prompt("second"));
-		await using ui = await nativeShell(ctx.shell);
-		ctx.collapseOlderToolActivity();
-		ui.surface();
-		let fold: { c?: string[] } | undefined;
-		for (const node of ui.tern.doc(ui.sf).nodes.values()) {
-			if ((node.p as { role?: string }).role === "omp.fold-group") fold = node as { c?: string[] };
-		}
-		expect(fold).toBeDefined();
-		expect(fold!.c ?? []).toHaveLength(0);
-	});
 });
 
 describe("the row's step count", () => {
@@ -540,93 +504,59 @@ describe("the row's step count", () => {
 		expect(row).toContain("Worked for");
 		expect(row).toContain(" · 3 steps");
 	});
+});
 
-	it("sends the step count as the card meta over Tern", async () => {
+describe("Tern's own work fold", () => {
+	it("gets no span fold row natively: the cards stay, folded, carrying their access", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
 		bash(ctx, "one");
+		const edit = ctx.presentToolCall({
+			name: "edit",
+			args: { path: "src/a.ts", i: "Fixing the export" },
+			tool: undefined,
+			id: "e1",
+			cwd: "/",
+		});
+		edit.setArgsComplete("e1");
+		edit.setExecutionStarted("e1");
+		edit.updateResult({ content: [{ type: "text", text: "ok" }], details: {} }, false, "e1");
 		reads(ctx, "r1");
 		ctx.presentMessage(prompt("second"));
 		await using ui = await nativeShell(ctx.shell);
-		ctx.collapseOlderToolActivity();
-		ui.surface();
-		let row: { p: Record<string, unknown> } | undefined;
-		for (const [, doc] of ui.tern.docs)
-			for (const node of doc.nodes.values())
-				if ((node.p as { role?: string }).role === "omp.fold-group") row = node as { p: Record<string, unknown> };
-		expect(row).toBeDefined();
-		expect(row!.p.meta).toBe("2 steps");
-	});
-});
-
-describe("fold groups over Tern", () => {
-	it("members leave the native document and unfold re-adds them", async () => {
-		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		bash(ctx, "one");
-		bash(ctx, "two");
-		ctx.presentMessage(prompt("second"));
-		await using ui = await nativeShell(ctx.shell);
-		const tools = () => {
-			let n = 0;
-			for (const [, doc] of ui.tern.docs) for (const node of doc.nodes.values()) if (node.k === "tool") n++;
-			return n;
-		};
-		const foldGroup = () => {
-			for (const [, doc] of ui.tern.docs)
-				for (const node of doc.nodes.values())
-					if ((node.p as { role?: string }).role === "omp.fold-group") return node;
-			return undefined;
-		};
-		expect(tools()).toBe(2);
 
 		ctx.collapseOlderToolActivity();
 		ui.surface();
-		expect(tools()).toBe(0);
-		const row = foldGroup();
-		expect(row).toBeDefined();
-		expect((row!.p as { head?: { t: string }[] }).head?.[0]?.t).toContain("Worked for");
-
-		// Unfolding through the presenter (the Ctrl+O path) re-adds the member cards
-		// under the row, which stays as the span's toggle.
-		ctx.toolOutputExpanded = true;
-		ui.surface();
-		expect(tools()).toBe(2);
-		expect(foldGroup()).toBeDefined();
-		expect((foldGroup()!.p as { collapsed?: boolean }).collapsed).toBe(false);
-
-		// Tern reports the row folded again; the members leave the document once more.
-		ui.send({ ev: "toggle", sf: ui.sf, id: foldGroup()!.id, collapsed: true });
-		ui.surface();
-		expect(tools()).toBe(0);
-		expect((foldGroup()!.p as { collapsed?: boolean }).collapsed).toBe(true);
+		const nodes = [...ui.tern.doc(ui.sf).nodes.values()];
+		expect(nodes.filter(node => node.p.role === "omp.fold-group")).toEqual([]);
+		const tools = nodes.filter(node => node.k === "tool");
+		expect(tools.map(node => node.p.key)).toEqual(expect.arrayContaining(["one", "e1"]));
+		expect(tools).toHaveLength(3);
+		expect(tools.find(node => node.p.key === "one")!.p.collapsed).toBe(true);
+		expect(tools.find(node => node.p.key === "e1")!.p).toMatchObject({
+			intent: "Fixing the export",
+			access: "write",
+		});
+		expect(tools.find(node => node.p.name === "read")!.p).toMatchObject({ access: "read" });
 	});
 
-	it("the row's native fold toggle opens the span and folds it again", async () => {
+	it("gets consecutive reads as one step naming their files, with their time and read access", async () => {
 		const ctx = createInteractiveModeContext();
-		ctx.presentMessage(prompt("first"));
-		bash(ctx, "one");
-		ctx.presentMessage(prompt("second"));
 		await using ui = await nativeShell(ctx.shell);
-		ctx.collapseOlderToolActivity();
+		ctx.presentMessage(prompt("read both"));
+		const group = ctx.presentReadGroup();
+		const start = 2_000_000;
+		group.updateArgs({ path: "src/a.ts", i: "Reading a.ts" }, "ra", start);
+		group.updateArgs({ path: "src/b.ts:1-20", i: "Reading b.ts" }, "rb", start + 100);
+		group.updateResult({ content: [{ type: "text", text: "a" }], details: {}, timestamp: start + 300 }, false, "ra");
+		group.updateResult({ content: [{ type: "text", text: "b" }], details: {}, timestamp: start + 800 }, false, "rb");
+		group.seal();
+		ctx.presentAssistant(reply("read")).finalized.set(true);
 		ui.surface();
-		const row = () => {
-			for (const [, doc] of ui.tern.docs)
-				for (const node of doc.nodes.values())
-					if ((node.p as { role?: string }).role === "omp.fold-group") return node;
-			return undefined;
-		};
-		expect(row()).toBeDefined();
-		// Tern reports the fold toggle; the span opens and its card comes back.
-		ui.send({ ev: "toggle", sf: ui.sf, id: row()!.id, collapsed: false });
-		ui.surface();
-		const tools = [...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool");
-		expect(tools).toHaveLength(1);
-		// Folding the row again stows the card: the row is a toggle, not a one-shot
-		// (the row's wire id moves with the members, so the fresh one addresses it).
-		ui.send({ ev: "toggle", sf: ui.sf, id: row()!.id, collapsed: true });
-		ui.surface();
-		expect([...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool")).toHaveLength(0);
+
+		const reads = [...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool");
+		expect(reads).toHaveLength(1);
+		expect(reads[0]!.p).toMatchObject({ name: "read", intent: "a.ts, b.ts", took: 800, access: "read" });
 	});
 
 	it("keeps the turn's usage line when the reply carrying it shows nothing else", async () => {
@@ -645,8 +575,8 @@ describe("fold groups over Tern", () => {
 		await using ui = await nativeShell(ctx.shell);
 		ctx.collapseOlderToolActivity();
 		ui.surface();
-		const roles = [...ui.tern.doc(ui.sf).nodes.values()].map(node => (node.p as { role?: string }).role);
-		expect(roles).toContain("omp.fold-group");
+		const roles = [...ui.tern.doc(ui.sf).nodes.values()].map(node => node.p.role);
+		expect(roles).not.toContain("omp.fold-group");
 		expect(roles).toContain("omp.turn.usage");
 	});
 });
