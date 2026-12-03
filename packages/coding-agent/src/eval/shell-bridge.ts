@@ -14,7 +14,7 @@ import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { shellChangeSnapshots } from "../commit/selective/journal";
+import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { cfgBashGitGuard } from "../exec/settings";
@@ -125,11 +125,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			tier: "read",
 			onFileChange:
 				session.recordFileChange || options.onFileChange
-					? change => {
-							const snapshots = shellChangeSnapshots(change);
-							options.onFileChange?.(snapshots);
-							session.recordFileChange?.({ tool: "eval", ...snapshots });
-						}
+					? change => recordEvalChange(change, session, options.onFileChange)
 					: undefined,
 		}).shellFilesystem(),
 		speech: sessionShellSpeech(session),

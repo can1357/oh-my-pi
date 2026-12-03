@@ -5,18 +5,14 @@
  * The hook directory (`stage.ts`) holds a `sitecustomize` for Python (`_omp_pyhook.py`) and a preload
  * for Node and Bun (`_omp_preload.cjs` → `_omp_touch.cjs`); {@link touchHookEnv} puts them on
  * `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS`. Each client reads {@link TOUCH_SOCK_ENV},
- * {@link TOUCH_ID_ENV} and the scope {@link touchScopeEnv} sets (roots, skipped names, sync) at every
- * change. The embedded shell applies the same contract to the programs it launches
+ * {@link TOUCH_ID_ENV} and {@link TOUCH_SYNC_ENV} at every change. The embedded shell applies the
+ * same contract to the programs it launches
  * (`crates/shell/src/host/touch.rs`).
  *
  * No host-only imports: the JS eval worker uses this too.
  */
 import * as path from "node:path";
 
-/** The worktree roots (path-delimiter separated) a client keeps; paths outside every root are never reported. */
-export const TOUCH_ROOTS_ENV = "PI_TOUCH_ROOTS";
-/** Directory names (path-delimiter separated) a client never reports below, besides its built-in ones. */
-export const TOUCH_SKIP_ENV = "PI_TOUCH_SKIP";
 /** `"1"` in eval cells: the host may flush mid-run, so clients must not dedupe repeated paths. */
 export const TOUCH_SYNC_ENV = "PI_TOUCH_SYNC";
 /** The daemon's shared touch channel: a Unix socket (POSIX) or named pipe (Windows). */
@@ -30,22 +26,34 @@ export const TOUCH_TRACKER = "_omp_touch.cjs";
 /** The worker thread `_omp_touch.cjs` talks to the touch channel through. */
 export const TOUCH_WORKER = "_omp_touch_worker.cjs";
 
-/** What a client keeps: absolute worktree root(s), and gitignored directory names it never reports below. */
-export interface TouchScopeVars {
-	roots: readonly string[];
-	skip: readonly string[];
+// Both staging layouts end in the base36 content hash. Never remove an unrelated user's preload.
+const STAGED_HOOK = /(?:^|[\\/])(?:cache[\\/]touch-hook|omp-touch-hook(?:-\d+(?:-[\w-]+)?)?)[\\/][a-z0-9]+$/;
+
+function ownedPreload(file: string, current: string): boolean {
+	return file === current || (path.basename(file) === TOUCH_PRELOAD && STAGED_HOOK.test(path.dirname(file)));
 }
 
-/** The variables bounding what a client reports to `scope`; `sync` when the host may flush mid-run (eval cells). */
-export function touchScopeEnv(
-	scope: TouchScopeVars | null | undefined,
-	options?: { sync?: boolean },
-): Record<string, string> {
-	const vars: Record<string, string> = {};
-	if (scope?.roots.length) vars[TOUCH_ROOTS_ENV] = scope.roots.join(path.delimiter);
-	if (scope?.skip.length) vars[TOUCH_SKIP_ENV] = scope.skip.join(path.delimiter);
-	if (options?.sync) vars[TOUCH_SYNC_ENV] = "1";
-	return vars;
+/** Replace the flags we emitted without splitting a user's quoted Node option into words. */
+function nodePreloads(options: string, file: string): string {
+	const kept: string[] = [];
+	for (const [word] of options.matchAll(/(?:[^\s"]|"(?:\\.|[^"\\])*")+/g)) {
+		if (kept.at(-1) === "--require" && word.endsWith(`${TOUCH_PRELOAD}"`)) {
+			// Only our JSON-quoted canonical spelling is ours to rewrite.
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(word);
+			} catch {
+				// Other NODE_OPTIONS quoting is passed to Node verbatim.
+			}
+			if (typeof parsed === "string" && ownedPreload(parsed, file)) {
+				kept.pop();
+				continue;
+			}
+		}
+		kept.push(word);
+	}
+	kept.push("--require", JSON.stringify(file));
+	return kept.join(" ");
 }
 
 /**
@@ -55,18 +63,18 @@ export function touchScopeEnv(
  */
 export function touchHookEnv(hook: string, env: Readonly<Record<string, string | undefined>>): Record<string, string> {
 	const vars: Record<string, string> = {};
-	const pythonPath = env.PYTHONPATH;
-	if (!pythonPath?.split(path.delimiter).includes(hook)) {
-		vars.PYTHONPATH = pythonPath ? `${hook}${path.delimiter}${pythonPath}` : hook;
-	}
+	const inherited = env.PYTHONPATH ? env.PYTHONPATH.split(path.delimiter) : [];
+	const python = [hook, ...inherited.filter(dir => dir !== hook && !STAGED_HOOK.test(dir))].join(path.delimiter);
+	if (python !== env.PYTHONPATH) vars.PYTHONPATH = python;
 	const preload = path.join(hook, TOUCH_PRELOAD);
-	const node = env.NODE_OPTIONS;
-	// NODE_OPTIONS reads a double-quoted path with backslash escapes.
-	if (!node?.includes(preload))
-		vars.NODE_OPTIONS = [node, `--require ${JSON.stringify(preload)}`].filter(Boolean).join(" ");
-	const bun = env.BUN_OPTIONS;
-	// `--preload <path>` would make Bun take its subcommand for a script (`bun test`).
-	if (!/\s/.test(preload) && !bun?.includes(preload))
-		vars.BUN_OPTIONS = [bun, `--preload=${preload}`].filter(Boolean).join(" ");
+	const node = nodePreloads(env.NODE_OPTIONS ?? "", preload);
+	if (node !== env.NODE_OPTIONS) vars.NODE_OPTIONS = node;
+	// Bun accepts an unquoted --preload=path. Keep all other flags, including user preloads.
+	const flags = (env.BUN_OPTIONS?.match(/\S+/g) ?? []).filter(
+		word => !word.startsWith("--preload=") || !ownedPreload(word.slice("--preload=".length), preload),
+	);
+	if (!/\s/.test(preload)) flags.push(`--preload=${preload}`);
+	const bun = flags.join(" ");
+	if (bun !== (env.BUN_OPTIONS ?? "")) vars.BUN_OPTIONS = bun;
 	return vars;
 }

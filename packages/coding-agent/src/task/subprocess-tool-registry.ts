@@ -63,17 +63,7 @@ class SubprocessToolRegistryImpl {
 	hasHandler(toolName: string): boolean {
 		return this.#handlers.has(toolName);
 	}
-
-	/**
-	 * Get all registered tool names.
-	 */
-	getRegisteredTools(): string[] {
-		return Array.from(this.#handlers.keys());
-	}
 }
 
 /** Singleton registry instance */
 export const subprocessToolRegistry = new SubprocessToolRegistryImpl();
-
-/** Type helper for extracted tool data in progress/result */
-export type ExtractedToolData = Record<string, unknown[]>;

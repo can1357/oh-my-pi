@@ -77,6 +77,8 @@ interface Prediction {
 	shownAt: number | undefined;
 	/** Time from first display to the first insert; unset while not inserted or inserted before any display. */
 	acceptDelayMs: number | undefined;
+	/** Local history offer IDs in rank order; unset before the alternatives are seen or used. */
+	offerIds?: readonly number[];
 	/** Rank of the alternative the user inserted last; unset while none was inserted. */
 	rank: number | undefined;
 }
@@ -273,14 +275,18 @@ export class ComposerPredictionController {
 		const prediction = this.#prediction.peek();
 		if (!prediction || prediction.shownAt !== undefined || !this.#isCurrent(prediction.source)) return;
 		prediction.shownAt = performance.now();
+		this.#journalOffers(prediction);
 		recordPredictionShown(prediction.source.model, prediction.choices.length, this.#meterProvider);
 	}
 
-	/** The user inserted the alternative at `rank` (Tab or Right); the last insert before retirement counts. */
+	/** Journal the inserted alternative immediately; metrics count the last insert before retirement. */
 	accepted(rank: number): void {
 		const prediction = this.#prediction.peek();
 		if (!prediction || !this.#isCurrent(prediction.source)) return;
-		// Inserted before any frame painted it: outside the shown population the rate is taken over.
+		this.#journalOffers(prediction);
+		const offerId = prediction.offerIds?.[rank];
+		if (offerId !== undefined) prediction.source.session.sessionManager.recordPredictionAcceptance(offerId);
+		// An insert before any frame painted the ghost is outside the metrics' shown population.
 		if (prediction.rank === undefined && prediction.shownAt !== undefined) {
 			prediction.acceptDelayMs = performance.now() - prediction.shownAt;
 		}
@@ -317,6 +323,13 @@ export class ComposerPredictionController {
 			);
 		}
 		this.#prediction.set(undefined);
+	}
+
+	#journalOffers(prediction: Prediction): void {
+		const { session, leafId } = prediction.source;
+		if (leafId !== null) {
+			prediction.offerIds ??= session.sessionManager.recordPredictionOffers(leafId, prediction.choices);
+		}
 	}
 
 	async #run(source: PredictionSource, abort: AbortController, alternatives: boolean): Promise<void> {
