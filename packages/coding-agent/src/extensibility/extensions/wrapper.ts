@@ -562,7 +562,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						const editTargets =
 							this.tool instanceof EditTool &&
 							typeof (effectiveParams as { input?: unknown })?.input === "string"
-								? this.tool.approvalCacheTargets?.(resolvedArgs)
+								? this.tool.approvalTargets(resolvedArgs)
 								: undefined;
 						const editLocations = editTargets?.length
 							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
@@ -585,9 +585,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									: "";
 							const normalizedTitle = publishedTitle.replaceAll("\\", "/");
 							const includesTargets = editTargets.every(target => {
-								const relative = path.relative(this.runner.cwd, target).replaceAll("\\", "/");
+								const normalizedTarget = target.replaceAll("\\", "/");
+								const relative = path.isAbsolute(target)
+									? path.relative(this.runner.cwd, target).replaceAll("\\", "/")
+									: normalizedTarget;
 								return (
-									normalizedTitle.includes(target.replaceAll("\\", "/")) ||
+									normalizedTitle.includes(normalizedTarget) ||
 									(!!relative && normalizedTitle.includes(relative))
 								);
 							});

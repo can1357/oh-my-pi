@@ -610,14 +610,17 @@ export class EditTool implements AgentTool<TInput> {
 		return lines.length === 0 ? ["File: (unknown)"] : lines;
 	};
 
-	/**
-	 * `always-ask-cached` keys: every file the payload writes — section targets
-	 * plus move/rename destinations, mirroring {@link approval}.
-	 */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	/** Paths named in the edit payload, including move destinations, for approval displays. */
+	readonly approvalTargets = (args: unknown): readonly string[] => {
 		const { paths, fileOps } = this.#inspect(args);
 		const targets = [...paths];
 		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		return targets;
+	};
+
+	/** Normalize the edit targets into `always-ask-cached` keys. */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const targets = this.approvalTargets(args);
 		const keys: string[] = [];
 		for (const target of targets) {
 			const key = approvalTargetKey(this.session.cwd, target);

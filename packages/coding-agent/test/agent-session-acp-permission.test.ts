@@ -407,19 +407,17 @@ it("includes free-form edit targets in the ACP permission title and locations", 
 		settings: { "tools.approvalMode": "always-ask" },
 	});
 	await session!.setActiveToolsByName(["edit"]);
-	const target = tempDir.join("approval-edit.txt");
+	const target = tempDir.join("HelloWorld5.txt");
 	await Bun.write(target, "old\n");
-	const input = `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch\n`;
+	const input = `*** Begin Patch\n*** Update File: HelloWorld5.txt\n@@\n-old\n+new\n*** End Patch\n`;
 	await run("edit", { input });
 	expect(await Bun.file(target).text()).toBe("new\n");
 	expect(bridge.requests).toHaveLength(1);
 	expect(Object.keys(bridge.requests[0]!).sort()).toEqual(["locations", "rawInput", "status", "title", "toolCallId"]);
 	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
 	expect(bridge.requests[0]!.status).toBe("pending");
-	expect(bridge.requests[0]!.title).toContain("approval-edit.txt");
-	expect(bridge.requests[0]!.locations).toEqual([
-		expect.objectContaining({ path: expect.stringContaining("approval-edit.txt") }),
-	]);
+	expect(bridge.requests[0]!.title).toBe("edit: HelloWorld5.txt");
+	expect(bridge.requests[0]!.locations).toEqual([{ path: target }]);
 });
 
 it.each([
