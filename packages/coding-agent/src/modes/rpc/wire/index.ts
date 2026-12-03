@@ -34,6 +34,8 @@ export interface RpcWireCommand {
 	timeoutMs: number | null;
 	completion: "prompt_result" | null;
 	clientOmit: string[];
+	/** Client libraries return nothing for this command; callers read `data` from the raw response. */
+	clientVoid: boolean;
 }
 
 /** JSON Schema bundle consumed by language generators. */
@@ -150,6 +152,7 @@ function collectCommands(defs: WireDefs): RpcWireCommand[] {
 			timeoutMs: spec.timeoutMs ?? null,
 			completion: spec.completion ?? null,
 			clientOmit: spec.clientOmit ?? [],
+			clientVoid: spec.clientVoid ?? false,
 		};
 	});
 }

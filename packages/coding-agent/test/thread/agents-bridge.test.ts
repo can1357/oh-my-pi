@@ -453,10 +453,15 @@ describe("agent bridging across subagent workers", () => {
 		const reported: UserMessage[] = [];
 		const taken: string[] = [];
 		const queueNextRunSteer = (text: string, queueId: string) =>
-			remote.steer(text, undefined, {
-				holdUntilNextRun: true,
-				queueId,
-				onTaken: () => taken.push(queueId),
+			remote.prompt(text, {
+				streamingBehavior: "steer",
+				idleSteer: {
+					queueId,
+					onTaken: () => {
+						taken.push(queueId);
+					},
+					onHeld: () => {},
+				},
 				onPromptQueued: messages => {
 					const message = messages.at(-1);
 					if (message?.role === "user") reported.push(message);

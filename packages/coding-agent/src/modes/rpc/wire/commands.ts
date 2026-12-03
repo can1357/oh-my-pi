@@ -27,6 +27,11 @@ export interface RpcCommandSpec {
 	completion?: "prompt_result";
 	/** Parameters client libraries intentionally leave to raw-protocol callers. */
 	clientOmit?: string[];
+	/**
+	 * Client libraries keep returning nothing for this command, as they did before it gained
+	 * `result`, so their callers do not break; a caller that needs `data` reads the raw response.
+	 */
+	clientVoid?: boolean;
 }
 
 const IMAGES = doc("ImageContent[]", "Images attached to the message.");
@@ -197,6 +202,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		name: "steer_subagent",
 		doc: "Send a message to a running subagent as its user.",
 		params: { subagentId: "string", message: "string" },
+		result: { held: "boolean" },
+		clientVoid: true,
 	},
 	{
 		name: "live_start",

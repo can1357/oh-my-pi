@@ -569,7 +569,13 @@ export type RpcResponse =
 			success: true;
 			data: { cancelled: boolean };
 	  }
-	| { id?: string; type: "response"; command: "steer_subagent"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "steer_subagent";
+			success: true;
+			data: { held: boolean };
+	  }
 
 	// Model
 	| {

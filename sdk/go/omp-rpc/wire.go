@@ -7744,6 +7744,25 @@ func (v *CancelSubagentResult) decodeFrom(raw map[string]json.RawMessage) error 
 	return nil
 }
 
+type SteerSubagentResult struct {
+	Held bool `json:"held"`
+}
+
+func (v *SteerSubagentResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SteerSubagentResult", v.decodeFrom)
+}
+
+func (v *SteerSubagentResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SteerSubagentResult
+	d := fieldDecoder{raw: raw, owner: "SteerSubagentResult"}
+	d.required("held", &out.Held)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type LiveStartResult struct {
 	Voice string `json:"voice"`
 }

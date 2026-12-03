@@ -599,7 +599,7 @@ class RustEmitter {
 		const struct = this.#closedStruct(name, `${command.doc ?? ""}${completion}`, plans, derives);
 		let output = "()";
 		let decode = "\t\tlet _ = data;\n\t\tOk(())";
-		if (command.result) {
+		if (command.result && !command.clientVoid) {
 			const result = this.#object(command.result);
 			let project = "";
 			output = command.result;

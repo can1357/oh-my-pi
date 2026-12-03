@@ -131,8 +131,10 @@ describe("handleRpcSteerSubagent take-back beside another sender's message of th
 		// to a later, unrelated run.
 		const text = "Also check the README.";
 		const theirs: AgentMessage[] = [];
-		await session.steer(text, undefined, {
-			holdUntilNextRun: true,
+		// The other sender's steer is held for the next run, as a `steer_subagent` holds one.
+		await session.prompt(text, {
+			streamingBehavior: "steer",
+			idleSteer: { queueId: "theirs", onTaken: () => {}, onHeld: () => {} },
 			onPromptQueued: queued => theirs.push(...queued),
 		});
 		expect(theirs).toHaveLength(1);

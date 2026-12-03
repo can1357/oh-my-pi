@@ -18,7 +18,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "prompt",
@@ -29,7 +30,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": "prompt_result",
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "steer",
@@ -40,7 +42,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "follow_up",
@@ -51,7 +54,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "remove_queued_message",
@@ -62,7 +66,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "promote_queued_message",
@@ -73,7 +78,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort",
@@ -84,7 +90,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_and_prompt",
@@ -95,7 +102,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": "prompt_result",
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_and_restore_queue",
@@ -106,7 +114,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_and_deliver_queue",
@@ -117,7 +126,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "resume",
@@ -128,7 +138,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "new_session",
@@ -139,7 +150,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "clear_context",
@@ -150,7 +162,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "open_session",
@@ -161,7 +174,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_state",
@@ -172,7 +186,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_fast_mode",
@@ -183,7 +198,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_slow_mode",
@@ -194,7 +210,8 @@
 				"unwrap": "enabled",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "goal",
@@ -205,7 +222,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_ask_dialog",
@@ -216,7 +234,8 @@
 				"unwrap": "enabled",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_available_commands",
@@ -227,7 +246,8 @@
 				"unwrap": "commands",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_entries",
@@ -238,7 +258,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_tree",
@@ -249,7 +270,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_todos",
@@ -260,7 +282,8 @@
 				"unwrap": "todoPhases",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_host_tools",
@@ -271,7 +294,8 @@
 				"unwrap": "toolNames",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_host_uri_schemes",
@@ -282,7 +306,8 @@
 				"unwrap": "schemes",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_subagent_subscription",
@@ -293,7 +318,8 @@
 				"unwrap": "level",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_event_filter",
@@ -306,7 +332,8 @@
 				"completion": null,
 				"clientOmit": [
 					"messageUpdates"
-				]
+				],
+				"clientVoid": false
 			},
 			{
 				"name": "get_subagents",
@@ -317,7 +344,8 @@
 				"unwrap": "subagents",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_subagent_messages",
@@ -328,7 +356,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "cancel_subagent",
@@ -339,18 +368,20 @@
 				"unwrap": "cancelled",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "steer_subagent",
 				"doc": "Send a message to a running subagent as its user.",
 				"params": "SteerSubagentParams",
-				"result": null,
+				"result": "SteerSubagentResult",
 				"nullable": false,
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": true
 			},
 			{
 				"name": "live_start",
@@ -361,7 +392,8 @@
 				"unwrap": "voice",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "live_connect",
@@ -372,7 +404,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "live_stop",
@@ -383,7 +416,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "live_mute",
@@ -394,7 +428,8 @@
 				"unwrap": "muted",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "dictation_start",
@@ -405,7 +440,8 @@
 				"unwrap": null,
 				"timeoutMs": 600000,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "dictation_stop",
@@ -416,7 +452,8 @@
 				"unwrap": "text",
 				"timeoutMs": 600000,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_model",
@@ -427,7 +464,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "cycle_model",
@@ -438,7 +476,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_available_models",
@@ -449,7 +488,8 @@
 				"unwrap": "models",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_model_picker",
@@ -460,7 +500,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_thinking_level",
@@ -471,7 +512,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "cycle_thinking_level",
@@ -482,7 +524,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_available_thinking_levels",
@@ -493,7 +536,8 @@
 				"unwrap": "levels",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_steering_mode",
@@ -504,7 +548,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_follow_up_mode",
@@ -515,7 +560,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_interrupt_mode",
@@ -526,7 +572,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "compact",
@@ -537,7 +584,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_auto_compaction",
@@ -548,7 +596,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_cache_warming",
@@ -559,7 +608,8 @@
 				"unwrap": "mode",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_auto_retry",
@@ -570,7 +620,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_retry",
@@ -581,7 +632,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "bash",
@@ -592,7 +644,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_bash",
@@ -603,7 +656,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_session_stats",
@@ -614,7 +668,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_session_lease",
@@ -625,7 +680,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "export_html",
@@ -636,7 +692,8 @@
 				"unwrap": "path",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "switch_session",
@@ -647,7 +704,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "branch",
@@ -658,7 +716,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "fork",
@@ -669,7 +728,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "navigate_tree",
@@ -680,7 +740,8 @@
 				"unwrap": null,
 				"timeoutMs": 600000,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "abort_branch_summary",
@@ -691,7 +752,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_label",
@@ -702,7 +764,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_branch_messages",
@@ -713,7 +776,8 @@
 				"unwrap": "messages",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_last_assistant_text",
@@ -724,7 +788,8 @@
 				"unwrap": "text",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "set_session_name",
@@ -735,7 +800,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "handoff",
@@ -746,7 +812,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_messages",
@@ -757,7 +824,8 @@
 				"unwrap": "messages",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_messages_page",
@@ -768,7 +836,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_login_providers",
@@ -779,7 +848,8 @@
 				"unwrap": "providers",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "login",
@@ -790,7 +860,8 @@
 				"unwrap": "providerId",
 				"timeoutMs": 600000,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_logout_accounts",
@@ -801,7 +872,8 @@
 				"unwrap": "accounts",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "logout",
@@ -812,7 +884,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "predict_word",
@@ -823,7 +896,8 @@
 				"unwrap": "suffix",
 				"timeoutMs": 155000,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "predict_word_feedback",
@@ -834,7 +908,8 @@
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "btw",
@@ -845,7 +920,8 @@
 				"unwrap": "record",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "btw_cancel",
@@ -856,7 +932,8 @@
 				"unwrap": "cancelled",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			},
 			{
 				"name": "get_btw_history",
@@ -867,7 +944,8 @@
 				"unwrap": "records",
 				"timeoutMs": null,
 				"completion": null,
-				"clientOmit": []
+				"clientOmit": [],
+				"clientVoid": false
 			}
 		]
 	},
@@ -6951,6 +7029,17 @@
 			"required": [
 				"subagentId",
 				"message"
+			]
+		},
+		"SteerSubagentResult": {
+			"type": "object",
+			"properties": {
+				"held": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"held"
 			]
 		},
 		"LiveStartParams": {

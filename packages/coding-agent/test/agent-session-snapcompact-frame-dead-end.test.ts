@@ -240,7 +240,10 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		resume.mockImplementation(async () => {
 			session.agent.clearAllQueues();
 		});
-		await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+		await session.prompt("Also check the README.", {
+			streamingBehavior: "steer",
+			idleSteer: { queueId: "readme", onTaken: () => {}, onHeld: () => {} },
+		});
 
 		await maintain(session);
 

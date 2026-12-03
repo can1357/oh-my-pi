@@ -11,7 +11,6 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { handleRpcSteerSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -103,29 +102,11 @@ describe("steer_subagent to a main-thread subagent whose turn ends while its ses
 			},
 			streamFn: mock.stream,
 		});
-		// A slash command the host sends runs in the subagent's prompt() before the
-		// message is queued; this one lets the running turn end while it runs.
-		const readme: LoadedCustomCommand = {
-			path: "readme.ts",
-			resolvedPath: path.join(tempDir.path(), "readme.ts"),
-			source: "user",
-			command: {
-				name: "readme",
-				description: "Ask for the README check",
-				execute: async () => {
-					firstTurnGate.resolve();
-					await firstTurnEnded.promise;
-					callsByFirstTurnEnd = mock.calls.length;
-					return steerText;
-				},
-			},
-		};
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings: Settings.isolated({}),
 			modelRegistry,
-			customCommands: [readme],
 		});
 		// This session's roster lists the subagent running, and its ref reads running.
 		const sessionFile = path.join(tempDir.path(), `${subagentId}.jsonl`);
@@ -172,8 +153,15 @@ describe("steer_subagent to a main-thread subagent whose turn ends while its ses
 		const firstTurn = session.prompt("Do the task.").finally(() => firstTurnEnded.resolve());
 		await firstCallStarted.promise;
 		expect(session.isStreaming).toBe(true);
+		// The session admits the message before it queues it, loading its deferred
+		// extensions first; this load lets the running turn end meanwhile.
+		session.setDeferredExtensionLoader(async () => {
+			firstTurnGate.resolve();
+			await firstTurnEnded.promise;
+			callsByFirstTurnEnd = mock.calls.length;
+		});
 
-		const answer = handleRpcSteerSubagent(roster, subagentId, "/readme");
+		const answer = handleRpcSteerSubagent(roster, subagentId, steerText);
 		await firstTurn;
 
 		// The turn ended while the message was prepared; the submission kept the run

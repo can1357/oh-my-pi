@@ -554,7 +554,7 @@ class PythonEmitter {
 	}
 
 	#commandResult(command: RpcWireCommand, call: string): { returns: string; statement: string } {
-		if (!command.result) return { returns: "None", statement: call };
+		if (!command.result || command.clientVoid) return { returns: "None", statement: call };
 		if (command.unwrap) {
 			const envelope = this.#def(command.result);
 			const field = envelope.kind === "object" ? envelope.fields.find(f => f.key === command.unwrap) : undefined;

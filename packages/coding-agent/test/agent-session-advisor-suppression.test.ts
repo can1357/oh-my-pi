@@ -4,7 +4,7 @@
  * so they re-enter context when the user resumes. Internal (non-user) aborts keep
  * the prior behavior — advisor advice stays in the auto-continue path.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -15,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
@@ -524,6 +525,61 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await userInterrupt(parked);
 
 		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
+		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("keeps a blocked follow-up queued past an IRC wake turn that takes a next-run steer", async () => {
+		// Regression: a next-run steer (one held for a subagent's next run) beside a follow-up the
+		// user's interrupt holds let the IRC wake turn take that follow-up too, resuming the run the
+		// user stopped.
+		const started = Promise.withResolvers<void>();
+		const harness = await createSession({
+			mock: {
+				responses: [
+					() => {
+						started.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+					{ content: ["replying to peer"] },
+				],
+			},
+		});
+		const { session, mock } = harness;
+		// The session holds the steer: no run is open when it decides. Its image is prepared after that
+		// decision, and the run that starts meanwhile is parked in its first model call, past the steering
+		// poll that would take the steer, so the steer waits on the queue beside that run.
+		const imageReached = Promise.withResolvers<void>();
+		const releaseImage = Promise.withResolvers<void>();
+		const normalize = vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async images => {
+			imageReached.resolve();
+			await releaseImage.promise;
+			return images;
+		});
+		try {
+			const held = session.prompt("also check the README", {
+				streamingBehavior: "steer",
+				images: [{ type: "image", data: "abc", mimeType: "image/png" }],
+				idleSteer: { queueId: "readme", onTaken: () => {}, onHeld: () => {} },
+			});
+			await imageReached.promise;
+			const running = session.prompt("do the thing").catch(() => {});
+			await started.promise;
+			releaseImage.resolve();
+			await held;
+			await session.prompt("then add the test", { streamingBehavior: "followUp" });
+			await ircPing(session, "m4");
+
+			await userInterrupt({ session, running });
+		} finally {
+			releaseImage.resolve();
+			normalize.mockRestore();
+		}
+
+		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
+		// The wake turn is the next run: it takes the next-run steer.
+		expect(userTexts(session.agent.state.messages)).toContain("also check the README");
 		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
 		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
 		expect(mock.calls).toHaveLength(2);

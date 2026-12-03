@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- RPC `steer_subagent` handles slash input the same way in every subagent state: the subagent's own built-in commands run, an extension command is refused, and custom and file slash commands are sent as typed instead of run ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
-- RPC `cancel_subagent` and `steer_subagent` now reach a subagent between two turns of its run, a steer to a subagent with no open run waits for its next run, and the Python and Rust SDKs no longer give a late failure to another pending call ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
+- RPC `cancel_subagent` and `steer_subagent` now reach a subagent between two turns of its run; a steer with no open run waits for the next one and answers `held: true` ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
+- The Python and Rust RPC SDKs no longer hand a late failure response to another pending call of the same command ([#21197](https://github.com/can1357/oh-my-pi/pull/21197) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.2] - 2026-12-03
 

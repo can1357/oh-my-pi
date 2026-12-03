@@ -681,7 +681,7 @@ class GoEmitter {
 		}
 		const head = `${comment(docLines.join("\n"), "")}func (c Commands) ${method}(ctx context.Context${params})`;
 		const call = `c.call(ctx, ${goString(command.name)}, ${value}, ${timeout}`;
-		if (!command.result) {
+		if (!command.result || command.clientVoid) {
 			parts.push(`${head} error {\n\treturn ${call}, nil)\n}\n`);
 			return parts.join("\n");
 		}

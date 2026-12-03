@@ -25,11 +25,7 @@ import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type {
-	PromptOptions,
-	QueuedMessageTarget,
-	SteerOptions,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { PromptOptions, QueuedMessageTarget } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import {
 	attachIrcWakeTurnMonitor,
@@ -281,7 +277,8 @@ describe("handleRpcCancelSubagent", () => {
 		const id = "Worker";
 		const sessionFile = path.join(sessionDir, `${id}.jsonl`);
 		const queuedSteers: Array<{ text: string; queueId?: string }> = [];
-		const steerCalls: string[] = [];
+		/** The texts of the steers the session held, in order. */
+		const heldTexts: string[] = [];
 		const listeners = new Set<(event: AgentSessionEvent) => void>();
 		const steerQueued = Promise.withResolvers<void>();
 		const session = {
@@ -292,15 +289,12 @@ describe("handleRpcCancelSubagent", () => {
 			},
 			prompt: async (text: string, options?: PromptOptions) => {
 				if (options?.streamingBehavior !== "steer" || !options.idleSteer) throw new Error("not a held steer");
-				const { queueId, onTaken, onHeld } = options.idleSteer;
-				await session.steer(text, undefined, { holdUntilNextRun: true, queueId, onTaken });
+				const { queueId, onHeld } = options.idleSteer;
+				heldTexts.push(text);
+				queuedSteers.push({ text, queueId });
+				steerQueued.resolve();
 				onHeld();
 				return true;
-			},
-			steer: async (text: string, _images?: unknown, options?: SteerOptions) => {
-				steerCalls.push(text);
-				queuedSteers.push({ text, queueId: options?.queueId });
-				steerQueued.resolve();
 			},
 			removeQueuedMessage: (target: QueuedMessageTarget) => {
 				const index = queuedSteers.findIndex(steer =>
@@ -322,7 +316,7 @@ describe("handleRpcCancelSubagent", () => {
 			id,
 			session,
 			queuedSteers,
-			steerCalls,
+			heldTexts,
 			/** Resolves once a steer reached the subagent's session. */
 			steerQueued: steerQueued.promise,
 			/** Listeners subscribed to the subagent's session. */
@@ -429,7 +423,7 @@ describe("handleRpcCancelSubagent", () => {
 			`Subagent's run ended before the message reached it: ${subagent.id}`,
 		);
 
-		expect(subagent.steerCalls).toEqual([]);
+		expect(subagent.heldTexts).toEqual([]);
 		expect(subagent.queuedSteers).toEqual([]);
 		expect(live).toEqual({ registry: 0, global: 0, shutdown: 0 });
 		expect(subagent.sessionListenerCount()).toBe(sessionListeners);

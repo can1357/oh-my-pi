@@ -1,15 +1,15 @@
 /**
- * Stdin EOF in RPC mode with a subagent in the roster, through the real
+ * Stdin EOF in RPC mode with subagents in the roster, through the real
  * `runRpcMode` input path (`fixtures/subagent-eof-rpc-agent.ts` in a child
- * process): commands the client sent before closing stdin still run against
- * the live roster while the accepted work drains, and a `steer_subagent`
- * waiting for the subagent's next turn ends at once, taking its message back,
- * so the process exits by itself.
+ * process): a `steer_subagent` is answered once its message is queued into a
+ * running turn or held for the subagent's next run; commands the client sent
+ * before closing stdin still run against the live roster while the accepted
+ * work drains; and a message still held at EOF is taken back at once, so the
+ * process exits by itself.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "subagent-eof-rpc-agent.ts");
 const MESSAGE = "Also check the README.";
@@ -45,19 +45,21 @@ function frames(stdout: ReadableStream<Uint8Array>) {
 }
 
 /**
- * Wait for a condition another process makes true (the fixture's queue log).
- * Polls the condition itself; there is no in-process signal across the process.
+ * Wait for a condition the child process makes true, such as a frame it should
+ * have sent by now, failing after `timeoutMs` instead of waiting for good on one
+ * that never comes. Polls the condition itself; there is no in-process signal
+ * that ends the wait across the process.
  */
-async function until(check: () => boolean, timeoutMs = 10_000): Promise<void> {
+async function until(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (!check()) {
+	while (!(await check())) {
 		if (Date.now() > deadline) throw new Error("condition not met in time");
 		await Bun.sleep(10);
 	}
 }
 
 describe("RPC stdin EOF with a subagent waiting between turns", () => {
-	it("answers commands sent before EOF against the live roster and ends the waiting steer at once", async () => {
+	it("answers a held steer once held, runs commands sent before EOF against the live roster, and takes the held message back at EOF", async () => {
 		const temp = TempDir.createSync("@rpc-subagent-eof-");
 		cleanups.push(() => temp.removeSync());
 		const env: Record<string, string | undefined> = {
@@ -73,7 +75,7 @@ describe("RPC stdin EOF with a subagent waiting between turns", () => {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
-			// Bounds a process the waiting steer would otherwise keep alive.
+			// Bounds a process a held steer would otherwise keep alive.
 			timeout: 30_000,
 		});
 		cleanups.push(() => {
@@ -85,10 +87,13 @@ describe("RPC stdin EOF with a subagent waiting between turns", () => {
 			child.stdin.write(`${JSON.stringify(frame)}\n`);
 			await child.stdin.flush();
 		};
-		const queueLog = () => {
-			const file = temp.join("subagent-queue.log");
-			return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-		};
+		const queueLog = () =>
+			Bun.file(temp.join("subagent-queue.log"))
+				.text()
+				.catch((error: unknown) => {
+					if (isEnoent(error)) return "";
+					throw error;
+				});
 		const roster = (id: string) => {
 			const data = out.response(id)?.data;
 			const subagents = isRecord(data) && Array.isArray(data.subagents) ? data.subagents : [];
@@ -96,14 +101,26 @@ describe("RPC stdin EOF with a subagent waiting between turns", () => {
 				isRecord(subagent) ? { id: subagent.id, status: subagent.status } : subagent,
 			);
 		};
+		const running = [
+			{ id: "Worker", status: "running" },
+			{ id: "Busy", status: "running" },
+		];
 
 		await out.next(frame => frame.type === "ready");
 		await send({ id: "before", type: "get_subagents" });
 		await out.next(frame => frame.type === "response" && frame.id === "before");
-		expect(roster("before")).toEqual([{ id: "Worker", status: "running" }]);
+		expect(roster("before")).toEqual(running);
 
+		// Regression: a steer held for the subagent's next run was answered only when that run
+		// took it, so a client's 30 s request deadline ended before the answer while the message
+		// was still delivered later.
+		await send({ id: "busy", type: "steer_subagent", subagentId: "Busy", message: "Keep the direct path." });
 		await send({ id: "steer", type: "steer_subagent", subagentId: "Worker", message: MESSAGE });
-		await until(() => queueLog().includes(`queued ${MESSAGE}`));
+		await until(() => out.response("busy") !== undefined && out.response("steer") !== undefined);
+		expect(out.response("busy")).toMatchObject({ success: true, data: { held: false } });
+		expect(out.response("steer")).toMatchObject({ success: true, data: { held: true } });
+		expect(await queueLog()).toBe(`queued ${MESSAGE}\n`);
+
 		// new_session waits on a dialog only the disconnect ends, so the next command waits behind it.
 		await send({ id: "switch", type: "new_session" });
 		await out.next(frame => frame.type === "extension_ui_request" && frame.method === "confirm");
@@ -116,11 +133,7 @@ describe("RPC stdin EOF with a subagent waiting between turns", () => {
 
 		expect(exitCode, diagnostics).toBe(0);
 		expect(out.response("switch")).toMatchObject({ success: true, data: { cancelled: true } });
-		expect(roster("late")).toEqual([{ id: "Worker", status: "running" }]);
-		expect(out.response("steer")).toMatchObject({
-			success: false,
-			error: `Subagent's run ended before the message reached it: Worker`,
-		});
-		expect(queueLog()).toBe(`queued ${MESSAGE}\ntaken back ${MESSAGE}\n`);
+		expect(roster("late")).toEqual(running);
+		expect(await queueLog()).toBe(`queued ${MESSAGE}\ntaken back ${MESSAGE}\n`);
 	}, 60_000);
 });

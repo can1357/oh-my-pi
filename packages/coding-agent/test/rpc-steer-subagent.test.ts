@@ -14,11 +14,7 @@ import {
 	type AgentSessionEvent,
 	PromptDroppedError,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type {
-	PromptOptions,
-	QueuedMessageTarget,
-	SteerOptions,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { PromptOptions, QueuedMessageTarget } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
 	type AgentDefinition,
@@ -186,7 +182,12 @@ describe("handleRpcSteerSubagent", () => {
 		};
 		/** The texts of the steers each turn took before its first model call. */
 		const turns: string[][] = [];
-		const queuedSteers: Array<{ text: string; message: UserMessage; queueId?: string; onTaken?: () => void }> = [];
+		const queuedSteers: Array<{
+			text: string;
+			message: UserMessage;
+			queueId: string;
+			onTaken: () => void | Promise<void>;
+		}> = [];
 		let streaming = false;
 		const session = {
 			state: { messages: [] },
@@ -216,7 +217,16 @@ describe("handleRpcSteerSubagent", () => {
 				// As AgentSession: a steer that finds no run open is held for the next run.
 				if (!streaming && options?.streamingBehavior === "steer" && options.idleSteer) {
 					const { queueId, onTaken, onHeld } = options.idleSteer;
-					await session.steer(text, undefined, { holdUntilNextRun: true, queueId, onTaken });
+					const steerMessage: UserMessage = {
+						role: "user",
+						content: [{ type: "text", text }],
+						steering: true,
+						attribution: "user",
+						timestamp: Date.now(),
+					};
+					queuedSteers.push({ text, message: steerMessage, queueId, onTaken });
+					options.onPromptQueued?.([steerMessage]);
+					steerQueued.resolve();
 					onHeld();
 					return true;
 				}
@@ -227,7 +237,7 @@ describe("handleRpcSteerSubagent", () => {
 				for (const steer of steers) {
 					emit({ type: "message_start", message: steer.message });
 					emit({ type: "message_end", message: steer.message });
-					steer.onTaken?.();
+					steer.onTaken();
 				}
 				turns.push(steers.map(steer => steer.text));
 				if (text === message) {
@@ -245,18 +255,6 @@ describe("handleRpcSteerSubagent", () => {
 				}
 				streaming = false;
 				return true;
-			},
-			steer: async (text: string, _images?: unknown, options?: SteerOptions) => {
-				const steerMessage: UserMessage = {
-					role: "user",
-					content: [{ type: "text", text }],
-					steering: true,
-					attribution: "user",
-					timestamp: Date.now(),
-				};
-				queuedSteers.push({ text, message: steerMessage, queueId: options?.queueId, onTaken: options?.onTaken });
-				options?.onPromptQueued?.([steerMessage]);
-				steerQueued.resolve();
 			},
 			removeQueuedMessage: (target: QueuedMessageTarget) => {
 				const index = queuedSteers.findIndex(steer =>

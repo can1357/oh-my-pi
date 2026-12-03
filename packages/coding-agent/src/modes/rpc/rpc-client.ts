@@ -1034,19 +1034,20 @@ export class RpcClient {
 	 * the answer comes once the message is queued into that turn. One whose run
 	 * is paused (waiting for its own jobs) starts its next turn with it, and the
 	 * answer comes once that turn starts. One between runs that its executor
-	 * prompts next takes it as a next-run steer, which waits on the subagent's
-	 * queue: the answer comes when the subagent's next run takes the message,
-	 * which can be much later, or as an error once its run ends or the RPC
-	 * session shuts down first (the message is then taken back off the queue).
-	 * Rejects when the subagent is not running, or the message is refused or
-	 * never delivered.
+	 * prompts next holds it as a next-run steer, and the answer comes once it is
+	 * held: the subagent's next run takes it, or it is taken back off the queue
+	 * if the subagent stops or the RPC session shuts down first. Resolves `true`
+	 * when the message is held, `false` otherwise. Rejects when the subagent is
+	 * not running or the message is refused.
 	 *
-	 * No client-side timeout applies unless `options.timeoutMs` sets one; the
-	 * request still rejects once the RPC process exits or the client stops. A
-	 * timeout ends only this wait: a message held for the next run stays queued.
+	 * The request times out after 30 s unless `options.timeoutMs` sets another
+	 * deadline; `null` sets none, and the request still rejects once the RPC
+	 * process exits or the client stops. A timeout ends only this wait: the
+	 * message may still reach the subagent.
 	 */
-	async steerSubagent(subagentId: string, message: string, options?: { timeoutMs?: number }): Promise<void> {
-		this.#getData(await this.#send({ type: "steer_subagent", subagentId, message }, options?.timeoutMs ?? null));
+	async steerSubagent(subagentId: string, message: string, options?: { timeoutMs?: number | null }): Promise<boolean> {
+		const response = await this.#send({ type: "steer_subagent", subagentId, message }, options?.timeoutMs);
+		return this.#getData<{ held: boolean }>(response).held;
 	}
 
 	/**

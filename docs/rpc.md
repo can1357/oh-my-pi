@@ -1178,41 +1178,40 @@ Isolated (worktree) subagents run in-process and are steered the same way.
 
 ```json
 { "id": "req_1", "type": "steer_subagent", "subagentId": "OmpWorker", "message": "Drop the glob, keep the direct path." }
-{ "id": "req_1", "type": "response", "command": "steer_subagent", "success": true }
+{ "id": "req_1", "type": "response", "command": "steer_subagent", "success": true, "data": { "held": false } }
 ```
 
 The response arrives once the message is accepted: for a mid-turn subagent,
 once it is queued into the running turn; for a paused run, once its next turn
-starts; for a next-run steer, once the next turn has taken the message into its
-context. A client must allow for that wait, which lasts until the subagent's
-next run. The
-TypeScript `RpcClient.steerSubagent` sets no deadline unless its `timeoutMs`
-option asks for one. The Python, Go and Rust SDKs time a request out after
-30 s by default. Go's
+starts; for a next-run steer, once it is held on the subagent's queue.
+`data.held` is `true` for a next-run steer and `false` otherwise.
+`RpcClient.steerSubagent` resolves it. The Python, Go and Rust SDK steer
+methods keep returning nothing: Python callers read `held` from
+`client.request_raw("steer_subagent", subagentId=…, message=…)`, Go callers
+from the `json.RawMessage` that `Client.Call` returns, and Rust callers through
+a `Command` of their own whose `Output` is the generated `SteerSubagentResult`. A held
+message reaches the subagent's next run unless the subagent stops first (its
+result is accepted, it is cancelled or aborted, or its run ends) or the RPC
+session shuts down first (stdin closes, or an extension calls
+`pi.shutdown()`): it is then taken back off the subagent's queue, so no later
+turn delivers it. The response waits neither for the next run nor for a turn
+to finish, so the clients' 30 s default request timeout applies:
+`RpcClient.steerSubagent` takes another deadline in its `timeoutMs` option, or
+`null` for none, and Go's
 `Client.Call(ctx, "steer_subagent", omprpc.SteerSubagentCommand{…}, timeout)`
-takes a deadline for one call; the generated `SteerSubagent` always waits
-`DefaultTimeout`. The generated SDKs keep their 30 s default rather than
-carrying a longer one of their own: a held steer has no bound to raise it to,
-since its wait lasts until the subagent's next run. When that default ends
-while a steer is held, the SDK raises its timeout error and sends nothing to the
-host, so the steer is still delivered at the subagent's next run.
+takes a deadline for one call.
 
-A client timeout only stops the wait: the message stays on the subagent's
-queue, and its next turn still takes it unless the subagent stops first (see
-the failure responses below); the response then arrives with no call waiting
-for it. Do not send the message again after a timeout: the subagent would get
-it twice. Each
-`steer_subagent` answers for its own message: two sent with the same text are
-two messages, and a turn that takes one answers only that one. It does
-not wait for the turn to finish, except for an extension command that itself
-waits for one, since a mid-turn message answers once the subagent's `prompt()`
-has handled it. Like `prompt`, the command starts in queue
-order but waits for acceptance in the background, so later commands
-(including `abort`) are not held behind it. For a mid-turn subagent, as in
-Agent Hub chat (not RPC `steer`), the message goes through the subagent's
-`prompt()`: extension, custom and file slash commands run and prompt
-templates expand. A next-run steer is queued like RPC `steer`: prompt
-templates expand and extension commands are refused.
+A client timeout only stops the wait: the message may still reach the
+subagent. Do not send the message again after a timeout: the subagent would get
+it twice. Each `steer_subagent` holds and takes back only its own message: two
+sent with the same text are two messages. Like `prompt`, the command starts in
+queue order but waits for acceptance in the background, so later commands
+(including `abort`) are not held behind it. Whatever the subagent's state, a
+built-in command the subagent owns (`/tools`, `/dump`, `/context` and the
+others a focused subagent view runs) runs against the subagent's session, with
+its output in the subagent's transcript, and answers `held: false`; other slash
+input is handled as RPC `steer` handles it: an extension command is refused,
+custom and file slash commands are sent as typed, and prompt templates expand.
 
 Failure responses:
 
@@ -1221,19 +1220,12 @@ Failure responses:
   finished, already cancelled, another session's agent, or one whose result
   the parent already accepted or whose run already ended, even before its
   terminal lifecycle frame) → `error: "Subagent not running: <id>"`
-- the subagent drops or rejects the message before accepting it (for example
-  an abort or a usage-limit preflight denial lands first) →
-  `error: "Subagent refused the message: <reason>"`
-- the subagent of a next-run steer stops before a turn takes the message (its
-  result is accepted, it is cancelled or aborted, or its run ends), or the RPC
-  session shuts down first (stdin closes, or an extension calls
-  `pi.shutdown()`) → the next-run steer is taken back off the subagent's queue,
-  so no later turn delivers it, and
+- the subagent refuses an extension command, or drops or rejects the message
+  before accepting it (for example an abort or a usage-limit preflight denial
+  lands first) → `error: "Subagent refused the message: <reason>"`
+- the RPC session's shutdown has already begun when the command runs, whatever
+  the subagent's state → nothing is sent, and
   `error: "Subagent's run ended before the message reached it: <id>"`
-- the RPC session's shutdown has already begun when the command runs, whatever the subagent's state (mid-turn or between turns) → nothing is sent, and `error: "Subagent's run ended before the message reached it: <id>"`
-- the subagent stops, and the message is no longer on its queue although no
-  turn took it (someone else removed it, or the subagent's session is gone) →
-  `error: "The message was not delivered to subagent: <id>"`
 
 ### Side questions (`/btw`)
 

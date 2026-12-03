@@ -109,8 +109,8 @@ export interface AgentsProbe {
 	 */
 	endRunWhenSteerTaken(id: string, text: string): Promise<void>;
 	/**
-	 * The moment a steer queued on the local session of `id` returns, run the
-	 * session on `text` to its end, before the steer's answer leaves this worker.
+	 * The moment a steer the local session of `id` holds for its next run returns,
+	 * run the session on `text` to its end, before the steer's answer leaves this worker.
 	 */
 	promptWhenSteerQueued(id: string, text: string): Promise<void>;
 	/**
@@ -341,10 +341,15 @@ const probe: AgentsProbe = {
 		if (!session) throw new Error(`no session for ${id}`);
 		const reported = Promise.withResolvers<unknown>();
 		for (const queueId of ["kept", "taken back"]) {
-			await session.steer(text, undefined, {
-				holdUntilNextRun: true,
-				queueId,
-				onTaken: () => peerTaken.push(queueId),
+			await session.prompt(text, {
+				streamingBehavior: "steer",
+				idleSteer: {
+					queueId,
+					onTaken: () => {
+						peerTaken.push(queueId);
+					},
+					onHeld: () => {},
+				},
 				onPromptQueued: messages => reported.resolve(messages.at(-1)),
 			});
 		}
@@ -373,10 +378,11 @@ const probe: AgentsProbe = {
 	},
 	promptWhenSteerQueued: async (id, text) => {
 		const session = local(id);
-		const steer = session.steer.bind(session);
-		session.steer = async (...args) => {
-			await steer(...args);
-			await session.prompt(text);
+		const prompt = session.prompt.bind(session);
+		session.prompt = async (message, options) => {
+			const result = await prompt(message, options);
+			if (options?.idleSteer) await prompt(text);
+			return result;
 		};
 	},
 	holdNextModelCall: async id => {
