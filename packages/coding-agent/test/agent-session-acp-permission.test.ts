@@ -11,7 +11,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { disposeAllKernelSessions } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -139,6 +141,12 @@ interface SessionOptions {
 	settings?: Record<string, unknown>;
 	toolCommands?: ToolCommandState;
 	builtInToolNames?: string[];
+	/** Registry to use instead of `toolCommands.tools`, for tools left outside the initial active set. */
+	toolRegistry?: Map<string, AgentTool>;
+	presentationPinnedToolNames?: ReadonlySet<string>;
+	mcpManagerToolNames?: Iterable<string>;
+	agentKind?: "main" | "sub";
+	createVibeTools?: () => AgentTool[];
 	persist?: boolean;
 	/** Drive the agent with a scripted mock model instead of a silent bundled one. */
 	responses?: MockHandler[];
@@ -161,7 +169,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
 	});
-	const toolRegistry = options.toolCommands?.tools ?? new Map<string, AgentTool>();
+	const toolRegistry = options.toolRegistry ?? options.toolCommands?.tools ?? new Map<string, AgentTool>();
 	for (const tool of tools) toolRegistry.set(tool.name, tool);
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorages.push(authStorage);
@@ -176,6 +184,10 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		toolCommands: options.toolCommands,
 		builtInToolNames: options.builtInToolNames,
 		extensionRunner: options.extensionRunner,
+		presentationPinnedToolNames: options.presentationPinnedToolNames,
+		mcpManagerToolNames: options.mcpManagerToolNames,
+		agentKind: options.agentKind,
+		createVibeTools: options.createVibeTools,
 	});
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
@@ -250,6 +262,8 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+	await disposeAllVmContexts();
+	await disposeAllKernelSessions();
 	await tempDir.remove();
 });
 
@@ -283,17 +297,30 @@ it("eval applies a custom-wire patch exactly once through the canonical tool's A
 });
 
 it("eval resolves nothing for disabled, ambiguous, or direct-result-only tools", async () => {
+	const checkpoint = Object.assign(makeFakeTool("checkpoint"), { customWireName: "savepoint" });
+	const rewind = Object.assign(makeFakeTool("rewind"), { customWireName: "restorepoint" });
 	await createSession([
 		{ ...makeFakeTool("edit"), customWireName: "apply_patch" },
 		makeFakeTool("read"),
 		{ ...makeFakeTool("first"), customWireName: "shared" },
 		{ ...makeFakeTool("second"), customWireName: "shared" },
-		{ ...makeFakeTool("checkpoint"), customWireName: "savepoint" },
-		{ ...makeFakeTool("rewind"), customWireName: "restorepoint" },
+		checkpoint,
+		rewind,
 	]);
 	await session!.setActiveToolsByName(["read", "first", "second", "checkpoint", "rewind"]);
+	const toolSession = evalToolSession();
+	toolSession.getToolByName = name => session!.getToolByName(name);
+	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
 
-	for (const name of ["edit", "apply_patch", "shared"]) expect(session!.getToolForEvalBridge(name)).toBeUndefined();
+	for (const name of ["edit", "apply_patch"]) {
+		expect(session!.getToolForEvalBridge(name)).toBeUndefined();
+		await expect(call(name)).rejects.toThrow("disabled or excluded");
+	}
+	expect(() => session!.getToolForEvalBridge("shared")).toThrow("Ambiguous tool alias");
+	for (const name of ["checkpoint", "savepoint", "rewind", "restorepoint"]) {
+		await expect(call(name)).rejects.toThrow("cannot run through the eval bridge");
+	}
+	expect([checkpoint.executeCalls, rewind.executeCalls]).toEqual([0, 0]);
 	expect(session!.getEvalBridgeToolNames()).toEqual(["first", "read", "second"]);
 });
 
@@ -320,26 +347,69 @@ it("eval applies direct-only restrictions to the resolved tool rather than its w
 	expect(tool.executeCalls).toBe(1);
 });
 
-it("eval resolves canonical and Claude Code MCP spellings over enabled tools only", async () => {
-	const tools = ["read", "mcp__srv_active", "mcp__srv_idle", "lsp", "ast_grep"].map(makeFakeTool);
+it.each(["js", "py"] as const)(
+	"eval %s cells execute dormant MCP tools and unmounted tool commands without activating them",
+	async language => {
+		const read = makeFakeTool("read");
+		const mcp = makeFakeTool("mcp__srv_idle");
+		const command = Object.assign(makeFakeTool("ast_grep"), { loadMode: "discoverable" as const });
+		const toolCommands = commandState(
+			[read, mcp, command],
+			name => session?.getActiveToolNames().includes(name) ?? false,
+		);
+		await createSession([read], { toolCommands });
+		const toolSession = evalToolSession();
+		toolSession.getToolByName = name => session!.getToolByName(name);
+		toolSession.getAdvertisedEvalToolNames = () => session!.getAdvertisedEvalToolNames();
+		const evalTool = new EvalTool(toolSession);
+		const description = evalTool.description;
+		const code =
+			language === "js"
+				? `for (const name of ["mcp__srv__idle", "ast_grep"]) {
+	try { console.log(name + ": " + await tool[name]({})); }
+	catch (error) { console.log(name + ": " + error.message); }
+}`
+				: `for name in ["mcp__srv__idle", "ast_grep"]:
+    try:
+        print(name + ": " + str(await tool[name]({})))
+    except Exception as error:
+        print(name + ": " + str(error))`;
+		const result = await evalTool.execute(`dormant-${language}`, { language, code });
+		const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("mcp__srv__idle: ok");
+		expect(text).toContain("ast_grep: ok");
+		expect([mcp.executeCalls, command.executeCalls]).toEqual([1, 1]);
+		expect(session!.getActiveToolNames()).toEqual(["read"]);
+		expect(toolCommands.mountedNames.size).toBe(0);
+		expect(evalTool.description).toBe(description);
+	},
+	30_000,
+);
+
+it("eval resolves canonical and Claude Code MCP spellings over enabled and activatable tools", async () => {
+	const tools = ["read", "mcp__srv_active", "mcp__srv_idle", "lsp", "ast_grep"].map(name =>
+		Object.assign(makeFakeTool(name), { loadMode: "discoverable" as const }),
+	);
 	const toolCommands = commandState(tools, name => session?.getActiveToolNames().includes(name) ?? false);
-	await createSession(tools, { toolCommands });
-	await session!.setActiveToolsByName(["read", "mcp__srv_active"]);
+	await createSession(tools.slice(0, 2), { toolCommands });
 	toolCommands.mountedNames.add("lsp");
 	const toolSession = evalToolSession();
 	toolSession.getToolByName = name => session!.getToolByName(name);
+	toolSession.getAdvertisedEvalToolNames = () => session!.getAdvertisedEvalToolNames();
 	const call = (name: string) => callSessionTool(name, {}, { session: toolSession });
 
 	await call("mcp__srv__active");
 	await call("lsp");
 	await call("read");
-	expect(tools.map(tool => tool.executeCalls)).toEqual([1, 1, 0, 1, 0]);
-	await expect(call("mcp__srv__idle")).rejects.toThrow("registered but not available");
-	await expect(call("ast_grep")).rejects.toThrow("registered but not available");
+	await call("mcp__srv__idle");
+	await call("ast_grep");
+	expect(tools.map(tool => tool.executeCalls)).toEqual([1, 1, 1, 1, 1]);
 	await expect(call("nope")).rejects.toThrow("Unknown tool");
+	await expect(call("rea")).rejects.toThrow("Did you mean read");
+	expect(tools[0]!.executeCalls).toBe(1);
 });
 
-it("eval leaves a Claude Code MCP spelling unresolved when mounted and active tools both answer it", async () => {
+it("eval rejects ambiguous MCP aliases even when only one matching tool is enabled", async () => {
 	const emitted = "mcp__foo__bar__foo_bar_baz";
 	const active = makeFakeTool(createMCPToolName("foo__bar", "foo_bar_baz"));
 	const mounted = makeFakeTool(createMCPToolName("foo", "bar__foo_bar_baz"));
@@ -348,9 +418,119 @@ it("eval leaves a Claude Code MCP spelling unresolved when mounted and active to
 	await session!.setActiveToolsByName([active.name]);
 	toolCommands.mountedNames.add(mounted.name);
 
-	expect(session!.getToolForEvalBridge(emitted)).toBeUndefined();
+	expect(() => session!.getToolForEvalBridge(emitted)).toThrow("Ambiguous tool alias");
 	toolCommands.mountedNames.delete(mounted.name);
-	expect(session!.getToolForEvalBridge(emitted)?.name).toBe(active.name);
+	expect(() => session!.getToolForEvalBridge(emitted)).toThrow("Ambiguous tool alias");
+	expect(session!.getToolForEvalBridge(active.name)?.name).toBe(active.name);
+	expect([active.executeCalls, mounted.executeCalls]).toEqual([0, 0]);
+});
+
+it("eval keeps explicit removals disabled until the tool is re-enabled", async () => {
+	const read = makeFakeTool("read");
+	const mcp = makeFakeTool("mcp__srv_disabled");
+	const command = Object.assign(makeFakeTool("ast_grep"), { loadMode: "discoverable" as const });
+	await createSession([read, mcp, command]);
+	const toolSession = evalToolSession();
+	toolSession.getToolByName = name => session!.getToolByName(name);
+	await session!.setActiveToolsByName(["read"]);
+	for (const name of [mcp.name, "mcp__srv__disabled", "ast_grep"]) {
+		await expect(callSessionTool(name, {}, { session: toolSession })).rejects.toThrow("disabled or excluded");
+	}
+	expect([mcp.executeCalls, command.executeCalls]).toEqual([0, 0]);
+	await session!.setActiveToolsByName(["read", mcp.name]);
+	await callSessionTool("mcp__srv__disabled", {}, { session: toolSession });
+	expect(mcp.executeCalls).toBe(1);
+	expect(session!.getToolForEvalBridge(command.name)).toBeUndefined();
+});
+
+it.each(["main", "sub"] as const)("eval respects explicit %s tool grants for dormant tools", async agentKind => {
+	const read = makeFakeTool("read");
+	const mcp = makeFakeTool("mcp__srv_idle");
+	const command = Object.assign(makeFakeTool("ast_grep"), { loadMode: "discoverable" as const });
+	await createSession([read], {
+		toolRegistry: new Map([read, mcp, command].map(tool => [tool.name, tool])),
+		presentationPinnedToolNames: new Set(["read"]),
+		agentKind,
+	});
+	expect(session!.getToolForEvalBridge("mcp__srv__idle")).toBeUndefined();
+	expect(session!.getToolForEvalBridge("ast_grep")).toBeUndefined();
+	expect([mcp.executeCalls, command.executeCalls]).toEqual([0, 0]);
+});
+
+it.each(["plan", "vibe"] as const)("eval respects %s mode narrowing for dormant tools", async mode => {
+	const read = makeFakeTool("read");
+	const mcp = makeFakeTool("mcp__srv_idle");
+	await createSession([read], {
+		toolRegistry: new Map([read, mcp].map(tool => [tool.name, tool])),
+		createVibeTools: () => [makeFakeTool("director")],
+	});
+	if (mode === "plan") session!.setPlanModeState({ enabled: true, planFilePath: tempDir.join("plan.md") });
+	else await session!.activateVibeTools(["read"]);
+	expect(session!.getToolForEvalBridge("mcp__srv__idle")).toBeUndefined();
+	if (mode === "plan") session!.setPlanModeState(undefined);
+	else await session!.deactivateVibeTools(["read"]);
+	expect(session!.getToolForEvalBridge("mcp__srv__idle")?.name).toBe(mcp.name);
+});
+
+it("eval refuses inactive registry tools outside discovery eligibility", async () => {
+	const read = makeFakeTool("read");
+	const hidden = { ...makeFakeTool("private_helper"), loadMode: "essential" as const };
+	await createSession([read], { toolRegistry: new Map([read, hidden].map(tool => [tool.name, tool])) });
+	expect(session!.getToolForEvalBridge(hidden.name)).toBeUndefined();
+});
+
+it.each([
+	["tool command", "hidden"],
+	["tool command", "defaultInactive"],
+	["extension MCP", "hidden"],
+	["extension MCP", "defaultInactive"],
+] as const)("eval refuses a %s tool marked %s until explicitly enabled", async (kind, restriction) => {
+	const read = makeFakeTool("read");
+	const loadMode = kind === "tool command" ? "discoverable" : "essential";
+	const inactive = Object.assign(makeFakeTool(kind === "tool command" ? "ast_grep" : "mcp__ext_inactive"), {
+		loadMode,
+		[restriction]: true,
+	});
+	await createSession([read], {
+		toolRegistry: new Map([read, inactive].map(tool => [tool.name, tool])),
+		mcpManagerToolNames: [],
+	});
+	const toolSession = evalToolSession();
+	toolSession.getToolByName = name => session!.getToolByName(name);
+	await expect(callSessionTool(inactive.name, {}, { session: toolSession })).rejects.toThrow("disabled or excluded");
+	expect(inactive.executeCalls).toBe(0);
+	await session!.setActiveToolsByName(["read", inactive.name]);
+	expect(await callSessionTool(inactive.name, {}, { session: toolSession })).toBe("ok");
+	expect(inactive.executeCalls).toBe(1);
+});
+
+it("eval admits dormant extension MCP tools without enabling them", async () => {
+	const read = makeFakeTool("read");
+	const mcp = makeFakeTool("mcp__ext_query");
+	await createSession([read], {
+		toolRegistry: new Map([read, mcp].map(tool => [tool.name, tool])),
+		mcpManagerToolNames: [],
+	});
+	expect(await callSessionTool("mcp__ext__query", {}, { session: evalToolSession() })).toBe("ok");
+	expect(mcp.executeCalls).toBe(1);
+	expect(session!.getActiveToolNames()).toEqual(["read"]);
+});
+
+it.each(["allow_once", "reject_once"] as const)("eval dormant tool command calls still require ACP %s", async kind => {
+	const read = makeFakeTool("read");
+	const command = Object.assign(makeFakeTool("delete"), { loadMode: "discoverable" as const });
+	const bridge = makeBridge(selected(kind));
+	await createSession([read], { bridge, toolRegistry: new Map([read, command].map(tool => [tool.name, tool])) });
+	const toolSession = evalToolSession(bridge);
+	if (kind === "allow_once") {
+		expect(await callSessionTool("delete", {}, { session: toolSession })).toBe("ok");
+		expect(command.executeCalls).toBe(1);
+	} else {
+		await expect(callSessionTool("delete", {}, { session: toolSession })).rejects.toThrow("rejected by user");
+		expect(command.executeCalls).toBe(0);
+	}
+	expect(bridge.requests).toHaveLength(1);
+	expect(session!.getActiveToolNames()).toEqual(["read"]);
 });
 
 // Which calls are gated

@@ -57,6 +57,9 @@ await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, 
 {% endif %}
 {% endif %}
 {% if toolNames %}Session tool names: {% for toolName in toolNames sep ", " %}{{ toolName }}{% endfor %}.{% endif %}
+Registered discoverable tools and MCP tools need not be activated or mounted first: call `await tool.<canonical_name>(args)` in either language.
+Session tool restrictions and approvals still apply; `checkpoint` and `rewind` must be called directly.
+The names above list enabled tools, not an exhaustive allowlist.
 </prelude>
 
 {% if inlineTopics %}
