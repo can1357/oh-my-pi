@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, register, type SettingValueOf, settingValuesEqual } from "../config/registry";
 import type { Settings } from "../config/settings";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
@@ -216,7 +216,7 @@ export type BashPatternReadbackRule = BashApprovalPatternRule & { source: "sessi
 function withAuthorityRules(session: BashApprovalPatternRule[], settings: Settings): BashPatternReadbackRule[] {
 	const rules: BashPatternReadbackRule[] = session.map(rule => ({ ...rule, source: "session" }));
 	const operatorRules = cfgBashPatterns.get(settings.grantAuthority());
-	if (JSON.stringify(operatorRules) === JSON.stringify(session)) return rules;
+	if (settingValuesEqual(operatorRules, session)) return rules;
 	for (const rule of operatorRules) rules.push({ ...rule, source: "operator" });
 	return rules;
 }
