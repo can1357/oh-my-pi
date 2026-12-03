@@ -1,5 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { type ModelSpeed, parseModelSpeed } from "../config/service-tier";
+import { AUTO_THINKING, parseEffort } from "../thinking/levels";
 
 /** Whitespace-delimited token; groups are leading delimiter and selector. Reset lastIndex before reuse. */
 export const MODEL_MENTION_RE = /(^|\s)\^([^\s^]+)(?=\s|$)/g;
@@ -31,14 +33,47 @@ export function resolveModelMentionToken<T>(
 /** Submitted mention; groups are agent pseudonym and display name. */
 export const MODEL_MENTION_TAG_RE = /<model agent="(m\d+)" name="([^"]*)"\/>/g;
 
+/** Effort and speed a mention tags onto its model. */
+export interface ModelMentionModifiers {
+	effort?: Effort;
+	speed?: ModelSpeed;
+}
+
+/** One `:<segment>` of a mention selector: an effort (`auto` leaves it unset) or a speed. */
+export type ModelMentionModifier = { kind: "effort"; effort?: Effort } | { kind: "speed"; speed: ModelSpeed };
+
+/** The effort or speed a selector segment names; the two vocabularies never share a spelling. */
+export function parseModelMentionModifier(segment: string): ModelMentionModifier | undefined {
+	if (segment === AUTO_THINKING) return { kind: "effort" };
+	const effort = parseEffort(segment);
+	if (effort) return { kind: "effort", effort };
+	const speed = parseModelSpeed(segment);
+	return speed ? { kind: "speed", speed } : undefined;
+}
+
+/** Append modifiers in canonical order: `provider/id[:<effort>][:<speed>]`. */
+export function withMentionModifiers(selector: string, { effort, speed }: ModelMentionModifiers): string {
+	let out = selector;
+	if (effort) out += `:${effort}`;
+	if (speed) out += `:${speed}`;
+	return out;
+}
+
 /** A user-tagged model usable as a subagent pseudonym on the current session branch. */
 export interface ModelMention {
 	agent: string;
-	/** Canonical selector: `provider/id`, plus `:<effort>` when the tag names one. */
+	/** Canonical selector: `provider/id`, then `:<effort>` and `:<speed>` when the tag names them. */
 	selector: string;
 	name: string;
 	/** Initial effort from the tag's `:<level>` suffix; absent keeps the agent's default policy. */
 	thinkingLevel?: Effort;
+	/** Speed from the tag's `:<speed>` suffix; absent keeps the subagent service-tier settings. */
+	speed?: ModelSpeed;
+}
+
+/** Model selector a mention's subagent resolves: the canonical selector without `:<speed>`, which sets its tier instead. */
+export function mentionDispatchSelector({ selector, speed }: Pick<ModelMention, "selector" | "speed">): string {
+	return speed ? selector.slice(0, -speed.length - 1) : selector;
 }
 
 /** Expand a composer atom back into its canonical model selector. */
@@ -61,9 +96,12 @@ export function modelMentionDisplayName(model: Model): string {
 	return (model.name.trim() || model.id).replaceAll('"', "");
 }
 
-/** Display name of a mention, naming the tagged effort so tags of one model stay distinct. */
-export function modelMentionName(displayName: string, thinkingLevel: Effort): string {
-	return `${displayName} · ${thinkingLevel}`;
+/** Display name of a mention, naming the tagged effort and speed so tags of one model stay distinct. */
+export function modelMentionName(displayName: string, { effort, speed }: ModelMentionModifiers): string {
+	let name = displayName;
+	if (effort) name += ` · ${effort}`;
+	if (speed) name += ` · ${speed}`;
+	return name;
 }
 
 /** Restore known submitted tags to editable selectors; leave unknown agents literal. */
