@@ -279,6 +279,29 @@ describe("Antigravity CLI after a switch to Claude", () => {
 		expect(next.writer.output.content).toEqual([{ type: "text", text: "Finished." }]);
 	});
 
+	it("starts over from the filtered transcript when the live conversation holds thinking Claude drops", async () => {
+		const { host, started } = await fixture();
+		const first = step(host, gemini, [user("Start.")]);
+		const fake = await started.next();
+		const firstPrompt = await fake.prompts.next();
+		fake.thought("NATIVE_FOREIGN_THINKING");
+		fake.text("FIRST_ANSWER");
+		firstPrompt.response.resolve({ stopReason: "end_turn" });
+		await first.done;
+		expect(fake.created).toHaveLength(1);
+
+		// The live conversation's ledger matches the whole prefix, so the step would resume it, but agy
+		// wrote Gemini's thinking into that conversation natively.
+		const next = step(host, claude, [user("Start."), first.writer.output, user("Continue.")]);
+		const prompt = await fake.prompts.next();
+		expect(fake.created).toHaveLength(2);
+		expect(textOf(prompt.request.prompt)).toContain("FIRST_ANSWER");
+		expect(textOf(prompt.request.prompt)).not.toContain("NATIVE_FOREIGN_THINKING");
+		fake.text("Continued.");
+		prompt.response.resolve({ stopReason: "end_turn" });
+		await next.done;
+	});
+
 	it("keeps a Claude conversation forked from a checkpoint and settles its parked tool call natively", async () => {
 		const { host, started, dir } = await fixture();
 		const first = step(host, gemini, [user("Start.")]);
