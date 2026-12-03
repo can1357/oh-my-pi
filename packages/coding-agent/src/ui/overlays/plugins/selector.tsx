@@ -83,7 +83,8 @@ export function PluginSelector(props: {
 		if (!next) return false;
 		const changed = next.text !== search().text;
 		search.set(next);
-		if (changed) selected.set(shown()[0]?.id ?? null);
+		// The highlight stays on its plugin while it still matches, else moves to the best match.
+		if (changed && !shown().some(item => item.id === selected())) selected.set(shown()[0]?.id ?? null);
 		return true;
 	};
 
