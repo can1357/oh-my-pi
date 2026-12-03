@@ -2267,6 +2267,51 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("delivers a model change made by a slash command after cancellation", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const notified = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "config_option_update" && configValue(update, "model") === MODEL_B) {
+					notified.resolve();
+				}
+			},
+		});
+		Object.defineProperty(session, "scopedModels", { value: TEST_MODELS.map(model => ({ model })) });
+		Object.defineProperty(session, "modelRegistry", {
+			value: { ...session.modelRegistry, getAll: () => TEST_MODELS, getAvailable: () => TEST_MODELS },
+		});
+		session.setModel = async model => {
+			blocked.resolve();
+			await release.promise;
+			session.model = model;
+		};
+		try {
+			const prompt = promptText(harness, sessionId, `/model ${MODEL_B}`);
+			await Promise.race([blocked.promise, prompt]);
+			await harness.agent.cancel({ sessionId });
+			expect((await prompt).stopReason).toBe("cancelled");
+			const before = harness.updates.length;
+			release.resolve();
+			await Promise.race([
+				notified.promise,
+				Bun.sleep(2000).then(() => {
+					throw new Error("missing config update");
+				}),
+			]);
+			expect(session.model).toBe(TEST_MODELS[1]);
+			expect(
+				updatesOf(harness, "config_option_update", sessionId, before).some(
+					update => configValue(update, "model") === MODEL_B,
+				),
+			).toBe(true);
+			expect(chunkTexts(harness, sessionId, before)).toEqual([]);
+		} finally {
+			release.resolve();
+		}
+	});
+
 	it("drops a cancelled slash command's late output after the next prompt starts", async () => {
 		const blocked = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

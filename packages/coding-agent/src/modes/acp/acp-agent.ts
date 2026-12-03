@@ -1476,8 +1476,7 @@ export class AcpAgent implements Agent {
 			cwd: record.session.sessionManager.getCwd(),
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
-			refreshCommands: () =>
-				this.#trackCommandDelivery(record, promptTurn, () => this.#emitAvailableCommandsUpdate(record, promptTurn)),
+			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
 			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
@@ -1509,7 +1508,7 @@ export class AcpAgent implements Agent {
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
 			notifyTitleChanged: async () => {
-				await this.#trackCommandDelivery(record, promptTurn, () =>
+				await this.#trackCommandDelivery(promptTurn, () =>
 					this.#connection.sessionUpdate({
 						sessionId: record.protocolSessionId,
 						update: {
@@ -1527,7 +1526,7 @@ export class AcpAgent implements Agent {
 					await this.#waitForPromptEventHandlers(promptTurn);
 					return;
 				}
-				await this.#trackCommandDelivery(record, promptTurn, () => this.#pushConfigOptionUpdate(record));
+				await this.#trackCommandDelivery(promptTurn, () => this.#pushConfigOptionUpdate(record));
 			},
 		});
 		if (promptTurn?.cancelRequested) return;
@@ -2484,13 +2483,8 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	/** Track sends accepted for a command turn; never start new sends after cancellation. */
-	async #trackCommandDelivery(
-		record: ManagedSessionRecord,
-		turn: PromptTurnState,
-		send: () => Promise<void>,
-	): Promise<void> {
-		if (turn.cancelRequested || !this.#canDeliver(record, turn)) return;
+	/** Track command deliveries already in flight when cancellation begins. */
+	async #trackCommandDelivery(turn: PromptTurnState, send: () => Promise<void>): Promise<void> {
 		const delivery = send();
 		turn.promptEventHandlers.add(delivery);
 		try {
@@ -2501,8 +2495,8 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitCommandOutput(record: ManagedSessionRecord, turn: PromptTurnState, text: string): Promise<void> {
-		if (!text) return;
-		await this.#trackCommandDelivery(record, turn, () =>
+		if (!text || turn.cancelRequested || !this.#canDeliver(record, turn)) return;
+		await this.#trackCommandDelivery(turn, () =>
 			this.#connection.sessionUpdate({
 				sessionId: record.protocolSessionId,
 				update: {
@@ -2958,9 +2952,8 @@ export class AcpAgent implements Agent {
 		});
 	}
 
-	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord, turn?: PromptTurnState): Promise<void> {
+	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
 		const availableCommands = await this.#buildAvailableCommands(record.session);
-		if (turn && (turn.cancelRequested || !this.#canDeliver(record, turn))) return;
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
@@ -2983,7 +2976,7 @@ export class AcpAgent implements Agent {
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
 		await record.session.refreshSkillsAndCommands();
-		await this.#trackCommandDelivery(record, turn, () => this.#emitAvailableCommandsUpdate(record, turn));
+		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
 	}
 
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
