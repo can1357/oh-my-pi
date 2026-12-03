@@ -9,7 +9,7 @@ import {
 import { stripRetryAfterHint } from "../utils/retry-after";
 import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
 import { formatMessage } from "./format";
-import { isUsageLimitOutcome } from "./rate-limit";
+import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
@@ -42,6 +42,8 @@ export interface FinalizeResult {
 	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
 	 */
 	message: string;
+	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
+	modelScoped: boolean;
 }
 
 /**
@@ -99,6 +101,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		status: currentStatus,
 		stopReason: aborted ? "aborted" : "error",
 		message,
+		modelScoped: isModelScopedLimit(error),
 	};
 }
 
