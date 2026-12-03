@@ -4683,9 +4683,14 @@ function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): stri
 function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
 	const result: Record<string, unknown> = {};
 	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
+		if (Object.hasOwn(record, key)) defineSchemaProperty(result, key, fn(record[key]));
 	}
 	return result;
+}
+
+/** Own data property, so a name such as `__proto__` is a key and not the prototype setter. */
+function defineSchemaProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
@@ -4804,8 +4809,11 @@ function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<s
 		// A key the root (or an earlier combinator) already declares keeps that declaration.
 		for (const [name, declarations] of declared) {
 			if (Object.hasOwn(properties, name)) continue;
-			properties[name] =
-				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations };
+			defineSchemaProperty(
+				properties,
+				name,
+				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations },
+			);
 		}
 	}
 

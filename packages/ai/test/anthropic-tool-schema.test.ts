@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { buildAnswerSchema, type Questions } from "@oh-my-pi/pi-ai";
 import { normalizeAnthropicToolSchema } from "@oh-my-pi/pi-ai/providers/anthropic";
 
 describe("normalizeAnthropicToolSchema — SDK whitelist", () => {
@@ -262,5 +263,33 @@ describe("normalizeAnthropicToolSchema — parity with anthropic-sdk-python tran
 		expect(out.type).toBe("object");
 		const props = out.properties as Record<string, unknown>;
 		expect(props.self).toBe(out); // memoized → same reference
+	});
+});
+
+describe("normalizeAnthropicToolSchema — judgment question ids as property names", () => {
+	it("keeps a `__proto__` question id as an own required property beside a normal one", () => {
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Ok?"},"normal":{"type":"noul","instructions":"Fine?"}}',
+		) as Questions;
+		const out = normalizeAnthropicToolSchema(buildAnswerSchema(questions)) as {
+			properties: Record<string, unknown>;
+			required: string[];
+		};
+		expect(Object.keys(out.properties)).toEqual(["__proto__", "normal"]);
+		expect(out.required).toEqual(["__proto__", "normal"]);
+	});
+
+	it("leaves a normal question batch unchanged", () => {
+		const questions = JSON.parse(
+			'{"alpha":{"type":"noul","instructions":"Ok?"},"beta":{"type":"noul","instructions":"Fine?"}}',
+		) as Questions;
+		const out = normalizeAnthropicToolSchema(buildAnswerSchema(questions)) as {
+			properties: Record<string, unknown>;
+			required: string[];
+			additionalProperties: boolean;
+		};
+		expect(Object.keys(out.properties)).toEqual(["alpha", "beta"]);
+		expect(out.required).toEqual(["alpha", "beta"]);
+		expect(out.additionalProperties).toBe(false);
 	});
 });

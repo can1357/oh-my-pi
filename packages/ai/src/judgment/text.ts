@@ -342,7 +342,7 @@ export class TextJudge implements Judge {
 			try {
 				const replies =
 					ids.length === 1 ? new Map([[ids[0], completion.text]]) : splitAnswerLines(completion.text, ids);
-						// Null prototype: a question id such as `__proto__` must become an own answer, not set the prototype.
+				// Null prototype: a question id such as `__proto__` must become an own answer, not set the prototype.
 				const answers: Record<string, Answer> = Object.create(null);
 				for (const id of ids) {
 					const reply = replies.get(id);
