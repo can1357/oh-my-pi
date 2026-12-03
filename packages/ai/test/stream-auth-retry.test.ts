@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
-import { OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -331,6 +331,17 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(pool);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true, true, true]);
 		expect(eventTypes).toEqual(OK_EVENTS);
+	});
+
+	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {
+		const failure: AssistantMessage = {
+			...errorMessage("You've reached today's per-user quota limit for test-model; it resets in 16h5m.", 429),
+			...(scoped ? { errorModelScoped: true } : {}),
+		};
+		provider((_, attempt) => (attempt === 1 ? failure : "ok"));
+		const { contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true]);
+		expect(isModelScopedLimit(contexts[1]?.error)).toBe(scoped);
 	});
 
 	it("stops replay-safe usage rotation when the resolver cycles to an attempted credential", async () => {

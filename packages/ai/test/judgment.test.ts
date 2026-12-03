@@ -100,6 +100,12 @@ const luna = model("gpt-6-luna-decisions", "openai-decisions", "openai", "https:
 const clefUrl = "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run";
 const clef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl, TEXT_ONLY);
 const visionClef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl);
+const proxiedClef = model(
+	"@cf/cloudflare/clef",
+	"workers-ai-systemone",
+	"opencode-cf",
+	"https://clef-proxy.example/workers-ai/run",
+);
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
 
@@ -1168,6 +1174,19 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const judge = createNativeJudge(proxiedClef, { apiKey: "proxy-token", fetch });
+		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
+			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
+			expect(sent[0].url).toBe("https://clef-proxy.example/workers-ai/run/@cf/cloudflare/clef");
+			expect(sent[0].headers.get("authorization")).toBe("Bearer proxy-token");
+			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
+			expect(result.answers.urgent.noul).toBe(0.98);
+			expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+		});
 	});
 
 	it("describes the media data URLs Drex rejects in state, instructions and criteria, keeping other text verbatim", async () => {

@@ -43,6 +43,7 @@ import {
 	resolveAutoBackgroundWaitMs,
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
+import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -1192,11 +1193,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	get #ptyAvailable(): boolean {
 		return this.session.hasUI && $env.PI_NO_PTY !== "1";
 	}
-	// Non-pty calls run alongside each other (the executor isolates overlapping
-	// runs on the same shell session); pty takes over the terminal UI and must
-	// run alone.
-	readonly concurrency = (args: Partial<BashToolInput>): "shared" | "exclusive" =>
-		args.pty === true ? "exclusive" : "shared";
 	readonly strict = true;
 
 	constructor(private readonly session: ToolSession) {}
@@ -2001,6 +1997,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
+		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
+		// so it follows every earlier call, an earlier `ask` or pty included.
+		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the

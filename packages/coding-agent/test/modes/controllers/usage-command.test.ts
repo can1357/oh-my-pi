@@ -174,7 +174,7 @@ describe("renderUsageReports content", () => {
 			120,
 		);
 		expect(output.match(/Claude & GPT \(shared\)/g)).toHaveLength(2);
-		expect(output.match(/Gemini/g)).toHaveLength(2);
+		expect(output.match(/Gemini \(/g)).toHaveLength(2);
 	});
 
 	it("shows the current Codex plan in interactive account and reset rows without a single-account UUID", () => {

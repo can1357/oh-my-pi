@@ -327,11 +327,10 @@ export class WorkerCore {
 			this.#omittedLateRejections = 0;
 		}
 		let result: RunResult;
-		let untrack: (() => void) | undefined;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
 			// An isolated worker owns its realm's modules; inline, the realm is the host's.
-			if (touchLog && this.#options.mode === "isolated") untrack = trackRun(touchLog, () => runtime.touchLog());
+			if (touchLog && this.#options.mode === "isolated") trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
 			const value = await runtime.run(code, filename, hooks, {
@@ -352,7 +351,6 @@ export class WorkerCore {
 			await Bun.sleep(0);
 			result = foldFloatingRejections(active, result, hooks);
 		} finally {
-			untrack?.();
 			this.#runs.delete(runId);
 			this.#rememberCellFile(filename);
 			this.#transport.send(result);

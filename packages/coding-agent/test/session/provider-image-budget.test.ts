@@ -57,6 +57,13 @@ const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");
 const CURSOR_GPT_MODEL = getBundledModel("cursor", "gpt-5.5");
 const DEEPSEEK_MODEL = getBundledModel("deepseek", "deepseek-flash");
+const OPENROUTER_MUSE_MODEL = testModel(
+	"openrouter",
+	"openrouter",
+	"meta/muse-spark-1.3",
+	"https://openrouter.ai/api/v1",
+	1_048_576,
+);
 const factoryDroidModel = (baseUrl: string) =>
 	testModel("factory-droid-agent", "factory-droid", "claude-haiku-4-5-20251001", baseUrl, 200_000);
 const devinModel = (id: string, baseUrl = DEVIN_DEFAULT_BASE_URL) =>
@@ -423,6 +430,8 @@ describe("provider context image budgets", () => {
 		["Devin's 60 resized screenshots", DEVIN_GEMINI_MODEL, 60, RESIZED, 33_554_432, 5],
 		["Factory Claude's screenshots", FACTORY_CLAUDE, 10, factoryShot, FACTORY_LIMIT, 0],
 		["Factory Responses' screenshots", factoryEu, 10, factoryShot, FACTORY_LIMIT, 0],
+		// OpenRouter routes Muse Spark to Vertex, which refuses a request over 30 MB.
+		["OpenRouter Muse's 50 resized screenshots", OPENROUTER_MUSE_MODEL, 50, RESIZED, 30_000_000, 30],
 	] as const)("keeps %s under the hosted route's body limit", (_l, model, count, data, limit, minKept) => {
 		const context = ctx(shots(count, data));
 		expect(JSON.stringify(context).length).toBeGreaterThan(limit);

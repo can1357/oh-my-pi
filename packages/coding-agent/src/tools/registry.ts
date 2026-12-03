@@ -314,6 +314,8 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
+	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
+	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**
@@ -334,7 +336,12 @@ export interface ToolSession {
 		Partial<
 			Pick<
 				SessionManager,
-				"getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactsDir" | "branchNavigationRevision"
+				| "getSessionId"
+				| "getLeafId"
+				| "appendModelUsage"
+				| "getArtifactsDir"
+				| "getSessionStorageDirs"
+				| "branchNavigationRevision"
 			>
 		>;
 	/**

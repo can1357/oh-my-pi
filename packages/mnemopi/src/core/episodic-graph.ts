@@ -417,10 +417,6 @@ export class EpisodicGraph {
 			],
 		);
 	}
-	getGist(id: string): Gist | null {
-		const row = this.db.query("SELECT * FROM gists WHERE id = ?").get(id) as GistRow | null;
-		return row === null ? null : rowToGist(row);
-	}
 	storeFact(fact: Fact, memoryId: string, sessionId = "default"): void {
 		this.db.run(
 			`INSERT OR REPLACE INTO facts
@@ -442,19 +438,6 @@ export class EpisodicGraph {
 					timestamp = excluded.timestamp`,
 			[edge.source, edge.target, edge.edgeType, clampWeight(edge.weight), edge.timestamp],
 		);
-	}
-	getEdges(source: string | null = null): GraphEdge[] {
-		const rows =
-			source === null
-				? (this.db
-						.query("SELECT source, target, edge_type, weight, timestamp FROM graph_edges ORDER BY id")
-						.all() as EdgeRow[])
-				: (this.db
-						.query(
-							"SELECT source, target, edge_type, weight, timestamp FROM graph_edges WHERE source = ? OR target = ? ORDER BY id",
-						)
-						.all(source, source) as EdgeRow[]);
-		return rows.map(edgeFromRow);
 	}
 	findRelatedMemories(memoryId: string, depth = 2, edgeType = "", minWeight = 0): RelatedMemory[] {
 		const results: RelatedMemory[] = [];
@@ -529,11 +512,6 @@ export class EpisodicGraph {
 			.query("SELECT * FROM gists WHERE participants_json LIKE ? ORDER BY timestamp DESC")
 			.all(`%"${participant}"%`) as GistRow[];
 		return rows.map(rowToGist);
-	}
-	scoreMemoryLink(sourceMemoryId: string, targetMemoryId: string): number {
-		const left = this.memoryFeatures(sourceMemoryId);
-		const right = this.memoryFeatures(targetMemoryId);
-		return this.scoreFeatures(left, right);
 	}
 	ingestMemory(content: string, memoryId: string, options: IngestOptions = {}): IngestResult {
 		const sessionId = options.sessionId ?? "default";
@@ -758,24 +736,6 @@ export class EpisodicGraph {
 			.all(targetMemoryId) as FactRow[];
 		const left = lowerSet(leftRows.flatMap(row => [row.subject, row.object]));
 		const right = lowerSet(rightRows.flatMap(row => [row.subject, row.object]));
-		return Math.round(overlapScore(left, right) * 1000) / 1000;
-	}
-
-	private memoryFeatures(memoryId: string): Set<string> {
-		const gistRows = this.db.query("SELECT * FROM gists WHERE memory_id = ?").all(memoryId) as GistRow[];
-		const factRows = this.db.query("SELECT * FROM facts WHERE source_msg_id = ?").all(memoryId) as FactRow[];
-		const features: (string | null)[] = [];
-		for (const row of gistRows) {
-			const gist = rowToGist(row);
-			features.push(...gist.participants, gist.location, gist.emotion, gist.timeScope);
-		}
-		for (const row of factRows) {
-			features.push(row.subject, row.predicate, row.object);
-		}
-		return lowerSet(features);
-	}
-
-	private scoreFeatures(left: Set<string>, right: Set<string>): number {
 		return Math.round(overlapScore(left, right) * 1000) / 1000;
 	}
 }

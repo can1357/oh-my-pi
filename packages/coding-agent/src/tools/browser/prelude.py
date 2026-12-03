@@ -281,6 +281,9 @@ def _make_browser():
         async def setDialogs(self, *args, **kwargs):
             return await self._method("setDialogs", args, kwargs)
 
+        async def pageDialogs(self, *args, **kwargs):
+            return await self._method("pageDialogs", args, kwargs)
+
         async def observe(self, *args, **kwargs):
             return await self._method("observe", args, kwargs)
 
@@ -373,6 +376,9 @@ def _make_browser():
 
         async def select(self, *args, **kwargs):
             return await self._method("select", args, kwargs)
+
+        async def form(self, *args, **kwargs):
+            return await self._method("form", args, kwargs)
 
         async def uploadFile(self, *args, **kwargs):
             return await self._method("uploadFile", args, kwargs)
@@ -478,6 +484,9 @@ def _make_browser():
 
         async def downloads(self, *args, **kwargs):
             return await self._method("downloads", args, kwargs)
+
+        async def fetchFile(self, *args, **kwargs):
+            return await self._method("fetchFile", args, kwargs)
 
         async def console(self, *args, **kwargs):
             return await self._method("console", args, kwargs)
@@ -690,6 +699,31 @@ def _make_browser():
         async def targets(self, *, app=None, timeout=None):
             """List the user's own pages `target` can adopt (Tern browser blocks or relay Chrome tabs)."""
             details = await _invoke("targets", {"app": app, "timeout": timeout}, quiet=True)
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
+        async def chromeDialogs(self):
+            """List the browser's native popups over omp's tabs (macOS): id, tab, kind, title, text, buttons, size."""
+            details = await _invoke("chromeDialogs", {}, quiet=True)
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
+        async def answerChromeDialog(self, dialog, button):
+            """Press `button` (case-insensitive; "Escape" dismisses) in popup `dialog`, an id chromeDialogs() listed."""
+            if not isinstance(dialog, (str, int)) or isinstance(dialog, bool) or str(dialog) == "":
+                raise TypeError("browser.answerChromeDialog() expects the popup id browser.chromeDialogs() listed")
+            if not isinstance(button, str) or not button.strip():
+                raise TypeError('browser.answerChromeDialog() expects a button name, such as "Allow" or "Escape"')
+            details = await _invoke(
+                "answerChromeDialog", {"dialog": str(dialog), "button": button}, quiet=True
+            )
+            return details.get("value")
+
+        async def allowDownloads(self, origin):
+            """Let `origin` start several downloads in the user's Chrome without its prompt (relay only)."""
+            if not isinstance(origin, str) or not origin:
+                raise TypeError('browser.allowDownloads() expects a site, such as "https://bank.example"')
+            details = await _invoke("allowDownloads", {"origin": origin})
             value = details.get("value")
             return value if isinstance(value, list) else []
 

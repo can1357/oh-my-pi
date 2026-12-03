@@ -108,11 +108,8 @@ describe("setup wizard scene selection", () => {
 	});
 
 	it("drops the glyph scene once the terminal renders omp's bundled icons in-band", async () => {
-		const identity = terminalSession.terminalIdentity();
-		vi.spyOn(terminalSession, "terminalIdentity").mockReturnValue({
-			...identity,
-			glyphs: true,
-		});
+		const capabilities = terminalSession.terminalCapabilities();
+		vi.spyOn(terminalSession, "terminalCapabilities").mockReturnValue({ ...capabilities, glyphs: true });
 		const scenes = await mounted(0, { isTTY: true });
 		expect(scenes.map(scene => scene.id)).toEqual(
 			ALL_SCENES.map(scene => scene.id).filter(id => id !== "glyph-mode"),

@@ -27,14 +27,6 @@ export type CollabSessionState = SessionState & {
 	contextUsage?: ContextUsage;
 };
 
-/** Collab session indicator + (guest-only) host-state override for segments. */
-export interface CollabStatus {
-	role: "host" | "guest";
-	participantCount: number;
-	/** Guest only: host footer snapshot that overrides locally computed values. */
-	stateOverride?: CollabSessionState | null;
-}
-
 export interface StatusLineSegmentOptions {
 	pi?: { showProfile?: boolean };
 	model?: {

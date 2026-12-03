@@ -10,6 +10,8 @@ import {
 	createModelMentionSource,
 	getModelMentionSuggestions,
 } from "@oh-my-pi/pi-coding-agent/autocomplete/model-mention";
+import { parseMentionQuery } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/parse";
+import { ModelsMentionSource } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/sources/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -177,6 +179,48 @@ describe("createModelMentionSource", () => {
 		expect(selectors()).toEqual(["a/example-2", "b/example-2"]);
 		available.push(makeModel("c/example-3"));
 		expect(selectors()).toContain("c/example-3");
+	});
+
+	test("completes speeds after an effort and efforts after a speed, keeping the typed modifier", () => {
+		const gpt = makeModel("openai/gpt-x", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] },
+		});
+		const candidates = mentionSource(Settings.isolated(), () => [gpt, makeModel("ollama/local")]);
+		const values = (text: string) => {
+			const completion = getModelMentionSuggestions(text, candidates);
+			return completion.kind === "matched" ? completion.suggestions.items.map(item => item.value) : [];
+		};
+		expect(values("^openai/gpt-x:high:")).toEqual([
+			"openai/gpt-x:high:fast",
+			"openai/gpt-x:high:ultrafast",
+			"openai/gpt-x:high:slow",
+			"openai/gpt-x:high:std",
+		]);
+		expect(values("^openai/gpt-x:fast:")).toEqual(["openai/gpt-x:low:fast", "openai/gpt-x:high:fast"]);
+		expect(values("^openai/gpt-x:s")).toEqual(["openai/gpt-x:slow", "openai/gpt-x:std"]);
+		// A model with no service-tier knob offers no speeds.
+		expect(values("^ollama/local:f")).toEqual(["ollama/local"]);
+	});
+
+	test("the palette's model source completes efforts and speeds after either one", () => {
+		const gpt = makeModel("openai/gpt-x", {
+			reasoning: true,
+			thinking: { mode: "budget", efforts: [Effort.Low, Effort.High] },
+		});
+		const models = new ModelsMentionSource({
+			source: createModelBrowserSource(Settings.isolated()),
+			registry: {
+				getError: () => undefined,
+				getAvailable: () => [gpt],
+				getAll: () => [gpt],
+				retryUnavailableDiscovery: () => undefined,
+			},
+			scopedModels: () => [],
+		});
+		const values = (text: string) => models.querySync(parseMentionQuery(text)!).items.map(item => item.value);
+		expect(values("^gpt-x:high:u")).toEqual(["openai/gpt-x:high:ultrafast"]);
+		expect(values("^gpt-x:fast:h")).toEqual(["openai/gpt-x:high:fast"]);
 	});
 
 	test("hides an effort row whose selector names an available model outside the picker scope", () => {
