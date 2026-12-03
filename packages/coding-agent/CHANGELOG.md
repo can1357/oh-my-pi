@@ -10,7 +10,6 @@
 
 ### Added
 
-- `completion(model="@<role>")` runs a configured model role: the first available model it lists answers; `retry.fallbackChains` entries are tried on failure ([#21263](https://github.com/can1357/oh-my-pi/issues/21263), [#21497](https://github.com/can1357/oh-my-pi/pull/21497) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Bash and eval now report small text edits in sibling worktrees, ovnfs checkouts, and plain folders, not just the starting repository. Commit drafts stay repo-scoped; ignored files, known credentials, private omp state, binary files and files over 4 MiB are not recorded.
 - `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
 - `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
@@ -34,6 +33,7 @@
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
 - `ovnfs apply`, `ovnfs land`, and `ovnfs pull` run from bash or eval now show net text edits in the transcript and record them for selective commits. A cached edit is omitted if it no longer matches the file when changes are collected; binary files are skipped. Requires an ovnfs daemon that supports `touch.splice`.
 - RPC `switch_session` takes a `sessionId` instead of a `sessionPath`, resolved as `--resume <id>` resolves it
+- `completion(model="@<role>")` runs a configured model role: the first available model it lists answers; `retry.fallbackChains` entries are tried on failure ([#21263](https://github.com/can1357/oh-my-pi/issues/21263), [#21497](https://github.com/can1357/oh-my-pi/pull/21497) by [@JamieJ5926](https://github.com/JamieJ5926))
 - RPC `open_session` takes a `sessionId`: it opens the session carrying that id, or starts one under it when none exists
 - `--session-id <uuid>` opens the session with that ID, or starts one under it when none exists, so a launcher can key sessions by its own IDs instead of tracking the ones omp mints; `--fork`/`--no-session` start their session under it, and RPC `new_session` takes a `sessionId` for a new session
 - `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
