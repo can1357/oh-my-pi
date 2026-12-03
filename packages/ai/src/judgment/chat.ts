@@ -3,6 +3,7 @@
  * LLM serve {@link TextJudge} when no native judgment provider is configured.
  */
 import { type } from "@oh-my-pi/omptype";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import * as AIError from "../error";
 import { retryTransientCompletion } from "../oneshot-retry";
 import { sendsImageInputOnWire } from "../providers/vision-guard";
@@ -34,14 +35,20 @@ const SUBMIT_JUDGMENT: Tool = {
 	strict: true,
 };
 
+/** Name of the answers' schema tool, sent on the first attempt of models whose catalog allows it. */
+const ANSWER_SCHEMA_TOOL_NAME = "submit_judgment_answers";
+
+/** A 400 whose message names the tool, schema or strict mode is the provider refusing the schema. */
+const SCHEMA_REJECTION = /tool|schema|strict/i;
+
 /** Forced tool choice and strict tool input: the model is asked for the answers' schema on the first attempt. */
 function sendsAnswerSchema(model: Model<Api>): boolean {
-	return model.compat?.supportsForcedToolChoice === true && model.compat?.disableStrictTools !== true;
+	return resolveCatalogPolicy(model).judgmentAnswerSchema === true && model.compat?.disableStrictTools !== true;
 }
 
 function answerTool(schema: AnswerSchema): Tool {
 	return {
-		name: SUBMIT_JUDGMENT.name,
+		name: ANSWER_SCHEMA_TOOL_NAME,
 		description: "Submit the answer to each question, keyed by question id.",
 		parameters: schema,
 		strict: true,
@@ -68,6 +75,8 @@ export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessi
 /** Chat completions with reasoning disabled, temperature 0, and transient-failure retry. */
 export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptions): TextBackend {
 	const supportsImages = sendsImageInputOnWire(model);
+	// Per backend instance: once the provider refuses the schema, later judgments on this backend stay on the keyword path.
+	let schemaRejected = false;
 	return {
 		api: model.api,
 		provider: model.provider,
@@ -107,24 +116,40 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 								maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
 								temperature: 0,
 								disableReasoning: true,
-								toolChoice:
-									answerSchema || prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
+								toolChoice: answerSchema
+									? { type: "function", name: ANSWER_SCHEMA_TOOL_NAME }
+									: prompt.retry
+										? { type: "function", name: SUBMIT_JUDGMENT.name }
+										: undefined,
 								signal: judge.signal,
 								onAttempt: options.onAttempt,
 							},
 						),
 					{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl },
 				);
-			const schema = prompt.answerSchema && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
+			const schema =
+				prompt.answerSchema && !schemaRejected && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
 			let answerSchema = schema;
 			let response: AssistantMessage | undefined;
 			try {
 				response = await attempt(answerSchema);
 			} catch (error) {
-				if (!schema || AIError.status(error) !== 400) throw error;
+				if (
+					!schema ||
+					AIError.status(error) !== 400 ||
+					!SCHEMA_REJECTION.test(error instanceof Error ? error.message : "")
+				)
+					throw error;
 			}
-			// The provider refused the schema (HTTP 400, thrown or resolved): answer on the keyword path instead of failing.
-			if (!response || (schema && response.stopReason === "error" && response.errorStatus === 400)) {
+			// The provider refused the schema (HTTP 400, thrown or resolved): answer on the keyword path, and never send it again.
+			if (
+				!response ||
+				(schema &&
+					response.stopReason === "error" &&
+					response.errorStatus === 400 &&
+					SCHEMA_REJECTION.test(response.errorMessage ?? ""))
+			) {
+				schemaRejected = true;
 				answerSchema = undefined;
 				response = await attempt(undefined);
 			}
@@ -139,7 +164,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 				});
 			}
 			const answerCall = answerSchema
-				? response.content.find(block => block.type === "toolCall" && block.name === SUBMIT_JUDGMENT.name)
+				? response.content.find(block => block.type === "toolCall" && block.name === ANSWER_SCHEMA_TOOL_NAME)
 				: undefined;
 			let text = "";
 			if (answerSchema && answerCall?.type === "toolCall") {

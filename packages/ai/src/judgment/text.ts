@@ -335,7 +335,6 @@ export class TextJudge implements Judge {
 							}),
 							user: rendered.user,
 							...(rendered.images ? { images: rendered.images } : {}),
-							answerSchema: rendered.answerSchema,
 							retry: true,
 						};
 			const completion = await this.#backend.complete(textPrompt, options);
