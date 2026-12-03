@@ -169,6 +169,20 @@ describe("omp browser-relay install", () => {
 		expect(install.mock.calls[0]?.[0]).toMatchObject({ profile: "Default" });
 	});
 
+	it("leaves Chrome alone when the named --profile already loads the extension", async () => {
+		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
+		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
+		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
+		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
+			{ browser: "Google Chrome", profile: "Default", loaded: true, enabled: true, developerMode: true },
+		]);
+		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
+
+		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension"), profile: "Default" });
+
+		expect(install).not.toHaveBeenCalled();
+	});
+
 	it("leaves Chrome alone when a profile already loads the extension and no --profile is given", async () => {
 		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
 		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
