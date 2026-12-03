@@ -1050,6 +1050,43 @@ describe("GeminiHeaderRunDetector", () => {
 	});
 });
 
+describe("Gemini planning-header runaway (stream guard)", () => {
+	beforeEach(() => registerMockApi());
+	afterEach(() => clearCustomApis());
+	const runaway = distinctPlanningRunaway(GEMINI_HEADER_RUNAWAY_THRESHOLD + 2);
+
+	test("cuts the planning and continues with all of it and a tool-call reminder", async () => {
+		const mockModel = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
+		mockModel.push({ content: [{ type: "thinking", thinking: runaway }, "Answer."] });
+		mockModel.push({ content: ["Done."] });
+
+		const result = await streamSimple(mockModel.model, context()).result();
+
+		expect(result.content).toEqual([
+			{ type: "thinking", thinking: runaway.trimEnd() },
+			{ type: "text", text: "Done." },
+		]);
+		const notice = mockModel.calls[1].context.messages.at(-1);
+		expect(notice).toMatchObject({
+			role: "user",
+			content: expect.stringContaining(`after ${GEMINI_HEADER_RUNAWAY_THRESHOLD} consecutive planning headers`),
+		});
+	});
+
+	test.each([
+		["the reminder is off", { provider: "openrouter", id: "google/gemini-3.5-flash" }, false],
+		["the model is not Gemini", { provider: "deepseek", id: "deepseek-reasoner" }, undefined],
+	] as const)("lets the planning finish when %s", async (_name, spec, toolCallReminder) => {
+		const mockModel = createMockModel(spec);
+		mockModel.push({ content: [{ type: "thinking", thinking: runaway }, "Answer."] });
+
+		const result = await streamSimple(mockModel.model, context(), { loopGuard: { toolCallReminder } }).result();
+
+		expect(mockModel.calls).toHaveLength(1);
+		expect(result.content.at(-1)).toEqual({ type: "text", text: "Answer." });
+	});
+});
+
 describe("provider-reported repetition stops", () => {
 	afterEach(() => clearCustomApis());
 

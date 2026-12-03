@@ -19,6 +19,7 @@
 - Cursor now schedules tool calls like local execution: reads can run alongside other reads, shell calls can run alongside other shell calls, reads wait for earlier shell calls, and file writes run exclusively in call order.
 - A detected thinking loop no longer fails the request: the reasoning is cut where the repetition began and the turn continues from it in a follow-up request with the same options, so the prompt cache still applies. The request fails only if the follow-up loops too.
 - A repetition stop reported by the provider is continued the same way, as a fresh follow-up with the same notice.
+- Gemini reasoning that writes 64 consecutive planning headers without a tool call is cut and continued with a reminder to call a tool, keeping the reasoning. Turn this off with `loopGuard.toolCallReminder: false`.
 
 ### Fixed
 

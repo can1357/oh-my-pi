@@ -3177,13 +3177,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: this.agent,
 			settings: this.settings,
 			sessionManager: this.sessionManager,
-			model: () => this.model,
 			isDisposed: () => this.#isDisposed,
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
-			discardAssistantTurn: message => this.#recovery.discardAssistantTurn(message),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
@@ -3237,9 +3235,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				registry.awaits.onChange(() => this.#notifyWakeState()),
 			);
 		}
-		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
-			this.#loopGuards.onAssistantEvent(message, assistantMessageEvent);
-		});
 		// Tool-result hook owns synchronous post-tool actions that must affect the current loop.
 		this.agent.afterToolCall = ctx => this.#afterToolCall(ctx);
 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep

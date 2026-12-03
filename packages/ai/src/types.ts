@@ -628,6 +628,12 @@ export interface StreamOptions {
 		checkAssistantContent?: boolean;
 		/** Keep exact-cycle protection but skip semantic repetition heuristics. */
 		exactOnly?: boolean;
+		/**
+		 * Cut Gemini reasoning that narrates `GEMINI_HEADER_RUNAWAY_THRESHOLD`
+		 * titled thoughts without a tool call, and continue with a reminder to
+		 * act. Unset: on.
+		 */
+		toolCallReminder?: boolean;
 	};
 	/**
 	 * Advisory token budget for a full agentic loop. Anthropic encodes this as
