@@ -3386,6 +3386,8 @@ pub struct PromoteQueuedMessageResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestoredQueuedMessage {
 	pub text: String,
+	#[serde(rename = "richText", default, skip_serializing_if = "Option::is_none")]
+	pub rich_text: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }

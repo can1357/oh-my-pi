@@ -63,7 +63,6 @@ export interface SessionHandoffHost {
 	getPromptCacheKeyForModel(model: Model): string | undefined;
 	baseSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
-	deobfuscateFromProvider(text: string): string;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
@@ -152,7 +151,7 @@ export class SessionHandoff {
 				model.provider,
 			);
 			throwIfHandoffAborted(cancelSignal);
-			const rawHandoffText = await generateHandoffFromContext(
+			const handoffText = await generateHandoffFromContext(
 				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
 				model,
 				{
@@ -173,7 +172,6 @@ export class SessionHandoff {
 					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
-			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
 
 			throwIfHandoffAborted(cancelSignal);
 			// An aborted stream returns its partial text; never validate or commit it.

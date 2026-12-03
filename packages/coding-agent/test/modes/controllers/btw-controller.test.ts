@@ -216,12 +216,15 @@ describe("BtwController", () => {
 		expect(first.closed).toBe(true);
 		expect(ctx.shell.focused()).toBe(before);
 
-		// A prompt that took the keys while the sheet was open keeps them.
+		// A prompt that asks for the keys while the full-screen sheet hides it waits for the sheet
+		// to close, then keeps them (#21573: keys went to the hidden prompt, stranding the sheet).
 		await controller.start("");
 		const second = historySheet(ctx.shell);
 		const during = mountAsk();
 		ctx.shell.focus(during);
+		expect(ctx.shell.focused()).toBe(second.overlay);
 		second.press("escape");
+		expect(second.closed).toBe(true);
 		expect(ctx.shell.focused()).toBe(during);
 	});
 
