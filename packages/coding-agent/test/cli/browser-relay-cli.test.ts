@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
+import * as installs from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
 import { installRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
+import * as chromeInstall from "@oh-my-pi/pi-coding-agent/tools/browser/relay/chrome/install";
+import * as chromiumProfiles from "@oh-my-pi/pi-coding-agent/tools/browser/relay/chromium-profiles";
+import * as nativeHostManifest from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host-manifest";
+import { runBrowserRelayCommand } from "@oh-my-pi/pi-coding-agent/cli/browser-relay-cli";
 import { serveRelayLink } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-relay";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { relayExtensionNotice } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
@@ -146,6 +151,36 @@ describe("omp browser-relay install", () => {
 		const manifest = await Bun.file(dir.join("extension/manifest.json")).json();
 		expect(manifest.version_name).toBe(VERSION);
 		expect(manifest.manifest_version).toBe(3);
+	});
+
+	it("installs into the profile named by --profile even when another profile already loads the extension", async () => {
+		// macOS report: Profile 1 ("Chris") loads the extension and the user asks for Default.
+		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
+		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
+		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
+		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
+			{ browser: "Google Chrome", profile: "Chris", loaded: true, enabled: true, developerMode: true },
+		]);
+		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
+
+		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension"), profile: "Default" });
+
+		expect(install).toHaveBeenCalledTimes(1);
+		expect(install.mock.calls[0]?.[0]).toMatchObject({ profile: "Default" });
+	});
+
+	it("leaves Chrome alone when a profile already loads the extension and no --profile is given", async () => {
+		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
+		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
+		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
+		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
+			{ browser: "Google Chrome", profile: "Chris", loaded: true, enabled: true, developerMode: true },
+		]);
+		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
+
+		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension") });
+
+		expect(install).not.toHaveBeenCalled();
 	});
 
 	it("reports the omp that installed the running script when Chrome restarts onto a newer manifest", async () => {
