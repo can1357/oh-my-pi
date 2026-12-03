@@ -28,7 +28,7 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
@@ -129,8 +129,7 @@ function crossInstanceEnabled(context?: ResolveContext): boolean {
 	const settings = session?.settings ?? context?.settings;
 	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
 	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
-	const subagent = session !== undefined && ((session.taskDepth ?? 0) > 0 || session.tanFork === true);
-	return !subagent || cfgTaskPeerMessaging.get(settings);
+	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
 }
 
 function decodeSegment(segment: string): string {
@@ -422,7 +421,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const { model, effort } = await target.applyAgentModelChange(change);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
-		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0, session.tanFork)) {
+		if (!isSessionIrcEnabled(session)) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {

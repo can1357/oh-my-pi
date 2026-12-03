@@ -40,7 +40,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
@@ -623,9 +623,7 @@ export async function resolveEffectiveSubagentPolicy(
 		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
 		enableIrc:
 			!planMode &&
-			(request.enableIrc ??
-				(request.session.enableIrc !== false &&
-					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0, request.session.tanFork))),
+			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
 }

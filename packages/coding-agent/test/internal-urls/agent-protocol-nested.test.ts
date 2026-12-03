@@ -166,15 +166,18 @@ it("agent:// marks a published output as the previous run while the agent stream
 
 it("does not list peer instances to a subagent with peer messaging off (#20963)", async () => {
 	const handler = new AgentProtocolHandler();
-	const peers = (peerMessaging: boolean) => {
+	const peers = (peerMessaging: boolean, identity: { taskDepth: number; advisor?: boolean } = { taskDepth: 1 }) => {
 		const settings = Settings.isolated({ "task.crossInstance": true, "task.peerMessaging": peerMessaging });
-		return handler.resolve(new URL("agent://peers") as never, { session: { settings, taskDepth: 1 } } as never).then(
+		return handler.resolve(new URL("agent://peers") as never, { session: { settings, ...identity } } as never).then(
 			resource => resource.content,
 			(error: Error) => error.message,
 		);
 	};
 	expect(await peers(true)).toContain("No other omp instances");
 	expect(await peers(false)).not.toContain("No other omp instances");
+	// An advisor shares the primary's depth 0 but is a subagent all the same.
+	expect(await peers(false, { taskDepth: 0, advisor: true })).not.toContain("No other omp instances");
+	expect(await peers(false, { taskDepth: 0 })).toContain("No other omp instances");
 });
 
 it("leaves out the messaging guidance when the session cannot message other agents (#20963)", () => {

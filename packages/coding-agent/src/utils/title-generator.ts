@@ -1070,7 +1070,8 @@ export function setTerminalTitleStateEnabled(enabled: boolean): void {
  * verbatim.
  */
 export function setTerminalTitlePrefix(prefix: string): void {
-	const next = prefix.trim();
+	// Control characters (BEL, ESC) could end the OSC title early and inject sequences on the raw fallback path.
+	const next = sanitizeTerminalTitlePart(prefix) ?? "";
 	if (next === terminalTitleRuntime.prefix) return;
 	terminalTitleRuntime.prefix = next;
 	emitTerminalTitle();
