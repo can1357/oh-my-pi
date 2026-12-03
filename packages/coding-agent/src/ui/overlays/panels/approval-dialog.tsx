@@ -25,9 +25,10 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
+import { firstCompoundPromptIndex } from "../../../tools/approval";
 import "../../styles/panels/approval-dialog";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import {
@@ -188,7 +189,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
-	const painted = { cap: DETAIL_ROWS, total: 0 };
+	const offset = signal(0);
 	const detailRows = (): number => {
 		if (!expanded()) return DETAIL_ROWS;
 		const rows = options.terminalSize?.().rows;
@@ -197,37 +198,15 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		return Math.max(1, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), budget));
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
-	const initialCompoundOffset = (): number => {
-		if (!expanded()) return 0;
-		const lines = details();
-		if (lines[0] !== "Command:") return 0;
-		const firstPromptIndex = lines.findIndex(line => line.trimStart().startsWith("? "));
-		const maxRows = detailRows();
-		return firstPromptIndex >= maxRows ? Math.max(0, firstPromptIndex - 2) : 0;
-	};
-	const offset = signal(initialCompoundOffset());
-	const totalDetailLines = (): number => {
-		if (options.terminalSize && painted.total > 0) return painted.total;
-		const lines = details();
-		const size = options.terminalSize?.();
-		if (!expanded() || !size || size.columns < 8) return lines.length;
-		const inner = size.columns - 4;
-		const wrapped = lines.reduce((sum, line) => sum + wrap(line, inner).length, 0);
-		if (wrapped <= detailRows()) return wrapped;
-		return lines.reduce((sum, line) => sum + wrap(line, Math.max(1, inner - 1)).length, 0);
-	};
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
-		const cap = options.terminalSize ? painted.cap : detailRows();
-		const page = Math.max(1, cap - 1);
-		const maxOffset = Math.max(0, totalDetailLines() - cap);
-		const clamped = Math.max(0, Math.min(untrack(offset), maxOffset));
-		offset.set(Math.max(0, Math.min(clamped + (by === "page-down" ? page : -page), maxOffset)));
+		const page = Math.max(1, detailRows() - 1);
+		offset.set(Math.max(0, untrack(offset) + (by === "page-down" ? page : -page)));
 	};
 	const toggle = () => {
 		if (!full) return;
 		expanded.set(!untrack(expanded));
-		offset.set(initialCompoundOffset());
+		offset.set(0);
 	};
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
@@ -265,7 +244,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					expanded: expanded(),
 					offset: offset(),
 					...(rows !== DETAIL_ROWS ? { detailRows: rows } : {}),
-					...(options.terminalSize ? { layout: painted } : {}),
+					...(expanded() && firstCompoundPromptIndex(details()) >= 0
+						? { focusLine: firstCompoundPromptIndex(details()) }
+						: {}),
 				};
 			}}
 			onKey={key => {
