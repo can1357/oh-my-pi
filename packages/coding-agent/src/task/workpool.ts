@@ -94,6 +94,8 @@ export interface WorkPoolCreateOptions {
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
+	/** Per-pool override of `eval.workpool.freshAgents`; omitted reads the setting at creation. */
+	freshAgents?: boolean;
 }
 
 interface TurnOutcome {
@@ -139,7 +141,7 @@ export class WorkPool {
 		this.#model = options.model;
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
-		this.freshAgents = cfgEvalWorkpoolFreshAgents.get(session.settings);
+		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
 		if (!session.asyncJobManager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}

@@ -376,6 +376,18 @@ mod tests {
 	}
 
 	#[test]
+	fn wide_transparent_first_band_uses_bounded_repeats() {
+		let red = Rgba([255, 0, 0, 255]);
+		for (width, expected) in [(65_535, "!65535?$"), (131_071, "!65535?!65535?!1?$")] {
+			let source = RgbaImage::from_fn(width, 12, |_, y| if y < 6 { Rgba([0; 4]) } else { red });
+			let encoded = codec::encode(source.as_raw(), width as usize, 12);
+			let (first_band, _) = encoded.split_once('-').unwrap();
+			let header = format!("\x1bP9;1;0q\"1;1;{width};12#0;2;100;0;0");
+			assert_eq!(first_band.strip_prefix(&header), Some(expected));
+		}
+	}
+
+	#[test]
 	fn quantizes_more_than_256_colors_and_preserves_transparent_holes() {
 		let source = RgbaImage::from_fn(64, 12, |x, y| {
 			Rgba([

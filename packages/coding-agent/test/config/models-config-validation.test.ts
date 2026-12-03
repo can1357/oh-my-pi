@@ -215,3 +215,39 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		}
 	});
 });
+
+describe("models.yml values older files may carry", () => {
+	test("an unknown endpoint type or reasoningDisableMode maps to the closest value, or is ignored when none is close", () => {
+		const file = path.join(TempDir.createSync("@models-config-lenient-").path(), "models.yml");
+		fs.writeFileSync(
+			file,
+			JSON.stringify({
+				providers: {
+					p: {
+						baseUrl,
+						apiKey: "K",
+						api: "openai-completions",
+						type: "aphrodite",
+						compat: { reasoningDisableMode: "none", whenThinking: { reasoningDisableMode: "none-effort" } },
+						models: [{ id: "m", compat: { reasoningDisableMode: "off" } }],
+					},
+					q: { baseUrl, apiKey: "K", api: "openai-completions", type: "tgi", models: [{ id: "m" }] },
+				},
+			}),
+		);
+		const result = ModelsConfigFile.relocate(file).tryLoad();
+		if (result.status !== "ok") throw new Error(`expected the file to load: ${JSON.stringify(result)}`);
+		const p = result.value?.providers?.p;
+		expect(p?.type).toBe("vllm");
+		expect(p?.compat?.reasoningDisableMode).toBe("none-effort");
+		expect(p?.compat?.whenThinking?.reasoningDisableMode).toBe("none-effort");
+		expect(p?.models?.[0]?.compat?.reasoningDisableMode).toBeUndefined();
+		expect(result.value?.providers?.q?.type).toBeUndefined();
+		expect(result.warnings).toEqual([
+			expect.stringContaining('type "aphrodite" is not a known value — using "vllm"'),
+			expect.stringContaining('reasoningDisableMode "none" is not a known value — using "none-effort"'),
+			expect.stringContaining('reasoningDisableMode "off" is not supported'),
+			expect.stringContaining('type "tgi" is not supported'),
+		]);
+	});
+});
