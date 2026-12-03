@@ -19,6 +19,7 @@
 - Added `lsp.projectConfig`, `lsp.localBinaries` and `lsp.workspaceDiagnostics` (user config only) to stop a project from supplying LSP config, server binaries, or workspace diagnostic commands ([#18204](https://github.com/can1357/oh-my-pi/issues/18204))
 - Added `task.maxEffortByModel` to cap subagent thinking effort per model, including retry fallbacks ([#16728](https://github.com/can1357/oh-my-pi/issues/16728))
 - The AutoQA consent prompt now shows the report it would send before you allow sharing ([#17217](https://github.com/can1357/oh-my-pi/issues/17217))
+- Eval cells can call activatable MCP tools and discoverable tool commands without activating or mounting them first, while preserving tool restrictions and approvals ([#19917](https://github.com/can1357/oh-my-pi/pull/19917) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -85,7 +86,6 @@
 - `/resume` shows the provider and model of each session's last reply when available and lets you search by either ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev)).
 - Native frontends distinguish queued steering messages from messages waiting for the turn to yield with send and clock icons ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix)).
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
-- Eval cells can call activatable MCP tools and discoverable tool commands without activating or mounting them first, while preserving tool restrictions and approvals ([#19917](https://github.com/can1357/oh-my-pi/pull/19917) by [@Xytronix](https://github.com/Xytronix))
 - ACP `tool_call` updates carry the call's intent label as `_meta.intent` (live and on session load), so clients can show it beside command and eval titles that otherwise hide it ([#21517](https://github.com/can1357/oh-my-pi/pull/21517) by [@aiguy110](https://github.com/aiguy110)).
 - `prewalk.escalateTimeoutMs` (default 1000) sets how long `prewalk.auto: escalate` waits for the judge, so a judge slower than a second can still move tasks to the planning model ([#21432](https://github.com/can1357/oh-my-pi/pull/21432) by [@akhosravian](https://github.com/akhosravian))
 
