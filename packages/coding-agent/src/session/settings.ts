@@ -387,7 +387,7 @@ export const cfgModelLoopGuardToolCallReminder = register({
 		group: "Thinking",
 		label: "Loop Guard Tool-Call Reminder",
 		description:
-			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, interrupt it and inject a reminder to issue a tool call (requires Loop Guard)",
+			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, cut the reasoning and continue with a reminder to issue a tool call (requires Loop Guard)",
 	},
 });
 

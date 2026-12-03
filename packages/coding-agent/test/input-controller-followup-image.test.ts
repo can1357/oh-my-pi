@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext, gate, pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, draftParts, gate, pngImage } from "./helpers/tcodingagen16";
 
 const image = pngImage("aW1hZ2U=");
 
@@ -18,7 +18,7 @@ function followUp(isStreaming: boolean, text: string, images: ImageContent[] = [
 	});
 	t.editor.pendingImages.push(...images);
 	t.editor.pendingImageLinks.push(...(links ?? images.map(() => undefined)));
-	t.editor.setText(text);
+	t.editor.setRichText(draftParts(t.editor, text));
 	const controller = new InputController(t.ctx);
 	return { ...t, handleGoalModeCommand, run: () => controller.handleFollowUp() };
 }
@@ -29,18 +29,18 @@ afterEach(() => {
 
 describe("InputController.handleFollowUp image forwarding", () => {
 	it.each([
-		[true, "[Image #1] look at this", [image], "followUp"],
-		[true, "[Image #1]", [image], "followUp"],
-		[false, "[Image #1] describe it", [image], undefined],
-		[true, "just text", [], "followUp"],
+		[true, "[Image #1] look at this", '<IMG id="1"/> look at this', [image], "followUp"],
+		[true, "[Image #1]", '<IMG id="1"/>', [image], "followUp"],
+		[false, "[Image #1] describe it", '<IMG id="1"/> describe it', [image], undefined],
+		[true, "just text", "just text", [], "followUp"],
 	] as const)(
 		"forwards pending images (streaming=%p, %p) and clears them",
-		async (streaming, text, images, behavior) => {
+		async (streaming, text, expected, images, behavior) => {
 			const t = followUp(streaming, text, [...images]);
 			await t.run();
 			expect(t.session.prompt).toHaveBeenCalledTimes(1);
 			const [sent, options] = t.session.prompt.mock.calls[0]!;
-			expect(sent).toBe(text);
+			expect(sent).toBe(expected);
 			expect(options?.images).toEqual(images.length ? [...images] : undefined);
 			expect(options?.streamingBehavior).toBe(behavior);
 			// Consumed so the next message does not resend it.
@@ -50,11 +50,11 @@ describe("InputController.handleFollowUp image forwarding", () => {
 	);
 
 	it.each([
-		[true, "[Image #1] look at this", ["local://draft.png"]],
-		[false, "[Image #1]", [undefined]],
+		[true, "[Image #1] look at this", '<IMG id="1" path="local://draft.png"/> look at this', ["local://draft.png"]],
+		[false, "[Image #1]", '<IMG id="1"/>', [undefined]],
 	] as const)(
 		"restores text and pending images when dispatch rejects (streaming=%p)",
-		async (streaming, text, links) => {
+		async (streaming, text, expected, links) => {
 			const t = followUp(
 				streaming,
 				text,
@@ -64,7 +64,7 @@ describe("InputController.handleFollowUp image forwarding", () => {
 			t.session.prompt.mockRejectedValueOnce(new Error("queue rejected"));
 			await t.run();
 			expect(t.ctx.showError).toHaveBeenCalledWith("queue rejected");
-			expect(t.editor.expandedText()).toBe(text);
+			expect(t.editor.expandedText()).toBe(expected);
 			expect(t.editor.pendingImages).toEqual([image]);
 			expect(t.editor.pendingImageLinks).toEqual([...links]);
 		},
@@ -73,10 +73,14 @@ describe("InputController.handleFollowUp image forwarding", () => {
 	it("forwards follow-up mode attachments before the command clears the draft", async () => {
 		const t = followUp(false, "/goal set Ship the release [Image #1]", [image], ["local://draft.png"]);
 		await t.run();
-		expect(t.handleGoalModeCommand).toHaveBeenCalledWith("set Ship the release [Image #1]", {
-			images: [image],
-			imageLinks: ["local://draft.png"],
-		});
+		expect(t.handleGoalModeCommand).toHaveBeenCalledWith(
+			'set Ship the release <IMG id="1" path="local://draft.png"/>',
+			{
+				images: [image],
+				imageLinks: ["local://draft.png"],
+				richText: ["set Ship the release ", { type: "image", n: 1, link: "local://draft.png" }],
+			},
+		);
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);
 	});
@@ -97,7 +101,9 @@ describe("InputController.handleFollowUp image forwarding", () => {
 
 		expect(t.handleGoalModeCommand).toHaveBeenCalledTimes(1);
 		expect(t.fn.showError.mock.calls).toEqual([["goal setup failed"]]);
-		expect(t.editor.expandedText()).toBe("/goal set Ship the release [Image #1]\n\nlater draft");
+		expect(t.editor.expandedText()).toBe(
+			'/goal set Ship the release <IMG id="1" path="local://draft.png"/>\n\nlater draft',
+		);
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
 	});

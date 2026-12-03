@@ -268,11 +268,10 @@ async function runSharpshooterExtraction(
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
 					toolChoice: "required",
-					onAttempt: message => journal?.(message, input),
 				},
 			);
 		},
-		{ provider: model.provider },
+		{ provider: model.provider, onAttempt: message => journal?.(message, input) },
 	);
 	if (response.stopReason === "error") {
 		throw new Error(response.errorMessage || "Sharpshooter extraction model error");

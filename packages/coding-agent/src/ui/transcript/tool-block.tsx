@@ -40,6 +40,7 @@ import {
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
 import { readMediaPath } from "../../session/transcript/tool-execution";
@@ -57,6 +58,7 @@ import { presentShellScript, presentShellTrace } from "../tools/shell-viz";
 import { imageBlob, inlineImageTerm } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
+import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
 import type { FileChangeCall } from "../../session/transcript/file-change-calls";
@@ -104,6 +106,8 @@ export interface ToolCallOptions {
 	readonly label?: string;
 	/** The call's args as first seen (they may still stream). */
 	readonly args?: unknown;
+	/** The displayed session's secret identities; remote or archived calls can mask anonymously. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	/** The presenter; defaults to the registered one for `name`, then the generic card. */
 	readonly presenter?: ToolPresenter;
 	/** The application clock in ms (call start, age and took are measured on it). */
@@ -181,6 +185,8 @@ export class ToolCall {
 	readonly calledAt: number;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
+	readonly #displayArgs: Accessor<unknown>;
+	readonly #obfuscator: ToolCallOptions["obfuscator"];
 	readonly #argsComplete = signal(false);
 	readonly #startedAt = signal<number | undefined>(undefined);
 	readonly #settledAt = signal<number | undefined>(undefined);
@@ -232,6 +238,10 @@ export class ToolCall {
 		this.#now = options.now ?? Date.now;
 		this.calledAt = options.timestamp ?? this.#now();
 		this.#args = signal(options.args ?? {});
+		this.#obfuscator = options.obfuscator;
+		this.#displayArgs = computed(() =>
+			providerDisplayData(this.#args(), this.#obfuscator?.(), !this.#argsComplete()),
+		);
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
 		this.#shell =
@@ -259,7 +269,7 @@ export class ToolCall {
 		});
 		this.view = structural(() => {
 			const state = this.state();
-			const args = this.#args();
+			const args = this.#displayArgs();
 			const result = this.#result();
 			// A call skipped to service steering input never ran: the generic card says so.
 			const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
@@ -299,11 +309,12 @@ export class ToolCall {
 
 	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
 	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
+		const shown = providerDisplayData(result, this.#obfuscator?.(), partial);
 		const old = this.#shellTrace;
-		const trace = this.#shell && resultTrace(result, old);
+		const trace = this.#shell && resultTrace(shown, old);
 		this.#shellTrace = trace || undefined;
-		if (this.#shell) this.#shellRanIn = resultRanIn(result, this.#shellRanIn);
-		this.#result.set(result);
+		if (this.#shell) this.#shellRanIn = resultRanIn(shown, this.#shellRanIn);
+		this.#result.set(shown);
 		if (trace && trace !== old) this.#shell?.adopt(old, trace);
 		this.#partial.set(partial);
 		if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
@@ -345,7 +356,7 @@ export class ToolCall {
 
 	/** The edit preview a streaming edit-like call pushes (diffs per file). */
 	updateStreamPreview(preview: unknown): void {
-		this.#streamPreview.set(preview);
+		this.#streamPreview.set(providerDisplayData(preview, this.#obfuscator?.(), true));
 	}
 
 	/**
@@ -357,7 +368,10 @@ export class ToolCall {
 		const shell = this.#shell;
 		if (!shell) return undefined;
 		const result = this.#result();
-		const args = this.#args();
+		const args = this.#displayArgs();
+		const raw = this.#args();
+		// A provider token isn't shell syntax, and the chip isn't a command to parse or replay.
+		if (isRecord(raw) && isRecord(args) && raw.command !== args.command) return undefined;
 		const trace = result ? this.#shellTrace : undefined;
 		const options = { preferences: shell.preferences(), ...(result ? { output: resultTextOnly(result) } : {}) };
 		if (trace) return presentShellTrace(trace, options);
@@ -419,7 +433,7 @@ export class ToolCall {
 	#buildRenderContext(): Readonly<Record<string, unknown>> {
 		const context: Record<string, unknown> = { label: this.label };
 		const result = this.#result();
-		const args = this.#args();
+		const args = this.#displayArgs();
 		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
 			if (result) context.output = output();
@@ -483,7 +497,7 @@ export class ToolCall {
 	 */
 	readonly activity = (): ToolActivity => {
 		const running = !this.#sealed() && (this.#result() === undefined || this.#partial());
-		const args = this.#args();
+		const args = this.#displayArgs();
 		const summary = this.presenter.activity?.(args, this.state());
 		if (summary) return summary.detail || !running ? summary : { ...summary, detail: "running" };
 		if (args !== null && typeof args === "object") {
@@ -529,7 +543,7 @@ export class ToolCall {
 			},
 			activity: () => this.activity(),
 			running: () => !this.#sealed() && (this.#result() === undefined || this.#partial()),
-			args: this.#args,
+			args: this.#displayArgs,
 			now: this.#now,
 		};
 	}
@@ -558,8 +572,13 @@ interface ToolCallFacts {
  * history themselves (the live transcript mounts its own: `TranscriptPresenter.presentFileChanges`).
  * `at` dates it (the result's time).
  */
-export function fileChangeToolCall(change: FileChangeCall, at?: number): ToolCall {
+export function fileChangeToolCall(
+	change: FileChangeCall,
+	at?: number,
+	obfuscator?: ToolCallOptions["obfuscator"],
+): ToolCall {
 	const call = new ToolCall({
+		obfuscator,
 		id: change.id,
 		name: change.name,
 		args: change.args,
@@ -987,9 +1006,9 @@ export function conciseActivityLine(call: ConciseCall): HubRecentLine {
 		status: call.status,
 		title: call.name,
 		toolName: call.name,
-		...toolCallSummary(call.name, call.args),
+		...toolCallSummary(call.name, providerDisplayData(call.args)),
 	});
-	const text = call.status === "error" ? (call.error?.trimEnd() ?? "") : "";
+	const text = call.status === "error" ? providerDisplayText(call.error?.trimEnd() ?? "") : "";
 	const gist = text.slice(text.lastIndexOf("\n") + 1).trim();
 	// Args and tool output reach Tern's head as they are: one plain line, no control sequences.
 	return {

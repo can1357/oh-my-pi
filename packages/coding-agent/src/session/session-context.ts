@@ -208,8 +208,21 @@ export interface BuildSessionContextOptions {
 	/**
 	 * Token budget for user-written prompts kept as plain text beside a snapcompact
 	 * archive (`compaction.v2RetainedMessageBudget`). Unset: {@link V2_RETAINED_MESSAGE_TOKEN_BUDGET}.
+	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+}
+
+/**
+ * Compaction `preserveData` key holding the retained-prompt token budget a snapcompact
+ * pass left room for under the compaction trigger, after sizing its frames.
+ */
+export const RETAINED_PROMPT_BUDGET_KEY = "snapcompactRetainedPromptBudget";
+
+/** The retained-prompt budget a compaction saved, if any. */
+function savedRetainedPromptBudget(preserveData: Record<string, unknown> | undefined): number | undefined {
+	const budget = preserveData?.[RETAINED_PROMPT_BUDGET_KEY];
+	return typeof budget === "number" && Number.isFinite(budget) ? Math.max(0, budget) : undefined;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -293,6 +306,27 @@ function retainedUserTextBlock(
 	}
 	if (kept.length === 0) return undefined;
 	return { type: "text", text: prompt.render(retainedPromptsTemplate, { prompts: kept.reverse(), truncated }) };
+}
+
+/**
+ * The retained-prompt block {@link buildSessionContext} will put beside a snapcompact
+ * archive appended at the end of `path` that keeps entries from `firstKeptEntryId`:
+ * the user prompts after the latest reset boundary and before the kept region.
+ * Frame planners charge it against the room under the compaction trigger.
+ */
+export function pendingRetainedPromptsBlock(
+	path: readonly SessionEntry[],
+	firstKeptEntryId: string,
+	maxTokens?: number,
+): TextContent | undefined {
+	let start = 0;
+	let end = path.length;
+	for (let i = 0; i < path.length; i++) {
+		const entry = path[i];
+		if (entry.type === "reset_boundary") start = i + 1;
+		else if (entry.id === firstKeptEntryId) end = i;
+	}
+	return retainedUserTextBlock(path, start, Math.max(start, end), maxTokens);
 }
 
 /** The text of a prompt the user wrote: never agent-sent, synthetic, or excluded from context. */
@@ -465,7 +499,8 @@ export function buildSessionContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			mode = entry.mode;
+			// A recorded plan pause already restored the normal tools and model.
+			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
 		}
 		previous = entry;
@@ -695,13 +730,15 @@ export function buildSessionContext(
 		// reading the archived history after every context rebuild.
 		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
+		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
 			snapcompactArchive && snapcompactBlocks
 				? retainedUserTextBlock(
 						path,
 						resetBoundaryIdx + 1,
 						firstKeptIdx >= 0 ? firstKeptIdx : compactionIdx,
-						options?.retainedMessageTokenBudget,
+						savedBudget === undefined ? configuredBudget : Math.min(savedBudget, configuredBudget),
 					)
 				: undefined;
 		const compactionSummaryMsg = createCompactionSummaryMessage(

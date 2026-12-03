@@ -220,9 +220,12 @@ it("links skill and attachment chips, including an inline chip drawn with the ch
 		() =>
 			UserMessage({
 				model: {
-					text: "use ✦ demo on [Image #1]",
-					imageLinks: [absolute("image.png")],
-					skillPath: () => absolute(skill),
+					richText: [
+						"use ",
+						{ type: "skill", name: "demo", path: absolute(skill) },
+						" on ",
+						{ type: "image", n: 1, link: absolute("image.png") },
+					],
 				},
 			}),
 		80,

@@ -1,4 +1,4 @@
-The user attached an image as `[Image #{{index}}]` {% if askAnswer %}to their ask answer{% else %}in their visible message{% endif %}.
+The user attached an image as `{% if ref %}{{ref}}{% else %}[Image #{{index}}]{% endif %}` {% if askAnswer %}to their ask answer{% else %}in their visible message{% endif %}.
 
 Source path: `{{path}}`
 

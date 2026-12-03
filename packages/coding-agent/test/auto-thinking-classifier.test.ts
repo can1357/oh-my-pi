@@ -99,9 +99,8 @@ function onlineFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | 
 		"providers.autoThinkingMaxEffort": maxEffort,
 	});
 	const registry = createRegistry([sonnet], { [sonnet.provider]: "test-key" });
-	const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+	const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context) => {
 		const response = judgeResponse({ stopReason: "stop", content: [{ type: "text", text: answer }] });
-		options?.onAttempt?.(response);
 		return response;
 	});
 	return { deps: { settings, registry, model: targetModel }, completeSimpleMock };
@@ -209,14 +208,13 @@ describe("auto thinking classifier helpers", () => {
 
 	it("reports usage for each response when a transient classifier failure is retried", async () => {
 		const fixture = onlineFixture(ladder(MAX_LADDER), "high");
-		fixture.completeSimpleMock.mockImplementationOnce(async (_model, _context, options) => {
+		fixture.completeSimpleMock.mockImplementationOnce(async (_model, _context) => {
 			const response = judgeResponse({
 				stopReason: "error",
 				errorStatus: 500,
 				errorMessage: "Internal Server Error",
 				content: [],
 			});
-			options?.onAttempt?.(response);
 			return response;
 		});
 		const onUsage = vi.fn();

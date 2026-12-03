@@ -363,11 +363,11 @@ describe("startup prepaint frame", () => {
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
-		await term.waitFor(() => lease.frame.composer.text().endsWith(" omega"));
 		await term.settle();
+		expect(lease.frame.composer.text()).toBe("alpha ");
 
-		const expectedDraft = lease.frame.composer.expandedText();
-		const expectedCursor = lease.frame.composer.cursor();
+		const expectedDraft = "alpha one\ntwo omega";
+		const expectedCursor = expectedDraft.length - 1;
 		initTheme({ symbolPreset: "ascii" });
 		cfgComposerShape.set(settings, "box");
 		vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
