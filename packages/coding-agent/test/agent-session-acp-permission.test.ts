@@ -391,6 +391,111 @@ it("keeps the published traced intent as the ACP permission title", async () => 
 	}
 });
 
+it("does not apply an outer bash intent to a mounted write permission", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { write: "prompt" },
+		"tools.intentTracing": true,
+	});
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const write: AgentTool = {
+		name: "write",
+		label: "write",
+		description: "write file",
+		parameters: type({ path: "string", content: "string" }),
+		async execute() {
+			return { content: [{ type: "text", text: "ok" }] };
+		},
+	};
+	const wrapped = new ExtensionToolWrapper(write, runner);
+	const commands = commandState([wrapped], () => false);
+	commands.mountedNames.add("write");
+	const bash: AgentTool = {
+		name: "bash",
+		label: "bash",
+		description: "run command",
+		parameters: type({ command: "string" }),
+		async execute(_id, _args, signal, _onUpdate, context) {
+			return (
+				await dispatchToolCommand(
+					commands,
+					"write",
+					{ path: "nested.txt", content: "hello" },
+					"nested-write",
+					signal,
+					undefined,
+					context,
+				)
+			).result;
+		},
+	};
+	await createSession([bash], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" }, "tools.intentTracing": true },
+		responses: [
+			toolCallResponse("outer-bash", "bash", { command: "write path=nested.txt content=hello", i: "Run tests" }),
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["bash"]);
+	await session!.prompt("run command");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]).toMatchObject({ toolCallId: "nested-write", title: "write: nested.txt" });
+});
+
+it("uses container locations for compound write approval targets", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const wrapped = new ExtensionToolWrapper(makeFakeTool("write"), runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await Bun.write(tempDir.join("approval.zip"), "zip");
+	await Bun.write(tempDir.join("approval.sqlite"), "SQLite format 3\0");
+	for (const path of ["approval.zip:member", "approval.sqlite:table:key", "missing.zip:member", "plain-new.txt"])
+		await run("write", { path, content: "hello" });
+	expect(bridge.requests.map(request => request.locations)).toEqual([
+		[{ path: tempDir.join("approval.zip") }],
+		[{ path: tempDir.join("approval.sqlite") }],
+		[],
+		[{ path: tempDir.join("plain-new.txt") }],
+	]);
+	expect(bridge.requests.map(request => request.rawInput)).toEqual([
+		{ path: "approval.zip:member", content: "hello" },
+		{ path: "approval.sqlite:table:key", content: "hello" },
+		{ path: "missing.zip:member", content: "hello" },
+		{ path: "plain-new.txt", content: "hello" },
+	]);
+});
+
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
 	const optionsSeen: ClientBridgePermissionOption[][] = [];
 	const bridge: ClientBridge = {

@@ -555,6 +555,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						).map(option =>
 							option.kind === "allow_always" ? { ...option, name: "Always allow in this session" } : option,
 						);
+						const callContext = context?.toolCall;
+						const intent =
+							callContext?.toolCalls[callContext.index]?.id === toolCallId ? callContext.intent : undefined;
 						// The edit tool inspects free-form patches to find every affected path.
 						const editTargets =
 							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
@@ -563,8 +566,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								{
 									toolCallId,
 									toolName: this.tool.name,
-									title: context?.toolCall?.intent
-										? buildToolTitle(this.tool.name, effectiveParams, context.toolCall.intent)
+									title: intent
+										? buildToolTitle(this.tool.name, effectiveParams, intent)
 										: editTargets?.length
 											? `edit: ${editTargets.join(", ")}`
 											: buildToolTitle(this.tool.name, effectiveParams, undefined),

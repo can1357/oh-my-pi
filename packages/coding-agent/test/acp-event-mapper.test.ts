@@ -534,6 +534,25 @@ describe("ACP event mapper", () => {
 		expect(normalizeReplayToolArguments(rawArgs).args).toBe(rawArgs);
 	});
 
+	describe("compound write locations", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-write-"));
+		fs.writeFileSync(path.join(dir, "data.zip"), "archive");
+		fs.writeFileSync(path.join(dir, "data.sqlite"), "SQLite format 3\0");
+		afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+		it.each([
+			["data.zip:member", "data.zip"],
+			["data.sqlite:table:key", "data.sqlite"],
+			["missing.zip:member", undefined],
+			["missing.sqlite:table:key", undefined],
+			["new.txt", "new.txt"],
+		])("maps %s to its editor location", (writePath, location) => {
+			const update = one(start("write", { path: writePath }), { cwd: dir });
+			expect(update.rawInput).toEqual({ path: writePath });
+			if (location) expect(update.locations).toEqual([{ path: path.join(dir, location) }]);
+			else expect(update.locations).toBeUndefined();
+		});
+	});
+
 	describe("read locations", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-read-"));
 		fs.mkdirSync(path.join(dir, "docs"));
