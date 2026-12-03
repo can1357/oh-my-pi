@@ -130,8 +130,8 @@ const WIDE_LABEL_WIDTH = 260;
 const MAX_GROUP_CHARS = 20;
 /** Vertical space parting consecutive groups of category rows. */
 const GROUP_GAP = 8;
-/** Semibold text sets this much wider than {@link measure} estimates for regular text. */
-const SEMIBOLD_WIDTH = 1.06;
+/** Semibold text sets this much wider than {@link measure} estimates for regular text (DejaVu Sans Bold over Book). */
+const SEMIBOLD_WIDTH = 1.15;
 /** Opacity of marks beside an emphasized one. */
 const RECEDE = 0.4;
 /** Categories beyond which grouped bars pack tighter ({@link barMetrics}). */
@@ -4513,20 +4513,29 @@ function trim(value: number): string {
 	return Number(value.toFixed(digits)).toString();
 }
 
-/** Narrow and wide glyphs of a UI sans (Geist, SF Pro, Helvetica Neue), for {@link measure}. */
-const NARROW = "iljtfrI.,:;'!|()[] ";
-const WIDE = "mwMW%@—";
+/**
+ * Advance per em of each printable ASCII character, space through `~`, in DejaVu Sans: the widest face
+ * {@link FONT} lists, and the one Linux hosts without the faces before it set the chart in. Estimating
+ * from it keeps text inside the room {@link measure} sizes for it on every face of the stack.
+ */
+const ASCII_ADVANCE = [
+	0.32, 0.41, 0.46, 0.84, 0.64, 0.96, 0.78, 0.28, 0.4, 0.4, 0.5, 0.84, 0.32, 0.37, 0.32, 0.34, 0.64, 0.64, 0.64, 0.64,
+	0.64, 0.64, 0.64, 0.64, 0.64, 0.64, 0.34, 0.34, 0.84, 0.84, 0.84, 0.54, 1, 0.69, 0.69, 0.7, 0.78, 0.64, 0.58, 0.78,
+	0.76, 0.3, 0.3, 0.66, 0.56, 0.87, 0.75, 0.79, 0.61, 0.79, 0.7, 0.64, 0.62, 0.74, 0.69, 0.99, 0.69, 0.62, 0.69, 0.4,
+	0.34, 0.4, 0.84, 0.5, 0.5, 0.62, 0.64, 0.55, 0.64, 0.62, 0.36, 0.64, 0.64, 0.28, 0.28, 0.58, 0.28, 0.98, 0.64, 0.62,
+	0.64, 0.64, 0.42, 0.53, 0.4, 0.64, 0.6, 0.82, 0.6, 0.6, 0.53, 0.64, 0.34, 0.64, 0.84,
+];
 
-/** Estimated width of `content` set in the chart's sans at `size`. */
+/**
+ * Estimated width of `content` set in the chart's sans at `size`: ASCII at DejaVu Sans' advances
+ * ({@link ASCII_ADVANCE}), wide characters (CJK, arrows, dashes) at a full em, other letters
+ * (accented, Greek, Cyrillic) at a capital's.
+ */
 function measure(content: string, size: number): number {
 	let em = 0;
 	for (const char of content) {
-		if (NARROW.includes(char)) em += 0.3;
-		else if (WIDE.includes(char)) em += 0.85;
-		else if (char >= "0" && char <= "9") em += 0.58;
-		else if (char >= "A" && char <= "Z") em += 0.66;
-		else if (char.codePointAt(0)! >= 0x1100) em += 1;
-		else em += 0.53;
+		const code = char.codePointAt(0)!;
+		em += ASCII_ADVANCE[code - 0x20] ?? (code >= 0x1100 ? 1 : 0.7);
 	}
 	return em * size;
 }
