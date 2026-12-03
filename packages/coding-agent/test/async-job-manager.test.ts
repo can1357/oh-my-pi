@@ -738,6 +738,32 @@ describe("AsyncJobManager", () => {
 			});
 		}));
 
+	test("keeps a settled held job's row past retention while its sink receipt stays parked", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const started = Promise.withResolvers<void>();
+			const taken = Promise.withResolvers<void>();
+			manager.registerDeliverySink("Main", () => {
+				started.resolve();
+				return taken.promise;
+			});
+			const jobId = manager.register("bash", "held", async () => "held result", {
+				ownerId: "Main",
+				deliver: "idle",
+			});
+			await manager.waitForAll();
+			await started.promise;
+
+			vi.advanceTimersByTime(1_000);
+			expect(manager.getJob(jobId)?.resultText).toBe("held result");
+
+			taken.resolve();
+			await manager.getJob(jobId)?.promise;
+			for (let tick = 0; tick < 20 && !manager.isJobResultConsumed(jobId); tick++) await Promise.resolve();
+			vi.advanceTimersByTime(1_000);
+			expect(manager.getJob(jobId)).toBeUndefined();
+		}));
+
 	test("cancelAll and job queries filter by ownerId", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const body = async ({ signal }: { signal: AbortSignal }) => {
