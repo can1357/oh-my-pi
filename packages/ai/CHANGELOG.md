@@ -9,6 +9,7 @@
 ### Fixed
 
 - Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed Claude subscription requests to newly released models failing once with `claude_code_version_too_old`; the current Claude Code version is now looked up from npm ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.2] - 2026-12-03
 
