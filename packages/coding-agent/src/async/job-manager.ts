@@ -1758,10 +1758,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.isDeliveryPending(row.id) || this.#watchedJobs.has(row.id);
 	}
 
-	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's or held job's row was owed. */
+	/**
+	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's or held job's row was owed. A job whose
+	 * run has not ended arms its own as it settles: the end of a `wait` watching a running held job must not start it.
+	 */
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
-		if (!row || (row.deliveryGroup === undefined && row.deliver !== "idle") || this.#evictionTimers.has(jobId)) {
+		if (
+			!row ||
+			row.endTime === undefined ||
+			(row.deliveryGroup === undefined && row.deliver !== "idle") ||
+			this.#evictionTimers.has(jobId)
+		) {
 			return;
 		}
 		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	type AsyncJob,
 	AsyncJobError,
 	AsyncJobManager,
 	type AsyncJobManagerOptions,
@@ -714,6 +715,28 @@ describe("AsyncJobManager", () => {
 		heldTaken.resolve();
 		await manager.dispose();
 	});
+
+	test("keeps a running held job's row past retention once a wait watching it ends first", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const received = Promise.withResolvers<AsyncJob | undefined>();
+			manager.registerDeliverySink("Main", (_jobId, _text, job) => received.resolve(job));
+			const gate = Promise.withResolvers<string>();
+			const jobId = manager.register("bash", "held", () => gate.promise, { ownerId: "Main", deliver: "idle" });
+			// The wait returns before the held job settles: another job's result, a message, or its timeout.
+			manager.watchJobs([jobId]);
+			manager.unwatchJobs([jobId]);
+			vi.advanceTimersByTime(1_000);
+			expect(manager.getJob(jobId)?.status).toBe("running");
+
+			gate.resolve("held result");
+			expect(await received.promise).toMatchObject({
+				id: jobId,
+				ownerId: "Main",
+				deliver: "idle",
+				resultText: "held result",
+			});
+		}));
 
 	test("cancelAll and job queries filter by ownerId", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
