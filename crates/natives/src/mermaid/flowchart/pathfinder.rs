@@ -19,45 +19,43 @@ struct MinHeap {
 
 impl MinHeap {
 	fn push(&mut self, item: QueueItem) {
+		// Sift with a hole: one write per level instead of a swap.
+		let mut index = self.items.len();
 		self.items.push(item);
-		let mut index = self.items.len() - 1;
 		while index > 0 {
 			let parent = (index - 1) >> 1;
-			if self.items[index].priority < self.items[parent].priority {
-				self.items.swap(index, parent);
-				index = parent;
-			} else {
+			if item.priority >= self.items[parent].priority {
 				break;
 			}
+			self.items[index] = self.items[parent];
+			index = parent;
 		}
+		self.items[index] = item;
 	}
 
 	fn pop(&mut self) -> Option<QueueItem> {
-		let top = *self.items.first()?;
 		let last = self.items.pop()?;
-		if !self.items.is_empty() {
-			self.items[0] = last;
-			let mut index = 0;
-			loop {
-				let mut smallest = index;
-				let left = 2 * index + 1;
-				let right = 2 * index + 2;
-				if left < self.items.len() && self.items[left].priority < self.items[smallest].priority
-				{
-					smallest = left;
-				}
-				if right < self.items.len()
-					&& self.items[right].priority < self.items[smallest].priority
-				{
-					smallest = right;
-				}
-				if smallest == index {
-					break;
-				}
-				self.items.swap(index, smallest);
-				index = smallest;
+		let Some(&top) = self.items.first() else {
+			return Some(last);
+		};
+		let len = self.items.len();
+		let mut index = 0;
+		loop {
+			let mut child = 2 * index + 1;
+			if child >= len {
+				break;
 			}
+			// On ties the parent stays, and the left child wins over the right.
+			if child + 1 < len && self.items[child + 1].priority < self.items[child].priority {
+				child += 1;
+			}
+			if self.items[child].priority >= last.priority {
+				break;
+			}
+			self.items[index] = self.items[child];
+			index = child;
 		}
+		self.items[index] = last;
 		Some(top)
 	}
 }
