@@ -332,6 +332,11 @@ impl Stream {
 		self.0.readable().await
 	}
 
+	/// Read no further than the end of one length-prefixed frame.
+	pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
+		self.0.try_read(buf)
+	}
+
 	/// Read into `buf`'s spare capacity without initializing it first.
 	pub fn try_read_buf(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
 		self.0.try_read_buf(buf)
