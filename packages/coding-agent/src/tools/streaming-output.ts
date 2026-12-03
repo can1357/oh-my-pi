@@ -96,6 +96,8 @@ export interface OutputSinkOptions {
 	 * claims a spill file.
 	 */
 	allocateArtifact?: ArtifactAllocator;
+	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
@@ -976,6 +978,8 @@ export class OutputSink {
 
 	/** Cleared when a claim comes back empty, so later chunks stop mirroring. */
 	#allocateArtifact?: ArtifactAllocator;
+	readonly #sanitizeOutput?: (text: string) => string;
+	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
 	readonly #onChunk?: (chunk: string) => void;
@@ -1003,6 +1007,7 @@ export class OutputSink {
 	constructor(options?: OutputSinkOptions) {
 		const {
 			allocateArtifact,
+			sanitizeOutput,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			maxColumns = 0,
@@ -1012,6 +1017,7 @@ export class OutputSink {
 			artifactHeadBytes,
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
+		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
 		this.#maxColumns = Math.max(0, maxColumns);
@@ -1393,12 +1399,24 @@ export class OutputSink {
 	#recordArtifactError(operation: OutputArtifactError): void {
 		this.#artifactError ??= operation;
 		this.#pendingFileWrites = undefined;
+		this.#privateArtifactChunks = undefined;
 		this.#artifactTailRing = "";
 		this.#artifactTailRingBytes = 0;
 	}
 
 	#writeArtifact(chunk: string, operation: OutputArtifactError = "write"): void {
 		if (this.#artifactError) return;
+		if (this.#sanitizeOutput) {
+			// Chunk boundaries are not credential boundaries. Hold the retained
+			// artifact in memory, under the same head/tail capture budget, until
+			// it can be masked as one string. Never send these bytes to the writer.
+			if (this.#file || this.#pendingFileWrites) (this.#privateArtifactChunks ??= []).push(chunk);
+			return;
+		}
+		this.#writeArtifactChunk(chunk, operation);
+	}
+
+	#writeArtifactChunk(chunk: string, operation: OutputArtifactError): void {
 		if (!this.#file) {
 			// Still claiming the spill file; dropped if the claim comes back empty.
 			this.#pendingFileWrites?.push(chunk);
@@ -1431,6 +1449,7 @@ export class OutputSink {
 			if (!id || !path) {
 				this.#allocateArtifact = undefined;
 				this.#pendingFileWrites = undefined;
+				this.#privateArtifactChunks = undefined;
 				return;
 			}
 			// Bun's Windows FileSink defers the open: an unopenable target (e.g. a
@@ -1576,7 +1595,8 @@ export class OutputSink {
 	 * onChunk (`chunkThrottleMs`), not once per raw chunk.
 	 */
 	preview(): string {
-		return this.#composeBody().body;
+		const { body } = this.#composeBody();
+		return this.#sanitizeOutput?.(body) ?? body;
 	}
 
 	/**
@@ -1657,8 +1677,9 @@ export class OutputSink {
 		const { body, outputBytes, outputLines, elidedBytes, elidedLines } = this.#composeBody();
 		if (elidedBytes !== undefined) this.#truncated = true;
 
+		const output = `${noticeLine}${body}`;
 		return {
-			output: `${noticeLine}${body}`,
+			output: this.#sanitizeOutput?.(output) ?? output,
 			truncated: this.#truncated,
 			totalLines,
 			totalBytes: this.#totalBytes,
@@ -1707,6 +1728,11 @@ export class OutputSink {
 		// even when tail replay or flushing fails, and never advertise that file.
 		try {
 			this.#flushArtifactTailIfCapped();
+			if (this.#privateArtifactChunks && this.#sanitizeOutput) {
+				const chunks = this.#privateArtifactChunks;
+				this.#privateArtifactChunks = undefined;
+				this.#writeArtifactChunk(this.#sanitizeOutput(chunks.join("")), "flush");
+			}
 			if (this.#pendingArtifactWrites?.size) await Promise.all(this.#pendingArtifactWrites);
 			if (!this.#artifactError) await file.sink.flush();
 		} catch {

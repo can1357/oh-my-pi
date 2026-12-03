@@ -12,12 +12,12 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	type BenchOutputDeps,
 	type BenchRuntime,
+	createBenchBoardOutputs,
 	createDefaultBenchRuntime,
-	resolveBenchOutput,
+	normalizePositiveInteger,
 	resolveBenchTargets,
 	type StreamSimpleFn,
 } from "../cli/bench-runtime";
-import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import { initialArray } from "./actions";
 import { DEFAULT_NYA_MAX } from "./protocol";
 import { type IfBenchSummary, runIfBench } from "./runner";
@@ -49,14 +49,6 @@ export interface IfBenchDependencies extends BenchOutputDeps {
 	stdoutIsTTY?: boolean;
 }
 
-function positiveInteger(name: string, value: number | undefined, fallback: number): number {
-	if (value === undefined) return fallback;
-	if (!Number.isInteger(value) || value <= 0) {
-		throw new Error(`Expected --${name} to be a positive integer, got ${value}`);
-	}
-	return value;
-}
-
 /** Resolve selectors, run every thread, and render the live board plus scoreboard. */
 export async function runIfBenchCommand(
 	command: IfBenchCommandArgs,
@@ -65,36 +57,16 @@ export async function runIfBenchCommand(
 	if (command.models.length === 0) {
 		throw new Error("Pass at least one model selector, e.g. `omp if-bench opus gpt-5.2`");
 	}
-	const maxTurns = positiveInteger("turns", command.flags.turns, DEFAULT_TURNS);
-	const arrayLength = positiveInteger("length", command.flags.length, DEFAULT_ARRAY_LENGTH);
-	const maxTokens = positiveInteger("max-tokens", command.flags.maxTokens, DEFAULT_MAX_TOKENS);
-	const nyaMax = positiveInteger("nya-max", command.flags.nyaMax, DEFAULT_NYA_MAX);
-	const par = positiveInteger("par", command.flags.par, DEFAULT_PAR);
+	const maxTurns = normalizePositiveInteger("turns", command.flags.turns, DEFAULT_TURNS);
+	const arrayLength = normalizePositiveInteger("length", command.flags.length, DEFAULT_ARRAY_LENGTH);
+	const maxTokens = normalizePositiveInteger("max-tokens", command.flags.maxTokens, DEFAULT_MAX_TOKENS);
+	const nyaMax = normalizePositiveInteger("nya-max", command.flags.nyaMax, DEFAULT_NYA_MAX);
+	const par = normalizePositiveInteger("par", command.flags.par, DEFAULT_PAR);
 	const json = command.flags.json === true;
 	// Fail on an unusable array length before opening the auth vault.
 	initialArray(arrayLength);
 
-	const { writeStdout, writeStderr, setExitCode } = resolveBenchOutput(deps);
-	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
-	const stdout: LiveBoardOutput = {
-		isTTY: interactive && !json,
-		get columns() {
-			return process.stdout.columns;
-		},
-		get rows() {
-			return process.stdout.rows;
-		},
-		write(text: string): boolean {
-			writeStdout(text);
-			return true;
-		},
-	};
-	const stderr: LiveBoardOutput = {
-		write(text: string): boolean {
-			writeStderr(text);
-			return true;
-		},
-	};
+	const { stdout, stderr, writeStdout, writeStderr, setExitCode } = createBenchBoardOutputs(deps, json);
 	const board = json ? undefined : createIfBenchBoard({ maxTurns, arrayLength, nyaMax }, stdout, stderr);
 
 	const runtime = await (deps.createRuntime ?? createDefaultBenchRuntime)();
