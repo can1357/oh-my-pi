@@ -227,7 +227,9 @@ fn is_doc_comment(node: Node<'_>, code: &str) -> bool {
 	let Some(text) = code.get(node.start_byte()..node.end_byte()) else {
 		return false;
 	};
-	(text.starts_with("///") && !text.starts_with("////") && !text[3..].trim_start().starts_with('<'))
+	(text.starts_with("///")
+		&& !text.starts_with("////")
+		&& !text[3..].trim_start().starts_with('<'))
 		|| (text.starts_with("/**") && !text.starts_with("/**/") && !text.starts_with("/***"))
 }
 
