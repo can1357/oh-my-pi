@@ -26,8 +26,7 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import { assertNotReadSelectorMisfire, resolveWriteTarget, WriteTool } from "../../tools/write";
-import { resolveToCwd } from "../../tools/path-utils";
+import { WriteTool } from "../../tools/write";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -569,29 +568,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name)
 						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
 						if (this.tool instanceof WriteTool) {
-							locations = [];
-							const input = effectiveParams as { path?: unknown; content?: unknown };
-							if (typeof input?.path === "string" && typeof input.content === "string") {
-								try {
-									const target = await resolveWriteTarget(input.path, async path =>
-										resolveToCwd(path, this.runner.cwd),
-									);
-									if (target.kind === "file") {
-										const content = this.tool.normalizeFileContent(input.content, target.path).text;
-										await assertNotReadSelectorMisfire(target.path, content, this.runner.cwd, true);
-									}
-									const path =
-										target.kind === "archive"
-											? target.archive.absolutePath
-											: target.kind === "sqlite"
-												? target.sqlite.absolutePath
-												: resolveToCwd(target.path, this.runner.cwd);
-									if (target.kind !== "file" || !target.sqliteFallback || (await Bun.file(path).exists()))
-										locations = [{ path }];
-								} catch {
-									// A non-local, malformed, or inaccessible target is not an editor location.
-								}
-							}
+							locations = await this.tool.permissionLocations(effectiveParams, signal);
 						}
 						const request = (steeringSignal: AbortSignal | undefined) =>
 							bridge.requestPermission!(

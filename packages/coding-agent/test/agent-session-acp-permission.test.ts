@@ -521,6 +521,42 @@ it("uses container locations for compound write approval targets", async () => {
 	]);
 });
 
+it("uses the session backing file for a local URL permission and omits handler URLs", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const toolSession = makeToolSession(bridge);
+	toolSession.getArtifactsDir = () => tempDir.join("permission-artifacts");
+	toolSession.getSessionId = () => "permission-session";
+	const write = new WriteTool(toolSession);
+	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await run("write", { path: "local://plan.md", content: "plan" });
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("permission-artifacts", "local", "plan.md") }]);
+	expect(bridge.requests[0]!.rawInput).toEqual({ path: "local://plan.md", content: "plan" });
+	await run("write", { path: "agent://Reviewer", content: "hello" });
+	expect(bridge.requests).toHaveLength(2);
+	expect(bridge.requests[1]!.locations).toEqual([]);
+});
+
 it("uses generic locations for a replacement write tool with no content argument", async () => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());

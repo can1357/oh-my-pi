@@ -68,6 +68,7 @@ describe("write to file-backed internal URLs", () => {
 		const args = { path: "vault://Work/new/deep/note.md", content: "# Note\n" };
 
 		expect(tool.approval(args)).toBe("write");
+		expect(await tool.permissionLocations(args)).toEqual([{ path: path.join(vaultRoot, "new", "deep", "note.md") }]);
 		const text = resultText(await tool.execute("vault-write", args));
 
 		expect(await Bun.file(path.join(vaultRoot, "new", "deep", "note.md")).text()).toBe("# Note\n");
@@ -87,6 +88,7 @@ describe("write to file-backed internal URLs", () => {
 		await fs.mkdir(path.join(artifactsDir, "local", "drafts"), { recursive: true });
 
 		for (const url of ["vault://Work/Folder", "local://drafts"]) {
+			expect(await new WriteTool(session).permissionLocations({ path: url, content: "x\n" })).toEqual([]);
 			const scheme = url.slice(0, url.indexOf(":"));
 			await expect(new WriteTool(session).execute("dir", { path: url, content: "x\n" })).rejects.toThrow(
 				`${scheme}:// URL must resolve to a file`,

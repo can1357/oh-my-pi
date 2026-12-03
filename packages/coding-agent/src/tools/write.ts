@@ -508,10 +508,36 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 
 	/** Normalize content with this tool's session settings and read-snapshot evidence. */
-	normalizeFileContent(content: string, targetPath: string | undefined): { text: string; stripped: boolean } {
+	#normalizeFileContent(content: string, targetPath: string | undefined): { text: string; stripped: boolean } {
 		return stripWriteContent(this.session, content, {
 			targetPath: targetPath === undefined ? undefined : resolveToCwd(targetPath, this.session.cwd),
 		});
+	}
+
+	/** Resolve an editor location using the same session and target routing as execution. */
+	async permissionLocations(args: unknown, signal?: AbortSignal): Promise<Array<{ path: string }>> {
+		const rawPath = stringArg(args, "path");
+		const content = stringArg(args, "content");
+		if (rawPath === undefined || content === undefined) return [];
+		try {
+			const target = await resolveWriteTarget(rawPath, path => resolvePlanPath(this.session, path, signal));
+			const route = InternalUrlRouter.instance().writeTarget(target.path);
+			if (route && route.spec.write?.via !== "file") return [];
+			if (target.kind === "archive") return [{ path: target.archive.absolutePath }];
+			if (target.kind === "sqlite") return [{ path: target.sqlite.absolutePath }];
+			const cleanContent =
+				route?.spec.write?.payload === "verbatim"
+					? content
+					: this.#normalizeFileContent(content, route ? undefined : target.path).text;
+			await assertNotReadSelectorMisfire(target.path, cleanContent, this.session.cwd, true);
+			const path = await resolvePlanPath(this.session, target.path, signal);
+			if (route && (await statIfExists(path))?.isDirectory()) return [];
+			if (target.sqliteFallback && !(await Bun.file(path).exists())) return [];
+			return [{ path }];
+		} catch {
+			// Unknown, inaccessible, or non-file-backed targets are not editor locations.
+			return [];
+		}
 	}
 
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
@@ -651,7 +677,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const verbatim = policy?.payload === "verbatim";
 			const { text: cleanContent, stripped } = verbatim
 				? { text: content, stripped: false }
-				: this.normalizeFileContent(content, target ? undefined : path);
+				: this.#normalizeFileContent(content, target ? undefined : path);
 			const cleanBytes = Buffer.byteLength(cleanContent, "utf8");
 			assertWriteTargetAddressable(path, router);
 			if (target) {
