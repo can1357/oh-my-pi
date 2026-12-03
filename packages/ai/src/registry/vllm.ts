@@ -23,6 +23,8 @@ function parseVllmCredential(raw: string): { token: string | undefined; baseUrl:
 }
 
 export const vllmTransport: ProviderTransport = {
+	// The empty-key placeholder is the no-auth marker, in the JSON login form or the bare form stored before it.
+	isKeylessApiKey: apiKey => (parseVllmCredential(apiKey)?.token ?? apiKey) === DEFAULT_API_KEY,
 	prepareRequest: (model, options) => {
 		if (!options.apiKey) return { model, options };
 		const credential = parseVllmCredential(options.apiKey);

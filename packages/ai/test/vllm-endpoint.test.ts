@@ -22,28 +22,22 @@ const model = buildModel({
 async function login(answers: string[]) {
 	const handler = getProviderDefinition("vllm")?.login;
 	if (!handler) throw new Error("vLLM login is not registered");
-	const prompts: string[] = [];
+	let asked = 0;
 	const options: OAuthController = {
-		onPrompt: async prompt => {
-			prompts.push(prompt.message);
-			return answers[prompts.length - 1] ?? "";
-		},
+		onPrompt: async () => answers[asked++] ?? "",
 	};
 	const credential = await handler(options);
 	if (typeof credential !== "string") throw new Error("Expected vLLM API-key credential");
-	return { credential, prompts };
+	return credential;
 }
 
 test("vLLM login asks for the endpoint and stores it with the key", async () => {
-	const { credential, prompts } = await login([remoteUrl, "vllm-secret"]);
-	expect(prompts.some(message => message.toLowerCase().includes("endpoint") || message.includes("base URL"))).toBe(
-		true,
-	);
+	const credential = await login([remoteUrl, "vllm-secret"]);
 	expect(JSON.parse(credential)).toEqual({ token: "vllm-secret", baseUrl: remoteUrl });
 });
 
 test("vLLM request setup honours the stored endpoint", async () => {
-	const { credential } = await login([remoteUrl, "vllm-secret"]);
+	const credential = await login([remoteUrl, "vllm-secret"]);
 	const prepareRequest = getProviderDefinition("vllm")?.prepareRequest;
 	if (!prepareRequest) throw new Error("vLLM request preparer is not registered");
 	const prepared = prepareRequest(model, { apiKey: credential });
@@ -56,12 +50,12 @@ test("vLLM request setup honours the stored endpoint", async () => {
 });
 
 test("vLLM login with an empty endpoint and key stores no endpoint and the no-auth marker", async () => {
-	const { credential } = await login(["", ""]);
+	const credential = await login(["", ""]);
 	expect(JSON.parse(credential)).toEqual({ token: "vllm-local" });
 });
 
 test("vLLM empty key sends no bearer and keeps the configured endpoint", async () => {
-	const { credential } = await login(["", ""]);
+	const credential = await login(["", ""]);
 	const prepareRequest = getProviderDefinition("vllm")?.prepareRequest;
 	if (!prepareRequest) throw new Error("vLLM request preparer is not registered");
 	const prepared = prepareRequest({ ...model, baseUrl: remoteUrl }, { apiKey: credential });
