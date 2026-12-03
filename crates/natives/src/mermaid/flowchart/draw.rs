@@ -490,6 +490,12 @@ fn draw_path(
 	style: EdgeStyle,
 ) -> (Layer, Vec<Vec<DrawingCoord>>, Vec<Dir>) {
 	let mut canvas = Layer::over(&graph.canvas);
+	canvas.reserve(
+		drawing_path
+			.array_windows()
+			.map(|&[a, b]| (a.x.abs_diff(b.x) as usize + a.y.abs_diff(b.y) as usize).saturating_sub(1))
+			.sum(),
+	);
 	let mut lines = Vec::new();
 	let mut directions = Vec::new();
 	let Some(&first) = path.first() else {
@@ -1132,7 +1138,7 @@ fn fill_roles_from_canvas(
 
 fn fill_roles_from_layers(roles: &mut RoleCanvas, layers: &[Layer], role: CharRole) {
 	for layer in layers {
-		for (x, y, cell) in layer.cells() {
+		for (x, y, cell) in layer.unordered_cells() {
 			if !cell.is_space() {
 				roles.set_role(x, y, role);
 			}
@@ -1218,7 +1224,7 @@ fn draw_labels(
 	let mut marks: HashSet<(i32, i32)> = marks
 		.into_iter()
 		.flatten()
-		.flat_map(|layer| layer.cells().map(|(x, y, _)| (x, y)))
+		.flat_map(|layer| layer.unordered_cells().map(|(x, y, _)| (x, y)))
 		.collect();
 	for (sg, bounds) in graph.subgraphs.iter().enumerate() {
 		if !bounds.nodes.is_empty() {
@@ -1240,7 +1246,7 @@ fn draw_labels(
 	let mut drawn = HashMap::new();
 	let mut crossings = HashSet::new();
 	for layer in lines {
-		for (x, y, cell) in layer.cells() {
+		for (x, y, cell) in layer.unordered_cells() {
 			let across = horizontal(cell);
 			if drawn
 				.insert((x, y), across)
