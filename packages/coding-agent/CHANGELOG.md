@@ -5,6 +5,7 @@
 ### Added
 
 - In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
+- New `tui.vimDeleteToClipboard` setting copies unnamed Vim deletes, changes and Visual puts to the system clipboard, as in Vim with `clipboard=unnamed`; named and black-hole deletes still don't ([#21274](https://github.com/can1357/oh-my-pi/pull/21274) by [@piqusy](https://github.com/piqusy))
 
 ### Fixed
 
@@ -53,56 +54,6 @@
 - Native frontends distinguish queued steering messages from messages waiting for the turn to yield with send and clock icons ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix)).
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
 - ACP `tool_call` updates carry the call's intent label as `_meta.intent` (live and on session load), so clients can show it beside command and eval titles that otherwise hide it ([#21517](https://github.com/can1357/oh-my-pi/pull/21517) by [@aiguy110](https://github.com/aiguy110)).
-- `prewalk.escalateTimeoutMs` (default 1000) sets how long `prewalk.auto: escalate` waits for the judge, so a judge slower than a second can still move tasks to the planning model ([#21432](https://github.com/can1357/oh-my-pi/pull/21432) by [@akhosravian](https://github.com/akhosravian))
-- With `task.crossInstance`, typing in a session gives the omp instances it messaged in the last 10 minutes a fresh 20-message budget, so human-in-the-loop exchanges between sessions are no longer refused ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
-- RPC-mode sessions (`--mode rpc`) now join cross-instance agent messaging like the TUI does, and prompts sent by the RPC client also refresh that budget ([#21241](https://github.com/can1357/oh-my-pi/issues/21241))
-- Transcript blocks for aborted replies now flag the interruption, including an Esc interrupt; a silent abort still ends the reply as done
-- Signing in with `/login` or the setup wizard now re-discovers the provider's models and selects a default model when the session had none, preferring the provider you just signed into, so the status line no longer shows `no-model`
-- Added `toolInterceptor.enabled` and `toolInterceptor.rules`, which catch matching tool calls before approval using regex patterns and/or batched `judge`-model questions, then redirect the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
-- Added `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`); built-in seed budgets rise from 600/800 to 4096 tokens so mental model refreshes no longer get cut off ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
-- Added the `ssh.multiplexing` setting (env `PI_SSH_MULTIPLEXING`); turning it off applies ssh_config unmodified, with no ControlMaster options ([#17532](https://github.com/can1357/oh-my-pi/issues/17532))
-- The `full` and `nerd` status-line presets now include the `usage` segment, and `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset badge ([#9929](https://github.com/can1357/oh-my-pi/issues/9929), [#12915](https://github.com/can1357/oh-my-pi/issues/12915))
-- GitHub tool: added `pr_update` to edit a PR's title, body, base, reviewers, assignees, labels, draft status and open/closed state. `file_read` lists directories and reads line ranges, `search_code` shows the matched line, and `pr_create` suggests `head="<owner>:<branch>"` for fork branches ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
-- The shell's `rg` rejects grep-style `-rn`/`-nr` with an error explaining that `-r` means `--replace`
-- `edit` accepts `*** Insert Before Block:` and `*** Insert After Block:`
-- Bash cards show whether a call read files, wrote them or ran an outside program, and show a diff or the new content for each file the shell changed
-- Added `models.yml` options `compat.promptCacheSessionHeader`/`compat.sessionHeader`, which set the session id header (e.g. `x-fal-runner-hint`), and `compat.neutralizeDeepseekSpecialTokens` ([#20832](https://github.com/can1357/oh-my-pi/pull/20832) by [@dany-on-demand](https://github.com/dany-on-demand))
-- Added `--preset <name>` to start a session on a saved model preset ([#20306](https://github.com/can1357/oh-my-pi/pull/20306) by [@nick-maderight](https://github.com/nick-maderight))
-- Credentials in `agent.db` can be encrypted with a master key stored in the OS credential vault. Fresh installs encrypt automatically when the vault can be used without a prompt. `auth.encrypt` (or `OMP_AUTH_ENCRYPT`) forces encryption on or off, and `omp auth key` prints or installs the master key
-- Added OSC 7577 Program Resume Protocol reporting, so supporting terminals can restore omp sessions after a crash or restart
-- Added `display.toolActivity` (`detailed`, `concise`, `hidden`), which replaces `display.hideToolActivity` and migrates its saved values. Concise mode draws each tool call as one row, and `Ctrl+Shift+O` cycles through the modes ([#2785](https://github.com/can1357/oh-my-pi/issues/2785))
-- Added the `wait.idleTimeout` setting (`ladder`, a duration, or `none`) for waits on background jobs and services ([#18485](https://github.com/can1357/oh-my-pi/issues/18485))
-- Added `tui.showLinkUrl` to hide the URL shown after named Markdown links that are clickable hyperlinks ([#13162](https://github.com/can1357/oh-my-pi/pull/13162) by [@pavel-kalmykov](https://github.com/pavel-kalmykov))
-- Added status-line model options: `showProvider`, `display` (`name`, `id` or `full`) and `maxLength` ([#20559](https://github.com/can1357/oh-my-pi/pull/20559) by [@Xytronix](https://github.com/Xytronix))
-- Dictation supports xAI speech-to-text models (e.g. `xai-oauth/grok-voice-transcribe-2.0`) and the local `local/parakeet-tdt-0.6b-v2` model ([#19184](https://github.com/can1357/oh-my-pi/pull/19184) by [@Xytronix](https://github.com/Xytronix))
-- `/fast` now switches Devin models to their fast lanes, replacing the separate Devin Fast entries; set `tier.devin: priority` to start every session in fast mode
-- The glob tool header shows the globs being searched, with wildcards, character classes and alternations highlighted ([#20616](https://github.com/can1357/oh-my-pi/pull/20616) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Ask forms highlight `<mark>` text in the terminal and in Tern ([#19559](https://github.com/can1357/oh-my-pi/pull/19559) by [@pavel-kalmykov](https://github.com/pavel-kalmykov))
-- Added the centered `tui.titleSpinner` style and made it the default; `braille` restores the old spinner ([#20729](https://github.com/can1357/oh-my-pi/issues/20729))
-- Added an opt-in `gitlab` tool (`gitlab.enabled`) covering projects, files, issues, merge requests (create, update, checkout, push), discussions, search and CI pipelines/logs. `mr://` URLs now also support MR listings and cached overviews ([#20396](https://github.com/can1357/oh-my-pi/pull/20396) by [@asuffield](https://github.com/asuffield))
-- `omp gc` now covers `tool_approvals` in session statistics and purges ([#20294](https://github.com/can1357/oh-my-pi/pull/20294) by [@asuffield](https://github.com/asuffield))
-- Added `voice` and `speechFormats` for `models.yml` speech models; `tts` picks MP3 or WAV to match the model. Added `speech.cloud` to speak output through cloud speech models ([#19183](https://github.com/can1357/oh-my-pi/pull/19183) by [@Xytronix](https://github.com/Xytronix))
-- Learned skills now record their provenance; review them with `/skills learned` and remove one with `/skills forget <name>` ([#2189](https://github.com/can1357/oh-my-pi/issues/2189))
-- Added Codex's 17 new live voices to `live.voice`
-- Esc hides slash-command output previewed above the editor while the agent streams, without interrupting the turn ([#17954](https://github.com/can1357/oh-my-pi/issues/17954))
-- The install scripts can now uninstall omp (`--uninstall`/`-Uninstall`); add `--purge` to also remove `~/.omp` ([#3351](https://github.com/can1357/oh-my-pi/issues/3351))
-- Added an opt-in `tui.screen: fullscreen` mode with scrollback, search (`Alt+/`), jumping between prompts, and mouse selection and copy ([#2040](https://github.com/can1357/oh-my-pi/issues/2040), [#2103](https://github.com/can1357/oh-my-pi/pull/2103) by [@shoucandanghehe](https://github.com/shoucandanghehe), [#20766](https://github.com/can1357/oh-my-pi/pull/20766) by [@camjac251](https://github.com/camjac251))
-- The `logout` RPC response includes `signOutError` when the provider could not confirm revoking the login
-- Added the `kimi-code-global` provider (kimi.ai) for accounts outside mainland China, and relabeled `kimi-code` as "Kimi Code (China)". `KIMI_API_KEY` authenticates `kimi-code` and `KIMI_CODE_GLOBAL_API_KEY` authenticates `kimi-code-global`. Quota usage accepts API keys, and web search follows your login region ([#15889](https://github.com/can1357/oh-my-pi/pull/15889) by [@z80dev](https://github.com/z80dev), [#960](https://github.com/can1357/oh-my-pi/pull/960) by [@tsubus](https://github.com/tsubus), [#12405](https://github.com/can1357/oh-my-pi/pull/12405) by [@evanmaranzano](https://github.com/evanmaranzano), [#20509](https://github.com/can1357/oh-my-pi/pull/20509) by [@digi4care](https://github.com/digi4care))
-- Copilot sessions show server-reported AI credits in the footer, status line, `/session`, `/usage` and RPC stats, including subagent credits. Security scan results record `metrics.aiuNano` and `metrics.aiuUnknownCalls` ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw))
-- Billed attempts that a retry discards now count toward session usage and `omp stats` ([#20667](https://github.com/can1357/oh-my-pi/issues/20667), [#20806](https://github.com/can1357/oh-my-pi/pull/20806) by [@wapenshaw](https://github.com/wapenshaw))
-- Extension API additions: `parentToolCallId`/`itemIndex` on `before_subagent_spawn`, `ctx.cancelAsyncJob(id)`, and the `agent_view_changed` event ([#19807](https://github.com/can1357/oh-my-pi/issues/19807), [#18033](https://github.com/can1357/oh-my-pi/issues/18033), [#16546](https://github.com/can1357/oh-my-pi/issues/16546))
-- Added the `images.questionRouting: active` setting, which answers image questions only with the active model ([#20029](https://github.com/can1357/oh-my-pi/issues/20029))
-- Added `compaction.summaryMaxTokens` and `find.timeoutMs` settings ([#18688](https://github.com/can1357/oh-my-pi/issues/18688), [#18335](https://github.com/can1357/oh-my-pi/issues/18335))
-- Added the `codexResets.expirySalvage` setting; set it to `false` to redeem Codex resets only when an exhausted window blocks the account ([#18308](https://github.com/can1357/oh-my-pi/issues/18308))
-- Added the `git.childRepoDiscovery` setting to turn off adopting a child repository when a session starts outside a repo ([#18232](https://github.com/can1357/oh-my-pi/issues/18232))
-- `omp models --json` reports each model's compat overrides, with `extraBody` values redacted ([#17092](https://github.com/can1357/oh-my-pi/issues/17092))
-- Added an "Insert as editable text" option to the large-paste menu ([#17037](https://github.com/can1357/oh-my-pi/issues/17037))
-- Added the `clear_context` RPC command (`RpcClient.clearContext()`) ([#16686](https://github.com/can1357/oh-my-pi/issues/16686))
-- `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
-- Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
-- MCP servers can ask you questions mid-tool-call, during `mcp://` reads and in prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
-- New `tui.vimDeleteToClipboard` setting copies unnamed Vim deletes, changes and Visual puts to the system clipboard, as in Vim with `clipboard=unnamed`; named and black-hole deletes still don't ([#21274](https://github.com/can1357/oh-my-pi/pull/21274) by [@piqusy](https://github.com/piqusy))
 
 ### Changed
 
@@ -354,20 +305,6 @@
 - `/models` explains why a role or preset name is refused, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy; after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool waits for commands that handle its signal, and sends `KILL` only with `-k`, as GNU `timeout` does ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
-- Python eval `await tool.<name>(…)` results read as attributes as well as keys (`r.text`, `r.details`), so the common `result.text` no longer fails with `AttributeError: 'dict' object has no attribute 'text'`; a missing field names the ones the result has ([#21210](https://github.com/can1357/oh-my-pi/pull/21210) by [@aktanazat](https://github.com/aktanazat))
-- When your configured theme cannot load, omp now shows a warning with the reason instead of silently switching to the built-in `dark` theme ([#21185](https://github.com/can1357/oh-my-pi/pull/21185) by [@ahashim](https://github.com/ahashim))
-- An interactive session whose parent shell and terminal went away without the hangup ending it no longer stays alive as an orphan: once its parent has exited and its terminal is gone it runs its hangup teardown, and it is killed if that teardown has not ended 150 s later. A session whose terminal is still open keeps running after its parent exits ([#21135](https://github.com/can1357/oh-my-pi/pull/21135) by [@itskaism](https://github.com/itskaism)).
-- `compgen -G`, `-f` (`-A file`) and `-d` (`-A directory`) in the bash tool now list matching paths as bash does, instead of nothing with status 1, so a script that finds its files with `compgen` no longer reads them as missing. `compgen -X` now lets `*` match `/` and a leading `.`, and follows `nocasematch`, as bash's does ([#21237](https://github.com/can1357/oh-my-pi/pull/21237) by [@itskaism](https://github.com/itskaism)).
-- `/models` now says why a new role or preset name is refused (spaces, a leading non-letter, other characters, or a role that already exists) instead of silently ignoring Enter, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
-- A subagent stopped inside its own `task` call no longer keeps that call's nested subagent progress in memory for the rest of the session when its cleanup ran past the abort grace period ([#21156](https://github.com/can1357/oh-my-pi/pull/21156) by [@sjawhar](https://github.com/sjawhar)).
-- Agent Hub's terminal view and the Agent Activity line show subagent assignments as written, or the overall brief for multi-step tasks, and a finished subagent's row no longer keeps its task text twice ([#21155](https://github.com/can1357/oh-my-pi/pull/21155) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the tray keeping a finished subagent's yields and task results in memory after a session switch, with `display.pinnedAgents: off`, or after the tray was hidden while the subagent ran ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
-- Fixed the Tape not reopening from `/hub` after the tray was hidden with the Tape open ([#21152](https://github.com/can1357/oh-my-pi/pull/21152) by [@sjawhar](https://github.com/sjawhar))
-- Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy (for example during an embedding rebuild); after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
-- `timeout` in the bash tool now waits for a command that handles its signal instead of killing it 1 s later; `KILL` comes only with `-k`, as with GNU `timeout` ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
-- Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
-- Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
-- A long advisor review no longer grows past the advisor model's context window: earlier reviews are summarized mid-review, and the review stops at the window when they cannot be
 
 ## [19.4.0] - 2026-11-30
 
