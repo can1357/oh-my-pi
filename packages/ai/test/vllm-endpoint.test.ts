@@ -55,7 +55,20 @@ test("vLLM request setup honours the stored endpoint", async () => {
 	expect(setup.headers.Authorization).toBe("Bearer vllm-secret");
 });
 
-test("vLLM login with an empty endpoint and key falls back to the local defaults", async () => {
+test("vLLM login with an empty endpoint and key stores no endpoint and the no-auth marker", async () => {
 	const { credential } = await login(["", ""]);
-	expect(JSON.parse(credential)).toEqual({ token: "vllm-local", baseUrl: defaultUrl });
+	expect(JSON.parse(credential)).toEqual({ token: "vllm-local" });
+});
+
+test("vLLM empty key sends no bearer and keeps the configured endpoint", async () => {
+	const { credential } = await login(["", ""]);
+	const prepareRequest = getProviderDefinition("vllm")?.prepareRequest;
+	if (!prepareRequest) throw new Error("vLLM request preparer is not registered");
+	const prepared = prepareRequest({ ...model, baseUrl: remoteUrl }, { apiKey: credential });
+	const setup = resolveOpenAIRequestSetup(
+		{ ...model, baseUrl: prepared.model.baseUrl },
+		{ apiKey: prepared.options.apiKey, messages: [] },
+	);
+	expect(setup.baseUrl).toBe(remoteUrl);
+	expect(setup.headers.Authorization).toBeUndefined();
 });

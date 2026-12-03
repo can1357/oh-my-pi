@@ -1,3 +1,4 @@
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import type { ProviderTransport } from "./build";
 import { DEFAULT_API_KEY } from "./oauth/vllm";
 
@@ -28,7 +29,7 @@ export const vllmTransport: ProviderTransport = {
 		if (!credential) return { model, options };
 		return {
 			model: credential.baseUrl ? { ...model, baseUrl: credential.baseUrl } : model,
-			options: { ...options, apiKey: credential.token },
+			options: { ...options, apiKey: credential.token === DEFAULT_API_KEY ? NO_AUTH_SENTINEL : credential.token },
 		};
 	},
 	prepareModelDiscovery: config => {

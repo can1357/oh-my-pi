@@ -11,7 +11,7 @@ export const DEFAULT_API_KEY = "vllm-local";
  * The endpoint is prompted first (default: local no-auth server) because vLLM
  * servers are self-hosted at arbitrary URLs. The optional key falls back to
  * `vllm-local` for no-auth servers. Both are stored as JSON so request setup
- * targets the endpoint the user chose.
+ * targets the endpoint the user typed. An empty endpoint stores no `baseUrl`, so the model's configured or catalog URL still applies.
  */
 export async function loginVllm(options: OAuthController): Promise<string> {
 	if (!options.onPrompt) {
@@ -25,7 +25,7 @@ export async function loginVllm(options: OAuthController): Promise<string> {
 	if (options.signal?.aborted) {
 		throw new AIError.LoginCancelledError();
 	}
-	const baseUrl = baseUrlInput.trim().replace(/\/+$/, "") || DEFAULT_BASE_URL;
+	const typedBaseUrl = baseUrlInput.trim().replace(/\/+$/, "");
 
 	options.onAuth?.({
 		url: "https://docs.vllm.ai/en/latest/serving/openai_compatible_server.html",
@@ -41,5 +41,5 @@ export async function loginVllm(options: OAuthController): Promise<string> {
 	}
 	const token = apiKeyInput.trim() || DEFAULT_API_KEY;
 
-	return JSON.stringify({ token, baseUrl });
+	return JSON.stringify(typedBaseUrl ? { token, baseUrl: typedBaseUrl } : { token });
 }
