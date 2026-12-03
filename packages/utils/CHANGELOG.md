@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed generated browser header overrides duplicating differently cased header names ([#21628](https://github.com/can1357/oh-my-pi/pull/21628) by [@dogac-fal](https://github.com/dogac-fal)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Added
