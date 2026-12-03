@@ -174,7 +174,10 @@ export interface SubagentSpawnSpec {
 	model: string | null;
 	/** Configured thinking level the spawn passed; null where it passed none. */
 	thinkingLevel: ConfiguredThinkingLevel | null;
-	/** The spawn's effort ceiling; absent when it set none. */
+	/**
+	 * The `task.maxEffort` the spawn's effort ceiling ran under; absent when it set none. A level, never the per-model
+	 * resolver: each build lowers it on its model by the live `task.maxEffortByModel`.
+	 */
 	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
@@ -199,7 +202,6 @@ type SpawnSpecOptionKeys =
 	| keyof SpawnSpecIdentity
 	| StoredToolOptionKeys
 	| "thinkingLevel"
-	| "thinkingLevelCeiling"
 	| "outputSchema";
 
 /**
@@ -207,8 +209,8 @@ type SpawnSpecOptionKeys =
  * `mountedToolNames` as they are once `createAgentSession` returned.
  */
 export interface SpawnSpecInputs {
-	/** The session options the spawn built. */
-	options: Pick<CreateAgentSessionOptions, SpawnSpecOptionKeys>;
+	/** The session options the spawn built, with its effort ceiling as the level the spec stores. */
+	options: Pick<CreateAgentSessionOptions, SpawnSpecOptionKeys> & { thinkingLevelCeiling?: Effort };
 	prompt: Omit<SubagentPromptInputs, ProcessLocalPromptKeys>;
 	wake: IrcWakeTurnMonitorOptions;
 	/** Identity (`formatModelStringWithRouting`) of the model the session started on; null when none. */

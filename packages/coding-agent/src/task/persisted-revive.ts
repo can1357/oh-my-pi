@@ -445,9 +445,10 @@ function isPerCallRecord(parts: SpawnSpecParts, init: PersistedSessionInit): boo
 }
 
 /**
- * The spawn's effort ceiling as the record stores it. A per-call spawn always stores one, the live `task.maxEffort`
- * it ran under, so a per-call record that holds none (an older record, or a thinking part without its ceiling) is
- * held to the live `task.maxEffort`, never to no ceiling.
+ * The spawn's effort ceiling as the record stores it, the `task.maxEffort` it ran under. A per-call spawn always
+ * stores one, so a per-call record that holds none (an older record, or a thinking part without its ceiling) stands
+ * on the live `task.maxEffort`, never on no ceiling. Each build lowers the level on its model by the live
+ * `task.maxEffortByModel` ({@link liveEffortCeiling}); for such a record that is `main`'s live `taskEffortCeiling`.
  */
 function storedEffortCeiling(parts: SpawnSpecParts, perCall: boolean, settings: Settings): Effort | undefined {
 	return parts.thinking?.thinkingLevelCeiling ?? (perCall ? cfgTaskMaxEffort.get(settings) : undefined);

@@ -110,17 +110,20 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
+import { canArmPrewalkHandoff } from "../session/prewalk";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, type PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
-	assertModelSupportsEffortCeiling,
+	assertModelFitsTaskEffortCeiling,
 	clampThinkingLevelToCeiling,
+	effortCeilingFor,
 	parseConfiguredThinkingLevel,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	type TaskEffort,
+	type ThinkingLevelCeiling,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
@@ -190,7 +193,6 @@ import {
 	cfgTaskPrewalk,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
-	cfgTaskMaxEffort,
 	cfgTaskSoftRequestBudgetNotice,
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
@@ -200,6 +202,7 @@ import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	taskEffortCeiling,
 } from "./settings";
 import {
 	cfgTierSubagent,
@@ -5136,11 +5139,18 @@ function narrowedToLive(stored: boolean | undefined, allowed: boolean | undefine
 	return allowed === false ? false : stored;
 }
 
-/** The spawn's effort ceiling, lowered to the live `task.maxEffort` when that is lower. */
-export function liveEffortCeiling(ceiling: Effort | undefined, settings: Settings): Effort | undefined {
+/**
+ * The effort ceiling of a build whose spawn spec stores `ceiling`: `main`'s task ceiling as the live settings give
+ * it ({@link taskEffortCeiling}: `task.maxEffort`, lowered on each model by `task.maxEffortByModel`), never above
+ * `ceiling`, the `task.maxEffort` the spawn ran under. Where a per-model entry is set it is a resolver, so the session
+ * re-derives it for whichever model it runs on, as a spawn's does; undefined where the spawn set no ceiling.
+ */
+export function liveEffortCeiling(ceiling: Effort | undefined, settings: Settings): ThinkingLevelCeiling | undefined {
 	if (ceiling === undefined) return undefined;
-	const maxEffort = cfgTaskMaxEffort.get(settings);
-	return THINKING_EFFORTS.indexOf(maxEffort) < THINKING_EFFORTS.indexOf(ceiling) ? maxEffort : ceiling;
+	const live = taskEffortCeiling(settings);
+	const capped = (effort: Effort | undefined): Effort =>
+		effort !== undefined && THINKING_EFFORTS.indexOf(effort) < THINKING_EFFORTS.indexOf(ceiling) ? effort : ceiling;
+	return typeof live === "function" ? model => capped(live(model)) : capped(live);
 }
 
 /**
@@ -5195,18 +5205,17 @@ export function liveAgentAccountPools(
 }
 
 /**
- * Holds each model a per-call worker dispatches to `approve`, then to the effort ceiling: a model that cannot
- * run at or below it is refused. `ceiling` is read at each call, so a ceiling over a live setting is taken as
+ * Holds each model a per-call worker dispatches to `approve`, then to the effort ceiling for that model: a model that
+ * cannot run at or below it is refused. `ceiling` is read at each call, so a ceiling over a live setting is taken as
  * that setting is then.
  */
 export function perCallModelAssertion(
 	approve: (model: Model) => void,
-	ceiling: () => Effort | undefined,
+	ceiling: () => ThinkingLevelCeiling | undefined,
 ): (model: Model) => void {
 	return model => {
 		approve(model);
-		const effort = ceiling();
-		if (effort) assertModelSupportsEffortCeiling(model, effort);
+		assertModelFitsTaskEffortCeiling(model, ceiling());
 	};
 }
 
@@ -5228,11 +5237,11 @@ export function subagentDispatchAssertion(
 	};
 }
 
-/** Holds a per-call worker's request to an approved model that can run at or below the spawn's effort ceiling. */
+/** Holds a per-call worker's request to an approved model that can run at or below the spawn's ceiling for it. */
 function perCallDispatchApproval(
 	grants: PerCallModelGrants,
 	modelRegistry: ModelRegistry,
-	ceiling: Effort | undefined,
+	ceiling: ThinkingLevelCeiling | undefined,
 ): (model: Model) => void {
 	return perCallModelAssertion(
 		model => assertPerCallModelApproved(model, grants, modelRegistry),
@@ -6153,9 +6162,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// A per-call `model` is caller-chosen too, so its `:level` is held to the same
 			// ceiling, and a model whose lowest effort is above it fails the spawn
 			// exactly as an `effort` hint does.
+			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
+			// the resolver and re-derives it for whichever model a fallback lands on.
 			const spawnEffortCeiling =
-				options.effort !== undefined || options.perCallModelGrants ? cfgTaskMaxEffort.get(settings) : undefined;
-			if (model && spawnEffortCeiling) assertModelSupportsEffortCeiling(model, spawnEffortCeiling);
+				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
+			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
+			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
 			// A per-call `model`'s explicit `:level` comes from the same caller as
 			// `effort` and is the more precise of the two, so it wins; `:auto`
 			// names no level and leaves the hint in charge.
@@ -6163,11 +6175,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
 			const effortLevel =
 				options.effort !== undefined && !perCallLevel
-					? resolveTaskEffortLevel(model, options.effort, spawnEffortCeiling)
+					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, spawnEffortCeiling)
+					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
 					: resolvedThinkingLevel;
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
@@ -6226,17 +6238,20 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
 			// unconditionally. The judgment runs only after the target is known to be
 			// usable; a non-arming or failed judgment leaves the spawn without prewalk.
+			// A tool list without any hand-off tool (a read-only agent, a plan-mode
+			// spawn) never reaches the hand-off, so it never prewalks either.
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants
+			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
 						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
 						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
 					});
 			const autoEntry =
-				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
+				unconditionalPattern === undefined && canPrewalk && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
 					: undefined;
 			const autoTarget = cfgPrewalkAutoTarget.get(settings);
@@ -6354,7 +6369,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					thinkingLevel: effectiveThinkingLevel,
-					thinkingLevelCeiling: spawnEffortCeiling,
+					// The spec holds a JSON level, never the resolver: the `task.maxEffort` the spawn ran under. Each
+					// build lowers it on its model by the live `task.maxEffortByModel` (`liveEffortCeiling`).
+					thinkingLevelCeiling: effortCeilingFor(spawnEffortCeiling, undefined),
 				},
 				prompt: {
 					id,

@@ -1,22 +1,24 @@
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
-import { assertModelSupportsEffortCeiling, modelSupportsEffortCeiling } from "../thinking/levels";
+import { assertModelFitsTaskEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ExplicitBuildModel, RevivedModels } from "./executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "./model-approval";
 
-/** The message of an effort ceiling `model` cannot run at or below: the spawn's own, which names both. */
-function ceilingMiss(model: Model, ceiling: Effort): string {
+/**
+ * The message where `model` cannot run at or below its effort ceiling under `ceiling`: the spawn's own, which names
+ * both and the setting that set it (`task.maxEffort`, or a `task.maxEffortByModel` entry). Undefined where it can.
+ */
+function ceilingMiss(model: Model, ceiling: ThinkingLevelCeiling | undefined): string | undefined {
 	try {
-		assertModelSupportsEffortCeiling(model, ceiling);
+		assertModelFitsTaskEffortCeiling(model, ceiling);
 	} catch (error) {
 		return error instanceof Error ? error.message : String(error);
 	}
-	return "";
+	return undefined;
 }
 
 /**
@@ -39,22 +41,21 @@ export function dispatchRefusal(identity: string, model: Model, guard: DispatchG
 /**
  * Why `model`, which `identity` resolved to, cannot start a revive: the registry does not serve it, its provider has
  * no credential, `guard` refuses it (offline mode holds requests to another provider), or it cannot run at or below
- * `ceiling`. Undefined where it can.
+ * its ceiling under `ceiling`. Undefined where it can.
  */
 export function unusableModelReason(
 	models: RevivedModels,
 	modelRegistry: ModelRegistry,
 	identity: string,
 	model: Model | undefined,
-	ceiling: Effort | undefined,
+	ceiling: ThinkingLevelCeiling | undefined,
 	guard?: DispatchGuard,
 ): string | undefined {
 	if (!model) return models.notFoundMessage(identity);
 	if (!modelRegistry.hasConfiguredAuth(model)) return `Model "${identity}" has no credential`;
 	const refusal = dispatchRefusal(identity, model, guard);
 	if (refusal !== undefined) return refusal;
-	if (ceiling && !modelSupportsEffortCeiling(model, ceiling)) return ceilingMiss(model, ceiling);
-	return undefined;
+	return ceilingMiss(model, ceiling);
 }
 
 /** A cold revive's model, and the notice its session records where that model runs above the effort ceiling. */
@@ -78,7 +79,7 @@ export async function chooseColdReviveModel(args: {
 	level: ConfiguredThinkingLevel | undefined;
 	models: RevivedModels;
 	modelRegistry: ModelRegistry;
-	ceiling: Effort | undefined;
+	ceiling: ThinkingLevelCeiling | undefined;
 	fallback: Model | undefined;
 	mayUseParent: boolean;
 	guard: DispatchGuard | undefined;
@@ -102,9 +103,10 @@ export async function chooseColdReviveModel(args: {
 			throw new Error(`Cannot revive subagent "${id}": ${reason}, and ${refusal}. The agent was not revived.`);
 		}
 	}
-	if (fallback && ceiling && !modelSupportsEffortCeiling(fallback, ceiling)) {
+	const fallbackMiss = fallback && ceilingMiss(fallback, ceiling);
+	if (fallback && fallbackMiss) {
 		const lowest = minimumSupportedEffort(fallback);
-		const ceilingNotice = `${reason}, and ${ceilingMiss(fallback, ceiling)}: subagent "${id}" runs on ${modelName} at its lowest effort, ${lowest}, above that ceiling.`;
+		const ceilingNotice = `${reason}, and ${fallbackMiss}: subagent "${id}" runs on ${modelName} at its lowest effort, ${lowest}, above that ceiling.`;
 		logger.warn(ceilingNotice, { subagent: id, model: modelName });
 		return { model: { kind: "model", model: fallback, thinkingLevel: lowest, levelHeld: true }, ceilingNotice };
 	}
@@ -127,7 +129,7 @@ export async function choosePerCallModel(args: {
 	models: RevivedModels;
 	modelRegistry: ModelRegistry;
 	approve: (model: Model) => void;
-	ceiling: Effort | undefined;
+	ceiling: ThinkingLevelCeiling | undefined;
 	fallback: Model | undefined;
 	mayUseParent: boolean;
 	guard: DispatchGuard | undefined;
@@ -158,7 +160,7 @@ export async function choosePerCallModel(args: {
 		);
 	}
 	approve(fallback);
-	if (ceiling) assertModelSupportsEffortCeiling(fallback, ceiling);
+	assertModelFitsTaskEffortCeiling(fallback, ceiling);
 	logger.warn(reason ?? models.notFoundMessage(identity), { subagent: id, model: fallbackName });
 	return { kind: "model", model: fallback, thinkingLevel: args.level };
 }

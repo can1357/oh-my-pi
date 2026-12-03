@@ -540,9 +540,10 @@ the wrong shape takes the value a file without `spawnSpec` gets, and a `spawnSpe
 A revive from the file takes credentials, the cost gate and the parent's inputs from the live
 process, and its wake limits are the tighter of the stored and the live ones; a file without
 `spawnSpec` gets the live `task.maxRuntimeMs`. A stored model that the registry no longer serves,
-whose provider has no credential, or that cannot run at or below the live `task.maxEffort` is
-replaced by the live parent's model, with a warning that names the cause and both models. Where
-the parent's model cannot run at or below that ceiling either, the subagent still revives, on the
+whose provider has no credential, or that cannot run at or below the live `task.maxEffort` (lowered
+on that model by `task.maxEffortByModel`) is replaced by the live parent's model, with a warning
+that names the cause and both models. Where the parent's model cannot run at or below its own
+ceiling either, the subagent still revives, on the
 parent's model at its lowest effort, and its session records a visible
 `effort-ceiling-not-honoured` message that names both models and the ceiling. A per-call worker's
 fallback is held to the same ceiling and the current grants, and that revive is refused where the
