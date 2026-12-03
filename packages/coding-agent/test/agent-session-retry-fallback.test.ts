@@ -911,6 +911,28 @@ describe("AgentSession retry fallback", () => {
 			]);
 		});
 
+		it("does not count an assistant message that sent no request as a served turn", async () => {
+			const run = await fallBackWithCachedPrompt();
+			const served = run.session.messages.findLast(message => message.role === "assistant")!;
+			const status = run.session.getPromptCacheStatus()!;
+			// A later zero-usage marker (a gate stop) and a warm refresh that touched the entry after it.
+			run.session.agent.state.messages.push({
+				...served,
+				content: [],
+				usage: { ...served.usage, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				timestamp: served.timestamp + FALLBACK_CACHE_TTL_MS / 2,
+			});
+			vi.spyOn(run.session, "getPromptCacheStatus").mockImplementation(() => ({
+				...status,
+				touchedAt: Date.now() - 1,
+			}));
+
+			// One lifetime after the reply that did use the cache: revert, whatever the marker's time.
+			expect(
+				await run.promptAfter(FALLBACK_CACHE_TTL_MS, "Marker since, but no cache-serving turn: revert"),
+			).toEqual([MINI]);
+		});
+
 		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
 			const run = await fallBackWithCachedPrompt("cooldown-expiry");
 

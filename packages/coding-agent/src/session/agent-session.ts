@@ -7065,7 +7065,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
 		const status = this.getPromptCacheStatus(Date.now(), 0);
 		if (status?.state !== "warm" || status.ttlMs === undefined) return undefined;
-		const lastReply = this.messages.findLast(message => message.role === "assistant");
+		// Only a reply that read or wrote the cache served it; a gate-stop marker or an error sent nothing.
+		const lastReply = this.messages.findLast(
+			message =>
+				message.role === "assistant" &&
+				message.stopReason !== "error" &&
+				(message.usage.cacheRead > 0 || message.usage.cacheWrite > 0),
+		);
 		const servedAt = lastReply ? Math.min(status.touchedAt, lastReply.timestamp) : status.touchedAt;
 		return servedAt + status.ttlMs;
 	}
