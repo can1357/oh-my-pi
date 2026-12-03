@@ -544,6 +544,27 @@ describe("Tern's own work fold", () => {
 		expect(tools.find(node => node.p.name === "read")!.p).toMatchObject({ access: "read" });
 	});
 
+	it("keeps each tucked call one of main's own children, where Tern's work fold reads it", async () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		bash(ctx, "one");
+		reads(ctx, "r1");
+		bash(ctx, "two");
+		ctx.presentMessage(prompt("second"));
+		await using ui = await nativeShell(ctx.shell);
+
+		// Tucked, the calls draw compact; packed into one gapless column they would be nested
+		// calls, which Tern's fold never folds.
+		ctx.collapseOlderToolActivity();
+		expect(ui.surface().main.map(node => node.p.role)).toEqual([
+			"omp.user",
+			"omp.tool.bash",
+			"omp.tool.read",
+			"omp.tool.bash",
+			"omp.user",
+		]);
+	});
+
 	it("gets write access only from calls that changed files", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("change things"));
