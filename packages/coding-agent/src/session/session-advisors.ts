@@ -40,6 +40,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { failedRequestCredential } from "@oh-my-pi/pi-ai/auth/request-provenance";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -2292,7 +2293,12 @@ export class SessionAdvisors {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
-				{ error: message, modelId: currentModel.id, signal },
+				{
+					error: message,
+					modelId: currentModel.id,
+					signal,
+					...(assistantFailure ? failedRequestCredential(assistantFailure) : {}),
+				},
 			);
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
@@ -2317,6 +2323,7 @@ export class SessionAdvisors {
 					modelScoped: AIError.isModelScopedLimit(assistantFailure ?? error),
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
+					...(assistantFailure ? failedRequestCredential(assistantFailure) : {}),
 					signal,
 				},
 			);

@@ -18,6 +18,7 @@ import type { CredentialPool } from "./pool";
 import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
+	ApiKeyConfig,
 	ApiKeyCredential,
 	AuthApiKeyOptions,
 	AuthPeekOptions,
@@ -28,6 +29,7 @@ import type {
 	LimitsApi,
 	OAuthCredential,
 	OAuthRequestIdentity,
+	UsageLimitMarkResult,
 } from "./types";
 
 type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
@@ -44,12 +46,22 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
+/** Non-secret, stable fingerprint of a config-list entry; the entry text may be a literal key. */
+function configEntryFingerprint(entry: string): string {
+	return new Bun.CryptoHasher("sha256").update(entry).digest("hex").slice(0, 16);
+}
+
 /** Runtime (--api-key) and config (models.yml) key overrides plus the config-value resolver. */
 export class KeyOverrides {
 	#runtimeOverrides: Map<string, string> = new Map();
-	#configOverrides: Map<string, string> = new Map();
-	#configFallbacks: Map<string, string> = new Map();
+	#configOverrides: Map<string, ApiKeyConfig> = new Map();
+	#configFallbacks: Map<string, ApiKeyConfig> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
+	// Config text keys both maps, so a models.yml reload neither loses nor misattributes blocks.
+	/** Provider -> list entry -> blocked-until epoch ms. */
+	#entryBlocks: Map<string, Map<string, number>> = new Map();
+	/** Provider -> list entry -> key it last resolved to, for bearer-to-entry attribution. */
+	#entryKeys: Map<string, Map<string, string>> = new Map();
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
 		this.#configValueResolver = resolver ?? defaultConfigValueResolver;
@@ -74,18 +86,123 @@ export class KeyOverrides {
 		return this.#runtimeOverrides.get(provider);
 	}
 
-	configKey(provider: string): string | undefined {
+	configKey(provider: string): ApiKeyConfig | undefined {
 		return this.#configOverrides.get(provider);
 	}
 
 	/** Config value consulted only after stored OAuth/login credentials. */
-	fallbackKey(provider: string): string | undefined {
+	fallbackKey(provider: string): ApiKeyConfig | undefined {
 		return this.#configFallbacks.get(provider);
 	}
 
 	/** Resolve a config value (env var name, "!command", literal) to the secret. */
 	resolve(config: string): Promise<string | undefined> {
 		return this.#configValueResolver(config);
+	}
+
+	/** Resolve the provider's config override to the key a request should send. */
+	resolveConfigKey(provider: string): Promise<ResolvedApiKey | undefined> {
+		return this.#resolveConfig(provider, this.#configOverrides.get(provider));
+	}
+
+	/** Resolve the provider's config fallback to the key a request should send. */
+	resolveFallbackKey(provider: string): Promise<ResolvedApiKey | undefined> {
+		return this.#resolveConfig(provider, this.#configFallbacks.get(provider));
+	}
+
+	/** Resolve a list in priority order: the first unblocked entry that yields a key, else the first blocked one. */
+	async #resolveConfig(provider: string, config: ApiKeyConfig | undefined): Promise<ResolvedApiKey | undefined> {
+		if (config === undefined) return undefined;
+		if (typeof config === "string") {
+			const apiKey = await this.#configValueResolver(config);
+			return apiKey === undefined ? undefined : { apiKey };
+		}
+		const now = Date.now();
+		const served =
+			(await this.#firstResolvable(provider, config, now, false)) ??
+			(await this.#firstResolvable(provider, config, now, true));
+		return served && { apiKey: served.apiKey, configEntryId: configEntryFingerprint(served.entry) };
+	}
+
+	/** First list entry in the given blocked state that resolves to a key. */
+	async #firstResolvable(
+		provider: string,
+		config: readonly string[],
+		now: number,
+		blocked: boolean,
+	): Promise<{ entry: string; apiKey: string } | undefined> {
+		for (const entry of config) {
+			if ((this.#entryBlockedUntil(provider, entry, now) !== undefined) !== blocked) continue;
+			const apiKey = await this.#configValueResolver(entry);
+			if (!apiKey) continue;
+			let keys = this.#entryKeys.get(provider);
+			if (!keys) {
+				keys = new Map();
+				this.#entryKeys.set(provider, keys);
+			}
+			keys.set(entry, apiKey);
+			return { entry, apiKey };
+		}
+		return undefined;
+	}
+
+	#entryBlockedUntil(provider: string, entry: string, now: number): number | undefined {
+		const blocks = this.#entryBlocks.get(provider);
+		const until = blocks?.get(entry);
+		if (until === undefined) return undefined;
+		if (until > now) return until;
+		blocks?.delete(entry);
+		return undefined;
+	}
+
+	/**
+	 * Block the list entry that served a rejected request, found by its
+	 * `configEntryId` or else by the rejected bearer, along with any entry that
+	 * resolves to the same key. Returns `undefined` when the provider has no key
+	 * list or the entry cannot be identified, so nothing is blocked on a guess.
+	 */
+	async blockConfigEntry(
+		provider: string,
+		failed: { configEntryId?: string; apiKey?: string } | undefined,
+		untilMs: number,
+	): Promise<UsageLimitMarkResult | undefined> {
+		if (this.#runtimeOverrides.has(provider)) return undefined;
+		const config = this.#configOverrides.get(provider) ?? this.#configFallbacks.get(provider);
+		if (config === undefined || typeof config === "string") return undefined;
+		const keys = this.#entryKeys.get(provider);
+		const entry =
+			failed?.configEntryId !== undefined
+				? config.find(candidate => configEntryFingerprint(candidate) === failed.configEntryId)
+				: failed?.apiKey !== undefined
+					? config.find(candidate => keys?.get(candidate) === failed.apiKey)
+					: undefined;
+		if (entry === undefined) return undefined;
+		const now = Date.now();
+		let blocks = this.#entryBlocks.get(provider);
+		if (!blocks) {
+			blocks = new Map();
+			this.#entryBlocks.set(provider, blocks);
+		}
+		const blockedUntilMs = Math.max(this.#entryBlockedUntil(provider, entry, now) ?? 0, untilMs);
+		const rejectedKey = keys?.get(entry) ?? failed?.apiKey;
+		const rejected = new Set([entry]);
+		blocks.set(entry, blockedUntilMs);
+		// `switched` is what the next request will actually send. An entry that
+		// resolves to the rejected key would resend it, so it is blocked too.
+		let next = await this.#firstResolvable(provider, config, now, false);
+		while (next && next.apiKey === rejectedKey) {
+			rejected.add(next.entry);
+			blocks.set(next.entry, blockedUntilMs);
+			next = await this.#firstResolvable(provider, config, now, false);
+		}
+		if (next) return { switched: true, blockedUntilMs };
+		let retryAtMs: number | undefined;
+		for (const sibling of config) {
+			if (rejected.has(sibling)) continue;
+			const until = this.#entryBlockedUntil(provider, sibling, now);
+			if (until !== undefined && (retryAtMs === undefined || until < retryAtMs)) retryAtMs = until;
+		}
+		return { switched: false, retryAtMs, blockedUntilMs };
 	}
 
 	/**
@@ -118,7 +235,7 @@ export class KeyOverrides {
 	 * this so their default key reference (e.g. an unset env-var name, which
 	 * resolves to its literal text) cannot shadow the key the user logged in with.
 	 */
-	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
+	setConfig(provider: string, apiKeyConfig: ApiKeyConfig, options?: { fallback?: boolean }): void {
 		if (options?.fallback) {
 			this.#configOverrides.delete(provider);
 			this.#configFallbacks.set(provider, apiKeyConfig);
@@ -295,9 +412,8 @@ export class KeyCascade implements KeysApi {
 			return runtimeKey;
 		}
 
-		const configKey = this.#deps.overrides.configKey(provider);
-		if (configKey !== undefined) {
-			return await this.#deps.overrides.resolve(configKey);
+		if (this.#deps.overrides.configKey(provider) !== undefined) {
+			return (await this.#deps.overrides.resolveConfigKey(provider))?.apiKey;
 		}
 
 		await this.#deps.pool.adoptExternalChanges();
@@ -347,8 +463,9 @@ export class KeyCascade implements KeysApi {
 			return this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
 		}
 
-		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
-		if (fallbackKey !== undefined) return this.#deps.overrides.resolve(fallbackKey);
+		if (this.#deps.overrides.fallbackKey(provider) !== undefined) {
+			return (await this.#deps.overrides.resolveFallbackKey(provider))?.apiKey;
+		}
 
 		const envKey = getEnvApiKey(provider);
 		if (envKey) return envKey;
@@ -450,17 +567,17 @@ export class KeyCascade implements KeysApi {
 		);
 	}
 
-	/** A key with no stored row behind it, flagged while it is refused the request's service tier. */
+	/** Add the service-tier refusal flag without changing the selected key's identity. */
 	#unstoredKey(
 		provider: string,
-		apiKey: string | undefined,
+		resolved: ResolvedApiKey | undefined,
 		options: AuthApiKeyOptions | undefined,
 	): ResolvedApiKey | undefined {
-		if (apiKey === undefined) return undefined;
+		if (resolved === undefined) return undefined;
 		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
 		return tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
-			? { apiKey, serviceTierUnavailable: true }
-			: { apiKey };
+			? { ...resolved, serviceTierUnavailable: true }
+			: resolved;
 	}
 
 	/** Pin a chosen stored API key to the session and resolve its bearer. */
@@ -543,7 +660,7 @@ export class KeyCascade implements KeysApi {
 		// Runtime override takes highest priority
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
-			return this.#unstoredKey(provider, runtimeKey, options);
+			return this.#unstoredKey(provider, { apiKey: runtimeKey }, options);
 		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
@@ -559,7 +676,7 @@ export class KeyCascade implements KeysApi {
 		}
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
-			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolveConfigKey(provider), options);
 		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -630,11 +747,11 @@ export class KeyCascade implements KeysApi {
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
 		if (fallbackKey !== undefined) {
-			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolveFallbackKey(provider), options);
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) return this.#unstoredKey(provider, { apiKey: envKey }, options);
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
@@ -764,7 +881,7 @@ export class KeyCascade implements KeysApi {
 		this.#deps.overrides.removeRuntime(provider);
 	}
 
-	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
+	setConfig(provider: string, apiKeyConfig: ApiKeyConfig, options?: { fallback?: boolean }): void {
 		this.#deps.overrides.setConfig(provider, apiKeyConfig, options);
 	}
 

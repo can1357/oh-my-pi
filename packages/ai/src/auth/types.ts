@@ -25,6 +25,12 @@ import type {
 /** Default remaining quota protected for accounts without an explicit policy override. */
 export const DEFAULT_USAGE_RESERVE_PCT = 10;
 
+/**
+ * Config-sourced API key reference (env var name, `!command`, or literal), or
+ * an ordered list of them where earlier entries are preferred.
+ */
+export type ApiKeyConfig = string | readonly string[];
+
 /** Stored API key used by credential selection. */
 export type ApiKeyCredential = {
 	type: "api_key";
@@ -825,6 +831,8 @@ export type MarkUsageLimitOptions = {
 	modelId?: string;
 	apiKey?: string;
 	credentialId?: number;
+	/** `ResolvedApiKey.configEntryId` of the failed request, when a config key list served it; `credentialId` takes precedence. */
+	configEntryId?: string;
 	signal?: AbortSignal;
 };
 
@@ -858,6 +866,8 @@ export type RotateCredentialOptions = {
 	baseUrl?: string;
 	apiKey?: string;
 	credentialId?: number;
+	/** `ResolvedApiKey.configEntryId` of the failed request, when a config key list served it. */
+	configEntryId?: string;
 	signal?: AbortSignal;
 	/** Whether to wait for a briefly blocked sibling; defaults to true. The failed credential is blocked either way. */
 	waitForSibling?: boolean;
@@ -1119,8 +1129,13 @@ export interface KeysApi {
 	 * `fallback: true` ranks the value below stored OAuth and `/login`
 	 * credentials instead, so a provider's default key reference cannot shadow
 	 * a key the user logged in with.
+	 *
+	 * A list is an ordered set of keys: requests use the first entry that is
+	 * not blocked and resolves to a non-empty value; `limits.rotate` and
+	 * `limits.markReached` block the entry that served a rejected request so
+	 * the next one takes over.
 	 */
-	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void;
+	setConfig(provider: string, apiKeyConfig: ApiKeyConfig, options?: { fallback?: boolean }): void;
 	/**
 	 * Remove a single config-sourced API key (override or fallback).
 	 */

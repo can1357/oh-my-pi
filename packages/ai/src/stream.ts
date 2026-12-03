@@ -21,6 +21,7 @@ import {
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
+import { stampRequestConfigEntry } from "./auth/request-provenance";
 import { getCustomApi } from "./api-registry";
 import {
 	type ApiKeyResolution,
@@ -847,6 +848,7 @@ function streamSimpleRequest<TApi extends Api>(
 			};
 			const credential = typeof resolved === "object" ? resolved : undefined;
 			const credentialId = credential?.credentialId;
+			const configEntryId = credential?.configEntryId;
 			// A credential known not to offer the requested tier serves at standard
 			// speed; sending the tier anyway would only buy a rejected round trip.
 			const withheldTier = credential?.serviceTierUnavailable === true && requestOptions.serviceTier !== undefined;
@@ -869,6 +871,12 @@ function streamSimpleRequest<TApi extends Api>(
 						if ("partial" in event) event.partial.credentialId = credentialId;
 						else if (event.type === "done") event.message.credentialId = credentialId;
 						else event.error.credentialId = credentialId;
+					}
+					if (configEntryId !== undefined) {
+						stampRequestConfigEntry(
+							"partial" in event ? event.partial : event.type === "done" ? event.message : event.error,
+							configEntryId,
+						);
 					}
 					if (event.type === "done") tagWithheldTier(event.message);
 					if (!emittedReplayUnsafeEvent && event.type === "start") {
@@ -900,6 +908,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (!outer.done) {
 					const result = await inner.result();
 					if (credentialId !== undefined) result.credentialId = credentialId;
+					if (configEntryId !== undefined) stampRequestConfigEntry(result, configEntryId);
 					tagWithheldTier(result);
 					outer.end(result);
 				}
