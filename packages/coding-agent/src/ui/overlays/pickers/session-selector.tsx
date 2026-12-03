@@ -700,7 +700,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				label,
 				...(detail ? { detail } : {}),
 				...(badges.length ? { badges } : {}),
-				facts: { when: pickerAge(session.modified.getTime(), at), size: formatBytes(session.size) },
+				facts: {
+					when: pickerAge(session.modified.getTime(), at),
+					size: formatBytes(session.size),
+					...(session.model ? { model: session.model } : {}),
+				},
 				title: `${session.cwd ? `${shortenPath(session.cwd)} · ` : ""}${pickerDate(session.modified.getTime())} · ${formatBytes(session.size)}`,
 			};
 		});
@@ -797,6 +801,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					current: session.path === props.currentSessionPath,
 					pinned: pinned.has(session.id),
 					status: session.status,
+					model: session.model ?? "",
 					fork: session.parentSessionPath !== undefined,
 				};
 			},
@@ -911,6 +916,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				columns={[
 					{ id: "when", format: "time", priority: 80 },
 					{ id: "size", format: "dim" },
+					{ id: "model", format: "dim" },
 				]}
 				items={items}
 				order={order}

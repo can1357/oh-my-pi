@@ -215,13 +215,6 @@ async function addDirectoryToArchive(
 	}
 }
 
-/** Get recent log entries for display (tail-limited to avoid OOM on large files). */
-export async function getLogText(): Promise<string> {
-	// The file transport batches writes; include this process's latest records.
-	logger.flush();
-	return readLastLines(getLogPath(), MAX_LOG_LINES);
-}
-
 /**
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
