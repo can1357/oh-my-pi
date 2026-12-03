@@ -43,6 +43,7 @@ import {
 	resolveAutoBackgroundWaitMs,
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
+import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -68,6 +69,7 @@ import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./s
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
 import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
@@ -1156,8 +1158,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			builtins: shellBuiltins(shellConfig.env),
 		});
 	}
-	/** Schema variant for the live `async.enabled` and `launch.enabled` settings and PTY availability. */
+	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
 	get parameters(): BashToolSchema {
+		const variant = this.#schemaVariant();
+		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+		if (!(maxTimeout > 0)) return variant;
+		// Name the configured ceiling so the model can request a timeout it can actually get (#21328).
+		if (this.#cappedParams?.variant !== variant || this.#cappedParams.maxTimeout !== maxTimeout) {
+			const ceiling = clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout);
+			const description = `${BASH_TIMEOUT_DESCRIPTION}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${ceiling}s)`;
+			// Same shape as the variant, only the description differs; merge on a union loses the inference.
+			const schema = variant.merge({
+				"timeout?": type("number").describe(description),
+			}) as unknown as BashToolSchema;
+			this.#cappedParams = { variant, maxTimeout, schema };
+		}
+		return this.#cappedParams.schema;
+	}
+	#cappedParams?: { variant: BashToolSchema; maxTimeout: number; schema: BashToolSchema };
+
+	#schemaVariant(): BashToolSchema {
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
 		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
@@ -1173,11 +1193,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	get #ptyAvailable(): boolean {
 		return this.session.hasUI && $env.PI_NO_PTY !== "1";
 	}
-	// Non-pty calls run alongside each other (the executor isolates overlapping
-	// runs on the same shell session); pty takes over the terminal UI and must
-	// run alone.
-	readonly concurrency = (args: Partial<BashToolInput>): "shared" | "exclusive" =>
-		args.pty === true ? "exclusive" : "shared";
 	readonly strict = true;
 
 	constructor(private readonly session: ToolSession) {}
@@ -1287,10 +1302,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	): Promise<{ env: Record<string, string>; script: string }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
-		const quote = (file: string): string => `'${file.replaceAll("'", `'\\''`)}'`;
 		try {
 			const sessionKey = sessionId ?? "";
-			const dump = `env -0 > ${quote(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quote(scriptPath)} 2>/dev/null`;
+			const dump = `env -0 > ${quotePosixArgument(dumpPath)} && { shopt -p expand_aliases; declare -f; alias -p; } > ${quotePosixArgument(scriptPath)} 2>/dev/null`;
 			const result = await executeBash(dump, {
 				cwd,
 				// The same shell options as the session's calls, so the copy is of that session's shell.
@@ -1983,6 +1997,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
+		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
+		// so it follows every earlier call, an earlier `ask` or pty included.
+		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
+		if (earlier) await earlier;
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the

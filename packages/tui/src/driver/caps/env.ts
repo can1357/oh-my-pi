@@ -183,6 +183,8 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		emoji: emojiSupportFor(id, env),
 		styledUnderlines: TERMINAL_PROFILES[id].styledUnderlines,
 		italics: italicsDefault(env),
+		// Only the Glyph Protocol handshake confirms in-band icons.
+		glyphs: false,
 	};
 }
 

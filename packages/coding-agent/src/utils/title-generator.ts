@@ -346,36 +346,6 @@ export async function generateSessionTitle(
 	}
 }
 
-export async function generateTitleOnline(
-	firstMessage: string,
-	registry: ModelRegistry,
-	settings: Settings,
-	sessionId?: string,
-	currentModel?: Model<Api>,
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined,
-	signal?: AbortSignal,
-	customSystemPrompt?: string,
-	credentialSourceSessionId?: string,
-	onUsage?: TitleUsageReporter,
-): Promise<string | null> {
-	const models = getTitleModels(registry, settings, currentModel);
-	if (models.length === 0) {
-		logger.warn("title-generator: no title model found", { titleSessionId: sessionId, reason: "no-title-model" });
-		return null;
-	}
-	return generateTitleOnlineWithModels(
-		firstMessage,
-		models,
-		registry,
-		sessionId,
-		metadataResolver,
-		signal,
-		customSystemPrompt,
-		credentialSourceSessionId,
-		onUsage,
-	);
-}
-
 async function generateTitleOnlineWithModels(
 	firstMessage: string,
 	models: Model<Api>[],
@@ -670,27 +640,11 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 	return sanitizeTerminalTitlePart(baseName);
 }
 
-export function formatSessionTerminalTitle(sessionName: string | undefined, cwd?: string): string {
-	const label = sanitizeTerminalTitlePart(sessionName) ?? getFallbackTerminalTitle(cwd);
-	return label ? `${DEFAULT_TERMINAL_TITLE}: ${label}` : DEFAULT_TERMINAL_TITLE;
-}
-
 /**
- * Set the terminal title through the native Win32 API or OSC 0.
- *
- * Repeating the same sanitized title is a no-op on every platform, unless
- * another process replaced the Windows console title in between.
- */
-export function setTerminalTitle(title: string): void {
-	writeTerminalTitle(title);
-}
-
-/**
- * The sink every title write funnels through — and it is exported via
- * {@link setTerminalTitle}, so the teardown latch belongs HERE, not only on
- * the composed-state path: a direct importer firing from a delayed callback
- * after `disposeTerminalTitleState()` would otherwise write straight into the
- * parent shell's tab whose title teardown just restored.
+ * The sink every title write funnels through, so the teardown latch lives
+ * here: a write firing from a delayed callback after
+ * `disposeTerminalTitleState()` would otherwise land in the parent shell's tab
+ * whose title teardown just restored.
  *
  * When `recomposeStaticOnFailure` is set (only the composed working title
  * passes it), a native-path failure on Windows re-composes the title with the
