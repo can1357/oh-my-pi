@@ -49,7 +49,7 @@ function mount(callbacks: PluginSelectorCallbacks = { onSelect: () => {}, onCanc
 		if (bubbleKey(path, key)) return;
 		widgetFor(picker)?.key?.(picker, key, widgetContext(path, { focus: () => {}, pageRows: rows }));
 	};
-	const rawRows = (): string[] => paintNode(env, root, 80, rows).rows;
+	const rawRows = (): readonly string[] => paintNode(env, root, 80, rows).rows;
 	const paint = (): string => rawRows().map(stripEscapes).join("\n");
 	const typeText = (text: string): void => {
 		for (const ch of text) press(ch);
