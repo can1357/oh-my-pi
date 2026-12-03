@@ -1032,16 +1032,24 @@ impl GitRepo {
 		))
 	}
 
-	/// Whether worktree `data` at repo-relative `path` (`/`-separated) is the
-	/// blob HEAD records there, compared as `git add` would stage it (clean
-	/// filters, line endings). `false` when HEAD is unborn or holds no file at
-	/// `path`, and for reftable repositories, which cannot be read in-process.
+	/// Whether a change of repo-relative `path` (`/`-separated) from `before`
+	/// to `after` (`None`: no file) leaves it as Git itself would: `after` is
+	/// the blob HEAD records there, or, for a deletion, neither HEAD nor the
+	/// index has the path and the object database stores `before` (content Git
+	/// once tracked, not an uncommitted file). Content is compared as `git add`
+	/// would stage it (clean filters, line endings). `false` for an unborn HEAD
+	/// and for reftable repositories, which cannot be read in-process.
 	///
 	/// # Errors
 	///
-	/// Fails when the repository, HEAD's commit or tree, or a clean filter
-	/// cannot be read.
-	pub fn head_holds(&self, path: &str, data: &[u8]) -> Result<bool> {
+	/// Fails when the repository, HEAD's commit or tree, the index, or a clean
+	/// filter cannot be read.
+	pub fn checked_out(
+		&self,
+		path: &str,
+		before: Option<&[u8]>,
+		after: Option<&[u8]>,
+	) -> Result<bool> {
 		const OP: &str = "git ls-tree";
 		if self.is_reftable() {
 			return Ok(false);
@@ -1056,26 +1064,28 @@ impl GitRepo {
 			.map_err(|e| Error::backend(OP, e))?
 			.tree()
 			.map_err(|e| Error::backend(OP, e))?;
-		let Some(entry) = tree
+		let entry = tree
 			.lookup_entry_by_path(path)
-			.map_err(|e| Error::backend(OP, e))?
-			.filter(|entry| entry.mode().is_blob())
-		else {
-			return Ok(false);
-		};
-		let id = entry.object_id();
-		let blob_id = |data: &[u8]| {
-			gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
-				.map_err(|e| Error::backend(OP, e))
-		};
-		// Checkouts without conversion match byte for byte; only a mismatch pays
-		// for the filter pipeline.
-		if blob_id(data)? == id {
-			return Ok(true);
+			.map_err(|e| Error::backend(OP, e))?;
+		match (entry, after) {
+			(Some(entry), Some(data)) if entry.mode().is_blob() => {
+				let id = entry.object_id();
+				staged_blob_is(&repo, path, data, |staged| staged == id)
+			},
+			(None, None) => {
+				let Some(data) = before else {
+					return Ok(false);
+				};
+				if load_index_or_empty(&repo, OP)?
+					.entry_by_path(path.as_bytes().as_bstr())
+					.is_some()
+				{
+					return Ok(false);
+				}
+				staged_blob_is(&repo, path, data, |staged| repo.has_object(staged))
+			},
+			_ => Ok(false),
 		}
-		let staged =
-			WorktreeFilter::renormalizing(&repo, OP)?.worktree_to_git(path, data.to_vec())?;
-		Ok(blob_id(&staged)? == id)
 	}
 
 	/// Resolve Git LFS's local object directory.
@@ -1178,6 +1188,27 @@ impl GitRepo {
 			})
 			.collect()
 	}
+}
+
+/// Whether `matches` accepts the blob id of worktree `data` at `path`. Content
+/// Git wrote without conversion matches byte for byte; only a miss pays for
+/// the clean pipeline.
+fn staged_blob_is(
+	repo: &gix::Repository,
+	path: &str,
+	data: &[u8],
+	matches: impl Fn(gix::ObjectId) -> bool,
+) -> Result<bool> {
+	const OP: &str = "git hash-object";
+	let blob_id = |data: &[u8]| {
+		gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+			.map_err(|e| Error::backend(OP, e))
+	};
+	if matches(blob_id(data)?) {
+		return Ok(true);
+	}
+	let staged = WorktreeFilter::renormalizing(repo, OP)?.worktree_to_git(path, data.to_vec())?;
+	Ok(matches(blob_id(&staged)?))
 }
 
 fn nonempty(value: &str) -> Option<String> {
