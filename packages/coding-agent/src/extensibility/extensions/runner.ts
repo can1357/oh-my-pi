@@ -176,6 +176,8 @@ export interface ToolGuardCall {
 	 * call that is not the model's own (bridged from an eval cell), which may have used either.
 	 */
 	name?: string;
+	/** Waits for the batch's earlier calls this call observes; a guard that reads files awaits it first. */
+	earlier?: () => Promise<void> | undefined;
 }
 
 /**

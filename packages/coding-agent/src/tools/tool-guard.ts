@@ -930,6 +930,8 @@ export class ToolGuard {
 			if (endsRefusals) this.#endRefusals(toolCall.toolCallId);
 			return undefined;
 		}
+		// Targets, links and scripts are read as the batch's earlier calls leave them.
+		await toolCall.earlier?.();
 		const cwd = this.#host.cwd();
 		let targets: readonly string[] | undefined;
 		try {
