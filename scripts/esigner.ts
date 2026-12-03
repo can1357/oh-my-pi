@@ -124,6 +124,8 @@ export class ESigner {
 
 	constructor(options: ESignerOptions) {
 		this.#options = options;
+		secret(options.password);
+		if (options.totpSecret) secret(options.totpSecret);
 		this.#env = options.environment ?? ENVIRONMENTS.production;
 	}
 
@@ -211,7 +213,7 @@ export class ESigner {
 		const signatures = need(
 			await this.#csc("/csc/v0/signatures/signHash", {
 				credentialID: credentialId,
-				SAD: need(authorization, ["SAD"], isString),
+				SAD: secret(need(authorization, ["SAD"], isString)),
 				hash: hashes,
 				signAlgo: signer.signAlgo,
 				...(malwareBlock && { clientData: "MALWARE_SCAN" }),
@@ -275,10 +277,10 @@ export class ESigner {
 			// SMS credential: eSigner texts the code and only the caller can relay it.
 			await this.#csc("/csc/v0/credentials/sendOTP", { credentialID: credentialId }, { once: true });
 			if (!otp) throw new Error(`credential ${credentialId} uses SMS one-time passwords; pass an otp callback`);
-			return otp();
+			return secret(await otp());
 		}
-		if (totpSecret) return totp(totpSecret);
-		if (otp) return otp();
+		if (totpSecret) return secret(totp(totpSecret));
+		if (otp) return secret(await otp());
 		throw new Error("pass totpSecret or an otp callback to authorize signing");
 	}
 
@@ -292,7 +294,7 @@ export class ESigner {
 			}),
 		).then(reply => {
 			if (!reply.ok) throw new AccessTokenError(describe(reply));
-			return need(reply, ["access_token"], isString);
+			return secret(need(reply, ["access_token"], isString));
 		});
 		return this.#token;
 	}
@@ -322,6 +324,8 @@ async function request(url: string, body: object, token?: Promise<string>): Prom
 		method: "POST",
 		headers: { "content-type": "application/json", ...(bearer && { authorization: `Bearer ${bearer}` }) },
 		body: JSON.stringify(body),
+		// Overrides BUN_CONFIG_VERBOSE_FETCH, whose curl mode would print the bearer token and the body.
+		verbose: false,
 	});
 	const text = await response.text();
 	return { status: response.status, ok: response.ok, text, json: parseJson(text) };
@@ -351,10 +355,36 @@ function parseJson(text: string): unknown {
 	}
 }
 
-/** eSigner's `error_description`, else the raw reply. */
+/** eSigner's `error_description`, else the start of the raw reply; secrets redacted either way. */
 function describe(reply: Reply): string {
 	const description = field(reply.json, ["error_description"]);
-	return isString(description) ? description : `HTTP ${reply.status}: ${reply.text || "(empty body)"}`;
+	return redact(isString(description) ? description : `HTTP ${reply.status}: ${excerpt(reply)}`);
+}
+
+/** The reply body, cut to an error message's length. */
+function excerpt(reply: Reply): string {
+	return reply.text ? reply.text.slice(0, 500) : "(empty body)";
+}
+
+/**
+ * Credentials and tokens this process handled: error text from server replies is redacted against them, and
+ * under GitHub Actions each is masked in the job log, since only the `secrets.*` inputs are masked by default.
+ */
+const SECRETS = new Set<string>();
+
+/** Registers `value` as a secret and returns it. */
+function secret(value: string): string {
+	if (!value || SECRETS.has(value)) return value;
+	SECRETS.add(value);
+	if (process.env.GITHUB_ACTIONS === "true" && !/[\r\n]/.test(value)) process.stdout.write(`::add-mask::${value}\n`);
+	return value;
+}
+
+/** `text` with every registered secret, raw or JSON-escaped (as a server would echo it), replaced by `***`. */
+function redact(text: string): string {
+	for (const value of SECRETS)
+		text = text.replaceAll(value, "***").replaceAll(JSON.stringify(value).slice(1, -1), "***");
+	return text;
 }
 
 function field(json: unknown, keys: readonly string[]): unknown {
@@ -366,7 +396,9 @@ function field(json: unknown, keys: readonly string[]): unknown {
 /** The value at `keys` of a successful reply, checked by `guard`. */
 function need<T>(reply: Reply, keys: readonly string[], guard: (value: unknown) => value is T): T {
 	const value = field(reply.json, keys);
-	if (!guard(value)) throw new CscApiError(`eSigner reply lacks ${keys.join(".")}: ${reply.text}`, reply.status);
+	if (!guard(value)) {
+		throw new CscApiError(redact(`eSigner reply lacks ${keys.join(".")}: ${excerpt(reply)}`), reply.status);
+	}
 	return value;
 }
 
@@ -654,7 +686,12 @@ async function timestamp(tsaUrl: string, signature: Buffer): Promise<Buffer> {
 	const certReq = tlv(0x01, Uint8Array.of(0xff));
 	const query = der.seq(der.int(1n), der.seq(algorithm(OID.sha256), der.octets(imprint)), nonce, certReq);
 	const response = await retryTransient(() =>
-		fetch(tsaUrl, { method: "POST", headers: { "content-type": "application/timestamp-query" }, body: query }),
+		fetch(tsaUrl, {
+			method: "POST",
+			headers: { "content-type": "application/timestamp-query" },
+			body: query,
+			verbose: false,
+		}),
 	);
 	if (!response.ok) throw new Error(`timestamp authority ${tsaUrl} answered HTTP ${response.status}`);
 	// TimeStampResp { status PKIStatusInfo { PKIStatus, … }, timeStampToken ContentInfo }
@@ -840,7 +877,8 @@ async function main(argv: string[]): Promise<void> {
 
 if (import.meta.main) {
 	main(process.argv.slice(2)).catch((error: unknown) => {
-		console.error(`esigner: ${error instanceof Error ? error.message : String(error)}`);
+		// Messages only: a printed error object would show its fields and cause chain unredacted.
+		console.error(`esigner: ${redact(error instanceof Error ? error.message : String(error))}`);
 		process.exit(1);
 	});
 }
