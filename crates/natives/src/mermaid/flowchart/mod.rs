@@ -251,6 +251,9 @@ pub struct AsciiEdge {
 	pub path:             Vec<GridCoord>,
 	/// Index of the chosen pair of adjacent points in `path`.
 	pub label_segment:    Option<usize>,
+	/// A run that lost only because it needed a node's center widened: the
+	/// drawing tries its unshared stretch before a shared stroke.
+	pub label_fallback:   Option<usize>,
 	pub start_dir:        Dir,
 	pub end_dir:          Dir,
 	pub style:            EdgeStyle,

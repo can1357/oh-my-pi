@@ -382,6 +382,8 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 		Grow(bool, i32, Reverse<usize>),
 		Fits(usize),
 	}
+	// The best run demoted for needing a node's center widened.
+	let mut demoted = None;
 	let best = edge_data
 		.path
 		.array_windows()
@@ -403,20 +405,27 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 			});
 			// A run already wide enough keeps its node's center as it is.
 			let roomy = room >= span;
+			let rank = |fit| (visible, column.is_some(), fit);
 			let fit = if room >= label_width && (roomy || !grows_center) {
 				Fit::Fits(i)
 			} else {
+				if room >= label_width {
+					demoted = demoted.max(Some((rank(Fit::Fits(i)), i)));
+				}
 				Fit::Grow(column.is_some_and(|x| !centers.contains(&x)), room, Reverse(i))
 			};
 			let grown = column.filter(|_| !(roomy && grows_center));
-			((visible, column.is_some(), fit), i, grown)
+			(rank(fit), i, grown)
 		})
 		.max_by_key(|&(rank, ..)| rank);
-	let Some((_, index, column)) = best else {
+	let Some((rank, index, column)) = best else {
 		return;
 	};
 	let [a, b] = [edge_data.path[index], edge_data.path[index + 1]];
-	graph.edges[edge].label_segment = Some(index);
+	let edge_data = &mut graph.edges[edge];
+	edge_data.label_segment = Some(index);
+	edge_data.label_fallback =
+		demoted.and_then(|(prior, run)| (prior > rank && run != index).then_some(run));
 	if let Some(col) = column {
 		let required = required_column_width(graph, a.x.min(b.x), a.x.max(b.x), col, span);
 		let width = graph.column_width.entry(col).or_default();

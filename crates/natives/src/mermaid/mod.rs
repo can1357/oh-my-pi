@@ -416,6 +416,26 @@ mod tests {
 		);
 	}
 
+	/// A run demoted for needing a node widened still beats a stroke another
+	/// route shares.
+	#[test]
+	fn demoted_label_run_still_beats_a_shared_stroke() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 2,
+			padding_y: 3,
+			..RenderOptions::default()
+		};
+		let art = render("flowchart TD\nA --> A\nD ---|qbx| B\nD --- C", &options).unwrap();
+		let mut rows = art.lines().skip_while(|row| !row.contains("qbx"));
+		let label = rows.next().expect(&art);
+		let col = label[..label.find("qbx").unwrap()].chars().count() + 1;
+		// The label is on the stem into B, not the stroke shared with A's loop.
+		let mut rows = rows.skip_while(|row| row.chars().nth(col) == Some('│'));
+		assert_eq!(rows.next().and_then(|row| row.chars().nth(col)), Some('─'), "{art}");
+		assert_eq!(rows.nth(1).and_then(|row| row.chars().nth(col)), Some('B'), "{art}");
+	}
+
 	#[test]
 	fn moved_label_leaves_the_junction_visible() {
 		let art = assert_edge_labels_intact(

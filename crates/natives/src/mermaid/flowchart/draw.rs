@@ -664,6 +664,7 @@ fn edge_label(
 	drawing_path: Vec<DrawingCoord>,
 ) -> Option<EdgeLabel<'_>> {
 	let primary = edge.label_segment?;
+	let fallback = edge.label_fallback;
 	let line = [drawing_path[primary], drawing_path[primary + 1]];
 	let bias = (edge.path.first()?.y - edge.path.last()?.y).signum();
 	let lines = split_lines(&edge.text)
@@ -688,17 +689,18 @@ fn edge_label(
 		.collect::<Vec<_>>();
 	let width = lines.iter().map(|line| line.1).max().unwrap_or(0);
 	let run = LabelRun::new(line, width, lines.len() as i32, bias);
-	Some(EdgeLabel { id, layer, path: drawing_path, lines, width, run, primary })
+	Some(EdgeLabel { id, layer, path: drawing_path, lines, width, run, primary, fallback })
 }
 
 struct EdgeLabel<'a> {
-	id:      usize,
-	layer:   usize,
-	path:    Vec<DrawingCoord>,
-	primary: usize,
-	lines:   Vec<(Cow<'a, str>, i32)>,
-	width:   i32,
-	run:     LabelRun,
+	id:       usize,
+	layer:    usize,
+	path:     Vec<DrawingCoord>,
+	primary:  usize,
+	fallback: Option<usize>,
+	lines:    Vec<(Cow<'a, str>, i32)>,
+	width:    i32,
+	run:      LabelRun,
 }
 
 impl EdgeLabel<'_> {
@@ -1667,7 +1669,8 @@ fn draw_labels(
 		// A stroke other routes share reads as theirs too: try the stretch of
 		// the chosen run that only this route draws first, at its middle when
 		// only sharing moved the text off home. Obstacles drawn after sizing can
-		// split the chosen run. Then try the rest of this edge.
+		// split the chosen run. Next try the unshared stretch of the run that
+		// lost for needing a node widened, then the rest of this edge.
 		let run = &label.run;
 		let alone = |p| clear(p, CoverStroke::Alone(run.line));
 		along(run, true, CoverStroke::Alone)
@@ -1688,6 +1691,12 @@ fn draw_labels(
 				};
 				let (low, high) = (end(-1), end(1));
 				(low.0.midpoint(high.0), low.1.midpoint(high.1))
+			})
+			.or_else(|| {
+				let i = label.fallback?;
+				let line = [label.path[i], label.path[i + 1]];
+				let rows = label.lines.len() as i32;
+				along(&LabelRun::new(line, label.width, rows, 0), false, CoverStroke::Alone)
 			})
 			.or_else(|| on(run, true))
 			.or_else(|| {

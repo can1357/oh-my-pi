@@ -343,6 +343,7 @@ mod tests {
 			text: String::new(),
 			path: Vec::new(),
 			label_segment: None,
+			label_fallback: None,
 			start_dir: Dir::default(),
 			end_dir: Dir::default(),
 			style: EdgeStyle::Solid,
