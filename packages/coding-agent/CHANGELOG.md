@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- Fixed a stream rule (TTSR) rewind closing the turn's usage tally on the rewound request: the turn now shows one usage line, on its final answer, counting the rewound request too, also in a reloaded or rebuilt transcript; a rewind cancelled before its rerun shows the rewound request's usage on that reply, signalled by a new `ttsr_rewind_cancelled` session and RPC event ([#21607](https://github.com/can1357/oh-my-pi/pull/21607) by [@Xytronix](https://github.com/Xytronix))
+- Fixed a stream rule (TTSR) rewind dropping or splitting the turn's usage line; RPC clients get a new `ttsr_rewind_cancelled` event when a rewind does not rerun ([#21607](https://github.com/can1357/oh-my-pi/pull/21607) by [@Xytronix](https://github.com/Xytronix))
 - Fixed todo "Task not found" errors to explain tasks are named by exact text and list open task labels ([#20822](https://github.com/can1357/oh-my-pi/issues/20822))
 - Fixed omp crashing on startup on Windows when a junction-linked plugin is refused (e.g. inside Tern or over SSH); the plugin is now skipped with a warning ([#14315](https://github.com/can1357/oh-my-pi/issues/14315))
 - Fixed Cursor sessions growing by megabytes per turn: server records are stored once in the session blob store ([#15816](https://github.com/can1357/oh-my-pi/issues/15816))
