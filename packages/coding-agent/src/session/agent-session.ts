@@ -11079,7 +11079,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return this.#extensionRunner.createCommandContext();
 		}
 
-		const getSkills = () => this.skills;
+		// Frozen copies, as the extension runner hands out: extensions never edit the records `skill://` resolves.
+		const getSkills = () => this.skills.map(skill => Object.freeze({ ...skill }));
 		return {
 			ui: noOpUIContext,
 			mode: "print",
