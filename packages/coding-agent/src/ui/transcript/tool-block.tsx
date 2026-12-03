@@ -867,7 +867,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 		tone,
 		hidden: input.hidden || presentation === "hidden" ? true : undefined,
 		tools: view?.tools,
-		intent: callIntent(input.args),
+		intent: view?.intent ?? callIntent(input.args),
 		access: view?.access,
 		term: {
 			args: input.args,

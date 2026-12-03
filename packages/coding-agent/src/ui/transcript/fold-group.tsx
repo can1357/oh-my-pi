@@ -69,13 +69,10 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 	// No text child: the terminal row is the painter's alone, and natively the
 	// head and meta already carry the summary (a child repeating it painted a
 	// second, dotted line inside the card).
-	// A tool run's row sits inside a turn's work: as a note, Tern folds it into the
-	// work run around it instead of splitting that run.
 	return (
 		<card
 			role="omp.fold-group"
 			variant="bare"
-			{...(term().title !== undefined ? { chatPart: "note" as const } : {})}
 			collapsible
 			collapsed={display.folded}
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
