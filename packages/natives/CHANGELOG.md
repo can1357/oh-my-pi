@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.
+- `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.2] - 2026-12-03
 

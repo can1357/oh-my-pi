@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Concurrent `pr://…/diff` reads and greps of one pull request share one GitHub fetch and one copy of the diff, instead of each fetching and holding the whole diff (50 at once held over 3 GiB)
+- Concurrent `pr://…/diff` reads and greps of one pull request share one GitHub fetch and one copy of the diff, instead of each fetching and holding the whole diff (50 at once held over 3 GiB) ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.2] - 2026-12-03
 
