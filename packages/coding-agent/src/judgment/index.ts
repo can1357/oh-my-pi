@@ -52,7 +52,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
-import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { type FittedImage, fitImage } from "../utils/image-resize";
@@ -952,7 +952,8 @@ function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<str
 /**
  * The priced catalog model behind a gateway-reported route: the gateway-qualified id under the requested
  * model's provider (`<gateway>/<provider>/<model>`), then the plain upstream `<provider>/<model>`.
- * Unpriced entries are skipped; `undefined` when none is priced.
+ * Entries without known pricing are skipped (zero rates count only when the catalog declares them, e.g. a
+ * free tier); `undefined` when none is priced.
  */
 function servedCatalogModel(registry: ModelRegistry, requested: Model, route: JudgmentGatewayRoute): Model | undefined {
 	const qualified = `${route.provider}/${route.model}`;
@@ -962,7 +963,9 @@ function servedCatalogModel(registry: ModelRegistry, requested: Model, route: Ju
 	];
 	for (const [provider, id] of references) {
 		const served = registry.find(provider, id);
-		if (served && (served.cost.input > 0 || served.cost.output > 0)) return served;
+		if (!served) continue;
+		const pricing = getModelPricingStatus(served);
+		if (pricing !== "unknown" && pricing !== "variable") return served;
 	}
 	return undefined;
 }
