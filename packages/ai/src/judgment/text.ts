@@ -275,7 +275,8 @@ export type AnswerSchema = {
 };
 
 export function buildAnswerSchema(questions: Questions): AnswerSchema {
-	const properties: Record<string, AnswerProperty> = {};
+	// Null prototype: a question id such as `__proto__` must become an own property, not set the prototype.
+	const properties: Record<string, AnswerProperty> = Object.create(null);
 	for (const id in questions) {
 		const question = questions[id];
 		switch (question.type) {
@@ -341,7 +342,8 @@ export class TextJudge implements Judge {
 			try {
 				const replies =
 					ids.length === 1 ? new Map([[ids[0], completion.text]]) : splitAnswerLines(completion.text, ids);
-				const answers: Record<string, Answer> = {};
+						// Null prototype: a question id such as `__proto__` must become an own answer, not set the prototype.
+				const answers: Record<string, Answer> = Object.create(null);
 				for (const id of ids) {
 					const reply = replies.get(id);
 					if (reply === undefined) {

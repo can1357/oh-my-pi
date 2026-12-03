@@ -6,6 +6,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import {
 	type Answer,
 	type ApiKeyResolveContext,
+	buildAnswerSchema,
 	chatTextBackend,
 	createNativeJudge,
 	nativeJudgmentAcceptsImages,
@@ -15,6 +16,7 @@ import {
 	JudgmentParseError,
 	NativeJudge,
 	type NativeJudgeOptions,
+	type Questions,
 	parseChoiceReply,
 	parseNoulReply,
 	parseScoreReply,
@@ -309,6 +311,18 @@ describe("TextJudge", () => {
 			level: { type: "choice", choice: "high", probabilities: { low: 0, high: 1 }, confidence: 1 },
 			sev: { type: "score", score: 1, probabilities: { "0": 0, "1": 1 }, confidence: 1 },
 		});
+	});
+
+	it("keeps a `__proto__` question id as an answer and a required schema property", async () => {
+		// JSON.parse makes `__proto__` an own key; a plain-object assignment would set the prototype and drop it.
+		const questions = JSON.parse(
+			'{"__proto__":{"type":"noul","instructions":"Ok?"},"other":{"type":"noul","instructions":"Fine?"}}',
+		) as Questions;
+		const judge = new TextJudge(backend("__proto__: yes\nother: no"));
+		const { answers } = await judge.judge({ state: "s", questions });
+		expect(Object.keys(answers)).toEqual(["__proto__", "other"]);
+		expect(answers.__proto__).toEqual({ type: "noul", noul: 1 });
+		expect(buildAnswerSchema(questions).required).toEqual(["__proto__", "other"]);
 	});
 
 	it("retries one malformed chat answer with the format-correction prompt", async () => {
