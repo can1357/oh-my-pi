@@ -29,7 +29,14 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
@@ -131,6 +138,11 @@ function dialogBridge() {
 function wrapWithoutUi(tool: AgentTool): AgentTool {
 	const runner = {
 		hasHandlers: () => false,
+		approvalBroker: new ApprovalBroker({
+			hasHandlers: () => false,
+			emit: async () => {},
+			records: () => SessionManager.inMemory(),
+		}),
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
@@ -586,6 +598,59 @@ it("does not wait for ACP approval observers before opening the card or running 
 		emit.mockRestore();
 		hasHandlers.mockRestore();
 	}
+});
+
+it("redacts ACP permission input and broker journal when the dialog fails", async () => {
+	const secret = "private-approval-secret";
+	const obfuscator = new SecretObfuscator([], "acp-approval-redaction-test");
+	obfuscator.registerNamedSecret("approval_secret", secret);
+	const token = obfuscator.placeholderForNamedSecret("approval_secret");
+	if (!token) throw new Error("Missing secret placeholder");
+	const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+		prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+		sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+		transformResult: result => obfuscateToolResult(obfuscator, result),
+		sanitizeText: text => obfuscator.obfuscate(text),
+	};
+	const requests: ClientBridgePermissionToolCall[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call) {
+			requests.push(call);
+			throw new Error(`dialog failed ${secret}`);
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const write = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(write, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await expect(run("write", { path: token }, { ctx: { settings, toolSecrets } as never })).rejects.toThrow(
+		"dialog failed",
+	);
+	const journal = manager
+		.getEntries()
+		.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+	expect(journal.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	const observed = JSON.stringify([requests, journal]);
+	expect(observed).not.toContain(secret);
+	expect(observed).toContain(token);
+	expect(write.executeCalls).toBe(0);
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -1048,6 +1113,44 @@ it("emits approval events to extensions while an ACP permission request waits, w
 	expect(events).toEqual([{ type: "tool_approval_requested" }, { type: "tool_approval_resolved", approved: true }]);
 	requestedHeld.resolve();
 });
+
+it.each<[string, ClientBridgePermissionOutcome, boolean, RegExp | undefined]>([
+	["approves", selected("allow_once"), true, undefined],
+	["rejects", selected("reject_once"), false, /rejected by user/],
+	["cancels", { outcome: "cancelled" }, false, /Permission request cancelled/],
+	[
+		"answers with an unknown option quoting a secret",
+		{ outcome: "selected", optionId: "opt-hunter2", kind: "allow_once" } as ClientBridgePermissionOutcome,
+		false,
+		/unknown option ID: opt-<redacted>/,
+	],
+])(
+	"journals one requested and one resolved record when the ACP client %s",
+	async (_case, outcome, approved, reason) => {
+		const bashTool = makeFakeTool("bash");
+		await gate([bashTool], makeBridge(outcome));
+		const ctx = {
+			toolSecrets: { sanitizeText: (text: string) => text.replaceAll("hunter2", "<redacted>") },
+		} as never;
+
+		const call = run("bash", { command: "echo hi" }, { ctx });
+		if (approved) await call;
+		else await expect(call).rejects.toThrow();
+
+		const records = session!.sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType.startsWith("tool_approval_")
+					? [{ type: entry.customType, ...(entry.data as Record<string, unknown>) }]
+					: [],
+			);
+		expect(records.map(record => record.type)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ toolName: "bash", approved, by: "local" });
+		if (reason) expect(records[1]).toMatchObject({ reason: expect.stringMatching(reason) });
+		expect(JSON.stringify(records)).not.toContain("hunter2");
+		expect(bashTool.executeCalls).toBe(approved ? 1 : 0);
+	},
+);
 
 it("rejects intercepted bash command before invoking ACP requestPermission", async () => {
 	const bridge = makeBridge();
@@ -1611,6 +1714,69 @@ it("cancels every concurrent read permission on a single user steer", async () =
 		}
 		expect(tool.executeCalls).toBe(0);
 		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+	} finally {
+		await inbound.writable.close();
+	}
+});
+
+it("cancels the ACP permission when an extension wins the broker race", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("broker-write", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("Write a file");
+	try {
+		await withTimeout(opened.promise, 5000, "permission was not requested");
+		const request = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		if (!request || !("id" in request)) throw new Error("Missing request id");
+		const pending = runner.approvalBroker.list();
+		expect(pending).toHaveLength(1);
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+		await withTimeout(prompt, 5000, "extension approval did not complete");
+		expect(frames).toContainEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: request.id } });
+		expect(tool.executeCalls).toBe(1);
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "deny")).toBe(false);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+		expect(records[1]).toMatchObject({ data: { approved: true, by: "extension" } });
 	} finally {
 		await inbound.writable.close();
 	}

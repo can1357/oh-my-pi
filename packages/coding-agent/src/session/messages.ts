@@ -17,6 +17,7 @@ import {
 	type FileMentionMessage,
 	isUserInvokedSkillPrompt,
 	isUserTurnInitiator,
+	type SkillPromptDetails,
 } from "./transcript/messages";
 export {
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -64,8 +65,10 @@ import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
+import { richTextToLlmText } from "../atoms/format";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
@@ -782,6 +785,8 @@ function getArrayContentImages(content: (TextContent | ImageContent)[]): ImageCo
 	return images ?? [];
 }
 
+const richSteeringEnvelopes = new WeakSet<UserMessage>();
+
 function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 	const userMessage: UserMessage =
 		message.role === "user"
@@ -796,6 +801,10 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 					timestamp: message.timestamp,
 				};
 	copyPerCallContextMessage(userMessage, message);
+	if (userMessage.richText) {
+		richSteeringEnvelopes.add(userMessage);
+		return userMessage;
+	}
 	if (typeof message.content === "string") {
 		if (message.content.length === 0) return message.role === "user" ? message : userMessage;
 		return { ...userMessage, content: renderSteeringEnvelope(message.content) };
@@ -1059,6 +1068,39 @@ function customMessageContentToLlmContent(content: CustomMessage["content"]): (T
 	return typeof content === "string" ? [{ type: "text", text: content }] : content;
 }
 
+/** Read only the optional presentation and projection fields from a saved skill. */
+export function readSkillPromptDetails(details: unknown): Partial<SkillPromptDetails> | undefined {
+	if (!isRecord(details)) return undefined;
+	return {
+		args: typeof details.args === "string" ? details.args : undefined,
+		richText: Array.isArray(details.richText) ? details.richText : undefined,
+		argsRichText: Array.isArray(details.argsRichText) ? details.argsRichText : undefined,
+		bodyRichText: Array.isArray(details.bodyRichText) ? details.bodyRichText : undefined,
+		steering: details.steering === true ? true : undefined,
+	};
+}
+
+/** Recompose the expanded skill without exposing any model-only strings to the transcript. */
+export function skillPromptModelRichText(
+	contentText: string,
+	details?: Partial<SkillPromptDetails>,
+): RichText | undefined {
+	const body = details?.bodyRichText;
+	const args = details?.argsRichText;
+	return args === undefined ? body : [body ?? contentText, args];
+}
+
+/** Provider/notice text for a skill; never use as a draft or write it to the transcript. */
+export function projectSkillPromptText(
+	content: CustomMessage["content"],
+	details?: Partial<SkillPromptDetails>,
+	obfuscator?: SecretObfuscator,
+): string {
+	const text = typeof content === "string" ? content : getArrayContentText(content);
+	const model = skillPromptModelRichText(text, details);
+	return model === undefined ? text : richTextToLlmText(model, { obfuscator });
+}
+
 function convertImageBearingCustomMessage(message: CustomMessage | HookMessage): Message[] | undefined {
 	if (!isCustomMessageContent(message.content)) return undefined;
 	if (typeof message.content === "string") return undefined;
@@ -1098,6 +1140,7 @@ function convertImageBearingCustomMessage(message: CustomMessage | HookMessage):
  */
 interface ConvertMemoEntry {
 	interruptedNext: boolean;
+	projection?: object;
 	fragment: Message[];
 }
 const convertCache = new WeakMap<AgentMessage, ConvertMemoEntry>();
@@ -1119,6 +1162,7 @@ const convertCache = new WeakMap<AgentMessage, ConvertMemoEntry>();
 // from a stale mid-stream fragment.
 interface ConvertArrayMemo {
 	generation: number;
+	projection?: object;
 	includeInterruptedThinking: boolean;
 	length: number;
 	output: Message[];
@@ -1154,7 +1198,7 @@ registerMessageCacheInvalidator(message => {
 
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
  *  assistant turn immediately followed by its interrupted-thinking marker. */
-function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
+function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: SecretObfuscator): Message[] {
 	switch (m.role) {
 		case "bashExecution":
 			if (m.excludeFromContext) {
@@ -1229,10 +1273,24 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 			// authored by that agent: never tool output, never developer or system authority.
 			const ircIncoming = m.customType === "irc:incoming";
 			if (ircIncoming || isUserInvokedSkillPrompt(m)) {
+				const details = ircIncoming ? undefined : (m as CustomMessage<SkillPromptDetails>).details;
+				let content: (TextContent | ImageContent)[];
+				if (
+					details &&
+					(details.argsRichText !== undefined || details.bodyRichText !== undefined || details.steering)
+				) {
+					const projected = projectSkillPromptText(m.content, details, obfuscator);
+					// Queue identity and original draft stay intact until after atom projection.
+					const text = details.steering && projected ? renderSteeringEnvelope(projected) : projected;
+					content = [{ type: "text", text }];
+					if (typeof m.content !== "string") content.push(...getArrayContentImages(m.content));
+				} else {
+					content = customMessageContentToLlmContent(m.content);
+				}
 				return [
 					{
 						role: "user",
-						content: customMessageContentToLlmContent(m.content),
+						content,
 						attribution: ircIncoming ? "agent" : "user",
 						timestamp: m.timestamp,
 					},
@@ -1272,9 +1330,23 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 			const converted = convertMessageToLlm(source);
 			return converted ? [converted] : [];
 		}
+		case "user": {
+			if (!m.richText) {
+				const converted = convertMessageToLlm(m);
+				return converted ? [converted] : [];
+			}
+			const { richText, steering: _steering, ...user } = m;
+			const projected = richTextToLlmText(richText, { obfuscator });
+			const text = richSteeringEnvelopes.has(m) && projected ? renderSteeringEnvelope(projected) : projected;
+			const content =
+				typeof user.content === "string"
+					? text
+					: [{ type: "text" as const, text }, ...getArrayContentImages(user.content)];
+			const converted = convertMessageToLlm({ ...user, content });
+			return converted ? [converted] : [];
+		}
 		case "branchSummary":
 		case "compactionSummary":
-		case "user":
 		case "developer":
 		case "toolResult": {
 			// Core roles share one transformer with agent-core —
@@ -1421,12 +1493,28 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 
 /** Cached per-message conversion. Reuses the stored fragment while identity and
  *  `interruptedNext` neighbor state hold; recomputes on a neighbor flip. */
-function convertOneCached(m: AgentMessage, interruptedNext: boolean): Message[] {
+function convertOneCached(
+	m: AgentMessage,
+	interruptedNext: boolean,
+	obfuscator: SecretObfuscator | undefined,
+	projection: object | undefined,
+): Message[] {
+	let key: object | undefined;
+	if (projection) {
+		if (m.role === "user" && m.richText) {
+			key = projection;
+		} else if (m.role === "custom" && isUserInvokedSkillPrompt(m)) {
+			const details = (m as CustomMessage<SkillPromptDetails>).details;
+			if (details?.bodyRichText !== undefined || details?.argsRichText !== undefined) key = projection;
+		}
+	}
 	const cached = convertCache.get(m);
-	if (cached !== undefined && cached.interruptedNext === interruptedNext) return cached.fragment;
-	const fragment = convertOne(m, interruptedNext);
+	if (cached !== undefined && cached.interruptedNext === interruptedNext && cached.projection === key) {
+		return cached.fragment;
+	}
+	const fragment = convertOne(m, interruptedNext, obfuscator);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
-	convertCache.set(m, { interruptedNext, fragment });
+	convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
 }
 
@@ -1454,13 +1542,15 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  * {@link convertMessageAt}; it stays separate so the index mapping `/context`
  * needs adds no cost here.
  */
-export function convertToLlm(messages: AgentMessage[], model?: Model): Message[] {
+export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator?: SecretObfuscator): Message[] {
+	const projection = obfuscator?.projectionKey;
 	const len = messages.length;
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const memo = convertArrayCache.get(messages);
 	const reusable =
 		memo !== undefined &&
 		memo.generation === convertGeneration &&
+		memo.projection === projection &&
 		memo.includeInterruptedThinking === includeInterruptedThinking;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
@@ -1501,12 +1591,14 @@ export function convertToLlm(messages: AgentMessage[], model?: Model): Message[]
 	// reaches the final index so the next growth can reuse this prefix.
 	let prefixOutputLen = 0;
 	let prefixVoiceOpen = false;
+	const convert = (m: AgentMessage, interruptedNext: boolean) =>
+		convertOneCached(m, interruptedNext, obfuscator, projection);
 	for (let i = start; i < len; i++) {
 		if (i === len - 1) {
 			prefixOutputLen = out.length;
 			prefixVoiceOpen = voice.open;
 		}
-		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convertOneCached);
+		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert);
 		for (const msg of fragment) out.push(msg);
 	}
 	if (len === 0) prefixOutputLen = 0;
@@ -1515,6 +1607,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model): Message[]
 	// so a prior caller holding the previous memo output never sees it grow.
 	convertArrayCache.set(messages, {
 		generation: convertGeneration,
+		projection,
 		includeInterruptedThinking,
 		length: len,
 		output: out,

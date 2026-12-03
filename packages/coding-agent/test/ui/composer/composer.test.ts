@@ -15,10 +15,10 @@ import {
 	type AutocompleteProvider,
 	Composer,
 	type ComposerOptions,
-	chipLabel,
 	composerShape,
 	registerComposerShape,
 } from "../../../src/ui/composer";
+import { formatAtomChip } from "../../../src/atoms";
 import { composerShapePreviewRows } from "../../../src/ui/styles/overlays/composer-shape-preview";
 import { typeKeys, withKeybindings } from "../../helpers/tcodingagen30-composer";
 import { fixtureProvider, sendPaste, settle } from "./harness";
@@ -37,6 +37,8 @@ const rows = (composer: Composer, width = 80) =>
 	plainRows([...paintNode(corpusEnvironment("dark"), composer.node, width).rows]);
 const SELECT_ALL = "\x1b[97;9u";
 const UP = "\x1b[A";
+const PASTE_LABEL = formatAtomChip({ type: "paste", n: 1, content: "" }).label;
+const IMAGE_LABEL = formatAtomChip({ type: "image", n: 1 }).label;
 const lines = (count: number, prefix = "l") => Array.from({ length: count }, (_, i) => `${prefix}${i}`).join("\n");
 
 test("submission expands pastes and chips, applies the transform (undefined keeps the draft), keeps history", () => {
@@ -44,16 +46,16 @@ test("submission expands pastes and chips, applies the transform (undefined keep
 	type("see ");
 	sendPaste(composer.node, composer.field, lines(12));
 	// The paste collapses into a text chip, staged with the space after it.
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 	composer.setSubmitTransform(() => undefined);
 	type("\r");
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 	composer.setSubmitTransform(text => text.toUpperCase());
 	type("\r");
 	expect(sent).toEqual([`SEE ${lines(12, "L")} `]);
 	expect(composer.text()).toBe("");
 	type(UP);
-	expect(composer.text()).toBe(`see ${chipLabel("paste", 1)} `);
+	expect(composer.text()).toBe(`see ${PASTE_LABEL} `);
 });
 
 describe("editing chords", () => {
@@ -294,7 +296,7 @@ describe("history recall with attachments", () => {
 	const IMAGE = { type: "image", data: "aGk=", mimeType: "image/png" } as const;
 	const withImage = (link?: string) => {
 		const made = make();
-		made.composer.insertAtom("[Image #1]", "[Image #1]", { kind: "image", image: IMAGE, link });
+		made.composer.attachImage(IMAGE, { link });
 		return made;
 	};
 
@@ -335,10 +337,10 @@ describe("history recall with attachments", () => {
 		expect(composer.text()).toBe("");
 		expect(composer.pendingImages).toHaveLength(0);
 		type(UP);
-		expect(composer.text()).toStartWith("[Image #1] ");
+		expect(composer.text()).toStartWith(`${IMAGE_LABEL} `);
 		expect(composer.pendingImages).toEqual([IMAGE]);
 		expect(composer.pendingImageLinks).toEqual(["/tmp/shot.png"]);
-		expect(composer.chips().map(chip => chip.kind)).toEqual(["image", "paste", "paste"]);
+		expect(composer.chips().map(chip => chip.data.type)).toEqual(["image", "paste", "paste"]);
 		type("\r");
 		expect(sent[1]).toBe(sent[0]);
 		expect(sent[1]).toContain("attached text");
@@ -351,7 +353,7 @@ describe("history recall with attachments", () => {
 		composer.clearDraft();
 		expect(composer.pendingImages).toHaveLength(0);
 		type(UP);
-		expect(composer.text()).toBe("[Image #1] look");
+		expect(composer.text()).toBe(`${IMAGE_LABEL} look`);
 		expect(composer.pendingImages).toEqual([IMAGE]);
 		expect(composer.chips()).toHaveLength(1);
 		type("\x1b[B");
@@ -605,5 +607,39 @@ describe("IME-safe cursor layout", () => {
 		expect(last).toStartWith("╰─");
 		expect(last).toContain("hi");
 		expect(last).not.toBe(BOX_BOTTOM);
+	});
+});
+
+describe("push-to-talk mic glyph", () => {
+	const MIC = "M";
+	const last = (composer: Composer) => rows(composer, 20).at(-1) ?? "";
+
+	test("takes the caret's cell at the end of the draft when the hardware cursor marks the caret", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(`hi${MIC}`);
+		composer.setCaretGlyph(undefined);
+		expect(last(composer)).not.toContain(MIC);
+	});
+
+	test("takes the caret's cell in Vim normal mode, where the end-of-line caret is a block", () => {
+		const { composer, type } = make({ vim: true });
+		type("\x1b");
+		expect(last(composer)).not.toContain(MIC);
+		composer.setCaretGlyph(MIC);
+		expect(last(composer)).toContain(MIC);
+	});
+
+	test("hides the hardware cursor while it shows and brings it back after", () => {
+		const { composer } = make({ text: "hi", caret: "terminal" });
+		const env = corpusEnvironment("dark");
+		env.setFocus(composer.field);
+		const cursor = () => paintNode(env, composer.node, 20).cursor;
+		expect(cursor()).toBeDefined();
+		composer.setCaretGlyph(MIC);
+		expect(cursor()).toBeUndefined();
+		composer.setCaretGlyph(undefined);
+		expect(cursor()).toBeDefined();
 	});
 });
