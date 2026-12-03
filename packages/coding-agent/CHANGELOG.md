@@ -22,8 +22,7 @@
 
 ### Fixed
 
-- Read-only bash commands that only quote rm text, such as `grep 'rm -rf /' docs`, are no longer refused as critical deletes ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926)); quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused
-- Read-only bash commands that quote rm text and then redirect, such as `grep 'rm -rf /' docs > /dev/null`, are no longer refused as critical deletes, while a redirected `rm -rf /` stays refused
+- Read-only bash commands that only quote rm text, or quote it and then redirect, such as `grep 'rm -rf /' docs` or `grep 'rm -rf /' docs > /dev/null`, are no longer refused as critical deletes, while a redirected `rm -rf /` stays refused; quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
