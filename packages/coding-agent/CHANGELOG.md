@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- A finished background subagent's receipt shows its result as a card (model, run time, a one-line summary, the full report folded) instead of one raw line, and the terminal no longer repeats that agent in the delivery below it
+- A finished background subagent's receipt shows its result as a card (model, run time, a one-line summary, the full report folded) instead of one raw line, and the terminal no longer repeats that agent in the delivery below it ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix))
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
