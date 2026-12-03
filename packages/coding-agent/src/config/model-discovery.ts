@@ -1272,7 +1272,7 @@ export async function discoverOpenAIModelsList(
 		const models: Model<Api>[] = [];
 		for (const { advertisedThinking, topK: _, ...spec } of payload.gemini) {
 			const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
-				buildModel({
+				buildProviderModel(providerConfig, {
 					...spec,
 					reasoning: advertisedThinking ?? spec.reasoning,
 					api: "google-generative-ai",

@@ -2286,6 +2286,27 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await model?.resolveHeaders?.()).toEqual({ "x-gateway": "gemini" });
 	});
 
+	test.each([
+		["models", { models: [{ name: "models/qwen3-8b", supportedGenerationMethods: ["generateContent"] }] }],
+		["data", { data: [{ id: "qwen3-8b" }] }],
+	] as const)("openai-models-list applies endpoint-type routing to Gemini %s rows", async (_shape, payload) => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			type: "llama.cpp",
+			discovery: { type: "openai-models-list" },
+		};
+		const models = await discoverOpenAIModelsList(config, noKeyCtx(routes({ [`${CUSTOM}/models`]: payload })));
+
+		expect(models[0]).toMatchObject({
+			id: "qwen3-8b",
+			provider: "gemini-gateway",
+			providerType: "llama.cpp",
+			api: "openai-completions",
+		});
+	});
+
 	test("openai-models-list follows native Gemini pages with gateway credentials and stops at a repeated token", async () => {
 		const baseUrl = `${GW}/gemini/v1beta`;
 		const modelsUrl = `${baseUrl}/models`;
