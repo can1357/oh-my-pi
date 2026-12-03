@@ -45,7 +45,7 @@
 
 ### Fixed
 
-- Typing while `/loop` is active sends a one-off steer and keeps the recurring loop prompt; set `loop.activeInput` to `replace` to make typed input the new loop prompt ([#7348](https://github.com/can1357/oh-my-pi/issues/7348), [#PR](https://github.com/can1357/oh-my-pi/pull/PR) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Typing while `/loop` is active sends a one-off steer and keeps the recurring loop prompt; set `loop.activeInput` to `replace` to make typed input the new loop prompt ([#7348](https://github.com/can1357/oh-my-pi/issues/7348), [#21570](https://github.com/can1357/oh-my-pi/pull/21570) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Esc closes `/settings` and returns input to the waiting prompt even if a question or selector opened behind it ([#21522](https://github.com/can1357/oh-my-pi/issues/21522)).
 - Incoming IRC messages reach busy agents immediately in `interruptMode: wait` by moving running Bash or eval work to the background.
 - `fd --prune` lists matching directories and skips only their contents.
