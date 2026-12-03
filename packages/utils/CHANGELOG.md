@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed line streams yielding buffered output after cancellation ([#21630](https://github.com/can1357/oh-my-pi/pull/21630) by [@dogac-fal](https://github.com/dogac-fal)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Added
