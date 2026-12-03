@@ -26,6 +26,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 type Probabilities = Partial<Record<string, number>>;
 
@@ -909,6 +910,32 @@ describe("tool guard", () => {
 		await guard.check(extensionTool("context_notes"), { text: "x" }, "write");
 		await guard.check(extensionTool("web_search"), { query: "x" }, "exec");
 		expect(judge.requests).toHaveLength(2);
+	});
+
+	it("exempts the built-in generate_image the SDK registers through the extension adapter", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-sdk-");
+		const session = await kit.start({
+			settings: Settings.isolated({ "generate_image.enabled": true }),
+			toolNames: ["read", "generate_image"],
+		});
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const verdicts: (string | undefined)[] = [];
+		// The real guard sees the call the SDK's wrapper hands it; the image itself is never generated.
+		session.extensionRunner!.setToolGuard({
+			check: async (tool, args, tier, signal) => {
+				verdicts.push(await guard.check(tool, args, tier, signal));
+				return "held by the test";
+			},
+		});
+
+		await expect(
+			session.getToolByName("generate_image")!.execute("img-1", { subject: "a cat" }, undefined, undefined, {
+				settings: Settings.isolated({ "tools.approvalMode": "yolo" }),
+			} as AgentToolContext),
+		).rejects.toThrow("held by the test");
+		expect(verdicts).toEqual([undefined]);
+		expect(judge.requests).toHaveLength(0);
 	});
 
 	it("never runs a call aborted while the judge decides", async () => {

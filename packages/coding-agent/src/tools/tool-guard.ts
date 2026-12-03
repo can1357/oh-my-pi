@@ -894,7 +894,8 @@ export class ToolGuard {
 			tier,
 			args,
 			targets,
-			extension: tool instanceof RegisteredToolAdapter,
+			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
+			extension: tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin",
 		};
 		let judged: boolean;
 		try {
