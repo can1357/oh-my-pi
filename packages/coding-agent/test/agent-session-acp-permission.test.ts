@@ -521,6 +521,40 @@ it("uses container locations for compound write approval targets", async () => {
 	]);
 });
 
+it("omits a missing selector target only when the write content is empty", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const wrapped = new ExtensionToolWrapper(makeFakeTool("write"), runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const path = "missing-selector.ts:1-20";
+	await run("write", { path, content: "" });
+	await run("write", { path, content: "actual file data" });
+	await run("write", { path, content: "1:" });
+	expect(bridge.requests.map(request => request.locations)).toEqual([[], [{ path: tempDir.join(path) }], []]);
+	expect(bridge.requests.map(request => request.rawInput)).toEqual([
+		{ path, content: "" },
+		{ path, content: "actual file data" },
+		{ path, content: "1:" },
+	]);
+});
+
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
 	const optionsSeen: ClientBridgePermissionOption[][] = [];
 	const bridge: ClientBridge = {

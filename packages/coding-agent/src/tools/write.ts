@@ -119,8 +119,17 @@ async function assertNotEmptySelectorWrite(
  * Fail closed when a missing local target is a mis-dispatched read expression: a `;`-joined selector
  * list (issue #6809, any content) or an empty selector write. An existing or `"unknown"` path passes.
  */
-async function assertNotReadSelectorMisfire(target: string, content: string, cwd: string): Promise<void> {
-	const isMissing = async () => (await probeLiteralPathExists(target, cwd)) === "missing";
+export async function assertNotReadSelectorMisfire(
+	target: string,
+	content: string,
+	cwd: string,
+	requireKnown = false,
+): Promise<void> {
+	const isMissing = async () => {
+		const state = await probeLiteralPathExists(target, cwd);
+		if (requireKnown && state === "unknown") throw new ToolError(`Cannot determine whether '${target}' exists`);
+		return state === "missing";
+	};
 	const segments = target.split(";").map(segment => segment.trim());
 	const selectorList =
 		segments.length > 1 && segments.every(s => s.length > 0 && splitPathAndSel(s).sel !== undefined);

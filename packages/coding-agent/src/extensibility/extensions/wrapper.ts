@@ -26,7 +26,9 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import { resolveWriteTarget } from "../../tools/write";
+import { assertNotReadSelectorMisfire, resolveWriteTarget } from "../../tools/write";
+import { stripHashlinePrefixes } from "../../tools/hashline-format";
+import { splitPathAndSel } from "../../tools/details/read";
 import { resolveToCwd } from "../../tools/path-utils";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -570,12 +572,24 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
 						if (this.tool.name === "write") {
 							locations = [];
-							const input = effectiveParams as { path?: unknown };
-							if (typeof input?.path === "string") {
+							const input = effectiveParams as { path?: unknown; content?: unknown };
+							if (typeof input?.path === "string" && typeof input.content === "string") {
 								try {
 									const target = await resolveWriteTarget(input.path, async path =>
 										resolveToCwd(path, this.runner.cwd),
 									);
+									if (target.kind === "file") {
+										await assertNotReadSelectorMisfire(target.path, input.content, this.runner.cwd, true);
+										// WriteTool may strip copied hashline prefixes before checking the content.
+										// If that could make it empty, require the empty-content check too.
+										if (
+											input.content &&
+											splitPathAndSel(target.path).sel !== undefined &&
+											stripHashlinePrefixes(input.content.split("\n")).join("\n") === ""
+										) {
+											await assertNotReadSelectorMisfire(target.path, "", this.runner.cwd, true);
+										}
+									}
 									const path =
 										target.kind === "archive"
 											? target.archive.absolutePath
