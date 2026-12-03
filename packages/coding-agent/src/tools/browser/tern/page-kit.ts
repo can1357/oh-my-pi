@@ -1,7 +1,7 @@
 import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
-import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
+import { queryByLooseText, roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
 import type { SelectOptionChoice, SelectResult } from "../select-options";
 import type { Observation } from "../tab-protocol";
 import type { TernSelector } from "./selectors";
@@ -210,9 +210,9 @@ const SEMANTIC_SOURCE = Object.entries(SEMANTIC_QUERY_HANDLERS)
 	.join(",\n");
 
 // Page-side kit body. Plain JS (no eval/new Function/string timers: runs under page CSP) in the
-// scope set up by TERN_KIT_SOURCE, where `loadAria` (fresh ARIA bundle instance), `semantic`, `roleRules`,
-// `INTERACTIVE_ROLES` and `DEFAULT_STYLES` are bound. No backticks or `${` in here: this is a String.raw
-// template.
+// scope set up by TERN_KIT_SOURCE, where `loadAria` (fresh ARIA bundle instance), `semantic`, `looseText`,
+// `roleRules`, `INTERACTIVE_ROLES` and `DEFAULT_STYLES` are bound. No backticks or `${` in here: this is a
+// String.raw template.
 const KIT_BODY = String.raw`
 const STATE_ROLES_CHECKED = new Set(["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"]);
 const SKIP_TAGS = new Set(["script", "style", "template", "noscript", "head", "meta", "link", "title"]);
@@ -373,7 +373,7 @@ const resolveAll = sel => {
 		case "text": {
 			const out = [];
 			textQueryAll(document, sel.query, new Map(), out);
-			return out;
+			return out.length > 0 ? out : looseText(document, sel.query);
 		}
 		case "xpath": {
 			const result = document.evaluate(sel.query, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
@@ -1187,6 +1187,7 @@ export const TERN_KIT_SOURCE = [
 	"};",
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
+	`const looseText = ${queryByLooseText.toString()};`,
 	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,
