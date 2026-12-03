@@ -275,6 +275,23 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
+	it("keeps a bare shell-escaped name an enhanced text paste delivers as text", async () => {
+		// Only shell-metacharacter escapes here: no `\` stays behind to mark a Windows separator.
+		for (const pasted of ["Shot\\ 1.png", "Shot\\ \\(1\\).png"]) {
+			const t = createContext();
+			deliverPastesToComposer(t);
+			const delivered = nextCall(t.fn.shell.paste);
+			const controller = new InputController(t.ctx);
+			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+			controller.setupKeyHandlers();
+
+			enhancedTextPaste(t, pasted);
+			await delivered;
+			expect(attach).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe(pasted);
+		}
+	});
+
 	it("collapses a large enhanced text paste into the chip a bracketed paste makes", async () => {
 		const text = Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n");
 		const bracketed = wired();
