@@ -207,8 +207,8 @@ export interface ToolGuardHost {
 	 * that reach the judge; undefined when unknown. Defaults to {@link readHostPressure}.
 	 */
 	hostPressure?(dir: string): Promise<HostPressure | undefined>;
-	/** The session's tool named `name`, which tells the built-in `ask` from an extension's. */
-	tool(name: string): AgentTool | undefined;
+	/** Whether the session's tool named `name` is the built-in one, not an extension's that took its name. */
+	isBuiltInTool(name: string): boolean;
 }
 
 function stringArg(args: unknown, key: string): string | undefined {
@@ -1134,8 +1134,7 @@ export class ToolGuard {
 			for (const file of scripts) shown.push({ path: file, content: await readScript(file) });
 			// An extension may register its own `ask` and shape its results like the built-in's; only the built-in
 			// form shows the user anything, so only its answers are consents.
-			const ask = this.#host.tool("ask");
-			const consents = ask !== undefined && !isExtensionTool(ask) ? guardConsents(messages) : [];
+			const consents = this.#host.isBuiltInTool("ask") ? guardConsents(messages) : [];
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),
