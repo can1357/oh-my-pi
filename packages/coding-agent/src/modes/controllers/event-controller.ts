@@ -2176,7 +2176,11 @@ export class EventController {
 			}
 			const lastAssistant = lastPostToolAssistantComponent ?? streaming;
 			this.#lastAssistantComponent = lastAssistant;
-			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+			// A TTSR rewind re-runs the request: the turn goes on, so its usage carries into the
+			// rerun's tally instead of closing the turn on the rewound fragment.
+			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt, {
+				ended: !streaming.rewound.peek(),
+			});
 			if (turnUsage) lastAssistant.turnUsage.set(turnUsage);
 			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
 				const readCallIds = groupedReadUsageCallIds(event.message);

@@ -31,6 +31,18 @@ function withRole(node: UiNode, role: string): UiNode[] {
 	});
 }
 
+/** Title of every turn usage footer under `nodes`, in order. */
+function footerTitles(nodes: readonly UiNode[]): unknown[] {
+	return nodes.flatMap(node =>
+		withRole(node, "omp.turn.usage").map(footer =>
+			untrack(() => {
+				const props = footer.props();
+				return "title" in props ? props.title : undefined;
+			}),
+		),
+	);
+}
+
 /** Every `text` prop under `node` (text and prose nodes), joined. */
 function texts(node: UiNode): string {
 	return untrack(() => {
@@ -86,5 +98,55 @@ describe("rebuilt transcript turn footers", () => {
 				answer: expect.stringContaining("Anytime."),
 			},
 		]);
+	});
+	it("keeps a TTSR-rewound reply inside its turn: one footer, on the rerun, with both requests", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const rewound = { ...assistant("draft", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage;
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				rewound,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "Check the claim before continuing.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"], matched: {} },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("final", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+	});
+	it("keeps the footer of an Esc-aborted reply that a judged rule warning follows", () => {
+		const ctx = createInteractiveModeContext();
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const interrupted = { ...assistant("partial", 200, 10, AT + 1_000), stopReason: "aborted" } as AgentMessage;
+		helpers.renderSessionContext({
+			messages: [
+				user("explain", AT),
+				interrupted,
+				{
+					role: "custom",
+					customType: "ttsr-injection",
+					content: "An earlier answer broke a rule.",
+					display: false,
+					attribution: "agent",
+					details: { rules: ["verify-claims"] },
+					timestamp: AT + 1_500,
+				} as unknown as AgentMessage,
+				assistant("next", 300, 10, AT + 2_000),
+			],
+		} as unknown as SessionContext);
+
+		const footers = footerTitles(ctx.shell.transcript.blocks().map(block => block.node));
+		expect(footers).toEqual([expect.stringContaining("210 tokens"), expect.stringContaining("310 tokens")]);
 	});
 });

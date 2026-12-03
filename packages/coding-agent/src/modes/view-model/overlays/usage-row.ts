@@ -34,7 +34,8 @@ export interface TurnUsageSummary {
 
 /**
  * Sums the requests of a turn. {@link add} returns the turn's summary on the
- * message that ends the run (any stop but `toolUse`) and starts over.
+ * message that ends the run (any stop but `toolUse`, unless `ended` says the run
+ * goes on, as after a TTSR rewind) and starts over.
  */
 export class TurnUsageTally {
 	#input = 0;
@@ -48,12 +49,16 @@ export class TurnUsageTally {
 		this.#cost = 0;
 	}
 
-	add(message: AssistantMessage, turnStartedAt: number | undefined): TurnUsageSummary | undefined {
+	add(
+		message: AssistantMessage,
+		turnStartedAt: number | undefined,
+		options?: { readonly ended?: boolean },
+	): TurnUsageSummary | undefined {
 		const { usage } = message;
 		this.#input += usage.input + usage.cacheWrite + (usage.orchestration?.input ?? 0);
 		this.#output += usage.output + (usage.orchestration?.output ?? 0);
 		this.#cost += usage.cost.total;
-		if (message.stopReason === "toolUse") return undefined;
+		if (message.stopReason === "toolUse" || options?.ended === false) return undefined;
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0
 				? {

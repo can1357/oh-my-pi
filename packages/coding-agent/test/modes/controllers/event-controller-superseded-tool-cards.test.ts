@@ -6,8 +6,16 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { renderRows, transcriptText } from "../../helpers/mode-terminal";
-import { assistantMessage, messageUpdate, toolEnd, toolStart, useInteractiveMode } from "../../helpers/tcodingagen17";
+import {
+	assistantMessage,
+	messageUpdate,
+	toolEnd,
+	toolStart,
+	useInteractiveMode,
+	zeroUsage,
+} from "../../helpers/tcodingagen17";
 
 const CMD = "which psql";
 const READ_PATH = "src/index.ts";
@@ -21,6 +29,14 @@ const readCall = (id: string, path = READ_PATH): ToolCall => ({
 });
 const reply = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) =>
 	assistantMessage(content, { stopReason, timestamp: 2 });
+
+/** Every node under `node` (itself included) with native role `role`. */
+function withRole(node: UiNode, role: string): UiNode[] {
+	return untrack(() => {
+		const own = (node.props() as { role?: unknown }).role === role ? [node] : [];
+		return [...own, ...node.children().flatMap(child => withRole(child, role))];
+	});
+}
 
 describe("EventController retracts tool cards of superseded turns", () => {
 	const fixture = useInteractiveMode({ streaming: true });
@@ -69,6 +85,31 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		await stream(bash("call-attempt-2"), "toolUse");
 		await runBash("call-attempt-2");
 		expect(countCommand()).toBe(1);
+	});
+
+	it("keeps a TTSR-rewound request inside the turn: one usage line, at the turn's end", async () => {
+		const billed = (input: number) => ({ ...zeroUsage, input, output: 10, totalTokens: input + 10 });
+		const answer = (text: string, stopReason: AssistantMessage["stopReason"], input: number) =>
+			assistantMessage(text, { stopReason, timestamp: 2, usage: billed(input) });
+		await send({ type: "agent_start" });
+		ttsrRewind(true);
+		await send(
+			{ type: "message_start", message: reply([], "stop") },
+			{ type: "message_end", message: answer("draft", "aborted", 200) },
+		);
+		ttsrRewind(false);
+		await send(
+			{ type: "message_start", message: reply([], "stop") },
+			{ type: "message_end", message: answer("final", "stop", 300) },
+		);
+
+		// The rewound request's usage carries into the re-run's footer: one footer, on the answer, with both requests.
+		const footers = fixture.mode.shell.transcript
+			.blocks()
+			.flatMap(block =>
+				withRole(block.node, "omp.turn.usage").map(footer => (footer.props() as { title?: unknown }).title),
+			);
+		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
 	});
 
 	it("retracts a TTSR-rewound turn's tool card so the re-run renders it once", async () => {
