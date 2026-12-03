@@ -5,6 +5,7 @@ import {
 	AsyncDrain,
 	checkpointWal,
 	getHistoryDbPath,
+	isSqliteCorruptionError,
 	logger,
 	openSqliteDatabaseSync,
 	postmortem,
@@ -155,6 +156,11 @@ const RECENT_WINDOW = 100;
 
 let cancelExitCleanup: (() => void) | undefined;
 
+/** An integrity-check failure as SQLITE_CORRUPT, which hands the store to quarantine and salvage. */
+function corruptStoreError(detail: string): Error {
+	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
+}
+
 /** Stores searchable prompts with only their latest project and session metadata. */
 export class HistoryStorage {
 	#db: Database;
@@ -170,15 +176,23 @@ export class HistoryStorage {
 	/** Negative stand-in ids handed out for queued prompts without a stored row, keyed by prompt. */
 	#provisionalIds = new Map<string, number>();
 
-	// Prepared statements
-	#upsertRowStmt: Statement;
-	#recentStmt: Statement;
-	#searchStmt: Statement;
-	#sessionMatchesStmt: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+	readonly #dbPath: string;
+
+	// Prepared statements, made by #attach for each connection
+	#upsertRowStmt!: Statement;
+	#recentStmt!: Statement;
+	#searchStmt!: Statement;
+	#sessionMatchesStmt!: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
 	// Cache substring-fallback prepared statements keyed by token count.
 	#substringStmts = new Map<number, Statement>();
 
-	private constructor(db: Database) {
+	private constructor(db: Database, dbPath: string) {
+		this.#dbPath = dbPath;
+		this.#attach(db);
+	}
+
+	/** Initializes the schema on `db` and prepares this store's statements on it. */
+	#attach(db: Database): void {
 		this.#db = db;
 
 		// One-shot statements go through the query cache, which close() finalizes; a
@@ -254,7 +268,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		const instance = openSqliteDatabaseSync(
 			dbPath,
 			db => {
-				const instance = new HistoryStorage(db);
+				const instance = new HistoryStorage(db, dbPath);
 				// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
 				// keep submitting prompts; the real exit closes. Register before publishing
 				// so a real-exit-in-progress late registration cannot close this instance.
@@ -290,6 +304,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// in process.on("exit").
 		void this.#drain.flush();
 		checkpointWal(this.#db);
+		this.#closeConnection();
+	}
+
+	/** Finalizes the prepared statements and closes the connection. */
+	#closeConnection(): void {
 		for (const stmt of this.#substringStmts.values()) stmt.finalize();
 		this.#substringStmts.clear();
 		this.#upsertRowStmt.finalize();
@@ -310,9 +329,9 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
 	#write(rows: QueuedPrompt[]): void {
 		this.#queued = [];
-		try {
-			this.#insertBatch(rows);
-		} catch (error) {
+		let error = this.#tryInsertBatch(rows);
+		if (isSqliteCorruptionError(error) && this.#reopenRepaired()) error = this.#tryInsertBatch(rows);
+		if (error !== undefined) {
 			logger.error("HistoryStorage add failed", { error: String(error) });
 			if (!this.#writeFailureReported) {
 				this.#writeFailureReported = true;
@@ -322,6 +341,50 @@ ON CONFLICT(prompt) DO UPDATE SET
 		}
 		this.#writeFailureReported = false;
 		this.#addListener?.();
+	}
+
+	/** The error writing `rows` failed with, or undefined once they are stored. */
+	#tryInsertBatch(rows: QueuedPrompt[]): unknown {
+		try {
+			this.#insertBatch(rows);
+			return undefined;
+		} catch (error) {
+			return error;
+		}
+	}
+
+	/**
+	 * A write found the store damaged where opening it does not look, such as the
+	 * full-text index. Reopens it through the open-time recovery, made to run an
+	 * integrity check first: a damaged store is quarantined and its readable rows
+	 * are copied into the replacement. False when the store could not be reopened.
+	 */
+	#reopenRepaired(): boolean {
+		this.#closeConnection();
+		// Windows cannot move history.db aside while the session index holds it open.
+		closeSessionIndex();
+		let backupPath = undefined as string | undefined;
+		try {
+			openSqliteDatabaseSync(
+				this.#dbPath,
+				db => {
+					const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
+					if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+					this.#attach(db);
+				},
+				{
+					recoverCorruption: true,
+					onCorruptionPreserved: preserved => {
+						backupPath = preserved;
+					},
+				},
+			);
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
+			return false;
+		}
+		if (backupPath) this.#salvage(backupPath);
+		return true;
 	}
 
 	/**
@@ -716,9 +779,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		if (window.foreign_rows === 0) return;
 		const check = this.#db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 		if (check.quick_check === "ok") return;
-		throw Object.assign(new Error(`database disk image is malformed (${check.quick_check})`), {
-			code: "SQLITE_CORRUPT",
-		});
+		throw corruptStoreError(check.quick_check);
 	}
 
 	/**
