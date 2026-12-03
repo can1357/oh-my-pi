@@ -2979,7 +2979,9 @@ describe("AgentSession retry fallback", () => {
 		expect(events("auto_retry_end")).toEqual([
 			expect.objectContaining({
 				success: false,
-				finalError: expect.stringContaining(`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`),
+				finalError: expect.stringContaining(
+					`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`,
+				),
 			}),
 		]);
 	});
