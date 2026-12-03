@@ -342,3 +342,34 @@ INSERT INTO composer_prediction_accepts VALUES (48);
 		db.close();
 	}
 });
+
+it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+
+	// Zero the root page of the FTS index; opening the store reads none of it.
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
+	fs.writeFileSync(dbPath, bytes);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(storage.search("beta", 10)).toMatchObject([
+		{ prompt: "beta prompt after damage", cwd: "/project", sessionId: "session-b" },
+	]);
+	const backups = fs.readdirSync(tempDir.path()).filter(name => name.startsWith("history.db.corrupt-"));
+	expect(backups).toHaveLength(1);
+});
