@@ -18,7 +18,6 @@ import {
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
-	resolveTouchScope,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -44,7 +43,7 @@ import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
-import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, touchHookEnv, touchScopeEnv } from "../eval/touch-hook/env";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
@@ -149,6 +148,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -858,6 +859,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
@@ -1048,12 +1050,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
-		const hooks = preloadHooks
-			? {
-					...touchHookEnv(await touchHookDir(), commandEnv),
-					...touchScopeEnv(resolveTouchScope(commandCwd ?? process.cwd())),
-				}
-			: undefined;
+		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1072,6 +1069,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...hooks,
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
+					[TOUCH_SYNC_ENV]: "0",
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;

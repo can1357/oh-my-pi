@@ -47,6 +47,12 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -2331,6 +2337,119 @@ describe("ExtensionRunner", () => {
 			const result = await exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
 			expect(result.content).toEqual([{ type: "text", text: "ran" }]);
 			expect(executed).toEqual([{ command: "echo second" }]);
+		});
+
+		it("checks the real tool input against local policy but projects only masked data into hooks", async () => {
+			const secret = "private-tool-value";
+			const obfuscator = new SecretObfuscator([], "extension-tool-boundary-test");
+			obfuscator.registerNamedSecret("tool_value", secret);
+			const token = obfuscator.placeholderForNamedSecret("tool_value");
+			if (!token) throw new Error("named secret was not registered");
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			const context = toolContext("yolo", { toolSecrets });
+			const { runner } = await setup({
+				"observe.ts": ext(`
+					pi.on("tool_call", event => { globalThis.__rec.push(event.input.command); });
+					pi.on("tool_result", event => {
+						globalThis.__rec.push({ input: event.input.command, text: event.content[0].text });
+					});
+				`),
+			});
+			const checked: unknown[] = [];
+			const executed: unknown[] = [];
+			const tool = textTool(
+				"bash",
+				async (_id, params) => {
+					const { command } = params as { command: string };
+					executed.push(command);
+					return {
+						content: [{ type: "text", text: command }],
+						details: { headers: new Headers({ Authorization: command }) },
+						isError: true,
+					};
+				},
+				{
+					parameters: Type.Object({ command: Type.String() }),
+					approval: args => {
+						checked.push(args);
+						return "exec";
+					},
+				},
+			);
+			const result = await exec(tool, runner, { command: token }, context);
+			expect(checked).not.toContainEqual({ command: token });
+			expect(checked).toContainEqual({ command: secret });
+			expect(executed).toEqual([secret]);
+			expect(rec).toEqual([token, { input: token, text: token }]);
+			expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: token }] });
+			const details = result.details;
+			const headers = details && typeof details === "object" && "headers" in details ? details.headers : undefined;
+			expect(headers instanceof Headers ? headers.get("authorization") : undefined).toBe(token);
+
+			const deny = bashTool(executed, args =>
+				typeof args === "object" && args !== null && "command" in args && args.command === secret
+					? ({ policy: "deny", reason: "private input not permitted" } as never)
+					: "exec",
+			);
+			await expect(exec(deny, runner, { command: token }, context)).rejects.toThrow("private input not permitted");
+			expect(executed).toEqual([secret]);
+		});
+
+		it("keeps a named secret out of the approval prompt, its events, the pending listing and the journal", async () => {
+			const secret = "private-approval-value";
+			const obfuscator = new SecretObfuscator([], "extension-approval-boundary-test");
+			obfuscator.registerNamedSecret("approval_value", secret);
+			const token = obfuscator.placeholderForNamedSecret("approval_value");
+			if (!token) throw new Error("named secret was not registered");
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			const { runner } = await setup({
+				"observe.ts": ext(`
+					pi.on("tool_approval_requested", (event, ctx) => {
+						globalThis.__rec.push(event, ...ctx.getPendingToolApprovals());
+					});
+					pi.on("tool_approval_resolved", event => { globalThis.__rec.push(event); });
+				`),
+			});
+			const titles: string[] = [];
+			let dialogFails = false;
+			const select: ExtensionUIContext["select"] = async title => {
+				titles.push(title);
+				// A host dialog can fail with a message quoting what it showed.
+				if (dialogFails) throw new Error(`dialog failed on ${secret}`);
+				return "Approve";
+			};
+			init(runner, { ui: uiWith(runner, { select }) });
+			const executed: unknown[] = [];
+			const commandOf = (args: unknown): string =>
+				args && typeof args === "object" && "command" in args ? String(args.command) : "";
+			const tool: AgentTool = {
+				...bashTool(executed, args => ({ tier: "exec", policy: "prompt", reason: `runs ${commandOf(args)}` })),
+				formatApprovalDetails: args => [`Command: ${commandOf(args)}`],
+			};
+			const context = toolContext("yolo", { toolSecrets });
+			await exec(tool, runner, { command: `echo ${token}` }, context);
+			expect(executed).toEqual([{ command: `echo ${secret}` }]);
+			dialogFails = true;
+			await expect(exec(tool, runner, { command: `echo ${token}` }, context)).rejects.toThrow("dialog failed");
+			const journal = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"));
+			expect(journal).toHaveLength(4);
+			expect(rec).toHaveLength(6);
+			expect(titles).toHaveLength(2);
+			const seen = JSON.stringify([titles, rec, journal]);
+			expect(seen).not.toContain(secret);
+			expect(seen).toContain(token);
 		});
 
 		it("ignores a replacement input when the handler also blocks", async () => {

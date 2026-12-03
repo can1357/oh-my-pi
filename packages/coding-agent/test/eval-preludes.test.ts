@@ -83,7 +83,7 @@ describe("eval prelude host invocation", () => {
 			},
 			records: () => journal,
 		});
-		const opened = Promise.withResolvers<void>();
+		let opened = Promise.withResolvers<void>();
 		const notify = vi.fn();
 		const select = vi.fn(async (_title: string, _options: string[], dialog?: { signal?: AbortSignal }) => {
 			opened.resolve();
@@ -127,6 +127,18 @@ describe("eval prelude host invocation", () => {
 			},
 			{ type: "tool_approval_resolved", data: { toolCallId: "call", approved: true, by: "extension" } },
 		]);
+
+		// An extension's deny is reported as the extension's.
+		opened = Promise.withResolvers<void>();
+		const denied = invokeEvalPrelude(
+			"probe",
+			{},
+			{ session: makeSession(() => [definition]), toolCallId: "call-deny", context },
+		);
+		await opened.promise;
+		const [open] = broker.list();
+		expect(broker.resolve(open?.approvalId ?? "missing", "deny")).toBe(true);
+		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe");
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

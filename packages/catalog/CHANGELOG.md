@@ -5,25 +5,34 @@
 - `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
 - Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
 
+### Breaking Changes
+
+- `ThinkingCapability` now holds both directions: `{ enable?, disable? }`. The former shape is now `ThinkingEnableCapability`. `ThinkingDisableCapability` records a learned off switch and its probe evidence. `writeThinkingCapability` merges the given half into the stored row. Rows saved in the former shape still load as `enable`.
+
 ### Added
 
-- Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
-- Bundled local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2, 21 languages) ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
+- Added `thinking.dialectUnverified` for reasoning `openai-completions` models whose host dialect is not established by an endpoint type, catalog provider, known host, or a `thinkingFormat`/`reasoningDisableMode` rule or setting (loopback hosts included). `applyThinkingCapability` and `withThinkingCapability` now apply learned controls to these models too, narrowing a known ladder to the accepted levels and applying a learned off switch as `reasoningDisableMode`.
+- Added `sglang` serving-engine rules: a custom provider with `providerType: "sglang"` (or `"vllm"`) sends thinking and effort through `chat_template_kwargs` (`thinking` and `enable_thinking` together, plus `reasoning_effort`) instead of a top-level `reasoning_effort`, so thinking off actually turns thinking off. Qwen 3.8 effort tiers now apply on SGLang too; GPT-OSS keeps top-level `reasoning_effort`.
+- Added serving-engine rules for TensorRT-LLM (`tensorrt-llm`), NVIDIA Dynamo (`dynamo`), LMDeploy (`lmdeploy`), MLX LM (`mlx-lm`), mistral.rs (`mistral.rs`), TabbyAPI (`tabbyapi`), KoboldCpp (`koboldcpp`), LocalAI (`localai`) and Xinference (`xinference`). Each sends thinking on/off and effort the way that engine reads them: template kwargs for Dynamo, LMDeploy, MLX LM, TabbyAPI and LocalAI; a top-level `reasoning_effort` (`none` to turn thinking off) for TensorRT-LLM, mistral.rs and KoboldCpp; and a top-level `enable_thinking` switch for Xinference. MLX LM requests omit `tool_choice`, which its server ignores, and mistral.rs requests do not ask for streamed usage.
+- Added `@oh-my-pi/pi-catalog/compat/endpoint-detection`, which identifies the serving engine or gateway behind a provider endpoint from GET requests only (`/models` plus a few engine-specific routes; no inference requests). It uses the `detect` rules in each provider's rules file and caches the result per provider and base URL: 7 days when an engine was detected, 1 day otherwise.
+- Added `endpointTypes()` to `@oh-my-pi/pi-catalog/compat/providers`: the engine and gateway ids a custom provider can name as its endpoint type, declared by `endpoint-type` in each provider's rules file, and `endpointTypeAliases()` for other engine names that serve the same wire (`aphrodite` → `vllm`).
+- Added GitHub Copilot’s long-context (`-1m`) models with published per-token pricing. The corresponding base models now use Copilot’s default-tier prompt limits ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- Added GigaAM Multilingual v2 (`local/gigaam-multilingual-v2`), a local dictation model that supports 21 languages ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
 ### Changed
 
-- Changed the default model for the google and google-vertex providers to gemini-4-neon
-- Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
+- Set `gemini-4-neon` as the default model for the `google` and `google-vertex` providers.
+- Renamed the Google authentication option to “Gemini API key” and used the same label for connected accounts.
 
 ### Fixed
 
-- Fixed GitHub Copilot model discovery ignoring `cache_read_price`, `cache_write_price`, `batch_size`, time-limited `billing.promo` discounts, `supported_endpoints` API routing, and `capabilities.supports` reasoning/effort metadata ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
-- Corrected cache-write pricing, output limits, and effort ladders for bundled GitHub Copilot models (including `kimi-k3`, `mai-code-1.1-flash`, `mai-code-2`, and Gemini 4) ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
-- ai& models are named by their upstream model name instead of their description; the description shows in model details
-- Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))
-- GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and can use the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens))
-- OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`) are priced at OpenAI's long-context rates (2x input and cache, 1.5x output) above 272K input tokens; `gpt-6-astra-healthcare` no longer charges a long-context cache-write rate its card lacks
-- Web search from OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6-astra-healthcare`) runs on the healthcare model itself, so it searches the dedicated clinical index instead of the general web via `gpt-6-luna`
+- Muse Spark 1.3, Muse Wonder, and Muse Ember on OpenRouter now omit the oldest images as needed to stay within Google Vertex’s 30 MB request limit instead of failing.
+- Fixed GitHub Copilot model discovery to honor cache-read and cache-write pricing, batch sizes, limited-time discounts, supported API endpoints, and reasoning capabilities and effort levels. Also corrected cache-write pricing, output limits, and reasoning effort levels for bundled models, including Kimi K3, MAI Code 1.1 Flash, MAI Code 2, and Gemini 4 ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
+- ai& models now display their upstream model names, with descriptions shown separately in model details.
+- Fixed `400 unsupported_model` errors for Command Code’s Tencent Hy4 Flash by routing requests to its chat completions endpoint ([#21374](https://github.com/can1357/oh-my-pi/issues/21374)).
+- GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and support the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens)); Z.AI `glm-5.3-flash` also uses GLM-5.2's reasoning-effort dialect ([#21500](https://github.com/can1357/oh-my-pi/pull/21500) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Corrected long-context pricing for `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, and `gpt-6.1-sol-healthcare`: above 272,000 input tokens, input and cache rates are doubled and output rates are 1.5×. Removed the unsupported long-context cache-write charge for `gpt-6-astra-healthcare`.
+- Web searches from `gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, and `gpt-6-astra-healthcare` now use the healthcare models’ dedicated clinical index instead of searching the general web through `gpt-6-luna`.
 
 ## [19.4.1] - 2026-12-01
 

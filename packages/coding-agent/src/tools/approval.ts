@@ -901,14 +901,21 @@ function approvalGrantChoices(
  * with the details summarized to a row, so the composer beneath a dialog keeps its room. `appendix`
  * lines follow the prompt on both. With a `sessionSubject` it offers to approve that subject for the
  * rest of the session; with `grants`, the `always-ask-cached` grants the call can record, and the
- * prompt lists the folder a directory grant would cover.
+ * prompt lists the folder a directory grant would cover. `sanitizeText` redacts both renderings
+ * (named secrets), before the prompt reaches a dialog, an extension or a listing.
  */
 export async function buildApprovalPrompt(
 	tool: ApprovalSubject,
 	args: unknown,
-	options: { reason?: string; appendix?: readonly string[]; sessionSubject?: string; grants?: boolean } = {},
+	options: {
+		reason?: string;
+		appendix?: readonly string[];
+		sessionSubject?: string;
+		grants?: boolean;
+		sanitizeText?: (text: string) => string;
+	} = {},
 ): Promise<ExtensionApprovalPrompt> {
-	const { reason, appendix = [], sessionSubject } = options;
+	const { reason, appendix = [], sessionSubject, sanitizeText = (text: string) => text } = options;
 	const header = approvalHeader(tool, reason);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
@@ -926,7 +933,12 @@ export async function buildApprovalPrompt(
 		...(compactBlock ? [compactBlock] : []),
 		...appendix,
 	].join("\n");
-	return { full, compact, ...(session ? { session } : {}), ...(grants.length > 0 ? { grants } : {}) };
+	return {
+		full: sanitizeText(full),
+		compact: sanitizeText(compact),
+		...(session ? { session } : {}),
+		...(grants.length > 0 ? { grants } : {}),
+	};
 }
 
 /**
@@ -977,6 +989,8 @@ export interface ApprovalRequestOptions {
 	answerable: boolean;
 	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
 	signal?: AbortSignal;
+	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
+	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
 }
@@ -1039,7 +1053,8 @@ export class ApprovalBroker {
 			approvalMode: subject.approvalMode,
 			...(subject.reason ? { reason: subject.reason } : {}),
 		});
-		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, reason?: string): Promise<void> => {
+		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
+			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
 			await recordToolApprovalResolved(reporting.records(), {
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
@@ -1068,7 +1083,10 @@ export class ApprovalBroker {
 		};
 		let outcome: ApprovalOutcome;
 		try {
-			outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+			// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
+			outcome = prompt
+				? await this.#settle(ui, prompt, options, requestedHandlers)
+				: { answer: "deny", by: "local" };
 		} catch (error) {
 			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
 			throw error;
@@ -1084,13 +1102,12 @@ export class ApprovalBroker {
 
 	async #settle(
 		ui: ApprovalUI | undefined,
-		prompt: ExtensionApprovalPrompt | undefined,
+		prompt: ExtensionApprovalPrompt,
 		options: ApprovalRequestOptions,
 		requestedHandlers: boolean,
 	): Promise<ApprovalOutcome> {
 		const { subject, signal } = options;
 		if (signal?.aborted) throw new AbortError(signal);
-		if (!prompt) return { answer: "deny", by: "local" };
 		const answerable = options.answerable && ui !== undefined;
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
@@ -1179,18 +1196,22 @@ export async function requestApproval(
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
+		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
 		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;
 	},
-): Promise<ExtensionApprovalAnswer> {
-	const { broker, signal } = options;
-	if (!broker) return ui ? presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal) : "deny";
-	const { answer } = await broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {
+): Promise<ApprovalOutcome> {
+	const { broker, signal, sanitizeText } = options;
+	if (!broker) {
+		const answer = ui ? await presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal) : "deny";
+		return { answer, by: "local" };
+	}
+	return broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {
 		subject: broker.subject,
 		answerable: broker.answerable,
 		...(signal ? { signal } : {}),
+		...(sanitizeText ? { sanitizeText } : {}),
 	});
-	return answer;
 }
 
 /** The approve-this-call-only label: "Approve", or "Approve Once" beside grants that remember more. */

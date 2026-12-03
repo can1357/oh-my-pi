@@ -3,8 +3,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { cfgBashReapBackground } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -55,14 +57,23 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		for (const [name, body] of Object.entries(scripts)) await Bun.write(path.join(harness.cwd, name), body);
 	});
 
-	/** A main session whose agent never continues; `withServices` gives it the tool session service lookups use. */
-	function createSession(options: { agentKind?: "sub"; withServices?: boolean } = {}) {
+	/**
+	 * A main session whose agent never continues; `withServices` gives it the tool session service lookups use,
+	 * `extensionRunner` its extension hooks.
+	 */
+	function createSession(
+		options: { agentKind?: "sub"; withServices?: boolean; extensionRunner?: ExtensionRunner } = {},
+	) {
 		const toolSession = options.withServices
 			? ({ cwd: harness.cwd, getSessionId: () => sessionManager.getSessionId() } as ToolSession)
 			: undefined;
 		const created = harness.create({
 			settings: { "todo.enabled": false },
-			config: { agentKind: options.agentKind, evalToolSession: toolSession },
+			config: {
+				agentKind: options.agentKind,
+				evalToolSession: toolSession,
+				extensionRunner: options.extensionRunner,
+			},
 		});
 		sessionManager = created.sessionManager;
 		vi.spyOn(created.agent, "continue").mockResolvedValue();
@@ -223,5 +234,23 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const session = createSession({ agentKind: "sub" });
 		await spawnLeftovers();
 		expect(await stopTurn(session)).toEqual([]);
+	});
+
+	it("still runs session_stop hooks when listing the leftovers throws", async () => {
+		// As a native addon built before `listProcessesWithEnvPrefix` existed does.
+		vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockImplementation(() => {
+			throw new TypeError("listProcessesWithEnvPrefix is not a function");
+		});
+		const extensionRunner = {
+			emit: vi.fn().mockResolvedValue(undefined),
+			emitBeforeAgentStart: vi.fn().mockResolvedValue(undefined),
+			hasHandlers: vi.fn((eventType: string) => eventType === "session_stop"),
+			emitSessionStop: vi.fn().mockResolvedValue(undefined),
+		} as unknown as ExtensionRunner;
+		const session = createSession({ extensionRunner });
+
+		expect(await stopTurn(session)).toEqual([]);
+		expect(extensionRunner.emitSessionStop).toHaveBeenCalledTimes(1);
+		await session.dispose();
 	});
 });

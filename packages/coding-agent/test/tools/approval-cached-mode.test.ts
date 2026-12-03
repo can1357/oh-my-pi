@@ -269,10 +269,10 @@ describe("grant choices in the prompt", () => {
 		const write = pathTool("write", "write", agentDir);
 		const options: string[][] = [];
 		const select = { select: async (_title: string, choices: string[]) => (options.push(choices), choices[0]) };
-		expect(await requestApproval(select, write, { path: "a.txt" }, { broker: null })).toBe("once");
+		expect((await requestApproval(select, write, { path: "a.txt" }, { broker: null })).answer).toBe("once");
 		expect(options[0]).toEqual(["Approve", "Deny"]);
 
-		const answer = await requestApproval(
+		const { answer } = await requestApproval(
 			{ select: async () => undefined, approve: async () => ({ grant: "folder", always: true }) as const },
 			write,
 			{ path: "a.txt" },
@@ -287,21 +287,11 @@ describe("grant choices in the prompt", () => {
 		const pick = (label: string) => ({
 			select: async (_title: string, choices: string[]) => choices.find(c => c.startsWith(label)),
 		});
-		expect(
-			await requestApproval(pick("Always Approve File"), write, { path: "a.txt" }, { grants: true, broker: null }),
-		).toEqual({
-			grant: "target",
-			always: true,
-		});
-		expect(
-			await requestApproval(pick("Approve Directory"), write, { path: "a.txt" }, { grants: true, broker: null }),
-		).toEqual({
-			grant: "folder",
-			always: false,
-		});
-		expect(
-			await requestApproval(pick("Approve Once"), write, { path: "a.txt" }, { grants: true, broker: null }),
-		).toBe("once");
+		const pickAnswer = async (label: string) =>
+			(await requestApproval(pick(label), write, { path: "a.txt" }, { grants: true, broker: null })).answer;
+		expect(await pickAnswer("Always Approve File")).toEqual({ grant: "target", always: true });
+		expect(await pickAnswer("Approve Directory")).toEqual({ grant: "folder", always: false });
+		expect(await pickAnswer("Approve Once")).toBe("once");
 	});
 });
 
