@@ -368,4 +368,60 @@ describe("artifact cache", () => {
 		}
 		expect(result).toEqual({ removed: 2 });
 	});
+
+	/** Count an in-tree spill once and prune its empty local directory without removing notes. */
+	it("treats a spill root named ..child as inside the session folder", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const child = path.join(stale, "..child");
+		const childTranscript = `${child}.jsonl`;
+		const local = path.join(child, "local");
+		const spill = path.join(local, "1.log");
+		const notes = path.join(child, "notes.txt");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(childTranscript, '{"type":"session","id":"dotdot-child"}\n');
+		await Bun.write(spill, "hello");
+		await Bun.write(notes, "Session notes");
+		for (const target of [spill, notes, childTranscript, local, child, project, root, transcript, stale]) {
+			await age(target, 60);
+		}
+
+		expect(await getArtifactCacheStats(root)).toMatchObject({ count: 1, totalSize: 5 });
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(local)).toBe(false);
+		expect(await exists(child)).toBe(true);
+		expect(await Bun.file(notes).text()).toBe("Session notes");
+	});
+
+	/** A symlink at omp-local keeps its target out of both stats and clearing. */
+	it("does not follow a link at omp-local to a temporary root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const outside = await tempDir("omp-artifact-cache-outside-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, `long-c-${"x".repeat(140)}`);
+		const transcript = `${stale}.jsonl`;
+		const draft = path.join(stale, "draft.txt");
+		const linked = path.join(tmpDir, "omp-local");
+		const outsideLocal = path.join(outside, "long-c");
+		const outsideSpill = path.join(outsideLocal, "1.log");
+
+		expect(path.resolve(stale, "local").length).toBeGreaterThanOrEqual(180);
+		await Bun.write(transcript, '{"type":"session","id":"long-c"}\n');
+		await Bun.write(draft, "Unsent prompt");
+		await Bun.write(outsideSpill, "Spilled tool output");
+		await fs.symlink(outside, linked, "dir");
+		for (const target of [draft, outsideSpill, outsideLocal, outside, project, root, transcript, stale]) {
+			await age(target, 60);
+		}
+
+		const options = { platform: "win32", tmpDir } as const;
+		expect((await getArtifactCacheStats(root, options)).count).toBe(0);
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 0 });
+		expect(await Bun.file(outsideSpill).text()).toBe("Spilled tool output");
+		expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
+	});
 });

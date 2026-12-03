@@ -475,7 +475,7 @@ interface SpillDir {
 
 function isOutsideSessionDir(sessionDir: string, candidate: string): boolean {
 	const relative = path.relative(sessionDir, candidate);
-	return relative.startsWith("..") || path.isAbsolute(relative);
+	return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
 }
 
 /**
@@ -505,7 +505,11 @@ async function* sessionSpillDirs(
 				// Resolve the external leaf with the actual session id.
 				const external = resolveLocalRoot({ getArtifactsDir, getSessionId: () => id }, platform, tmpDir);
 				if (isOutsideSessionDir(pruneBoundary, external)) {
-					yield* sessionSpillDirs(external, external, options, undefined, true);
+					// Reject a symlink at omp-local, but allow the OS temporary directory itself to be a symlink.
+					const parent = await fs.lstat(path.dirname(external)).catch(() => undefined);
+					if (parent?.isDirectory()) {
+						yield* sessionSpillDirs(external, external, options, undefined, true);
+					}
 				}
 			}
 		}
