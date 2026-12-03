@@ -214,7 +214,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 			}
 		} catch (error) {
 			logger.warn("judgment cache lookup failed", { error: String(error) });
-			return { stateId, state, answers: {} };
+			return { stateId, state, answers: idMap() };
 		}
 		return { stateId, state, answers };
 	}
