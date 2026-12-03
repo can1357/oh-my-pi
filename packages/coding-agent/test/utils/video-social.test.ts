@@ -1,0 +1,391 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Api, completeSimple, Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { askVideoQuestion, splitVideoUrlQuestionTarget } from "@oh-my-pi/pi-coding-agent/utils/video-question";
+import {
+	resolveSocialVideo,
+	type SocialVideoDeps,
+	type SocialVideoPost,
+} from "@oh-my-pi/pi-coding-agent/utils/video-social";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
+
+const MP4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]);
+const MAX = 1024;
+
+/** A fetch stand-in serving `routes` by exact URL; every request is recorded, unknown URLs answer 404. */
+function routes(table: Record<string, () => Response>) {
+	const requests: string[] = [];
+	const fetchImpl = (async (input: string | URL | Request) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		requests.push(url);
+		return table[url]?.() ?? new Response("not found", { status: 404 });
+	}) as SocialVideoDeps["fetchImpl"];
+	return { requests, fetchImpl };
+}
+
+const json = (body: unknown) => () => Response.json(body);
+const bytes = (data: Uint8Array) => () => new Response(data, { headers: { "content-length": String(data.length) } });
+
+/** yt-dlp stand-in that writes `data` to its `-o` template as mp4 and prints the path, like `--print after_move:filepath`. */
+function ytDlp(data: Uint8Array | Error = MP4) {
+	const calls: string[][] = [];
+	const runYtDlp = async (_binary: string, args: string[]) => {
+		calls.push(args);
+		const file = args[args.indexOf("-o") + 1]!.replace("%(ext)s", "mp4");
+		if (data instanceof Error) {
+			await Bun.write(file, "partial");
+			throw data;
+		}
+		await Bun.write(file, data);
+		return `${file}\n`;
+	};
+	return { calls, runYtDlp, findYtDlp: () => "/usr/bin/yt-dlp" };
+}
+
+const post = (url: string): SocialVideoPost => {
+	const split = splitVideoUrlQuestionTarget(`${url}${url.includes("?") ? "&" : "?"}q=x`);
+	if (split?.source.kind !== "social") throw new Error(`not a social post: ${url}`);
+	return split.source.post;
+};
+
+describe("splitVideoUrlQuestionTarget on social posts", () => {
+	it("recognizes X, TikTok and Reddit post URLs and canonicalizes them without the query", () => {
+		const cases: [string, SocialVideoPost][] = [
+			[
+				"https://x.com/NASA/status/123?s=20&t=abc",
+				{ platform: "x", url: "https://x.com/NASA/status/123", id: "123" },
+			],
+			[
+				"https://mobile.twitter.com/NASA/status/123/video/1",
+				{ platform: "x", url: "https://x.com/NASA/status/123", id: "123" },
+			],
+			["https://www.twitter.com/i/web/status/123", { platform: "x", url: "https://x.com/i/status/123", id: "123" }],
+			[
+				"https://www.tiktok.com/@nasa/video/7676868860749827342?is_from_webapp=1",
+				{
+					platform: "tiktok",
+					url: "https://www.tiktok.com/@nasa/video/7676868860749827342",
+					id: "7676868860749827342",
+				},
+			],
+			[
+				"https://vm.tiktok.com/ZMabc123/",
+				{ platform: "tiktok", url: "https://vm.tiktok.com/ZMabc123/", id: "ZMabc123" },
+			],
+			[
+				"https://vt.tiktok.com/ZSabc123",
+				{ platform: "tiktok", url: "https://vt.tiktok.com/ZSabc123/", id: "ZSabc123" },
+			],
+			[
+				"https://m.tiktok.com/v/7676868860749827342.html",
+				{
+					platform: "tiktok",
+					url: "https://www.tiktok.com/@/video/7676868860749827342",
+					id: "7676868860749827342",
+				},
+			],
+			[
+				"https://old.reddit.com/r/videos/comments/1vzijco/some_title/",
+				{ platform: "reddit", url: "https://www.reddit.com/comments/1vzijco/", id: "1vzijco" },
+			],
+			[
+				"https://redd.it/1VZIJCO",
+				{ platform: "reddit", url: "https://www.reddit.com/comments/1vzijco/", id: "1vzijco" },
+			],
+		];
+		for (const [url, expected] of cases) {
+			expect(splitVideoUrlQuestionTarget(`${url}${url.includes("?") ? "&" : "?"}q=what%20happens`)).toEqual({
+				question: "what happens",
+				source: { kind: "social", post: expected },
+			});
+		}
+	});
+
+	it("leaves profiles, feeds, question-free posts and other platforms to the fetcher", () => {
+		for (const url of [
+			"https://x.com/NASA?q=x",
+			"https://x.com/search?q=launch",
+			"https://x.com/NASA/status/123",
+			"https://www.tiktok.com/@nasa?q=x",
+			"https://www.reddit.com/r/videos/?q=x",
+			"https://www.threads.net/@nasa/post/C9abc?q=x",
+			"https://www.instagram.com/reel/C9abc/?q=x",
+			"https://example.com/NASA/status/123?q=x",
+		]) {
+			expect(splitVideoUrlQuestionTarget(url)).toBeNull();
+		}
+	});
+
+	it("leaves Reddit .json listings to the URL jq filter", () => {
+		for (const url of [
+			"https://www.reddit.com/r/programming/comments/1abcde/some_title.json?q=.[0].data.children[0].data.title",
+			"https://old.reddit.com/r/programming/comments/1abcde/some_title/.json?q=keys",
+			"https://www.reddit.com/comments/1abcde/.json?q=.[0]",
+		]) {
+			expect(splitVideoUrlQuestionTarget(url)).toBeNull();
+		}
+	});
+});
+
+describe("resolveSocialVideo", () => {
+	let dir: string;
+
+	beforeEach(async () => {
+		dir = await fs.mkdtemp(path.join(os.tmpdir(), "video-social-"));
+	});
+
+	afterEach(async () => {
+		await removeWithRetries(dir);
+	});
+
+	const fxApi = "https://api.fxtwitter.com/NASA/status/123";
+	const tweet = (variants: { url: string; bitrate?: number; content_type?: string }[]) => ({
+		code: 200,
+		tweet: { media: { videos: [{ url: "https://video.twimg.com/default.mp4", variants }] } },
+	});
+
+	it("downloads the highest-bitrate MP4 an X post's FxTwitter entry lists, without yt-dlp", async () => {
+		const yt = ytDlp();
+		const net = routes({
+			[fxApi]: json(
+				tweet([
+					{ url: "https://video.twimg.com/pl.m3u8", bitrate: 0, content_type: "application/x-mpegURL" },
+					{ url: "https://video.twimg.com/low.mp4", bitrate: 256_000, content_type: "video/mp4" },
+					{ url: "https://video.twimg.com/high.mp4", bitrate: 2_176_000, content_type: "video/mp4" },
+				]),
+			),
+			"https://video.twimg.com/high.mp4": bytes(MP4),
+		});
+		const file = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			...yt,
+			fetchImpl: net.fetchImpl,
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+		expect(net.requests).toEqual([fxApi, "https://video.twimg.com/high.mp4"]);
+		expect(yt.calls).toHaveLength(0);
+	});
+
+	it("falls through to yt-dlp when an X post has no video on FxTwitter, and names both failures otherwise", async () => {
+		const noVideo = routes({ [fxApi]: json({ code: 200, tweet: { media: { photos: [{}] } } }) });
+		const yt = ytDlp();
+		const file = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			...yt,
+			fetchImpl: noVideo.fetchImpl,
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+		expect(yt.calls[0]!.at(-1)).toBe("https://x.com/NASA/status/123");
+
+		const error = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			...ytDlp(new Error("yt-dlp failed (exit 1): ERROR: No video could be found in this tweet")),
+			fetchImpl: noVideo.fetchImpl,
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("FxTwitter: the post has no video");
+		expect(error).toContain("No video could be found");
+	});
+
+	it("tells how to add a fallback when FxTwitter fails and yt-dlp is missing", async () => {
+		const down = routes({});
+		const error = await resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+			fetchImpl: down.fetchImpl,
+			findYtDlp: () => null,
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("api.fxtwitter.com answered HTTP 404");
+		expect(error).toContain("Installing yt-dlp");
+	});
+
+	const redditJson = "https://www.reddit.com/comments/1vzijco.json?raw_json=1";
+	const redditVideo = (video: Record<string, string>) =>
+		json([{ data: { children: [{ data: { secure_media: { reddit_video: video } } }] } }]);
+
+	it("remuxes a Reddit video's HLS playlist, which carries the audio, instead of the silent fallback MP4", async () => {
+		const ffmpegCalls: string[][] = [];
+		const net = routes({
+			[redditJson]: redditVideo({
+				hls_url: "https://v.redd.it/abc/HLSPlaylist.m3u8",
+				fallback_url: "https://v.redd.it/abc/CMAF_480.mp4?source=fallback",
+			}),
+		});
+		const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async args => {
+				ffmpegCalls.push(args);
+				await Bun.write(args.at(-1)!, MP4);
+			},
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+		expect(ffmpegCalls[0]).toContain("https://v.redd.it/abc/HLSPlaylist.m3u8");
+		expect(net.requests).toEqual([redditJson]);
+	});
+
+	it("downloads a Reddit fallback MP4 only when the post has no HLS playlist", async () => {
+		const net = routes({
+			[redditJson]: redditVideo({ fallback_url: "https://v.redd.it/abc/CMAF_480.mp4?source=fallback" }),
+			"https://v.redd.it/abc/CMAF_480.mp4?source=fallback": bytes(MP4),
+		});
+		const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+			runFfmpeg: async () => {
+				throw new Error("ffmpeg must not run without a playlist");
+			},
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+	});
+
+	it("falls through to yt-dlp when Reddit refuses the post JSON", async () => {
+		const yt = ytDlp();
+		const blocked = routes({ [redditJson]: () => new Response("blocked", { status: 403 }) });
+		const file = await resolveSocialVideo(post("https://redd.it/1vzijco"), dir, MAX, undefined, {
+			...yt,
+			fetchImpl: blocked.fetchImpl,
+		});
+		expect(await Bun.file(file).bytes()).toEqual(MP4);
+		expect(yt.calls[0]!.at(-1)).toBe("https://www.reddit.com/comments/1vzijco/");
+	});
+
+	it("refuses a TikTok post without yt-dlp before any network request", async () => {
+		const net = routes({});
+		const error = await resolveSocialVideo(post("https://vm.tiktok.com/ZMabc123/"), dir, MAX, undefined, {
+			fetchImpl: net.fetchImpl,
+			findYtDlp: () => null,
+		}).catch((e: unknown) => String(e));
+		expect(error).toContain("TikTok video questions need yt-dlp");
+		expect(error).toContain("pipx install yt-dlp");
+		expect(error).toContain("X and Reddit posts work without it");
+		expect(net.requests).toHaveLength(0);
+	});
+
+	it("refuses an oversized video from its announced length and never retries it through yt-dlp", async () => {
+		const yt = ytDlp();
+		const big = new Uint8Array(MAX + 1);
+		const net = routes({
+			[fxApi]: json(tweet([{ url: "https://video.twimg.com/big.mp4", bitrate: 1, content_type: "video/mp4" }])),
+			"https://video.twimg.com/big.mp4": bytes(big),
+		});
+		await expect(
+			resolveSocialVideo(post("https://x.com/NASA/status/123"), dir, MAX, undefined, {
+				...yt,
+				fetchImpl: net.fetchImpl,
+			}),
+		).rejects.toThrow("video question limit; refusing to download it");
+		expect(yt.calls).toHaveLength(0);
+		expect(await fs.readdir(dir)).toEqual([]);
+	});
+});
+
+const geminiOnVertex: Model<Api> = buildModel({
+	id: "gemini-3.8-flash",
+	name: "Gemini 3.8 Flash",
+	api: "google-vertex",
+	provider: "google-vertex",
+	baseUrl: "https://aiplatform.googleapis.com",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 1_000_000,
+	maxTokens: 65_536,
+});
+
+function questionSession(settings = Settings.isolated({})): ToolSession {
+	return {
+		cwd: os.tmpdir(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getActiveModel: () => geminiOnVertex,
+		getActiveModelString: () => `${geminiOnVertex.provider}/${geminiOnVertex.id}`,
+		settings,
+		modelRegistry: {
+			getAvailable: () => [geminiOnVertex],
+			getAvailableForProviders: (providers: Set<string>) =>
+				providers.has(geminiOnVertex.provider) ? [geminiOnVertex] : [],
+			resolver: () => async () => "test-key",
+		} as unknown as NonNullable<ToolSession["modelRegistry"]>,
+	} as ToolSession;
+}
+
+function answering(text: string) {
+	const parts: unknown[][] = [];
+	const fn = (async (model: Model<Api>, _context: unknown, options: Record<string, unknown>) => {
+		const payload = { contents: [{ role: "user", parts: [{ text: "q" }] as unknown[] }] };
+		await (options.onPayload as (payload: unknown, model: Model<Api>) => unknown)(payload, model);
+		parts.push(payload.contents[0]!.parts);
+		return {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+			content: [{ type: "text", text }],
+		};
+	}) as unknown as typeof completeSimple;
+	return { parts, fn };
+}
+
+describe("social video questions", () => {
+	it("attaches the resolved post video to the question and removes the download afterwards", async () => {
+		const yt = ytDlp();
+		const stub = answering("A dancer spins twice.");
+		const result = await askVideoQuestion(
+			questionSession(),
+			{ model: geminiOnVertex, selectedPattern: undefined },
+			{ kind: "social", post: post("https://www.tiktok.com/@nasa/video/7676868860749827342") },
+			"What happens?",
+			undefined,
+			{ completeImpl: stub.fn, social: yt },
+		);
+		expect(result.text).toBe("A dancer spins twice.");
+		expect(stub.parts[0]![0]).toEqual({ inlineData: { mimeType: "video/mp4", data: Buffer.from(MP4).toBase64() } });
+		const downloadDir = path.dirname(yt.calls[0]![yt.calls[0]!.indexOf("-o") + 1]!);
+		expect(await fs.exists(downloadDir)).toBe(false);
+	});
+
+	it("removes a partial download when resolution fails, without asking the model", async () => {
+		const yt = ytDlp(new Error("yt-dlp failed (exit 1): ERROR: Unsupported URL"));
+		const stub = answering("unused");
+		await expect(
+			askVideoQuestion(
+				questionSession(),
+				{ model: geminiOnVertex, selectedPattern: undefined },
+				{ kind: "social", post: post("https://vm.tiktok.com/ZMabc123/") },
+				"What happens?",
+				undefined,
+				{ completeImpl: stub.fn, social: yt },
+			),
+		).rejects.toThrow("Could not get the video of https://vm.tiktok.com/ZMabc123/");
+		const downloadDir = path.dirname(yt.calls[0]![yt.calls[0]!.indexOf("-o") + 1]!);
+		expect(await fs.exists(downloadDir)).toBe(false);
+		expect(stub.parts).toHaveLength(0);
+	});
+
+	it("refuses a post question before any network traffic when URL reads are disabled", async () => {
+		const fetchSpy = spyOn(globalThis, "fetch");
+		try {
+			const stub = answering("unused");
+			const tool = new ReadTool(questionSession(Settings.isolated({ "fetch.enabled": false })), stub.fn);
+			await expect(tool.execute("call", { path: "https://x.com/NASA/status/123?q=What happens?" })).rejects.toThrow(
+				"URL reads are disabled by settings.",
+			);
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(stub.parts).toHaveLength(0);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+});
