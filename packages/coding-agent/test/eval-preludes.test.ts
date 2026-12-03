@@ -101,7 +101,7 @@ describe("eval prelude host invocation", () => {
 		const result = invokeEvalPrelude(
 			"probe",
 			{},
-			{ session: makeSession(() => [definition]), toolCallId: "call", context },
+			{ session: makeSession(() => [definition]), toolCallId: "call", parentToolCallId: "eval-call", context },
 		);
 		await opened.promise;
 		const [pending] = broker.list();
@@ -120,7 +120,11 @@ describe("eval prelude host invocation", () => {
 			.getEntries()
 			.flatMap(entry => (entry.type === "custom" ? [{ type: entry.customType, data: entry.data }] : []));
 		expect(records).toMatchObject([
-			{ type: "tool_approval_requested", data: { toolCallId: "call", toolName: "probe" } },
+			// The prelude's own id is synthetic: no tool result ever closes it, the eval call's result does.
+			{
+				type: "tool_approval_requested",
+				data: { toolCallId: "call", parentToolCallId: "eval-call", toolName: "probe" },
+			},
 			{ type: "tool_approval_resolved", data: { toolCallId: "call", approved: true, by: "extension" } },
 		]);
 	});
