@@ -1,3 +1,8 @@
+import { stringifyDeepJson } from "./json";
+import { ContainerPath, type NestedWalk, runNested } from "./nested-walk";
+import { structuredCloneDeep } from "./structured-clone";
+import { isJsonRecord } from "./type-guards";
+
 export { once, untilAborted } from "./abortable";
 export * from "./async";
 export * from "./binary";
@@ -22,6 +27,7 @@ export * from "./math-delimiters";
 export * from "./materialize-string";
 export * from "./mermaid-ascii";
 export * from "./mime";
+export * from "./nested-walk";
 export * from "./path";
 export * from "./path-tree";
 export * from "./peek-file";
@@ -40,6 +46,7 @@ export * from "./spill-url";
 export * from "./sqlite";
 export * from "./stderr-guard";
 export * from "./stream";
+export * from "./structured-clone";
 export * from "./tab-spacing";
 export * from "./temp";
 export * from "./tls-fetch";
@@ -52,6 +59,13 @@ function isPlainObject(val: object): val is Record<string, unknown> {
 	return Object.getPrototypeOf(val) === Object.prototype || Array.isArray(val);
 }
 
+/**
+ * A copy of `value`: an array or an object whose prototype is `Object.prototype`
+ * as {@link structuredCloneDeep} copies it, so a `Map` or `Date` inside stays
+ * one; any other object, or one that `structuredClone` cannot copy (it holds a
+ * function), as `JSON.parse` reads the JSON {@link stringifyDeepJson} writes of
+ * it. Both copy a value of any depth `JSON.parse` reads.
+ */
 export function structuredCloneJSON<T>(value: T): T {
 	// primitives|null|undefined, copy
 	if (!value || typeof value !== "object") {
@@ -61,12 +75,12 @@ export function structuredCloneJSON<T>(value: T): T {
 	// deep clone
 	if (isPlainObject(value)) {
 		try {
-			return structuredClone(value);
+			return structuredCloneDeep(value);
 		} catch {
-			// might still fail due to nested structures
+			// A function or symbol inside, which the JSON copy leaves out.
 		}
 	}
-	return JSON.parse(JSON.stringify(value)) as T;
+	return JSON.parse(stringifyDeepJson(value) as string) as T;
 }
 
 /**
@@ -78,25 +92,42 @@ export function structuredCloneJSON<T>(value: T): T {
  *
  * Copies own enumerable string keys only. Any other object (class instance,
  * Date, Map, inherited-prototype object) is copied with {@link structuredCloneJSON}.
- * Not cycle-safe: callers MUST pass acyclic data, as any JSON-serializable value is.
+ * An array's length is read once, as `Array.prototype.map` reads it, and a
+ * hole stays a hole. The copy keeps its own stack ({@link runNested}), so it
+ * copies a tree of any depth `JSON.parse` reads (a session entry read from a
+ * transcript line, say), where a recursive copy stops near 22,500 levels; a
+ * cycle, which JSON data never holds, throws the `TypeError` `JSON.stringify`
+ * throws.
  */
 export function cloneJsonTree<T>(value: T): T {
-	return cloneJsonNode(value) as T;
-}
-
-function isJsonRecord(value: object): value is Record<string, unknown> {
-	const proto = Object.getPrototypeOf(value);
-	return proto === Object.prototype || proto === null;
-}
-
-function cloneJsonNode(value: unknown): unknown {
 	if (value === null || typeof value !== "object") return value;
-	if (Array.isArray(value)) return value.map(cloneJsonNode);
+	return runNested(cloneJsonNode(value, new ContainerPath())) as T;
+}
+
+/** {@link cloneJsonTree} of `value`, an object `path` is inside of; each child object is a nested step. */
+function* cloneJsonNode(value: object, path: ContainerPath): NestedWalk {
+	if (Array.isArray(value)) {
+		path.enter(value);
+		const out: unknown[] = [];
+		for (let index = 0, length = value.length; index < length; index++) {
+			// A hole stays a hole, as `Array.prototype.map` leaves it.
+			if (!(index in value)) {
+				out.length = index + 1;
+				continue;
+			}
+			const item: unknown = value[index];
+			out.push(item !== null && typeof item === "object" ? yield cloneJsonNode(item, path) : item);
+		}
+		path.leave(value);
+		return out;
+	}
 	if (!isJsonRecord(value)) return structuredCloneJSON(value);
+	path.enter(value);
 	const out: Record<string, unknown> = {};
 	for (const key in value) {
 		if (!Object.hasOwn(value, key)) continue;
-		const child = cloneJsonNode(value[key]);
+		const item = value[key];
+		const child = item !== null && typeof item === "object" ? yield cloneJsonNode(item, path) : item;
 		// Assigning `__proto__` would swap the copy's prototype instead of
 		// creating the own data property JSON.parse produces.
 		if (key === "__proto__") {
@@ -105,5 +136,6 @@ function cloneJsonNode(value: unknown): unknown {
 			out[key] = child;
 		}
 	}
+	path.leave(value);
 	return out;
 }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The trace's span drawer, request details and JSON views show and copy an entry nested tens of thousands of levels deep, on one line past 1,000 levels, instead of answering HTTP 500 or failing to render, the trace shows the start of such a tool call's arguments and the tools dashboard their size, and a Spotlight experiment session holding one no longer fails the stats sync ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

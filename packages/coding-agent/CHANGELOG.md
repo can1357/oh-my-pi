@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust RPC SDK: `SessionTree::tree` is now a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack, and a list taken out with `into_inner()` is dropped with `drop_deep` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Added `tools.approvalKeys: strict` so approval prompts ignore Enter and the arrow keys and answer only to a click, the approve key (Ctrl+Enter) or Esc ([#21419](https://github.com/can1357/oh-my-pi/issues/21419))
@@ -37,6 +41,7 @@
 - Fixed saved bash traces keeping expanded arguments and assignment values ([#18709](https://github.com/can1357/oh-my-pi/issues/18709))
 - Fixed bash runs silently losing their output tail when the native output stream stopped early; the result now carries an `[output incomplete …]` notice ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
 - In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
+- Sessions holding tool calls or entries nested tens of thousands of levels deep no longer fail with `Maximum call stack size exceeded`, the Python, Go and Rust RPC SDKs read a `get_tree` answer of any depth, and a Go SDK call whose response does not decode fails at once instead of at its timeout ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

@@ -12,6 +12,7 @@ import {
 	visibleUnits,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/streaming-reveal";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 type TextBlock = Extract<AssistantMessage["content"][number], { type: "text" }>;
 
@@ -307,6 +308,31 @@ describe("StreamingRevealController", () => {
 			expect(r.messages).toHaveLength(snapped);
 			block.meta.revision = 2;
 			r.controller.setTarget(message, true);
+			expect(r.messages).toHaveLength(snapped + 1);
+		});
+
+		// A server tool's input is what the model wrote, any JSON, as deep as `JSON.parse` reads; a web search before a
+		// tool call sits in the snapped content, past where `structuredClone` and `Bun.deepEquals` run out of stack.
+		it("skips an unchanged target whose server tool input nests 50,000 levels but repaints a changed one", () => {
+			const r = reveal();
+			const target = (leaf: string) =>
+				makeMessage([
+					{ type: "text", text: "searching" },
+					{
+						type: "anthropicServerTool",
+						block: {
+							type: "server_tool_use",
+							id: "srvtoolu_deep",
+							name: "web_search",
+							input: nestedChain({ leaf }),
+						},
+					},
+				]);
+			r.controller.setTarget(target("bottom"), true);
+			const snapped = r.messages.length;
+			r.controller.setTarget(target("bottom"), true);
+			expect(r.messages).toHaveLength(snapped);
+			r.controller.setTarget(target("changed"), true);
 			expect(r.messages).toHaveLength(snapped + 1);
 		});
 	});

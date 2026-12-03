@@ -14,6 +14,7 @@ import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
+import { nestedChain } from "./helpers/deep-nesting";
 
 const THREADS_BETA = "message-threads-2026-08-12";
 
@@ -369,5 +370,44 @@ describe("anthropic message threads", () => {
 
 		expect(sent.map(request => request.body.thread)).toEqual([undefined, undefined]);
 		expect(sent.every(request => !request.betas.includes(THREADS_BETA))).toBe(true);
+	});
+
+	// A tool call's arguments are any JSON, as deep as a transcript line holds. An extension `context` handler hands each
+	// request a copy of the history, so the next request holds the call as new objects, past where `Bun.deepEquals`
+	// runs out of stack.
+	it("continues a thread whose history holds a tool call nested 50,000 levels", async () => {
+		const { fetch, sent } = endpoint();
+		const chat = session(fetch);
+		const deepCall = (): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "toolu_deep", name: "lookup", arguments: nestedChain() }],
+			api: MODEL.api,
+			provider: MODEL.provider,
+			model: MODEL.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 0,
+		});
+		chat.messages.push({ role: "user", content: "look it up", timestamp: 0 }, deepCall(), {
+			role: "toolResult",
+			toolCallId: "toolu_deep",
+			toolName: "lookup",
+			content: [{ type: "text", text: "found" }],
+			isError: false,
+			timestamp: 0,
+		});
+		await chat.turn("first");
+		chat.messages[1] = deepCall();
+		const reply = await chat.turn("second");
+
+		expect(reply.stopReason).toBe("stop");
+		expect(sent.map(request => request.body.thread?.type)).toEqual(["create", "continue"]);
 	});
 });

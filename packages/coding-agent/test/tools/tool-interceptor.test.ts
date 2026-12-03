@@ -13,6 +13,7 @@ import {
 	type ToolInterceptorRule,
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
+import { nestedChain, nestedChainJson } from "../../../ai/test/helpers/deep-nesting";
 
 const ALL_DEDICATED_TOOLS = ["read", "write", "edit", "grep", "glob", "bash"];
 
@@ -286,6 +287,69 @@ describe("judge-backed question rules with optional pattern prefilter", () => {
 		expect(result.block).toBe(true);
 		expect(result.message).toBe("Intercepted via alias.");
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+});
+
+// A tool call's arguments are any JSON, as deep as `JSON.parse` reads, while `JSON.stringify` runs out of stack near
+// 40,000 levels: the pattern rules then saw none of the arguments' JSON text, and the judge saw `[object Object]`.
+describe("toolInterceptor on arguments nested past JSON.stringify's reach", () => {
+	const questionRules: ToolInterceptorRule[] = [
+		{ tools: ["mcp__*"], question: "Is this risky?", message: "Blocked." },
+	];
+
+	it("matches a pattern rule against text nested 50,000 levels inside an argument", async () => {
+		const rules: ToolInterceptorRule[] = [
+			{ tools: ["mcp__*"], pattern: "drop_table", message: "Do not drop tables via MCP." },
+		];
+		// `note` is not one of the argument keys read as text on their own, so only the arguments' JSON holds the leaf.
+		const result = await checkToolInterception(
+			"mcp__db_query",
+			{ note: nestedChain({ leaf: "drop_table users" }) },
+			{ rules },
+		);
+
+		expect(result.block).toBe(true);
+		expect(result.message).toBe("Do not drop tables via MCP.");
+	}, 20_000);
+
+	it("gives the judge the JSON text of arguments nested 50,000 levels", async () => {
+		const { judge, spy } = makeMockJudge(() => 0);
+		const result = await checkToolInterception("mcp__op", { note: nestedChain() }, { rules: questionRules, judge });
+
+		expect(result.block).toBe(false);
+		expect(spy).toHaveBeenCalledTimes(1);
+		const state = spy.mock.calls[0]![0].state as { tool?: string; arguments?: string };
+		expect(state.tool).toBe("mcp__op");
+		// Past 1,000 levels the arguments are written on one line, cut to the judge's token budget.
+		const text = state.arguments ?? "";
+		expect(text.startsWith('{"note":{"next":{"next":')).toBe(true);
+		expect(`{"note":${nestedChainJson()}}`.startsWith(text)).toBe(true);
+	}, 20_000);
+
+	it("writes ordinary arguments as JSON.stringify writes them, for the pattern rules and the judge", async () => {
+		const args = {
+			command: "deploy",
+			environment: "production",
+			options: { replicas: [1, "two", null], dryRun: false, skipped: undefined, note: 'say "naïve"' },
+			i: "Deploying the service",
+		};
+		const { i: _intent, ...rest } = args;
+		// Matches only a candidate that is `JSON.stringify(rest)` byte for byte.
+		const escaped = JSON.stringify(rest).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+		const whole = `^${escaped}$`;
+		const patternResult = await checkToolInterception("mcp__deploy_service", args, {
+			rules: [{ tools: ["mcp__*"], pattern: whole, message: "Matched the whole arguments." }],
+		});
+		expect(patternResult.block).toBe(true);
+		expect(patternResult.message).toBe("Matched the whole arguments.");
+
+		const { judge, spy } = makeMockJudge(() => 0);
+		await checkToolInterception("mcp__deploy_service", args, { rules: questionRules, judge });
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(spy.mock.calls[0]![0].state).toEqual({
+			tool: "mcp__deploy_service",
+			arguments: JSON.stringify(args, null, 2),
+		});
 	});
 });
 

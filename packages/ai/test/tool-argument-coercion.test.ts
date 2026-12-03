@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "./helpers/deep-nesting";
 
 type Props = Record<string, unknown>;
 type Case = [title: string, schema: unknown, args: unknown, expected: unknown];
@@ -369,6 +370,93 @@ describe("type coercion", () => {
 			{ config: { host: "example.com" } },
 		],
 	]);
+
+	// A tool call's arguments are any JSON, as deep as JSON.parse reads.
+	it("stringifies an object nested past JSON.stringify's reach when schema expects string", () => {
+		const result = run(type({ payload: type("string") }), { payload: nestedChain() }) as { payload: string };
+
+		expect(result.payload).toBe(nestedChainJson());
+	});
+
+	// A repair copies the arguments before it writes: an in-process caller's `Date` beside the repaired field must
+	// reach the tool as a `Date`, not as the string a JSON copy makes of it.
+	it("keeps a Date beside a coerced field", () => {
+		const result = run(type({ flag: "boolean", when: "unknown" }), { flag: "true", when: new Date(0) }) as {
+			flag: unknown;
+			when: unknown;
+		};
+
+		expect(result.flag).toBe(true);
+		expect(result.when).toBeInstanceOf(Date);
+		expect((result.when as Date).getTime()).toBe(0);
+	});
+
+	// A tool's JSON Schema can describe a tree by referring to itself, and its arguments nest as deep as `JSON.parse`
+	// reads; a validator that recursed ran out of stack on them, so the call failed whatever the arguments held.
+	it("repairs and rejects arguments nested 50,000 levels against a recursive JSON Schema", () => {
+		const schema = { type: "object", properties: { next: { $ref: "#" }, flag: bool } };
+
+		const repaired = run(schema, nestedChain({ flag: "true" }));
+
+		expect(nestingOf(repaired)).toEqual({ levels: DEEP_LEVELS, bottom: { flag: true } });
+		expect(() => run(schema, nestedChain({ next: "leaf" }))).toThrow(
+			`${"next/".repeat(DEEP_LEVELS)}next: expected object, received string`,
+		);
+	}, 30_000);
+
+	const uniqueSchema = { type: "object", properties: { items: { type: "array", uniqueItems: true } } };
+
+	// `uniqueItems` compares a call's items with each other, and they nest as deep as `JSON.parse` reads; a
+	// comparison that recursed ran out of stack on two equal ones instead of reporting them.
+	it("rejects two equal items nested 50,000 levels under uniqueItems, and accepts two that differ", () => {
+		const equal = [nestedChain(), nestedChain()];
+		expect(() => run(uniqueSchema, { items: equal })).toThrow("items/1: must be unique");
+		const distinct = [nestedChain({ leaf: "a" }), nestedChain({ leaf: "b" })];
+		const accepted = run(uniqueSchema, { items: distinct }) as { items: unknown[] };
+		expect(accepted.items.map(item => nestingOf(item))).toEqual([
+			{ levels: DEEP_LEVELS, bottom: { leaf: "a" } },
+			{ levels: DEEP_LEVELS, bottom: { leaf: "b" } },
+		]);
+	}, 30_000);
+
+	// An in-process caller can pass values JSON does not hold, and `uniqueItems` compares them by the rules it compares
+	// JSON by, as it did before its comparison kept its own stack: a changed rule rejects arguments it accepted, or
+	// accepts ones it rejected.
+	const symbolKey = Symbol("key");
+	const keptAnswers: ReadonlyArray<readonly [rule: string, items: unknown[], unique: boolean]> = [
+		["two Dates are equal, as neither has a key", [new Date(0), new Date(1)], false],
+		["a key holding undefined is a key", [{ a: undefined }, {}], true],
+		["[1] differs from [1, undefined]", [[1], [1, undefined]], true],
+		[
+			"a symbol key is not compared",
+			[
+				{ a: 1, [symbolKey]: 1 },
+				{ a: 1, [symbolKey]: 2 },
+			],
+			false,
+		],
+	];
+	for (const [rule, items, unique] of keptAnswers) {
+		it(`keeps uniqueItems' answer for values JSON does not hold: ${rule}`, () => {
+			const validate = () => run(uniqueSchema, { items }) as { items: unknown[] };
+			if (unique) expect(validate().items).toStrictEqual(items);
+			else expect(validate).toThrow("items/1: must be unique");
+		});
+	}
+
+	// JSON can carry an own `__proto__` key (`JSON.parse` makes one), and `uniqueItems` and `const` compare it as a key.
+	// Read through `Object.prototype`'s accessor instead, `{"__proto__":{}}` equalled any one-key object whose value
+	// had no keys: `uniqueItems` rejected `[{"__proto__":{}},{"b":1}]` and `const: {"mode":"a"}` accepted it.
+	it("compares an own __proto__ key as a key under uniqueItems", () => {
+		const items: unknown[] = JSON.parse('[{"__proto__":{}},{"b":1}]');
+		const accepted = run(uniqueSchema, { items }) as { items: object[] };
+		expect(accepted.items.map(item => Object.keys(item))).toEqual([["__proto__"], ["b"]]);
+	});
+
+	it("compares an own __proto__ key as a key under const", () => {
+		const schema = { type: "object", properties: { value: { const: { mode: "a" } } } };
+		expect(() => run(schema, JSON.parse('{"value":{"__proto__":{}}}'))).toThrow("value: must equal const value");
+	});
 
 	it("rejects numeric booleans other than 0/1 and keeps raw in-band blocks out of the error", () => {
 		const rawBlock = '<|start|>assistant<|channel|>commentary to=functions.edit <|message|>{"input":"x"}}<|call|>';

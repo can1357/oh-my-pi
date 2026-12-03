@@ -3,7 +3,7 @@
  * and/or batched judge questions (`toolInterceptor.rules`).
  */
 import type { Judge, JudgmentState, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stringifyDeepJson, untilAborted } from "@oh-my-pi/pi-utils";
 import { jevPrefix, JUDGED_CONTENT_MAX_TOKENS, JUDGED_RULE_THRESHOLD } from "../export/ttsr";
 import type { ApprovalPolicy } from "./approval";
 import type { InterceptionResult } from "./bash-interceptor";
@@ -179,9 +179,11 @@ function extractCandidateStrings(toolName: string, args: unknown): string[] {
 			const value = args[key];
 			if (typeof value === "string") push(value);
 		}
+		// A tool call's arguments are any JSON, as deep as `JSON.parse` reads. A `toJSON` that returns `undefined`
+		// still gives `push` an `undefined`, as `JSON.stringify` did.
 		try {
 			const { i: _intent, ...rest } = args;
-			push(JSON.stringify(rest));
+			push(stringifyDeepJson(rest) as string);
 		} catch {
 			// Ignore non-serializable values
 		}
@@ -197,6 +199,13 @@ function matchesRulePattern(regex: RegExp, candidates: readonly string[]): boole
 	return false;
 }
 
+/**
+ * The judge reads a call's arguments indented by two spaces, as `JSON.stringify(args, null, 2)` writes them. A
+ * tool call's arguments are any JSON, as deep as `JSON.parse` reads; a value nested past 1,000 levels is written
+ * on one line, where indentation grows with the square of its depth.
+ */
+const JUDGED_ARGUMENTS_JSON = { space: 2 } as const;
+
 function buildToolJudgmentState(toolName: string, args: unknown): JudgmentState {
 	if (isRecord(args)) {
 		if (toolName === "eval" && typeof args.code === "string") {
@@ -208,7 +217,8 @@ function buildToolJudgmentState(toolName: string, args: unknown): JudgmentState 
 		}
 		let serialized = "";
 		try {
-			serialized = JSON.stringify(args, null, 2);
+			// `undefined` (a `toJSON` that returns it) goes to `jevPrefix` as `JSON.stringify`'s did.
+			serialized = stringifyDeepJson(args, JUDGED_ARGUMENTS_JSON) as string;
 		} catch {
 			serialized = String(args);
 		}

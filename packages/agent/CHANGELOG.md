@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A session holding a tool call nested tens of thousands of levels deep no longer fails prompts, compaction or context-usage readings with `Maximum call stack size exceeded`, and with full message-content capture on, a tool span records such a call's arguments and result as JSON instead of `[object Object]` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

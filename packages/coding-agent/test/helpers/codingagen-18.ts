@@ -2,6 +2,7 @@ import * as path from "node:path";
 import * as vm from "node:vm";
 import { $which } from "@oh-my-pi/pi-utils";
 import { type Document, parseHTML } from "@oh-my-pi/pi-utils/dom";
+import { stringifyJsonIteratively } from "@oh-my-pi/pi-utils/json";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 
 /** One NDJSON frame the Python eval runner writes to stdout. */
@@ -164,6 +165,7 @@ export function renderExportViewer(
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompJson: { stringifyJsonIteratively },
 		hljs: { getLanguage: () => false, highlight: () => ({ value: "" }), highlightAuto: () => ({ value: "" }) },
 		URL,
 		URLSearchParams,

@@ -2,7 +2,9 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { batch } from "@oh-my-pi/pi-tui";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { jsonDeepEquals } from "@oh-my-pi/pi-utils/json";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { structuredCloneDeep } from "@oh-my-pi/pi-utils/structured-clone";
 import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
 import type { AssistantView } from "../types";
 
@@ -309,14 +311,16 @@ export class StreamingRevealController {
 	}
 
 	#snapToolBoundary(content: AssistantMessage["content"]): void {
-		this.#snap = { content: structuredClone(content), blocks: snapBlockFields(content) };
+		// A server tool's input before the tool call is any JSON the model wrote, as deep as `JSON.parse` reads, so
+		// this copy and `#isSnapped`'s comparison with it walk on a stack of their own.
+		this.#snap = { content: structuredCloneDeep(content), blocks: snapBlockFields(content) };
 	}
 
 	#isSnapped(content: AssistantMessage["content"]): boolean {
 		const snap = this.#snap;
 		if (!snap) return false;
 		if (snap.blocks !== undefined && unchangedSinceSnap(snap.blocks, content)) return true;
-		if (!Bun.deepEquals(snap.content, content)) return false;
+		if (!jsonDeepEquals(snap.content, content)) return false;
 		// Equal by value, not by reference (e.g. a block object was replaced):
 		// re-anchor the fast check on the live blocks.
 		snap.blocks = snapBlockFields(content);

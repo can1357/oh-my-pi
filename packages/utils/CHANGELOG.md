@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `stringifyDeepJson`, `jsonDeepEquals` and `structuredCloneDeep`, which write, compare and copy values nested deeper than `JSON.stringify`, `Bun.deepEquals` and `structuredClone` reach ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- `cloneJsonTree`, `structuredCloneJSON` and the ACP `ndJsonStream` transport no longer fail with `Maximum call stack size exceeded` on values nested tens of thousands of levels deep, and `cloneJsonTree` throws a `TypeError` on a cycle ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Added

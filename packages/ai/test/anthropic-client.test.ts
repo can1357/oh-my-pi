@@ -7,6 +7,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { MessageCreateParamsStreaming } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 
 const params: MessageCreateParamsStreaming = {
 	model: "claude-sonnet-4-5",
@@ -99,6 +100,42 @@ describe("AnthropicMessagesClient request and errors", () => {
 		expect(calls[0].url).toBe("https://api.anthropic.com/v1/messages");
 		expect(headers).toMatchObject({ "X-Api-Key": "sk-right", authorization: "Bearer right-token" });
 		expect(headers).not.toHaveProperty("Authorization");
+	});
+
+	it("sends a conversation whose tool input nests past JSON.stringify's reach", async () => {
+		const { calls, client } = fixture([new Response("{}", { status: 200 })]);
+		const toolUse = { type: "tool_use", id: "toolu_1", name: "read", input: nestedChain() } as const;
+
+		await client.messages
+			.create({ ...params, messages: [...params.messages, { role: "assistant", content: [toolUse] }] })
+			.asResponse();
+
+		expect(String(calls[0].init?.body)).toBe(
+			`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":${nestedChainJson()}}]}],"max_tokens":64,"stream":true}`,
+		);
+	});
+
+	// A proxy's `has` trap is the caller's code, which `JSON.stringify` never calls: a depth check that asked it for a
+	// `toJSON` before the body was written threw, and the request was not sent.
+	it("sends a tool input held in a proxy whose has trap throws", async () => {
+		const { calls, client } = fixture([new Response("{}", { status: 200 })]);
+		const input = new Proxy(
+			{ path: "a.ts" },
+			{
+				has() {
+					throw new Error("has trap called");
+				},
+			},
+		);
+		const toolUse = { type: "tool_use", id: "toolu_1", name: "read", input } as const;
+
+		await client.messages
+			.create({ ...params, messages: [...params.messages, { role: "assistant", content: [toolUse] }] })
+			.asResponse();
+
+		expect(String(calls[0].init?.body)).toBe(
+			'{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a.ts"}}]}],"max_tokens":64,"stream":true}',
+		);
 	});
 
 	it("reports a connection timeout if fetch never returns headers", async () => {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 interface CallSpec {
@@ -299,5 +300,44 @@ describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {
 			missTurn("ba"),
 		];
 		expect(turns.map(t => guard.recordTurn(t))).toEqual([null, null, null]);
+	});
+});
+
+describe("ToolCallLoopGuard argument canonicalization", () => {
+	const mcpTurn = (args: Record<string, unknown>, text?: string) => turn([{ name: "mcp", args }], text);
+
+	test("sorts nested keys and drops nested intent fields, keeping array order", () => {
+		const guard = guardOf(2);
+		expect(
+			guard.recordTurn(
+				mcpTurn({ b: [{ y: 1, x: 2, [INTENT_FIELD]: "one" }, "z"], a: { __intent: "one", d: null, c: "s" } }),
+			),
+		).toBeNull();
+		expect(
+			guard.recordTurn(
+				mcpTurn({ [INTENT_FIELD]: "two", a: { c: "s", d: null }, b: [{ x: 2, __intent: "two", y: 1 }, "z"] }),
+			),
+		).toMatchObject({ count: 2, argumentsSummary: '{"a":{"c":"s","d":null},"b":[{"x":2,"y":1},"z"]}' });
+		expect(guard.recordTurn(mcpTurn({ a: { c: "s", d: null }, b: ["z", { x: 2, y: 1 }] }))).toBeNull();
+	});
+
+	test("counts a repeated call whose arguments nest past a recursive walk's reach", () => {
+		const guard = guardOf(2);
+		expect(guard.recordTurn(mcpTurn(nestedChain()))).toBeNull();
+		expect(guard.recordTurn(mcpTurn(nestedChain()))).toMatchObject({
+			count: 2,
+			argumentsSummary: `${nestedChainJson().slice(0, 400)}…`,
+		});
+		// The value at the bottom is part of the call: another one is another call.
+		expect(guard.recordTurn(mcpTurn(nestedChain({ leaf: "other" })))).toBeNull();
+	});
+
+	test("counts a call nested past a recursive walk's reach whose digits drift while its text repeats", () => {
+		const guard = guardOf(2);
+		const text = "Checking the next revision.";
+		expect(guard.recordTurn(mcpTurn(nestedChain({ leaf: "rev-1" }), text))).toBeNull();
+		expect(guard.recordTurn(mcpTurn(nestedChain({ leaf: "rev-2" }), text))).toMatchObject({
+			count: 2,
+		});
 	});
 });

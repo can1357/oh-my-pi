@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Requests, streamed tool calls, tool-call validation, the repeated-call guard and dialect transcripts handle tool-call arguments nested tens of thousands of levels deep instead of failing with `Maximum call stack size exceeded` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+- Tool-call validation's `uniqueItems` and `const` compare an argument object's own `__proto__` key as a key, and Anthropic requests no longer drop that key from an object holding a lone surrogate ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

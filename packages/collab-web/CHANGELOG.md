@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An HTML export's trace view shows and copies an entry nested more than 1,000 levels deep on one line, and the card of a tool without a view of its own shows the start of such arguments on one line, where past the browser's `JSON.stringify` limit the trace view failed to render and the card showed `[object Object]` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

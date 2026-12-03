@@ -119,7 +119,8 @@ async function buildId(extensionDir: string, files: readonly string[]): Promise<
 	return hasher.digest("hex").slice(0, 16);
 }
 
-async function bundle(outDir: string, entry: string, name: string, format: "iife" | "esm"): Promise<void> {
+/** Bundle `entry` (relative to `extension/`) into `outDir` as `<name>.js` for the browser. Exported for tests. */
+export async function bundle(outDir: string, entry: string, name: string, format: "iife" | "esm"): Promise<void> {
 	const result = await Bun.build({
 		entrypoints: [path.join(source, entry)],
 		outdir: outDir,
