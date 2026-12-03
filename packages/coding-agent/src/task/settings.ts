@@ -238,13 +238,13 @@ export const cfgTaskIsolationCommits = register({
 export const cfgTaskIsolationReclaimAfterDays = register({
 	id: "task.isolation.reclaimAfterDays",
 	type: "number",
-	default: 7,
+	default: 0,
 	ui: {
 		tab: "tasks",
 		group: "Isolation",
 		label: "Reclaim Abandoned Isolations",
 		description:
-			"Days after which an interactive launch deletes a task-isolation sandbox left behind by an omp process that ended without cleaning up (crash, kill). Sandboxes of running processes and workspaces kept because their changes could not be captured are never touched; 0 disables",
+			"Days after which an interactive launch deletes a task-isolation sandbox left behind by an omp process that ended without cleaning up (crash, kill), including subagent edits it never merged back. Sandboxes of running processes and retained workspaces are never touched; 0 (default) disables",
 		options: [
 			{ value: "0", label: "Never" },
 			{ value: "1", label: "1 day" },

@@ -671,11 +671,12 @@ async function tryDelimitedPathSplit(
 	if (parts.length < 2 && rawParts.length === parts.length) return null;
 	// A bare glob fragment always "resolves" (its base is the cwd), so a name
 	// with a space (`notes/*deep research*.md`) would split into globs that
-	// match nothing. Whitespace splitting needs every glob part to name a
-	// directory (issue #12179); `;` stays the way to list bare globs.
+	// match nothing (issue #12179). A bare glob part splits off only when it
+	// opens with a glob token (`*.ts *.md`); one that opens with literal text
+	// (`research*.md`) is the tail of a spaced name.
 	if (
 		(mode === "whitespace" || mode === "mixed") &&
-		parts.some(part => hasGlobPathChars(part) && !/[/\\]/.test(part))
+		parts.some(part => hasGlobPathChars(part) && !/[/\\]/.test(part) && !/^[*?[{]/.test(part))
 	) {
 		return null;
 	}

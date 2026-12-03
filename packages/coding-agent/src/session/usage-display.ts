@@ -179,7 +179,13 @@ export function bindExhaustedUsageWindows(reports: UsageReport[]): UsageReport[]
 				limits.push({
 					...limit,
 					status: "exhausted",
-					amount: { ...limit.amount, usedFraction: 1, remainingFraction: 0 },
+					amount: {
+						...limit.amount,
+						...(limit.amount.limit === undefined ? {} : { used: limit.amount.limit }),
+						...(limit.amount.remaining === undefined ? {} : { remaining: 0 }),
+						usedFraction: 1,
+						remainingFraction: 0,
+					},
 					window: limit.window && {
 						...limit.window,
 						resetsAt: resetsAt ?? limit.window.resetsAt,
