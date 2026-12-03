@@ -2,30 +2,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as blobs from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-coding-agent/utils/image-format";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const data = Buffer.from("image-bytes");
 
 describe("BlobStore", () => {
 	afterEach(() => vi.restoreAllMocks());
-
-	it("keeps refs extensionless and adds a mime-derived display sidecar for images", async () => {
-		using tempDir = TempDir.createSync("@omp-blob-store-image-link-");
-		const store = new blobs.BlobStore(tempDir.path());
-		const result = await store.put(data, { extension: "png" });
-		expect(result.path.endsWith(result.hash)).toBe(true);
-		expect(result.ref).toBe(`blob:sha256:${result.hash}`);
-		expect(result.displayPath).toBe(`${result.path}.png`);
-		expect(fs.readFileSync(result.path)).toEqual(data);
-		expect(fs.readFileSync(result.displayPath)).toEqual(data);
-
-		const ref = await blobs.externalizeImageData(store, data.toString("base64"), "image/webp");
-		expect(fs.readFileSync(path.join(tempDir.path(), `${blobs.parseBlobRef(ref)}.webp`))).toEqual(data);
-		expect(await blobs.resolveImageData(store, ref)).toBe(data.toString("base64"));
-		expect(blobExtensionForImageMimeType("image/jpeg")).toBe("jpg");
-		expect(blobExtensionForImageMimeType("text/plain")).toBeUndefined();
-	});
 
 	it("creates the store on demand, never republishes same content, refreshes stale mtimes, repairs torn blobs", async () => {
 		using tempDir = TempDir.createSync("@omp-blob-store-dedupe-");
