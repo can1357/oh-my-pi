@@ -5,12 +5,14 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import { clearCopilotTokenBilling, rememberCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { rememberCopilotTokenBilling, resetCopilotTokenBillingForTesting } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { captureFetch, copilotModel, jsonResponse, sse } from "./helpers/tai10-copilot";
 
-// The billing-mode map is process-wide and other files write to it, so start and end each test without it.
-beforeEach(clearCopilotTokenBilling);
-afterEach(clearCopilotTokenBilling);
+// The billing-mode map is process-wide and other files write to it. Forget only the tokens this file uses,
+// so each test starts and ends without their learned modes and other files' entries stay put.
+const COPILOT_TOKENS_USED_HERE = ["ghu_test", "ghu_bare_env_token"];
+beforeEach(() => resetCopilotTokenBillingForTesting(...COPILOT_TOKENS_USED_HERE));
+afterEach(() => resetCopilotTokenBillingForTesting(...COPILOT_TOKENS_USED_HERE));
 
 const row = (token_type: string, token_count: number, cost_per_batch: number) => ({
 	batch_size: 1_000_000,

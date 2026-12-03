@@ -149,9 +149,9 @@ export function rememberCopilotTokenBilling(token: string, tokenBasedBilling: bo
 	learnedTokenBilling.set(tokenBillingKey(token), tokenBasedBilling);
 }
 
-/** Forget every billing mode learned this process. Tests use it to reset process-wide state. */
-export function clearCopilotTokenBilling(): void {
-	learnedTokenBilling.clear();
+/** Forget the billing modes learned this process for `tokens` only. Tests use it to reset process-wide state without touching other tests' entries. */
+export function resetCopilotTokenBillingForTesting(...tokens: string[]): void {
+	for (const token of tokens) learnedTokenBilling.delete(tokenBillingKey(token));
 }
 
 /** A request key's billing mode: the one it carries, else the one learned for its token, else unknown. */
