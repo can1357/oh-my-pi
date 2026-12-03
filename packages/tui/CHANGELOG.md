@@ -8,6 +8,7 @@
 ### Changed
 
 - Improved terminal rendering throughput and responsiveness by writing POSIX TTY frames asynchronously with backpressure, trimming unstyled trailing spaces, shifting synchronized inline and fullscreen scroll regions, and caching Markdown, diff hunk, and fullscreen transcript layout work ([#21365](https://github.com/can1357/oh-my-pi/pull/21365) by [@asuffield](https://github.com/asuffield)).
+- Short `elapsed` times in the terminal now read like Tern's (`0.9s`, `4m 05s`, `1h 02m`) instead of `950ms`, `4m 5s` and `1h 2m` ([#21509](https://github.com/can1357/oh-my-pi/pull/21509) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 
