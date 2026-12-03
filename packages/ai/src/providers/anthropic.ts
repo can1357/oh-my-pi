@@ -4933,19 +4933,19 @@ function normalizeAnthropicStrictSchemaNode(
 			const normalizedProperty = normalize(result.properties[propertyName]);
 			if (normalizedProperty === undefined) return undefined;
 			if (originalRequired.has(propertyName)) {
-				properties[propertyName] = normalizedProperty;
+				defineSchemaProperty(properties, propertyName, normalizedProperty);
 				required.push(propertyName);
 				continue;
 			}
 			if (budget.optionalRemaining > 0) {
 				budget.optionalRemaining--;
 				budget.optionalCount++;
-				properties[propertyName] = normalizedProperty;
+				defineSchemaProperty(properties, propertyName, normalizedProperty);
 				continue;
 			}
 			const nullableProperty = makeAnthropicNullableSchema(normalizedProperty, budget);
 			if (nullableProperty === undefined) return undefined;
-			properties[propertyName] = nullableProperty;
+			defineSchemaProperty(properties, propertyName, nullableProperty);
 			required.push(propertyName);
 		}
 		result.properties = properties;
@@ -4969,7 +4969,7 @@ function normalizeAnthropicStrictSchemaNode(
 			if (!Object.hasOwn(definitions, name)) continue;
 			const normalized = normalize(definitions[name]);
 			if (normalized === undefined) return undefined;
-			normalizedDefinitions[name] = normalized;
+			defineSchemaProperty(normalizedDefinitions, name, normalized);
 		}
 		result[defsKey] = normalizedDefinitions;
 	}
