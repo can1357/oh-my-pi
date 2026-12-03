@@ -3029,8 +3029,9 @@ func (v *PromoteQueuedMessageResult) decodeFrom(raw map[string]json.RawMessage) 
 
 // Queued user content withdrawn from the queue, as the editor would restore it.
 type RestoredQueuedMessage struct {
-	Text   string         `json:"text"`
-	Images []ImageContent `json:"images,omitempty"`
+	Text     string          `json:"text"`
+	RichText json.RawMessage `json:"richText,omitempty"`
+	Images   []ImageContent  `json:"images,omitempty"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3041,6 +3042,7 @@ func (v *RestoredQueuedMessage) decodeFrom(raw map[string]json.RawMessage) error
 	var out RestoredQueuedMessage
 	d := fieldDecoder{raw: raw, owner: "RestoredQueuedMessage"}
 	d.required("text", &out.Text)
+	d.optional("richText", &out.RichText)
 	d.optional("images", &out.Images)
 	if d.err != nil {
 		return d.err

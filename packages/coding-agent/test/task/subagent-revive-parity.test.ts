@@ -153,14 +153,17 @@ const OPTION_COMPARES = {
 	// Constants of every spawn.
 	excludeAgentsMd: "flag",
 	hasUI: "flag",
-	// Live inputs of the process: the spawner's at the spawn and a warm revive, the live parent's at a cold revive.
+	// Live policy of the process: the spawner's at the spawn and a warm revive, the live root's at a cold revive.
 	allowRestrictedExtensionTools: "flag",
+	// Live inputs of the process: the spawner's at the spawn and a warm revive, the live parent's at a cold revive.
 	costGate: "data",
 	authStorage: "data",
 	modelRegistry: "data",
 	getApiKey: "data",
 	oauthAccountPools: "data",
 	inheritedSessionAgents: "data",
+	inheritedNamedSecrets: "data",
+	inheritedSecretKeyDir: "data",
 	assertDispatchModel: "accepted",
 	contextFiles: "data",
 	skills: "data",

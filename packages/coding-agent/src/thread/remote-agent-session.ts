@@ -79,6 +79,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -756,7 +757,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#builtInTools.has(name);
 	}
 
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } {
+	getQueuedMessages(): QueueSnapshot {
 		return this.#view.queuedMessages;
 	}
 
@@ -782,7 +783,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: { ...chips, steering: withoutIndex(chips.steering, chip) },
+				queuedMessages: {
+					...chips,
+					steering: withoutIndex(chips.steering, chip),
+					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
+				},
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
@@ -791,7 +796,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: { ...chips, followUp: withoutIndex(chips.followUp, chip) },
+				queuedMessages: {
+					...chips,
+					followUp: withoutIndex(chips.followUp, chip),
+					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
+				},
 			};
 		} else {
 			return undefined;

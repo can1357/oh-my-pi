@@ -66,7 +66,6 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
-import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
@@ -680,7 +679,7 @@ export async function reserveStructuredSubagentId(
 		session.agentOutputManager ??
 		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { settings: session.settings });
 	session.agentOutputManager ??= manager;
-	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
+	return manager.allocate(identity?.label);
 }
 
 interface ArtifactLease {
@@ -742,6 +741,10 @@ export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInp
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
+		// The secrets this session authorized for its children and its placeholder key scope: live inputs, which a
+		// spawn spec names but never stores.
+		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: session.secretKeyDir,
 		// The provider offline mode holds a subagent's requests to.
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		mcpManager: session.mcpManager,

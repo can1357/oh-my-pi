@@ -49,6 +49,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycleResult,
@@ -275,13 +276,6 @@ export function settingsFromSource(source: SessionSettingsSource): Settings {
 	return settings;
 }
 
-/** Queue chips of a session (see `AgentSession.getQueuedMessages`). */
-export interface SessionQueuedMessages {
-	readonly steering: readonly string[];
-	readonly followUp: readonly string[];
-	readonly liveSteered: number;
-}
-
 /** User-authored queued messages in queue order, as `popLastQueuedMessage` restores them. */
 export interface SessionRestorableQueue {
 	readonly steering: SessionQueuedEntry[];
@@ -342,7 +336,7 @@ export interface SessionViewState {
 	advisorCost: number;
 	advisorUsingSubscription: boolean;
 	todoPhases: TodoPhase[];
-	queuedMessages: SessionQueuedMessages;
+	queuedMessages: QueueSnapshot;
 	restorableQueue: SessionRestorableQueue;
 	ephemeralMaxTokensPreservesRequest: boolean;
 	settings: SessionSettingsSource;

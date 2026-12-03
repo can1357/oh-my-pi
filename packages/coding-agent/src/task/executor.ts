@@ -666,6 +666,10 @@ export interface ExecutorOptions {
 	mcpToolScope?: MCPToolScope;
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
+	/** Secret tokens the spawning session has authorized for this child. */
+	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
+	/** Match the parent registry's keyed placeholder scope. */
+	inheritedSecretKeyDir?: string;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -5280,6 +5284,8 @@ function subagentBaseOptions(input: SubagentCreateInput): SubagentBaseOptions {
 		credentialSourceSessionId: policy.credentialSourceSessionId,
 		oauthAccountPools: live.oauthAccountPools,
 		inheritedSessionAgents: live.inheritedSessionAgents,
+		inheritedNamedSecrets: live.inheritedNamedSecrets,
+		inheritedSecretKeyDir: live.inheritedSecretKeyDir,
 		...subagentModelOptions(input.model, spec),
 		...(spec.perCallModel || live.assertDispatchModel
 			? {
