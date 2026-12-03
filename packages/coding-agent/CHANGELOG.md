@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- In Tern, a subagent that finished while Tern had dropped its `tray` feature (its Agents tray turned off, or a Tern too old for the tray attached, then gone again) no longer shows as running in the tray until the Work Tape is opened; the HUD pills also count the agents again while the tray is off
+- In Tern, turning the Agents tray off and back on now updates the cards of agents that finished meanwhile, and the HUD pills count agents while the tray is off
 
 ## [19.4.2] - 2026-12-03
 
