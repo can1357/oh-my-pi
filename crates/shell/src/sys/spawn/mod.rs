@@ -73,6 +73,14 @@ use crate::{
 	sys::pump::{End, Feed, Pump, os},
 };
 
+/// Where a spawned tree reports writes its syscalls make.
+pub enum SpawnChanges {
+	/// The spawner owns the collector and flushes it when the child exits.
+	Child(omp_vfs::ChangeCollector),
+	/// The caller owns the collector and flushes it alongside other writers.
+	Shared(omp_vfs::ChangeCollector),
+}
+
 /// Tell the spawners that the process changed a signal's disposition.
 ///
 /// They read which signals the host ignores once per change (`sigaction`,
@@ -323,8 +331,8 @@ impl NativeSpawner {
 	}
 
 	/// [`Self::spawn`], reporting the files the process tree changes to
-	/// `collector` where seccomp tracking is available
-	/// ([`has_seccomp_tracking`]); flushed when the process exits.
+	/// `changes` where seccomp tracking is available
+	/// ([`has_seccomp_tracking`]); `changes` says who flushes it.
 	///
 	/// # Errors
 	///
@@ -332,15 +340,15 @@ impl NativeSpawner {
 	pub fn spawn_tracked(
 		&self,
 		spec: SpawnSpec<'_>,
-		collector: Option<omp_vfs::ChangeCollector>,
+		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, false, collector)
+			imp::spawn(&self.shared, spec, false, changes)
 		}
 		#[cfg(windows)]
 		{
-			drop(collector);
+			drop(changes);
 			imp::spawn(&self.shared, spec)
 		}
 	}
@@ -369,15 +377,15 @@ impl NativeSpawner {
 	pub fn spawn_measured_tracked(
 		&self,
 		spec: SpawnSpec<'_>,
-		collector: Option<omp_vfs::ChangeCollector>,
+		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, true, collector)
+			imp::spawn(&self.shared, spec, true, changes)
 		}
 		#[cfg(windows)]
 		{
-			drop(collector);
+			drop(changes);
 			imp::spawn(&self.shared, spec)
 		}
 	}

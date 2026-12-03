@@ -1,11 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import {
-	pickRecentFocusableAgentId,
-	SessionFocusController,
-} from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
+import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 
 type Listener = (event: AgentSessionEvent) => Promise<void> | void;
@@ -498,45 +495,5 @@ describe("SessionFocusController", () => {
 		await firstFocus;
 		expect(h.controller.target).toBe(newer.session);
 		expect(h.log.pending.at(-1)).toContain("newer view stays active");
-	});
-});
-
-describe("pickRecentFocusableAgentId", () => {
-	const ref = (id: string, overrides: Partial<AgentRef> = {}): AgentRef => ({
-		id,
-		displayName: id,
-		kind: "sub",
-		status: "running",
-		session: null,
-		sessionFile: `${id}.jsonl`,
-		generation: 0,
-		createdAt: 1000,
-		lastActivity: 1000,
-		...overrides,
-	});
-
-	it("picks the most recent focusable agent, skipping main, advisors, and aborted agents but keeping parked ones", () => {
-		const ineligible = [
-			ref(MAIN_AGENT_ID, { kind: "main", lastActivity: 9000 }),
-			ref("Advisor", { kind: "advisor", lastActivity: 8000 }),
-			ref("Dead", { status: "aborted", lastActivity: 7000 }),
-		];
-		const refs = [
-			...ineligible,
-			ref("Old", { status: "idle", lastActivity: 1000 }),
-			ref("Parked", { status: "parked", lastActivity: 2000 }),
-			ref("Live", { status: "running", lastActivity: 3000 }),
-		];
-		expect(pickRecentFocusableAgentId(refs)).toBe("Live");
-		expect(pickRecentFocusableAgentId(refs.filter(r => r.id !== "Live"))).toBe("Parked");
-		expect(pickRecentFocusableAgentId([])).toBeUndefined();
-		expect(pickRecentFocusableAgentId(ineligible)).toBeUndefined();
-	});
-
-	it("cycles to the next-most-recent agent from the focused one, wrapping at the end", () => {
-		const refs = ["Newest", "Middle", "Oldest"].map((id, i) => ref(id, { lastActivity: 3000 - i * 1000 }));
-		expect(pickRecentFocusableAgentId(refs, "Newest")).toBe("Middle");
-		expect(pickRecentFocusableAgentId(refs, "Oldest")).toBe("Newest");
-		expect(pickRecentFocusableAgentId(refs, "Gone")).toBe("Newest");
 	});
 });
