@@ -305,6 +305,11 @@ describe("generated model policies", () => {
 				] as [string, ModelSpec<Api>, Record<string, unknown>],
 		),
 		[
+			"keeps MiniMax-M4 thinking mandatory on third-party gateways",
+			spec("minimax/minimax-m4", "openai-completions", "openrouter", { reasoning: true }),
+			{ "thinking.requiresEffort": true },
+		],
+		[
 			"omits Ollama Cloud max output tokens",
 			spec("deepseek-v4-flash", "ollama-chat", "ollama-cloud", { contextWindow: 1_048_576, maxTokens: 1_048_576 }),
 			{ omitMaxOutputTokens: true },
