@@ -63,7 +63,7 @@ export type RpcCommand =
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
 	| { id?: string; type: "resume" }
-	| { id?: string; type: "new_session"; parentSession?: string }
+	| { id?: string; type: "new_session"; parentSession?: string; sessionId?: string }
 	| { id?: string; type: "clear_context" }
 	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
 

@@ -906,7 +906,7 @@ export async function handleRpcSessionChange(
 ): Promise<RpcSessionChangeResult> {
 	switch (command.type) {
 		case "new_session": {
-			const options = command.parentSession ? { parentSession: command.parentSession } : undefined;
+			const options = { parentSession: command.parentSession || undefined, sessionId: command.sessionId };
 			const cancelled = !(await session.newSession(options));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "new_session", data: { cancelled } };

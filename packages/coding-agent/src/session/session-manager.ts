@@ -102,6 +102,7 @@ import {
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
+	assertSessionIdAvailable,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -2383,7 +2384,7 @@ export class SessionManager {
 			this.#sessionDir = path.resolve(options.sessionDir);
 			this.#storage.ensureDirSync(this.#sessionDir);
 		}
-		this.#sessionId = mintSessionId();
+		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
 		this.#titleSource = undefined;
@@ -3602,6 +3603,18 @@ export class SessionManager {
 		return this.#sessionId;
 	}
 
+	/**
+	 * {@link assertSessionIdAvailable} for a session this manager would start: in `sessionDir`, else its own
+	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 */
+	assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		return assertSessionIdAvailable(
+			sessionId,
+			this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+			this.#storage,
+		);
+	}
+
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
 	}
@@ -4638,11 +4651,17 @@ export class SessionManager {
 	 * Create a new session.
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
 	 */
-	static create(cwd: string, sessionDir?: string, storage: SessionStorage = new FileSessionStorage()): SessionManager {
+	static create(
+		cwd: string,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
+	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#resetToNewSession();
+		manager.#resetToNewSession(options);
 		return manager;
 	}
 
@@ -4688,6 +4707,8 @@ export class SessionManager {
 			sessionFile?: string;
 			resetInheritedCost?: boolean;
 			repairInterruptedTail?: boolean;
+			/** Id of the fork in place of a minted one (see {@link NewSessionOptions.sessionId}). */
+			sessionId?: string;
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -4715,6 +4736,7 @@ export class SessionManager {
 				parentSession: sourceHeader?.id,
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
+				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
 		);
@@ -5098,13 +5120,17 @@ export class SessionManager {
 		return manager;
 	}
 
-	/** Create an in-memory session (no file persistence). */
+	/**
+	 * Create an in-memory session (no file persistence).
+	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 */
 	static inMemory(
 		cwd: string = getProjectDir(),
 		storage: SessionStorage = new MemorySessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
 	): SessionManager {
 		const manager = new SessionManager(cwd, "", false, storage);
-		manager.#resetToNewSession();
+		manager.#resetToNewSession(options);
 		return manager;
 	}
 

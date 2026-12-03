@@ -1703,6 +1703,7 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
 }
 
 export interface ClearContextResult {

@@ -3627,11 +3627,13 @@ class WireClient:
         params: dict[str, object] = {}
         self._command("resume", params)
 
-    def new_session(self, parent_session: str | None = None) -> CancellationResult:
-        """Start a new session."""
+    def new_session(self, *, parent_session: str | None = None, session_id: str | None = None) -> CancellationResult:
+        """Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays."""
         params: dict[str, object] = {}
         if parent_session is not None:
             params["parentSession"] = parent_session
+        if session_id is not None:
+            params["sessionId"] = session_id
         return parse_cancellation_result(self._command("new_session", params), "new_session")
 
     def clear_context(self) -> ClearContextResult:

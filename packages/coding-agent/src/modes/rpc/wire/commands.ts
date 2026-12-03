@@ -82,8 +82,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "new_session",
-		doc: "Start a new session.",
-		params: { "parentSession?": "string" },
+		doc: "Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.",
+		params: { "parentSession?": "string", "sessionId?": "string" },
 		result: "CancellationResult",
 	},
 	{

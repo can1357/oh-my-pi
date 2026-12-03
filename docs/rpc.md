@@ -141,7 +141,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "abort_and_deliver_queue" }`
 - `{ id?, type: "resume" }`
-- `{ id?, type: "new_session", parentSession?: string }`
+- `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
 - `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
 - `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
 
