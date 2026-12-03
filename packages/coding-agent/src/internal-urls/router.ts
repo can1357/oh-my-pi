@@ -92,6 +92,13 @@ const QUERY_START_RE = /\?[\w.-]*=/;
 // Selectors a mutating tool accepts: whole-file display modes that do not change which bytes are addressed.
 const WHOLE_FILE_SELECTOR_RE = /^(?:raw|conflicts)$/i;
 
+/**
+ * The handler's resource behind each object {@link InternalUrlRouter.resolve} returns, kept for as long as that
+ * object: a handler can tie data to its own resource, such as the shared decoded copy of a stored diff. A
+ * `WeakMap` value lives exactly as long as its key, so this map keeps nothing alive by itself.
+ */
+const handlerResources = new WeakMap<object, object>();
+
 /** Process-global scheme registry; tools route internal URLs through its spec-driven API. */
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
@@ -521,7 +528,9 @@ export class InternalUrlRouter {
 	async resolve(input: string, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const { parsed, handler } = this.#route(input, true);
 		const resource = await handler.resolve(parsed, context);
-		return { ...resource, immutable: resource.immutable ?? handler.spec.immutable };
+		const routed = { ...resource, immutable: resource.immutable ?? handler.spec.immutable };
+		handlerResources.set(routed, resource);
+		return routed;
 	}
 
 	/**

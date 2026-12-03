@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent `pr://…/diff` reads and greps of one pull request share one GitHub fetch and one copy of the diff, instead of each fetching and holding the whole diff (50 at once held over 3 GiB)
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

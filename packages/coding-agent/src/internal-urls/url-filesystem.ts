@@ -285,6 +285,36 @@ function selectLines(bytes: Uint8Array, selector: LineSelector): Uint8Array {
 	return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
+/** Texts at least this long (in UTF-16 units) share their encoded bytes; see {@link encodeResourceText}. */
+const SHARED_BYTES_MIN_LENGTH = 1024 * 1024;
+
+/**
+ * The encoded bytes of each large resource text that a node holds, by the text itself. Concurrent
+ * greps of one large resource (a pull request's whole diff) look its node up several times each;
+ * they share one copy of its bytes instead of encoding the text again at every lookup. The
+ * `WeakRef` keeps no bytes alive, and an entry leaves once its bytes are collected, so the map
+ * keeps no text alive past the nodes that hold its bytes.
+ */
+const sharedTextBytes = new Map<string, WeakRef<Uint8Array>>();
+const sharedTextBytesCleanup = new FinalizationRegistry<{ text: string; ref: WeakRef<Uint8Array> }>(({ text, ref }) => {
+	if (sharedTextBytes.get(text) === ref) sharedTextBytes.delete(text);
+});
+
+/** A resource text's UTF-8 bytes. A large text's bytes are shared while a node holds them; nodes never write their bytes. */
+function encodeResourceText(text: string): Uint8Array {
+	if (text.length < SHARED_BYTES_MIN_LENGTH) return Buffer.from(text, "utf-8");
+	const entry = sharedTextBytes.get(text);
+	const held = entry?.deref();
+	if (held) return held;
+	// `set` on a present key keeps its old key string; drop a collected entry so the map holds `text`.
+	if (entry) sharedTextBytes.delete(text);
+	const bytes = Buffer.from(text, "utf-8");
+	const ref = new WeakRef(bytes);
+	sharedTextBytes.set(text, ref);
+	sharedTextBytesCleanup.register(bytes, { text, ref });
+	return bytes;
+}
+
 async function isHostDirectory(hostPath: string): Promise<boolean> {
 	try {
 		return (await fs.stat(hostPath)).isDirectory();
@@ -943,7 +973,7 @@ export class InternalUrlFilesystem {
 			const leaves = await this.#enumerated(target.scheme);
 			const content = leaves.get(url);
 			if (content !== undefined) {
-				return { kind: "virtual", url, spec, directory: false, bytes: Buffer.from(content, "utf-8") };
+				return { kind: "virtual", url, spec, directory: false, bytes: encodeResourceText(content) };
 			}
 			const entries = childEntries(leaves.keys(), url);
 			if (entries.size > 0 || url === `${target.scheme}://`) {
@@ -974,7 +1004,7 @@ export class InternalUrlFilesystem {
 			url,
 			spec,
 			directory: false,
-			bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
+			bytes: typeof resource.content === "string" ? encodeResourceText(resource.content) : resource.content,
 			...(resource.absent === true ? { absent: true } : {}),
 		};
 	}

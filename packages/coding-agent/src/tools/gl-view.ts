@@ -343,7 +343,8 @@ export async function getOrFetchMr(options: MrViewLookupOptions): Promise<ViewLo
 		includeComments,
 		settings: options.settings,
 		authKey,
-		fetchFresh: () => fetchMrViewFresh(options.cwd, options.project, options.iid, includeComments, options.signal),
+		signal: options.signal,
+		fetchFresh: signal => fetchMrViewFresh(options.cwd, options.project, options.iid, includeComments, signal),
 	});
 	return {
 		rendered: lookup.rendered,
@@ -418,7 +419,8 @@ export async function executeIssueView(
 		includeComments: true,
 		settings: session.settings,
 		authKey,
-		fetchFresh: async () => {
+		signal,
+		fetchFresh: async signal => {
 			const [issue, notes] = await Promise.all([
 				glabApiJson<GlIssueApi>(session.cwd, ref.host, `projects/${encodedPath}/issues/${iid}`, undefined, signal),
 				glabApiPaginated<GlNoteApi>(

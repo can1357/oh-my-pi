@@ -34,7 +34,7 @@ import {
 	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
-import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
+import { type CacheStatus, formatFreshnessNote, keepSharedCopy } from "../tools/github-cache";
 import { github } from "../utils/github";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
@@ -449,12 +449,17 @@ async function fetchAndRenderPrDiff(
 					settings: context?.settings,
 				})
 			: loadPinnedPrDiff(repo, parsed.number, parsed.fetchedAt, context?.settings);
-	return renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
-		baseUrl: `pr://${repo}/${parsed.number}`,
-		heading: `Pull Request Diff: ${repo}#${parsed.number}`,
-		noun: "PR",
-		query: diffSnapshotQuery(parsed.fetchedAt),
-	});
+	// This resource keeps the shared decoded copy alive, and the router keeps
+	// this resource alive for as long as the object it returns to the caller.
+	return keepSharedCopy(
+		renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
+			baseUrl: `pr://${repo}/${parsed.number}`,
+			heading: `Pull Request Diff: ${repo}#${parsed.number}`,
+			noun: "PR",
+			query: diffSnapshotQuery(parsed.fetchedAt),
+		}),
+		lookup.payload,
+	);
 }
 
 /**
