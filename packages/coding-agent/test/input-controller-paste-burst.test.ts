@@ -97,7 +97,7 @@ describe("keys typed during an image paste", () => {
 
 		g.release();
 		for (let i = 0; i < 200 && submitted.length === 0; i++) await Bun.sleep(5);
-		expect(submitted[0]).toMatch(/^\[Image #1[^\]]*\] hi$/);
+		expect(submitted[0]).toMatch(/^<IMG id="1"[^>]*\/> hi$/);
 		// The submission carries the image the paste attached.
 		expect(ctx.composer.pendingImages).toHaveLength(1);
 		expect(ctx.composer.text()).toBe("");
@@ -130,7 +130,7 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		osc("status=DONE");
 		await attached;
 		expect(submitted).toHaveLength(1);
-		expect(submitted[0]).toMatch(/^\[Image #1, \d+x\d+\] hi$/);
+		expect(submitted[0]).toMatch(/^<IMG id="1" size="\d+x\d+"[^>]*\/> hi$/);
 		// The key typed after Enter starts the next draft.
 		expect(ctx.composer.text()).toBe("x");
 	});
