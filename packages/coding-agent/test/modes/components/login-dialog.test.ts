@@ -87,21 +87,50 @@ describe("login dialog", () => {
 			capabilities: { hyperlinks: true },
 		});
 		try {
-			// Rows whose cells link to the URL: the URL itself, wrapped over several rows, plus the open hint.
+			// The URL rows: unframed under the box, linked from their first cell on.
 			const grid = cellGrid(term.rows());
 			const urlRows = grid
-				.filter(row => row.some(cell => cell.link === authorizationUrl))
+				.filter(row => row[0]?.link === authorizationUrl)
 				.map(row =>
 					row
 						.filter(cell => cell.link === authorizationUrl)
 						.map(cell => cell.ch)
 						.join(""),
-				)
-				.filter(text => !text.includes("click to open"));
+				);
 
 			expect(urlRows.length).toBeGreaterThan(1);
 			expect(urlRows.map(text => text.trim()).join("")).toBe(authorizationUrl);
 			expect(opened).toEqual([authorizationUrl]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	it("lets a terminal selection of the wrapped URL copy only the URL", () => {
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			() => {},
+		);
+		const authorizationUrl =
+			"https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&scope=openid+profile+email+offline_access&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		state.showAuth(authorizationUrl, undefined, "http://localhost:1455/start");
+		const term = createTestTerminal(() => ({ layer: LoginDialog({ state }) }), {
+			columns: 60,
+			rows: 40,
+			theme: loadThemeSync("dark"),
+		});
+		try {
+			// A drag from the URL's first character to its last: the rest of the first row, then whole rows,
+			// with each row's trailing blanks dropped and line breaks removed (as browsers do on paste).
+			const screen = term.screen();
+			const top = screen.findIndex(row => row.includes("https://auth.openai.com"));
+			expect(top).not.toBe(-1);
+			let copied = screen[top]!.slice(screen[top]!.indexOf("https://")).trimEnd();
+			for (let row = top + 1; copied.length < authorizationUrl.length && row < screen.length; row++) {
+				copied += screen[row]!.trimEnd();
+			}
+			expect(copied).toBe(authorizationUrl);
 		} finally {
 			term.dispose();
 		}
