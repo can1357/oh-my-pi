@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { readPathCandidates } from "../../src/tools/path-utils";
+import { readPathCandidates, resolveReadPath } from "../../src/tools/path-utils";
 
 const resolveWin32 = (filePath: string) => path.win32.resolve("C:\\work", filePath);
 const resolvePosix = (filePath: string) => path.posix.resolve("/work", filePath);
@@ -32,5 +34,17 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		["Shot\\ 1\\,\\ draft.png", "/work/Shot 1, draft.png"],
 	])("on POSIX tries %s literally, then as %s", (pasted, unescaped) => {
 		expect([...readPathCandidates(pasted, resolvePosix)].slice(0, 2)).toEqual([resolvePosix(pasted), unescaped]);
+	});
+
+	test("finds a file whose escaped name would unescape into an internal URL", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-read-candidates-"));
+		try {
+			const image = path.join(cwd, "local\\:", "image.png");
+			await fs.mkdir(path.dirname(image));
+			await fs.writeFile(image, "");
+			expect(await resolveReadPath("local\\:/image.png", cwd)).toBe(image);
+		} finally {
+			await fs.rm(cwd, { recursive: true, force: true });
+		}
 	});
 });

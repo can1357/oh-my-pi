@@ -65,10 +65,13 @@ export const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:]
 /**
  * Shell-unescaped form of the raw `filePath` (`\\Shot\,draft.png` → `\Shot,draft.png`), read before
  * resolution collapses a doubled `\\`. It is tried only after the literal path, so a `\` that is a Windows
- * separator (`shots\,draft\image.png`) still names the literal file when that exists.
+ * separator (`shots\,draft\image.png`) still names the literal file when that exists. A spelling that
+ * unescapes into an internal URL (`local\:/image.png` → `local:/image.png`) has no filesystem form to try.
  */
 function tryShellEscapedPath(filePath: string): string {
-	return filePath.includes("\\") ? filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1") : filePath;
+	if (!filePath.includes("\\")) return filePath;
+	const unescaped = filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
+	return isInternalUrlPath(unescaped) ? filePath : unescaped;
 }
 
 function fileExistsSync(filePath: string): boolean {
@@ -1306,9 +1309,10 @@ export async function partitionExistingPaths(
  */
 export function* readPathCandidates(filePath: string, resolve: (filePath: string) => string): Generator<string> {
 	const resolved = resolve(filePath);
+	yield resolved;
 	const shellEscapedVariant = tryShellEscapedPath(filePath);
 	const baseCandidates = shellEscapedVariant !== filePath ? [resolved, resolve(shellEscapedVariant)] : [resolved];
-	yield* baseCandidates;
+	if (baseCandidates.length > 1) yield baseCandidates[1];
 	for (const baseCandidate of baseCandidates) {
 		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
 		if (amPmVariant !== baseCandidate) yield amPmVariant;
