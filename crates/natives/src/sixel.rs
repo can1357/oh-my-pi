@@ -360,6 +360,22 @@ mod tests {
 	}
 
 	#[test]
+	fn transparent_first_band_declares_full_width() {
+		// Zellij sizes a transparent-background image from its first pixel row,
+		// so an empty first band must still span the raster width.
+		let red = Rgba([255, 0, 0, 255]);
+		let source = RgbaImage::from_fn(12, 12, |_, y| if y < 6 { Rgba([0, 0, 0, 0]) } else { red });
+		let encoded = codec::encode(source.as_raw(), 12, 12);
+		assert_eq!(encoded, "\x1bP9;1;0q\"1;1;12;12#0;2;100;0;0!12?$-#0!12~$-\x1b\\");
+		let decoded_png = decode_sixel(encoded.as_bytes()).unwrap();
+		let decoded = image::load_from_memory(&decoded_png).unwrap().into_rgba8();
+		assert_eq!(decoded.dimensions(), source.dimensions());
+		for (actual, expected) in decoded.pixels().zip(source.pixels()) {
+			assert_eq!(actual[3], expected[3]);
+		}
+	}
+
+	#[test]
 	fn quantizes_more_than_256_colors_and_preserves_transparent_holes() {
 		let source = RgbaImage::from_fn(64, 12, |x, y| {
 			Rgba([

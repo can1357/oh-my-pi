@@ -9,7 +9,7 @@
  * - `mcp://<uri>`, `ssh://<host>/<path>`
  *
  * Every chip expands back to its unambiguous canonical URL on submit (never in
- * local-execution `!cmd`/`$ code` drafts). Model mentions (`^provider/id[:level]`)
+ * local-execution `!cmd`/`$ code` drafts). Model mentions (`^provider/id[:level][:speed]`)
  * and skills (`/skill:<name>`) keep their dedicated atomizers.
  */
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";

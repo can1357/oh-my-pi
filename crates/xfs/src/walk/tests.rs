@@ -1278,9 +1278,6 @@ async fn tree_read_ahead_reports_what_the_serial_walk_reports() {
 		let mut cursor = Tree::new(&Fs::native(), tmp.path(), &opts)
 			.await
 			.expect("tree");
-		if ahead {
-			cursor.read_ahead_always();
-		}
 		let mut seen = Vec::new();
 		while let Some(event) = cursor.next().await {
 			match event {

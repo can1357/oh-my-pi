@@ -1,4 +1,5 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -201,8 +202,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		params: typeof findSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
 			const keys = undeclared.map(key => `\`${key}\``).join(", ");

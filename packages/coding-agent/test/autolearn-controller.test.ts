@@ -311,7 +311,7 @@ describe("isolated auto-learn capture", () => {
 		const mock = createMockModel({
 			responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
 		});
-		const readTool: AgentTool = { ...tool("read", "Read files"), concurrency: "shared", intent: "require" };
+		const readTool: AgentTool = { ...tool("read", "Read files"), intent: "require" };
 		const learnTool = tool("learn", "Remember a fact");
 		const sourceAgent = source(mock, [readTool, learnTool, manageSkillTool], {
 			streamFn: mock.stream,

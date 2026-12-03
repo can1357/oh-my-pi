@@ -33,7 +33,10 @@ use crate::{
 	},
 	commands::{self, SessionCommands},
 	output_decode,
-	sys::{End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnConfig, StdFile},
+	sys::{
+		End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnChanges, SpawnConfig,
+		StdFile,
+	},
 	tools::{SpawnLog, ToolConfig},
 };
 
@@ -317,9 +320,8 @@ pub struct PiHost {
 	pipe_tap:     Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
 	events:       Option<Arc<dyn crate::bash::EventSink>>,
-	/// Externals running under each touch socket, and each socket's
-	/// server; the last external under one to exit reports it ([`touch`]).
-	/// Dropping the host unbinds the sockets.
+	/// Collectors for touch routes and the externals running under them
+	/// ([`touch`]).
 	touch_active: Arc<touch::TouchActive>,
 }
 
@@ -424,7 +426,7 @@ impl Launcher {
 	fn launch(
 		&self,
 		mut spec: SpawnSpec<'_>,
-		collector: Option<omp_vfs::ChangeCollector>,
+		changes: Option<SpawnChanges>,
 	) -> io::Result<Box<dyn ExtProc>> {
 		let observed = spec.stdio[1..]
 			.iter()
@@ -437,9 +439,9 @@ impl Launcher {
 		}
 		let lineage = spec.lineage;
 		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, collector)?
+			self.spawner.spawn_measured_tracked(spec, changes)?
 		} else {
-			self.spawner.spawn_tracked(spec, collector)?
+			self.spawner.spawn_tracked(spec, changes)?
 		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
@@ -512,8 +514,8 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
-		// The touch sockets report to the filesystem they were bound for.
-		self.touch_active.close_sockets();
+		// Each route reports to the filesystem it was registered for.
+		self.touch_active.close_routes();
 		self.vfs = vfs;
 	}
 
@@ -522,10 +524,10 @@ impl PiHost {
 		self.vfs.as_ref()
 	}
 
-	/// Retire every bound touch socket; idle ones close and unlink at once,
-	/// busy ones once their last running external exits.
-	pub fn close_touch_sockets(&self) {
-		self.touch_active.close_sockets();
+	/// Retire every touch route; idle ones unregister at once, busy ones when
+	/// their last external exits.
+	pub fn close_touch_routes(&self) {
+		self.touch_active.close_routes();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -705,10 +707,8 @@ impl crate::bash::Host for PiHost {
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
 	///
-	/// While the environment names a touch socket or log, each external counts
-	/// as running under it, and the filesystem reports what the Python, Node and
-	/// Bun in their process trees changed once the last of them exits
-	/// ([`touch`]).
+	/// While the environment names a touch route, the filesystem reports what
+	/// the externals changed once the last of them exits ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
 		// Every external launches through here: the filesystem's sink hears
 		// that the run left the process.
@@ -716,23 +716,26 @@ impl crate::bash::Host for PiHost {
 			vfs.filesystem()
 				.note_access(omp_vfs::FileAccess::Execute, None);
 		}
-		let (log, env) = self
+		let log = self
 			.vfs
 			.as_ref()
-			.and_then(|vfs| touch::TouchLog::start(&spec, vfs.filesystem(), &self.touch_active))
-			.unzip();
-		let env = env.flatten();
-		let spec = match &env {
-			Some(env) => SpawnSpec { env, ..spec },
-			None => spec,
+			.and_then(|vfs| touch::TouchLog::start(spec.env, vfs.filesystem(), &self.touch_active));
+		// Use one baseline when a pipeline mixes syscalls and daemon-reported
+		// writes. The ovnfs CLI can auto-start a daemon that would inherit
+		// seccomp for its lifetime; its worktree mutations come through the touch
+		// channel instead.
+		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+			match &log {
+				Some(log) => Some(SpawnChanges::Shared(log.collector())),
+				None => self
+					.vfs
+					.as_ref()
+					.and_then(|vfs| vfs.filesystem().change_collector())
+					.map(SpawnChanges::Child),
+			}
+		} else {
+			None
 		};
-		// Where seccomp can watch the process tree, the filesystem hears what
-		// any program in it changed, once the external exits.
-		let collector = self
-			.vfs
-			.as_ref()
-			.filter(|_| crate::sys::has_seccomp_tracking())
-			.and_then(|vfs| vfs.filesystem().change_collector());
 		let logged = move |child: io::Result<Box<dyn ExtProc>>| match log {
 			Some(log) => child.map(|child| log.watch(child)),
 			None => child,
@@ -743,13 +746,13 @@ impl crate::bash::Host for PiHost {
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, collector))));
+			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
 		};
 		let launcher = self.launcher.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			logged(rest.launch(&hosted, |spec| launcher.launch(spec, collector)))
+			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
 		})
 	}
 

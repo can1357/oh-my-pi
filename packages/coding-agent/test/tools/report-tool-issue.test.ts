@@ -9,7 +9,6 @@ import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as reportIssue from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import {
 	__awaitAutoQaRecordPipelineForTests,
-	__resetAutoQaConsentForTests,
 	__resetAutoQaFlushStateForTests,
 	isReportIssueToolCall,
 	flushGrievances,
@@ -399,7 +398,7 @@ describe("report_issue tool command", () => {
 	afterEach(async () => {
 		await __awaitAutoQaRecordPipelineForTests();
 		vi.restoreAllMocks();
-		__resetAutoQaConsentForTests();
+		reportIssue.setAutoQaConsentHandler(null);
 		restoreAutoQaEnv();
 		if (pushEnv === undefined) delete Bun.env.PI_AUTO_QA_PUSH;
 		else Bun.env.PI_AUTO_QA_PUSH = pushEnv;

@@ -37,6 +37,7 @@ import {
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
+import type { CellTouchLog } from "../touch-log";
 import {
 	type EvalDisplayOutput,
 	type EvalToolDescriptor,
@@ -44,7 +45,7 @@ import {
 	parseEvalToolDescriptors,
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
-import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
+import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -72,8 +73,8 @@ export interface VmRunState {
 	onReply?: (text: string) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
-	/** Journal the run's own file I/O so far ({@link EvalPreludeContext.syncFileChanges}). */
-	syncFileChanges?: () => Promise<void>;
+	/** Host-side collector, never serialized into the worker. */
+	touchLog?: CellTouchLog;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -88,6 +89,30 @@ export interface JsEvalWorkerHandle {
 	 * passed to the `onMessage` handlers, so a killed cell's last output still reaches its run.
 	 */
 	terminate(): Promise<void>;
+}
+
+/**
+ * How a cancelled run ended, carried to the executor so the cell says it: unwound with its runtime kept, or with the
+ * worker killed. Message and name are the cancellation's own.
+ */
+export class JsRunStoppedError extends Error {
+	constructor(
+		reason: Error,
+		/** Whether the worker, and every global of the session with it, is gone. */
+		readonly workerKilled: boolean,
+		/** The host calls the run was waiting on when it was cancelled (`tab.run() on tab "main"`). */
+		readonly during: string | undefined,
+	) {
+		super(reason.message, { cause: reason });
+		this.name = reason.name;
+	}
+}
+
+/** A host call a run has in flight. */
+interface BridgeCall {
+	controller: AbortController;
+	name: string;
+	args: unknown;
 }
 
 /** Startup dependencies overridden by tests to exercise process-to-Worker recovery. */
@@ -105,7 +130,7 @@ interface PendingRun {
 	cellTimeoutMs?: number;
 	resolve(value: { value: unknown }): void;
 	reject(error: Error): void;
-	toolCalls: Map<string, AbortController>;
+	toolCalls: Map<string, BridgeCall>;
 	/**
 	 * Host calls currently inside a `deferExternalAbort` phase — `agent()`
 	 * isolation worktree setup and merge/cherry-pick, which ignore their abort
@@ -118,6 +143,8 @@ interface PendingRun {
 	deferDrained?: PromiseWithResolvers<void>;
 	/** Set once the turn was cancelled; blocks new bridge calls during the drain. */
 	aborted: boolean;
+	/** Resolves once the worker reports a run it finished after the cancellation: its runtime unwound on its own. */
+	unwound?: PromiseWithResolvers<void>;
 	/**
 	 * A worker `result` withheld because the cell still has bridge calls in
 	 * flight. `#runOne` reports a finished run without awaiting its pending
@@ -275,7 +302,7 @@ export async function invokeJsTool(
 		pending.aborted = true;
 		pending.settled = true;
 		const error = abortReasonError(options.signal?.reason, "Tool invocation aborted");
-		for (const controller of pending.toolCalls.values()) controller.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(error);
 		reject(error);
 	};
 	if (options.signal?.aborted) onAbort();
@@ -501,22 +528,28 @@ async function runOnce(
 	const onAbort = (): void => {
 		const reason = options.runState.signal?.reason;
 		const abortError = abortReasonError(reason, "Execution aborted");
+		const during = describeRunningCalls(pending);
+		// The runtime was only waiting on host work (a finished run counts): failing that work lets it unwind.
+		const awaitingHost = pending.toolCalls.size > 0 || pending.heldResult !== undefined;
 		// Stop delegated work at once — this is what kills spawned subagents —
 		// and refuse further bridge calls so the drain below stays bounded to
 		// phases that had already started.
 		pending.aborted = true;
-		for (const ctrl of pending.toolCalls.values()) ctrl.abort(abortError);
+		pending.unwound = Promise.withResolvers<void>();
+		// The worker already finished the run; only its host calls were left.
+		if (pending.heldResult) pending.unwound.resolve();
+		for (const call of pending.toolCalls.values()) call.controller.abort(abortError);
 		// A critical host phase ignores its abort once started (isolation
-		// worktree setup, merge/cherry-pick). Killing the worker now would
-		// settle the cell on top of a git operation still in progress, so wait
-		// for it. Hard-kill is still the only way to interrupt synchronous user
-		// code, hence it stays the terminal step either way.
+		// worktree setup, merge/cherry-pick). Settling the cell now would
+		// return it on top of a git operation still in progress, so wait
+		// for it first.
 		const drained = pending.deferDepth > 0 ? pending.deferDrained?.promise : undefined;
+		const stop = { error: abortError, during, awaitingHost };
 		if (drained) {
-			void drained.then(() => killSessionFor(session, abortError, { force: true }));
+			void drained.then(() => stopAbortedRun(session, pending, stop));
 			return;
 		}
-		void killSessionFor(session, abortError, { force: true });
+		void stopAbortedRun(session, pending, stop);
 	};
 
 	if (options.runState.signal?.aborted) {
@@ -676,8 +709,13 @@ async function initWorker(session: JsSession, snapshot: SessionSnapshot, timeout
 		}
 		// Worker died after a successful handshake: tear the session down so the
 		// in-flight run (and the next acquire) fail fast instead of hanging on a
-		// worker that will never reply.
-		void killSessionFor(session, error, { force: true });
+		// worker that will never reply. The cell's error says what died and what it was doing.
+		const during = [...session.pending.values()].map(describeRunningCalls).find(calls => calls !== undefined);
+		const crashed = new ToolError(
+			`JS worker crashed${during ? ` while ${during} ran` : ""}: ${error.message}; earlier state gone`,
+			{ cause: error },
+		);
+		void killSessionFor(session, crashed, { force: true });
 	});
 	try {
 		// Attach listeners and send init before awaiting ready. The worker now
@@ -762,7 +800,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		return;
 	}
 	const ctrl = new AbortController();
-	pending.toolCalls.set(msg.id, ctrl);
+	pending.toolCalls.set(msg.id, { controller: ctrl, name: msg.name, args: msg.args });
 	try {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
@@ -770,8 +808,9 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onReply: pending.runState.onReply,
+			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
-			syncFileChanges: pending.runState.syncFileChanges,
+			touchLog: pending.runState.touchLog,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });
@@ -804,9 +843,12 @@ function finishPending(pending: PendingRun, msg: Extract<WorkerOutbound, { type:
 function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: "result" }>): void {
 	const pending = session.pending.get(msg.runId);
 	if (!pending || pending.settled) return;
-	// Once the turn is cancelled the scheduled kill is the sole settler, so a
-	// late worker result can't cut the abort drain short.
-	if (pending.aborted) return;
+	// Once the turn is cancelled the stop is the sole settler, so a late worker
+	// result can't cut the abort drain short; it only proves the runtime unwound.
+	if (pending.aborted) {
+		pending.unwound?.resolve();
+		return;
+	}
 	// A cell owns every bridge call it starts. The worker finishes a run without
 	// awaiting its outstanding tool calls, so `agent(...)` that is floated or
 	// caught would settle the run here — `runOnce` then drops the abort listener
@@ -817,6 +859,51 @@ function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: 
 		return;
 	}
 	finishPending(pending, msg);
+}
+
+/** How long a cancelled run waiting on host calls gets to unwind once they fail, before its worker is killed. */
+const RUN_UNWIND_GRACE_MS = 1_000;
+
+/** The host calls `pending` is waiting on, as the cell wrote them; undefined when there are none. */
+function describeRunningCalls(pending: PendingRun): string | undefined {
+	const calls = [...pending.toolCalls.values()];
+	const first = calls[0];
+	if (!first) return undefined;
+	const call = describeBridgeCall(pending.toolSession, first.name, first.args, pending.cellTimeoutMs);
+	return calls.length > 1 ? `${call} and ${calls.length - 1} other call${calls.length > 2 ? "s" : ""}` : call;
+}
+
+/**
+ * Settle cancelled run `pending`. A run that was only waiting on host calls when it was cancelled keeps its worker:
+ * those calls fail inside the runtime now, without waiting for host work that may ignore its abort, and a runtime
+ * that then finishes the run within {@link RUN_UNWIND_GRACE_MS} keeps every global. Anything else (synchronous code,
+ * timers, a cell that catches the failure and carries on) is stopped the only way it can be: killing the worker.
+ */
+async function stopAbortedRun(
+	session: JsSession,
+	pending: PendingRun,
+	stop: { error: Error; during: string | undefined; awaitingHost: boolean },
+): Promise<void> {
+	if (pending.settled || session.state === "dead") return;
+	const { error, during } = stop;
+	const unwound = pending.unwound?.promise;
+	for (const id of pending.toolCalls.keys()) {
+		safeSend(session, { type: "tool-reply", id, reply: { ok: false, error: evalErrorPayload(error) } });
+	}
+	if (stop.awaitingHost && unwound) {
+		const grace = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => grace.resolve(false), RUN_UNWIND_GRACE_MS);
+		const settled = await Promise.race([unwound.then(() => true), grace.promise]);
+		clearTimeout(timer);
+		// A worker that died meanwhile settled the run with its own error.
+		if (pending.settled) return;
+		if (settled) {
+			pending.settled = true;
+			pending.reject(new JsRunStoppedError(error, false, during));
+			return;
+		}
+	}
+	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true });
 }
 
 async function killSessionFor(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
@@ -842,7 +929,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
 	for (const pending of session.pending.values()) {
-		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(error);
 	}
 	// Settle the runs only once the runtime is gone and everything it sent before has been handled:
 	// a cell's last output (often the only clue why it was killed) belongs to the cancelled run, and

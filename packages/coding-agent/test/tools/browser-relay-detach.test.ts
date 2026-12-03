@@ -196,6 +196,13 @@ class ChromeBackedExtension {
 					},
 				});
 			}
+			case "navigateTab": {
+				this.navigations.push({ action: message.action, url: message.url });
+				const landed = await this.navigate(message.action, message.url);
+				// The extension reports the tab's updates ahead of its answer.
+				this.urlChanged(landed);
+				return this.#reply(id, { result: { tab: { tabId: TAB_ID, url: landed } } });
+			}
 			case "removeTab": {
 				await this.#chromeSend("Target.closeTarget", { targetId: this.targetId }).promise;
 				this.#relay.send(JSON.stringify({ t: "tabRemoved", tabId: TAB_ID }));
@@ -245,6 +252,11 @@ class ChromeBackedExtension {
 		);
 	}
 
+	/** `navigateTab` RPCs the relay sent: Chrome's tab API moving the tab without the debugger. */
+	readonly navigations: Array<{ action: unknown; url: unknown }> = [];
+	/** What Chrome's tab API does for a `navigateTab`; resolves with the URL the tab lands on. */
+	navigate: (action: unknown, url: unknown) => Promise<string> = async () => "about:blank";
+
 	/** The tab's URL changed in Chrome (`chrome.tabs.onUpdated`). */
 	urlChanged(url: string): void {
 		this.#relay.send(
@@ -268,7 +280,7 @@ class ChromeBackedExtension {
 	 * Chrome ends the attachment by itself: its cross-site frames' sessions detach, the command in flight fails,
 	 * then `onDetach` fires, all before the extension handles any later request.
 	 */
-	async chromeDetach(reason: string): Promise<void> {
+	async chromeDetach(reason: string, url?: string): Promise<void> {
 		const root = this.#root;
 		this.#root = undefined;
 		for (const sessionId of this.#children) {
@@ -278,7 +290,7 @@ class ChromeBackedExtension {
 		this.#children.clear();
 		for (const rpcId of this.#inFlight.values()) this.#reply(rpcId, { error: "Detached while handling command." });
 		this.#inFlight.clear();
-		this.#relay.send(JSON.stringify({ t: "detached", tabId: TAB_ID, reason }));
+		this.#relay.send(JSON.stringify({ t: "detached", tabId: TAB_ID, reason, ...(url ? { url } : {}) }));
 		if (root) await this.#chromeSend("Target.detachFromTarget", { sessionId: root }).promise;
 	}
 
@@ -391,11 +403,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 		it(name, run, 60_000);
 	}
 
-	async function detachRunning(ext: ChromeBackedExtension, params = HANG, reason = "target_closed"): Promise<string> {
+	async function detachRunning(
+		ext: ChromeBackedExtension,
+		params = HANG,
+		reason = "target_closed",
+		url?: string,
+	): Promise<string> {
 		const evaluating = ext.hanging();
 		const running = invoke({ action: "run", ...params }).catch((error: unknown) => error);
 		await evaluating;
-		await ext.chromeDetach(reason);
+		await ext.chromeDetach(reason, url);
 		return String(await running);
 	}
 
@@ -741,6 +758,88 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 		const later = await invoke(readMark);
 		expect(later.value).toBe("kept");
 		expect(later.text).toContain("Chrome had kept omp out of this tab");
+	});
+
+	relayTest("keeps a tab that went to Chrome's PDF viewer, says so, and reattaches once it leaves", async () => {
+		const ext = await openRelayTab();
+		const pdfUrl = `${site!.url}statements/march.pdf`;
+		// A link opens the statement in the same tab: Chrome's viewer shows it, and Chrome keeps omp out.
+		ext.urlChanged(pdfUrl);
+		ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
+		const failure = await detachRunning(ext, HANG, "target_closed", pdfUrl);
+		expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
+		expect(failure).toContain(`omp could not reattach to the tab: it shows Chrome's PDF viewer at ${pdfUrl}`);
+		expect(failure).toContain("tab.fetchFile(url)");
+		expect(getTab(name)).toBeDefined();
+		// The tab goes back: the next call reattaches to the same page, its state intact, without reopening.
+		ext.refuseAttach = undefined;
+		ext.urlChanged(pageUrl);
+		const later = await invoke(readMark);
+		expect(later.value).toBe("kept");
+		expect(later.text).toContain(`the tab showed Chrome's PDF viewer at ${pdfUrl}; omp reattached when it left`);
+	});
+
+	relayTest("names the page a detach went to when omp gets back in at once", async () => {
+		const ext = await openRelayTab();
+		const pdfUrl = `${site!.url}statements/april.pdf`;
+		const failure = await detachRunning(ext, HANG, "target_closed", pdfUrl);
+		expect(failure).toContain(`The tab went to Chrome's PDF viewer at ${pdfUrl}`);
+		expect(failure).toContain("omp reattached to the same tab on a new worker");
+	});
+
+	it.each([
+		{ label: "tab.back()", chain: [{ method: "back", args: [] }], action: "back", answer: "url" },
+		{ label: "tab.goto(url)", chain: [{ method: "goto", args: ["@page"] }], action: "goto", answer: undefined },
+	] as const)(
+		"moves a held-out tab off Chrome's PDF viewer with $label and answers the call",
+		async ({ chain, action, answer }) => {
+			const ext = await openRelayTab();
+			const pdfUrl = `${site!.url}statements/may.pdf`;
+			ext.urlChanged(pdfUrl);
+			ext.refuseAttach = FOREIGN_FRAME_REFUSAL;
+			expect(await detachRunning(ext, HANG, "target_closed", pdfUrl)).toContain("omp kept the tab as it is");
+			// Any other call still fails, and says how to get the tab back.
+			const refused = String(await invoke(readMark).catch((error: unknown) => error));
+			expect(refused).toContain("call tab.back() or tab.goto(url) on it");
+			expect(ext.navigations).toEqual([]);
+
+			// The navigation goes through Chrome's tab API; Chrome lets omp back in on the page it lands on.
+			ext.navigate = async () => {
+				ext.refuseAttach = undefined;
+				return pageUrl;
+			};
+			const steps = chain.map(step => ({ ...step, args: step.args.map(arg => (arg === "@page" ? pageUrl : arg)) }));
+			const moved = await invoke({ action: "call", chain: steps, timeout: 20 });
+			expect(ext.navigations).toEqual([{ action, url: action === "goto" ? pageUrl : undefined }]);
+			expect(moved.value).toBe(answer === "url" ? pageUrl : undefined);
+			expect(moved.text).toContain(`omp made tab.${action}`);
+			// Reattached to the same page: its state survived, and the call was answered without running it twice.
+			expect((await invoke(readMark)).value).toBe("kept");
+			expect(ext.navigations).toHaveLength(1);
+		},
+		60_000,
+	);
+
+	relayTest("keeps a tab that went to another extension's page instead of letting go of it", async () => {
+		const ext = await openRelayTab();
+		const extensionPage = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/options.html";
+		ext.urlChanged(extensionPage);
+		await ext.chromeDetach("target_closed", extensionPage);
+		const failure = String(await invoke(readMark).catch((error: unknown) => error));
+		expect(failure).toContain(`it shows another extension's page at ${extensionPage}`);
+		expect(failure).toContain("omp kept the tab as it is");
+		expect(getTab(name)).toBeDefined();
+		ext.urlChanged(pageUrl);
+		expect((await invoke(readMark)).value).toBe("kept");
+	});
+
+	relayTest("reports where a reused tab is now, not where omp first adopted it", async () => {
+		await openRelayTab();
+		const moved = `${site!.url}dashboard`;
+		await page!.goto(moved);
+		const reused = await invoke(open);
+		expect(reused.text).toStartWith(`Reused tab "${name}"`);
+		expect(reused.text).toContain(`, at ${moved}`);
 	});
 
 	it.each([
