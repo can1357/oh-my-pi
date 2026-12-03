@@ -37,9 +37,6 @@ function createHarness() {
 				appended.push(message as Record<string, unknown>);
 			},
 			waitForIdle: async () => {},
-			continue: async () => {
-				continueCount++;
-			},
 		} as unknown as Agent,
 		settings: state.settings,
 		sessionManager: {
@@ -56,6 +53,9 @@ function createHarness() {
 		},
 		schedulePostPromptTask(task) {
 			tasks.push(task);
+		},
+		continueAgent: async () => {
+			continueCount++;
 		},
 		discardAssistantTurn() {},
 	});
