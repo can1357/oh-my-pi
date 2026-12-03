@@ -412,7 +412,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const { model, effort } = await target.applyAgentModelChange(change);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
-		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0)) {
+		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0, session.tanFork)) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
