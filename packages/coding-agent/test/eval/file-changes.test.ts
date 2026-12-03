@@ -4,10 +4,11 @@ import * as path from "node:path";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { FileChange } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "../helpers/codingagen-11";
 import { commitFiles, initRepo } from "../helpers/tcodingagen38";
 
-const sandbox = evalToolSandbox("eval-file-changes");
+const sandbox = evalToolSandbox("eval-file-changes", { trackFileChanges: true });
 
 const CELLS = {
 	js: [
@@ -149,6 +150,8 @@ describe("eval file changes", () => {
 		const root = await fs.realpath(sandbox.dir());
 		const cwd = path.join(root, "repo");
 		const artifacts = path.join(root, "private-artifacts");
+		await using scratch = await TempDir.create("@omp-eval-scratch-");
+		const temporary = scratch.join("note.txt");
 		const csv = path.join(root, "small.csv");
 		const large = path.join(root, "large.csv");
 		const env = path.join(root, ".env.production");
@@ -173,6 +176,7 @@ describe("eval file changes", () => {
 			code: [
 				`await Bun.write(${JSON.stringify(csv)}, "new\\n");`,
 				`await write(${JSON.stringify(env)}, "test-secret");`,
+				`await write(${JSON.stringify(temporary)}, "scratch");`,
 				`await Bun.write(${JSON.stringify(state)}, "test-private");`,
 				`await write(${JSON.stringify(large)}, "short now");`,
 			].join("\n"),
@@ -181,8 +185,9 @@ describe("eval file changes", () => {
 		expect(records).toEqual([{ path: csv, before: "old\n", after: "new\n" }]);
 		expect(result.details?.changes?.map(change => change.args?.path)).toEqual([csv]);
 		// Exclusion affects attribution, not the underlying writes.
-		expect(await Promise.all([env, state, large].map(file => Bun.file(file).text()))).toEqual([
+		expect(await Promise.all([env, temporary, state, large].map(file => Bun.file(file).text()))).toEqual([
 			"test-secret",
+			"scratch",
 			"test-private",
 			"short now",
 		]);
