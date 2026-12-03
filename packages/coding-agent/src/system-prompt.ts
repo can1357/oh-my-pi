@@ -79,8 +79,7 @@ import {
 } from "./tools/settings";
 
 /**
- * Settings the system prompt renders from (`secrets.enabled` via the obfuscator state it
- * reports). A session rebuilds its prompt once per coalesced change of this value, so a bulk
+ * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
  * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
  * roots rebuild through their own reconcile instead.
  */
@@ -588,7 +587,7 @@ export interface BuildSystemPromptOptions {
 
 	/** Rules with alwaysApply=true — their full content is injected into the prompt. */
 	alwaysApplyRules?: AlwaysApplyRule[];
-	/** Whether secret obfuscation is active. When true, explains the redaction format in the prompt. */
+	/** Whether the user can introduce secrets; enables the placeholder rule before the first registration. */
 	secretsEnabled?: boolean;
 	/** Spotlight's result-shaping notice (`SHAPE_RULE`), rendered under Tool I/O; omitted when Spotlight is off. */
 	resultShaping?: string;

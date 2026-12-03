@@ -18,7 +18,10 @@
  * here is optional.
  */
 
+import type { RichTextAtom } from "./rich-text";
 import type { ShellVizPresentation } from "./shell-viz";
+
+export * from "./rich-text";
 
 /** Protocol version this build speaks. */
 export const TSP_VERSION = 1;
@@ -122,7 +125,12 @@ export type TspEffect = "shimmer" | "pulse" | "none";
  */
 export interface TspSpan {
 	t: string;
+	/** Exact UTF-16 range of an inline mark in its source Markdown. */
+	from?: number;
+	to?: number;
 	s?: string;
+	/** Explicit foreground RGB override, such as `#ffb366`. */
+	fg?: string;
 	fx?: TspEffect;
 	href?: string;
 	/**
@@ -130,6 +138,8 @@ export interface TspSpan {
 	 * its glyph and word color. A click on the chip sends `fleet.thread=<id>` on the `md` node.
 	 */
 	status?: TspTrayStatus;
+	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
+	hovercard?: TspPropNode;
 }
 
 /** Text given either as one plain string or as styled spans. */
@@ -775,6 +785,12 @@ export interface TspEditorDecoration {
 	to: number;
 	s: string;
 	fx?: TspEffect;
+	/** An indivisible editor range: caret, selection, and deletion snap around it. */
+	atom?: boolean;
+	/** Structured clipboard payload for the atom. */
+	richAtom?: RichTextAtom;
+	/** Plain-text fallback for copies into other apps. */
+	plain?: string;
 	/** An image blob the range stands for (an attachment token): copying the range copies the image. */
 	blob?: string;
 }
