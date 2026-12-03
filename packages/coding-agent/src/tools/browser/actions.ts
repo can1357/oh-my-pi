@@ -57,7 +57,14 @@ import { ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { clampTimeout } from "../tool-timeouts";
 
-import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
+import {
+	cfgBrowserHeadless,
+	cfgBrowserIdleCloseSec,
+	cfgBrowserRelay,
+	cfgBrowserRelayUrl,
+	cfgBrowserWebKit,
+	cfgBrowserWebKitPath,
+} from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
 import {
@@ -68,6 +75,7 @@ import {
 	selectBrowserKind,
 	URL_SCHEME,
 } from "./select-kind";
+import { selectRelayKind } from "./relay/kind";
 
 const DEFAULT_TAB_NAME = "main";
 const BROWSER_RUN_SCOPE: readonly string[] = ["tab", "page", "browser", "wait", "assert"];
@@ -533,6 +541,19 @@ function matchingTab(name: string, kind: BrowserKind): TabSession | undefined {
 	return existing;
 }
 
+/**
+ * A subagent's open without `app` skips the relay (#18789). When the relay is on, say so, so the parent sees the
+ * substitution and can pass `app: "relay"`.
+ */
+function relaySkippedNote(session: ToolSession, params: BrowserParams, kind: BrowserKind): string | undefined {
+	if ((session.taskDepth ?? 0) === 0 || params.app !== undefined || kind.kind === "relay") return undefined;
+	const relayWouldBeUsed = selectRelayKind({
+		settingEnabled: cfgBrowserRelay.get(session.settings),
+		url: cfgBrowserRelayUrl.get(session.settings),
+	});
+	return relayWouldBeUsed ? 'relay skipped (subagent default); pass app: "relay" to drive the user\'s Chrome' : undefined;
+}
+
 async function openOnKind(
 	session: ToolSession,
 	name: string,
@@ -692,6 +713,7 @@ async function openOnKind(
 			...notes,
 			result.note,
 			relayNotice,
+			relaySkippedNote(session, params, kind),
 		].filter((line): line is string => typeof line === "string");
 		return toolResult(details).text(lines.join("\n")).done();
 	} catch (error) {

@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Subagents' `browser.open` results name the browser they opened and that the relay was skipped, and the parent's relay prompt names `app: "relay"` (and `app: "tern"` when Tern is the fallback) for delegated browser work ([#21278](https://github.com/can1357/oh-my-pi/issues/21278), [#PR](https://github.com/can1357/oh-my-pi/pull/PR) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `omp browser-relay install --profile <dir>` installs into and reports on the requested Chrome profile even when another profile already has the extension ([#21456](https://github.com/can1357/oh-my-pi/issues/21456))
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
