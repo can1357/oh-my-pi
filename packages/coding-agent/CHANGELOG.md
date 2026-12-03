@@ -44,7 +44,6 @@
 
 ### Fixed
 
-- Typing in the `/marketplace` plugin picker filters the plugin list to the names you type, including plugins below the first page ([#21395](https://github.com/can1357/oh-my-pi/issues/21395), [#21494](https://github.com/can1357/oh-my-pi/pull/21494) by [@JamieJ5926](https://github.com/JamieJ5926))
 - The shell's `fd --prune` lists each matching directory and skips only its contents, instead of printing nothing
 - Relay `tab.downloads()` no longer returns `[]`, and `tab.waitForDownload()` no longer hangs, for downloads started in a popup or new tab or held behind Chrome's multiple-downloads prompt: relay downloads now come from Chrome's own download list, attributed to the omp tab that started them (never another tab's), and a wait that times out names what it saw
 - Browser clicks and inputs refused because another element covers the target now say what the cover says, or for a text-less backdrop what the nearest dialog says, even a hidden one; a refused click suggests `waitUnobscured`
@@ -95,6 +94,7 @@
 - `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
 - An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
 - ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
+- Typing in the `/marketplace` plugin picker filters the plugin list to the names you type, including plugins below the first page ([#21395](https://github.com/can1357/oh-my-pi/issues/21395), [#21494](https://github.com/can1357/oh-my-pi/pull/21494) by [@JamieJ5926](https://github.com/JamieJ5926))
 - In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
 - Home and End in `/resume` jump to the first and last session
 - Skill descriptions reach the system prompt in full, instead of a cut preview or a model-condensed hint that could drop the words a skill is triggered by ([#15598](https://github.com/can1357/oh-my-pi/issues/15598), [#21105](https://github.com/can1357/oh-my-pi/pull/21105) by [@JamieJ5926](https://github.com/JamieJ5926)).
