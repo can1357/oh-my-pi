@@ -3183,7 +3183,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						costGate: this.#costGate,
 					});
 					// The judgment carries the user's requests, so it follows the session's credential redaction.
-					const redact = cfgSecretsEnabled.get(this.settings);
+					const redact = isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings));
 					return {
 						judge: (request, options) => withCredentialRedaction(redact, () => judge.judge(request, options)),
 					};
