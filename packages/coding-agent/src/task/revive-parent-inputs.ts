@@ -230,7 +230,15 @@ const KEPT_LIVE_INPUTS: Partial<Record<SpawnLiveInputName, true>> = {
 };
 
 /**
- * The live inputs of a cold revive: the live parent's where available, else the root's.
+ * Live inputs a cold revive passes only where its record names them: the named secrets a spawner authorized and their
+ * placeholder key scope. A record with no spawn spec, or with no readable list, gets none, as a revive from the stored
+ * session gets none on `main`; a vibe worker's spawn never passes them.
+ */
+const NAMED_ONLY_LIVE_INPUTS: readonly SpawnLiveInputName[] = ["inheritedNamedSecrets", "inheritedSecretKeyDir"];
+
+/**
+ * The live inputs of a cold revive: the live parent's where available, else the root's; the named secrets only where
+ * the record names them ({@link NAMED_ONLY_LIVE_INPUTS}).
  */
 export async function coldReviveLiveInputs(
 	ctx: PersistedSubagentReviveContext,
@@ -280,6 +288,9 @@ export async function coldReviveLiveInputs(
 		};
 	}
 	const sourceRoots = live.extensionRoots;
+	for (const name of NAMED_ONLY_LIVE_INPUTS) {
+		if (!names?.includes(name)) live[name] = undefined;
+	}
 	if (names) {
 		const passed = new Set<string>(names);
 		for (const name of SPAWN_LIVE_INPUT_NAMES) {

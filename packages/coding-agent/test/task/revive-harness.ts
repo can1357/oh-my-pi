@@ -169,7 +169,7 @@ export interface IrcSendResult {
 	readonly session?: AgentSession;
 }
 
-/** One tool call the scripted model makes on a wake turn. */
+/** One tool call the scripted model makes on a spawn's run or a wake turn. */
 export interface WakeToolCall {
 	readonly name: string;
 	readonly arguments: Record<string, unknown>;
@@ -218,10 +218,26 @@ export interface ScriptedModelOptions {
 	provider?: string;
 }
 
-/** A spawn's first request ends its run with a `yield` of `data`; a wake calls `wakeToolCall` when set, else answers with text. */
-function scriptedResponse(context: Context, data: unknown, wakeToolCall?: WakeToolCall): MockResponse {
-	if (context.messages.at(-1)?.role === "toolResult") return { content: ["done"] };
-	if (!context.messages.some(message => message.role === "assistant")) {
+/**
+ * A spawn's run calls `spawnToolCall` first when set, then ends with a `yield` of `data`; a wake calls `wakeToolCall`
+ * when set, else answers with text.
+ */
+function scriptedResponse(
+	context: Context,
+	data: unknown,
+	wakeToolCall?: WakeToolCall,
+	spawnToolCall?: WakeToolCall,
+): MockResponse {
+	const answered = context.messages.some(message => message.role === "assistant");
+	if (spawnToolCall && !answered) {
+		return { content: [{ type: "toolCall", name: spawnToolCall.name, arguments: spawnToolCall.arguments }] };
+	}
+	const calls = context.messages.flatMap(message => (message.role === "assistant" ? message.content : []));
+	const yielded = calls.some(part => part.type === "toolCall" && part.name === "yield");
+	// A spawn's run ends with its yield, after its own tool call where it makes one.
+	const yieldDue = !answered || (spawnToolCall !== undefined && !yielded);
+	if (context.messages.at(-1)?.role === "toolResult" && !yieldDue) return { content: ["done"] };
+	if (yieldDue) {
 		return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] };
 	}
 	if (wakeToolCall) {
@@ -439,6 +455,8 @@ export class ReviveEnv {
 	yieldData: unknown = "done";
 	/** Tool call the scripted model makes on a wake turn; absent, it answers with plain text. */
 	wakeToolCall: WakeToolCall | undefined;
+	/** Tool call the scripted model makes first on a spawn's run, before its `yield`; absent, the run yields at once. */
+	spawnToolCall: WakeToolCall | undefined;
 	readonly #extraDir: string;
 	readonly #savedEnv: Record<string, string | undefined>;
 	readonly #waiters: Array<(request: RecordedRequest) => void> = [];
@@ -511,7 +529,7 @@ export class ReviveEnv {
 		const request = recordRequest(model, context, streamOptions?.reasoning);
 		this.requests.push(request);
 		for (const resolve of this.#waiters.splice(0)) resolve(request);
-		return scriptedResponse(context, this.yieldData, this.wakeToolCall);
+		return scriptedResponse(context, this.yieldData, this.wakeToolCall, this.spawnToolCall);
 	}
 
 	/** A scripted model the registry lists from now on, its requests recorded as `<provider>/<id>`. */
