@@ -792,8 +792,10 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
+	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
+	 * The process snapshot follows only while it is this session's list, so another session's stays
+	 * published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -812,7 +814,6 @@ export class SessionTools {
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
 			if (published) setActiveSkills(this.#skills);
-			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -1514,7 +1515,13 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
-					const settleApproval = this.#announceAcpApproval(toolCallId, target.name, mode, acpResolved.reason);
+					const settleApproval = this.#announceAcpApproval(
+						toolCallId,
+						target.name,
+						mode,
+						acpResolved.reason,
+						permissionIntent.title,
+					);
 					try {
 						let raced: PermissionRaceResult;
 						try {
@@ -1602,18 +1609,21 @@ export class SessionTools {
 	 * they see the interactive gate in `ExtensionToolWrapper`. Neither emission is awaited: a handler
 	 * that holds its turn must not delay the client's dialog or the approved call. The runner's
 	 * per-extension delivery order still hands each extension the resolution after the request.
+	 * The ACP client owns the dialog, so the event is not `answerable` and its prompt is the client's title.
 	 */
 	#announceAcpApproval(
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
 		reason: string | undefined,
+		title: string,
 	): (approved: boolean, reason?: string) => void {
 		const runner = this.#host.extensionRunner();
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
 			return () => {};
 		}
 		const sessionId = this.#host.sessionManager.getSessionId();
+		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
@@ -1622,19 +1632,25 @@ export class SessionTools {
 		report({
 			type: "tool_approval_requested",
 			sessionId,
+			approvalId,
 			toolCallId,
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			prompt: { full: title, compact: title },
+			safetyChecks: false,
+			answerable: false,
 		});
 		return (approved, resolvedReason) =>
 			report({
 				type: "tool_approval_resolved",
 				sessionId,
+				approvalId,
 				toolCallId,
 				toolName,
 				approved,
 				...(resolvedReason ? { reason: resolvedReason } : {}),
+				by: "local",
 			});
 	}
 

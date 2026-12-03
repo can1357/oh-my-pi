@@ -676,6 +676,7 @@ export interface PromoteQueuedMessageResult {
 /** Queued user content withdrawn from the queue, as the editor would restore it. */
 export interface RestoredQueuedMessage {
 	text: string;
+	richText?: unknown;
 	images?: ImageContent[];
 }
 
@@ -1703,6 +1704,7 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
 }
 
 export interface ClearContextResult {
@@ -1710,7 +1712,8 @@ export interface ClearContextResult {
 }
 
 export interface OpenSessionParams {
-	sessionDir: string;
+	sessionDir?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -1934,7 +1937,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
