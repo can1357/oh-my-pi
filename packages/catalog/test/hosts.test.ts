@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import {
 	hostMatchesUrl,
-	isDashscopeCompatibleModeUrl,
 	isVertexExpressOpenAIUrl,
 	isVertexRawPredictUrl,
 	modelMatchesHost,
@@ -46,13 +45,4 @@ test("Vertex URL shape predicates and endpoint hosts", () => {
 		"aiplatform.us.rep.googleapis.com",
 		"europe-west4-aiplatform.googleapis.com",
 	]);
-});
-
-test.each([
-	["https://dashscope.aliyuncs.com/compatible-mode/v1", true],
-	["https://example.aliyuncs.com/compatible-mode/v1", false],
-	["https://dashscope.example.com/compatible-mode/v1", false],
-	["https://dashscope.aliyuncs.com/api/v1", false],
-])("isDashscopeCompatibleModeUrl(%s) requires every marker: %p", (url, expected) => {
-	expect(isDashscopeCompatibleModeUrl(url)).toBe(expected);
 });

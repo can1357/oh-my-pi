@@ -722,7 +722,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	}
 
 	/**
-	 * Copies every prompt, session title, and recap the quarantined store at
+	 * Copies every prompt, session title, recap, and prediction the quarantined store at
 	 * `backupPath` can still decode into this replacement. Runs once per
 	 * quarantine; a peer that wrote to the replacement first keeps its rows, and
 	 * a prompt both hold merges like a resubmission. Best-effort: the backup
