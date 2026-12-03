@@ -1,9 +1,9 @@
 import * as path from "node:path";
 import { $ } from "bun";
-import { Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
 import { DisasmUnavailableError, type WorkerRuntime } from "../disasm/backend";
 import { memoizeWorkerRuntime } from "../disasm/python-runtime";
-import { filterEnv, resolveExplicitPythonRuntime } from "../eval/py/runtime";
+import { envPassthroughKey, resolveExplicitPythonRuntime, settingsPythonEnv } from "../eval/py/runtime";
 import type { ToolSession } from "../tools";
 import { ensureGhidraInstall, ensureJdk, ensurePyGhidraVenv } from "./install";
 import { cfgGhidraInstallDir, cfgGhidraPython } from "./settings";
@@ -29,8 +29,8 @@ let installation: PendingInstallation | undefined;
 export function resolveGhidraRuntime(session: ToolSession): Promise<WorkerRuntime> {
 	const python = cfgGhidraPython.get(session.settings)?.trim() || undefined;
 	const configured = cfgGhidraInstallDir.get(session.settings)?.trim() || undefined;
-	return memoizeWorkerRuntime("ghidra", [python, configured, session.cwd], () =>
-		resolveRuntime(python, configured, session.cwd),
+	return memoizeWorkerRuntime("ghidra", [python, configured, session.cwd, envPassthroughKey(session.settings)], () =>
+		resolveRuntime(python, configured, session.cwd, session.settings),
 	);
 }
 
@@ -66,9 +66,10 @@ async function resolveRuntime(
 	python: string | undefined,
 	configured: string | undefined,
 	cwd: string,
+	settings: Settings,
 ): Promise<WorkerRuntime> {
 	try {
-		const baseEnv = filterEnv((await Settings.init()).getShellConfig().env);
+		const baseEnv = settingsPythonEnv(settings);
 		const installed = await resolveInstallation(
 			configured ? path.resolve(cwd, configured) : undefined,
 			python === undefined,

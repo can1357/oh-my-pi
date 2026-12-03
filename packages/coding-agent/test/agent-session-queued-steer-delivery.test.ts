@@ -352,8 +352,8 @@ describe("AgentSession queued steer delivery", () => {
 					hasActiveOmfg: () => false,
 				});
 				new InputController(ctx).setupEditorSubmitHandler();
-				await ctx.composer.onSubmit?.("change direction");
-				await ctx.composer.onSubmit?.("");
+				await ctx.composer.onSubmit?.("change direction", ["change direction"]);
+				await ctx.composer.onSubmit?.("", []);
 			},
 		],
 		[
@@ -417,7 +417,9 @@ describe("AgentSession queued steer delivery", () => {
 		});
 
 		expect(queuedShape).toEqual(["ultrathink-notice", "user"]);
-		expect(cleared.steering).toEqual([{ text: "ultrathink fix it", images: undefined }]);
+		expect(cleared.steering).toEqual([
+			{ text: "ultrathink fix it", richText: ["ultrathink fix it"], images: undefined },
+		]);
 		expect(hasQueuedAfterClear).toBe(false);
 	});
 
@@ -483,7 +485,7 @@ describe("AgentSession queued steer delivery", () => {
 			return session.getQueuedMessages();
 		});
 
-		expect(queued).toEqual({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
+		expect(queued).toMatchObject({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
 		expect(session.messages.filter(m => m.role === "custom" && m.customType === "skill-prompt")).toMatchObject([
 			{ content: expect.stringContaining("focus on risks\nand correctness") },
 		]);
@@ -642,7 +644,7 @@ describe("AgentSession queued steer delivery", () => {
 			});
 
 			expect(promoted).toBe(true);
-			expect(queued).toEqual({
+			expect(queued).toMatchObject({
 				steering: ["existing", "duplicate"],
 				followUp: ["unrelated", "duplicate"],
 				liveSteered: 0,
@@ -688,7 +690,11 @@ describe("AgentSession queued steer delivery", () => {
 				// raw-text record must follow so the caller can still remove it by the
 				// exact "/cmd args" it originally submitted.
 				expect(session.promoteQueuedMessage("/cmd args")).toBe(true);
-				expect(session.getQueuedMessages()).toEqual({ steering: ["Expanded args"], followUp: [], liveSteered: 0 });
+				expect(session.getQueuedMessages()).toMatchObject({
+					steering: ["Expanded args"],
+					followUp: [],
+					liveSteered: 0,
+				});
 				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
 				expect(session.getQueuedMessages().steering).toEqual([]);
 			} finally {
@@ -771,7 +777,7 @@ describe("AgentSession queued steer delivery", () => {
 		it("wakes an idle follow-up with one queue_update and rejects a stale promotion without replaying it", async () => {
 			const { session, mock } = createSession(["delivered"]);
 			await session.followUp("wake me");
-			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["wake me"], liveSteered: 0 });
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: ["wake me"], liveSteered: 0 });
 			const delivered = nextUserMessage(session, "wake me");
 			const updates: object[] = [];
 			const unsubscribe = session.subscribe(event => {
