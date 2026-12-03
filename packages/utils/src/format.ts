@@ -31,8 +31,8 @@ export function formatDuration(ms: number): string {
 }
 
 /**
- * Format a duration the way Tern's `elapsed` kind reads it (its `short` format), the time its
- * work folds and tool lines show. Examples: "0.9s", "12.3s", "4m 05s", "1h 02m"
+ * Format a duration the way Tern's `elapsed` kind reads it (its `short` format): the one format
+ * pi-tui's `elapsed` painter, work folds and tool lines share. Examples: "0.9s", "12.3s", "4m 05s", "1h 02m"
  */
 export function formatElapsed(ms: number): string {
 	if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
