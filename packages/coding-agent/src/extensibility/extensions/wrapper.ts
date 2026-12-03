@@ -27,7 +27,6 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { assertNotReadSelectorMisfire, resolveWriteTarget, WriteTool } from "../../tools/write";
-import { splitPathAndSel } from "../../tools/details/read";
 import { resolveToCwd } from "../../tools/path-utils";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -569,7 +568,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								? editTargets.flatMap(path => extractToolLocations({ path }, this.runner.cwd, this.tool.name))
 								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name)
 						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
-						if (this.tool.name === "write") {
+						if (this.tool instanceof WriteTool) {
 							locations = [];
 							const input = effectiveParams as { path?: unknown; content?: unknown };
 							if (typeof input?.path === "string" && typeof input.content === "string") {
@@ -578,15 +577,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										resolveToCwd(path, this.runner.cwd),
 									);
 									if (target.kind === "file") {
-										// A replaced write tool may have different settings or normalization.
-										// Avoid guessing for targets whose meaning depends on content.
-										if (!(this.tool instanceof WriteTool) && splitPathAndSel(target.path).sel !== undefined) {
-											throw new Error("Write content normalization is unavailable");
-										}
-										const content =
-											this.tool instanceof WriteTool
-												? this.tool.normalizeFileContent(input.content, target.path).text
-												: input.content;
+										const content = this.tool.normalizeFileContent(input.content, target.path).text;
 										await assertNotReadSelectorMisfire(target.path, content, this.runner.cwd, true);
 									}
 									const path =

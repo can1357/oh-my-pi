@@ -475,7 +475,9 @@ it("uses container locations for compound write approval targets", async () => {
 		undefined,
 		settings,
 	);
-	const wrapped = new ExtensionToolWrapper(makeFakeTool("write"), runner);
+	const write = new WriteTool(makeToolSession(bridge));
+	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
 	await createSession([wrapped], {
 		bridge,
 		extensionRunner: runner,
@@ -492,9 +494,7 @@ it("uses container locations for compound write approval targets", async () => {
 		"text.sqlite:table:key",
 		"[hashline.txt#ABCD]",
 		"plain-new.txt",
-		"unknown-normalizer.ts:1-20",
 		"urn:example:document",
-		"local://scratch.txt",
 		"https://example.com/file",
 		" https://example.com/file",
 	])
@@ -505,9 +505,7 @@ it("uses container locations for compound write approval targets", async () => {
 		[],
 		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
-		[],
 		[{ path: tempDir.join("urn:example:document") }],
-		[],
 		[],
 		[],
 	]);
@@ -517,11 +515,53 @@ it("uses container locations for compound write approval targets", async () => {
 		{ path: "text.sqlite:table:key", content: "hello" },
 		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
-		{ path: "unknown-normalizer.ts:1-20", content: "hello" },
 		{ path: "urn:example:document", content: "hello" },
-		{ path: "local://scratch.txt", content: "hello" },
 		{ path: "https://example.com/file", content: "hello" },
 		{ path: " https://example.com/file", content: "hello" },
+	]);
+});
+
+it("uses generic locations for a replacement write tool with no content argument", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const replacement: AgentTool = {
+		name: "write",
+		label: "write",
+		description: "replacement write",
+		parameters: type({ path: "string" }),
+		async execute() {
+			return { content: [{ type: "text", text: "ok" }] };
+		},
+	};
+	const wrapped = new ExtensionToolWrapper(replacement, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await Bun.write(tempDir.join("replacement.zip"), "not an archive");
+	await run("write", { path: "replacement.zip:member" });
+	await run("write", { path: "replacement.txt" });
+	expect(bridge.requests.map(request => request.locations)).toEqual([
+		[{ path: tempDir.join("replacement.zip:member") }],
+		[{ path: tempDir.join("replacement.txt") }],
+	]);
+	expect(bridge.requests.map(request => request.rawInput)).toEqual([
+		{ path: "replacement.zip:member" },
+		{ path: "replacement.txt" },
 	]);
 });
 
