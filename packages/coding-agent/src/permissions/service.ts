@@ -22,6 +22,7 @@ import { cfgPermissionsPolicies } from "./settings";
 import type {
 	ApprovalMode,
 	BashSegmentStatus,
+	GrantScope,
 	InlinePolicyModule,
 	PermissionDecision,
 	PermissionExplainResult,
@@ -484,6 +485,21 @@ export class PermissionService {
 	/** Clear session-scoped grants and nudges for `sessionId`. */
 	clearSession(sessionId: string, settings?: Settings, explicitAgentDir?: string): void {
 		this.#forTargetRuntimes(settings, explicitAgentDir, rt => rt.clearSession(sessionId));
+	}
+
+	/** Revoke a single grant by `scope` and `key`, returning `true` if a grant was removed. */
+	revokeGrant(
+		sessionId: string,
+		scope: GrantScope,
+		key: string,
+		settings?: Settings,
+		explicitAgentDir?: string,
+	): boolean {
+		let removed = false;
+		this.#forTargetRuntimes(settings, explicitAgentDir, rt => {
+			if (rt.revokeGrant(sessionId, scope, key)) removed = true;
+		});
+		return removed;
 	}
 
 	/** Clear only session-scoped grants whose `key` starts with `prefix` (e.g. `"cfg:"`). */

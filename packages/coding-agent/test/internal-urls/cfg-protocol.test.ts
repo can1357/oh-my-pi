@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
@@ -10,8 +12,8 @@ import {
 	setCfgApprovalHost,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-
 import { cfgAdvisorEnabled, cfgAdvisorSyncBacklog } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { cfgEditFuzzyMatch } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgBashPatterns } from "@oh-my-pi/pi-coding-agent/exec/settings";
@@ -293,5 +295,96 @@ describe("CfgProtocolHandler", () => {
 		await expect(write("cfg://advisor/syncBacklog", "7", settings)).rejects.toThrow("Valid values: off, 1, 3, 5");
 		await expect(write("cfg://advisr/enabled", "true", settings)).rejects.toThrow("Similar: advisor.enabled");
 		expect(asked).toEqual([]);
+	});
+
+	it("routes custom session options through policyOptions sanitized, fails closed on invalid session answer, and revokes custom grant keys + anonymous nudges on host reset", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-cfg-custom-"));
+		const policyPath = path.join(dir, "cfg.rego");
+		try {
+			fs.writeFileSync(
+				policyPath,
+				`package omp.permissions
+import rego.v1
+
+approve contains {"rule_id": "test.custom_cfg_granted"} if {
+	some g in input.grants
+	g.key == "custom_non_cfg_key"
+}
+
+nudge contains {
+	"rule_id": "test.cfg_nudge",
+	"nudge_key": "cfg_anon_nudge",
+	"reason": "Think before changing cfg",
+} if {
+	input.subject.kind == "cfg"
+	input.subject.cfg_key == "advisor.syncBacklog"
+	not "cfg_anon_nudge" in input.nudges
+}
+
+prompt contains {
+	"rule_id": "test.custom_cfg_prompt",
+	"reason": "Custom\\t\\u001b[31mreason\\u001b[0m",
+	"prompt": {
+		"once_label": "Once\\n\\t\\u001b[32mOK\\u001b[0m",
+		"options": [{
+			"id": "session",
+			"label": "Allow custom\\n\\t\\u001b[33moption\\u001b[0m",
+			"grant": {"scope": "session", "key": "custom_non_cfg_key", "fact": {"kind": "custom"}}
+		}]
+	}
+} if {
+	input.subject.kind == "cfg"
+	input.subject.cfg_key == "advisor.enabled"
+}
+`,
+			);
+			const settings = Settings.isolated({ "permissions.policies": [policyPath] });
+			settings.getAgentDir = () => dir;
+
+			const asked: CfgChangeRequest[] = [];
+			let nextAnswer: "session" | { kind: "option"; id: string } = "session";
+			setCfgApprovalHost({
+				approve: async req => {
+					asked.push(req);
+					return nextAnswer;
+				},
+				applied: () => {},
+				persistentSettings: settings,
+			});
+
+			// 1. Custom `id: "session"` does NOT become built-in `sessionOpt`, so `allowSession: false`, label is preserved sanitized, and returning `"session"` fails closed!
+			const denied = await write("cfg://advisor/enabled", "true", settings, { getSessionId: () => "s-custom" });
+			expect(denied.details?.cfg?.outcome).toBe("declined");
+			expect(cfgAdvisorEnabled.get(settings)).toBe(false);
+			expect(asked[0]?.allowSession).toBe(false);
+			expect(asked[0]?.policyOptions).toEqual([{ id: "session", label: "Allow custom option" }]);
+			expect(asked[0]?.onceLabel).toBe("Once OK");
+			expect(asked[0]?.reason).toBe("Custom   reason");
+
+			// 2. Selecting `{ kind: "option", id: "session" }` records `custom_non_cfg_key` grant for session `s-custom`.
+			nextAnswer = { kind: "option", id: "session" };
+			const approved = await write("cfg://advisor/enabled", "true", settings, { getSessionId: () => "s-custom" });
+			expect(approved.details?.cfg?.outcome).toBe("applied");
+			expect(permissionService.listGrants("s-custom", settings, dir).some(g => g.key === "custom_non_cfg_key")).toBe(
+				true,
+			);
+
+			// 3. Anonymous nudge on `__cfg_anonymous__` records nudge, and `setCfgApprovalHost(null)` clears BOTH `custom_non_cfg_key` and `__cfg_anonymous__` nudges!
+			await expect(write("cfg://advisor/syncBacklog", '"1"', settings)).rejects.toThrow("[Permission nudge]");
+			setCfgApprovalHost(null);
+			expect(permissionService.listGrants("s-custom", settings, dir).some(g => g.key === "custom_non_cfg_key")).toBe(
+				false,
+			);
+			setCfgApprovalHost({
+				approve: async () => "once",
+				applied: () => {},
+				persistentSettings: settings,
+			});
+			// After reset, the anonymous nudge fires again rather than escalating to prompt!
+			await expect(write("cfg://advisor/syncBacklog", '"1"', settings)).rejects.toThrow("[Permission nudge]");
+		} finally {
+			setCfgApprovalHost(null);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

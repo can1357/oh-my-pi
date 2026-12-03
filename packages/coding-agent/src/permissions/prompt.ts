@@ -370,7 +370,7 @@ export async function buildToolApprovalPromptText(
 	return { full, compact };
 }
 
-function sanitizeSingleLineLabel(text: string): string {
+export function sanitizeSingleLineLabel(text: string): string {
 	return sanitizeText(text.replace(/[\r\n\t]+/g, " ")).trim();
 }
 

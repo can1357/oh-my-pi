@@ -1,14 +1,20 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { ToolSession } from "../tools";
+import { cfgToolsApprovalMode } from "../tools/settings";
 import {
-	approvalRestrictions,
-	denyError,
-	extensionAnswerable,
-	requestApproval,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "../tools/approval";
+	approvalCacheKeyForPath,
+	createAiPermissionJudge,
+	executeTimeApprovalSettings,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	permissionService,
+	preparePermissionPrompt,
+	requestPermissionPrompt,
+	resolvePermissionPromptOutcome,
+	resolveToolApprovalHint,
+} from "../permissions";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -184,61 +190,164 @@ async function approvePreludeInvocation(
 	context: EvalPreludeContext,
 ): Promise<void> {
 	context.signal?.throwIfAborted();
-	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
-	// context cannot silently yolo. Empty `context.context` fail-closes;
-	// omitting it inherits the live session settings (schema default yolo).
-	const settings = context.context?.settings ?? context.session.settings;
-	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
-		context.context ?? (settings ? { settings } : undefined),
+	// Same execute-time settings as the tool wrapper: an omitted `context.context` inherits the live session
+	// settings whole; one without settings keeps their restrictions and denies but asks in every mode.
+	const approvalOptions = executeTimeApprovalSettings(context.context, context.session.settings);
+	const settings = approvalOptions.settings;
+	const realSessionId =
+		(context.context?.sessionManager?.getSessionId?.() ?? context.session.getSessionId?.() ?? undefined) || undefined;
+	const permissionSessionId = realSessionId ?? "__prelude__";
+	const secrets = context.context?.toolSecrets;
+	const sanitizeText = secrets?.sanitizeText;
+	const rawArgs = parameters ?? {};
+	const sanitizedArgs =
+		secrets && typeof secrets.sanitizeArguments === "function"
+			? isRecord(rawArgs)
+				? secrets.sanitizeArguments(rawArgs, definition.name)
+				: secrets.sanitizeArguments({ _: rawArgs }, definition.name)._
+			: rawArgs;
+	const privateApproval =
+		secrets !== undefined &&
+		typeof secrets.sanitizeArguments === "function" &&
+		!Bun.deepEquals(sanitizedArgs, rawArgs);
+	const { tier, hint } = resolveToolApprovalHint({ approval: definition.approval }, parameters, context.context);
+	const judge = context.session.getJudge
+		? createAiPermissionJudge(
+				() => context.session.getJudge?.("tool-interceptor", settings),
+				definition.name,
+				sanitizedArgs,
+				{
+					timeoutMs: settings ? cfgJudgmentAttemptTimeoutMs.get(settings) : undefined,
+					warnScope: settings,
+					...(sanitizeText ? { sanitizeText } : {}),
+				},
+			)
+		: undefined;
+	const decision = await permissionService.evaluate(
+		{
+			session_id: permissionSessionId,
+			channel: "prelude",
+			subject: {
+				kind: "prelude",
+				name: definition.name,
+				tier,
+				...(hint ? { tool_hint: hint } : {}),
+			},
+			args: rawArgs,
+			targets: [],
+			restriction_paths: [{ path: approvalCacheKeyForPath(context.session.cwd), recursive: false }],
+			available_tools: context.context?.toolNames ?? [],
+			provider_safety_checks: [],
+			has_ui: Boolean(context.context?.ui) && context.context?.hasUI !== false,
+			auto_approve: context.context?.autoApprove === true,
+			acp_bypass: false,
+			...(privateApproval ? { private_approval: true, project_args: sanitizedArgs } : {}),
+		},
+		{
+			...approvalOptions,
+			cwd: context.session.cwd,
+			judge,
+			signal: context.signal,
+			...(sanitizeText ? { sanitizeText } : {}),
+		},
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
-	const resolved = resolveApproval(
-		subject,
-		parameters,
-		mode,
-		policies,
-		undefined,
-		approvalRestrictions(settings, context.session.cwd),
-	);
-	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
+	if (decision.action === "approve") return;
+	if (decision.action === "deny") throw new PermissionDeniedError(decision, definition.name);
+	if (decision.action === "nudge") {
+		const nudgeKey = permissionService.recordDecisionNudge(permissionSessionId, decision, definition.name, settings);
+		throw new PermissionNudgeError(decision, nudgeKey);
+	}
 
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
-	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
-	// may answer it; a context without one (no extension runner) shows the dialog alone.
+	const sanitizedReason =
+		decision.reason === undefined ? undefined : (sanitizeText?.(decision.reason) ?? decision.reason);
+	const fallbackFull = sanitizedReason
+		? `Allow eval prelude: ${definition.name}\nReason: ${sanitizedReason}`
+		: `Allow eval prelude: ${definition.name}`;
+	const fallbackCompact = fallbackFull;
+	const promptSpec =
+		privateApproval && decision.prompt ? { ...decision.prompt, cacheable: false, options: [] } : decision.prompt;
 	const broker = context.context?.approvalBroker;
-	const { answer, by } = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, {
-			reason: resolved.reason,
-			signal: context.signal,
-			broker: broker
-				? {
-						broker,
-						subject: {
-							sessionId: context.session.getSessionId?.() ?? "",
-							approvalId: crypto.randomUUID(),
-							toolCallId: context.toolCallId,
-							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							toolName: definition.name,
-							...(resolved.reason ? { reason: resolved.reason } : {}),
-							approvalMode: mode,
-							safetyChecks: false,
-						},
-						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
-					}
-				: null,
-		}),
-	);
+	if (broker) {
+		const approvalMode =
+			approvalOptions.withoutAutomaticApprovals || !settings ? "always-ask" : cfgToolsApprovalMode.get(settings);
+		const prepared = preparePermissionPrompt(promptSpec, {
+			full: fallbackFull,
+			compact: fallbackCompact,
+			...(sanitizeText ? { sanitizeText } : {}),
+		});
+		const { answer, by } = await untilAborted(context.signal, () =>
+			broker.request(ui, async () => prepared.approvalPrompt, {
+				subject: {
+					sessionId: realSessionId ?? "",
+					approvalId: crypto.randomUUID(),
+					toolCallId: context.toolCallId,
+					...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+					toolName: definition.name,
+					...(sanitizedReason ? { reason: sanitizedReason } : {}),
+					approvalMode,
+					safetyChecks: false,
+				},
+				answerable: ui !== undefined && decision.source !== "restriction" && decision.source !== "error",
+				...(context.signal ? { signal: context.signal } : {}),
+				...(sanitizeText ? { sanitizeText } : {}),
+				...(prepared.timeoutMs !== undefined ? { timeout: prepared.timeoutMs } : {}),
+				onDialog: () => context.context?.onApprovalPrompt?.(),
+			}),
+		);
+		if (!ui) {
+			throw new Error(
+				`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
+					`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
+			);
+		}
+		const outcome = resolvePermissionPromptOutcome(prepared, answer);
+		if (!outcome.approved) {
+			throw new Error(
+				outcome.timedOut
+					? `Eval prelude call approval timed out: ${definition.name}`
+					: `Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`,
+			);
+		}
+		const grantsToRecord = privateApproval
+			? []
+			: realSessionId !== undefined
+				? outcome.grantsToRecord
+				: outcome.grantsToRecord.filter(g => g.scope === "persistent");
+		if (grantsToRecord.length > 0) {
+			permissionService.recordGrants(permissionSessionId, grantsToRecord, settings);
+		}
+		return;
+	}
 	if (!ui) {
 		throw new Error(
 			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	if (answer.kind !== "once" && answer.kind !== "option") {
-		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
+	context.context?.onApprovalPrompt?.();
+	const outcome = await untilAborted(context.signal, () =>
+		requestPermissionPrompt(ui, promptSpec, {
+			full: fallbackFull,
+			compact: fallbackCompact,
+			signal: context.signal,
+			...(sanitizeText ? { sanitizeText } : {}),
+		}),
+	);
+	if (!outcome.approved) {
+		throw new Error(
+			outcome.timedOut
+				? `Eval prelude call approval timed out: ${definition.name}`
+				: `Eval prelude call denied by user: ${definition.name}`,
+		);
+	}
+	const grantsToRecord = privateApproval
+		? []
+		: realSessionId !== undefined
+			? outcome.grantsToRecord
+			: outcome.grantsToRecord.filter(g => g.scope === "persistent");
+	if (grantsToRecord.length > 0) {
+		permissionService.recordGrants(permissionSessionId, grantsToRecord, settings);
 	}
 }
 
