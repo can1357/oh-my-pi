@@ -269,6 +269,21 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(replays).toEqual({ tmux: true, herdr: false });
 	});
 
+	// herdr-core panes set HC_TERMINAL_ID and no HERDR_* identity, so the multiplexer is null (#21099).
+	it("repaints a settled resize in place inside a Herdr desktop terminal", async () => {
+		const { driver } = await setup(
+			{},
+			{},
+			{ HC_TERMINAL_ID: "probe", PI_TUI_RESIZE_SCROLLBACK: "rebuild" },
+			driver => {
+				driver.onReplay(() => {});
+			},
+		);
+
+		expect(driver.replaysOnResize?.()).toBe(false);
+		await driver.stop();
+	});
+
 	it("hands the terminal back once when it goes away, and reports why", async () => {
 		const { driver, input, output } = await setup();
 
