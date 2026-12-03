@@ -29,15 +29,15 @@ const EMAIL_RE = /^[^@]+@[^@]+\.[^@]+$/;
 const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
 /**
  * One `-`/`_`/`.`-delimited part of an identifier, slug, or file stem: a lowercase, UPPERCASE, or camel/Pascal-case
- * word (each capitalized part has 2+ lowercase letters), a number, or a `v2` version tag. Short mixed-case or
- * letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
+ * word (each capitalized part has 2+ lowercase letters), a number, or a short tag (`v2`, `Q4`, `1080p`). Short
+ * mixed-case groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
  */
-const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|v\d+)$/;
+const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|[a-zA-Z]\d{1,4}|\d{3,4}[a-zA-Z])$/;
+// A readable name has at least one part with lowercase words in it.
+const NAME_WORD_RE = /[a-z]{3}/;
+const NAME_SEPARATOR_RE = /[-_.]+/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
-const FILE_STEM_WORD_RE = /(?:^|[-_.])[a-z]{4,}(?=$|[-_.])/i;
-const FILE_STEM_TAG_RE = /^(?:[a-z]\d{1,4}|\d{3,4}[a-z])$/i;
-const NAME_SEPARATOR_RE = /[-_.]+/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
@@ -105,8 +105,7 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
 		isHexDigest(value) ||
-		value.split(NAME_SEPARATOR_RE).every(segment => segment === "" || NAME_SEGMENT_RE.test(segment)) ||
-		hasFilenameShape(value)
+		isReadableName(value)
 	) {
 		return;
 	}
@@ -143,17 +142,22 @@ function isHexDigest(value: string): boolean {
 	return (length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value);
 }
 
-function hasFilenameShape(value: string): boolean {
+/**
+ * An identifier, slug, or file name (`PrayStation_POEM_6_DOME_v2.mp4`, a digest with an extension): every part of its
+ * stem is a word, number, or tag, and one part has lowercase words, so all-caps-and-digit codes (`ABCD-1234-EFGH`) stay
+ * suspicious.
+ */
+function isReadableName(value: string): boolean {
 	const extension = FILE_EXTENSION_RE.exec(value);
-	if (!extension) return false;
-	const stem = value.slice(0, extension.index);
-	return (
-		isHexDigest(stem) ||
-		(FILE_STEM_WORD_RE.test(stem) &&
-			stem
-				.split(NAME_SEPARATOR_RE)
-				.every(segment => segment === "" || NAME_SEGMENT_RE.test(segment) || FILE_STEM_TAG_RE.test(segment)))
-	);
+	const stem = extension ? value.slice(0, extension.index) : value;
+	if (extension && isHexDigest(stem)) return true;
+	let worded = false;
+	for (const segment of stem.split(NAME_SEPARATOR_RE)) {
+		if (segment === "") continue;
+		if (!NAME_SEGMENT_RE.test(segment)) return false;
+		worded ||= NAME_WORD_RE.test(segment);
+	}
+	return worded;
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {
