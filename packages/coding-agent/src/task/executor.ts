@@ -615,6 +615,8 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
+	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
+	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
@@ -675,9 +677,10 @@ export interface ExecutorOptions {
 	 */
 	parentServiceTier?: ServiceTierByFamily | null;
 	/**
-	 * Exact-name `task.agentServiceTierOverrides` entry that task/eval dispatch
-	 * resolved for this agent, applied after model resolution. Spawns that keep
-	 * `tier.subagent` (Vibe workers) omit it.
+	 * Tier that task/eval dispatch resolved for this agent (its tagged
+	 * `serviceTier`, else its exact-name `task.agentServiceTierOverrides` entry),
+	 * applied after model resolution. Spawns that keep `tier.subagent` (Vibe
+	 * workers) omit it.
 	 */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
@@ -2462,6 +2465,27 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}) === true;
 					const forcedFinalYield = event.toolName === "yield" && finalYieldForced && yieldCalled;
 					endsRun = wantsTerminate || forcedFinalYield;
+					if (
+						endsRun &&
+						event.toolName === "yield" &&
+						!forcedFinalYield &&
+						// An aborting run injects nothing more: keep the yield it already delivered.
+						!abortSignal.aborted &&
+						// A completed work pool has no item left to submit after a steer.
+						!(
+							isRecord(event.result) &&
+							isRecord(event.result.details) &&
+							event.result.details.complete === true
+						) &&
+						activeSession?.hasQueuedSteering() === true
+					) {
+						// A steer queued behind this yield is input the model has not seen. Ending the run would
+						// replay it after the abort as a turn nobody collects, while the owner sees a finished run on
+						// a still-streaming session (#16490). Let the loop inject it and settle on the next yield.
+						endsRun = false;
+						yieldCalled = false;
+						yieldAcceptedAt = undefined;
+					}
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
@@ -4729,11 +4753,16 @@ export interface SubagentPromptInputs {
 	ircRenders: Map<string, IrcPeerRosterData>;
 }
 
-/** What a subagent's process allows it, whatever its spawn spec stores; each is allowed where absent. */
+/**
+ * What a subagent's process allows it, whatever its spawn spec stores: LSP, IRC and MCP are allowed where
+ * absent (and narrowed when false); `allowRestrictedExtensionTools` is an opt-in from the live restricted
+ * owner and is never read from a transcript.
+ */
 export interface SubagentLivePolicy {
 	enableLsp?: boolean;
 	enableIrc?: boolean;
 	enableMCP?: boolean;
+	allowRestrictedExtensionTools?: boolean;
 }
 
 /** Session options a subagent build takes from the live process, never from a transcript. */
@@ -4771,7 +4800,7 @@ export interface SubagentLiveInputs extends Pick<CreateAgentSessionOptions, Suba
 	onWakeJob?: (update: WakeJobUpdate) => void;
 	/** Artifact manager the subagent's session manager adopts. */
 	parentArtifactManager: ArtifactManagerApi | undefined;
-	/** What the process allows: a stored LSP, IRC or MCP value never turns on what it has off. */
+	/** What the process allows: stored values never turn on what it has off, nor admit restricted extension tools. */
 	policy: SubagentLivePolicy;
 	/**
 	 * Id of the main session whose subagent tree the subagent and its own spawns join: the spawner's at the spawn
@@ -5268,6 +5297,7 @@ function subagentBaseOptions(input: SubagentCreateInput): SubagentBaseOptions {
 		outputSchema: tools.outputSchema,
 		outputSchemaMode: tools.outputSchemaMode,
 		restrictToolNames: tools.restrictToolNames,
+		allowRestrictedExtensionTools: live.policy.allowRestrictedExtensionTools,
 		requireYieldTool: tools.requireYieldTool,
 		contextFiles: live.contextFiles,
 		noContextFiles: policy.noContextFiles,
@@ -6068,8 +6098,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
 			}
-			// The exact-name `task.agentServiceTierOverrides` entry dispatch resolved
-			// for this agent. The session evaluates it against its final model —
+			// The tagged or exact-name override tier dispatch resolved for this
+			// agent. The session evaluates it against its final model —
 			// including patterns only it can resolve — so a concrete tier lands on
 			// exactly that model's family, and persists the result (even empty) so
 			// hot and cold revival restore it instead of re-deriving `tier.subagent`.
@@ -6282,8 +6312,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				parentArtifactManager: options.parentArtifactManager,
 				// The main session whose tree the child joins; a warm revive builds from these live inputs too.
 				rootSessionId: options.rootSessionId,
-				// The spawner applied its process's policy to the values the spec stores.
-				policy: {},
+				// The spawner applied its process's LSP/IRC/MCP policy to the spec; restricted extension-tool
+				// admission stays live owner policy, never stored in a transcript.
+				policy: {
+					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
+				},
 			};
 
 			const { normalized: normalizedOutputSchema } = normalizeSchema(outputSchema);

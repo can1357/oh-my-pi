@@ -353,9 +353,6 @@ export interface SessionViewState {
 	activeToolExecutionUpdates: ToolExecutionUpdateEvent[];
 }
 
-/** One field of {@link SessionViewState}. */
-export type SessionViewField = keyof SessionViewState;
-
 /** Payload of {@link SessionBridgeProtocol.opened}. */
 export interface SessionOpened {
 	readonly key: string;

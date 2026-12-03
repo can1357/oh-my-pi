@@ -130,6 +130,7 @@ const OPTION_COMPARES = {
 	jobWidgetAuthor: "data",
 	lspReadOnly: "data",
 	modelRole: "data",
+	modelSpeed: "data",
 	onPrewalkWarning: "data",
 	openAIServiceTier: "data",
 	planYolo: "data",
@@ -153,6 +154,7 @@ const OPTION_COMPARES = {
 	excludeAgentsMd: "flag",
 	hasUI: "flag",
 	// Live inputs of the process: the spawner's at the spawn and a warm revive, the live parent's at a cold revive.
+	allowRestrictedExtensionTools: "flag",
 	costGate: "data",
 	authStorage: "data",
 	modelRegistry: "data",

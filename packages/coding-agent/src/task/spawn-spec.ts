@@ -11,6 +11,7 @@
 import type { Effort, JsonValue } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isServiceTierInheritSettingValue } from "../config/service-tier";
 import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions } from "../sdk";
 import { CACHE_WARMING_MODES } from "../session/cache-warmer";
@@ -534,6 +535,7 @@ function isAgent(value: unknown): value is SpawnSpecAgent {
 				spawns: spawns => spawns === "*" || isStringArray(spawns),
 				model: isStringArray,
 				thinkingLevel: isThinkingLevel,
+				serviceTier: isServiceTierInheritSettingValue,
 				blocking: isBoolean,
 				structured: isBoolean,
 				autoloadSkills: isStringArray,

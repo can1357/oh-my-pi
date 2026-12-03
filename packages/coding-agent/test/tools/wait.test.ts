@@ -22,6 +22,7 @@ import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
 type WaitResult = AgentToolResult<CoordinationDetails>;
 
@@ -548,6 +549,26 @@ describe("wait", () => {
 			status: "completed",
 			resultText: "build complete",
 		});
+	});
+
+	test("a job that settles while the daemon is still being reached ends the wait", async () => {
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		const manager = quietManager();
+		const job = runningJob(manager);
+		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-during-discovery", {});
+		job.resolve("build complete");
+		const result = await withTimeout(waiting, 1_000, "wait stayed behind daemon discovery");
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "completed" });
+	});
+
+	test("an abort during the first daemon connect ends the wait at once", async () => {
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		const manager = quietManager();
+		runningJob(manager);
+		const abort = new AbortController();
+		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-abort-connect", {}, abort.signal);
+		abort.abort();
+		await expect(withTimeout(waiting, 1_000, "abort waited on the daemon connect")).rejects.toThrow();
 	});
 
 	describe("an interrupt that aborts the service refresh", () => {

@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
@@ -21,6 +22,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import { stalledWaiters } from "../session/stalled-waiters";
 import type { IrcMessage } from "../irc/irc-types";
+import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
@@ -321,8 +323,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	readonly interruptible = true;
 	readonly handlesToolInterrupt = true;
 	readonly approval = "read";
-	/** Starts after earlier calls of its batch settle, so a job a same-batch `task` or `bash` call registers is waited on. */
-	readonly concurrency = "exclusive";
+	/** Later calls of its batch (reading `proc://`/`agent://` output) wait for it like for a write. */
+	readonly effect = "write";
 	readonly loadMode = "essential";
 	readonly intent = "optional";
 	#idle: IdleStreak | undefined;
@@ -359,7 +361,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		_params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<CoordinationDetails>> {
+		// The earlier `task`/`bash`/`eval` calls of the batch register the jobs this call waits on.
+		try {
+			const earlier = earlierCalls(context, signal, everyCall);
+			if (earlier) await earlier;
+		} catch (error) {
+			// An interrupt (queued before this call, or landing while earlier calls run) ends the wait through the
+			// drain path below, which this call must run to consume the wake.
+			if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
+		}
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
@@ -379,15 +391,38 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		// Refreshes owned-service tracking only; jobs are in-process, so a hung
 		// daemon must not turn every wait into an error.
-		if (cfgLaunchEnabled.get(this.session.settings)) {
+		const awaitRefresh = async (pending: Promise<unknown>): Promise<void> => {
 			try {
-				await listServicesTolerant(this.session, signal);
+				await pending;
 			} catch (error) {
 				// An interrupt landing during the refresh (most often the notice
 				// of the job this wait is for) ends the wait as one landing just
 				// after it does: the checks below and the aborted wake path.
 				if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
 			}
+		};
+		// Set while the refresh is still out after a job settled first.
+		let pendingRefresh: Promise<unknown> | undefined;
+		if (cfgLaunchEnabled.get(this.session.settings)) {
+			const refresh = listServicesTolerant(this.session, signal);
+			let refreshed = false;
+			void refresh.then(
+				() => {
+					refreshed = true;
+				},
+				() => {
+					refreshed = true;
+				},
+			);
+			// A job that settles while the daemon is still being reached ends the wait without it (#16303).
+			const settled = (manager?.getRunningJobs({ ownerId: senderId }) ?? []).map(job =>
+				job.promise.then(
+					() => {},
+					() => {},
+				),
+			);
+			await awaitRefresh(Promise.race([refresh, ...settled]));
+			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
 			if (handOff) {
 				await handOff;
@@ -405,6 +440,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				settledAtEntry,
 			});
 		}
+		// Nothing settled to return: service state decides what is left to wait for.
+		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
 		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
 		if (cycle) {
