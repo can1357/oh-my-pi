@@ -22,7 +22,7 @@ export interface LspConfig {
 	 * Servers whose root markers are not in the session cwd itself. Inside the cwd (a monorepo
 	 * package whose `package.json` or `go.mod` sits in a subdirectory), each joins `servers` the
 	 * first time a file is looked up below a directory holding one of its markers. Files outside
-	 * the cwd get servers resolved per marker directory, so one project's server never serves another.
+	 * the cwd get servers resolved per marker directory, so each project runs its own local binary when it has one.
 	 */
 	nested?: NestedServers;
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
