@@ -13,7 +13,7 @@ import {
 	buildEffortInlineHint,
 	buildLocalFileArgumentCompletions,
 	buildMcpArgumentCompletions,
-	buildModelSelectorCompletions,
+	buildModelRoleCompletions,
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
@@ -71,6 +71,7 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 		name: command.name,
 		aliases: command.aliases,
 		allowArgs: command.allowArgs === true,
+		modelArgument: command.modelArgument,
 		// Getter: some descriptions name keys, formatted at read time (theme/preset may change).
 		get description() {
 			return command.description;
@@ -107,8 +108,8 @@ function materializeTuiBuiltinSlashCommand(
 				? buildDirectoryArgumentCompletions()
 				: runtime && cmd.name === "local"
 					? buildLocalFileArgumentCompletions(runtime)
-					: runtime && cmd.name === "switch"
-						? buildModelSelectorCompletions(runtime)
+					: runtime && cmd.modelArgument
+						? buildModelRoleCompletions(runtime)
 						: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);

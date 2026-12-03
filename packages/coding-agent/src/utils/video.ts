@@ -289,13 +289,6 @@ function splitHms(totalSeconds: number): { hours: number; minutes: number; secon
 	return { hours, minutes, seconds };
 }
 
-/** Format seconds as `1h5m42s` (or `m:ss` below an hour) for details blocks. */
-export function formatVideoTimestamp(totalSeconds: number): string {
-	const { hours, minutes, seconds } = splitHms(totalSeconds);
-	if (hours > 0) return `${hours}h${minutes}m${String(seconds).padStart(2, "0")}s`;
-	return `${minutes}:${String(seconds).padStart(2, "0")}`;
-}
-
 function formatDurationLong(totalSeconds: number): string {
 	const { hours, minutes, seconds } = splitHms(totalSeconds);
 	const parts: string[] = [];

@@ -379,11 +379,6 @@ export class MCPAddWizardModel {
 		this.rev.set(++this.#rev);
 	}
 
-	/** Whether Back exists on the mounted step (the name step cancels instead). */
-	hasBack(): boolean {
-		return this.step !== "name";
-	}
-
 	/** The phase strip: whether Auth was skipped (no credentials needed). */
 	authSkipped(phase: number): boolean {
 		return phase > PHASE_AUTH && this.state.authMethod === "none";

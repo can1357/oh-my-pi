@@ -13,6 +13,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { $which, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./settings-test-state";
+import { trackedFilesPrefix } from "./tracked-files";
 
 /** Real Python kernels only under PI_PYTHON_INTEGRATION=1, like the other real-kernel suites. */
 export const PYTHON_INTEGRATION = Bun.env.PI_PYTHON_INTEGRATION === "1";
@@ -47,7 +48,10 @@ export function sharedJsRuntime(sessionId: string): () => JsRuntime {
  * Per-test sandbox for real `EvalTool` runs: isolated settings, a temp agent dir, and teardown of every
  * JS worker, Python kernel and tool bridge. `session()` builds a top-level session rooted in the temp dir.
  */
-export function evalToolSandbox(prefix: string): {
+export function evalToolSandbox(
+	prefix: string,
+	options?: { trackFileChanges?: boolean },
+): {
 	dir: () => string;
 	session: (settings?: Record<string, unknown>, extra?: Partial<ToolSession>) => ToolSession;
 } {
@@ -55,7 +59,7 @@ export function evalToolSandbox(prefix: string): {
 	let settingsState: SettingsTestState;
 	beforeEach(() => {
 		settingsState = beginSettingsTest();
-		temp = TempDir.createSync(`@${prefix}-`);
+		temp = TempDir.createSync(options?.trackFileChanges ? trackedFilesPrefix(`${prefix}-`) : `@${prefix}-`);
 		setAgentDir(temp.join("agent"));
 	});
 	afterEach(async () => {

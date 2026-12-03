@@ -166,7 +166,6 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 				signal,
 				// A wait invoked by another tool does not make its enclosing call quiescent.
 				toolCallId: call?.toolCalls[call.index]?.id === toolCallId ? toolCallId : undefined,
-				hasActiveSpeculation: call?.hasActiveSpeculation,
 			});
 		} finally {
 			clearInterval(progressTimer);

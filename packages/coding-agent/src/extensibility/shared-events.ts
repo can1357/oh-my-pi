@@ -464,7 +464,7 @@ export interface ToolCallEventResult {
 	 * revisions (each sees the original `event.input`). Not applied to `computer` tool calls.
 	 *
 	 * For model-issued tool calls the event fires at arg-prep time in the agent loop, before
-	 * concurrency scheduling, `tool_execution_start`, and the approval gate: the revision is
+	 * access scheduling, `tool_execution_start`, and the approval gate: the revision is
 	 * revalidated against the tool schema and becomes what the loop schedules, displays, persists,
 	 * and executes — the user always approves what actually runs. For dispatches the loop never
 	 * sees (a tool command run inside a `bash` call, Cursor direct execution) the tool wrapper applies

@@ -39,10 +39,19 @@ export interface ThinkingCapability {
 	efforts: readonly Effort[];
 	observed: boolean;
 	attempts: readonly ThinkingProbeAttempt[];
+	/** Some probes ahead of or within this format did not finish; cached only for {@link PARTIAL_RETRY_MS}. */
+	partial?: boolean;
 }
 
 type ProbeModel = Pick<Model, "provider" | "api" | "baseUrl" | "id" | "requestModelId">;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Retry window for partial results: long enough to stop per-turn reprobing, short enough to catch recovered tiers. */
+const PARTIAL_RETRY_MS = 30 * 60 * 1000;
+
+function maxAge(capability: ThinkingCapability): number {
+	if (capability.partial) return PARTIAL_RETRY_MS;
+	return capability.format === "none" ? DAY_MS : 30 * DAY_MS;
+}
 
 function isFormat(value: unknown): value is ThinkingProbeFormat {
 	switch (value) {
@@ -93,6 +102,7 @@ function isCapability(value: unknown): value is ThinkingCapability {
 		return false;
 	if (!("format" in value) || !isFormat(value.format)) return false;
 	if (!("observed" in value) || typeof value.observed !== "boolean") return false;
+	if ("partial" in value && value.partial !== undefined && typeof value.partial !== "boolean") return false;
 	if (!("efforts" in value) || !Array.isArray(value.efforts) || !value.efforts.every(isEffort)) return false;
 	let previous = -1;
 	for (const effort of value.efforts) {
@@ -125,28 +135,46 @@ function cacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
 	}
 }
 
-/** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
-export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
-	const key = cacheKey(model);
-	if (!key) return undefined;
-	const serialized = readCachedThinkingCapability(key, dbPath);
-	if (serialized === undefined) return undefined;
+function freshCapability(serialized: string): ThinkingCapability | undefined {
 	try {
 		const value: unknown = JSON.parse(serialized);
 		if (!isCapability(value)) return undefined;
 		const age = Date.now() - value.checkedAt;
-		if (age < 0 || age >= (value.format === "none" ? DAY_MS : 30 * DAY_MS)) return undefined;
+		if (age < 0 || age >= maxAge(value)) return undefined;
 		return value;
 	} catch {
 		return undefined;
 	}
 }
 
-/** Save completed probe evidence; transient failures must not be written as capabilities. */
-export function writeThinkingCapability(model: ProbeModel, capability: ThinkingCapability, dbPath?: string): void {
+/** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
+export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
 	const key = cacheKey(model);
-	if (!key || !isCapability(capability)) return;
-	writeCachedThinkingCapability(key, JSON.stringify(capability), dbPath);
+	if (!key) return undefined;
+	const serialized = readCachedThinkingCapability(key, dbPath);
+	return serialized === undefined ? undefined : freshCapability(serialized);
+}
+
+/**
+ * Save probe evidence and return the capability now in effect. `partial` evidence expires after a short
+ * retry window and never replaces a fresh complete row another process saved meanwhile; that row is returned instead.
+ */
+export function writeThinkingCapability(
+	model: ProbeModel,
+	capability: ThinkingCapability,
+	dbPath?: string,
+): ThinkingCapability {
+	const key = cacheKey(model);
+	if (!key || !isCapability(capability)) return capability;
+	let complete: ThinkingCapability | undefined;
+	const keep = (stored: string): boolean => {
+		const current = freshCapability(stored);
+		if (current?.partial) return false;
+		complete = current;
+		return complete !== undefined;
+	};
+	writeCachedThinkingCapability(key, JSON.stringify(capability), dbPath, capability.partial ? { keep } : {});
+	return complete ?? capability;
 }
 
 function openAIOverrides(capability: ThinkingCapability): OpenAICompat | undefined {
@@ -261,9 +289,13 @@ export function applyThinkingCapability<TApi extends Api>(
 	return { ...built, thinking };
 }
 
-/** Load and apply cached controls only while capability remains unverified. */
+/**
+ * Load and apply cached controls only while capability remains unverified.
+ * Partial rows stay request-time only: projecting one would clear `unverified`
+ * on a long-lived model snapshot, so the probe could never retry after expiry.
+ */
 export function withThinkingCapability<TApi extends Api>(model: Model<TApi>, dbPath?: string): Model<TApi> {
 	if (!model.thinking?.unverified) return model;
 	const capability = readThinkingCapability(model, dbPath);
-	return capability === undefined ? model : applyThinkingCapability(model, capability);
+	return capability === undefined || capability.partial ? model : applyThinkingCapability(model, capability);
 }

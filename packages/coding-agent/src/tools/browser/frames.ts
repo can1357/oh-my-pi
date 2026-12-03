@@ -18,6 +18,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -45,10 +46,12 @@ export interface BrowserFrameInfo {
 export interface BrowserFrameApi {
 	click(
 		selector: string,
-		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number },
+		options?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
 	): Promise<void>;
-	fill(selector: string, value: string): Promise<void>;
-	type(selector: string, text: string): Promise<void>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	fill(selector: string, value: string): Promise<string | undefined>;
+	/** Resolves to the warning also printed when the field changed but nothing its form submits did. */
+	type(selector: string, text: string): Promise<string | undefined>;
 	/** Press a keyboard key, optionally after focusing `selector`. */
 	press(key: string, options?: { selector?: string } | string): Promise<void>;
 	text(selector?: string): Promise<string>;
@@ -92,6 +95,8 @@ export interface FrameApiHooks {
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
+	/** Show the caller `text` (a fill's warning) at once. */
+	notice(text: string): void;
 }
 
 /** Run `use` on `handle`, then dispose it whatever happened. */
@@ -203,11 +208,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			matchOptions(selector),
 		);
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
-	const actOn = (
+	const actOn = <T>(
 		label: string,
 		selector: string,
 		resolve: (signal: AbortSignal) => Promise<ElementHandle>,
-		run: (handle: ElementHandle, signal: AbortSignal) => Promise<void>,
+		run: (handle: ElementHandle, signal: AbortSignal) => Promise<T>,
 	) =>
 		hooks.act(
 			label,
@@ -268,17 +273,21 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		);
 	};
 	return {
-		click: (selector, options) => {
+		click: async (selector, options) => {
 			const label = call("click", selector);
-			return hooks.act(
+			return await hooks.act(
 				label,
-				hooks.actionOpMs,
+				clickOpTimeout({ actionOpMs: hooks.actionOpMs, budgetBound: hooks.waitMs() }, options?.waitUnobscured),
 				signal =>
 					withLiveElement(
 						() => actionHandle(label, selector, signal),
 						handle =>
 							withHandle(handle, live =>
-								clickElement(live, label, signal, { button: options?.button, count: options?.count }),
+								clickElement(live, label, signal, {
+									button: options?.button,
+									count: options?.count,
+									waitUnobscured: options?.waitUnobscured,
+								}),
 							),
 						signal,
 					),
@@ -291,7 +300,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				label,
 				selector,
 				signal => actionHandle(label, selector, signal),
-				(handle, signal) => fillViaHandle(handle, value, label, signal),
+				async (handle, signal) => {
+					const warning = await fillViaHandle(handle, value, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		type: (selector, text) => {
@@ -304,7 +317,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					if (!handle) throw new ToolError(`${label} matched no element`);
 					return handle;
 				},
-				(handle, signal) => typeIntoElement(handle, text, label, signal),
+				async (handle, signal) => {
+					const warning = await typeIntoElement(handle, text, label, signal);
+					if (warning) hooks.notice(warning);
+					return warning;
+				},
 			);
 		},
 		press: (keyArg, optionsArg) => {

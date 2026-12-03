@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
-	createMCPTimeout,
 	isMCPTimeoutEnabled,
 	resolveMCPRequestDeadline,
 	resolveMCPTimeoutMs,
@@ -75,71 +74,5 @@ describe("MCP per-request timeout", () => {
 		expect(call({ timeout_ms: 90_000 })).toBe(120_000);
 		expect(call({ timeout: 5 })).toBe(35_000);
 		expect(call({ limit: 999_999 })).toBe(30_000);
-	});
-});
-
-describe("createMCPTimeout abort-source tracking", () => {
-	test("refresh never extends past the hard cap", async () => {
-		const operation = createMCPTimeout(40, undefined, 60);
-		await Bun.sleep(30);
-		operation.refresh();
-		await Bun.sleep(45);
-		expect(operation.timedOut()).toBe(true);
-		operation.clear();
-	});
-
-	test("refresh restarts the deadline", async () => {
-		const operation = createMCPTimeout(40, undefined, 1_000);
-		await Bun.sleep(25);
-		operation.refresh();
-		await Bun.sleep(25);
-		expect(operation.timedOut()).toBe(false);
-		await Bun.sleep(30);
-		expect(operation.timedOut()).toBe(true);
-		operation.clear();
-	});
-
-	test("preserves timeout when caller signal aborts after the timer fires", async () => {
-		const caller = new AbortController();
-		const op = createMCPTimeout(50, caller.signal);
-		try {
-			await Bun.sleep(60);
-			expect(op.timedOut()).toBe(true);
-			caller.abort();
-			expect(op.timedOut()).toBe(true);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(true);
-			expect(op.isTimeoutAbort(new SyntaxError("Unexpected end of JSON input"))).toBe(true);
-		} finally {
-			op.clear();
-		}
-	});
-
-	test("does not treat a SyntaxError as timeout when the signal is not aborted", () => {
-		const op = createMCPTimeout(10_000);
-		try {
-			expect(op.isTimeoutAbort(new SyntaxError("Unexpected token"))).toBe(false);
-			expect(op.timedOut()).toBe(false);
-		} finally {
-			op.clear();
-		}
-	});
-
-	test.each([
-		["already aborted", 10_000, true],
-		["aborted while waiting", 100, false],
-		["under a disabled timer", 0, false],
-	] as const)("does not report a timeout when %s", async (_name, duration, preAbort) => {
-		const caller = new AbortController();
-		if (preAbort) caller.abort();
-		const op = createMCPTimeout(duration, caller.signal);
-		try {
-			if (!preAbort) caller.abort();
-			expect(op.signal?.aborted).toBe(true);
-			if (duration > 0 && !preAbort) await Bun.sleep(duration + 20);
-			expect(op.timedOut()).toBe(false);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(false);
-		} finally {
-			op.clear();
-		}
 	});
 });
