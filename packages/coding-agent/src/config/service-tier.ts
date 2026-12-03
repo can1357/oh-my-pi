@@ -242,6 +242,12 @@ export function supportedModelSpeeds(model: Model): ModelSpeed[] {
 	return MODEL_SPEEDS.filter(speed => realizesServiceTierSetting(MODEL_SPEED_TIERS[speed], model));
 }
 
+/** Why `model` cannot run `speed`, or `undefined` when it can. */
+export function modelSpeedError(model: Model, speed: ModelSpeed): string | undefined {
+	if (supportedModelSpeeds(model).includes(speed)) return undefined;
+	return `${model.provider}/${model.id} cannot run at the "${speed}" speed.`;
+}
+
 /**
  * Whether setting `model`'s family tier to `setting` changes what it sends: the model needs a tier
  * family, and a concrete tier needs that family's knob and the model's serving path. Speed suffixes

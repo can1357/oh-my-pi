@@ -8,7 +8,9 @@ import {
 	getModelMatchPreferences,
 	type ResolveCliModelResult,
 	resolveCliModel,
+	splitCliModelSpeed,
 } from "../config/model-resolver";
+import { type ModelSpeed, modelSpeedError } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import {
 	applyModelPreset,
@@ -62,6 +64,31 @@ function resolveSessionModelSelector(
 		settings,
 		preferences: getModelMatchPreferences(settings),
 	});
+}
+
+/** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
+type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
+
+/** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
+function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
+	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), session.modelRegistry.getAll());
+	return { ...resolveSessionModelSelector(base, session, settings), speed };
+}
+
+/** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
+async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
+	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	if (!model) {
+		ctx.showError(`Unknown model: ${selector}`);
+		return;
+	}
+	const speedError = speed && modelSpeedError(model, speed);
+	if (speedError) {
+		ctx.showError(speedError);
+		return;
+	}
+	if (warning) ctx.showStatus(warning);
+	await ctx.switchSessionModel(model, thinkingLevel, speed);
 }
 
 type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
@@ -343,6 +370,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "model",
 		description: "Switch model for this session",
 		acpDescription: "Show current model selection",
+		inlineHint: "[model]",
+		allowArgs: true,
 		getTuiAutocompleteDescription: modelAutocompleteDescription,
 		handle: async (command, runtime) => {
 			if (!command.args) {
@@ -350,27 +379,34 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const resolved = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
-			const match = resolved.model;
+			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
 					runtime,
 				);
 			}
+			const speedError = speed && modelSpeedError(match, speed);
+			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to set model", async () => {
 				await runtime.session.setModel(match);
-				if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
+				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
+				if (speed) runtime.session.setModelSpeed(speed);
 				return `Model set to ${match.provider}/${match.id}.`;
 			});
 		},
-		handleTui: thenClear(ctx => ctx.showModelSelector()),
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const selector = command.args.trim();
+			if (selector) await switchModelTui(selector, runtime.ctx);
+			else runtime.ctx.showModelSelector();
+		},
 	},
 	{
 		name: "switch",
 		icon: "swap",
 		get description() {
-			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level`;
+			return `Switch model for this session (same as ${formatKeyHint("alt+p")}); accepts fuzzy ids, provider/id, @role, :level, :speed`;
 		},
 		acpDescription: "Switch model for this session only",
 		acpInputHint: "[model]",
@@ -383,28 +419,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel } = resolveSessionModelSelector(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
+			const speedError = speed && modelSpeedError(model, speed);
+			if (speedError) return usage(speedError, runtime);
 			return changeModel(runtime, "Failed to switch model", async () => {
 				await runtime.session.setModelTemporary(model, thinkingLevel);
+				if (speed) runtime.session.setModelSpeed(speed);
 				return `Session-only model: ${formatModelString(model)}.`;
 			});
 		},
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);
-			const { ctx } = runtime;
 			const selector = command.args.trim();
-			if (!selector) {
-				ctx.showModelSelector({ temporaryOnly: true });
-				return;
-			}
-			const resolved = resolveSessionModelSelector(selector, ctx.session, ctx.settings);
-			if (!resolved.model) {
-				ctx.showError(`Unknown model: ${selector}`);
-				return;
-			}
-			if (resolved.warning) ctx.showStatus(resolved.warning);
-			await ctx.switchSessionModel(resolved.model, resolved.thinkingLevel);
+			if (selector) await switchModelTui(selector, runtime.ctx);
+			else runtime.ctx.showModelSelector({ temporaryOnly: true });
 		},
 	},
 	speedToggle("fast", "Toggle fast service (priority tier)"),

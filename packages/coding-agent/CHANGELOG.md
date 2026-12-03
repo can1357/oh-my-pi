@@ -10,6 +10,7 @@
 
 ### Added
 
+- `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
 - `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
 - Model mentions (`@model` / `^model`) take a speed after the thinking level, in either order: `^opus:fast`, `^gpt-5.5:xhigh:ultrafast`, `^gemini-pro:slow` (flex), or `:std` to run standard even while `/fast` is on; the tagged subagent uses that service tier, and speeds the model cannot use stay plain text
 - Browser `tab.form(selector?)` summarizes a form (or every form plus the controls outside them): fields with resolved labels and current values (passwords masked), radio groups and select options, hidden inputs, form-associated custom elements and submit buttons, without raw HTML

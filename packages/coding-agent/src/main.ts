@@ -48,13 +48,12 @@ import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
 import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
-import { formatModelSelectorValue, splitSpeedSuffix } from "./config/model-selector";
+import { formatModelSelectorValue } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
-	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	modelSelectorProviderHint,
@@ -64,10 +63,11 @@ import {
 	resolveModelScope,
 	type ScopedModel,
 	scopeAllowList,
+	splitCliModelSpeed,
 	tryResolveExplicitProviderCliModel,
 } from "./config/model-resolver";
 import { ModelsConfigFile } from "./config/models-config";
-import { serviceTierSettingToTier, supportedModelSpeeds } from "./config/service-tier";
+import { modelSpeedError, serviceTierSettingToTier } from "./config/service-tier";
 import { all, combine, type ProtocolHost } from "./config/registry";
 import { Settings, settings } from "./config/settings";
 import { initializeWithSettings } from "./discovery";
@@ -1566,15 +1566,11 @@ export async function buildSessionOptions(
 	if (parsed.model) {
 		const provider = parsed.provider?.trim().toLowerCase() || modelSelectorProviderHint(parsed.model);
 		if (provider) await hydrateModelCaches(new Set([provider]));
-		const exactFor = (selector: string) =>
-			provider
-				? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
-				: undefined;
-		// A literal id wins over a `:<speed>` suffix (`opus:fast`), as it does over a thinking suffix.
-		const literal = exactFor(parsed.model);
-		const { base: selector, speed } = literal ? { base: parsed.model } : splitSpeedSuffix(parsed.model);
-		const exact = literal ?? (speed ? exactFor(selector) : undefined);
+		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
 		if (speed) options.modelSpeed = speed;
+		const exact = provider
+			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
+			: undefined;
 		// A slash can also belong to a flat id (an aggregator roster): only an exact provider-local winner skips the fallback.
 		if (!exact) await hydrateModelCaches();
 		const resolved =
@@ -1612,11 +1608,8 @@ export async function buildSessionOptions(
 				exitWithError(resolved.error);
 			}
 		} else if (resolved.model) {
-			if (speed && !supportedModelSpeeds(resolved.model).includes(speed)) {
-				exitWithError(
-					`${formatModelString(resolved.model)} cannot run at the "${speed}" speed (--model ${parsed.model}).`,
-				);
-			}
+			const speedError = speed && modelSpeedError(resolved.model, speed);
+			if (speedError) exitWithError(speedError);
 			options.model = resolved.model;
 			if (resolved.configuredRole) options.modelRole = resolved.configuredRole;
 			options.rebindModelAfterDiscovery = true;

@@ -20,7 +20,7 @@ import { initTheme } from "../src/ui/theme/service";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 type TodoPhase = { name: string; tasks: Array<{ content: string; status: string }> };
-type FakeModel = { provider: string; id: string; contextWindow?: number };
+type FakeModel = { provider: string; api?: string; id: string; contextWindow?: number };
 
 const CONSUMED = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
@@ -118,6 +118,7 @@ function createRuntime() {
 		},
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
+		setModelSpeed: (_speed: string) => true,
 		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
 	};
 	return {
@@ -601,8 +602,13 @@ describe("ACP builtin slash commands", () => {
 	});
 
 	describe("/model and /switch", () => {
-		const opus = { provider: "anthropic", id: "claude-opus-4-5", contextWindow: 200_000 };
-		const haiku = { provider: "anthropic", id: "claude-haiku-4-5", contextWindow: 200_000 };
+		const opus = { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-4-5", contextWindow: 200_000 };
+		const haiku = {
+			provider: "anthropic",
+			api: "anthropic-messages",
+			id: "claude-haiku-4-5",
+			contextWindow: 200_000,
+		};
 
 		function withModels() {
 			const t = createRuntime();
@@ -612,8 +618,21 @@ describe("ACP builtin slash commands", () => {
 			t.runtime.notifyConfigChanged = () => void counts.config++;
 			const setModel = spyOn(t.session, "setModel").mockResolvedValue(undefined);
 			const setModelTemporary = spyOn(t.session, "setModelTemporary").mockResolvedValue(undefined);
-			return { ...t, counts, setModel, setModelTemporary };
+			const setModelSpeed = spyOn(t.session, "setModelSpeed").mockReturnValue(true);
+			return { ...t, counts, setModel, setModelTemporary, setModelSpeed };
 		}
+
+		it("/model and /switch set a :speed after switching, refusing one the model cannot run", async () => {
+			const { output, runtime, setModel, setModelTemporary, setModelSpeed } = withModels();
+			expect(await run("/model opus:fast", runtime)).toEqual(CONSUMED);
+			expect(setModel).toHaveBeenCalledWith(opus);
+			expect(await run("/switch haiku:low:std", runtime)).toEqual(CONSUMED);
+			expect(setModelTemporary).toHaveBeenCalledWith(haiku, "low");
+			expect(setModelSpeed.mock.calls).toEqual([["fast"], ["std"]]);
+			expect(await run("/switch opus:ultrafast", runtime)).toEqual(FAILED);
+			expect(output.at(-1)).toContain('cannot run at the "ultrafast" speed');
+			expect(setModelTemporary).toHaveBeenCalledTimes(1);
+		});
 
 		it("/model <id> applies a known model and emits title + config change notifications", async () => {
 			const { output, runtime, counts, setModel } = withModels();
