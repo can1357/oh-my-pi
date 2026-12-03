@@ -10,6 +10,7 @@
 
 - `ToolEffect` and `effectWaitsFor` exports: which earlier tool calls of a message a call waits for
 - `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
+- Added `JudgmentResult.cached`, set when every answer came from an answer cache and no provider request was made ([#19907](https://github.com/can1357/oh-my-pi/pull/19907) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

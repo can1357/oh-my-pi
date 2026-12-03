@@ -10,6 +10,7 @@
 
 ### Added
 
+- `spotlight.ranker` (**Spotlight Ranker**) lets the Spotlight experiment rank shaped tool output with the `judge` role instead of Stencil, one `noul` question per line over chunks of 32 items, so shaping has a ranker without a Stencil credential ([#19907](https://github.com/can1357/oh-my-pi/pull/19907) by [@Xytronix](https://github.com/Xytronix))
 - Bash and eval record eligible text edits in the destination Git worktree, including new files, sibling worktrees and Git-backed ovnfs checkouts. Writes outside Git and writes ignored by the destination repo are skipped, as are system temp files, known credentials, private omp state, binary files and files over 4 MiB.
 - `/model <model>` switches the session model in the TUI, like `/switch`; both take a speed suffix (`/model opus:fast`, `/switch gpt-5.5:xhigh:ultrafast`) that sets the main session's service tier after the switch
 - `--model` accepts the same speed suffix as model mentions (`omp --model opus:fast`, `--model gpt-5.5:xhigh:ultrafast`), starting the session on that service tier; a speed the model cannot run is refused
