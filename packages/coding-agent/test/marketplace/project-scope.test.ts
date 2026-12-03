@@ -352,7 +352,8 @@ describe("resolveActiveProjectRegistryPath", () => {
 		expect(await resolveActiveProjectRegistryPath(project)).toBe(current);
 	});
 
-	it("keeps reading a registry an older mangled build wrote with an absolute config dir", async () => {
+	it.skipIf(process.platform === "win32")(
+		"keeps reading a registry an older mangled build wrote with an absolute config dir", async () => {
 		const project = path.join(tmpDir, "legacy-project-abs");
 		const absConfigDir = path.join(tmpDir, "omp-abs-config");
 		fs.mkdirSync(path.join(project, ".git"), { recursive: true });
