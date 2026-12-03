@@ -22,7 +22,7 @@
 - Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
 - `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))
 - Fixed `press()` on Windows refusing an item of a WPF app's open context menu or submenu with `BackgroundUnavailable` ("can take foreground") while that app's window held the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz))
-- `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#<FILELOCK>](https://github.com/can1357/oh-my-pi/pull/<FILELOCK>) by [@sjawhar](https://github.com/sjawhar))
+- `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
