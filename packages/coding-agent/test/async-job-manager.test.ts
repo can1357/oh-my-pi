@@ -992,4 +992,22 @@ describe("AsyncJobManager", () => {
 		expect(delivered).toEqual(ids);
 		expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
 	});
+
+	test("retention still evicts a released wave's rows while their sink receipts hang", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const started: string[] = [];
+			manager.registerDeliverySink("Main", jobId => {
+				started.push(jobId);
+				return new Promise<void>(() => {});
+			});
+			const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+			const ids = ["a", "b"].map(id => manager.register("task", id, async () => `${id} output`, { ...options, id }));
+			await manager.waitForAll();
+			for (let tick = 0; tick < 20 && started.length < ids.length; tick++) await Promise.resolve();
+			expect(started).toEqual(ids);
+
+			vi.advanceTimersByTime(1_000);
+			expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
+		}));
 });
