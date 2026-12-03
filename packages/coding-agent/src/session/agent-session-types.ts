@@ -262,6 +262,11 @@ export interface AgentSessionConfig {
 	planYolo?: PlanYolo;
 	/** Initial per-family service tiers for the live session. */
 	serviceTierByFamily?: ServiceTierByFamily;
+	/**
+	 * Main-session tier policy: `/new` starts the fresh transcript on the session role's
+	 * `modelRoleFast` preference, as launch does. Off for internal sessions and explicit tier options.
+	 */
+	seedRoleFast?: boolean;
 	/** Prompt templates for expansion. */
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion. */

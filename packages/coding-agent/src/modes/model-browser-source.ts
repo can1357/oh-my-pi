@@ -1,7 +1,14 @@
-import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
+import {
+	type Model,
+	resolveModelServiceTier,
+	type ServiceTier,
+	type ServiceTierByFamily,
+	shouldSendServiceTier,
+} from "@oh-my-pi/pi-ai";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
+import type { FastServiceTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
@@ -19,10 +26,17 @@ import type { ModelHubSource } from "./view-model/overlays/model-hub";
  * @param sessionServiceTier - The live session's effective tier for a model
  *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
+ * @param sessionFastTiers - The live session's fast tiers for the /models hub: the per-family
+ *   map its `F` toggle steps and the tier each model realizes (its fast marks). Omit where no
+ *   session exists.
  */
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	sessionFastTiers?: {
+		readonly byFamily: () => ServiceTierByFamily;
+		readonly realized: (model: Model) => FastServiceTier | undefined;
+	},
 ): ModelHubSource {
 	return {
 		get revision() {
@@ -52,6 +66,12 @@ export function createModelBrowserSource(
 			// provider echoes back as the served tier, which keys the perf row.
 			return shouldSendServiceTier(tier, model) ? tier : undefined;
 		},
+		get serviceTiers() {
+			return sessionFastTiers?.byFamily();
+		},
+		...(sessionFastTiers ? { fastTierFor: sessionFastTiers.realized } : {}),
+		// What a switch to the role applies; `F` on a /models role row steps it.
+		getModelRoleFast: role => settings.getModelRoleFast(role),
 		get disabledProviders() {
 			return cfgDisabledProviders.get(settings);
 		},

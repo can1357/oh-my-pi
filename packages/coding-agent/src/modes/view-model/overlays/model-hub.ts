@@ -1,4 +1,5 @@
-import type { CredentialsApi, KeysApi, Model } from "@oh-my-pi/pi-ai";
+import type { CredentialsApi, KeysApi, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { FastServiceTier } from "../../../config/service-tier";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 
@@ -13,6 +14,12 @@ export interface ModelHubSource extends ModelBrowserSource {
 	getModelRoleSource(role: string): "global" | "project" | "default";
 	/** Saved model presets (in switch order) and the one the current role setup matches; absent hosts have none. */
 	getModelPresets?(): { names: readonly string[]; active: string | undefined };
+	/** The session's live per-family service tiers (`/fast`, `/ultrafast`) that `F` steps; absent hosts take no `F`. */
+	readonly serviceTiers?: ServiceTierByFamily;
+	/** The fast tier a request to `model` realizes now (the statusline's mark); absent hosts show no fast marks. */
+	fastTierFor?(model: Model): FastServiceTier | undefined;
+	/** `role`'s effective `modelRoleFast` preference, the one a switch to it applies; undefined when no layer sets one. */
+	getModelRoleFast?(role: string): boolean | undefined;
 }
 
 /** Catalog capabilities the /models hub needs. */
@@ -55,6 +62,16 @@ export interface ModelHubCallbacks {
 	) => void | boolean | Promise<void | boolean>;
 	/** Clear a configured role back to auto-selection. */
 	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;
+	/**
+	 * Set (or clear, `undefined`) the live session fast tier of `model`'s family: `F` on a model row.
+	 * `model` is the row's model, which may not be the active one; enabling re-arms the tier for it.
+	 */
+	onServiceTierChange?: (model: Model, tier: FastServiceTier | undefined) => void;
+	/**
+	 * Persist `role`'s `modelRoleFast` preference (`undefined` clears it): `F` on a role row. `scope` is the
+	 * `modelRoleStorage` layer; a project entry that shadows the global one takes the edit instead.
+	 */
+	onRoleFastChange?: (role: string, fast: boolean | undefined, scope: ModelRoleSelectionScope) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */
 	onFallbackChainChange?: (role: string, chain: string[]) => void;
 	/** Locked provider activation: forward to the /login flow. */

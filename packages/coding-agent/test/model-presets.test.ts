@@ -167,6 +167,30 @@ describe("model presets", () => {
 		expect(session.model?.id).toBe("claude-opus-4-5");
 	});
 
+	it("in project storage, a preset without fast preferences masks a global one, across a reload", async () => {
+		const dir = TempDir.createSync("@pi-model-presets-fast-");
+		tempDirs.push(dir);
+		const projectDir = path.join(dir.path(), "project");
+		fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+		fs.writeFileSync(path.join(projectDir, ".omp", "config.yml"), `modelRoles:\n  default: ${SONNET}\n`);
+		fs.writeFileSync(path.join(dir.path(), "config.yml"), "modelRoleFast:\n  default: true\n");
+		const load = () =>
+			Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: "project" } });
+		const settings = await load();
+		expect(settings.getModelRoleFast("default")).toBe(true);
+
+		const { session, result } = await applyPreset(settings, { modelRoles: { default: SONNET } });
+		expect(result.kind).toBe("switched");
+		expect(settings.getModelRoleFast("default")).toBeUndefined();
+		expect(session.serviceTierByFamily.anthropic).toBeUndefined();
+
+		await settings.flush();
+		const reloaded = await load();
+		expect(reloaded.getGlobalModelRoleFast("default")).toBe(true);
+		expect(reloaded.getModelRoleFast("default")).toBeUndefined();
+		expect(reloaded.getModelRolesFast()).toEqual({});
+	});
+
 	it("in project storage, replaces project-scoped roles instead of leaving stale ones", async () => {
 		const settings = await projectSettings({
 			project: `modelRoles:\n  default: ${SONNET}\n  slow: ${SONNET_46}\n`,
