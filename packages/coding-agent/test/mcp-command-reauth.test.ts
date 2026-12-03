@@ -568,6 +568,19 @@ describe("/mcp auth commands", () => {
 			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
 		});
 
+		test("prefers the triggering tool challenge's scope over the probe's", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(new Error('HTTP 401: WWW-Authenticate: Bearer scope="probe.read"'));
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint([]) });
+			const authUrls = loginViaAuthUrl(true);
+
+			const { controller, showError } = createController();
+			await controller.handleMCPAuthChallenge("envserver", { wwwAuthenticate: ['Bearer scope="tool.write"'] });
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls[0]?.searchParams.get("scope")).toBe("tool.write");
+		});
+
 		test("explicit oauth client credentials win under a pin", async () => {
 			await writeEnvServer({
 				oauth: { authorizationServer: PIN, clientId: "cfg-client", clientSecret: "cfg-secret" },

@@ -25,6 +25,7 @@ import {
 	discoverOAuthEndpoints,
 	extractOAuthChallengeResource,
 	extractOAuthChallengeResourceMetadataUrl,
+	extractOAuthChallengeScopes,
 	fetchResourceMetadataScopes,
 	insufficientScopeOf,
 	type OAuthEndpoints,
@@ -461,16 +462,19 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	// resource would shadow the audience the triggering challenge actually asks for.
 	const challengeError = opts.authChallenge ? new Error(opts.authChallenge.wwwAuthenticate.join("\n")) : undefined;
 	const challengedResource = (challengeError && extractOAuthChallengeResource(challengeError)) || authResult.resource;
-	// Likewise for resource_metadata, but only a pin replaces the probe's value.
+	// Likewise for scope and resource_metadata, but only a pin replaces the probe's values.
 	const resourceMetadataUrl =
 		(authorizationServer !== undefined && challengeError
 			? extractOAuthChallengeResourceMetadataUrl(challengeError)
 			: undefined) || authResult.resourceMetadataUrl;
+	const protectedScopes =
+		(authorizationServer !== undefined && challengeError ? extractOAuthChallengeScopes(challengeError) : undefined) ??
+		authResult.scopes;
 	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, resourceMetadataUrl, {
-			protectedScopes: authResult.scopes,
+			protectedScopes,
 			signal: opts.signal,
 			authorizationServer,
 			// A pin replaces the inline endpoints, not the resource's audience hint.
