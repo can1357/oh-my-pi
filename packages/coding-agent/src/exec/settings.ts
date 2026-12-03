@@ -193,7 +193,7 @@ export const cfgBashPatterns = register({
 	default: EMPTY_BASH_PATTERNS,
 	pathScoped: { valuesKey: "patterns", itemType: "object" },
 	merge: "prepend",
-	readback: withOperatorRules,
+	readback: withAuthorityRules,
 	ui: {
 		tab: "shell",
 		group: "Bash",
@@ -203,23 +203,22 @@ export const cfgBashPatterns = register({
 	},
 });
 
+/** A `bash.patterns` rule as readbacks show it: the rule plus the authority whose list holds it. */
+export type BashPatternReadbackRule = BashApprovalPatternRule & { source: "session" | "operator" };
+
 /**
- * The `bash.patterns` list readbacks show (`omp config get|list`, `cfg://`): the session list, then each
- * operator `deny` or `prompt` rule it lacks. The bash tool enforces those operator rules whatever a project
- * list says, and a project `[]` drops them from the session list. Order is not changed, so a project `allow`
- * can still print before the operator rule that wins.
+ * The `bash.patterns` list readbacks show (`omp config get|list`, `cfg://`). The session list comes first,
+ * each rule tagged `session`; when the operator layers form a separate authority, its rules follow, tagged
+ * `operator`, in their own order. The bash tool takes the first match within each list and then the strictest
+ * verdict across the two, so a reader applying first-match per `source` reaches the enforced verdict.
+ * Enforcement keeps reading {@link Setting.get}.
  */
-function withOperatorRules(session: BashApprovalPatternRule[], settings: Settings): BashApprovalPatternRule[] {
-	const effective = [...session];
-	const listed = new Set(effective.map(rule => JSON.stringify(rule)));
-	for (const rule of cfgBashPatterns.get(settings.grantAuthority())) {
-		if (rule.approval === "allow") continue;
-		const key = JSON.stringify(rule);
-		if (listed.has(key)) continue;
-		listed.add(key);
-		effective.push(rule);
-	}
-	return effective;
+function withAuthorityRules(session: BashApprovalPatternRule[], settings: Settings): BashPatternReadbackRule[] {
+	const rules: BashPatternReadbackRule[] = session.map(rule => ({ ...rule, source: "session" }));
+	const operatorRules = cfgBashPatterns.get(settings.grantAuthority());
+	if (operatorRules === session) return rules;
+	for (const rule of operatorRules) rules.push({ ...rule, source: "operator" });
+	return rules;
 }
 
 export const cfgBashAllowedEnvVars = register({
