@@ -234,8 +234,8 @@ export class PlanReviewModel {
 	frame(width: number, height: number, theme: Theme): PlanFrame {
 		this.#settle();
 		const first = planFrame(this, width, height, theme);
-		// A resize or reflow moves the rows the cursor counted from: the annotation goes back to the top visible row.
-		const geometry = `${width}x${height}x${first.body.anchors.length}`;
+		// A resize, reflow or footer change moves the rows the cursor counted from: the annotation goes back to the top visible row.
+		const geometry = `${width}x${height}x${first.body.anchors.length}x${first.regionRows}`;
 		if (geometry === this.#geometry) return first;
 		this.#geometry = geometry;
 		this.#inView = 0;
