@@ -263,7 +263,7 @@ import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
-import { obfuscateProviderError, obfuscateProviderStream } from "../secrets/provider-stream";
+import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
@@ -2904,28 +2904,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const configuredOnResponse = config.onResponse;
 		this.#onResponse = configuredOnResponse
 			? async (response, model, signal) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordResponse(response, model);
+					this.rawSseDebugBuffer.recordResponse(response, model);
 					this.#stats.ingestProviderUsageHeaders(response, model);
 					await this.#maybeRefreshLazyLocalContext(response, model);
 					await configuredOnResponse(response, model, signal);
 				}
 			: (response, model) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordResponse(response, model);
+					this.rawSseDebugBuffer.recordResponse(response, model);
 					this.#stats.ingestProviderUsageHeaders(response, model);
 					// Returns void (no allocation) unless a one-time lazy-model
 					// refresh is actually due, preserving the sync fast path.
 					return this.#maybeRefreshLazyLocalContext(response, model);
 				};
 		const configuredOnSseEvent = config.onSseEvent;
-		this.#onSseEvent = configuredOnSseEvent
-			? (event, model) => {
-					if (this.#obfuscator?.obfuscates()) return;
-					this.rawSseDebugBuffer.recordEvent(event, model);
-					configuredOnSseEvent(event, model);
-				}
-			: (event, model) => {
-					if (!this.#obfuscator?.obfuscates()) this.rawSseDebugBuffer.recordEvent(event, model);
-				};
+		// Frames are captured masked while secrets are obfuscated: the diagnostics
+		// stay usable and only redacted text reaches the buffer or the hook.
+		this.#onSseEvent = (event, model) => {
+			const obfuscator = this.#obfuscator;
+			const shown = obfuscator?.obfuscates() ? obfuscateRawSseEvent(obfuscator, event) : event;
+			this.rawSseDebugBuffer.recordEvent(shown, model);
+			configuredOnSseEvent?.(shown, model);
+		};
 		this.agent.setProviderResponseInterceptor(this.#onResponse);
 		this.agent.setRawSseEventInterceptor(this.#onSseEvent);
 		this.agent.setOnTurnEnd(async (messages, signal, context) => {
