@@ -621,6 +621,10 @@ thinkingBudgets:
 
 For the numeric sampling settings, a negative value (normally `-1`) means "use the provider/model default" — `omp` does not send that parameter.
 
+Use `/sampling temperature 0.7`, `/sampling top_p 0.9`, or `/sampling top_k 40` to override a setting for the current session. Overrides apply to subsequent turns and survive resuming the session. `/sampling` shows the current values; `/sampling top_p default` clears that override and uses the configured value again. Requests omit parameters the model or provider does not support.
+
+For a custom OpenAI-compatible endpoint that supports `top_k`, set `compat.samplingParameters: [temperature, top_p, top_k]` in its model configuration.
+
 | Key                              | Type   | Default   | Notes                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------------------------- | ------ | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `temperature`                    | number | `-1`      | Sampling temperature.                                                                                                                                                                                                                                                                                                                                                                                     |

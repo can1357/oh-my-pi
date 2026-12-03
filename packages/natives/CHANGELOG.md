@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Breaking Changes
 
 - `TouchOwner` now receives file reports directly from `TouchSession`. `reportTouch()` and the JSON touch socket protocol have been removed.

@@ -294,14 +294,20 @@ describe("InteractiveMode goal mode integration", () => {
 		const laterImage = image("Yg==");
 		mode.composer.setText("");
 		mode.startPendingSubmission(
-			{ text: "first [Image #1]", images: [submittedImage], imageLinks: ["file:///first.png"] },
+			{
+				text: "first [Image #1]",
+				richText: ["first ", { type: "image", n: 1 }],
+				images: [submittedImage],
+				imageLinks: ["file:///first.png"],
+			},
 			{ clearEditor: false },
 		);
-		setDraftAttachments([laterImage], ["file:///later.png"]);
-		mode.composer.setCollapsedText("later [Image #1]");
+		mode.composer.setRichText(["later ", { type: "image", n: 1 }], [laterImage], ["file:///later.png"]);
 
 		expect(mode.cancelPendingSubmission()).toBe(true);
-		expect(mode.composer.expandedText()).toBe("first [Image #1]\nlater [Image #2]");
+		expect(mode.composer.expandedText()).toBe(
+			'first <IMG id="1" path="file:///first.png"/>\nlater <IMG id="2" path="file:///later.png"/>',
+		);
 		expectDraftAttachments([submittedImage, laterImage], ["file:///first.png", "file:///later.png"]);
 	});
 
