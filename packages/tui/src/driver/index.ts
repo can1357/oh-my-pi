@@ -428,7 +428,10 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (running) writer.writeRaw(data);
+			if (!running) return;
+			writer.writeRaw(data);
+			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);

@@ -850,7 +850,7 @@ describe("date-cwd reminder on the provider wire", () => {
 				sessionManager,
 				settings: Settings.isolated({
 					"compaction.enabled": false,
-					"secrets.enabled": producer === "secret obfuscation",
+					"secrets.enabled": producer === "secret obfuscation" ? "on" : "off",
 				}),
 				extensions: producer === "a context hook" ? [contextHook] : [],
 			});

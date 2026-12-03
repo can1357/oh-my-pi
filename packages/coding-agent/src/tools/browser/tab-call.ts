@@ -15,13 +15,13 @@ const methodList = (names: string): readonly string[] => names.trim().split(/\s+
 
 /** Tab helpers whose resolved value is returned directly. */
 const TAB_VALUE_METHODS = methodList(`
-	url title goto back forward reload pushState frames dialog handleDialog setDialogs observe ariaSnapshot a11y
+	url title goto back forward reload pushState frames dialog handleDialog setDialogs pageDialogs observe ariaSnapshot a11y
 	webmcpList webmcpInvoke webmcpEvents screenshot diffScreenshot pdf extract click dblclick hover focus check
 	uncheck keyDown keyUp mouseMove mouseDown mouseUp clickAt wheel highlight type fill press scroll drag
-	scrollIntoView select uploadFile waitForUrl text html value attr count box styles isVisible isEnabled
+	scrollIntoView select form uploadFile waitForUrl text html value attr count box styles isVisible isEnabled
 	isChecked waitForText evaluate emulate devices clipboardRead clipboardWrite clipboardCopy clipboardPaste
 	cookies setCookies clearCookies storage setStorage clearStorage saveState loadState addInitScript
-	removeInitScript initScripts waitForDownload downloads console errors clearConsole traceStart traceStop
+	removeInitScript initScripts waitForDownload downloads fetchFile console errors clearConsole traceStart traceStop
 	profileStart profileStop metrics route unroute routes requests request clearRequests harStart harStop
 	allowedDomains vitals reactEnable reactTree reactInspect reactRenders reactSuspense recordStart recordStop
 	recordRestart recording
