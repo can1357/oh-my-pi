@@ -14,6 +14,9 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -29,11 +32,14 @@ interface TanSessionEvent {
 	result?: unknown;
 	aborted?: boolean;
 	message?: AgentMessage;
+	toolCallId?: string;
+	toolName?: string;
+	intent?: string;
 }
 
 interface CloneHandle {
 	readonly messages: AgentMessage[];
-	/** Emits a session event to the controller's listener, if it is still subscribed. */
+	/** Emits a session event to every listener still subscribed. */
 	emit(event: TanSessionEvent): void;
 	/** Appends to the clone agent's history as the real dispatch does. */
 	append(message: AgentMessage): void;
@@ -56,7 +62,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const appendMessage = vi.fn((message: AgentMessage) => {
 		messages.push(message);
 	});
-	let listener: ((event: TanSessionEvent) => void) | undefined;
+	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
 		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
@@ -67,11 +73,13 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		getMountedToolCommandNames: vi.fn(() => overrides.mountedToolNames ?? []),
 		setActiveToolPresentation: vi.fn(async () => {}),
 		subscribe: vi.fn((next: (event: TanSessionEvent) => void) => {
-			listener = next;
+			listeners.add(next);
 			return () => {
-				listener = undefined;
+				listeners.delete(next);
 			};
 		}),
+		isAdvisorActive: vi.fn(() => false),
+		getToolByName: vi.fn(() => undefined),
 		prompt: vi.fn(async (_text?: string, _options?: unknown) => overrides.prompt?.(handle)),
 		waitForIdle: vi.fn(async () => {}),
 		isRunActive: false,
@@ -80,13 +88,19 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		abort: vi.fn(overrides.abort ?? (() => {})),
 		dispose: vi.fn(async () => {}),
 	};
-	const handle: CloneHandle = { messages, emit: event => listener?.(event), append: appendMessage };
+	const handle: CloneHandle = {
+		messages,
+		emit: event => {
+			for (const listener of listeners) listener(event);
+		},
+		append: appendMessage,
+	};
 	return {
 		clone,
 		appendMessage,
 		messages,
 		get subscribed() {
-			return listener !== undefined;
+			return listeners.size > 0;
 		},
 	};
 }
@@ -161,9 +175,11 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionFile: vi.fn(() => path.join(parentArtifactsDir, "clone.jsonl")),
 		appendCustomEntry: vi.fn(),
 	} as unknown as SessionManager;
+	const eventBus = new EventBus();
 	const ctx = {
 		session,
 		sessionManager,
+		eventBus,
 		settings: Settings.isolated({ "task.enableLsp": true }),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
@@ -172,6 +188,7 @@ function createContext(overrides: ContextOptions = {}) {
 	} as unknown as InteractiveModeContext;
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
+		eventBus,
 		tempDir,
 		parentFile,
 		parentArtifactsDir,
@@ -312,6 +329,19 @@ describe("TanCommandController", () => {
 		await Bun.write(path.join(harness.parentArtifactsDir, "SwiftFalcon.jsonl"), "");
 		expect(await new TanCommandController(harness.ctx).start("write the release note")).toBe(true);
 		expect(harness.agentId).toBe("SwiftFalcon-2");
+	});
+
+	it("never names the clone after the local:// root, so a failed start keeps the root's files", async () => {
+		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("local");
+		const harness = createContext();
+		const planPath = path.join(harness.parentArtifactsDir, "local", "PLAN.md");
+		await Bun.write(planPath, "the plan");
+		harness.fork.mockRejectedValue(new Error("fork failed"));
+		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBe(false);
+		expect(harness.ctx.showError).toHaveBeenCalledWith("fork failed");
+		expect(await Bun.file(planPath).exists()).toBe(true);
+		expect(await Bun.file(planPath).text()).toBe("the plan");
+		expect(harness.fork.mock.calls[0]?.[4]?.sessionFile).toBe(path.join(harness.parentArtifactsDir, "local-2.jsonl"));
 	});
 
 	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
@@ -472,6 +502,35 @@ describe("TanCommandController", () => {
 		expect(detachSession).toHaveBeenCalledWith(tan.harness.agentId);
 		expect(tan.clone.dispose).toHaveBeenCalled();
 		expect(unregister).not.toHaveBeenCalled();
+	});
+
+	// Regression: a tan's first run sent no observer frames, so its tray card read "Thinking"
+	// for the whole run, even while the tan only waited on its own background job.
+	it("reports its run to subagent observers, as waiting while it blocks on its own work", async () => {
+		const waitStarted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const tan = await dispatch("rebuild and reshoot", {
+			clone: {
+				prompt: async stub => {
+					stub.emit({ type: "tool_execution_start", toolCallId: "call-1", toolName: "wait", intent: "rebuild" });
+					waitStarted.resolve();
+					await release.promise;
+				},
+			},
+		});
+		const observers = new SessionObserverRegistry();
+		observers.subscribeToEventBus(tan.harness.eventBus, tan.harness.eventBus);
+		const result = tan.run();
+		try {
+			await waitStarted.promise;
+			const running = observers.getSession(tan.harness.agentId!);
+			expect(running?.status).toBe("active");
+			expect(isWaitingOnOwnWork(running?.progress)).toBe(true);
+		} finally {
+			release.resolve();
+		}
+		expect(await result).toBe("done");
+		expect(observers.getSession(tan.harness.agentId!)?.status).toBe("completed");
 	});
 
 	it("copies and persists the full enabled tool set and its mounted tool commands", async () => {

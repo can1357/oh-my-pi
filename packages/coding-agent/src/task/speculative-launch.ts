@@ -27,9 +27,9 @@
 import {
 	canonicalJson,
 	type AgentToolCall,
-	type SpeculativeOperationSink,
+	type SpeculativeLaunchAuthorizer,
 	type SpeculativeToolReference,
-	type ToolSpeculationAssessmentContext,
+	type ToolSpeculationFinalizeContext,
 	type ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core";
 import type { TaskParams } from "./task-details";
@@ -215,7 +215,7 @@ export interface TaskLauncher {
 }
 
 export interface TaskLaunchSessionOptions {
-	sink: SpeculativeOperationSink;
+	authorizer: SpeculativeLaunchAuthorizer;
 	tool: SpeculativeToolReference;
 	launcher: TaskLauncher;
 	/**
@@ -234,8 +234,6 @@ export interface TaskLaunchSessionOptions {
 
 /** One streamed `task` call's speculative launches; see the module docs. */
 export class TaskLaunchSession implements ToolSpeculationStreamSession {
-	/** The task tool routes adoption through its own session map, not the tool context. */
-	readonly contextIndependent = true;
 	readonly #options: TaskLaunchSessionOptions;
 	readonly #scanner = new BatchArgsScanner();
 	/** Canonical spawn params per planned index, set synchronously so reconciliation covers in-flight launches. */
@@ -287,7 +285,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	}
 
 	/** The call finished streaming: abort on error or delta, else launch the remainder. */
-	finalize(context: ToolSpeculationAssessmentContext): void {
+	finalize(context: ToolSpeculationFinalizeContext): void {
 		if (this.#closed) return;
 		const spawns = this.#options.launcher.spawns(context.args);
 		if (!spawns) {
@@ -369,8 +367,8 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		index: number,
 	): Promise<void> {
 		if (this.#closed || this.#halted) return;
-		const { sink, tool, launcher } = this.#options;
-		const authorization = (await sink.authorizeLaunch?.({ tool, toolCall, args })) ?? { allowed: false };
+		const { authorizer, tool, launcher } = this.#options;
+		const authorization = await authorizer.authorizeLaunch({ tool, toolCall, args });
 		// The wait is where a later chunk arrives: `update` may have halted the session since.
 		if (this.#closed || this.#halted) return;
 		if (!authorization.allowed) {

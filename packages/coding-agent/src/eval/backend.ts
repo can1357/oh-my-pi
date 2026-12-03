@@ -4,6 +4,7 @@ import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
 import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
+import type { FileChange } from "../tools/file-changes";
 
 /** Per-cell execute() options. */
 export interface ExecutorBackendExecOptions {
@@ -44,6 +45,8 @@ export interface ExecutorBackendExecOptions {
 	 * `> out://`). Throws to refuse a reply; absent, such calls fail instead of replying unseen.
 	 */
 	onReply?: (text: string) => void;
+	/** Each file the cell changed outside the edit tools: its own file I/O (Python), `sh()` and `write()`. */
+	onFileChange?: (change: FileChange) => void;
 }
 
 /**

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	type AgentToolCall,
 	type AgentTool,
-	type SpeculativeOperationSink,
+	type SpeculativeLaunchAuthorizer,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -17,11 +17,8 @@ import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
-const sink: SpeculativeOperationSink = {
-	maxInFlight: 2,
-	admit: async () => undefined,
+const authorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
-	close: () => {},
 };
 
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
@@ -114,7 +111,7 @@ describe("task speculative launch", () => {
 			},
 		);
 		const tool = await TaskTool.create(toolSession);
-		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
+		const session = await tool.speculation.stream.open({ coordinator: authorizer, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("expected a task launch session");
 		return { tool, toolSession, manager, session: session as TaskLaunchSession };
 	}
@@ -416,7 +413,7 @@ describe("task speculative launch", () => {
 		["before `tasks`", keyBefore, JSON.stringify(keyBefore).length],
 		["after `tasks`", keyAfter, JSON.stringify(keyAfter).lastIndexOf(',"isolated"')],
 	])("starts nothing before finalization when a top-level isolated streams %s", async (_order, call, streamed) => {
-		const authorize = vi.spyOn(sink, "authorizeLaunch");
+		const authorize = vi.spyOn(authorizer, "authorizeLaunch");
 		const { tool, manager, session } = await openSession({ "task.isolation.enabled": true });
 		const raw = JSON.stringify(call);
 		for (let end = 1; end <= streamed; end++) session.update(toolCall, raw.slice(0, end));
@@ -451,7 +448,7 @@ describe("task speculative launch", () => {
 			allocating.resolve();
 			return allocation;
 		});
-		const authorize = vi.spyOn(sink, "authorizeLaunch");
+		const authorize = vi.spyOn(authorizer, "authorizeLaunch");
 		const { tool, session } = await openSession({ "task.isolation.enabled": true });
 		const call = {
 			context: "ctx",
@@ -481,7 +478,7 @@ describe("task speculative launch", () => {
 
 	// With isolation off, the root key is still what stops the launcher: no item can wait for it.
 	it("launches nothing for a batch call with a top-level isolated, which dispatch refuses", async () => {
-		const authorize = vi.spyOn(sink, "authorizeLaunch");
+		const authorize = vi.spyOn(authorizer, "authorizeLaunch");
 		const { tool, session } = await openSession();
 		const call = { context: "ctx", isolated: true, tasks: args.tasks };
 		const raw = JSON.stringify(call);
@@ -526,7 +523,7 @@ describe("task speculative launch", () => {
 	// The halt reads the top level only. `isolated` inside an item is the shape the refusal asks for,
 	// so it must keep its early start: a halt on the text anywhere would cost every corrected retry.
 	it("still starts an item that carries its own isolated while isolation is enabled", async () => {
-		const authorize = vi.spyOn(sink, "authorizeLaunch");
+		const authorize = vi.spyOn(authorizer, "authorizeLaunch");
 		const { session } = await openSession({ "task.isolation.enabled": true });
 		const call = {
 			context: "ctx",
@@ -580,7 +577,7 @@ describe("task speculative launch", () => {
 	it("does not start a launch whose authorization returns after the call halted", async () => {
 		const asked = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		vi.spyOn(sink, "authorizeLaunch").mockImplementation(async () => {
+		vi.spyOn(authorizer, "authorizeLaunch").mockImplementation(async () => {
 			asked.resolve();
 			await release.promise;
 			return { allowed: true };
@@ -615,7 +612,7 @@ describe("speculative launch authorization", () => {
 			};
 			return createSpeculativeToolExecutionConfig(settings, session, {
 				hasHandlers: event => handlers && event === "tool_call",
-			}).host?.authorizeLaunch?.(launch);
+			}).host?.authorizeLaunch(launch);
 		};
 
 		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });

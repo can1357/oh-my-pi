@@ -73,7 +73,7 @@ describe("session selector complete listing", () => {
 		}
 	});
 
-	it("updates the project heading when the complete listing reveals the folder", async () => {
+	it("updates a row's folder when the complete listing reveals it", async () => {
 		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
 		const cwd = "/work/far-project";
 		const scanned = sessionEntry("far", "Far", "2024-01-03T00:00:00Z", { path: "/sessions/far.jsonl", cwd });

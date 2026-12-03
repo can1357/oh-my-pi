@@ -118,7 +118,9 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 	};
 
 	const describe = (draft: Draft) => ({ id: draft.id, head: draft.head, scope: [...draft.scope] });
-	const invoke = async (params: CommitParams, { signal, toolCallId }: EvalPreludeContext) => {
+	const invoke = async (params: CommitParams, { signal, toolCallId, syncFileChanges }: EvalPreludeContext) => {
+		// What the calling cell wrote so far is the agent's work too: journal it before the draft reads the journal.
+		if (params.action === "draft" || params.action === "commit") await syncFileChanges?.();
 		if (params.action === "draft") {
 			const cwd = params.repo === undefined ? session.cwd : resolveToCwd(params.repo, session.cwd);
 			const draft = await draftFor(context(signal, cwd), params.agents);
@@ -144,7 +146,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 				return { text: `${message}\n${draft.summary()}`, details: undefined };
 			}
 			case "commit": {
-				const { agent, artifactsDir } = context(signal);
 				const outcome = await commitSelection(
 					draft,
 					{
@@ -155,8 +156,6 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						noVerify: params.noVerify,
 					},
 					{
-						journal: artifactsDir ? ChangeJournal.at(artifactsDir) : null,
-						agent: { agent, parent: AgentRegistry.global().get(agent)?.parentId },
 						hookSession: {
 							...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 							PI_TOOL_CALL_ID: toolCallId,

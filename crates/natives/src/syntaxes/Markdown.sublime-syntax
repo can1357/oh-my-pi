@@ -1,46 +1,6 @@
-# Vendored from https://github.com/sublimehq/Packages/blob/fa6b8629c95041bf262d4c1dab95c456a0530122/Markdown/Markdown.sublime-syntax
-# (sha256 fe045101a3be4d2ce2773095a323da4296950826e6fa4129ca34f4c7e5c58967 before the patch below).
-# That is the sublimehq/Packages commit syntect v5.3.0 pins, so unpatched this file is the Markdown
-# grammar in syntect's default set. builder.rs adds it after those defaults, which shadows the
-# built-in for name, extension and token lookups ("Markdown", ".md", "markdown"). The built-in stays
-# in the set: another grammar that embeds Markdown by scope may still be linked to the old copy.
-# Source: sublimehq/Packages. Markdown/ has no "-license" file, so the repository licence applies:
-#     Permission to copy, use, modify, sell and distribute this
-#     software is granted. This software is provided "as is" without
-#     express or implied warranty, and with no claim as to its
-#     suitability for any purpose.
-#
-# Local patch. A `+` loop nested inside another `+` loop over the same text backtracks exponentially
-# when the match fails, and `main`'s block-start lookahead runs at every line start, so a line of about ten
-# inline spans or more spent Oniguruma's whole retry budget and then failed. One entry per change:
-# - balance_square_brackets, balance_square_brackets_and_emphasis and balance_square_brackets_pipes_and_emphasis:
-#   `{{escape}}+` -> `(?:{{escape}})++`. The old `+` repeated only the escaped-character class, inside the
-#   outer `+`; now each escape is one backslash and one character, as in CommonMark, repeated possessively.
-# - balance_square_brackets_pipes_and_emphasis: the outer `(?:...)+` -> `(?:...)`, one unit, because
-#   balanced_table_cell's own `+` repeats it.
-# - balanced_emphasis: `{{balance_square_brackets_and_emphasis}}+` -> `{{balance_square_brackets_and_emphasis}}`
-#   in all four alternatives, because that variable already ends in `+`.
-# - `main`'s block-start lookahead and the `table` context: `(?=[^|]*\|)` before `{{table_first_row}}`,
-#   the fast reject for lines without a pipe from https://github.com/sublimehq/Packages/pull/4603.
-#
-# Re-sync when the workspace bumps syntect (the `syntect` entry in the root Cargo.toml):
-#   1. Fetch Markdown/Markdown.sublime-syntax from sublimehq/Packages at the commit the new syntect pins
-#      (its testdata/Packages submodule) and re-apply every patch entry above.
-#   2. bun run test:rs (includes omp-natives highlight::tests; a change under crates/ makes it run)
-#   3. Time the three line shapes this patch was written for, each as a one-line document passed to
-#      highlight_code_impl(&text, Some("markdown"), &colors), against the same shape with its repeat
-#      count dropped to 2. A grammar that still backtracks costs orders of magnitude more on the long
-#      form; a linear one stays within a small factor of the short one. Pre-patch measurements here put
-#      one exhausted retry budget at 55-75 ms, and a single line can exhaust several:
-#        - pipe-free row of inline code spans:     ["`a`"; 40].join(" ")
-#        - unclosed emphasis opener plus spans:    format!("*{}", ["`a`"; 40].join(" "))
-#        - opening bracket plus escaped asterisks: format!("[{}", "\\*".repeat(40))
-#
-# Delete this file (drop its include_str! from EXTRA_SYNTAXES) once syntect's own Markdown grammar
-# passes both checks: step 2's tests still green with the vendored copy gone, and step 3's three lines
-# within a small factor of their short forms. Live sublimehq/Packages still nests the table-cell loop at
-# 4a63bfb8, so until an upstream release lands that rewrite, expect both checks to fail without this file.
 %YAML 1.2
+# Vendored from sublimehq/Packages@759d6eed Markdown/ with bat v0.26.1's Markdown patch (bat's own grammar); replaces it. License: "Permission to copy, use, modify, sell and distribute this software is granted." (Packages LICENSE).
+# Changed: the inline-span variables behind emphasis and table detection repeated an element that itself repeats (`(?:x+)+`), so Oniguruma tried every way to split a line's spans before failing: a paragraph or table row with a dozen code spans backtracked to its retry limit (40 to 70 ms a line). Each now repeats once; they match the same text.
 ---
 # http://www.sublimetext.com/docs/3/syntax.html
 name: Markdown
@@ -50,7 +10,11 @@ file_extensions:
   - markdown
   - markdn
 scope: text.html.markdown
-comment: this definition aims to (eventually) meet CommonMark specifications http://spec.commonmark.org/ with GitHub Formatted Markdown extensions https://github.github.com/gfm/
+comment: |-
+  this definition aims to meet CommonMark specifications http://spec.commonmark.org/
+  with GitHub Formatted Markdown extensions              https://github.github.com/gfm/
+  and has a few extras like Markdown Extra's footnotes   https://michelf.ca/projects/php-markdown/extra/#footnotes
+  the scope suffix should indicate which flavor of Markdown the feature came from, to help make this syntax definition easier to maintain
 variables:
     thematic_break: |-
         (?x:
@@ -66,15 +30,7 @@ variables:
     atx_heading: (?:[#]{1,6}\s*)             # between 1 and 6 hashes, followed by any amount of whitespace
     indented_code_block: (?:[ ]{4}|\t)       # 4 spaces or a tab
     list_item: (?:[ ]{,3}(?=\d+\.|[*+-])\d*([*+.-])\s) # between 0 and 3 spaces, followed by either: at least one integer and a full stop, or (a star, plus or dash), followed by whitespace
-    link_title: |-
-        (?x:[ \t]*                # Optional whitespace
-          (?:
-              ((\().+?(\)))       # Match title in parens…
-            | ((")[^"]+("))       # or in double quotes…
-            | ((')[^']+('))       # or in single quotes.
-          )?                      # Title is optional
-        )
-    escape: '\\[-`*_#+.!(){}\[\]\\>|]'
+    escape: '\\[-`*_#+.!(){}\[\]\\>|~]'
     backticks: |-
         (?x:
             (`{4})(?![\s`])(?:[^`]+(?=`)|(?!`{4})`+(?!`))+(`{4})(?!`)  # 4 backticks, followed by at least one non whitespace, non backtick character, followed by (less than 4 backticks, or at least one non backtick character) at least once, followed by exactly 4 backticks
@@ -85,7 +41,7 @@ variables:
     balance_square_brackets: |-
         (?x:
           (?:
-            (?:{{escape}})++            # escape characters
+            {{escape}}                  # an escape character (the group repeats)
           | [^\[\]`\\]+(?=[\[\]`\\]|$)  # anything that isn't a square bracket or a backtick or the start of an escape character
           | {{backticks}}               # inline code
           | \[(?:                       # nested square brackets (one level deep)
@@ -94,21 +50,12 @@ variables:
               )*\]                      #  closing square bracket
           )+                            # at least one character
         )
-    url_and_title: |-
-        (?x:
-          ([ ])?                        # Space not allowed, but we check for it anyway to mark it as invalid
-          (\()                          # Opening paren for url
-              (<?)(\S+?)(>?)            # The url
-              {{link_title}}            # Optional title
-              \s*                       # Optional whitespace
-          (\))
-        )
     html_entity: '&([a-zA-Z0-9]+|#\d+|#x\h+);'
     skip_html_tags: (?:<[^>]+>)
     balance_square_brackets_and_emphasis: |-
         (?x:
           (?:
-            (?:{{escape}})++                # escape characters
+            {{escape}}                      # an escape character (the group repeats)
           | [^\[\]`\\_*]+(?=[\[\]`\\_*]|$)  # anything that isn't a square bracket, a backtick, the start of an escape character, or an emphasis character
           | {{backticks}}                   # inline code
           | \[(?:                           # nested square brackets (one level deep)
@@ -120,14 +67,14 @@ variables:
     balance_square_brackets_pipes_and_emphasis: |-
         (?x:
           (?:
-            (?:{{escape}})++                # escape characters
+            {{escape}}                      # an escape character (the group repeats)
           | [^\[\]`\\_*|]+(?=[\[\]`\\_*|]|$)  # anything that isn't a square bracket, a backtick, the start of an escape character, or an emphasis character
           | {{backticks}}                   # inline code
           | \[(?:                           # nested square brackets (one level deep)
                 [^\[\]`]+(?=[\[\]`])        #  anything that isn't a square bracket or a backtick
                 {{backticks}}?              #  balanced backticks
               )*\]                          #  closing square bracket
-          )                                 # one unit: balanced_table_cell's + repeats it (a nested + backtracks exponentially)
+          )                                 # one element: balanced_table_cell repeats it
         )
     balanced_emphasis: |-
       (?x:
@@ -150,15 +97,35 @@ variables:
         )
     fenced_code_block_start: |-
         (?x:
-          [ ]{0,3}     # up to 3 spaces
+          ([ \t]*)
           (
-            `{3,}      #   3 or more backticks
+            (`){3,}    #   3 or more backticks
             (?![^`]*`) #   not followed by any more backticks on the same line
           |            # or
-            ~{3,}      #   3 or more tildas
+            (~){3,}    #   3 or more tildas
             (?![^~]*~) #   not followed by any more tildas on the same line
           )
+          \s*          # allow for whitespace between code block start and info string
         )
+    fenced_code_block_trailing_infostring_characters: |-
+        (?x:
+          (
+            \s*        # any whitespace, or ..
+          |
+            \s[^`]*    # any characters (except backticks), separated by whitespace ...
+          )
+          $\n?         # ... until EOL
+        )
+    code_fence_escape: |-
+      (?x:
+        ^             # the beginning of the line
+        [ \t]*
+        (
+          \2          # the backtick/tilde combination that opened the code fence
+          (?:\3|\4)*  # plus optional additional closing characters
+        )
+        \s*$          # any amount of whitespace until EOL
+      )
     html_tag_open_commonmark: |-
       (?xi:
         <
@@ -201,6 +168,18 @@ variables:
         (?i:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|section|source|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)
         (?:\s|$|/?>)
       )
+    ascii_space: '\t\n\f '
+    tag_attribute_name_start: (?=[^{{ascii_space}}=/>}])
+    tag_attribute_name_break: (?=[{{ascii_space}}=/>}])
+    tag_unquoted_attribute_start: (?=[^{{ascii_space}}=/>}])
+    tag_unquoted_attribute_break: (?=[{{ascii_space}}}]|/?>)
+    # code_fence_escape: |-
+    #   (?x:
+    #     ^         # the beginning of the line
+    #     [ ]{0,3}  # up to 3 spaces
+    #     (\1)      # the backtick/tilde combination that opened the code fence
+    #     \s*$      # any amount of whitespace until EOL
+    #   )
 contexts:
   main:
     - match: |-
@@ -209,7 +188,7 @@ contexts:
         |    {{indented_code_block}}(?!$)
         |    {{atx_heading}}
         |    {{thematic_break}}
-        |    (?=[^|]*\|){{table_first_row}}
+        |    {{table_first_row}}
         )
       comment: |
         We could also use an empty end match and set
@@ -217,6 +196,7 @@ contexts:
                         pattern will only match stuff matched by the sub-patterns.
       push:
         - meta_scope: meta.block-level.markdown
+        - include: ligatures
         - include: block-quote
         - include: indented-code-block
         - include: atx-heading
@@ -264,7 +244,23 @@ contexts:
     - match: |-
         (?x:
             \s*                        # Leading whitespace
-            (\[)(.+?)(\])(:)           # Reference name
+            (\[)(\^[^]]*)(\])(:)       # Reference name
+            [ \t]*                     # Optional whitespace
+        )
+      captures:
+        1: punctuation.definition.constant.begin.markdown
+        2: entity.name.reference.link.markdown
+        3: punctuation.definition.constant.end.markdown
+        4: punctuation.separator.key-value.markdown
+      push:
+        - meta_scope: meta.link.reference.def.footnote.markdown-extra
+        - match: ^(?![ ]{4}|$)
+          pop: true
+        - include: inline-bold-italic
+    - match: |-
+        (?x:
+            \s*                        # Leading whitespace
+            (\[)([^]]*)(\])(:)         # Reference name
             [ \t]*                     # Optional whitespace
             (?:
               (<)([^>]+)(>)            # The url
@@ -280,9 +276,7 @@ contexts:
         6: markup.underline.link.markdown
         7: punctuation.definition.link.end.markdown
         8: markup.underline.link.markdown
-      push:
-        - meta_scope: meta.link.reference.def.markdown
-        - include: link-title
+      push: [link-ref-def, after-link-title, link-title]
     - match: '^(?=\S)(?![=-]{3,}\s*$)'
       push:
         - meta_scope: meta.paragraph.markdown
@@ -318,12 +312,19 @@ contexts:
           captures:
             1: punctuation.definition.heading.setext.markdown
           pop: true
+  link-ref-def:
+    - meta_scope: meta.link.reference.def.markdown
+    - match: ''
+      pop: true
   ampersand:
     - match: (?!{{html_entity}})&
       comment: |
         Markdown will convert this for us. We match it so that the
                         HTML grammar will not mark it up as invalid.
       scope: meta.other.valid-ampersand.markdown
+  ligatures:
+    - match: '<=>'          # <=>
+    - match: '<[-=<]'       # <- <= <<
   block-quote:
     - match: '[ ]{,3}(>)[ ]?'
       comment: |
@@ -393,6 +394,7 @@ contexts:
     - match: '{{indented_code_block}}.*$\n?'
       scope: markup.raw.block.markdown
   bold:
+    - include: ligatures
     - match: '(\*\*)(\*)(?=\S)(?!\*)'
       captures:
         1: punctuation.definition.bold.begin.markdown
@@ -528,7 +530,7 @@ contexts:
         - include: italic
         - include: bold-italic-trailing
   bracket:
-    - match: '<(?![a-z/?\$!])'
+    - match: '<(?![A-Za-z/?!$])'
       comment: |
         Markdown will convert this for us. We match it so that the
                         HTML grammar will not mark it up as invalid.
@@ -570,16 +572,16 @@ contexts:
   image-inline:
     - match: |-
         (?x:
-            (\!\[)                            # Images start with ![
-            (?=   {{balance_square_brackets}} # balanced square brackets, backticks, taking into account escapes etc.
-                  \]                          # Closing square bracket
-                  [ ]?                        # Space not allowed, but we check for it anyway to mark it as invalid
-                  \(                          # Open paren
+            (\!\[)                             # Images start with ![
+            (?=   {{balance_square_brackets}}? # balanced square brackets, backticks, taking into account escapes etc.
+                  \]                           # Closing square bracket
+                  [ ]?                         # Space not allowed, but we check for it anyway to mark it as invalid
+                  \(                           # Open paren
             )
          )
       captures:
         1: meta.image.inline.markdown punctuation.definition.image.begin.markdown
-      push: [image-inline-after-text, image-link-text]
+      push: [image-inline-attr, image-inline-after-text, image-link-text]
   image-link-text:
     - meta_content_scope: meta.image.inline.description.markdown
     - include: link-text
@@ -587,40 +589,60 @@ contexts:
       scope: meta.image.inline.markdown punctuation.definition.image.end.markdown
       pop: true
   image-inline-after-text:
-    - match: '{{url_and_title}}'
+    - match: '([ ]*)(\()' # spaces not allowed before the open paren, but we check for it anyway to mark it as invalid
       captures:
         1: invalid.illegal.whitespace.markdown
         2: punctuation.definition.metadata.begin.markdown
-        3: punctuation.definition.link.begin.markdown
-        4: markup.underline.link.image.markdown
-        5: punctuation.definition.link.end.markdown
-        6: string.other.link.description.title.markdown
-        7: punctuation.definition.string.begin.markdown
-        8: punctuation.definition.string.end.markdown
-        9: string.other.link.description.title.markdown
-        10: punctuation.definition.string.begin.markdown
-        11: punctuation.definition.string.end.markdown
-        12: string.other.link.description.title.markdown
-        13: punctuation.definition.string.begin.markdown
-        14: punctuation.definition.string.end.markdown
-        15: punctuation.definition.metadata.end.markdown
-      scope: meta.image.inline.markdown
-      pop: true
+      set:
+        - meta_scope: meta.image.inline.markdown
+        - match: \)
+          scope: punctuation.definition.metadata.end.markdown
+          pop: true
+        - match: <(?=[^>)]*>)
+          scope: punctuation.definition.link.begin.markdown
+          push:
+            - meta_content_scope: markup.underline.link.image.markdown
+            - match: \>
+              scope: punctuation.definition.link.end.markdown
+              set: link-title
+            - match: \s+
+              scope: invalid.illegal.unexpected-whitespace.markdown
+        - match: (?=\S)
+          set:
+            - meta_scope: meta.image.inline.markdown
+            - match: '[^\s)]+'
+              scope: markup.underline.link.image.markdown
+            - match: \)
+              scope: punctuation.definition.metadata.end.markdown
+              pop: true
+            - match: (?!\n)\s+(?!\s*(?:[)('"]|$))
+              scope: invalid.illegal.unexpected-whitespace.markdown
+            - match: (?=\s*(?!\)))
+              push: link-title
+  image-inline-attr:
+    - match: '([ ]*)(\{)(?=[^}]*\})'
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.attributes.begin.markdown
+      set:
+        - meta_scope: meta.image.inline.markdown
+        - include: tag-attributes
+    - include: immediately-pop
   image-ref:
     - match: |-
         (?x:
-          (\!\[)                            # Images start with ![
-          (?=   {{balance_square_brackets}} # balanced square brackets, backticks, taking into account escapes etc.
-                \]                          # Closing square bracket
-                [ ]?                        # Space
-                \[                          # [
-                [^\]]+                      # anything other than ]
-                \]                          # ]
+          (\!\[)                             # Images start with ![
+          (?=   {{balance_square_brackets}}? # balanced square brackets, backticks, taking into account escapes etc.
+                \]                           # Closing square bracket
+                [ ]?                         # Space
+                \[                           # [
+                [^\]]+                       # anything other than ]
+                \]                           # ]
           )
         )
       captures:
         1: meta.image.reference.markdown punctuation.definition.image.begin.markdown
-      push: [image-ref-after-text, image-ref-text]
+      push: [image-ref-attr, image-ref-after-text, image-ref-text]
   image-ref-text:
     - meta_content_scope: meta.image.reference.description.markdown
     - include: link-text
@@ -635,9 +657,19 @@ contexts:
         3: punctuation.definition.constant.end.markdown
       scope: meta.image.reference.markdown
       pop: true
+  image-ref-attr:
+    - match: '([ ]*)(\{)(?=[^}]*\})'
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.attributes.begin.markdown
+      set:
+        - meta_scope: meta.image.reference.markdown
+        - include: tag-attributes
+    - include: immediately-pop
   inline:
     - include: escape
     - include: ampersand
+    - include: ligatures
     - include: bracket
     - include: raw
     - include: image-inline
@@ -647,10 +679,12 @@ contexts:
     - include: image-ref
     - include: link-ref-literal
     - include: link-ref
+    - include: link-ref-footnote
   inline-bold-italic:
     - include: inline
     - include: bold
     - include: italic
+    - include: strikethrough
   inline-bold-italic-linebreak:
     - include: inline-bold-italic
     - include: hard-line-break
@@ -687,6 +721,18 @@ contexts:
         - include: bold
         - include: bold-italic-trailing
     - match: '[*_]+'
+  strikethrough:
+    - match: '(~+)(?=\S)(?!~)'
+      scope: punctuation.definition.strikethrough.begin.markdown
+      push:
+        - meta_scope: markup.strikethrough.markdown-gfm
+        - match: ~+
+          scope: punctuation.definition.strikethrough.end.markdown
+          pop: true
+        - include: inline
+        - include: bold
+        - include: italic
+        - include: bold-italic-trailing
   bold-italic-trailing:
     - include: scope:text.html.basic
     - match: ^\s*$\n?
@@ -719,7 +765,7 @@ contexts:
         2: markup.underline.link.markdown
         3: punctuation.definition.link.end.markdown
     - match: (((https|http|ftp)://)|www\.)[\w-]+(\.[\w-]+)+
-      scope: markup.underline.link.markdown
+      scope: markup.underline.link.markdown-gfm
       push: # After a valid domain, zero or more non-space non-< characters may follow
         - match: (?=[?!.,:*_~]*[\s<]) # Trailing punctuation (specifically, ?, !, ., ,, :, *, _, and ~) will not be considered part of the autolink, though they may be included in the interior of the link
           pop: true
@@ -727,7 +773,7 @@ contexts:
           pop: true
         - match: \( # When an autolink ends in ), we scan the entire autolink for the total number of parentheses. If there is a greater number of closing parentheses than opening ones, we don’t consider the last character part of the autolink, in order to facilitate including an autolink inside a parenthesis
           push:
-            - meta_scope: markup.underline.link.markdown
+            - meta_scope: markup.underline.link.markdown-gfm
             - match: (?=[?!.,:*_~]*[\s<])
               pop: true
             - match: \)
@@ -735,61 +781,80 @@ contexts:
         - match: (?=\)[?!.,:*_~]*[\s<])
           pop: true
         - match: '[^?!.,:*_~\s<&()]+|\S'
-          scope: markup.underline.link.markdown
+          scope: markup.underline.link.markdown-gfm
   link-inline:
     - match: |-
         (?x:
             (\[)
             (?=
-                {{balance_square_brackets}}
+                {{balance_square_brackets}}?
                 \]
-                {{url_and_title}}
+                [ ]?\(
             )
         )
       captures:
         1: meta.link.inline.markdown punctuation.definition.link.begin.markdown
-      push: [link-inline-after-text, link-inline-link-text]
+      push: [link-inline-attr, link-inline-after-text, link-inline-link-text]
+  link-inline-after-text:
+    - match: '([ ]*)(\()' # spaces not allowed before the open paren, but we check for it anyway to mark it as invalid
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.metadata.begin.markdown
+      set:
+        - meta_scope: meta.link.inline.markdown
+        - match: \)
+          scope: punctuation.definition.metadata.end.markdown
+          pop: true
+        - match: <(?=[^>)]*>)
+          scope: punctuation.definition.link.begin.markdown
+          push:
+            - match: \>
+              scope: punctuation.definition.link.end.markdown
+              set: link-title
+            - match: \s+
+              scope: invalid.illegal.unexpected-whitespace.markdown
+        - match: (?=\S)
+          set:
+            - meta_scope: meta.link.inline.markdown
+            - match: '[^\s)]+'
+              scope: markup.underline.link.markdown
+            - match: \)
+              scope: punctuation.definition.metadata.end.markdown
+              pop: true
+            - match: (?!\n)\s+(?!\s*(?:[)('"]|$))
+              scope: invalid.illegal.unexpected-whitespace.markdown
+            - match: (?=\s*(?!\)))
+              push: link-title
+  link-inline-attr:
+    - match: '([ ]*)(\{)(?=[^}]*\})'
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.attributes.begin.markdown
+      set:
+        - meta_scope: meta.link.inline.markdown
+        - include: tag-attributes
+    - include: immediately-pop
   link-inline-link-text:
     - meta_content_scope: meta.link.inline.description.markdown
     - include: link-text-allow-image
     - match: \]
       scope: meta.link.inline.markdown punctuation.definition.link.end.markdown
       pop: true
-  link-inline-after-text:
-    - match: '{{url_and_title}}'
-      captures:
-        1: invalid.illegal.whitespace.markdown
-        2: punctuation.definition.metadata.begin.markdown
-        3: punctuation.definition.link.begin.markdown
-        4: markup.underline.link.markdown
-        5: punctuation.definition.link.end.markdown
-        6: string.other.link.description.title.markdown
-        7: punctuation.definition.string.begin.markdown
-        8: punctuation.definition.string.end.markdown
-        9: string.other.link.description.title.markdown
-        10: punctuation.definition.string.begin.markdown
-        11: punctuation.definition.string.end.markdown
-        12: string.other.link.description.title.markdown
-        13: punctuation.definition.string.begin.markdown
-        14: punctuation.definition.string.end.markdown
-        15: punctuation.definition.metadata.end.markdown
-      scope: meta.link.inline.markdown
-      pop: true
   link-ref:
     - match: |-
         (?x:
           (\[)
-          (?=   {{balance_square_brackets}} # balanced square brackets, backticks, taking into account escapes etc.
-                \]                          # Closing square bracket
-                [ ]?                        # Space
-                \[                          # [
-                [^\]]+                      # anything other than ]
-                \]                          # ]
+          (?=   {{balance_square_brackets}}? # balanced square brackets, backticks, taking into account escapes etc.
+                \]                           # Closing square bracket
+                [ ]?                         # Space
+                \[                           # [
+                [^\]]+                       # anything other than ]
+                \]                           # ]
           )
         )
       captures:
         1: meta.link.reference.markdown punctuation.definition.link.begin.markdown
-      push: [link-ref-after-text, link-ref-link-text]
+      push: [link-ref-attr, link-ref-after-text, link-ref-link-text]
   link-ref-link-text:
     - meta_content_scope: meta.link.reference.description.markdown
     - include: link-text-allow-image
@@ -804,21 +869,30 @@ contexts:
         3: punctuation.definition.constant.end.markdown
       scope: meta.link.reference.markdown
       pop: true
+  link-ref-attr:
+    - match: '([ ]*)(\{)(?=[^}]*\})'
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.attributes.begin.markdown
+      set:
+        - meta_scope: meta.link.reference.markdown
+        - include: tag-attributes
+    - include: immediately-pop
   link-ref-literal:
     - match: |-
         (?x:
           (\[)
           (?=
-              {{balance_square_brackets}} # balanced square brackets, backticks, taking into account escapes etc.
-              \]                          # Closing square bracket
-              [ ]?                        # Space
-              \[                          # [
-              \]                          # ]
+              {{balance_square_brackets}}? # balanced square brackets, backticks, taking into account escapes etc.
+              \]                           # Closing square bracket
+              [ ]?                         # Space
+              \[                           # [
+              \]                           # ]
           )
         )
       captures:
         1: meta.link.reference.literal.markdown punctuation.definition.link.begin.markdown
-      push: [link-ref-literal-after-text, link-ref-literal-link-text]
+      push: [link-ref-literal-attr, link-ref-literal-after-text, link-ref-literal-link-text]
   link-ref-literal-link-text:
     - meta_content_scope: meta.link.reference.literal.description.markdown
     - include: link-text-allow-image
@@ -832,8 +906,29 @@ contexts:
         1: punctuation.definition.constant.begin.markdown
         2: punctuation.definition.constant.end.markdown
       pop: true
+  link-ref-literal-attr:
+    - match: '([ ]*)(\{)(?=[^}]*\})'
+      captures:
+        1: invalid.illegal.whitespace.markdown
+        2: punctuation.definition.attributes.begin.markdown
+      set:
+        - meta_scope: meta.link.reference.literal.markdown
+        - include: tag-attributes
+    - include: immediately-pop
+  link-ref-footnote:
+    - match: |-
+        (?x:
+          (\[\^)
+          ([^]]+)
+          (\])
+        )
+      captures:
+        0: meta.link.reference.footnote.markdown-extra
+        1: punctuation.definition.link.begin.markdown
+        2: meta.link.reference.literal.footnote-id.markdown
+        3: punctuation.definition.link.end.markdown
   list-paragraph:
-    - match: '^(?=\s+(?![>+*\s-]))(?={{indented_code_block}})'
+    - match: '^(?=(?:[ ]{4}|\t){2,}(?![>+*\s-]))(?={{indented_code_block}})'
       push:
         - include: indented-code-block
         - match: $
@@ -843,7 +938,7 @@ contexts:
         - include: block-quote
         - match: $
           pop: true
-    - match: '^(?=\s+{{fenced_code_block_start}})'
+    - match: '^(?={{fenced_code_block_start}})'
       push:
         - include: fenced-code-block
         - match: ''
@@ -877,7 +972,7 @@ contexts:
       pop: true
   list-content:
     - meta_content_scope: meta.paragraph.list.markdown
-    - match: ^\s*(?={{fenced_code_block_start}})
+    - match: ^(?={{fenced_code_block_start}})
       push:
         - match: $
           pop: true
@@ -897,15 +992,348 @@ contexts:
     - match: |-
          (?x)
           {{fenced_code_block_start}}
-          ([\w-]*)     # any number of word characters or dashes
-          .*$          # all characters until eol
+          ((?i:xml))
+          {{fenced_code_block_trailing_infostring_characters}}
       captures:
-        1: punctuation.definition.raw.code-fence.begin.markdown
-        2: constant.other.language-name.markdown
+        0: meta.code-fence.definition.begin.xml.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:text.xml
+      embed_scope: markup.raw.code-fence.xml.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.xml.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:sql))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.sql.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.sql
+      embed_scope: markup.raw.code-fence.sql.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.sql.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:python|py))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.python.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.python
+      embed_scope: markup.raw.code-fence.python.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.python.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:puppet))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.puppet.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.puppet
+      embed_scope: markup.raw.code-fence.puppet.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.puppet.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:typescript|ts))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.typescript.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.ts
+      embed_scope: markup.raw.code-fence.typescript.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.typescript.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:graphviz))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.graphviz.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.dot
+      embed_scope: markup.raw.code-fence.graphviz.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.graphviz.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:javascript|js))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.javascript.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.js
+      embed_scope: markup.raw.code-fence.javascript.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.javascript.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:json))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.json.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.json
+      embed_scope: markup.raw.code-fence.json.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.json.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:java))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.java.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.java
+      embed_scope: markup.raw.code-fence.java.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.java.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:csharp|c\#|cs))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.csharp.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.cs
+      embed_scope: markup.raw.code-fence.csharp.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.csharp.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:rust|rs))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.rust.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.rust
+      embed_scope: markup.raw.code-fence.rust.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.rust.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:shell-script|sh|bash|zsh))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.shell-script.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.shell.bash
+      embed_scope: markup.raw.code-fence.shell-script.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.shell-script.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:php|inc))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.php.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.php
+      embed_scope: markup.raw.code-fence.php.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.php.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:html\+php))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.html-php.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:embedding.php
+      embed_scope: markup.raw.code-fence.html-php.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.html-php.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:rscript|r|splus))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.r.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.r
+      embed_scope: markup.raw.code-fence.r.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.r.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:golang))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.go.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.go
+      embed_scope: markup.raw.code-fence.go.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.go.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:ruby|rb|rbx))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.ruby.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.ruby
+      embed_scope: markup.raw.code-fence.ruby.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.ruby.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:objc|obj-c|objectivec|objective-c))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.objc.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.objc
+      embed_scope: markup.raw.code-fence.objc.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.objc.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:objc\+\+|obj-c\+\+|objectivec\+\+|objective-c\+\+))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.objc++.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.objc++
+      embed_scope: markup.raw.code-fence.objc++.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.objc++.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:c))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.c.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.c
+      embed_scope: markup.raw.code-fence.c.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.c.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:c\+\+|cpp))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.c++.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.c++
+      embed_scope: markup.raw.code-fence.c++.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.c++.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ((?i:regexp|regex))
+          {{fenced_code_block_trailing_infostring_characters}}
+      captures:
+        0: meta.code-fence.definition.begin.regexp.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
+      embed: scope:source.regexp
+      embed_scope: markup.raw.code-fence.regexp.markdown-gfm
+      escape: '{{code_fence_escape}}'
+      escape_captures:
+        0: meta.code-fence.definition.end.regexp.markdown-gfm
+        1: punctuation.definition.raw.code-fence.end.markdown
+    - match: |-
+         (?x)
+          {{fenced_code_block_start}}
+          ([\w-]*)     # any number of word characters or dashes
+          .*$\n?       # all characters until EOL
+      captures:
+        0: meta.code-fence.definition.begin.text.markdown-gfm
+        2: punctuation.definition.raw.code-fence.begin.markdown
+        5: constant.other.language-name.markdown
       push:
-        - meta_scope: markup.raw.code-fence.markdown
-        - match: '[ ]{,3}\1\s*$'
-          scope: punctuation.definition.raw.code-fence.end.markdown
+        - meta_content_scope: markup.raw.code-fence.markdown-gfm
+        - match: '{{code_fence_escape}}'
+          captures:
+            0: meta.code-fence.definition.end.text.markdown-gfm
+            1: punctuation.definition.raw.code-fence.end.markdown
           pop: true
   code-span:
     - match: (`+)(?!`)
@@ -991,47 +1419,105 @@ contexts:
     - match: \s*(')
       captures:
         1: punctuation.definition.string.begin.markdown
-      push:
+      set:
         - meta_scope: string.other.link.description.title.markdown
         - match: \'
           scope: punctuation.definition.string.end.markdown
-          set: after-link-title
+          pop: true
         - match: ^\s*$\n?
           scope: invalid.illegal.non-terminated.link-title.markdown
           pop: true
     - match: \s*(")
       captures:
         1: punctuation.definition.string.begin.markdown
-      push:
+      set:
         - meta_scope: string.other.link.description.title.markdown
         - match: \"
           scope: punctuation.definition.string.end.markdown
-          set: after-link-title
+          pop: true
         - match: ^\s*$\n?
           scope: invalid.illegal.non-terminated.link-title.markdown
           pop: true
     - match: \s*(\()
       captures:
         1: punctuation.definition.string.begin.markdown
-      push:
+      set:
         - meta_scope: string.other.link.description.title.markdown
         - match: \)
           scope: punctuation.definition.string.end.markdown
-          set: after-link-title
+          pop: true
         - match: ^\s*$\n?
           scope: invalid.illegal.non-terminated.link-title.markdown
           pop: true
     - match: \s*
-      set: after-link-title
+      pop: true
   after-link-title:
     - match: '(.*)$\n?'
       captures:
         1: invalid.illegal.expected-eol.markdown
       pop: true
+
+###[ LINK/IMAGE/REFERENCE ATTRIBUTES ]########################################
+
+  tag-attributes:
+    # https://kramdown.gettalong.org/syntax.html#span-ials
+    # https://michelf.ca/projects/php-markdown/extra/
+    # https://pandoc.org/MANUAL.html#extension-link_attributes
+    - match: \}
+      scope: punctuation.definition.attributes.end.markdown
+      pop: true
+    - match: \,
+      scope: punctuation.separator.mapping.pair.markdown
+    - match: '{{tag_attribute_name_start}}'
+      push: [tag-attr-meta, tag-attr-equals, tag-attr-name]
+
+  tag-attr-name:
+    - meta_scope: entity.other.attribute-name.markdown
+    - match: '{{tag_attribute_name_break}}'
+      pop: true
+    - match: '["''`<]'
+      scope: invalid.illegal.attribute-name.markdown
+
+  tag-attr-meta:
+    - meta_scope: meta.attribute-with-value.markdown
+    - include: immediately-pop
+
+  tag-attr-equals:
+    - match: =
+      scope: punctuation.separator.key-value.markdown
+      set: tag-attr-value
+    - include: else-pop
+
+  tag-attr-value:
+    - match: \"
+      scope: punctuation.definition.string.begin.markdown
+      set:
+        - meta_scope: string.quoted.double.markdown
+        - match: \"
+          scope: punctuation.definition.string.end.markdown
+          pop: true
+    - match: \'
+      scope: punctuation.definition.string.begin.markdown
+      set:
+        - meta_scope: string.quoted.single.markdown
+        - match: \'
+          scope: punctuation.definition.string.end.markdown
+          pop: true
+    - match: '{{tag_unquoted_attribute_start}}'
+      set:
+        - meta_scope: string.unquoted.markdown
+        - match: '{{tag_unquoted_attribute_break}}'
+          pop: true
+        - match: '["''`<]'
+          scope: invalid.illegal.attribute-value.markdown
+    - include: else-pop
+
+###[ TABLE ]##################################################################
+
   table:
-    - match: ^(?=[^|]*\|)(?={{table_first_row}})
+    - match: ^(?={{table_first_row}})
       push:
-        - meta_content_scope: meta.table.header.markdown
+        - meta_content_scope: meta.table.header.markdown-gfm
         - match: \|
           scope: punctuation.separator.table-cell.markdown
         - include: inline-bold-italic
@@ -1039,7 +1525,7 @@ contexts:
           set:
             - match: ^
               set:
-                - meta_content_scope: meta.table.header-separator.markdown
+                - meta_content_scope: meta.table.header-separator.markdown-gfm
                 - match: \|
                   scope: punctuation.separator.table-cell.markdown
                 - match: ':'
@@ -1048,7 +1534,7 @@ contexts:
                   scope: punctuation.section.table-header.markdown
                 - match: $\n?
                   set:
-                    - meta_content_scope: meta.table.markdown
+                    - meta_content_scope: meta.table.markdown-gfm
                     - match: |- # The table is broken at the first empty line, or beginning of another block-level structure
                           (?x)^
                           (?=  {{block_quote}}
@@ -1072,3 +1558,14 @@ contexts:
                         `+
                       scope: invalid.deprecated.unescaped-backticks.markdown
                     - include: inline
+                    - include: scope:text.html.basic
+
+###[ PROTOTYPES ]#############################################################
+
+  else-pop:
+    - match: (?=\S)
+      pop: true
+
+  immediately-pop:
+    - match: ''
+      pop: true

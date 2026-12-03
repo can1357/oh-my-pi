@@ -35,11 +35,23 @@ export class NativeCompactionError extends Error {
 }
 
 /**
+ * Manual compaction rejected as a no-op: the session is too small, or its
+ * branch already ends in a compaction entry. Thrown before the pass runs a
+ * method or appends anything, so the transcript is unchanged and already
+ * compact — unlike a hook cancel or a summarizer failure. Callers resume an
+ * interrupted turn and map it to the `"ok"` {@link CompactionOutcome}.
+ */
+export class ManualCompactionNoOpError extends Error {
+	override readonly name = "ManualCompactionNoOpError" as const;
+}
+
+/**
  * Outcome of a compaction attempt, surfaced by `CommandController.executeCompaction`
  * so callers (e.g. the plan-mode approval flow) can distinguish a deliberate abort
  * from an unrelated failure.
  *
- *   "ok"        — compaction completed; transcript was summarized.
+ *   "ok"        — compaction completed, or had nothing to compact
+ *                 (`ManualCompactionNoOpError`): the transcript is compact either way.
  *   "cancelled" — `CompactionCancelledError` was raised. Operator Esc, extension
  *                 hook, programmatic abort — all source-agnostic.
  *   "failed"    — any other rejection from `session.compact()`.

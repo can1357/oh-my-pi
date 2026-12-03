@@ -37,6 +37,7 @@ import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-pre
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
@@ -74,6 +75,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
@@ -93,6 +95,12 @@ import {
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
+import {
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	realizesServiceTierSetting,
+	serviceTierSettingToTier,
+} from "./config/service-tier";
 import { Settings } from "./config/settings";
 import type { CursorMcpResourceAdapter } from "./cursor";
 import type * as CursorBridgeTools from "./cursor-bridge-tools";
@@ -153,7 +161,8 @@ import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferr
 import {
 	createSkillDescriptionCompressor,
 	openSessionSkillDescriptionStore,
-	SkillDescriptionCatalog,
+	type SkillDescriptionStore,
+	sharedSkillDescriptionStore,
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
@@ -183,6 +192,7 @@ import {
 	resolveMCPTransformContext,
 	shouldFilterBrowserMCPForPrelude,
 } from "./mcp";
+import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
 import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments } from "./mcp/prompt-args";
@@ -389,7 +399,7 @@ import { ttsTool } from "./tools/tts";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
-import { ImageDescriptions } from "./utils/image-vision-fallback";
+import { ImageDescriptions, shouldDescribeImagesForTextModel } from "./utils/image-vision-fallback";
 import { formatLocalCalendarDate } from "./utils/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
@@ -461,6 +471,7 @@ import { cfgDisabledProviders, cfgEnabledModels, cfgModelRoles } from "./config/
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
+	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
 	cfgStartupQuiet,
 	cfgTuiReactions,
@@ -732,6 +743,11 @@ export interface CreateAgentSessionOptions {
 	/** OpenAI service-tier override for this session. `null` omits `service_tier`. */
 	openAIServiceTier?: ServiceTier | null;
 	/**
+	 * Speed from a `--model …:<speed>` suffix: sets the startup model's family tier (`std` clears it)
+	 * over the configured, resumed, and `openAIServiceTier` tiers. Ignored when the model cannot run it.
+	 */
+	modelSpeed?: ModelSpeed;
+	/**
 	 * Highest prompt-cache warming mode for this session's main loop; the
 	 * effective mode is the lower of this and `providers.cacheWarming`.
 	 * Defaults to `"idle"` (the setting alone decides). Task subagents pass
@@ -953,6 +969,16 @@ export interface CreateAgentSessionOptions {
 	 * and ambient custom tools remain disabled. Default: false.
 	 */
 	allowRestrictedCustomTools?: boolean;
+	/**
+	 * Admit tools registered by this restricted session's bound extensions
+	 * ({@link preloadedPreparedExtensions}), including same-name overrides of
+	 * built-ins. Extension sources stay restricted (no discovery, inline
+	 * `extensions`, or extension paths). An admitted tool starts active only
+	 * when named in {@link toolNames}; the extension may enable it later via
+	 * `pi.setActiveTools`. Restricted subagents spawned from this session
+	 * (task tool, revival) inherit the opt-in. Default: false.
+	 */
+	allowRestrictedExtensionTools?: boolean;
 
 	/** Output schema for structured completion (subagents). */
 	outputSchema?: unknown;
@@ -1095,7 +1121,7 @@ export interface CreateAgentSessionOptions {
 	 */
 	autoTitle?: boolean;
 	/**
-	 * Hold background routing-hint compression (skill descriptions, MCP namespace hints) until
+	 * Hold background routing-hint compression (MCP namespace hints) until
 	 * {@link AgentSession.startHintCompression}: resolving its model composes the
 	 * whole model catalog. The interactive TUI sets this and starts it after the first frame.
 	 * Default: false, which starts it once the session (and so its cost gate) exists.
@@ -1392,6 +1418,10 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		hasQueuedMessages: ctx.hasPendingMessages,
 		abort: ctx.abort,
 		localProtocolOptions: ctx.localProtocolOptions,
+		// The call's own UI, not the extension's: plain RPC mode gives tools none.
+		ui: ctx.toolContext?.ui,
+		hasUI: ctx.toolContext?.hasUI,
+		toolCall: ctx.toolContext?.toolCall,
 	};
 }
 
@@ -1611,9 +1641,13 @@ function buildMCPPromptCommands(manager: MCPManager): LoadedCustomCommand[] {
 				command: {
 					name: commandName,
 					description: prompt.description ?? `MCP prompt from ${serverName}`,
-					async execute(args: string[]) {
+					async execute(args, ctx) {
 						const promptArgs = mapPromptArguments(prompt.arguments, args);
-						const result = await manager.executePrompt(serverName, prompt.name, promptArgs);
+						// The server may ask the user while it builds the prompt.
+						const result = await manager.executePrompt(serverName, prompt.name, promptArgs, {
+							signal: ctx.signal,
+							elicit: elicitHandler(ctx),
+						});
 						if (!result) return "";
 						const parts: string[] = [];
 						for (const msg of result.messages) {
@@ -1664,7 +1698,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"servesToolCommandLine",
 	"openArgStream",
 	"docTopics",
-	"concurrency",
+	"effect",
 	"speculation",
 	"interruptible",
 	"handlesToolInterrupt",
@@ -2611,6 +2645,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
+	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
+	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
+	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -2736,6 +2773,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// sessions inherit stored affinity into the child's own provider session.
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
+			obfuscate: text => obfuscator?.obfuscate(text) ?? text,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -2759,6 +2797,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
+			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -3018,6 +3057,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			settings,
 			parentPrefix: options.parentTaskPrefix,
+			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
+			getSessionFile: () => sessionManager.getSessionFile(),
 		});
 
 		const nativeJudgeAbsence = await startupCatalog;
@@ -3250,7 +3291,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
 		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
-			// extension inputs, or parent-bound instances. Tool admission stays clamped.
+			// extension inputs, or parent-bound instances. Their tools are admitted only
+			// with `allowRestrictedExtensionTools`.
 			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
 			// As above, `<inline-N>` source ids are not source paths: a child falling back to
 			// this list would try to import them as modules.
@@ -4088,7 +4130,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
 		const nativeToolsByName = new Map<string, Tool>(toolSession.toolCommands?.tools ?? undefined);
 
-		const registeredTools = restrictToolNames ? [] : extensionRunner.getAllRegisteredTools();
+		const registeredTools = admitsExtensionTools ? extensionRunner.getAllRegisteredTools() : [];
 		const initialRegisteredTools = new WeakSet(registeredTools);
 		// Manager-owned proxies register like SDK custom tools but are classified
 		// as manager tools via their origins. An explicitly supplied custom tool
@@ -4414,6 +4456,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// this session did not start on Cursor.
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(),
+				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
@@ -4447,10 +4490,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
-		const ownedSkillDescriptionStore =
+		// Either opens only when a hint is first looked up, so a session that
+		// renders no MCP namespace never creates the database.
+		let ownedSkillDescriptionStore: SkillDescriptionStore | undefined;
+		// Set by the disposer: a rebuild still running must not open a store nothing would close.
+		let skillDescriptionStoreReleased = false;
+		const hintStore =
 			path.resolve(agentDir) === path.resolve(getAgentDir())
 				? undefined
-				: openSessionSkillDescriptionStore(agentDir);
+				: (): SkillDescriptionStore | undefined => {
+						if (skillDescriptionStoreReleased) return undefined;
+						ownedSkillDescriptionStore = openSessionSkillDescriptionStore(agentDir);
+						return ownedSkillDescriptionStore ?? sharedSkillDescriptionStore();
+					};
 		const hintCompressorOptions = {
 			getCostGate: currentCostGate,
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
@@ -4462,16 +4514,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
-		const skillDescriptions = new SkillDescriptionCatalog({
-			store: ownedSkillDescriptionStore,
-			// Held until AgentSession exists: before then the root cost gate does not, so a request
-			// sent from the startup prompt render could go out ungated (see `startCompression` below).
-			deferCompression: true,
-			compress: createSkillDescriptionCompressor(modelRegistry, settings, hintCompressorOptions),
-			lock: hintLock,
-		});
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
-			store: ownedSkillDescriptionStore,
+			store: hintStore,
 			deferCompression: true,
 			resources: () => toolSession.mcpManager,
 			compress: createSkillDescriptionCompressor(modelRegistry, settings, {
@@ -4714,7 +4758,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
-				skillDescriptions,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -4953,7 +4996,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
 			const activeModel = agent?.state.model ?? model;
-			if (activeModel && !sendsImageInputOnWire(activeModel)) {
+			// Leave images in place when `images.describeForTextModels` will replace them in
+			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
+			// so this turn (and later ones) never see the vision description.
+			if (
+				activeModel &&
+				!sendsImageInputOnWire(activeModel) &&
+				!shouldDescribeImagesForTextModel(activeModel, settings)
+			) {
 				return replaceLlmImagesWithText(
 					converted,
 					"[image omitted: the active model does not support image input]",
@@ -5037,7 +5087,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
 				transformed = clampProviderContextImages(transformed, transformModel);
-				transformed = await normalizeProviderContextImagesForModel(transformed, transformModel);
+				transformed = await normalizeProviderContextImagesForModel(
+					transformed,
+					transformModel,
+					!cfgImagesNoAutoResize.get(settings),
+				);
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
@@ -5080,12 +5134,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
 		const persistInitialServiceTier =
-			options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
+			options.openAIServiceTier !== undefined ||
+			resolvedServiceTierByFamily !== undefined ||
+			options.modelSpeed !== undefined;
 		const initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
 			delete initialServiceTierByFamily.openai;
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
+		}
+		if (options.modelSpeed && model) {
+			const family = serviceTierFamily(model);
+			const setting = MODEL_SPEED_TIERS[options.modelSpeed];
+			if (family && realizesServiceTierSetting(setting, model)) {
+				const tier = serviceTierSettingToTier(setting);
+				if (tier) initialServiceTierByFamily[family] = tier;
+				else delete initialServiceTierByFamily[family];
+			} else {
+				logger.warn("Startup model cannot run the requested speed; keeping its configured tier", {
+					model: formatModelString(model),
+					speed: options.modelSpeed,
+				});
+			}
 		}
 
 		// One-shot launch-latency marker: fired the first time the loop dispatches
@@ -5637,7 +5707,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
-			skillDescriptions,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
@@ -5654,6 +5723,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				: undefined,
 			restrictToolNames,
+			allowRestrictedExtensionTools,
 			memoryEnabled: !restrictToolNames,
 			memoryAgentDir: agentDir,
 			memoryTaskDepth: taskDepth,
@@ -5754,11 +5824,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// closed and a late call records nothing. Each advisor's store closes when
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
-		if (ownedSkillDescriptionStore) {
-			// Let in-flight compressions land before releasing the file.
-			session.addDisposer(
-				() => void skillDescriptions.waitForPending().finally(() => ownedSkillDescriptionStore.close()),
-			);
+		if (hintStore) {
+			// Let in-flight compressions land before releasing the file, if a hint opened it.
+			session.addDisposer(() => {
+				skillDescriptionStoreReleased = true;
+				const owned = ownedSkillDescriptionStore;
+				if (!owned) return;
+				void (mcpNamespaces?.waitForPending() ?? Promise.resolve()).finally(() => owned.close());
+			});
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
@@ -5869,6 +5942,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
 				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
+				// Restricted callers own the active list: an admitted late tool joins the
+				// registry but activates only when named or already enabled.
+				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;
 				toolRegistry.set(name, liveTool);
 				builtInRegistryToolNames.delete(name);
 				session.setToolBuiltIn(name, false);
@@ -5886,7 +5962,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					// Re-registration refreshes the implementation, but it must not reverse an
 					// explicit setActiveTools() decision that disabled the previous definition.
-					if (existingTool && !alreadyEnabled) return;
+					if ((existingTool && !alreadyEnabled) || !activates) return;
 					const shouldMount =
 						!explicitlyRequested &&
 						toolSession.toolCommands !== undefined &&
@@ -5920,7 +5996,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			scheduledToolRegistrations.set(registered, activation);
 			return activation;
 		};
-		if (!restrictToolNames) {
+		if (admitsExtensionTools) {
 			const unsubscribeToolRegistrations = extensionRunner.onToolRegistered(scheduleToolRegistration);
 			disposeCallbacks.add(unsubscribeToolRegistrations);
 

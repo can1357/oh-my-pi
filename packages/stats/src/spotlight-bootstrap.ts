@@ -58,21 +58,6 @@ export function jointSamples(): Float64Array {
 	return new Float64Array(BOOTSTRAP_RESAMPLES);
 }
 
-/**
- * The means of seeded resamples of `values` (one per bootstrap round, in round order), so statistics of several
- * groups can be combined round by round.
- */
-export function resampledMeans(values: readonly number[], key: string): Float64Array {
-	const random = seededRandom(Bun.hash.crc32(key));
-	const means = new Float64Array(BOOTSTRAP_RESAMPLES);
-	for (let r = 0; r < BOOTSTRAP_RESAMPLES; r++) {
-		let sum = 0;
-		for (let i = 0; i < values.length; i++) sum += values[Math.floor(random() * values.length)];
-		means[r] = sum / values.length;
-	}
-	return means;
-}
-
 /** Ratio of sums over sessions (`[numerator, denominator]` per session) with its bootstrap interval. */
 export function bootstrapRatio(pairs: readonly (readonly [number, number])[], key: string): SpotlightEstimate {
 	let num = 0;

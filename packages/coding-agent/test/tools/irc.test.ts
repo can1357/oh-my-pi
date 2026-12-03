@@ -8,12 +8,15 @@ import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AsyncNotifyEntry } from "@oh-my-pi/pi-coding-agent/session/async-notify";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { until } from "../helpers/tcodingagen21";
 
 type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
@@ -564,6 +567,7 @@ describe("IRC", () => {
 
 			const outcome = await session.deliverIrcMessage(inbound("msg-1", "wake up"));
 			expect(outcome).toBe("woken");
+			await until(() => promptSpy.mock.calls.length > 0, "the wake turn to start after the delivery window");
 			expect(promptSpy).toHaveBeenCalledTimes(1);
 			// The idle wake routes through #wakeForIrc, which batches records into one prompt —
 			// even a lone incoming message is delivered as a one-element array.
@@ -586,7 +590,7 @@ describe("IRC", () => {
 			queueDeferredWake.mockClear();
 			const outcome = await session.deliverIrcMessage(inbound("msg-pooled", "status?"));
 			expect(outcome).toBe("woken");
-			for (let i = 0; i < 10; i++) await Promise.resolve();
+			await until(() => queueDeferredWake.mock.calls.length > 0, "the wake to park after the delivery window");
 			// An ordinary wake under pooled items would emit keyed yields against
 			// another turn's items, so no turn starts while the contract is pooled.
 			expect(promptSpy).not.toHaveBeenCalled();
@@ -609,13 +613,34 @@ describe("IRC", () => {
 			// the parked record into a monitored wake with no later message.
 			promptSpy.mockClear();
 			await session.setWorkPoolYieldItems([]);
-			for (let i = 0; i < 10; i++) await Promise.resolve();
-			for (let i = 0; i < 20; i++) {
-				const { promise, resolve } = Promise.withResolvers<void>();
-				setImmediate(resolve);
-				await promise;
-			}
-			expect(promptSpy).toHaveBeenCalled();
+			await until(() => promptSpy.mock.calls.length > 0, "the parked wake to resume");
+		});
+		it("starts one turn for IRC messages and background notices that land within the delivery window", async () => {
+			const { session, promptSpy } = realSession();
+			await session.deliverIrcMessage(inbound("msg-a", "first"));
+			session.yieldQueue.enqueue<AsyncNotifyEntry>(ASYNC_NOTIFY_MESSAGE_TYPE, {
+				id: "bg-1",
+				type: "bash",
+				command: "make watch",
+				pattern: "error",
+				running: () => true,
+				lines: ["error: build failed"],
+				omitted: 0,
+				stopped: false,
+			});
+			await session.deliverIrcMessage(inbound("msg-b", "second", { from: "0-Other" }));
+			await until(() => promptSpy.mock.calls.length > 0, "the batched turn to start");
+			expect(promptSpy).toHaveBeenCalledTimes(1);
+			const prompted = promptSpy.mock.calls[0]![0];
+			expect(prompted).toHaveLength(3);
+			expect(prompted).toMatchObject([
+				{ customType: "irc:incoming", details: { id: "msg-a" } },
+				{ customType: "irc:incoming", details: { id: "msg-b" } },
+				{ customType: ASYNC_NOTIFY_MESSAGE_TYPE },
+			]);
+			// The turn took everything along: nothing is left to start another.
+			expect(session.yieldQueue.has()).toBe(false);
+			expect(session.ircWakesPending).toBe(false);
 		});
 
 		it("queues peer IRC as an interrupt while a turn is streaming", async () => {

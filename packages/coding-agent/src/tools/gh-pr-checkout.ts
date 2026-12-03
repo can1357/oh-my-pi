@@ -17,12 +17,16 @@ import {
 	formatAuthor,
 	formatLabels,
 	formatRepoRef,
+	githubRepoSlugEquals,
 	normalizeOptionalString,
 	normalizePrIdentifierList,
+	parsePositiveDecimalInt,
 	parsePullRequestUrl,
 	parseRepoRef,
 	requireCurrentGitBranch,
 	requireNonEmpty,
+	resolveOriginRepo,
+	tryResolveCurrentRepoFresh,
 } from "./gh-common";
 import { pushLine } from "./gh-format";
 import { formatShortSha } from "./gh-format";
@@ -95,25 +99,6 @@ export function selectPrCloneUrl(originUrl: string | undefined, repo: Pick<GhRep
 	}
 
 	return normalizeOptionalString(repo.sshUrl) ?? normalizeOptionalString(repo.url) ?? "";
-}
-
-export async function getRemoteUrls(repoRoot: string, signal?: AbortSignal): Promise<Map<string, string>> {
-	const repo = vcs.requireGit(repoRoot);
-	const remotes = await repo.remoteList(signal);
-	const urls = new Map<string, string>();
-	for (const remoteName of remotes) {
-		const remoteUrl = await repo.remoteUrl(remoteName, signal);
-		if (remoteUrl) urls.set(remoteName, remoteUrl);
-	}
-	return urls;
-}
-
-export async function ensurePrRemote(
-	repoRoot: string,
-	data: GhPrViewData,
-	signal?: AbortSignal,
-): Promise<{ name: string; url: string }> {
-	return ensurePrRemoteWithRepo(repoRoot, data, vcs.requireGit(repoRoot), signal);
 }
 
 async function ensurePrRemoteWithRepo(
@@ -714,9 +699,25 @@ export async function executePrCreate(
 			}
 		}
 
-		const output = await github.text(session.cwd, args, signal, {
-			repoProvided: Boolean(repo),
-		});
+		let output: string;
+		try {
+			output = await github.text(session.cwd, args, signal, {
+				repoProvided: Boolean(repo),
+			});
+		} catch (error) {
+			if (
+				error instanceof ToolError &&
+				head &&
+				!head.includes(":") &&
+				/Head ref must be a branch|Head sha can't be blank/i.test(error.message)
+			) {
+				const originHint = await buildCrossForkHeadHint(session.cwd, repo, head, signal);
+				if (originHint) {
+					throw new ToolError(`${error.message}\n${originHint}`, error.context);
+				}
+			}
+			throw error;
+		}
 		const url =
 			output
 				.split("\n")
@@ -782,4 +783,170 @@ export function formatPrCreateResult(options: {
 	pushLine(lines, "Labels", formatLabels(options.data?.labels));
 
 	return lines.join("\n").trim();
+}
+
+/** A `head="<owner>:<branch>"` retry hint when `origin` is not the PR's target repository, else undefined. */
+async function buildCrossForkHeadHint(
+	cwd: string,
+	targetRepo: string | undefined,
+	head: string,
+	signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const origin = await resolveOriginRepo(cwd, signal).catch(() => undefined);
+	if (!origin) return undefined;
+	const target = targetRepo ?? (await tryResolveCurrentRepoFresh(cwd, signal));
+	if (target && githubRepoSlugEquals(target, origin.repo)) return undefined;
+	const { slug } = parseRepoRef(origin.repo);
+	const owner = slug.split("/")[0];
+	return `Hint: 'origin' points to '${slug}'; if '${head}' was pushed to a user-owned fork, retry with head="${owner}:${head}".`;
+}
+
+function requireSinglePrIdentifier(value: string | string[] | undefined, op: string): string {
+	if (Array.isArray(value)) {
+		throw new ToolError(`${op} accepts a single PR identifier, not an array`);
+	}
+	const pr = requireNonEmpty(value, "pr");
+	if (pr.startsWith("-")) {
+		throw new ToolError(`${op} pr identifier must not start with '-'`);
+	}
+	return pr;
+}
+
+export async function executePrUpdate(
+	session: ToolSession,
+	params: GithubInput,
+	signal: AbortSignal | undefined,
+): Promise<AgentToolResult<GhToolDetails>> {
+	const pr = requireSinglePrIdentifier(params.pr, "pr_update");
+	const repo = normalizeOptionalString(params.repo);
+	// Blank optional fields are ignored like omitted ones, so an empty `body` never wipes the description.
+	const title = normalizeOptionalString(params.title);
+	const body = normalizeOptionalString(params.body) ? params.body : undefined;
+	const base = normalizeOptionalString(params.base);
+	const draft = params.draft;
+	const state = params.state;
+	const reviewers = normalizePrIdentifierList(params.reviewer);
+	const assignees = normalizePrIdentifierList(params.assignee);
+	const labels = normalizePrIdentifierList(params.label);
+
+	const hasEdit = Boolean(title || body || base || reviewers.length > 0 || assignees.length > 0 || labels.length > 0);
+	if (!hasEdit && draft === undefined && state === undefined) {
+		throw new ToolError("pr_update requires at least one field to update");
+	}
+
+	const parsedUrl = parsePullRequestUrl(pr);
+	if (parsedUrl.repo && repo && !githubRepoSlugEquals(repo, parsedUrl.repo)) {
+		throw new ToolError("pr URL repository does not match the provided repo");
+	}
+	const strippedPr = pr.startsWith("#") ? pr.slice(1) : pr;
+	const prNumberArg = parsePositiveDecimalInt(strippedPr);
+	let targetNumber = prNumberArg ?? parsedUrl.prNumber;
+	let resolvedRepo = parsedUrl.repo ?? repo ?? (await tryResolveCurrentRepoFresh(session.cwd, signal));
+	let targetPr = prNumberArg !== undefined ? String(prNumberArg) : pr;
+
+	// Resolve branch identifiers to a canonical PR number before any write so all
+	// steps, cache invalidation, and summary lookup target the exact same PR.
+	if (targetNumber === undefined) {
+		const resolveArgs = ["pr", "view", pr];
+		appendRepoFlag(resolveArgs, resolvedRepo, pr);
+		resolveArgs.push("--json", "number,url");
+		const resolved = await github.json<{ number?: number; url?: string }>(session.cwd, resolveArgs, signal, {
+			repoProvided: Boolean(resolvedRepo),
+		});
+		if (resolved.number === undefined) {
+			throw new ToolError(`Could not resolve pull request identifier '${pr}' to a PR number`);
+		}
+		targetNumber = resolved.number;
+		resolvedRepo = parsePullRequestUrl(resolved.url).repo ?? resolvedRepo;
+		targetPr = resolved.url ?? String(resolved.number);
+	}
+
+	let bodyDir: string | undefined;
+	let attemptedWrite = false;
+	const completedSteps: string[] = [];
+	const runStep = async (label: string, stepArgs: string[]) => {
+		attemptedWrite = true;
+		try {
+			await github.text(session.cwd, stepArgs, signal, { repoProvided: Boolean(resolvedRepo) });
+			completedSteps.push(label);
+		} catch (error) {
+			if (error instanceof ToolError && completedSteps.length > 0) {
+				throw new ToolError(`${error.message} (already applied: ${completedSteps.join(", ")})`, error.context);
+			}
+			throw error;
+		}
+	};
+
+	try {
+		// Prepare body file before any remote mutation so local I/O errors fail cleanly.
+		let bodyFile: string | undefined;
+		if (body) {
+			bodyDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-body-"));
+			bodyFile = path.join(bodyDir, "body.md");
+			await Bun.write(bodyFile, body);
+		}
+
+		// Reopen before edits/ready because `gh pr ready` rejects closed PRs.
+		if (state === "open") {
+			const reopenArgs = ["pr", "reopen", targetPr];
+			appendRepoFlag(reopenArgs, resolvedRepo, targetPr);
+			await runStep("reopen", reopenArgs);
+		}
+
+		if (hasEdit) {
+			const editArgs = ["pr", "edit", targetPr];
+			appendRepoFlag(editArgs, resolvedRepo, targetPr);
+			if (title) editArgs.push("--title", title);
+			if (base) editArgs.push("--base", base);
+			if (bodyFile) editArgs.push("--body-file", bodyFile);
+			for (const reviewer of reviewers) editArgs.push("--add-reviewer", reviewer);
+			for (const assignee of assignees) editArgs.push("--add-assignee", assignee);
+			for (const label of labels) editArgs.push("--add-label", label);
+			await runStep("edit", editArgs);
+		}
+
+		if (draft !== undefined) {
+			const readyArgs = ["pr", "ready", targetPr];
+			if (draft) readyArgs.push("--undo");
+			appendRepoFlag(readyArgs, resolvedRepo, targetPr);
+			await runStep(draft ? "draft" : "ready", readyArgs);
+		}
+
+		if (state === "closed") {
+			const closeArgs = ["pr", "close", targetPr];
+			appendRepoFlag(closeArgs, resolvedRepo, targetPr);
+			await runStep("close", closeArgs);
+		}
+	} finally {
+		if (bodyDir) {
+			await fs.rm(bodyDir, { recursive: true, force: true }).catch(() => {});
+		}
+		if (attemptedWrite) {
+			invalidateAllForNumber(targetNumber, resolvedRepo);
+		}
+	}
+
+	let prView: GhPrViewData | undefined;
+	try {
+		const viewArgs = ["pr", "view", targetPr];
+		appendRepoFlag(viewArgs, resolvedRepo, targetPr);
+		viewArgs.push("--json", GH_PR_CREATE_FIELDS.join(","));
+		prView = await github.json<GhPrViewData>(session.cwd, viewArgs, signal, {
+			repoProvided: Boolean(resolvedRepo),
+		});
+	} catch {
+		// Best-effort summary; PR update already succeeded.
+	}
+
+	const prNumber = prView?.number ?? targetNumber;
+	const headerTitle = prView?.title ?? title ?? pr;
+	const header = `# Updated Pull Request #${prNumber}: ${headerTitle}`;
+	const lines: string[] = [header, ""];
+	pushLine(lines, "URL", prView?.url);
+	pushLine(lines, "State", prView?.state ?? state?.toUpperCase());
+	pushLine(lines, "Draft", prView?.isDraft ?? draft);
+	pushLine(lines, "Base", prView?.baseRefName ?? base);
+	pushLine(lines, "Head", prView?.headRefName);
+	pushLine(lines, "Labels", formatLabels(prView?.labels));
+	return buildTextResult(lines.join("\n").trim(), prView?.url);
 }

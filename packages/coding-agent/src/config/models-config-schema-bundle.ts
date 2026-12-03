@@ -100,6 +100,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"vercelGatewayRouting?": VercelGatewayRoutingSchema,
 		"extraBody?": { "[string]": "unknown" },
 		"cacheControlFormat?": '"anthropic"',
+		"promptCacheSessionHeader?": "string",
+		"sessionHeader?": "string",
 		"supportsStrictMode?": "boolean",
 		"toolStrictMode?": '"all_strict" | "none"',
 		"streamIdleTimeoutMs?": "number >= 0",
