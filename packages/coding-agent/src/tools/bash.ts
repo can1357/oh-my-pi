@@ -237,6 +237,96 @@ function unquotedRedirectIndex(raw: string): number {
 	return -1;
 }
 
+/** The text a `$'...'` ANSI-C string stands for, per escape letter. */
+const ANSI_C_ESCAPES = new Map([
+	["a", "\x07"],
+	["b", "\b"],
+	["e", "\x1b"],
+	["E", "\x1b"],
+	["f", "\f"],
+	["n", "\n"],
+	["r", "\r"],
+	["t", "\t"],
+	["v", "\v"],
+	["\\", "\\"],
+	["'", "'"],
+	['"', '"'],
+	["?", "?"],
+]);
+
+/** The text of a `$'...'` body with bash's escapes decoded. An escape bash does not know stays as written. */
+function decodeAnsiCBody(body: string): string {
+	let text = "";
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i]!;
+		if (ch !== "\\" || i + 1 === body.length) {
+			text += ch;
+			continue;
+		}
+		const next = body[++i]!;
+		const simple = ANSI_C_ESCAPES.get(next);
+		if (simple !== undefined) {
+			text += simple;
+		} else if (/[0-7]/.test(next)) {
+			const digits = /^[0-7]{1,3}/.exec(body.slice(i))![0];
+			text += String.fromCharCode(Number.parseInt(digits, 8));
+			i += digits.length - 1;
+		} else if (next === "x" || next === "u" || next === "U") {
+			const digits = new RegExp(`^[0-9a-fA-F]{1,${next === "x" ? 2 : next === "u" ? 4 : 8}}`).exec(body.slice(i + 1));
+			if (digits) {
+				text += String.fromCharCode(Number.parseInt(digits[0], 16));
+				i += digits[0].length;
+			} else {
+				text += `\\${next}`;
+			}
+		} else if (next === "c" && i + 1 < body.length) {
+			text += String.fromCharCode(body.charCodeAt(++i) & 0x1f);
+		} else {
+			text += `\\${next}`;
+		}
+	}
+	return text;
+}
+
+/**
+ * The command with the two spellings the shell resolves before it reads words: a backslash-newline continuation
+ * (outside single quotes) is removed, and a `$'...'` ANSI-C string is replaced by the single-quoted text it stands
+ * for, so `rm -rf $'/usr'` reads as `rm -rf '/usr'`. Other text is unchanged.
+ */
+function withShellWordsResolved(command: string): string {
+	let out = "";
+	let quote: "'" | '"' | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (quote === "'") {
+			if (ch === "'") quote = undefined;
+			out += ch;
+		} else if (ch === "\\") {
+			if (next !== "\n") out += ch + (next ?? "");
+			i++;
+		} else if (quote === '"') {
+			if (ch === '"') quote = undefined;
+			out += ch;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+		} else if (ch === "$" && next === "'") {
+			let end = i + 2;
+			while (end < command.length && command[end] !== "'") end += command[end] === "\\" ? 2 : 1;
+			if (end < command.length) {
+				out += `'${decodeAnsiCBody(command.slice(i + 2, end)).replace(/'/g, "'\\''")}'`;
+				i = end;
+			} else {
+				out += ch;
+			}
+		} else {
+			out += ch;
+		}
+	}
+	return out;
+}
+
 /**
  * The words of each simple command as the shell passes them: a word with an unquoted redirect keeps only the text
  * before it, and a redirect alone is no argument. Otherwise the same as tokenizeShellSegments.
@@ -244,7 +334,7 @@ function unquotedRedirectIndex(raw: string): number {
 function tokenizeArgvWords(command: string): string[][] {
 	const segments: string[][] = [];
 	let current: string[] = [];
-	for (const token of lexShellCommand(command)) {
+	for (const token of lexShellCommand(withShellWordsResolved(command))) {
 		if (token.kind === "word") {
 			const redirect = unquotedRedirectIndex(token.raw);
 			const value = redirect < 0 ? token.value : (lexShellCommand(token.raw.slice(0, redirect))[0]?.value ?? "");
@@ -261,23 +351,26 @@ function tokenizeArgvWords(command: string): string[][] {
 /**
  * Whether one simple command is a critical rm: its command word is rm, and it either passes
  * `--no-preserve-root` among its options, or takes a recursive or force flag before a protected root.
- * Options are read as rm reads them. Every operand from the first one on is checked, after `--` as well,
- * because `rm -rf -- -- /` deletes `/`.
+ * Options are read as rm reads them, and rm takes options after operands too (`rm /usr -rf`). Every operand is
+ * checked, including those after `--`, because `rm -rf -- -- /` deletes `/`.
  */
 function isCriticalRmCall(words: readonly string[]): boolean {
 	const [name, ...args] = words;
 	if (name === undefined || name.toLowerCase() !== "rm") return false;
 	let recursiveOrForce = false;
-	for (const [index, word] of args.entries()) {
-		if (word === "--")
-			return recursiveOrForce && args.slice(index + 1).some(operand => RM_PROTECTED_OPERAND.test(operand));
-		if (word.length < 2 || !word.startsWith("-")) {
-			return recursiveOrForce && args.slice(index).some(operand => RM_PROTECTED_OPERAND.test(operand));
+	let optionsEnded = false;
+	const operands: string[] = [];
+	for (const word of args) {
+		if (!optionsEnded && word === "--") {
+			optionsEnded = true;
+		} else if (!optionsEnded && word.length >= 2 && word.startsWith("-")) {
+			if (word === "--no-preserve-root") return true;
+			if (/^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/i.test(word)) recursiveOrForce = true;
+		} else {
+			operands.push(word);
 		}
-		if (word === "--no-preserve-root") return true;
-		if (/^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/i.test(word)) recursiveOrForce = true;
 	}
-	return false;
+	return recursiveOrForce && operands.some(operand => RM_PROTECTED_OPERAND.test(operand));
 }
 
 /**

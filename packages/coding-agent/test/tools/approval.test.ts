@@ -399,6 +399,22 @@ describe("bash critical patterns", () => {
 		for (const command of commands) expect(bashApproval(command)).toEqual(CRITICAL);
 	});
 
+	it("flags an rm target after a backslash-newline continuation", () => {
+		expect(bashApproval("rm -rf \\\n/")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf \\\n/usr")).toEqual(CRITICAL);
+	});
+
+	it("flags an rm operand written as an ANSI-C quoted string", () => {
+		expect(bashApproval("rm -rf $'/usr'")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf $'/'")).toEqual(CRITICAL);
+		expect(bashApproval("rm -rf $'\\057usr'")).toEqual(CRITICAL);
+	});
+
+	it("flags a protected operand that precedes a trailing rm option", () => {
+		expect(bashApproval("rm /usr -rf")).toEqual(CRITICAL);
+		expect(bashApproval("rm / -r -v")).toEqual(CRITICAL);
+	});
+
 	it.each([
 		["plain commands", ["rm file.txt", "echo hello", "npm run reboot-tests", "chmod -R 644 ./build"]],
 		["non-system targets", ["source ./local-script.sh", "tee /var/log/app.log", "rm -v /tmp/scratch"]],
