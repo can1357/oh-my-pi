@@ -16,7 +16,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getConfig } from "./config";
+import { abortInFlightConfigLoads, getConfig } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -2880,6 +2880,7 @@ function writeNotification(client: LspClient, method: string, params: unknown, s
  */
 export async function shutdownAll(): Promise<void> {
 	stopIdleChecker();
+	abortInFlightConfigLoads();
 	invalidatedClientKeys.clear();
 	clientReloadBarriers.clear();
 	const clientsToShutdown = Array.from(clients.values());

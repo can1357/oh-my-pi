@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, untilAborted, type WhichOptions } from "@oh-my-pi/pi-utils";
+import { $which, isRecord, logger, pathIsWithin, ptree, untilAborted, type WhichOptions } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import { throwIfAborted } from "../tools/tool-errors";
@@ -13,7 +13,7 @@ import {
 import { BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
-import type { ServerConfig } from "./types";
+import type { ServerCapabilities, ServerConfig } from "./types";
 
 export interface LspConfig {
 	servers: Record<string, ServerConfig>;
@@ -88,6 +88,29 @@ function normalizeExtensionToFileTypes(value: unknown): string[] | null {
 	return extensions.length > 0 ? extensions : null;
 }
 
+function normalizeCapabilities(value: unknown): ServerCapabilities | undefined {
+	if (!isRecord(value)) return undefined;
+	const capabilities: ServerCapabilities = {};
+	if (typeof value.flycheck === "boolean") capabilities.flycheck = value.flycheck;
+	if (typeof value.ssr === "boolean") capabilities.ssr = value.ssr;
+	if (typeof value.expandMacro === "boolean") capabilities.expandMacro = value.expandMacro;
+	if (typeof value.runnables === "boolean") capabilities.runnables = value.runnables;
+	if (typeof value.relatedTests === "boolean") capabilities.relatedTests = value.relatedTests;
+	return Object.keys(capabilities).length > 0 ? capabilities : undefined;
+}
+
+function normalizeWorkspaceReadyTimings(value: unknown): ServerConfig["workspaceReadyTimings"] | undefined {
+	if (!isRecord(value)) return undefined;
+	const timings: NonNullable<ServerConfig["workspaceReadyTimings"]> = {};
+	if (typeof value.timeoutMs === "number" && Number.isFinite(value.timeoutMs)) timings.timeoutMs = value.timeoutMs;
+	if (typeof value.pollMs === "number" && Number.isFinite(value.pollMs)) timings.pollMs = value.pollMs;
+	if (typeof value.settleMs === "number" && Number.isFinite(value.settleMs)) timings.settleMs = value.settleMs;
+	if (typeof value.statusRequestTimeoutMs === "number" && Number.isFinite(value.statusRequestTimeoutMs)) {
+		timings.statusRequestTimeoutMs = value.statusRequestTimeoutMs;
+	}
+	return Object.keys(timings).length > 0 ? timings : undefined;
+}
+
 function normalizeServerConfig(
 	name: string,
 	config: RawServerConfig,
@@ -115,16 +138,32 @@ function normalizeServerConfig(
 		: isRecord(config.initializationOptions)
 			? config.initializationOptions
 			: undefined;
+	const settings = isRecord(config.settings) ? config.settings : undefined;
+	const disabled = typeof config.disabled === "boolean" ? config.disabled : undefined;
+	const warmupTimeoutMs =
+		typeof config.warmupTimeoutMs === "number" && Number.isFinite(config.warmupTimeoutMs)
+			? config.warmupTimeoutMs
+			: undefined;
+	const workspaceReadyTimings = normalizeWorkspaceReadyTimings(config.workspaceReadyTimings);
+	const capabilities = normalizeCapabilities(config.capabilities);
+	const isLinter = typeof config.isLinter === "boolean" ? config.isLinter : undefined;
+	const watchFiles = typeof config.watchFiles === "boolean" ? config.watchFiles : undefined;
 
 	return {
-		...config,
 		command,
-		args,
+		...(args !== undefined ? { args } : {}),
 		fileTypes,
+		...(languageId !== undefined ? { languageId } : {}),
 		rootMarkers,
-		languageId,
-		fingerprint,
-		...(initOptions ? { initOptions } : {}),
+		...(initOptions !== undefined ? { initOptions } : {}),
+		...(settings !== undefined ? { settings } : {}),
+		...(fingerprint !== undefined ? { fingerprint } : {}),
+		...(disabled !== undefined ? { disabled } : {}),
+		...(warmupTimeoutMs !== undefined ? { warmupTimeoutMs } : {}),
+		...(workspaceReadyTimings !== undefined ? { workspaceReadyTimings } : {}),
+		...(capabilities !== undefined ? { capabilities } : {}),
+		...(isLinter !== undefined ? { isLinter } : {}),
+		...(watchFiles !== undefined ? { watchFiles } : {}),
 	};
 }
 
@@ -480,7 +519,6 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
 }
 
 const PROVIDER_TIMEOUT_MS = 10 * 60 * 1000;
-const PROVIDER_KILL_GRACE_MS = 1_000;
 const PROVIDER_PIPE_DRAIN_MS = 1_000;
 const MAX_PROVIDER_STDOUT_BYTES = 8 * 1024 * 1024;
 const MAX_PROVIDER_STDERR_BYTES = 16 * 1024;
@@ -510,34 +548,13 @@ async function readProviderStdout(reader: ProviderPipeReader, onOverflow: () => 
 	}
 }
 
-async function readProviderStderr(reader: ProviderPipeReader): Promise<string> {
-	let tail: Uint8Array | undefined;
-	let offset = 0;
-	let size = 0;
-	for (;;) {
-		const result = await reader.read();
-		if (result.done) break;
-		const { value } = result;
-		tail ??= new Uint8Array(MAX_PROVIDER_STDERR_BYTES);
-		const chunk = value.subarray(-MAX_PROVIDER_STDERR_BYTES);
-		const first = Math.min(chunk.length, tail.length - offset);
-		tail.set(chunk.subarray(0, first), offset);
-		tail.set(chunk.subarray(first), 0);
-		offset = (offset + chunk.length) % tail.length;
-		size = Math.min(size + chunk.length, tail.length);
-	}
-	if (!tail) return "";
-	const decoder = new TextDecoder();
-	if (size < tail.length) return decoder.decode(tail.subarray(0, size));
-	return decoder.decode(tail.subarray(offset), { stream: true }) + decoder.decode(tail.subarray(0, offset));
-}
-
-function terminateProvider(proc: Bun.Subprocess): void {
-	proc.kill("SIGTERM");
-	const escalation = setTimeout(() => proc.kill("SIGKILL"), PROVIDER_KILL_GRACE_MS);
-	escalation.unref?.();
-	const clearEscalation = () => clearTimeout(escalation);
-	void proc.exited.then(clearEscalation, clearEscalation);
+function trimUtf8Tail(text: string, maxBytes: number): string {
+	const bytes = Buffer.from(text, "utf8");
+	if (bytes.byteLength <= maxBytes) return text;
+	let start = bytes.byteLength - maxBytes;
+	// Advance past UTF-8 continuation bytes so we start on a valid code point boundary.
+	while (start < bytes.byteLength && (bytes[start] & 0xc0) === 0x80) start++;
+	return bytes.subarray(start).toString("utf8");
 }
 
 async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Promise<NormalizedConfig | null> {
@@ -546,51 +563,65 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 	throwIfAborted(signal);
 
 	try {
-		const proc = Bun.spawn([command, cwd], { cwd, stdout: "pipe", stderr: "pipe" });
-		// Cancel through the readers: cancelling a locked stream directly rejects.
+		const proc = ptree.spawn([command, cwd], {
+			cwd,
+			detached: process.platform !== "win32",
+		});
+		// Prevent unhandled rejection when proc.kill() aborts the child.
+		proc.exited.catch(() => {});
+		// Cancel through the reader: cancelling a locked stream directly rejects.
 		const stdout = proc.stdout.getReader();
-		const stderr = proc.stderr.getReader();
-		const cancelPipes = () => {
+		const cancelStdout = () => {
 			void stdout.cancel().catch(() => {});
-			void stderr.cancel().catch(() => {});
 		};
-		const stopped = Promise.withResolvers<"timeout" | "overflow">();
-		const onAbort = () => stopped.resolve("timeout");
+		const stopped = Promise.withResolvers<"abort" | "timeout" | "overflow">();
+		const onAbort = () => stopped.resolve("abort");
+		const onTimeout = () => stopped.resolve("timeout");
 		const onOverflow = () => stopped.resolve("overflow");
-		const timer = setTimeout(onAbort, PROVIDER_TIMEOUT_MS);
+		const timer = setTimeout(onTimeout, PROVIDER_TIMEOUT_MS);
 		let running = true;
-		let drainTimer: ReturnType<typeof setTimeout> | undefined;
-		const exited = proc.exited.then(exitCode => {
+		let drainTimer: NodeJS.Timeout | undefined;
+		const exited = proc.proc.exited.then(exitCode => {
 			if (!running) return exitCode;
 			running = false;
 			clearTimeout(timer);
 			// A detached descendant may keep the inherited pipes open after exit.
-			drainTimer = setTimeout(cancelPipes, PROVIDER_PIPE_DRAIN_MS);
+			drainTimer = setTimeout(cancelStdout, PROVIDER_PIPE_DRAIN_MS);
 			return exitCode;
 		});
 		signal?.addEventListener("abort", onAbort, { once: true });
+		let killReason: ptree.Exception | undefined;
 		try {
 			const result = await Promise.race([
-				Promise.all([exited, readProviderStdout(stdout, onOverflow), readProviderStderr(stderr)]),
+				Promise.all([exited, readProviderStdout(stdout, onOverflow)]),
 				stopped.promise,
 			]);
 			throwIfAborted(signal);
 			if (result === "overflow") {
+				killReason = new ptree.AbortError("LSP config provider output exceeded size limit.", proc.peekStderr());
 				logger.warn("LSP config provider output exceeded size limit.", { command, cwd });
 				return null;
 			}
 			if (result === "timeout") {
+				killReason = new ptree.TimeoutError(PROVIDER_TIMEOUT_MS, proc.peekStderr());
 				logger.warn("LSP config provider timed out.", { command, cwd });
 				return null;
 			}
-			const [exitCode, output, errorOutput] = result;
-			if (exitCode !== 0 || proc.signalCode != null) {
+			if (result === "abort") {
+				killReason = new ptree.AbortError(signal?.reason, proc.peekStderr());
+				throwIfAborted(signal);
+				return null;
+			}
+			const [exitCode, output] = result;
+			if (exitCode !== 0 || proc.proc.signalCode != null) {
+				await Promise.race([proc.exited.catch(() => null), stopped.promise, Bun.sleep(PROVIDER_PIPE_DRAIN_MS)]);
+				throwIfAborted(signal);
 				logger.warn("LSP config provider failed.", {
 					command,
 					cwd,
 					exitCode,
-					signalCode: proc.signalCode,
-					stderr: errorOutput.trim(),
+					signalCode: proc.proc.signalCode,
+					stderr: trimUtf8Tail(proc.peekStderr(), MAX_PROVIDER_STDERR_BYTES).trim(),
 				});
 				return null;
 			}
@@ -598,12 +629,12 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 		} finally {
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
-			if (running) {
+			if (running || killReason !== undefined) {
 				running = false;
-				terminateProvider(proc);
+				proc.kill(killReason ?? new ptree.AbortError(signal?.reason, proc.peekStderr()));
 			}
 			clearTimeout(drainTimer);
-			cancelPipes();
+			cancelStdout();
 		}
 	} catch (error) {
 		throwIfAborted(signal);
@@ -743,6 +774,18 @@ function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): 
 	return null;
 }
 
+const knownNestedMarkerDirs = new Map<string, Set<string>>();
+
+function recordNestedMarkerDir(cwd: string, markerDir: string): void {
+	const key = path.resolve(cwd);
+	let dirs = knownNestedMarkerDirs.get(key);
+	if (!dirs) {
+		dirs = new Set();
+		knownNestedMarkerDirs.set(key, dirs);
+	}
+	dirs.add(markerDir);
+}
+
 function resolveNestedServer(
 	config: LspConfig,
 	name: string,
@@ -750,9 +793,64 @@ function resolveNestedServer(
 	cwd: string,
 	markerDir: string,
 ): ServerConfig | undefined {
+	recordNestedMarkerDir(cwd, markerDir);
 	const resolvedCommand = resolveCommand(server.command, cwd, { localRoots: [markerDir, cwd] });
 	if (resolvedCommand) return { ...server, resolvedCommand };
 	(config.unresolved ??= {})[name] = server;
+}
+
+/**
+ * Resolve valid nested server candidates for `reload *` without mutating `config`.
+ * Preserves unchanged nested server identities across `shutdownStaleClients()` so
+ * workspace reload never tombstones still-valid nested servers.
+ */
+export function getReloadNestedServers(config: LspConfig): Array<[string, ServerConfig]> {
+	const nested = config.nested;
+	if (!nested) return [];
+	const rootKey = path.resolve(nested.cwd);
+	const knownDirs = knownNestedMarkerDirs.get(rootKey);
+	const rootProviderTs = !nested.skipDefaultTypescriptSelection
+		? preferredProviderTypescriptServer(config.servers, nested.providerOwned)
+		: undefined;
+	const shadowedByRootProvider = (name: string, server: ServerConfig): boolean =>
+		name === "typescript-native" &&
+		rootProviderTs !== undefined &&
+		!nested.providerOwned?.has(name) &&
+		server.fileTypes.every(fileType => serverHandlesFile(rootProviderTs, fileType));
+
+	const results: Array<[string, ServerConfig]> = [];
+	for (const [name, server] of Object.entries(nested.servers)) {
+		if (server.createClient || shadowedByRootProvider(name, server)) continue;
+		const resolvedCommand = resolveCommand(server.command, nested.cwd);
+		if (resolvedCommand) results.push([name, { ...server, resolvedCommand }]);
+	}
+
+	if (knownDirs) {
+		for (const markerDir of knownDirs) {
+			if (!fs.existsSync(markerDir)) {
+				knownDirs.delete(markerDir);
+				continue;
+			}
+			const activated: Record<string, ServerConfig> = {};
+			for (const [name, server] of Object.entries(nested.servers)) {
+				if (server.createClient || shadowedByRootProvider(name, server)) continue;
+				if (!hasRootMarkers(markerDir, server.rootMarkers)) continue;
+				const resolvedCommand = resolveCommand(server.command, nested.cwd, {
+					localRoots: [markerDir, nested.cwd],
+				});
+				if (resolvedCommand) activated[name] = { ...server, resolvedCommand };
+			}
+			if (Object.keys(activated).length === 0) continue;
+			if (!nested.skipDefaultTypescriptSelection) {
+				selectTypescriptServer(activated, markerDir, nested.providerOwned);
+			}
+			for (const entry of Object.entries(activated)) {
+				results.push(entry);
+			}
+		}
+		if (knownDirs.size === 0) knownNestedMarkerDirs.delete(rootKey);
+	}
+	return results;
 }
 
 /**
@@ -786,13 +884,17 @@ function activateNestedServers(config: LspConfig, filePath: string): boolean {
 		}
 	}
 
+	const activeProviderTs = inTypescriptRoot
+		? (scopedTypescript ?? preferredProviderTypescriptServer(config.servers, nested.providerOwned))
+		: undefined;
+
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		if (name === typescriptName && scopedTypescript) continue;
-		// Leave the default native server pending for a different subproject.
+		// Leave the default native server pending when a provider TypeScript server handles this file.
 		if (
 			name === "typescript-native" &&
-			scopedTypescript &&
-			inTypescriptRoot &&
+			activeProviderTs &&
+			serverHandlesFile(activeProviderTs, filePath) &&
 			!nested.skipDefaultTypescriptSelection &&
 			!nested.providerOwned?.has(name)
 		) {
@@ -838,7 +940,6 @@ const inFlightConfigs = new Map<string, InFlightConfigLoad>();
 interface InFlightConfigLoad {
 	controller: AbortController;
 	promise: Promise<LspConfig>;
-	waiters: number;
 	superseded: boolean;
 }
 
@@ -848,6 +949,16 @@ export function invalidateConfigCache(cwd: string): void {
 	const load = inFlightConfigs.get(cwd);
 	if (load) {
 		inFlightConfigs.delete(cwd);
+		load.superseded = true;
+		load.controller.abort();
+	}
+}
+
+/** Abort every in-flight config discovery (e.g. during process shutdown). */
+export function abortInFlightConfigLoads(): void {
+	for (const [cwd, load] of inFlightConfigs) {
+		inFlightConfigs.delete(cwd);
+		configEpochs.set(cwd, (configEpochs.get(cwd) ?? 0) + 1);
 		load.superseded = true;
 		load.controller.abort();
 	}
@@ -875,7 +986,6 @@ export async function getConfigAsync(cwd: string, signal?: AbortSignal): Promise
 			const controller = new AbortController();
 			const entry: InFlightConfigLoad = {
 				controller,
-				waiters: 0,
 				superseded: false,
 				promise: loadConfigAsync(cwd, controller.signal)
 					.then(config => {
@@ -888,11 +998,12 @@ export async function getConfigAsync(cwd: string, signal?: AbortSignal): Promise
 						if (inFlightConfigs.get(cwd) === entry) inFlightConfigs.delete(cwd);
 					}),
 			};
+			// Discovery outlives individual caller deadlines so later calls reuse the cached result.
+			void entry.promise.catch(() => {});
 			inFlightConfigs.set(cwd, entry);
 			load = entry;
 		}
 
-		load.waiters++;
 		try {
 			const config = await untilAborted(signal, load.promise);
 			throwIfAborted(signal);
@@ -900,11 +1011,6 @@ export async function getConfigAsync(cwd: string, signal?: AbortSignal): Promise
 		} catch (error) {
 			throwIfAborted(signal);
 			if (!load.superseded) throw error;
-		} finally {
-			if (--load.waiters === 0 && inFlightConfigs.get(cwd) === load) {
-				inFlightConfigs.delete(cwd);
-				load.controller.abort();
-			}
 		}
 	}
 }
@@ -921,11 +1027,9 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 	const inTypescriptRoot = activateNestedServers(config, filePath);
 	const matches: Array<[string, ServerConfig]> = [];
 	const nested = config.nested;
-	const typescriptServerRoot = nested?.typescriptServerRoot;
-	// A nested provider override must not remove the root's native server.
 	const providerTs =
-		typescriptServerRoot && inTypescriptRoot && !nested.skipDefaultTypescriptSelection
-			? preferredProviderTypescriptServer(config.servers, nested.providerOwned)
+		inTypescriptRoot && !nested?.skipDefaultTypescriptSelection
+			? preferredProviderTypescriptServer(config.servers, nested?.providerOwned)
 			: undefined;
 
 	for (const [name, serverConfig] of Object.entries(config.servers)) {

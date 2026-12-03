@@ -6359,14 +6359,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cfgLspLazy.get(settings) ? "available" : "connecting",
 			);
 			lspServers = startupLspServers;
+			const lspWarmupAbort = new AbortController();
+			disposeCallbacks.add(() => lspWarmupAbort.abort());
 			let lspWarmupStarted = false;
 			const startLspWarmup = () => {
-				if (lspWarmupStarted || (startupLspServers.length === 0 && !hasLspConfigProvider())) return;
+				if (
+					lspWarmupStarted ||
+					lspWarmupAbort.signal.aborted ||
+					(startupLspServers.length === 0 && !hasLspConfigProvider())
+				) {
+					return;
+				}
 				lspWarmupStarted = true;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
-						const result = await logger.time("warmupLspServers", warmupLspServers, cwd);
+						const result = await logger.time("warmupLspServers", warmupLspServers, cwd, {
+							signal: lspWarmupAbort.signal,
+						});
+						if (lspWarmupAbort.signal.aborted) return;
 						const startupByName = new Map(startupLspServers.map(server => [server.name, server] as const));
 						const warmedServers = result.servers.map(next => {
 							const server = startupByName.get(next.name);
@@ -6383,6 +6394,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						};
 						if (!cfgStartupQuiet.get(settings)) eventBus.emit(LSP_STARTUP_EVENT_CHANNEL, event);
 					} catch (error) {
+						if (lspWarmupAbort.signal.aborted) return;
 						const errorMessage = error instanceof Error ? error.message : String(error);
 						logger.warn("LSP server warmup failed", { cwd, error: errorMessage });
 						for (const server of startupLspServers) {

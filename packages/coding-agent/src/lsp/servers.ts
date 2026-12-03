@@ -52,6 +52,8 @@ export interface LspWarmupResult {
 export interface LspWarmupOptions {
 	/** Called when starting to connect to servers */
 	onConnecting?: (serverNames: string[]) => void;
+	/** Cancels this warmup waiter without aborting shared config discovery. */
+	signal?: AbortSignal;
 }
 
 export function discoverStartupLspServers(
@@ -75,7 +77,10 @@ export function discoverStartupLspServers(
  * @returns Status of each server that was started
  */
 export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = await getConfigAsync(cwd);
+	const signal = options?.signal;
+	throwIfAborted(signal);
+	const config = await getConfigAsync(cwd, signal);
+	throwIfAborted(signal);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -88,10 +93,17 @@ export async function warmupLspServers(cwd: string, options?: LspWarmupOptions):
 	// Servers that don't respond quickly will be initialized lazily on first use
 	const results = await Promise.allSettled(
 		lspServers.map(async ([name, serverConfig]) => {
-			const client = await getOrCreateClient(serverConfig, cwd, serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS);
+			throwIfAborted(signal);
+			const client = await getOrCreateClient(
+				serverConfig,
+				cwd,
+				serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS,
+				signal,
+			);
 			return { name, client, fileTypes: serverConfig.fileTypes };
 		}),
 	);
+	throwIfAborted(signal);
 
 	for (let i = 0; i < results.length; i++) {
 		const result = results[i];

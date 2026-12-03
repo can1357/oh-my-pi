@@ -13,7 +13,7 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { configCache, getConfigAsync, getServersForFile } from "./config";
+import { configCache, getConfigAsync, getServersForFile, type LspConfig } from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -189,6 +189,7 @@ interface PendingWritethrough {
 interface RunLspWritethroughOptions {
 	contentAlreadyWritten?: boolean;
 	onCommitted?: WritethroughCommitHook;
+	preloadedConfig?: LspConfig;
 }
 
 interface LspWritethroughBatchRequest {
@@ -517,7 +518,7 @@ async function runLspWritethrough(
 	};
 	if (!enableFormat && !enableDiagnostics) return commitWithoutLsp();
 
-	let config = configCache.get(cwd);
+	let config = runOptions?.preloadedConfig ?? configCache.get(cwd);
 	if (!config) {
 		if (budgetExpired()) return commitWithoutLsp();
 		try {
@@ -746,9 +747,23 @@ async function flushWritethroughBatch(
 	if (batch.length === 0) {
 		return { finalContent: "" };
 	}
-	// All entries share one cwd and budget. A discovery timeout exhausts
-	// the flush's LSP budget, so later entries never restart the provider.
-	const budget = createWritethroughBudget(signal);
+	// Share one discovery attempt across the flush so a slow provider never multiplies
+	// the timeout by batch size, while giving each entry its own formatting/diagnostics budget.
+	let preloadedConfig: LspConfig | undefined;
+	let discoveryBudget: WritethroughBudget | undefined;
+	if (options.enableFormat || options.enableDiagnostics) {
+		preloadedConfig = configCache.get(cwd);
+		if (!preloadedConfig) {
+			discoveryBudget = createWritethroughBudget(signal);
+			try {
+				preloadedConfig = await getConfigAsync(cwd, discoveryBudget.signal);
+			} catch (error) {
+				throwIfAborted(signal);
+				if (!discoveryBudget.timeout.aborted) throw error;
+			}
+		}
+	}
+	const discoveryTimedOut = !preloadedConfig && discoveryBudget?.timeout.aborted === true;
 	const results: Array<FileDiagnosticsResult | undefined> = [];
 	const finalContents = new Map<string, string>();
 	let requestedFormatted = false;
@@ -773,18 +788,23 @@ async function flushWritethroughBatch(
 				onDeferredDiagnostics: bundle.onDeferredDiagnostics,
 				signal: bundle.signal,
 			} as const);
+		const entryBudget = discoveryTimedOut && discoveryBudget ? discoveryBudget : createWritethroughBudget(signal);
 		const diag = await runLspWritethrough(
 			entry.dst,
 			content,
 			cwd,
 			options,
 			entry.changeType,
-			budget,
+			entryBudget,
 			signal,
 			entry.file,
 			deferredInner,
 			// Earlier entries ran their own calls' hooks when those calls wrote them.
-			{ contentAlreadyWritten: true, onCommitted: entry.dst === requestedDst ? onCommitted : undefined },
+			{
+				contentAlreadyWritten: true,
+				onCommitted: entry.dst === requestedDst ? onCommitted : undefined,
+				preloadedConfig,
+			},
 		);
 		finalContents.set(entry.dst, diag.finalContent);
 		if (entry.dst === requestedDst && diag.formatted) {
