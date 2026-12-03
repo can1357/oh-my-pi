@@ -5422,8 +5422,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// The retry role follows the explicit default entry, as the task executor records it,
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
-		// The recorded role is also the one `/new` re-seeds the fast tier from.
-		const retryRole = aliasRole ?? modelPatternRetryFallbackRole;
+		// A pinned retry role a deferred pattern installed (`subagent:<id>`) outranks the role a deferred
+		// `--model <role>` alias landed on; that alias role is the one `/new` re-seeds the fast tier from.
+		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole ?? deferredModelRole;
 		const recordInitialModelChange = (initialModel: string) => {
 			sessionManager.appendModelChange(initialModel);
 			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
@@ -5445,9 +5446,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							obfuscator,
 						);
 			agent.replaceMessages(restored.messages);
-			// Only an explicit role alias re-owns a resumed branch; any other explicit model
-			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && aliasRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			// Only an explicit role alias re-owns a resumed branch (a deferred one too, unless a pinned retry
+			// role owns its chain); any other explicit model (subagent revival, SDK callers) keeps the role its
+			// history recorded.
+			const reownRole = options.modelRole ?? (modelPatternRetryFallbackRole ? undefined : deferredModelRole);
+			if (model && reownRole) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
