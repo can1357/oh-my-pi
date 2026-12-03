@@ -44,6 +44,7 @@
 
 ### Fixed
 
+- Reading a `skill://` name that is not a loaded skill no longer rebuilds the system prompt mid-session when skills changed on disk, which re-read rules and context files and dropped the provider prompt cache; newly found skills are announced in the transcript instead ([#21526](https://github.com/can1357/oh-my-pi/issues/21526))
 - IRC messages to a busy agent now interrupt it with `interruptMode: wait` too: a running bash or eval moves to the background so the message is read right away, instead of waiting for the command to finish
 - The shell's `fd --prune` lists each matching directory and skips only its contents, instead of printing nothing
 - Relay `tab.downloads()` no longer returns `[]`, and `tab.waitForDownload()` no longer hangs, for downloads started in a popup or new tab or held behind Chrome's multiple-downloads prompt: relay downloads now come from Chrome's own download list, attributed to the omp tab that started them (never another tab's), and a wait that times out names what it saw

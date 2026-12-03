@@ -472,7 +472,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 				expect(await readText(session, "skill://no-such-skill")).toContain("Unknown skill: no-such-skill");
 			}
 			expect(rediscoveries).toHaveBeenCalledTimes(1);
-			// A pass that found no new skill keeps the list (and the prompt built from it).
+			// A pass that found no new skill keeps the list.
 			expect(session.skills).toBe(skills);
 
 			// Within the interval a skill created since the last pass is not seen yet; once it passes, it is.
@@ -485,6 +485,18 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		} finally {
 			setSystemTime();
 		}
+	});
+
+	it("a rediscovery for an unknown name leaves the system prompt as it was", async () => {
+		const session = await startSession();
+		const prompt = session.systemPrompt;
+		// Disk drift since the prompt was built: a skill added and a context file written.
+		writeProjectSkill(tempDir, "added-skill", "Body of the added skill.");
+		fs.writeFileSync(path.join(tempDir, "AGENTS.md"), "Context written after the session started.\n");
+
+		expect(await readText(session, "skill://does-not-exist")).toContain("Unknown skill: does-not-exist");
+		expect(await readText(session, "skill://added-skill")).toContain("Body of the added skill.");
+		expect(session.systemPrompt).toBe(prompt);
 	});
 
 	it("a copied list resolves a namespaced skill the holder's current list gained, and bare paths in the older skill", async () => {
