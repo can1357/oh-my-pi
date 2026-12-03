@@ -1,0 +1,33 @@
+<<<<<<<
+[tasks."test:reauth-notice"]
+description = "Persistent account recovery notices through broker, SDK, and TUI"
+run = ["bun test packages/coding-agent/test/reauth-notice.test.ts packages/coding-agent/test/sdk-credential-disabled-bridge.test.ts", "bun packages/coding-agent/test/fixtures/reauth-tui.ts"]
+
+[tasks."test:reauth-regression"]
+description = "Auth broker login, snapshots, fallback, and notice consumer regressions"
+run = "bun test packages/ai/test/auth-broker-disabled-credentials.test.ts packages/ai/test/auth-broker-remote-store.test.ts packages/ai/test/auth-broker-local-providers.test.ts packages/coding-agent/test/event-controller-error-banner.test.ts packages/coding-agent/test/print-mode-working-indicator.test.ts packages/coding-agent/test/reauth-notice.test.ts packages/coding-agent/test/sdk-credential-disabled-bridge.test.ts packages/coding-agent/test/rpc-wire/generated.test.ts"
+
+[tasks."proof:reauth-tui"]
+description = "Throwaway loopback broker and real terminal recovery fixture (no real credentials)"
+run = "bun packages/coding-agent/test/fixtures/reauth-tui.ts"
+
+[tasks."test:stop-obligations"]
+description = "Stop-hook obligations: a blocked stop persists until its hook clears it, escalates to the hook's action, and never ends as success"
+run = "bun test --cwd packages/coding-agent test/stop-obligations.test.ts test/agent-session-stop-obligations.test.ts test/stop-obligations-real-session.test.ts test/agent-session-session-stop-will-continue.test.ts test/agent-session-concurrent.test.ts test/extensions-runner.test.ts test/rpc-wire"
+=======
+[tasks."test:resume-performance"]
+description = "Verify bounded resume lookup and migrated SQL transcript storage"
+run = '''
+set -eu
+BUN="$(mise which bun)"
+exec env -u SESSIONS_DB_URL -u OMP_SESSION_DB_URL -u OMP_SESSION_PATH_PREFIX_ALIAS -u OMP_TEST_SQL_POSTGRES_URL -u OMP_TEST_SQL_MYSQL_URL PI_CODING_AGENT_DIR=/tmp PI_CONFIG_DIR=.nonexistent "$BUN" --env-file=/dev/null test --preload ./packages/coding-agent/test/preload-session-store.ts packages/coding-agent/test/session-listing-cache.test.ts packages/coding-agent/test/session/sql-session-storage.test.ts packages/coding-agent/test/session/sql-session-storage-migrated.test.ts packages/coding-agent/test/session/sql-session-storage-manager.test.ts packages/coding-agent/test/session/sql-session-storage-mysql-noop.test.ts packages/coding-agent/test/session/sql-session-storage-postgres.test.ts packages/coding-agent/test/session/sql-session-storage-mysql.test.ts
+'''
+
+[tasks."test:resume-regression"]
+description = "Verify moved, aliased, remote-only and cross-project resume callers"
+run = '''
+set -eu
+BUN="$(mise which bun)"
+exec env -u SESSIONS_DB_URL -u OMP_SESSION_DB_URL -u OMP_SESSION_PATH_PREFIX_ALIAS -u OMP_TEST_SQL_POSTGRES_URL PI_CODING_AGENT_DIR=/tmp PI_CONFIG_DIR=.nonexistent "$BUN" --env-file=/dev/null test --preload ./packages/coding-agent/test/preload-session-store.ts packages/coding-agent/test/session-transfer-resume-moved.test.ts packages/coding-agent/test/session-manager/file-operations.test.ts packages/coding-agent/test/main-cross-project-resume.test.ts packages/coding-agent/test/main-session-resolution-error.test.ts packages/coding-agent/test/session-symlinked-transcripts.test.ts packages/coding-agent/test/slash-commands/resume.test.ts packages/coding-agent/test/session/resume-title-sql-storage.test.ts packages/coding-agent/test/session/sql-resume-stale-index.test.ts packages/coding-agent/test/session/session-path-alias.test.ts packages/coding-agent/test/session/sql-header-bound.test.ts
+'''
+>>>>>>>
