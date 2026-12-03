@@ -34,7 +34,7 @@ import {
 	trailingOutsidePreservedPlaceholderChunk,
 	transformOutsidePlaceholdersTracked,
 } from "./placeholder-scan";
-import { advanceRegexAfterEmptyMatch, compileSecretRegex, requiredLiteral } from "./regex";
+import { advanceRegexAfterEmptyMatch, compileSecretRegex, regexMayMatchWhitespace, requiredLiteral } from "./regex";
 import { RegistryRevision, TrackedMap, TrackedSet } from "./registry-revision";
 import {
 	ensureDistinctReplacement,
@@ -85,6 +85,14 @@ interface CompiledRegexEntry {
 	 */
 	scanProbe: RegExp | null;
 	ignoreCase: boolean;
+	/** A match, or what its lookahead reads, can include whitespace, so it can cross a token boundary. */
+	spansWhitespace: boolean;
+	/**
+	 * Global search for `scanProbes` of a `spansWhitespace` entry. Its matches
+	 * start at or after one (a leading or lookbehind literal), so a stream holds
+	 * text from the first one no match covers yet. Null otherwise.
+	 */
+	streamProbe: RegExp | null;
 }
 
 /** One regex-entry match: the entry's index and the match's range. */
@@ -148,6 +156,42 @@ const ANONYMOUS_PLACEHOLDER_INFO: SecretPlaceholderInfo = Object.freeze({});
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue | undefined };
 export type JsonRecord = { [key: string]: JsonValue | undefined };
+
+/**
+ * Trailing characters a stream holds while a regex entry without probes can
+ * match whitespace: a longer secret spanning several tokens can show its first
+ * ones before its last one arrives.
+ */
+const STREAM_SPAN_WINDOW = 64;
+
+const WHITESPACE_RE = /\s/;
+
+/** The largest index in `floor..end` that starts a token (follows whitespace), else `floor`. */
+function tokenBoundary(text: string, end: number, floor: number): number {
+	for (let at = end; at > floor; at--) if (WHITESPACE_RE.test(text[at - 1]!)) return at;
+	return floor;
+}
+
+/** Start of the longest proper prefix of `literal` that ends `text` (one still arriving), else `text.length`. */
+function arrivingStart(text: string, literal: string, ignoreCase: boolean): number {
+	const needle = ignoreCase ? literal.toLowerCase() : literal;
+	for (let at = Math.max(0, text.length - literal.length + 1); at < text.length; at++) {
+		const tail = ignoreCase ? text.slice(at).toLowerCase() : text.slice(at);
+		if (needle.startsWith(tail)) return at;
+	}
+	return text.length;
+}
+
+/** Lowest start among matches one list has and the other lacks. */
+function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpan[]): number | undefined {
+	const key = (match: RegexMatchSpan) => `${match.entry}:${match.start}:${match.end}`;
+	const inA = new Set(a.map(key));
+	const inB = new Set(b.map(key));
+	let first: number | undefined;
+	for (const match of a) if (!inB.has(key(match))) first = Math.min(first ?? match.start, match.start);
+	for (const match of b) if (!inA.has(key(match))) first = Math.min(first ?? match.start, match.start);
+	return first;
+}
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
 const NO_VALUES: readonly string[] = [];
@@ -411,6 +455,7 @@ export class SecretObfuscator {
 						: null;
 				const derived = declared === null ? requiredLiteral(regex) : undefined;
 				const scanProbes = derived === undefined ? declared : gateableProbes(regex, [derived]);
+				const spansWhitespace = regexMayMatchWhitespace(regex);
 				regexEntries.push({
 					regex,
 					mode,
@@ -420,6 +465,11 @@ export class SecretObfuscator {
 					scanProbes,
 					scanProbe: scanProbes && probeDetector(regex, scanProbes),
 					ignoreCase: regex.ignoreCase,
+					spansWhitespace,
+					streamProbe:
+						spansWhitespace && scanProbes
+							? buildLiteralDetector(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
+							: null,
 				});
 			} catch {
 				// Invalid regex — skip silently (validation happens at load time)
@@ -762,11 +812,85 @@ export class SecretObfuscator {
 		}
 	}
 
-	/** Every non-empty regex-entry match in `text`, in entry order. */
-	#regexMatches(text: string): RegexMatchSpan[] {
+	/**
+	 * Where a still-growing `text` can be cut for display: the end of the
+	 * longest prefix that {@link obfuscate} redacts the same way however the text
+	 * goes on. The cut sits on a whitespace boundary before the trailing token
+	 * (it can still grow into a secret or a placeholder), before a configured
+	 * literal still arriving, and before any match it would sever or that
+	 * reaches the end. A regex entry whose matches can include whitespace also
+	 * holds text from the first of its probes no match covers yet, or, without
+	 * probes, the last {@link STREAM_SPAN_WINDOW} characters.
+	 *
+	 * `from` resumes from a cut this returned for a prefix of `text`: scanning
+	 * starts there and the result is never below it. Mints no placeholders.
+	 */
+	streamPrefixEnd(text: string, from = 0): number {
+		if (!this.obfuscates()) return text.length;
+		let end = tokenBoundary(text, text.length, from);
+		if (end === from) return from;
+		const spans: [number, number][] = [];
+		this.#syncLiteralCaches();
+		for (const literal of this.#configuredLiterals) {
+			for (let at = text.indexOf(literal, from); at !== -1; at = text.indexOf(literal, at + 1)) {
+				spans.push([at, at + literal.length]);
+			}
+			end = Math.min(end, arrivingStart(text, literal, false));
+		}
+		const matches = this.#regexMatches(text, from);
+		for (const match of matches) {
+			spans.push([match.start, match.end]);
+			// A match reaching the end can still grow.
+			if (match.end === text.length) end = Math.min(end, match.start);
+		}
+		for (const [index, entry] of this.#regexEntries.entries()) {
+			if (entry.spansWhitespace) end = Math.min(end, this.#spanHold(index, entry, text, from, matches));
+		}
+		for (;;) {
+			end = tokenBoundary(text, Math.max(end, from), from);
+			const severed = spans.find(([start, spanEnd]) => start < end && end < spanEnd);
+			if (severed !== undefined) {
+				end = severed[0];
+				continue;
+			}
+			if (end === from) return from;
+			// A match can depend on context past its end (lookahead, `\b`, `$`):
+			// the prefix must reproduce the whole text's matches before the cut.
+			const differs = firstDifference(
+				this.#regexMatches(text.slice(0, end), from),
+				matches.filter(match => match.start < end),
+			);
+			if (differs === undefined) return end;
+			end = differs;
+		}
+	}
+
+	/** Where text a `spansWhitespace` entry may still match from begins in a stream. */
+	#spanHold(
+		index: number,
+		entry: CompiledRegexEntry,
+		text: string,
+		from: number,
+		matches: readonly RegexMatchSpan[],
+	): number {
+		const probe = entry.streamProbe;
+		if (probe === null) return text.length - STREAM_SPAN_WINDOW;
+		let hold = text.length;
+		for (const literal of entry.scanProbes!) hold = Math.min(hold, arrivingStart(text, literal, entry.ignoreCase));
+		probe.lastIndex = from;
+		for (let found = probe.exec(text); found !== null && found.index < hold; found = probe.exec(text)) {
+			const at = found.index;
+			if (!matches.some(match => match.entry === index && match.start <= at && at < match.end)) hold = at;
+		}
+		probe.lastIndex = 0;
+		return hold;
+	}
+
+	/** Every non-empty regex-entry match in `text` starting at or after `from`, in entry order. */
+	#regexMatches(text: string, from = 0): RegexMatchSpan[] {
 		const matches: RegexMatchSpan[] = [];
 		for (const [entry, { regex }] of this.#regexEntries.entries()) {
-			regex.lastIndex = 0;
+			regex.lastIndex = from;
 			for (;;) {
 				const match = regex.exec(text);
 				if (match === null) break;
