@@ -605,6 +605,44 @@ describe("pickElectronTarget", () => {
 		});
 	});
 
+	test.skipIf(process.platform !== "linux")(
+		"reuses Chromium whose launcher execs a wrapper by absolute path",
+		async () => {
+			// /usr/bin/google-chrome-stable can be a script of its own that execs /opt/google/chrome/google-chrome.
+			await using root = await TempDir.create("omp-browser-chain-");
+			using cdp = serveJson();
+			const launcher = root.join("bin", "google-chrome-stable");
+			const wrapper = root.join("opt", "google-chrome");
+			const profile = `--user-data-dir=${root.join("profile")}`;
+			const browser = await copyBun(root.join("opt", "chrome"));
+			await Bun.write(wrapper, '#!/bin/bash\nHERE="$(dirname "$0")"\nexec -a "$0" "$HERE/chrome" "$@"\n');
+			await Bun.write(launcher, `#!/bin/bash\nexec ${wrapper} $CHROME_USER_FLAGS "$@"\n`);
+			await fs.chmod(wrapper, 0o755);
+			await fs.chmod(launcher, 0o755);
+			await using child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await fs.readlink(`/proc/${child.pid}/exe`)).toBe(await fs.realpath(browser));
+			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toEqual({
+				cdpUrl: `http://127.0.0.1:${cdp.port}`,
+				pid: child.pid,
+			});
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"does not follow a launcher into a program that is no browser",
+		async () => {
+			await using root = await TempDir.create("omp-browser-helper-");
+			using cdp = serveJson();
+			const launcher = root.join("bin", "google-chrome-stable");
+			const helper = await copyBun(root.join("opt", "launch-helper"));
+			const profile = `--user-data-dir=${root.join("profile")}`;
+			await Bun.write(launcher, `#!/bin/bash\nexec ${helper} "$@"\n`);
+			await fs.chmod(launcher, 0o755);
+			await using _child = await spawnReady(launcher, [profile, `--remote-debugging-port=${cdp.port}`]);
+			expect(await findReusableCdp(launcher, { appArgs: [profile] })).toBeNull();
+		},
+	);
+
 	test.skipIf(process.platform === "win32")(
 		"reuses Chromium started by a compiled launcher through its profile lock",
 		async () => {
