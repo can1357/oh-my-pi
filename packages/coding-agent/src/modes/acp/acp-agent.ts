@@ -148,6 +148,8 @@ const SPEECH_MODELS_LIST_METHOD = "speech.models.list";
  * itself and keeps owning the turn.
  */
 const SESSION_STEERING_METHOD = "_session/steering";
+/** ACP `session/delete`: closes the session and removes its transcript from the session store. */
+const SESSION_DELETE_METHOD = "session/delete";
 /**
  * Delay between `session/new` (or `session/load` / `session/resume` /
  * `unstable_session/fork`) returning and the agent firing the first
@@ -1096,6 +1098,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					delete: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1747,6 +1750,9 @@ export class AcpAgent implements Agent {
 				enableProvider(providerId);
 				return { enabled: true };
 			}
+			case SESSION_DELETE_METHOD:
+				if (typeof params.sessionId !== "string") throw RequestError.invalidParams(undefined, "sessionId required");
+				return await this.#deleteSession(params.sessionId);
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
 			default:
@@ -3512,6 +3518,24 @@ export class AcpAgent implements Agent {
 			mapped[value.name] = value.value;
 		}
 		return mapped;
+	}
+
+	async #deleteSession(sessionId: string): Promise<Record<string, unknown>> {
+		const record = this.#sessions.get(sessionId);
+		let manager: SessionManager;
+		let sessionPath: string | undefined;
+		if (record) {
+			manager = record.session.sessionManager;
+			sessionPath = manager.getSessionFile();
+			await this.#closeManagedSession(sessionId, record);
+		} else {
+			const stored = await this.#findStoredSessionById(sessionId);
+			if (!stored) throw RequestError.resourceNotFound(sessionId);
+			sessionPath = stored.path;
+			manager = await SessionManager.open(stored.path);
+		}
+		if (sessionPath) await manager.dropSession(sessionPath);
+		return {};
 	}
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
