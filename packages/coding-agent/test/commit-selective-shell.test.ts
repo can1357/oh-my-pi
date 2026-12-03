@@ -403,4 +403,35 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		expect(draft.selection().map(change => change.path)).toEqual(["p1.txt", "p2.txt", "zz.end"]);
 		expect(draft.summary()).not.toContain("Unrecorded");
 	});
+
+	// Git's own writes are seen only through seccomp tracking.
+	it.skipIf(!hasSeccompTracking())("skips files Git leaves exactly as HEAD records them", async () => {
+		const root = await repoWith({ "f1.txt": "one\n", "f2.txt": "two\n" });
+		await commitFiles(root, { "f1.txt": "one\nchanged\n" });
+		const worktree = path.join(await tempDir(trackedFilesPrefix("omp-shell-journal-wt-")), "wt");
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+		await runJournaled(
+			[
+				`git worktree add -q --detach '${worktree}' HEAD~1`,
+				`echo mine > '${worktree}/mine.txt'`,
+				`echo more >> '${worktree}/f2.txt'`,
+				// Content other than HEAD's is a change, whoever wrote it.
+				"git checkout -q HEAD~1 -- f1.txt",
+				"echo end > zz.end",
+			].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
+		expect(records.map(record => record.path).sort()).toEqual(
+			[
+				path.join(root, "f1.txt"),
+				path.join(root, "zz.end"),
+				path.join(worktree, "f2.txt"),
+				path.join(worktree, "mine.txt"),
+			].sort(),
+		);
+	});
 });

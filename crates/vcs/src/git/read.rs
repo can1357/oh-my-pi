@@ -9,6 +9,7 @@ use gix::bstr::ByteSlice;
 
 use super::{
 	GitRepo,
+	filter::WorktreeFilter,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
@@ -1029,6 +1030,52 @@ impl GitRepo {
 			},
 			max_bytes,
 		))
+	}
+
+	/// Whether worktree `data` at repo-relative `path` (`/`-separated) is the
+	/// blob HEAD records there, compared as `git add` would stage it (clean
+	/// filters, line endings). `false` when HEAD is unborn or holds no file at
+	/// `path`, and for reftable repositories, which cannot be read in-process.
+	///
+	/// # Errors
+	///
+	/// Fails when the repository, HEAD's commit or tree, or a clean filter
+	/// cannot be read.
+	pub fn head_holds(&self, path: &str, data: &[u8]) -> Result<bool> {
+		const OP: &str = "git ls-tree";
+		if self.is_reftable() {
+			return Ok(false);
+		}
+		let repo = self.gix()?;
+		let mut head = repo.head().map_err(|e| Error::backend(OP, e))?;
+		if head.is_unborn() {
+			return Ok(false);
+		}
+		let tree = head
+			.peel_to_commit()
+			.map_err(|e| Error::backend(OP, e))?
+			.tree()
+			.map_err(|e| Error::backend(OP, e))?;
+		let Some(entry) = tree
+			.lookup_entry_by_path(path)
+			.map_err(|e| Error::backend(OP, e))?
+			.filter(|entry| entry.mode().is_blob())
+		else {
+			return Ok(false);
+		};
+		let id = entry.object_id();
+		let blob_id = |data: &[u8]| {
+			gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+				.map_err(|e| Error::backend(OP, e))
+		};
+		// Checkouts without conversion match byte for byte; only a mismatch pays
+		// for the filter pipeline.
+		if blob_id(data)? == id {
+			return Ok(true);
+		}
+		let staged =
+			WorktreeFilter::renormalizing(&repo, OP)?.worktree_to_git(path, data.to_vec())?;
+		Ok(blob_id(&staged)? == id)
 	}
 
 	/// Resolve Git LFS's local object directory.

@@ -7,7 +7,8 @@
 //! and calls the host only when a new one exceeds it, so a run costs at most
 //! three calls however many files it touches. Change tracking covers small
 //! host text files inside Git worktrees, respecting destination ignore
-//! rules and privacy boundaries. [`TouchSession`] applies the same policy.
+//! rules and privacy boundaries, and skips files left exactly as HEAD records
+//! them (Git's own checkouts). [`TouchSession`] applies the same policy.
 
 use std::{
 	collections::HashMap,
@@ -21,6 +22,7 @@ use std::{
 use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
+use omp_vcs::git::GitRepo;
 use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
 use parking_lot::Mutex;
 
@@ -207,6 +209,8 @@ impl Tracked {
 struct Policy {
 	privacy: Privacy,
 	tracked: Mutex<Tracked>,
+	/// Repositories [`Policy::committed`] opened, by checkout root.
+	repos:   Mutex<HashMap<PathBuf, GitRepo>>,
 }
 
 impl Policy {
@@ -225,13 +229,36 @@ impl Policy {
 		self.tracked.lock().eligibility(parent, true) == Some(false)
 	}
 
-	/// An observed rule change invalidates its branch (including cached
-	/// absences). Preserve the pre-removal policy for reporting deletions of
-	/// a whole checkout. Unobserved topology changes are rechecked next run.
-	fn changed(&self, path: &Path) {
+	/// Notes a change the collector found; whether to report it. An observed
+	/// rule change invalidates its branch (including cached absences).
+	/// Preserve the pre-removal policy for reporting deletions of a whole
+	/// checkout. Unobserved topology changes are rechecked next run.
+	fn changed(&self, path: &Path, after: Option<&[u8]>) -> bool {
 		if path.file_name().is_some_and(|name| name == ".gitignore") {
 			self.tracked.lock().invalidate_rules(path);
 		}
+		!after.is_some_and(|after| self.committed(path, after))
+	}
+
+	/// Whether `path` now holds exactly the blob its worktree's HEAD records:
+	/// content Git materialized (`worktree add`, clone, checkout, switch,
+	/// reset, merge), not an edit, and with nothing to commit. A failed probe
+	/// counts as an edit.
+	fn committed(&self, path: &Path, after: &[u8]) -> bool {
+		let Some(Ok(Some(found))) = path.parent().map(GitRepo::discover) else {
+			return false;
+		};
+		let mut repos = self.repos.lock();
+		let repo = repos.entry(found.root().to_owned()).or_insert(found);
+		let Some(relative) = path
+			.strip_prefix(repo.root())
+			.ok()
+			.and_then(Path::to_str)
+			.map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"))
+		else {
+			return false;
+		};
+		repo.head_holds(&relative, after).unwrap_or(false)
 	}
 }
 
@@ -331,7 +358,9 @@ impl ChangeSink for FileChangeSink {
 		let Some(handler) = &self.handler else {
 			return;
 		};
-		self.policy.changed(&path);
+		if !self.policy.changed(&path, after.as_deref()) {
+			return;
+		}
 		let bytes = before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len);
 		let Some(change) = file_change(path, before, after) else {
 			return;
@@ -389,8 +418,9 @@ impl ChangeSink for Collected {
 	}
 
 	fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
-		self.policy.changed(&path);
-		self.changes.lock().extend(file_change(path, before, after));
+		if self.policy.changed(&path, after.as_deref()) {
+			self.changes.lock().extend(file_change(path, before, after));
+		}
 	}
 }
 
