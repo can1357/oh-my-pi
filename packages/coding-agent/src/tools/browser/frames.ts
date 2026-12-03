@@ -1,4 +1,4 @@
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { markHandled } from "../run-scope";
 import { ToolError, throwIfAborted } from "../tool-errors";
@@ -18,6 +18,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { urlMatcher } from "./network";
 import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
@@ -153,7 +154,50 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
+/** The most frames, and the longest URL, a `tab.frame()` refusal lists; `tab.frames()` returns them all in full. */
+const LISTED_FRAMES = 10;
+const LISTED_URL_CHARS = 200;
+
+/**
+ * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
+ * whose URL contains `query` or matches its `*` glob, as `tab.waitForUrl()` reads it. Several matches, or none,
+ * throw a {@link ToolError} listing the frames it could have meant.
+ */
+export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(children: readonly T[], query: string): T {
+	const matches = typeof query === "string" && query.trim() ? urlMatcher(query) : undefined;
+	const found = matches ? children.filter(frame => matches(frame.url)) : [];
+	if (found.length === 1) return found[0]!;
+	const quoted = JSON.stringify(query);
+	if (found.length > 1) {
+		throw new ToolError(
+			`tab.frame(${quoted}) matches ${found.length} frame URLs; pass more of the URL, the frame name, or its <iframe> selector:\n${frameList(found)}`,
+		);
+	}
+	if (children.length === 0) throw new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
+	throw new ToolError(
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or frame URL; the page's child frames:\n${frameList(children)}`,
+	);
+}
+
+/** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
+function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
+	let shortened = frames.length > LISTED_FRAMES;
+	const lines = frames.slice(0, LISTED_FRAMES).map(frame => {
+		const parsed = URL.parse(frame.url);
+		let label: string;
+		if (parsed?.protocol === "http:" || parsed?.protocol === "https:") {
+			label = `${parsed.origin}${parsed.pathname}${parsed.search || parsed.hash ? "?…" : ""}`;
+		} else if (parsed?.protocol === "about:") label = frame.url;
+		else label = parsed ? `${parsed.protocol}…` : "";
+		if (label !== frame.url || label.length > LISTED_URL_CHARS) shortened = true;
+		return `- ${frame.name ? `name ${JSON.stringify(frame.name)}, ` : ""}${truncate(label, LISTED_URL_CHARS)}`;
+	});
+	if (frames.length > LISTED_FRAMES) lines.push(`- and ${frames.length - LISTED_FRAMES} more`);
+	if (shortened) lines.push("tab.frames() lists every frame with its full URL.");
+	return lines.join("\n");
+}
+
+/** Resolve a frame by owning-element selector, exact frame name or URL, else as {@link pickFrame} reads a URL. */
 export async function resolveFrame(
 	page: Page,
 	selectorOrNameOrUrl: string,
@@ -177,11 +221,16 @@ export async function resolveFrame(
 	} finally {
 		await element?.dispose().catch(() => undefined);
 	}
-	const frame = page
-		.frames()
-		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
-	return frame;
+	const frames = page.frames();
+	const exact = frames.find(
+		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
+	);
+	if (exact) return exact;
+	const mainFrame = page.mainFrame();
+	const children = frames
+		.filter(frame => frame !== mainFrame)
+		.map(frame => ({ frame, name: frame.name(), url: frame.url() }));
+	return pickFrame(children, selectorOrNameOrUrl).frame;
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */

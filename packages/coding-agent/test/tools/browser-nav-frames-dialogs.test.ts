@@ -49,6 +49,12 @@ const server = Bun.serve({
 				{ headers },
 			);
 		}
+		if (pathname === "/frames-by-url") {
+			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
+			return new Response(`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe>`, {
+				headers,
+			});
+		}
 		if (pathname === "/observe-shadow-frame") {
 			const card = `http://localhost:${new URL(request.url).port}/card`;
 			return new Response(
@@ -299,6 +305,27 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		).toEqual(["run", expect.stringContaining("run"), expect.stringContaining("selector must be a string")]);
 		await tab.chain(["frame", "#f"], ["fill", "#in", "direct"]);
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
+	}, 30_000);
+
+	test("picks a frame by part of its URL, and lists the frames when the part fits several or none", async () => {
+		const tab = await open("frames-by-url");
+		const same = `${baseUrl}/card?same`;
+		const cross = `http://localhost:${server.port}/card?token=s3cret`;
+		const frameAt = (query: string) =>
+			tab.run<string>(`
+			try { return await (await tab.frame(${JSON.stringify(query)})).evaluate(() => location.href); }
+			catch (error) { return error.message; }
+		`);
+		expect(await frameAt("localhost")).toBe(cross);
+		expect(await frameAt("*localhost*/card*")).toBe(cross);
+		// The frame named "card" wins over the URLs that contain "card".
+		expect(await frameAt("card")).toBe(same);
+		for (const query of ["/card", "checkout"]) {
+			const refusal = await frameAt(query);
+			expect(refusal).toContain(`${baseUrl}/card`);
+			expect(refusal).toContain(`localhost:${server.port}/card`);
+			expect(refusal).not.toContain("s3cret");
+		}
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

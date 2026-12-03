@@ -50,7 +50,7 @@ import {
 	type ClipboardReadResult,
 	validateEmulateOptions,
 } from "../emulation";
-import type { BrowserFrameInfo } from "../frames";
+import { type BrowserFrameInfo, pickFrame } from "../frames";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { loadedKnownDevices, loadPuppeteer } from "../launch";
 import { parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
@@ -3296,7 +3296,7 @@ export class TernTab implements InProcessRunTab {
 		return result;
 	}
 
-	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL. */
+	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL, else as {@link pickFrame} reads a URL. */
 	async frame(selectorOrNameOrUrl: string): Promise<TernFrame> {
 		let spec: TernSelector | undefined;
 		try {
@@ -3308,15 +3308,22 @@ export class TernTab implements InProcessRunTab {
 			const found = await this.#kit<string | null>("frameOf", [spec]).catch(() => null);
 			if (found) return new TernFrame(this, found);
 		}
-		const match = (await this.frames()).find(
+		const exact = (await this.frames()).find(
 			frame =>
 				frame.parentId !== null &&
 				(frame.id === selectorOrNameOrUrl ||
 					frame.name === selectorOrNameOrUrl ||
 					frame.url === selectorOrNameOrUrl),
 		);
-		if (!match) throw new ToolError(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)}) found no matching frame`);
-		return new TernFrame(this, match.id);
+		if (exact) return new TernFrame(this, exact.id);
+		// A part of a URL matches the frame's live URL, or its `src` when cross-origin: `#frameUrls` is keyed by frame
+		// path, which a removed sibling shifts onto another frame.
+		const children = (await this.#kit<TernFrameInfo[]>("frames", [])).map(child => ({
+			id: child.path,
+			name: child.name ?? child.id ?? "",
+			url: child.url ?? child.src ?? "",
+		}));
+		return new TernFrame(this, pickFrame(children, selectorOrNameOrUrl).id);
 	}
 
 	/** The confirm/prompt Tern holds for a decision. */
