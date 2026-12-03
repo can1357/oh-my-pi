@@ -917,7 +917,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
-- `ttsr_triggered` (rule injection)
+- `ttsr_triggered` (rule injection), `ttsr_rewind_cancelled`
 - `todo_reminder`, `todo_auto_clear`
 - `irc_message`, `notice`, `goal_updated`
 - `queue_update`
@@ -1000,6 +1000,7 @@ report a manual compaction only through the `compact` response.
 | `retry_fallback_applied`                       | A retryable failure switched the session to the next model of a `retry.fallbackChains` chain.                                      | `from`, `to` (model selectors), `role`, `reason?` (the error)                                                                                  |
 | `retry_fallback_succeeded`                     | The fallback model answered.                                                                                                       | `model`, `role`                                                                                                                                |
 | `ttsr_triggered`                               | Rule injection: a TTSR rule matched the streamed output and its text was injected into the conversation.                           | `rules`: each rule object carries at least `name`, `path`, and `content`                                                                       |
+| `ttsr_rewind_cancelled`                        | A TTSR rewind ended without re-running the request (cancelled or skipped); the rewound request was the last of its turn.           | none                                                                                                                                           |
 | `goal_updated`                                 | Goal mode changed, through the `goal` command or the agent's `goal` tool.                                                          | `goal` (or `null`), `state?`                                                                                                                   |
 
 Every manual compaction sends exactly one start/end pair. When a configured
