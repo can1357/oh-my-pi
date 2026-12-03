@@ -11,7 +11,7 @@ import asyncio
 import itertools
 import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -142,6 +142,17 @@ _SEEDED_PHASES = [
 ]
 
 
+_OPENED_DBS: list[Database] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_opened_databases() -> Iterator[None]:
+    """`_make_inputs` opens its own `Database`; close it so its sqlite handle never outlives the test."""
+    yield
+    while _OPENED_DBS:
+        _OPENED_DBS.pop().close()
+
+
 def _make_inputs(
     tmp_path: Path, settings: Settings, *, session_has_jsonl: bool, slot_uid: int | None = None
 ) -> tuple[worker.TaskInputs, SimpleNamespace]:
@@ -164,6 +175,7 @@ def _make_inputs(
     issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug")
 
     db = Database(tmp_path / "robomp.sqlite")
+    _OPENED_DBS.append(db)
     github = SimpleNamespace()
 
     inputs = worker.TaskInputs(
