@@ -306,12 +306,44 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		title: "write: test.txt",
 		kind: "edit",
 		rawInput: { path: "test.txt", content: "hello" },
+		locations: [{ path: tempDir.join("test.txt") }],
 	});
 	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
 	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
 		"Always allow in this session",
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
+});
+
+it("does not turn extension tool source and destination arguments into file locations", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("publish_package");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName([tool.name]);
+	const input = { source: "github", destination: "npm" };
+	await run(tool.name, input);
+	expect(tool.executeCalls).toBe(1);
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.rawInput).toEqual(input);
+	expect(bridge.requests[0]!.locations).toEqual([]);
 });
 
 it("keeps the published traced intent as the ACP permission title", async () => {
