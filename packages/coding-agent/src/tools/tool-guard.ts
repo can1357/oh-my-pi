@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, AgentTool, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, EarlierToolCall, ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
 	type Answer,
 	type JudgeOptions,
@@ -33,6 +33,7 @@ import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" 
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
 import { isAskToolDetails } from "./details/ask";
+import { fileOrder, OBSERVED_BY } from "./earlier-calls";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	cfgToolGuardAllowances,
@@ -674,6 +675,20 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	return true;
 }
 
+/**
+ * The earlier calls of the batch that can change what the guard reads to judge `call`; `undefined` when none can.
+ * A call it never judges reads nothing, and a write without targets only its arguments. A command's scripts are read
+ * after the calls a command itself waits for. A write's targets resolve through links that only a command or a write
+ * of the same or unknown files can leave or move.
+ */
+function guardWaitsFor(call: GuardedCall): ((earlier: EarlierToolCall) => boolean) | undefined {
+	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return undefined;
+	if (call.tier === "exec" || (call.toolName === "bash" && !call.extension)) return OBSERVED_BY.exec;
+	if (!call.targets?.length) return undefined;
+	const relinks = fileOrder("write", call.targets);
+	return earlier => earlier.effect !== "read" && relinks(earlier);
+}
+
 /** Write-tier tools without targets that change only the session's own state: its notebook, its context, and fresh temp images. */
 const SESSION_STATE_TOOLS = wordTable("context_notes new_context generate_image");
 
@@ -887,28 +902,34 @@ export class ToolGuard {
 		args: unknown,
 		tier: ToolTier,
 		signal?: AbortSignal,
-		earlier?: () => Promise<void> | undefined,
+		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 	): Promise<string | undefined> {
 		const settings = this.#host.settings;
 		if (!guardEnabled(settings)) return undefined;
-		// Targets, links and scripts are read as the batch's earlier calls leave them.
-		await earlier?.();
-		const cwd = this.#host.cwd();
-		let targets: readonly string[] | undefined;
-		try {
-			targets = tool.approvalCacheTargets?.(args);
-		} catch {
-			targets = undefined;
-		}
+		const targetsOf = (): readonly string[] | undefined => {
+			try {
+				return tool.approvalCacheTargets?.(args);
+			} catch {
+				return undefined;
+			}
+		};
 		const call: GuardedCall = {
 			toolName: tool.name,
 			description: tool.description,
 			tier,
 			args,
-			targets,
+			targets: targetsOf(),
 			// SDK-adapted built-ins (`generate_image`) keep built-in provenance; only a real extension tool loses the exemptions.
 			extension: tool instanceof RegisteredToolAdapter && tool.sourceInfo.source !== "builtin",
 		};
+		// Targets, links and scripts are read as the batch's earlier calls that can change them leave them.
+		const observed = guardWaitsFor(call);
+		const waited = observed && earlier?.(observed);
+		if (waited) {
+			await waited;
+			call.targets = targetsOf();
+		}
+		const cwd = this.#host.cwd();
 		let judged: boolean;
 		try {
 			judged = needsJudgement(call, cwd);

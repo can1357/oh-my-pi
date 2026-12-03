@@ -8,6 +8,7 @@ import {
 	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
+	type EarlierToolCall,
 	isNonBlankContext,
 	joinAdditionalContext,
 	type ToolTier,
@@ -168,13 +169,13 @@ export interface ToolCallPreflight {
  * refusal shown to the model in place of the result, or undefined to run the call.
  */
 export interface ToolCallGuard {
-	/** `earlier` waits for the batch's earlier calls this call observes; a guard that judges awaits it first. */
+	/** `earlier` waits for the batch's earlier calls `matches` accepts; a guard that judges awaits those it reads after. */
 	check(
 		tool: AgentTool,
 		args: unknown,
 		tier: ToolTier,
 		signal?: AbortSignal,
-		earlier?: () => Promise<void> | undefined,
+		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 	): Promise<string | undefined>;
 }
 
@@ -867,7 +868,7 @@ export class ExtensionRunner {
 		args: unknown,
 		tier: ToolTier,
 		signal?: AbortSignal,
-		earlier?: () => Promise<void> | undefined,
+		earlier?: (matches: (call: EarlierToolCall) => boolean) => Promise<void> | undefined,
 	): Promise<string | undefined> {
 		return this.#toolGuard?.check(tool, args, tier, signal, earlier);
 	}
