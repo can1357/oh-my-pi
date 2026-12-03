@@ -422,11 +422,11 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const maxOffset = Math.max(0, body.lines.length - regionRows);
 	const offset = maxOffset > 0 ? Math.round(model.progress * maxOffset) : 0;
 	const scrolled = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
-	// A cursor walked below the top row is drawn, so the line a note would attach to is visible; the top row is not marked.
-	const walked = model.cursorRow({ maxOffset, regionRows, body }) - offset;
+	// While the body has focus, the row the annotation cursor is on is drawn, the top row included, so a note's target is always visible.
+	const walked = model.focus === "body" ? model.cursorRow({ maxOffset, regionRows, body }) - offset : -1;
 	const bodyLine = (row: number): string => {
 		const line = scrolled(row);
-		return row === walked && walked > 0 ? theme.bg("selectedBg", padTo(line, bodyWidth)) : line;
+		return row === walked ? theme.bg("selectedBg", padTo(line, bodyWidth)) : line;
 	};
 
 	const frame = reviewBox(theme, width, TITLE, sidebarWidth, bodyWidth);
