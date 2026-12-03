@@ -4,9 +4,9 @@
 
 ### Added
 
-- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - Back-to-back `wait` polls fold under one `Waited for 19m 00s · N calls` row and back-to-back IRC sends under one `Sent N messages` row naming the recipients, the newest call shown under it ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
-- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Worked for 44m 50s · N turns` row when `display.autoCollapseToolActivity` is on ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
+- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Worked for 44m 50s · N turns` row in the terminal when `display.autoCollapseToolActivity` is on; Tern keeps the turns for its own work fold ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -55,7 +55,6 @@
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
 - ACP `tool_call` updates carry the call's intent label as `_meta.intent` (live and on session load), so clients can show it beside command and eval titles that otherwise hide it ([#21517](https://github.com/can1357/oh-my-pi/pull/21517) by [@aiguy110](https://github.com/aiguy110)).
 - `prewalk.escalateTimeoutMs` (default 1000) sets how long `prewalk.auto: escalate` waits for the judge, so a judge slower than a second can still move tasks to the planning model ([#21432](https://github.com/can1357/oh-my-pi/pull/21432) by [@akhosravian](https://github.com/akhosravian))
-- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row in the terminal, while Tern keeps the cards for its own work fold; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

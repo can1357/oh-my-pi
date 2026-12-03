@@ -395,40 +395,24 @@ describe("folded turns", () => {
 		expect(shows(ctx, "out-two-line-0")).toBe(false);
 	});
 
-	it("reaches Tern as one collapsed fold card standing for the turns", async () => {
+	it("leaves every turn in Tern's native document for its own work fold: no folded-turns card", async () => {
 		const ctx = autoCtx(1);
+		await using ui = await nativeShell(ctx.shell);
 		turn(ctx, "one");
 		turn(ctx, "two");
-		ctx.presentMessage(prompt("prompt-three"));
-		await using ui = await nativeShell(ctx.shell);
-		ui.surface();
-		const cards = [...ui.tern.doc(ui.sf).nodes.values()].filter(
-			node => (node.p as { role?: string }).role === "omp.fold-group",
-		);
-		const earlier = cards.find(node => /^\d+ turns?$/.test((node.p as { meta?: string }).meta ?? ""));
-		expect(earlier).toBeDefined();
-		const props = earlier!.p as { meta?: string; collapsed?: boolean; head?: { t: string }[] };
-		expect(props.head?.[0]?.t).toMatch(/^Worked(?: for .+)?$/);
-		expect(props.meta).toBe("2 turns");
-		expect(props.collapsed).toBe(true);
-		expect([...ui.tern.doc(ui.sf).nodes.values()].some(node => node.k === "tool")).toBe(false);
-	});
-
-	it("tells Tern the grown count once another turn joins the row", async () => {
-		const ctx = autoCtx(1);
-		turn(ctx, "one");
-		turn(ctx, "two");
-		ctx.presentMessage(prompt("prompt-three"));
-		await using ui = await nativeShell(ctx.shell);
-		ui.surface();
-		bash(ctx, "three");
-		ctx.presentAssistant(reply("answer-three")).finalized.set(true);
+		turn(ctx, "three");
 		ctx.presentMessage(prompt("prompt-four"));
 		ui.surface();
-		const metas = [...ui.tern.doc(ui.sf).nodes.values()].flatMap(node =>
-			typeof node.p.meta === "string" && /^\d+ turns?$/.test(node.p.meta) ? [node.p.meta] : [],
-		);
-		expect(metas).toEqual([expect.stringContaining("3 turns")]);
+		const nodes = [...ui.tern.doc(ui.sf).nodes.values()];
+		expect(nodes.filter(node => node.p.role === "omp.fold-group")).toEqual([]);
+		expect(nodes.filter(node => typeof node.p.meta === "string" && /^\d+ turns?$/.test(node.p.meta))).toEqual([]);
+		// Each older turn's call stays for Tern to fold.
+		expect(
+			nodes
+				.filter(node => node.k === "tool")
+				.map(node => node.p.key)
+				.sort(),
+		).toEqual(["one", "three", "two"]);
 	});
 
 	it("keeps a subagent's assignment drawn above the row when its view replays", () => {

@@ -432,7 +432,7 @@ export class TranscriptPresenter {
 		if (force)
 			for (const group of this.#foldGroups.slice()) if (olderSet.has(group.block)) refolded += this.#refold(group);
 		// Turns past the kept ones fold whole once their spans did (the rows above are final).
-		const earlier = this.#foldEarlierTurns(isPrompt);
+		const earlier = this.#foldsRuns() ? this.#foldEarlierTurns(isPrompt) : 0;
 		const shown = new Set<TranscriptBlock>(transcript.blocks());
 		let loose = 0;
 		for (const block of changed) if (shown.has(block)) loose++;
@@ -590,7 +590,8 @@ export class TranscriptPresenter {
 	}
 
 	/**
-	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work).
+	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work,
+	 * older turns).
 	 * The terminal does. Tern's native surface folds the raw blocks itself (its work fold), so there every
 	 * block stays drawn as it is, carrying what that fold reads.
 	 */
