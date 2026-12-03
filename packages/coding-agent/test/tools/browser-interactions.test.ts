@@ -417,6 +417,19 @@ return {
 		});
 	}, 40_000);
 
+	test("refuses typing into a field behind a modal dialog whose own field holds focus", async () => {
+		// Focus leaving for another text field is a picker handing it on only when no modal dialog covers the target.
+		const html = `<!doctype html><input id="name"><dialog id="modal"><input id="code"></dialog>
+<script>document.querySelector("#modal").showModal(); document.querySelector("#code").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), code: await tab.value("#code") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("covered by <dialog#modal>"),
+			name: "",
+			code: "",
+		});
+	}, 40_000);
+
 	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and Tern", async () => {
 		// The dialog's button takes focus when it opens; a key meant for the field behind it activated that button.
 		// Without a modal dialog keys keep going where focus goes: a field under a banner, a board under a HUD, a

@@ -231,7 +231,12 @@ export class DownloadManager {
 		} else if (this.#relay) {
 			// A download that finished before the wait still makes this a wait: the site may then start several
 			// downloads without Chrome's prompt, as after any other. The one in hand is returned even if Chrome blocks more.
-			await untilAborted(signal, this.#armRelayWait({}, false));
+			try {
+				await untilAborted(signal, this.#armRelayWait({}, false));
+			} finally {
+				// The download in hand ends the wait: the tab owns downloads again only while a wait or run says so.
+				this.#rearm();
+			}
 		}
 		const ready = this.#unclaimed.shift();
 		if (ready instanceof ToolError) throw ready;
