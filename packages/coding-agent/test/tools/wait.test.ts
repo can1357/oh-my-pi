@@ -5,7 +5,7 @@ import {
 	type AgentToolResult,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { buildJobResult, leftWave } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { type AsyncJob, type AsyncJobFilter, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
@@ -305,6 +305,23 @@ describe("wait", () => {
 			[last.id, "completed"],
 		]);
 		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
+	test("repeated waits on a running wave member share one abort listener, detached once its run settles", async () => {
+		const manager = quietManager();
+		const member = waveJob(manager, "member");
+		const job = manager.getJob(member.id)!;
+		const add = vi.spyOn(job.abortController.signal, "addEventListener");
+		const remove = vi.spyOn(job.abortController.signal, "removeEventListener");
+		// Each wait that times out or ends on another event abandons its leg; the next wait asks again.
+		for (let poll = 0; poll < 3; poll++) void leftWave(job);
+		const listeners = add.mock.calls.filter(([type]) => type === "abort").map(([, listener]) => listener);
+		expect(listeners).toHaveLength(1);
+
+		member.resolve("done");
+		await job.promise;
+		await flushMicrotasks();
+		expect(remove.mock.calls.some(([type, listener]) => type === "abort" && listener === listeners[0])).toBe(true);
 	});
 
 	test("a wait watches a wave's settled members too, so the wave's release pushes none of them mid-wait", async () => {

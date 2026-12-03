@@ -48,16 +48,25 @@ export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
 	return new Set(jobs.flatMap(job => (job.status === "running" && job.deliveryGroup ? [job.deliveryGroup] : [])));
 }
 
+/** One {@link leftWave} leg per running job, keyed by its abort signal so row copies share it. */
+const waveLegs = new WeakMap<AbortSignal, Promise<unknown>>();
+
 /**
  * Settles once `job` stops holding its wave open: its run settles, or it is cancelled (which aborts it), even
- * while that run still unwinds.
+ * while that run still unwinds. Every wait polling the job shares one abort listener, detached once the leg settles.
  */
 export function leftWave(job: AsyncJob): Promise<unknown> {
 	const { signal } = job.abortController;
 	if (job.status !== "running" || signal.aborted) return Promise.resolve();
-	const cancelled = Promise.withResolvers<void>();
-	signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
-	return Promise.race([job.promise, cancelled.promise]);
+	let leg = waveLegs.get(signal);
+	if (!leg) {
+		const cancelled = Promise.withResolvers<void>();
+		const onAbort = () => cancelled.resolve();
+		signal.addEventListener("abort", onAbort, { once: true });
+		leg = Promise.race([job.promise, cancelled.promise]).finally(() => signal.removeEventListener("abort", onAbort));
+		waveLegs.set(signal, leg);
+	}
+	return leg;
 }
 
 /**
