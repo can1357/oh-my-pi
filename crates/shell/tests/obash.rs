@@ -283,12 +283,9 @@ fn print_flag_prints_declare_f_layout() {
 #[cfg(unix)]
 #[test]
 fn extras_come_before_path_unless_no_extras() {
-	use std::os::unix::fs::PermissionsExt;
-
 	let dir = tempfile::tempdir().unwrap();
 	let awk = dir.path().join("awk");
-	fs::write(&awk, "#!/bin/sh\necho path-awk\n").unwrap();
-	fs::set_permissions(&awk, fs::Permissions::from_mode(0o755)).unwrap();
+	omp_shell::testkit::program::write(&awk, "#!/bin/sh\necho path-awk\n", 0o755);
 	let path = format!("{}:/usr/bin:/bin", dir.path().display());
 	let script = "type -t awk; awk 'BEGIN { system(\"echo ran\") }'; yes | /usr/bin/head -n 1; \
 	              echo \"${PIPESTATUS[*]}\"";
