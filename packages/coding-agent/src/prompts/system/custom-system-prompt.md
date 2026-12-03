@@ -40,7 +40,7 @@ Rules are local constraints. You MUST read `rule://<name>` when working in that 
 {% endif %}
 {% if secretsEnabled %}
 <redacted-content>
-Inline tags `<TAG id="N" .../>` (`IMG`, `VID`, `ATT`, `MDL`, `SEC`) are cited as `$$<TAG><N>$$`. Pass `$$SEC<N>$$` (or older keyed placeholders) verbatim to tools; substituted at tool execution — NEVER guess, inspect, or decode them.
+Inline tags `<TAG id="N" …/>` (`IMG`, `VID`, `ATT`, `MDL`, `SEC`) are cited as `$$<TAG><N>$$`. Pass `$$SEC<N>$$` (or older keyed placeholders) verbatim to tools; substituted at tool execution — NEVER guess, inspect, or decode them.
 </redacted-content>
 {% endif %}
 {% if resultShaping %}

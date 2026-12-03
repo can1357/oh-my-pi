@@ -6,6 +6,10 @@
 
 - Terminal `elapsed` timers read like Tern's: tenths rounded down under a minute (`0.9s`), then padded `4m 05s` and `1h 02m`, the same as the fold row ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Fixed the mouse wheel not scrolling full-screen pages without mouse reporting (`/changelog`, `/tools` and other long reports) in iTerm2, which only sends wheel arrow keys on the alternate screen once the app enables alternate scroll (DEC 1007)
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
