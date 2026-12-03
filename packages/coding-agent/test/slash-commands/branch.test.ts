@@ -17,6 +17,6 @@ describe("/branch slash command", () => {
 		expect(await h.run("/branch")).toBe(true);
 		expect(h.showUserMessageSelector).toHaveBeenCalledTimes(1);
 		expect(h.showTreeSelector).not.toHaveBeenCalled();
-		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 	});
 });

@@ -878,8 +878,8 @@ describe("queued user delivery policy", () => {
 				steering: [],
 				followUp: [],
 				[queue]: [
-					{ text: "dequeued input", images: [image] },
-					{ text: "queued after", images: [image] },
+					{ text: "dequeued input", images: [image], richText: ["dequeued input"] },
+					{ text: "queued after", images: [image], richText: ["queued after"] },
 				],
 			});
 			expect(agent.hasQueuedMessages()).toBe(false);
@@ -908,7 +908,10 @@ describe("queued user delivery policy", () => {
 		held.remove();
 
 		expect(delivered.filter(message => JSON.stringify(message).includes("dequeued"))).toEqual([]);
-		expect(restored).toEqual({ steering: [{ text: "dequeued steer" }], followUp: [{ text: "dequeued follow-up" }] });
+		expect(restored).toEqual({
+			steering: [{ text: "dequeued steer", images: undefined, richText: ["dequeued steer"] }],
+			followUp: [{ text: "dequeued follow-up", images: undefined, richText: ["dequeued follow-up"] }],
+		});
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 

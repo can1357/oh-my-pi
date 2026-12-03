@@ -505,6 +505,7 @@ describe("collision handling", () => {
 });
 
 describe("parseSkillInvocation", () => {
+	const shellPath = `\${HOME}/bin`;
 	it.each([
 		["a bare leading command", "/skill:foo", { name: "foo", args: "", prompt: "/skill:foo" }],
 		[
@@ -548,11 +549,10 @@ describe("parseSkillInvocation", () => {
 			"$echo /skill:reviewer",
 			{ name: "reviewer", args: "$echo", prompt: "$echo /skill:reviewer" },
 		],
-		// oxlint-disable-next-line no-template-curly-in-string -- literal shell variable
 		[
-			"a `${VAR}` prefix",
-			"${HOME}/bin /skill:foo",
-			{ name: "foo", args: "${HOME}/bin", prompt: "${HOME}/bin /skill:foo" },
+			"a braced shell variable prefix",
+			`${shellPath} /skill:foo`,
+			{ name: "foo", args: shellPath, prompt: `${shellPath} /skill:foo` },
 		],
 		[
 			"a collision-namespaced skill mid-prompt",

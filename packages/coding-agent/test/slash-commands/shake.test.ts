@@ -27,7 +27,7 @@ describe("/shake dispatch", () => {
 		expect(a.shake).toHaveBeenCalledWith(mode);
 		const t = tui();
 		expect(await t.run(input)).toBe(true);
-		expect(t.composer.setText).toHaveBeenCalledWith("");
+		expect(t.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 		expect(t.handleShakeCommand).toHaveBeenCalledWith(mode);
 	});
 

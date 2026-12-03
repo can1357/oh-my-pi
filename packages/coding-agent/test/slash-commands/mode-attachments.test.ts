@@ -24,7 +24,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const ctx = {
 		composer: editor,
 		planModeEnabled: false,
-		planModePaused: false,
 		vibeModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
@@ -131,7 +130,7 @@ describe("mode command attachments", () => {
 		const h = createHarness({});
 		h.handlePlanModeCommand.mockRejectedValueOnce(new Error("plan setup failed"));
 		await h.submit("/plan inspect this [Image #1]");
-		expect(h.editor.expandedText()).toBe("/plan inspect this [Image #1]");
+		expect(h.editor.expandedText()).toBe(`/plan inspect this <IMG id="1" path="file:///old.png"/>`);
 		expect(h.editor.pendingImages).toHaveLength(1);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///old.png"]);
 		expect(h.showError).toHaveBeenCalledWith("plan setup failed");
@@ -149,7 +148,9 @@ describe("mode command attachments", () => {
 			throw new Error("setup failed");
 		});
 		await h.submit(`${command} inspect this [Image #1]`);
-		expect(h.editor.expandedText()).toBe(`${command} inspect this [Image #2]\n\nlater [Image #1]`);
+		expect(h.editor.expandedText()).toBe(
+			`${command} inspect this <IMG id="2" path="file:///old.png"/>\n\nlater <IMG id="1" path="file:///later.png"/>`,
+		);
 		expect(h.editor.pendingImages).toHaveLength(2);
 		expect(h.editor.pendingImages[0]).toBe(laterImage);
 		expect(h.editor.pendingImageLinks).toEqual(["file:///later.png", "file:///old.png"]);
