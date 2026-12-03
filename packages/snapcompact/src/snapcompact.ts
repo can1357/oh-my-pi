@@ -64,6 +64,7 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactFrameSize,
 	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolveImageCountBudget, resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
@@ -381,11 +382,27 @@ const MODEL_VARIANTS: readonly (readonly [RegExp, IdealShape])[] = [
 	[/glm/i, { variant: "8on16-bw" }],
 ];
 
-/** Eval-ideal format for a model id, or undefined when unmeasured. */
+/** Eval-ideal format for a model id, or undefined when unmeasured. A catalog
+ *  `snapcompact-frame-size` rule replaces the frame size (of the API family's
+ *  grid when no line matches); one outside {@link isConfigurableFrameSize} is
+ *  ignored. */
 export function idealShapeVariant(modelId: string, target?: ShapeTarget): IdealShape | undefined {
 	const identity = target?.identity ?? classifyModel(target?.provider ?? "", modelId, { lenient: true });
-	const pin = resolveSnapcompactVariant({ ...target, id: modelId, identity });
-	const variant = isShapeVariantName(pin) ? pin : undefined;
+	const reader = { ...target, id: modelId, identity };
+	const pin = resolveSnapcompactVariant(reader);
+	const ideal = modelLineShape(modelId, identity, isShapeVariantName(pin) ? pin : undefined);
+	const frameSize = resolveSnapcompactFrameSize(reader);
+	if (!isConfigurableFrameSize(frameSize)) return ideal;
+	return { variant: ideal?.variant ?? FAMILY_VARIANT[apiFamily(target?.api)], frameSize };
+}
+
+/** The model line's format: high-res Claude by catalog identity, else the
+ *  first matching id rule; a catalog `variant` pin replaces the grid. */
+function modelLineShape(
+	modelId: string,
+	identity: NonNullable<ShapeTarget["identity"]>,
+	variant: ShapeVariantName | undefined,
+): IdealShape | undefined {
 	const revision = identity.revision === undefined ? undefined : parseRevision(identity.revision);
 	const opusFloor = parseRevision("4.7");
 	if (
@@ -421,9 +438,9 @@ export interface ShapeTarget {
 /**
  * Pick the frame shape for a reader. An explicit `variant` (anything but
  * `"auto"`) forces that geometry; otherwise the model's configured shape
- * (`snapcompactShape`), else its model id, selects the shape — and frame
- * size — falling back to the API family's winner when the model is
- * unmeasured. Either way the frame is no wider than the host's catalog
+ * (`snapcompactShape`), else its model id and catalog shape rules, select the
+ * shape — and frame size — falling back to the API family's winner when the
+ * model is unmeasured. Either way the frame is no wider than the host's catalog
  * `image-max-edge`. Billing (token estimate, detail hint) is computed for
  * the resolved frame size from the model's catalog image rule. Accepts a
  * full pi-ai `Model` or any `{ api, id }` subset.
