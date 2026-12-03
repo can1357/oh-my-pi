@@ -31,7 +31,7 @@ import type {
 	GhRepoViewData,
 	GithubInput,
 } from "./gh-types";
-import { type CacheStatus, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
+import { type CacheLookupResult, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
 import { ToolError } from "./tool-errors";
 
 export const GH_REPO_FIELDS = [
@@ -464,13 +464,7 @@ export interface PrViewLookupOptions {
 	cacheAuthKey?: string | null;
 }
 
-export interface ViewLookupResult<T> {
-	rendered: string;
-	sourceUrl: string | undefined;
-	payload: T;
-	status: CacheStatus;
-	fetchedAt: number;
-}
+export type ViewLookupResult<T> = CacheLookupResult<T>;
 
 export async function fetchIssueViewFresh(
 	cwd: string,

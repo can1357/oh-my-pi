@@ -324,8 +324,8 @@ export class MrProtocolHandler implements ProtocolHandler {
 			signal: context?.signal,
 			settings: context?.settings,
 		});
-		// This resource keeps the shared decoded copy alive, and the router keeps
-		// this resource alive for as long as the object it returns to the caller.
+		// This resource keeps the shared decoded copy alive; the property that holds
+		// it travels with copies of the resource, such as the one the router returns.
 		return keepSharedCopy(
 			renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
 				baseUrl: `mr://${project}/${parsed.iid}`,

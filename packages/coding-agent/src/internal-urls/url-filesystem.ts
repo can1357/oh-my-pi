@@ -37,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
@@ -291,27 +292,19 @@ const SHARED_BYTES_MIN_LENGTH = 1024 * 1024;
 /**
  * The encoded bytes of each large resource text that a node holds, by the text itself. Concurrent
  * greps of one large resource (a pull request's whole diff) look its node up several times each;
- * they share one copy of its bytes instead of encoding the text again at every lookup. The
- * `WeakRef` keeps no bytes alive, and an entry leaves once its bytes are collected, so the map
- * keeps no text alive past the nodes that hold its bytes.
+ * they share one copy of its bytes instead of encoding the text again at every lookup. The map
+ * keeps no bytes alive, and an entry leaves once its bytes are collected, so the map keeps no
+ * text alive past the nodes that hold its bytes.
  */
-const sharedTextBytes = new Map<string, WeakRef<Uint8Array>>();
-const sharedTextBytesCleanup = new FinalizationRegistry<{ text: string; ref: WeakRef<Uint8Array> }>(({ text, ref }) => {
-	if (sharedTextBytes.get(text) === ref) sharedTextBytes.delete(text);
-});
+const sharedTextBytes = new WeakValueMap<string, Uint8Array>();
 
 /** A resource text's UTF-8 bytes. A large text's bytes are shared while a node holds them; nodes never write their bytes. */
 function encodeResourceText(text: string): Uint8Array {
 	if (text.length < SHARED_BYTES_MIN_LENGTH) return Buffer.from(text, "utf-8");
-	const entry = sharedTextBytes.get(text);
-	const held = entry?.deref();
+	const held = sharedTextBytes.get(text);
 	if (held) return held;
-	// `set` on a present key keeps its old key string; drop a collected entry so the map holds `text`.
-	if (entry) sharedTextBytes.delete(text);
 	const bytes = Buffer.from(text, "utf-8");
-	const ref = new WeakRef(bytes);
-	sharedTextBytes.set(text, ref);
-	sharedTextBytesCleanup.register(bytes, { text, ref });
+	sharedTextBytes.set(text, bytes);
 	return bytes;
 }
 

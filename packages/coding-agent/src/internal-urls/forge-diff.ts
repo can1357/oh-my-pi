@@ -67,7 +67,7 @@ export interface DiffFamilyLabels {
 	query?: string;
 }
 
-function formatFileLine(idx: number, file: PrDiffFile, baseUrl: string, query: string): string {
+function formatFileLine(idx: number, file: Readonly<PrDiffFile>, baseUrl: string, query: string): string {
 	const stats = file.changeType === "binary" ? "(binary)" : `+${file.additions} -${file.deletions}`;
 	const rename = file.oldPath ? `  (renamed from ${file.oldPath})` : "";
 	return `${idx}. ${file.path}  ${stats}  [${file.changeType}]${rename}\n   ${baseUrl}/diff/${idx}${query}`;
@@ -77,7 +77,7 @@ export function renderDiffFamilyResource(
 	url: InternalUrl,
 	mode: "list" | "all" | "slice",
 	index: number | undefined,
-	lookup: ViewLookupResult<PrDiffPayload>,
+	lookup: Readonly<ViewLookupResult<PrDiffPayload>>,
 	labels: DiffFamilyLabels,
 ): InternalResource {
 	const { baseUrl } = labels;

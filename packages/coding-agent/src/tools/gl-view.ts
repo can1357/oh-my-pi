@@ -222,7 +222,7 @@ export function formatMrDiscussionsList(
 	return lines;
 }
 
-export function formatMrView(payload: GlMrViewPayload, options?: { unresolvedOnly?: boolean }): string {
+export function formatMrView(payload: Readonly<GlMrViewPayload>, options?: { unresolvedOnly?: boolean }): string {
 	const { mr, approvals, discussions } = payload;
 	const lines: string[] = [];
 	const iid = mr.iid ?? "?";

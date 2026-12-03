@@ -40,7 +40,7 @@ export interface PrDiffFile {
 export interface PrDiffPayload {
 	/** Full unified diff text as returned by `gh pr diff --color never`. */
 	unified: string;
-	files: PrDiffFile[];
+	files: readonly Readonly<PrDiffFile>[];
 }
 
 export interface PrDiffLookupOptions {
@@ -507,7 +507,7 @@ export interface PrDiffGenerationOptions {
 	number: number;
 	fetchedAt: number;
 	rendered: string;
-	files: PrDiffFile[];
+	files: PrDiffPayload["files"];
 	cacheAuthKey?: string | null;
 }
 

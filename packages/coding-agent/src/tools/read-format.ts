@@ -2,6 +2,7 @@ import { type ElidedRange, formatSingleLine } from "./details/read";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
 import { getEditStore } from "../edit/store";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
@@ -185,15 +186,10 @@ const SHARED_LINES_MIN_LENGTH = 1024 * 1024;
  * The addressable lines of each large in-memory text that a read call holds, by the text itself.
  * Concurrent reads of one warm text (for instance, 50 reads on one `pr://…/diff/all`) share one
  * string, so they share one line array instead of splitting the text again in every call.
- * The `WeakRef` keeps no array alive, and an entry leaves once its array is collected, so the map
+ * The map keeps no array alive, and an entry leaves once its array is collected, so the map
  * keeps no text alive past the calls that hold its lines.
  */
-const sharedTextLines = new Map<string, WeakRef<readonly string[]>>();
-const sharedTextLinesCleanup = new FinalizationRegistry<{ text: string; ref: WeakRef<readonly string[]> }>(
-	({ text, ref }) => {
-		if (sharedTextLines.get(text) === ref) sharedTextLines.delete(text);
-	},
-);
+const sharedTextLines = new WeakValueMap<string, readonly string[]>();
 
 /**
  * Split `text` into addressable lines. Texts of 1 MiB or more share one line array while any read
@@ -203,15 +199,10 @@ const sharedTextLinesCleanup = new FinalizationRegistry<{ text: string; ref: Wea
  */
 function addressableLines(text: string): readonly string[] {
 	if (text.length < SHARED_LINES_MIN_LENGTH) return splitAddressableFileLines(text);
-	const entry = sharedTextLines.get(text);
-	const held = entry?.deref();
+	const held = sharedTextLines.get(text);
 	if (held) return held;
-	// `set` on a present key keeps its old key string; drop a collected entry so the map holds `text`.
-	if (entry) sharedTextLines.delete(text);
 	const lines: readonly string[] = splitAddressableFileLines(text);
-	const ref = new WeakRef(lines);
-	sharedTextLines.set(text, ref);
-	sharedTextLinesCleanup.register(lines, { text, ref });
+	sharedTextLines.set(text, lines);
 	return lines;
 }
 
