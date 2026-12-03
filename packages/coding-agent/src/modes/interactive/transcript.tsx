@@ -450,7 +450,6 @@ export class TranscriptPresenter {
 					? { time: { mountedAt: time.mountedAt, settledAt: time.settledAt } }
 					: {}),
 				...(summary?.label !== undefined ? { label: summary.label } : {}),
-				...(this.transcriptEntry(block)?.kind === "assistant" ? { reply: true as const } : {}),
 			};
 		});
 		// The span's true wall time: the earliest member start to the latest member settle

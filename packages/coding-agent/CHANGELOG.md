@@ -16,7 +16,7 @@
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - Local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2): 21 languages including Russian, Kazakh, Uzbek and Tatar, with punctuated output ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
-- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m · Bash ×3` row; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
