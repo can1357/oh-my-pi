@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added two transcription runners: `openrouter-transcriptions` posts the JSON `input_audio` body that Kilo Gateway's `/audio/transcriptions` takes, and `openai-chat-transcribe` transcribes with an OpenAI-compatible chat model that accepts `input_audio` parts ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
+- Added `openrouter-transcriptions` (Kilo Gateway) and `openai-chat-transcribe` (audio-capable chat models) transcription runners ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 - HTTP 400/413 request dumps replace recorded `input_audio` data with a length marker ([#21613](https://github.com/can1357/oh-my-pi/pull/21613) by [@Xytronix](https://github.com/Xytronix))
 - Capture `output_tokens_details.thinking_tokens` (and `reasoning_tokens`) from Anthropic-compatible usage payloads such as MiniMax into `usage.reasoningTokens`, and omit `tools`/`tool_choice` for `toolChoice: "none"` on Anthropic endpoints that declare `supportsNoneToolChoice: false` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 
