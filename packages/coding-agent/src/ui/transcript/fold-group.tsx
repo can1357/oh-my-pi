@@ -71,6 +71,8 @@ export interface FoldGroupDisplay {
 	/** The members stowed behind the row. */
 	readonly folded: Accessor<boolean>;
 	readonly term: Accessor<FoldGroupTerm>;
+	/** The row draws nothing (a tool run's row while tool activity is hidden, like the calls it stands for). */
+	readonly hidden?: Accessor<boolean>;
 	/** A native or terminal fold toggle; the presenter answers by folding or expanding. */
 	toggle(collapsed: boolean): void;
 	/** The row's fold toggle (native or terminal) asked for a fold (`true`) or an expand (`false`). */
@@ -94,6 +96,7 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
 			meta={() => foldGroupMeta(term())}
 			onToggle={collapsed => display.toggle(collapsed)}
+			{...(display.hidden ? { hidden: display.hidden } : {})}
 			term={term()}
 		/>
 	);
@@ -104,7 +107,12 @@ export function foldGroupFactory(
 	count: number,
 	elapsedMs: number | undefined,
 	folded: Signal<boolean>,
-	facts?: { readonly kinds?: string; readonly rest?: string; readonly title?: string },
+	facts?: {
+		readonly kinds?: string;
+		readonly rest?: string;
+		readonly title?: string;
+		readonly hidden?: Accessor<boolean>;
+	},
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
@@ -119,6 +127,7 @@ export function foldGroupFactory(
 			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
 			...(facts?.title !== undefined ? { title: facts.title } : {}),
 		}),
+		...(facts?.hidden ? { hidden: facts.hidden } : {}),
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -188,8 +197,8 @@ export function foldGroupBlock(
 	elapsedMs: number | undefined,
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
-	/** A tool run's row: its own head and detail in place of the span's breakdown. */
-	summary?: { readonly title: string; readonly detail?: string },
+	/** A tool run's row: its own head and detail in place of the span's breakdown, hidden while `hidden` says so. */
+	summary?: { readonly title: string; readonly detail?: string; readonly hidden?: Accessor<boolean> },
 ): FoldGroupHandle {
 	const folded = signal(true);
 	const kinds = summary ? summary.detail : kindBreakdown(members);
@@ -198,6 +207,7 @@ export function foldGroupBlock(
 		...(kinds !== undefined ? { kinds } : {}),
 		...(rest !== undefined ? { rest } : {}),
 		...(summary ? { title: summary.title } : {}),
+		...(summary?.hidden ? { hidden: summary.hidden } : {}),
 	});
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);

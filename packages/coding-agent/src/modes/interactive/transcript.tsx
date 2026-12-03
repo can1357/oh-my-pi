@@ -89,6 +89,7 @@ import {
 	toolRunCallSucceeded,
 	toolRunKind,
 	toolRunRange,
+	toolRunRowAbove,
 	toolRunTitle,
 } from "./tool-runs";
 import type {
@@ -351,20 +352,20 @@ export class TranscriptPresenter {
 		});
 		// The user's collapse action also closes groups they expanded; the automatic rule
 		// leaves an expanded group open like an opened card. Tool runs close first, so their
-		// rows ride into the span's group like the calls they stand for.
+		// rows ride into the span's group like the calls they stand for. Only groups above
+		// the latest prompt close: the turn under it stays as the user left it.
+		const olderSet = new Set<TranscriptBlock>(older);
 		let refolded = 0;
-		const refold = (group: FoldGroupHandle): void => {
-			if (!group.live() || group.folded()) return;
-			group.refold();
-			if (group.folded()) refolded += group.members.length;
-		};
 		// Copies: a group whose members all dropped while open dissolves in refold, which
 		// unregisters it mid-pass.
-		if (force) for (const group of this.#foldGroups.slice()) if (this.#toolRuns.has(group.block)) refold(group);
+		if (force)
+			for (const group of this.#foldGroups.slice())
+				if (olderSet.has(group.block) && this.#toolRuns.has(group.block)) refolded += this.#refold(group);
 		// Display units folded: the groups' members and rows, plus anything the tuck pass
 		// folded that no group stowed (a reply's thinking in a span with no tool activity).
 		const grouped = this.#groupSpans(older, isPrompt);
-		if (force) for (const group of this.#foldGroups.slice()) refold(group);
+		if (force)
+			for (const group of this.#foldGroups.slice()) if (olderSet.has(group.block)) refolded += this.#refold(group);
 		const shown = new Set<TranscriptBlock>(transcript.blocks());
 		let loose = 0;
 		for (const block of changed) if (shown.has(block)) loose++;
@@ -487,7 +488,7 @@ export class TranscriptPresenter {
 		this.#foldGroups.push(group);
 		// The row's fold toggle expands the span, or folds it again.
 		group.display.onToggleRequest = collapsed => {
-			if (collapsed) group.refold();
+			if (collapsed) this.#refold(group);
 			else group.expand();
 		};
 		// A group that stowed members with rows in scrollback changes what history shows.
@@ -518,21 +519,58 @@ export class TranscriptPresenter {
 	}
 
 	/**
+	 * Fold `group` again, a tool run's row among its members first: the run's calls stow
+	 * with the span instead of staying drawn without their row. Returns the display units
+	 * folded.
+	 */
+	#refold(group: FoldGroupHandle): number {
+		let units = 0;
+		for (const member of group.members) {
+			const run = this.#toolRuns.get(member.block);
+			if (run !== undefined) units += this.#refold(run.group);
+		}
+		if (!group.live() || group.folded()) return units;
+		group.refold();
+		return group.folded() ? units + group.members.length : units;
+	}
+
+	/**
 	 * End one group (its row is dropping): folded members return to the list so the
-	 * drop takes them too, expanded ones are already in it.
+	 * drop takes them too, expanded ones are already in it. A tool run's row among the
+	 * members a folded span returns lands after the drop read the list: its run ends
+	 * here too, so its own calls return to go with it.
 	 */
 	#dissolveGroup(group: FoldGroupHandle): void {
 		const at = this.#foldGroups.indexOf(group);
 		if (at >= 0) this.#foldGroups.splice(at, 1);
 		this.#toolRuns.delete(group.block);
+		const stowed = untrack(group.folded);
 		group.dissolve();
+		if (!stowed) return;
+		for (const member of group.members) {
+			const run = this.#toolRuns.get(member.block);
+			if (run !== undefined) this.#dissolveGroup(run.group);
+		}
+	}
+
+	/**
+	 * Take down the tool run row `block`: its calls return where it stood, and those before
+	 * its newest fold again under a row of their own.
+	 */
+	#withdrawToolRun(block: TranscriptBlock): void {
+		const { group } = this.#toolRuns.get(block)!;
+		// The drop handler dissolves the group: its calls return in place.
+		this.#host.shell.transcript.remove(block);
+		const newest = group.members.findLast(member => this.#toolRunCall(member.block) !== undefined);
+		if (newest !== undefined) this.#foldToolRun(newest.block);
 	}
 
 	/**
 	 * Fold the settled calls of the tool run around `block` (a `wait` poll or an IRC send)
 	 * under one row, the run's newest call left drawn under it. A row the run already has
-	 * gives way to one standing for all of it. A call or row already in scrollback ends the
-	 * run: it stays as history. Nothing folds while Ctrl+O holds everything open.
+	 * gives way to one standing for all of it, and to its calls alone when the newest call
+	 * it counted fails. A call or row already in scrollback ends the run: it stays as
+	 * history. Nothing folds while Ctrl+O holds everything open.
 	 */
 	#foldToolRun(block: TranscriptBlock): void {
 		untrack(() => {
@@ -547,7 +585,15 @@ export class TranscriptPresenter {
 			for (const group of this.#foldGroups) {
 				if (group.live() && !group.folded()) for (const member of group.members) opened.add(member.block);
 			}
-			const range = toolRunRange(anchor, shown.length, index => this.#toolRunLink(shown[index]!, kind, opened));
+			const link = (index: number): ToolRunLink => this.#toolRunLink(shown[index]!, kind, opened);
+			if (link(anchor) === undefined) {
+				// The call failed (or ended without a result) under the row that counted it as
+				// the run's newest: the row gives way and the calls it stood for fold without it.
+				const above = toolRunRowAbove(anchor, link);
+				if (above !== undefined) this.#withdrawToolRun(shown[above]!);
+				return;
+			}
+			const range = toolRunRange(anchor, shown.length, link);
 			if (range === undefined) return;
 			const latest = shown[range.latest]!;
 			// An earlier row of the run drops (its calls return to the list) and they join this fold.
@@ -594,6 +640,8 @@ export class TranscriptPresenter {
 			const group = foldGroupBlock(transcript, index, members, undefined, () => this.#oweReplay(), {
 				title: toolRunTitle(kind, calls.length + 1),
 				...(detail !== undefined ? { detail } : {}),
+				// Like the calls it stands for, the row goes with the tool activity setting.
+				hidden: () => this.#host.display.toolActivity() === "hidden",
 			});
 			// The row stands for its calls' time when a span folds it.
 			if (start !== undefined)
@@ -602,7 +650,7 @@ export class TranscriptPresenter {
 			this.#foldGroups.push(group);
 			this.#toolRuns.set(group.block, { group, kind, label: calls[0]!.label, calls: calls.length });
 			group.display.onToggleRequest = collapsed => {
-				if (collapsed) group.refold();
+				if (collapsed) this.#refold(group);
 				else group.expand();
 			};
 		});
@@ -629,15 +677,14 @@ export class TranscriptPresenter {
 		if (run?.kind !== kind) return undefined;
 		const { call } = run;
 		const result = call.facts.result();
+		const final = result !== undefined && !call.facts.partial();
+		// A call that failed, or ended without a result, ends the run on both sides.
+		if (final ? !toolRunCallSucceeded(result) : call.facts.sealed()) return undefined;
+		// An IRC send joins once it landed: its result tells whether it did, and whom it reached.
+		if (kind === "irc" && !final) return undefined;
 		// A poll still waiting on running jobs gives way to the next one (or seals when it stays).
 		const waiting = call.name === "wait" && !call.facts.sealed() && isWaitingPollDetails(result?.details);
-		const foldable =
-			result !== undefined &&
-			!call.facts.partial() &&
-			!call.facts.running() &&
-			!waiting &&
-			toolRunCallSucceeded(result);
-		return { kind: "call", foldable };
+		return { kind: "call", foldable: final && !call.facts.running() && !waiting };
 	}
 
 	/**

@@ -2,31 +2,31 @@
  * Tool runs: back-to-back calls of one polling or messaging tool (`wait` polls, IRC
  * sends through `write agent://…`). The settled calls before the latest one fold into
  * one row (`Waiting ×3 · 19m`, `IRC ×4 · Main, Reviewer`) while the latest stays drawn.
- * Only replies with no prose may sit between two calls of a run; anything else ends it,
- * and a call that failed or still runs never folds.
+ * Only replies with no prose may sit between two calls of a run; anything else ends it.
+ * A call that failed or ended without a result ends it on both sides, a call still running
+ * never folds, and an IRC send joins only once its result shows it landed.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { cleanText } from "../../ui/tools/agent-common";
+import { messageRecipient, messageTarget } from "../../ui/tools/write";
 
 /** The tools whose consecutive calls fold into one run row. */
 export type ToolRunKind = "wait" | "irc";
 
 /**
- * The run a call joins; undefined for every other call. A write's result names a message
- * (`details.message`); before it arrives, an `agent://` path other than a model or effort
- * setting does.
+ * The run a call joins; undefined for every other call. A write joins as an IRC send when it
+ * draws as a message card: its result names a message or, before that, its path is an
+ * `agent://` URL other than a model or effort setting.
  */
 export function toolRunKind(name: string, args: unknown, details?: unknown): ToolRunKind | undefined {
 	if (name === "wait") return "wait";
 	if (name !== "write") return undefined;
-	if (details !== undefined) return isRecord(details) && details.message !== undefined ? "irc" : undefined;
-	const target = agentTarget(args);
+	const target = messageTarget(args, details);
 	return target !== undefined && !/\/(?:model|effort)$/i.test(target) ? "irc" : undefined;
 }
 
 /** How one drawn block relates to a run of one kind. */
 export type ToolRunLink =
-	/** A call of the run's kind; `foldable` once it settled without an error. */
+	/** A call of the run's kind; `foldable` once it settled and succeeded, else (still running) only the newest. */
 	| { readonly kind: "call"; readonly foldable: boolean }
 	/** The row of an earlier fold of the same run. */
 	| { readonly kind: "row" }
@@ -44,8 +44,8 @@ export interface ToolRunRange {
 /**
  * The part of the run around the call at `anchor` (of `count` drawn blocks) that folds:
  * every call and earlier row before the run's newest call, back to the first block that
- * ends the run (anything unlinked, or a call that failed or still runs). Undefined when
- * nothing new folds: no settled call before the newest, or only the row already standing.
+ * ends the run (anything unlinked, or a call that still runs). Undefined when nothing new
+ * folds: no settled call before the newest, or only the row already standing.
  */
 export function toolRunRange(
 	anchor: number,
@@ -72,6 +72,19 @@ export function toolRunRange(
 	return { first, last, latest };
 }
 
+/**
+ * The row standing right above the block at `anchor`, fillers aside: the row that counted
+ * the call there as its run's newest. Undefined when anything else stands there.
+ */
+export function toolRunRowAbove(anchor: number, link: (index: number) => ToolRunLink): number | undefined {
+	for (let i = anchor - 1; i >= 0; i--) {
+		const previous = link(i);
+		if (previous?.kind === "filler") continue;
+		return previous?.kind === "row" ? i : undefined;
+	}
+	return undefined;
+}
+
 /** `Waiting ×3`, `IRC ×4`: the row's head, counting the latest call it stands above. */
 export function toolRunTitle(kind: ToolRunKind, calls: number): string {
 	return kind === "wait" ? `Waiting ×${calls}` : `IRC ×${calls}`;
@@ -79,26 +92,15 @@ export function toolRunTitle(kind: ToolRunKind, calls: number): string {
 
 /** Who an IRC send went to: the recipient's session title, its id, or `broadcast`. */
 export function ircRecipient(args: unknown, details: unknown): string | undefined {
-	const message = (details as { message?: { to?: unknown; toLabel?: unknown } } | undefined)?.message;
-	if (typeof message?.toLabel === "string" && message.toLabel !== "") return cleanText(message.toLabel);
-	const to = typeof message?.to === "string" && message.to !== "" ? message.to : agentTarget(args);
-	if (to === undefined) return undefined;
-	return to === "all" ? "broadcast" : cleanText(to);
+	const to = messageRecipient(messageTarget(args) ?? "", isRecord(details) ? details.message : undefined);
+	if (to === "") return undefined;
+	return to === "all" ? "broadcast" : to;
 }
 
 /** Whether a settled call's result may fold: no error, and no IRC receipt that failed. */
 export function toolRunCallSucceeded(result: { readonly isError?: boolean; readonly details?: unknown }): boolean {
 	if (result.isError === true) return false;
-	const receipts = (result.details as { message?: { receipts?: unknown } } | undefined)?.message?.receipts;
+	const message = isRecord(result.details) ? result.details.message : undefined;
+	const receipts = isRecord(message) ? message.receipts : undefined;
 	return !Array.isArray(receipts) || !receipts.some(receipt => isRecord(receipt) && receipt.outcome === "failed");
-}
-
-/** The `agent://` target a write sends to; undefined for any other path. */
-function agentTarget(args: unknown): string | undefined {
-	if (typeof args !== "object" || args === null) return undefined;
-	const { path, file_path } = args as { path?: unknown; file_path?: unknown };
-	const raw = typeof file_path === "string" ? file_path : path;
-	if (typeof raw !== "string") return undefined;
-	const match = /^agent:\/\/(.+)$/is.exec(raw);
-	return match ? match[1]! : undefined;
 }

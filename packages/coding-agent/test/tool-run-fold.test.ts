@@ -5,13 +5,17 @@
  * call already in scrollback end the run; a later span fold takes the row in
  * like the calls it stands for.
  */
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { resetSettingsForTest, Settings } from "../src/config/settings";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
+import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import type { SessionContext } from "../src/session/session-context";
 import { initTheme } from "../src/ui/theme/service";
+import { type FoldGroupTerm, foldGroupLabel } from "../src/ui/transcript/fold-group";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 beforeAll(() => {
@@ -106,6 +110,23 @@ function drawn(ctx: InteractiveModeContext, pending: PendingTool): boolean {
 
 function rows(ctx: InteractiveModeContext, text: string): string[] {
 	return renderTranscript(ctx).filter(row => row.includes(text));
+}
+
+/** Open (`false`) or fold (`true`) the fold row whose head starts with `head`, as its own toggle does. */
+function toggleRow(ctx: InteractiveModeContext, head: string, collapsed: boolean): void {
+	for (const block of ctx.shell.transcript.blocks()) {
+		const stack = [block.node];
+		while (stack.length > 0) {
+			const node = stack.pop()!;
+			const props = node.props() as { role?: unknown; term?: FoldGroupTerm };
+			if (props.role === "omp.fold-group" && props.term && foldGroupLabel(props.term).startsWith(head)) {
+				node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
+				return;
+			}
+			stack.push(...node.children());
+		}
+	}
+	throw new Error(`no fold row ${head}`);
 }
 
 /** A small terminal drawing the context's transcript; `replays` counts scrollback rewrites it asked for. */
@@ -253,5 +274,210 @@ describe("tool run folds", () => {
 		const shown = [...term.history().map(stripEscapes), ...term.screen()].join("\n");
 		expect(shown).toContain("label-a");
 		expect(shown).toContain("Waiting ×3 · 7m");
+	});
+});
+
+describe("tool run boundaries", () => {
+	it("folds nothing when the send after one that landed fails, a broadcast's failed receipt included", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("relay"));
+		const landed = send(ctx, "s1", "Main");
+		const failed = call(ctx, { name: "write", args: { path: "agent://all", content: "note" }, id: "s2", at: 2_000 });
+		failed.updateResult(
+			{
+				content: [{ type: "text", text: "1 delivered, 1 failed" }],
+				details: {
+					message: {
+						to: "all",
+						receipts: [
+							{ to: "Main", outcome: "delivered" },
+							{ to: "Reviewer", outcome: "failed" },
+						],
+					},
+				},
+			},
+			false,
+			"s2",
+		);
+
+		expect(drawn(ctx, landed)).toBe(true);
+		expect(drawn(ctx, failed)).toBe(true);
+		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+	});
+
+	it("names a recipient by the session title its send's result resolves", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("relay"));
+		send(ctx, "s1", "Main");
+		const remote = call(ctx, { name: "write", args: { path: "agent://4242", content: "note" }, id: "s2", at: 2_000 });
+		remote.updateResult(
+			{
+				content: [{ type: "text", text: "delivered" }],
+				details: { message: { to: "4242", toLabel: "Reviewer", receipts: [{ to: "4242", outcome: "delivered" }] } },
+			},
+			false,
+			"s2",
+		);
+
+		expect(rows(ctx, "IRC ×2 · Main, Reviewer")).toHaveLength(1);
+		expect(rows(ctx, "4242")).toHaveLength(0);
+	});
+
+	it("lets a row go when the poll it counted as newest fails, the polls before it folding on their own", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("go"));
+		const first = poll(ctx, "a", 0);
+		const second = poll(ctx, "b", 1);
+		const failing = poll(ctx, "c", 2, false);
+		expect(rows(ctx, "Waiting ×3")).toHaveLength(1);
+
+		failing.updateResult(
+			{ content: [{ type: "text", text: "no such job" }], details: {}, isError: true },
+			false,
+			"c",
+		);
+		expect(rows(ctx, "Waiting ×3")).toHaveLength(0);
+		expect(rows(ctx, "Waiting ×2 · 1m")).toHaveLength(1);
+		expect(drawn(ctx, first)).toBe(false);
+		expect(drawn(ctx, second)).toBe(true);
+		expect(drawn(ctx, failing)).toBe(true);
+	});
+});
+
+describe("tool runs and their span", () => {
+	/** Two sends folded into a run, then their turn folded into a span by the collapse-older key. */
+	function nestedRun(ctx: InteractiveModeContext): PendingTool {
+		ctx.presentMessage(prompt("relay"));
+		const first = send(ctx, "s1", "Main");
+		send(ctx, "s2", "Main");
+		expect(rows(ctx, "IRC ×2 · Main")).toHaveLength(1);
+		ctx.presentMessage(prompt("next"));
+		ctx.collapseOlderToolActivity();
+		expect(rows(ctx, "Worked for")).toHaveLength(1);
+		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		return first;
+	}
+
+	it("a clear drops the run's calls with the span, and Ctrl+O brings none of them back", () => {
+		const ctx = createInteractiveModeContext();
+		const first = nestedRun(ctx);
+		ctx.shell.transcript.clear();
+		expect(first.block.node.disposed).toBe(true);
+		ctx.toolOutputExpanded = true;
+		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+	});
+
+	it("a rebuild drops the run's calls with the span, and Ctrl+O brings none of them back", () => {
+		const ctx = createInteractiveModeContext();
+		const first = nestedRun(ctx);
+		ctx.shell.transcript.stage();
+		ctx.shell.transcript.commit();
+		expect(first.block.node.disposed).toBe(true);
+		ctx.toolOutputExpanded = true;
+		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+	});
+
+	it("closing the span stows the calls of a run opened inside it", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("go"));
+		const first = poll(ctx, "a", 0);
+		const second = poll(ctx, "b", 1);
+		const latest = poll(ctx, "c", 2);
+		ctx.presentMessage(prompt("next"));
+		ctx.collapseOlderToolActivity();
+
+		toggleRow(ctx, "Worked for", false);
+		toggleRow(ctx, "Waiting ×3", false);
+		expect(drawn(ctx, first)).toBe(true);
+		toggleRow(ctx, "Worked for", true);
+		expect(drawn(ctx, first)).toBe(false);
+		expect(drawn(ctx, second)).toBe(false);
+		expect(drawn(ctx, latest)).toBe(false);
+
+		// Opened again, the span shows the run folded under its own row.
+		toggleRow(ctx, "Worked for", false);
+		expect(rows(ctx, "Waiting ×3")).toHaveLength(1);
+		expect(drawn(ctx, first)).toBe(false);
+		expect(drawn(ctx, latest)).toBe(true);
+	});
+
+	it("the collapse-older key folds an older run the user opened but leaves one under the latest prompt open", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		const older = poll(ctx, "a", 0);
+		poll(ctx, "b", 1);
+		poll(ctx, "c", 2);
+		toggleRow(ctx, "Waiting ×3", false);
+		ctx.presentMessage(prompt("second"));
+		const current = poll(ctx, "d", 3);
+		poll(ctx, "e", 4);
+		toggleRow(ctx, "Waiting ×2", false);
+		expect(drawn(ctx, older)).toBe(true);
+		expect(drawn(ctx, current)).toBe(true);
+
+		ctx.collapseOlderToolActivity();
+		expect(drawn(ctx, older)).toBe(false);
+		expect(drawn(ctx, current)).toBe(true);
+	});
+});
+
+describe("tool runs with tool activity hidden", () => {
+	beforeAll(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+	});
+	afterAll(() => {
+		resetSettingsForTest();
+	});
+
+	it("draws no run row while hidden, and the row once activity shows", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.toolActivity = "hidden";
+		ctx.presentMessage(prompt("go"));
+		poll(ctx, "a", 0);
+		poll(ctx, "b", 5);
+		send(ctx, "s1", "Main");
+		send(ctx, "s2", "Reviewer");
+
+		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
+		expect(rows(ctx, "IRC ×")).toHaveLength(0);
+		expect(rows(ctx, "Reviewer")).toHaveLength(0);
+		ctx.toolActivity = "detailed";
+		expect(rows(ctx, "Waiting ×2 · 5m")).toHaveLength(1);
+		expect(rows(ctx, "IRC ×2 · Main, Reviewer")).toHaveLength(1);
+	});
+
+	it("draws no run row in a transcript rebuilt while hidden", () => {
+		const ctx = createInteractiveModeContext();
+		ctx.toolActivity = "hidden";
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const T = Date.now() - 86_400_000;
+		const polls = ["a", "b", "c"].flatMap((id, i): AgentMessage[] => [
+			{
+				...reply(""),
+				content: [{ type: "toolCall", id, name: "wait", arguments: { jobs: [id] } }],
+				timestamp: T + i * 60_000,
+			} as AssistantMessage,
+			{
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "wait",
+				content: [{ type: "text", text: `job ${id} finished` }],
+				details: { jobs: [{ id: `job-${id}`, status: "completed", label: `label-${id}` }] },
+				isError: false,
+				timestamp: T + i * 60_000 + 1_000,
+			} as AgentMessage,
+		]);
+		helpers.renderSessionContext({
+			messages: [{ ...prompt("go"), timestamp: T } as AgentMessage, ...polls],
+			models: {},
+			injectedTtsrRules: [],
+			mode: "none",
+		} as unknown as SessionContext);
+
+		expect(rows(ctx, "Waiting ×")).toHaveLength(0);
+		ctx.toolActivity = "detailed";
+		expect(rows(ctx, "Waiting ×3 · 2m")).toHaveLength(1);
 	});
 });
