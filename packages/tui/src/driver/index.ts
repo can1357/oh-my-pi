@@ -257,7 +257,7 @@ export function createTerminalDriver(
 			forcedInPlace ??
 			((warp() && !multiplexed() && !terminal.identity.conpty) ||
 				terminal.identity.multiplexer === "herdr" ||
-				(isHerdrDesktopTerminal(env) && !multiplexed())),
+				(isHerdrDesktopTerminal(env) && !multiplexed() && !terminal.identity.conpty)),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
