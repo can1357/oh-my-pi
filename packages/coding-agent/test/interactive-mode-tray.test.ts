@@ -637,13 +637,16 @@ describe("InteractiveMode tray", () => {
 
 		// Tern drops `tray`: the pills count the agents again, and the agent finishes meanwhile.
 		trayFeature.set(false);
-		expect(mode.hud.pills.trayHost()).toBe(false);
+		expect(dockNode("omp.hud")?.p?.hidden).toBeUndefined();
+		const agents = children(dockNode("omp.hud.pill")).find(seg => seg.key === "agents");
+		expect(agents?.p?.aria).toMatch(/^1 agent/);
 		registry.setStatus("TrayScan", "idle");
 		await traySynced();
 
 		// Back on a tray host, the card says how the agent ended without a Tape or a closer look asking.
 		trayFeature.set(true);
-		expect(mode.hud.pills.trayHost()).toBe(true);
+		expect(dockNode("omp.hud")?.p?.hidden).toBe(true);
+		expect(dockNode("omp.hud.pill")).toBeUndefined();
 		await traySynced();
 		expect(status()).toEqual(["TrayScan:done"]);
 		expect(trayOf().p?.quiet).toBe(true);
