@@ -1,13 +1,16 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { imageAttachmentSource } from "../utils/image-source";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { formatWireReference } from "../atoms/wire-reference";
 import imageAttachmentPrompt from "../prompts/system/image-attachment.md" with { type: "text" };
 import videoAttachmentPrompt from "../prompts/system/video-attachment.md" with { type: "text" };
+import { imageAttachmentSource } from "../utils/image-source";
 import { IMAGE_ATTACHMENT_TYPE, VIDEO_ATTACHMENT_TYPE } from "./queued-messages";
 
 /** Structured copy of the notice's attachment index and source path for transcript renderers. */
 export interface AttachmentSourceNoticeDetails {
 	index: number;
+	/** Session-wide wire number (`$$IMG<ref>$$` / `$$VID<ref>$$`), when bound. */
+	ref?: number;
 	path: string;
 }
 
@@ -25,18 +28,20 @@ export interface AttachmentSourceNotice {
 export function renderAttachmentSourceNotice(
 	image: ImageContent,
 	index: number,
-	options?: { askAnswer?: boolean },
+	options?: { askAnswer?: boolean; ref?: number },
 ): AttachmentSourceNotice | undefined {
 	const source = imageAttachmentSource(image);
 	if (!source) return undefined;
 	const isVideo = source.kind === "video";
+	const ref = options?.ref;
 	return {
 		customType: isVideo ? VIDEO_ATTACHMENT_TYPE : IMAGE_ATTACHMENT_TYPE,
 		content: prompt.render(isVideo ? videoAttachmentPrompt : imageAttachmentPrompt, {
 			index: String(index),
+			ref: ref !== undefined ? formatWireReference(isVideo ? "VID" : "IMG", ref) : undefined,
 			path: source.path,
 			askAnswer: options?.askAnswer === true,
 		}),
-		details: { index, path: source.path },
+		details: { index, ...(ref !== undefined ? { ref } : {}), path: source.path },
 	};
 }
