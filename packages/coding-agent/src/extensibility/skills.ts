@@ -259,6 +259,9 @@ export async function loadSkillPath(skillPath: string): Promise<LoadSkillsResult
 	const resolved = path.resolve(skillPath);
 	const stat = await fs.stat(resolved).catch(() => undefined);
 	if (!stat) return { skills: [], warnings: [{ skillPath: resolved, message: "Skill path does not exist" }] };
+	if (!stat.isDirectory() && path.basename(resolved) !== "SKILL.md") {
+		return { skills: [], warnings: [{ skillPath: resolved, message: "Skill file must be named SKILL.md" }] };
+	}
 	const dir = stat.isDirectory() ? resolved : path.dirname(resolved);
 	return loadSkillsFromDir({ dir, source: "custom:user", includeSelf: true });
 }
