@@ -320,6 +320,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		presentToolCall: vi.fn((...args: Parameters<TranscriptPresenter["presentToolCall"]>) =>
 			presenter().presentToolCall(...args),
 		),
+		presentFileChanges: vi.fn((...args: Parameters<TranscriptPresenter["presentFileChanges"]>) =>
+			presenter().presentFileChanges(...args),
+		),
 		presentReadGroup: vi.fn((...args: Parameters<TranscriptPresenter["presentReadGroup"]>) =>
 			presenter().presentReadGroup(...args),
 		),
@@ -428,7 +431,6 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		approvalOwnsComposer: false,
 		isAddressable: vi.fn(() => false),
 		sendToAgent: vi.fn(async () => {}),
-		fleetRowShown: vi.fn(() => false),
 		drawsFleetReceipts: vi.fn(() => false),
 		todoPhases: [],
 		init: vi.fn(async () => {}),

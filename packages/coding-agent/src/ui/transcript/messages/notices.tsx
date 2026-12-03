@@ -400,9 +400,9 @@ function ruleDescription(rule: NotificationRule): string | undefined {
 
 /** The terminal box of a TTSR notice. */
 function ttsrBox(rules: readonly NotificationRule[], expanded: boolean): NoticeBox {
-	const bold = (text: string) => `\x1b[1m${text}\x1b[22m`;
-	const italic = (text: string) => `\x1b[3m${text}\x1b[23m`;
 	const theme = currentTheme();
+	const bold = (text: string) => `\x1b[1m${text}\x1b[22m`;
+	const italic = (text: string) => theme.style("em", text);
 	const rewind = theme.symbols.icon("rewind");
 	const expandHint = expanded ? "" : ` (${expandKeyLabel(theme)} to expand)`;
 	if (rules.length === 1) {
@@ -535,7 +535,7 @@ export function TodoReminder(props: {
 				box: {
 					icon: "status.warning",
 					header,
-					body: [`\x1b[3m${list}\x1b[23m`],
+					body: [currentTheme().style("em", list)],
 				},
 				severity: "warning",
 				leadingSpace: true,

@@ -110,7 +110,7 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
 });
 
-test("Tab nests the same highlighted search results by project; Enter follows their displayed order", async () => {
+test("Tab keeps the highlighted search results in rank order, each naming its folder", async () => {
 	await using ui = await nativeShell();
 	const docs = mk(1, "Design notes", "an unrelated opening prompt");
 	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
@@ -135,7 +135,7 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 	try {
 		ui.type("apple");
 		vi.advanceTimersByTime(300);
-		expect(shown().order).toEqual([docs.path, themes.path]);
+		expect(shown().order).toEqual([themes.path, docs.path]);
 		expect(shown().layout).toBe("cards");
 		const hit = shown().items?.find(row => row.id === docs.path);
 		expect(hit?.detail).toEqual([
@@ -148,27 +148,65 @@ test("Tab nests the same highlighted search results by project; Enter follows th
 		await Promise.resolve();
 		const projects = shown();
 		expect(projects.query).toBe("apple");
-		expect(projects.order?.map(row => (typeof row === "string" ? row : row.label))).toEqual([
-			"/w/a",
-			docs.path,
-			themes.path,
-			"/w/b",
-			elsewhere.path,
+		expect(projects.order).toEqual([elsewhere.path, themes.path, docs.path]);
+		expect(projects.items?.find(row => row.id === elsewhere.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "b", s: "path" },
 		]);
-		expect(projects.items?.find(row => row.id === themes.path)?.depth).toBe(1);
+		expect(projects.items?.find(row => row.id === docs.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "a", s: "path" },
+			{ t: " · ", s: "dim" },
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
 		ui.type("\x1b[B");
 		ui.type("\r");
-		expect(picked).toHaveBeenCalledWith(themes);
+		expect(picked).toHaveBeenCalledWith(docs);
 		ui.type("\t");
 		expect(shown().query).toBe("apple");
-		expect(shown().order).toEqual([docs.path, themes.path]);
-		expect(shown().selected).toBe(themes.path);
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().selected).toBe(docs.path);
 		ui.type("\x15");
 		expect(shown().layout).toBe("cards");
 		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+test("a windowed picker sends the rows around the selection and those Tern asks for", async () => {
+	await using ui = await nativeShell();
+	const many = Array.from({ length: 1000 }, (_, i) => mk(i + 1, `Session ${i}`, `prompt ${i}`));
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={many} windowed={() => true} onSelect={noop} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const paths = (from: number, to: number): string[] => many.slice(from, to).map(session => session.path);
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().order).toEqual(paths(0, 200));
+	ui.type("\x1b[F");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().order).toEqual(paths(800, 1000));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Scrolled away from the selection, Tern asks for the rows in sight; the selection stays.
+	ui.send({ ev: "range", sf: ui.sf, id: ui.node("picker").id, from: 500, to: 530 });
+	expect(shown().window).toEqual({ at: 415, size: 1000 });
+	expect(shown().order).toEqual(paths(415, 615));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Moving the selection brings the window back to it.
+	ui.type("\x1b[A");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().selected).toBe(many[998]!.path);
+	ui.type("\x1b[H");
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().selected).toBe(many[0]!.path);
 });
 
 pickerSuite({

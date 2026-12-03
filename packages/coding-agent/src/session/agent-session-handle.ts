@@ -195,6 +195,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
+	/** How many times the active branch's context was compacted. */
+	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
@@ -205,6 +207,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	ensureOnDisk(): Promise<void>;
 	/** Record an off-transcript model call under the entry `owner.parentId` (a worker-homed session records on its home thread). */
 	appendModelUsage(usage: ModelUsageRecord, owner: { sessionId: string; parentId: string | null }): void;
+	/** Journal alternatives for the turn at `leafId`, returning local history IDs in rank order. */
+	recordPredictionOffers(leafId: string, choices: readonly string[]): readonly number[] | undefined;
+	/** Journal that the user inserted the alternative identified by `offerId`. */
+	recordPredictionAcceptance(offerId: number): void;
 	/** Store a blob in the session's blob store. */
 	putBlob(data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult>;
 	/** Store a blob in the session's blob store synchronously. */

@@ -106,56 +106,52 @@ export function fileRowText(theme: Theme, row: GroupedRow, link: (label: string)
 export function codeFrameStyler(
 	lines: readonly string[],
 	rows: readonly GroupedRow[],
+	shown: readonly (readonly number[])[],
 	color: string,
 	theme: Theme,
 	lang?: string,
 ): (index: number) => string | undefined {
 	const override = lang && supportsLanguage(lang) ? lang : undefined;
-	const langs: (string | undefined)[] = [];
+	const styled = new Map<number, string>();
+	let cursor = 0;
 	let headerLang: string | undefined;
-	for (let index = 0; index < lines.length; index++) {
-		const row = rows[index]!;
-		if (row.kind === "content") {
-			langs.push(override ?? headerLang);
-			continue;
+	for (const group of shown) {
+		for (let i = 0; i < group.length;) {
+			const first = group[i++]!;
+			const frame = NUMBERED_ROW.exec(lines[first]!);
+			if (!frame) continue;
+			// Directory headers can be absent from the fitted tree but still reset the language.
+			while (cursor < first) {
+				const row = rows[cursor++]!;
+				if (row.kind !== "content") headerLang = row.kind === "file" ? languageFromPath(row.path ?? "") : undefined;
+			}
+			const runLang = override ?? headerLang;
+			if (!runLang || !supportsLanguage(runLang)) {
+				styled.set(first, theme.fg(color, replaceTabs(lines[first]!)));
+				continue;
+			}
+			let source = frame[3]!;
+			const start = i - 1;
+			const gutters = [lines[first]!.slice(0, lines[first]!.length - source.length)];
+			let n = Number(frame[2]);
+			while (i < group.length && group[i] === group[i - 1]! + 1) {
+				const line = lines[group[i]!]!;
+				const next = NUMBERED_ROW.exec(line);
+				if (!next || Number(next[2]) !== n + 1) break;
+				source += `\n${next[3]}`;
+				gutters.push(line.slice(0, line.length - next[3]!.length));
+				n++;
+				i++;
+			}
+			cursor = group[i - 1]! + 1;
+			const code = highlightCode(replaceTabs(source), runLang, theme);
+			for (let j = start; j < i; j++) {
+				const offset = j - start;
+				styled.set(group[j]!, theme.fg(color, gutters[offset]!) + code[offset]!);
+			}
 		}
-		headerLang = row.kind === "file" ? languageFromPath(row.path ?? "") : undefined;
-		langs.push(undefined);
 	}
-	const frames = lines.map((line, index) => {
-		if (rows[index]!.kind !== "content") return undefined;
-		const match = NUMBERED_ROW.exec(line);
-		if (!match) return undefined;
-		const source = match[3]!;
-		return {
-			gutter: line.slice(0, line.length - source.length),
-			source,
-			n: Number(match[2]),
-		};
-	});
-	const styled: (string | undefined)[] = [];
-	let index = 0;
-	while (index < lines.length) {
-		if (!frames[index]) {
-			index++;
-			continue;
-		}
-		let end = index + 1;
-		while (
-			end < lines.length &&
-			frames[end] &&
-			langs[end] === langs[index] &&
-			frames[end]!.n === frames[end - 1]!.n + 1
-		)
-			end++;
-		const run = frames.slice(index, end).map(frame => replaceTabs(frame!.source));
-		const runLang = langs[index];
-		const code = runLang && supportsLanguage(runLang) ? highlightCode(run.join("\n"), runLang, theme) : undefined;
-		for (let i = index; i < end; i++)
-			styled[i] = `${theme.fg(color, frames[i]!.gutter)}${code?.[i - index] ?? theme.fg(color, run[i - index]!)}`;
-		index = end;
-	}
-	return i => styled[i];
+	return index => styled.get(index);
 }
 
 /** The head glyph. */

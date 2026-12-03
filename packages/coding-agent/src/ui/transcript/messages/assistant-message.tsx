@@ -6,7 +6,9 @@
  *
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
- *   (once the block closes).
+ *   (once the block closes). A settled reply's ```svg fences become rasters
+ *   in a terminal; a native terminal keeps them in its Markdown and draws
+ *   them itself.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -29,7 +31,6 @@ import {
 	For,
 	type JSXNode,
 	nativeRendering,
-	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
@@ -43,6 +44,7 @@ import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
+import { isSilentAbort } from "../../../session/transcript/messages";
 import { splitReaction } from "../../../session/transcript/reaction";
 import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
 import {
@@ -59,7 +61,8 @@ import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
 import { settledRevision } from "../../shell/transcript";
-import { ImageNode, InlineMedia } from "./image";
+import { ImageNode } from "./image";
+import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
 import { turnHoldEntries } from "./turn-actions";
@@ -191,9 +194,13 @@ type Part =
 			stream: boolean;
 			collapsed: boolean;
 			tokens: number;
-			/** When the thought was first seen streaming and when it stopped (clock ms). */
+			/** When the thought was first seen streaming (clock ms): its live timer's origin. */
 			start?: number;
-			end?: number;
+			/**
+			 * How long the thought ran (ms): the stream's stamp on the block, which a replay keeps,
+			 * else the span it was seen streaming here; unset when neither knows.
+			 */
+			took?: number;
 			hidden: boolean;
 			spaceAfter: boolean;
 	  }
@@ -205,7 +212,7 @@ type Part =
 			text: string;
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
-	| { kind: "media"; path: string }
+	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart };
 
 /** The turn-ending error part. */
@@ -279,10 +286,10 @@ export function formatTurnUsage(summary: TurnUsageSummary): {
 	return { text: `${text} this turn`, title: `This turn: ${title}` };
 }
 
-/** "Thought for 12s" once a thought was seen streaming, else "Thought". */
+/** "Thought for 12s" once the thought's time is known, else "Thought". */
 function thoughtLabel(part: ThinkingPart | undefined): string {
-	if (part?.end === undefined || part.start === undefined) return "Thought";
-	const ms = part.end - part.start;
+	const ms = part?.took;
+	if (ms === undefined) return "Thought";
 	return `Thought for ${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`;
 }
 
@@ -358,9 +365,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const hide = flag(model.hideThinking, false);
 		const expand = flag(model.expandThinking, false);
 		const showImages = flag(model.showImages, true);
-		const renderSvg = flag(model.renderSvg, false) && showFigureImages();
-		const renderEmbeds = flag(model.renderEmbeds, false);
 		const native = nativeRendering();
+		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
+		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
 		const links = read(model.linkTargets);
@@ -485,7 +493,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
 					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
 					start: clock?.start,
-					end: clock?.end,
+					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
 					hidden: hide,
 					spaceAfter: visibleAfter(i),
 				});
@@ -501,24 +509,16 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {
-			const showByPath = nativeSupports("media");
-			const shown = showByPath ? new Set<string>() : undefined;
-			if (shown) {
-				for (const [id, { mediaPath }] of toolMedia) {
-					if (!mediaPath || shown.has(mediaPath)) continue;
-					shown.add(mediaPath);
-					out.set(`r${id}`, { kind: "media", path: mediaPath });
-				}
-			}
-			for (const [id, { images, mediaPath }] of toolMedia) {
-				if (mediaPath && showByPath) continue;
-				images.forEach((image, n) => {
-					if (image.data && image.mimeType)
-						out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
-				});
-			}
+			if (nativeRendering()) out.set("reads", { kind: "reads", media: toolMedia });
+			else
+				for (const [id, { images, mediaPath }] of toolMedia)
+					images.forEach((image, n) => {
+						if (image.data && image.mimeType)
+							out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
+					});
 		}
 		const error = errorPart(displayed, model);
 		if (error) out.set("error", { kind: "error", error });
@@ -549,6 +549,12 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	return (
 		<col
 			role={() => (rewound() ? "omp.assistant.rewound" : "omp.assistant")}
+			at={() => reply()?.answer.timestamp}
+			// Aborted, a user's interrupt included (it draws no label); a silent abort ends the reply as done.
+			interrupted={() => {
+				const answer = reply()?.answer;
+				return answer?.stopReason === "aborted" && !isSilentAbort(answer) ? true : undefined;
+			}}
 			actions={() => {
 				const at = reply()?.answer.timestamp;
 				return usage() && answered() && at !== undefined && !rewound() && actions()
@@ -564,8 +570,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			term={() => ({ thinkingDots: thinkingDots() })}
 			onAction={(act, event) => {
 				if (act === "fleet.thread") {
-					// A mention chip in the prose: open that item's thread.
-					if (event.value) model.fleet?.openThread(event.value);
+					// A mention chip in the prose: open that item.
+					if (event.value) model.fleet?.openMention(event.value);
 				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
@@ -770,10 +776,8 @@ function ReplyPart(props: {
 				collapsible
 				collapsed={() => thinking()?.collapsed ?? true}
 				took={() => {
-					const part = thinking();
-					return part?.end === undefined || part.start === undefined
-						? undefined
-						: Math.max(0, Math.round(part.end - part.start));
+					const took = thinking()?.took;
+					return took === undefined ? undefined : Math.max(0, Math.round(took));
 				}}
 				term={() => ({
 					hidden: thinking()?.hidden,
@@ -835,13 +839,13 @@ function ReplyPart(props: {
 			</col>
 		);
 	}
-	if (initial?.kind === "media") {
+	if (initial?.kind === "reads") {
 		return (
-			<InlineMedia
+			<ReadGallery
 				nodeKey={slot}
-				path={() => {
+				media={() => {
 					const part = props.part();
-					return part?.kind === "media" ? part.path : initial.path;
+					return part?.kind === "reads" ? part.media : initial.media;
 				}}
 			/>
 		);

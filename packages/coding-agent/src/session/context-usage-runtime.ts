@@ -36,24 +36,28 @@ export function getSessionCompactionBoundaries(
 	);
 }
 
-/** Read host settings and optionally run the provider's inline-image planner. */
+/**
+ * Run the provider's inline-image planner over the session's next request, for the
+ * `/context` savings lines. Undefined when no snapcompact inline setting is on;
+ * otherwise counting frames resolves an installed font on a native worker.
+ */
+export function estimateSessionSnapcompactSavings(session: AgentSession): Promise<ContextSavingsEstimate> | undefined {
+	const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
+	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
+	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;
+	return estimateInlineSavings({
+		options: { renderSystemPrompt, renderToolResults, shape: cfgSnapcompactShape.get(session.settings) },
+		model: session.model,
+		systemPrompt: session.systemPrompt ?? [],
+		messages: session.messages ?? [],
+	});
+}
+
+/** Read host settings into the context breakdown, attaching a precomputed snapcompact savings estimate. */
 export function computeSessionContextBreakdown(
 	session: AgentSession,
-	options?: { snapcompactSavings?: boolean },
+	snapcompact?: ContextSavingsEstimate,
 ): ContextBreakdown {
-	let snapcompact: ContextSavingsEstimate | undefined;
-	if (options?.snapcompactSavings) {
-		const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
-		const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
-		if (renderSystemPrompt !== "none" || renderToolResults) {
-			snapcompact = estimateInlineSavings({
-				options: { renderSystemPrompt, renderToolResults, shape: cfgSnapcompactShape.get(session.settings) },
-				model: session.model,
-				systemPrompt: session.systemPrompt ?? [],
-				messages: session.messages ?? [],
-			});
-		}
-	}
 	return computeContextBreakdown(session, {
 		compaction: resolveModelCompactionSettings(session.settings, session.model),
 		sourceRevision: session.settings.revision,

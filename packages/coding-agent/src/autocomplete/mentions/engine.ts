@@ -4,6 +4,7 @@
  * partial updates, Intent Arbitration, and completion application.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { modelMentionToken, withMentionModifiers } from "../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../thinking/levels";
 import { subsequenceMatch } from "../tokens";
 import { arbitrateMentions, type ArbitratedMentions } from "./arbiter";
@@ -60,6 +61,18 @@ export class UnifiedMentionEngine {
 	readonly #filesSource?: FilesMentionSource;
 	#lastPrefix?: string;
 	#lastResults?: ReadonlyMap<MentionCategoryId, MentionSourceResult>;
+	/**
+	 * The last `querySync` pass, keyed by its cursor text + lock. The composer calls `queryAsync`
+	 * in the same tick right after `querySync`, so it can reuse this instead of re-collecting.
+	 */
+	#syncPass?: {
+		text: string;
+		lock?: MentionCategoryId;
+		query: MentionQuery;
+		results: Map<MentionCategoryId, MentionSourceResult>;
+		asyncSources: MentionSource[];
+		hasAsyncPending: boolean;
+	};
 
 	constructor(options: UnifiedMentionEngineOptions) {
 		if (options.sources) {
@@ -122,7 +135,8 @@ export class UnifiedMentionEngine {
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
 		const query = this.parse(textBeforeCursor, lock);
 		if (!query) return null;
-		const { results, hasAsyncPending } = this.#collectSyncResults(query);
+		const { results, asyncSources, hasAsyncPending } = this.#collectSyncResults(query);
+		this.#syncPass = { text: textBeforeCursor, lock, query, results, asyncSources, hasAsyncPending };
 		const arbitrated = arbitrateMentions(query, [...results.values()], this.#sourceMetas);
 		this.#rememberPrefix(query.prefix, results);
 		return {
@@ -148,10 +162,23 @@ export class UnifiedMentionEngine {
 	): Promise<UnifiedMentionSnapshot | null> {
 		if (signal?.aborted) return null;
 		const textBeforeCursor = (lines[cursorLine] ?? "").slice(0, cursorCol);
-		const query = this.parse(textBeforeCursor, lock);
-		if (!query) return null;
-
-		const { results, asyncSources } = this.#collectSyncResults(query);
+		// Reuse the sync pass the composer just ran for this exact input, if any. `results` is
+		// mutated below as async sources answer, so it must be a copy of the stored map.
+		const stored = this.#syncPass;
+		let query: MentionQuery;
+		let results: Map<MentionCategoryId, MentionSourceResult>;
+		let asyncSources: MentionSource[];
+		if (stored && stored.text === textBeforeCursor && stored.lock === lock) {
+			this.#syncPass = undefined;
+			query = stored.query;
+			results = new Map(stored.results);
+			asyncSources = stored.asyncSources;
+		} else {
+			const parsed = this.parse(textBeforeCursor, lock);
+			if (!parsed) return null;
+			query = parsed;
+			({ results, asyncSources } = this.#collectSyncResults(query));
+		}
 		this.#rememberPrefix(query.prefix, results);
 
 		const emit = (pendingCount: number): UnifiedMentionSnapshot => {
@@ -259,10 +286,11 @@ export class UnifiedMentionEngine {
 
 		let insertText = item.insertText;
 		if (item.modelEffort && effortOverride !== undefined) {
-			insertText =
-				effortOverride === AUTO_THINKING
-					? `^${item.modelEffort.selector}`
-					: `^${item.modelEffort.selector}:${effortOverride}`;
+			const { selector, speed } = item.modelEffort;
+			const effort = effortOverride === AUTO_THINKING ? undefined : effortOverride;
+			const tagged = withMentionModifiers(selector, { effort, speed });
+			// A slash command's model argument (`/model opus`) takes the bare selector, a mention its `^` token.
+			insertText = insertText.startsWith("^") ? modelMentionToken(tagged) : tagged;
 		}
 		const suffix = item.appendSpace === false || item.isDirectory || item.isNamespaceShortcut ? "" : " ";
 		const replacement = `${insertText}${suffix}`;
@@ -284,7 +312,6 @@ export class UnifiedMentionEngine {
 		const asyncSources: MentionSource[] = [];
 		const explicitLock = query.syntaxLock;
 		const last = this.#lastPrefix;
-		// The same query counts: `queryAsync` collects again right after `querySync` painted.
 		const continues =
 			last !== undefined &&
 			this.#lastResults !== undefined &&

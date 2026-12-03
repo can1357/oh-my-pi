@@ -13,7 +13,6 @@ import {
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
-	setTerminalTitle,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -518,6 +517,18 @@ describe("terminal title runtime", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let native: WindowsConsoleTitleMock;
+	// Host terminal markers decide whether the title animates (WSL, VS Code) or outrank VS Code detection; hide them.
+	const hostTerminalEnvKeys = [
+		"TERM_PROGRAM",
+		"VSCODE_PID",
+		"WSL_DISTRO_NAME",
+		"WSL_INTEROP",
+		"KITTY_WINDOW_ID",
+		"GHOSTTY_RESOURCES_DIR",
+		"WEZTERM_PANE",
+		"ITERM_SESSION_ID",
+	] as const;
+	let savedHostTerminalEnv: Record<string, string | undefined> = {};
 
 	// Titles emitted (newest last) through either sink since the last reset.
 	function emittedTitles(): string[] {
@@ -537,6 +548,8 @@ describe("terminal title runtime", () => {
 
 	beforeEach(() => {
 		vi.useFakeTimers();
+		savedHostTerminalEnv = Object.fromEntries(hostTerminalEnvKeys.map(key => [key, Bun.env[key]]));
+		for (const key of hostTerminalEnvKeys) delete Bun.env[key];
 		prevHeadless = setTerminalHeadless(false);
 		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
 		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
@@ -563,6 +576,11 @@ describe("terminal title runtime", () => {
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
 		vi.useRealTimers();
+		for (const key of hostTerminalEnvKeys) {
+			const value = savedHostTerminalEnv[key];
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
 	});
 
 	it("keeps an extension override verbatim across run-state changes and real spinner ticks", () => {
@@ -602,30 +620,6 @@ describe("terminal title runtime", () => {
 		expectWorkingSeparator(last, "my-session");
 	});
 
-	it("dedupes direct writes after sanitizing the title", () => {
-		setTerminalTitle("direct title\u0000");
-		setTerminalTitle("direct title");
-
-		expect(emittedTitles()).toEqual(["direct title"]);
-		// The native mock only fires on win32; OSC is the sink elsewhere. Exactly one sink fires once.
-		if (process.platform === "win32") {
-			expect(writes).toHaveLength(0);
-			expect(native.titles).toEqual(["direct title"]);
-		} else {
-			expect(writes).toHaveLength(1);
-			expect(native.titles).toEqual([]);
-		}
-	});
-
-	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
-		withPlatform("win32", () => {
-			setTerminalTitle("native Ω");
-			setTerminalTitle("native Ω");
-			expect(native.titles).toEqual(["native Ω"]);
-			expect(writes).toEqual([]);
-		});
-	});
-
 	it("animates the working title on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitleSpinnerStyle("line");
@@ -663,6 +657,20 @@ describe("terminal title runtime", () => {
 		}
 	});
 
+	it("keeps the working title static in VS Code's integrated terminal", () => {
+		// A ticking title makes VS Code redraw its tab list and drop close clicks.
+		Bun.env.TERM_PROGRAM = "vscode";
+		withPlatform("linux", () => {
+			setSessionTerminalTitle("vscode-project");
+			resetEmitted();
+			setTerminalTitleState("working");
+			expect(emittedTitles()).toEqual(["π : vscode-project"]);
+			resetEmitted();
+			vi.advanceTimersByTime(DEFAULT_TITLE_SPINNER_INTERVAL_MS * 4);
+			expect(emittedTitles()).toEqual([]);
+		});
+	});
+
 	it("reclaims the Windows console title after another process replaces it (#16842)", () => {
 		// A child omp attached to the pane's console retitled it; the dedupe cache must not swallow the re-emit.
 		withPlatform("win32", () => {
@@ -680,21 +688,6 @@ describe("terminal title runtime", () => {
 			} finally {
 				setNativeRendering(false);
 			}
-		});
-	});
-
-	it("falls back to OSC verbatim when a direct title fails the native path on Windows, pinning the spinner off", () => {
-		withPlatform("win32", () => {
-			native.succeeds = false;
-			setTerminalTitle("custom direct");
-			expect(emittedTitles()).toEqual(["custom direct"]);
-			expect(native.titles).toEqual([]);
-
-			setTerminalTitleState("working");
-			resetEmitted();
-			vi.advanceTimersByTime(400);
-			expect(emittedTitles()).toEqual([]);
-			expect(vi.getTimerCount()).toBe(0);
 		});
 	});
 
