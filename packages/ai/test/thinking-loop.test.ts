@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
+import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { complete, completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-ai/utils/thinking-loop";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { isRetryableError } from "@oh-my-pi/pi-utils";
+import { isRetryableError, logger } from "@oh-my-pi/pi-utils";
 
 function context(): Context {
 	return { systemPrompt: [], messages: [{ role: "user", content: "go", timestamp: 0 }] };
@@ -431,9 +431,8 @@ describe("thinking-loop guard (stream wrapper)", () => {
 				expect(result.content).toEqual([]);
 				expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 				expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-				// Empty content + transient phrasing is what makes the turn auto-retry.
-				expect(result.errorMessage).toContain("stream stall");
-				expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+				expect(result.errorMessage).not.toContain("stream stall");
+				expect(isRetryableError(new Error(result.errorMessage))).toBe(false);
 			} finally {
 				clearCustomApis();
 			}
@@ -611,7 +610,7 @@ describe("thinking-loop guard (stream wrapper)", () => {
 			expect(result.content).toEqual([]);
 			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-			expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+			expect(isRetryableError(new Error(result.errorMessage))).toBe(false);
 		} finally {
 			clearCustomApis();
 		}
@@ -646,7 +645,7 @@ describe("withThinkingLoopGuard (Vertex transport)", () => {
 		expect(result.content.length).toBe(0);
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+		expect(isRetryableError(new Error(result.errorMessage))).toBe(false);
 	});
 });
 
@@ -1017,8 +1016,8 @@ describe("one-word-thought guard (stream wrapper)", () => {
 			expect(result.content).toEqual([]);
 			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-			expect(result.errorMessage).toContain("stream stall");
-			expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+			expect(result.errorMessage).not.toContain("stream stall");
+			expect(isRetryableError(new Error(result.errorMessage))).toBe(false);
 		} finally {
 			clearCustomApis();
 		}
@@ -1111,8 +1110,8 @@ describe("loop guard assistant prose/text loops", () => {
 		expect(result.content).toEqual([]);
 		expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
 		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		expect(result.errorMessage).toContain("stream stall");
-		expect(isRetryableError(new Error(result.errorMessage))).toBe(true);
+		expect(result.errorMessage).not.toContain("stream stall");
+		expect(isRetryableError(new Error(result.errorMessage))).toBe(false);
 	});
 
 	test("does not trip on assistant text loop when checkAssistantContent is false", async () => {
@@ -1230,153 +1229,67 @@ describe("GeminiHeaderRunDetector", () => {
 	});
 });
 
-describe("thinking-loop retry budget (result path)", () => {
-	function loopResponse(): { content: MockContent[] } {
-		return { content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }] };
-	}
-
-	test("completeSimple fails closed after three guarded attempts", async () => {
-		registerMockApi();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			for (let i = 0; i < 4; i++) mock.push(loopResponse());
-			const attempts: AssistantMessage[] = [];
-
-			const result = await completeSimple(mock.model, context(), { onAttempt: message => attempts.push(message) });
-
-			expect(mock.calls).toHaveLength(3);
-			expect(attempts).toHaveLength(3);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
-	});
-
-	test("complete (non-simple) also fails closed after three guarded attempts", async () => {
-		registerMockApi();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			for (let i = 0; i < 4; i++) mock.push(loopResponse());
-
-			const result = await complete(mock.model, context());
-
-			expect(mock.calls).toHaveLength(3);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toEqual([]);
-			expect(result.errorMessage).toContain(THINKING_LOOP_ERROR_MARKER);
-			expect(mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
-	});
-
-	test("a caller abort during backoff rejects instead of returning the stall", async () => {
-		registerMockApi();
-		const controller = new AbortController();
-		const waitSpy = spyOn(scheduler, "wait").mockImplementation(async (_delay, opts) => {
-			controller.abort(new Error("user cancelled"));
-			opts?.signal?.throwIfAborted();
-		});
-		try {
-			const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-			mock.push(loopResponse());
-
-			await expect(completeSimple(mock.model, context(), { signal: controller.signal })).rejects.toThrow(
-				"user cancelled",
-			);
-			// Only the first guarded attempt ran; the abort pre-empted re-sampling.
-			expect(mock.calls).toHaveLength(1);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
-	});
-
-	test("a caller abort after the third guarded result supersedes the loop error", async () => {
-		registerMockApi();
-		const controller = new AbortController();
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			let attempts = 0;
-			const mock = createMockModel({
-				provider: "openrouter",
-				id: "google/gemini-3.5-flash",
-				handler: () => {
-					if (++attempts === 3) controller.abort(new Error("cancelled after final result"));
-					return loopResponse();
-				},
+describe("thinking-loop cancellation", () => {
+	for (const simple of [false, true]) {
+		test(`${simple ? "completeSimple" : "complete"} lets caller cancellation supersede a loop result`, async () => {
+			registerMockApi();
+			const controller = new AbortController();
+			const warnSpy = spyOn(logger, "warn").mockImplementation(() => {
+				controller.abort(new Error("user cancelled"));
 			});
-
-			await expect(completeSimple(mock.model, context(), { signal: controller.signal })).rejects.toThrow(
-				"cancelled after final result",
-			);
-			expect(mock.calls).toHaveLength(3);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
-		}
-	});
-
-	test("does not retry a contentful ThinkingLoop error (replay-unsafe output)", async () => {
-		const api = "contentful-loop-test";
-		let calls = 0;
-		const model = {
-			api,
-			provider: "test",
-			id: "test-model",
-			name: "Test model",
-			baseUrl: "test://",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000,
-			maxTokens: 100,
-		} as unknown as Model<Api>;
-		registerCustomApi(api, () => {
-			calls++;
-			const inner = new AssistantMessageEventStream();
-			const error: AssistantMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "Looping visible reasoning garbage." }],
-				api,
-				provider: model.provider,
-				model: model.id,
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "error",
-				errorMessage: `${THINKING_LOOP_ERROR_MARKER}: already streamed, non-retryable`,
-				errorId: AIError.create(AIError.Flag.ThinkingLoop),
-				timestamp: Date.now(),
-			};
-			inner.push({ type: "error", reason: "error", error });
-			return inner;
+			try {
+				const mock = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" });
+				mock.push({ content: [{ type: "thinking", thinking: nearDuplicateLoop(12) }] });
+				const result = simple
+					? completeSimple(mock.model, context(), { signal: controller.signal })
+					: complete(mock.model, context(), { signal: controller.signal });
+				await expect(result).rejects.toThrow("user cancelled");
+				expect(mock.calls).toHaveLength(1);
+			} finally {
+				warnSpy.mockRestore();
+				clearCustomApis();
+			}
 		});
-		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		try {
-			const result = await completeSimple(model, context());
+	}
+});
+describe("thinking-loop result path", () => {
+	for (const { provider, id, thinking } of [
+		{ provider: "openrouter", id: "google/gemini-3.5-flash", thinking: nearDuplicateLoop(12) },
+		{ provider: "deepseek", id: "deepseek-reasoner", thinking: oneWordThoughtRun(8) },
+		{ provider: "xai", id: "grok-4-6", thinking: nearDuplicateLoop(12) },
+	]) {
+		for (const simple of [false, true]) {
+			test(`${simple ? "completeSimple" : "complete"} surfaces one ${provider} loop without resampling`, async () => {
+				registerMockApi();
+				const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				const warnSpy = spyOn(logger, "warn").mockImplementation(() => {});
+				try {
+					const mock = createMockModel({ provider, id });
+					for (let i = 0; i < 4; i++) mock.push({ content: [{ type: "thinking", thinking }] });
+					const attempts: AssistantMessage[] = [];
+					const result = simple
+						? await completeSimple(mock.model, context(), { onAttempt: message => attempts.push(message) })
+						: await complete(mock.model, context());
 
-			expect(calls).toBe(1);
-			expect(result.stopReason).toBe("error");
-			expect(result.content).toHaveLength(1);
-			expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
-		} finally {
-			waitSpy.mockRestore();
-			clearCustomApis();
+					expect(mock.calls).toHaveLength(1);
+					expect(result.stopReason).toBe("error");
+					expect(result.content).toEqual([]);
+					expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+					expect(AIError.retriable(result.errorId!)).toBe(true);
+					expect(result.errorMessage).not.toContain("stream stall");
+					expect(waitSpy).not.toHaveBeenCalled();
+					expect(
+						warnSpy.mock.calls.filter(([message]) => message.startsWith("Thinking loop detected")),
+					).toHaveLength(1);
+					if (simple) expect(attempts).toEqual([result]);
+				} finally {
+					waitSpy.mockRestore();
+					warnSpy.mockRestore();
+					clearCustomApis();
+				}
+			});
 		}
-	});
+	}
 });
 
 describe("loopGuard on mapped provider options", () => {

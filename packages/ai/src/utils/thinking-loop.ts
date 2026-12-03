@@ -13,7 +13,7 @@
  * Deltas emitted before enough evidence accumulates may already be observable to
  * a live streaming consumer; the empty terminal prevents the failed attempt from
  * being committed or replayed. Tagged with `AIError.Flag.ThinkingLoop`, the
- * result lets `AgentSession` discard the runaway and re-sample.
+ * result lets callers discard the runaway and retry only with changed input.
  *
  * Five failure shapes are detected:
  * 1. **Exact suffix cycles** — a byte-identical unit repeated back-to-back,
@@ -54,10 +54,9 @@
  * watchdog never fires. Visible assistant text still latches the thinking
  * detector off. Native thinking is checked first; assistant text can also be
  * checked for providers that surface reasoning as visible prose. On a hit the
- * failed turn is emitted as an empty retryable stream-stall error;
- * result-awaiting callers (`complete`, `completeSimple`) re-sample at most
- * three guarded attempts and then fail closed. Disable detection with
- * `PI_NO_THINKING_LOOP_GUARD=1`.
+ * failed turn is emitted as an empty ThinkingLoop error. Completion callers
+ * return that error once; recovery must change the request before retrying.
+ * Disable detection with `PI_NO_THINKING_LOOP_GUARD=1`.
  */
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -65,9 +64,7 @@ import * as AIError from "../error";
 import type { Api, AssistantMessage, Model, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 
-/** Stable lead phrase of the guard's error message; exported for tests. The
- *  message also carries "stream stall" so the session + transport retry
- *  classifiers treat it as a transient (retryable) stop without bespoke rules. */
+/** Stable lead phrase of the guard's error message; classification uses ThinkingLoop. */
 export const THINKING_LOOP_ERROR_MARKER = "Thinking loop detected";
 
 /** Rolling tail retained for exact suffix-cycle detection. */
@@ -577,7 +574,7 @@ export function guardThinkingLoopStream(
 					}
 				}
 				if (detail) {
-					logger.warn("Thinking loop detected; aborting stream for retry.", {
+					logger.warn("Thinking loop detected; aborting stream.", {
 						model: model.id,
 						provider: model.provider,
 						detail,
@@ -614,8 +611,7 @@ export function guardThinkingLoopStream(
  * Apply the loop guard around a provider dispatch at the model's
  * {@link loopGuardLevel}; `off` dispatches unwrapped. The guard injects an
  * abort signal into the provider call so a detected loop tears down the
- * upstream, then wraps the returned stream. Bounding result-path re-samples
- * lives in the result-awaiting caller.
+ * upstream, then wraps the returned stream. Callers must change input before retrying.
  */
 export function withThinkingLoopGuard<
 	O extends { signal?: AbortSignal; loopGuard?: { enabled?: boolean; checkAssistantContent?: boolean } },
@@ -671,9 +667,9 @@ function buildThinkingLoopError(
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
 		stopReason: "error",
-		// "stream stall" makes the transport/session retry classifiers treat this
-		// as a transient (retryable) failure with no bespoke rule.
-		errorMessage: `${THINKING_LOOP_ERROR_MARKER}: the model repeated near-identical content (${detail}). Treating as a stream stall and retrying.`,
+		// Loops are model failures, not transient stalls. The typed flag lets a
+		// caller recover with changed input without replaying the same request.
+		errorMessage: `${THINKING_LOOP_ERROR_MARKER}: the model repeated near-identical content (${detail}). Request ended; change the request before retrying.`,
 		errorId: AIError.create(AIError.Flag.ThinkingLoop),
 		...(snapshot?.responseId && { responseId: snapshot.responseId }),
 		...(duration !== undefined && { duration }),

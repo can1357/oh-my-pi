@@ -192,7 +192,7 @@ describe("AgentSession thinking-loop retry", () => {
 		expect(assistants[0].errorMessage).toBeUndefined();
 	});
 
-	it("starts retry for thinking-loop errorId even without transient wording", async () => {
+	it.each([true, false])("thinking-loop retry requires a prompt redirect (enabled=%s)", async enabled => {
 		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
 		const calls: string[] = [];
 		const agent = new Agent({
@@ -215,6 +215,7 @@ describe("AgentSession thinking-loop retry", () => {
 			"retry.maxDelayMs": 5_000,
 			"retry.maxRetries": 1,
 			"retry.modelFallback": false,
+			"model.loopGuard.enabled": enabled,
 			"todo.enabled": false,
 		});
 		settings.setModelRole("default", `${model.provider}/${model.id}`);
@@ -233,14 +234,19 @@ describe("AgentSession thinking-loop retry", () => {
 		await session.prompt("Trigger errorId-only loop once");
 		await session.waitForIdle();
 
-		expect(calls).toEqual(["openrouter/google/gemini-3.5-flash", "openrouter/google/gemini-3.5-flash"]);
-		expect(retryStartEvents).toHaveLength(1);
-		expect(AIError.is(retryStartEvents[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+		expect(calls).toHaveLength(enabled ? 2 : 1);
+		expect(retryStartEvents).toHaveLength(enabled ? 1 : 0);
 		const assistants = session.agent.state.messages.filter(
 			(message): message is AssistantMessage => message.role === "assistant",
 		);
 		expect(assistants).toHaveLength(1);
-		expect(assistants[0].content).toEqual([{ type: "text", text: "Recovered after retry." }]);
+		if (enabled) {
+			expect(AIError.is(retryStartEvents[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+			expect(assistants[0].content).toEqual([{ type: "text", text: "Recovered after retry." }]);
+		} else {
+			expect(assistants[0].stopReason).toBe("error");
+			expect(AIError.is(assistants[0].errorId, AIError.Flag.ThinkingLoop)).toBe(true);
+		}
 	});
 
 	it("injects a redirect notice into the retried turn after a thinking loop", async () => {

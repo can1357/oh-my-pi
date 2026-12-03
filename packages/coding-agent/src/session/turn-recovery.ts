@@ -1663,6 +1663,11 @@ export class TurnRecovery {
 		if (immutableAnthropicThinkingError) return false;
 
 		const id = this.#classifyRetryMessage(message);
+		// Thinking-loop recovery requires the prompt redirect below; without it
+		// retrying would re-sample the identical failed request.
+		if (AIError.is(id, AIError.Flag.ThinkingLoop) && !cfgModelLoopGuardEnabled.get(this.#host.settings)) {
+			return false;
+		}
 		// Context overflow is handled by compaction, not retry.
 		const contextWindow = this.#host.model()?.contextWindow ?? 0;
 		if (AIError.isContextOverflow(message, contextWindow)) return false;

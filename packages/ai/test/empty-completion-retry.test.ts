@@ -4,6 +4,7 @@
  * so output is never duplicated.
  */
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { AssistantMessage, AssistantMessageEvent, Context, Usage } from "@oh-my-pi/pi-ai/types";
 import { MAX_EMPTY_COMPLETION_RETRIES, withReplaySafeStreamRetry } from "@oh-my-pi/pi-ai/utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -344,34 +345,60 @@ describe("withReplaySafeStreamRetry", () => {
 		expect(waited).toBe(false);
 	});
 
-	it("retries a transient provider error before output commits", async () => {
+	it.each(["The socket connection was closed unexpectedly", "stream stall: no deltas received"])(
+		"retries a genuine pre-output failure: %s",
+		async errorMessage => {
+			let attempts = 0;
+			const stream = withReplaySafeStreamRetry(
+				{},
+				CTX,
+				{ providerRetryWait: async () => {} },
+				() => {
+					attempts++;
+					if (attempts > 1) return contentAttempt();
+					const message = assistant();
+					message.stopReason = "error";
+					message.errorMessage = errorMessage;
+					return streamFromEvents([
+						{ type: "start", partial: message },
+						{ type: "error", reason: "error", error: message },
+					]);
+				},
+				{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
+			);
+
+			const events = await drain(stream);
+			const result = await stream.result();
+
+			expect(attempts).toBe(2);
+			expect(events.filter(event => event.type === "start")).toHaveLength(1);
+			expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+		},
+	);
+
+	it("surfaces one typed thinking-loop error even with legacy stall wording", async () => {
 		let attempts = 0;
+		const waits: number[] = [];
+		const message = assistant();
+		message.stopReason = "error";
+		message.errorId = AIError.create(AIError.Flag.ThinkingLoop | AIError.Flag.Transient);
+		message.errorMessage = "Thinking loop detected. Treating as a stream stall and retrying.";
 		const stream = withReplaySafeStreamRetry(
 			{},
 			CTX,
-			{ providerRetryWait: async () => {} },
+			{ providerRetryWait: async ms => void waits.push(ms) },
 			() => {
 				attempts++;
-				if (attempts > 1) return contentAttempt();
-				const message = assistant();
-				message.stopReason = "error";
-				message.errorMessage = "The socket connection was closed unexpectedly";
-				return streamFromEvents([
-					{ type: "start", partial: message },
-					{ type: "error", reason: "error", error: message },
-				]);
+				return streamFromEvents([{ type: "error", reason: "error", error: message }]);
 			},
-			{ retryProviderErrors: true, maxProviderErrorRetries: 1 },
+			{ retryEmptyCompletion: true, retryProviderErrors: true, maxProviderErrorRetries: 10 },
 		);
-
 		const events = await drain(stream);
-		const result = await stream.result();
-
-		expect(attempts).toBe(2);
-		expect(events.filter(event => event.type === "start")).toHaveLength(1);
-		expect(result.content).toEqual([{ type: "text", text: "hello" }]);
+		expect(attempts).toBe(1);
+		expect(waits).toEqual([]);
+		expect(events).toEqual([{ type: "error", reason: "error", error: message }]);
+		expect(await stream.result()).toBe(message);
 	});
-
 	it("does not retry a transient provider error after output commits", async () => {
 		let attempts = 0;
 		const message = assistant(["partial"]);

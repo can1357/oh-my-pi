@@ -154,6 +154,7 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				policy.retryProviderErrors === true &&
 				!committed &&
 				failedMessage?.stopReason === "error" &&
+				!AIError.is(failedMessage.errorId, AIError.Flag.ThinkingLoop) &&
 				failedMessage.errorMessage !== undefined &&
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				AIError.isProviderRetryableError(
