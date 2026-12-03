@@ -76,7 +76,7 @@ import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/
 import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
-import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
 import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
@@ -3160,14 +3160,18 @@ export class InputController {
 				// image was attached when nothing was sent. Surface an SSH-aware
 				// diagnostic instead. The pasted path is untrusted terminal input —
 				// strip control/ANSI/newlines, collapse home to `~`, and bound the
-				// displayed length before splicing it into the status string.
+				// displayed length before splicing it into the status string. Its
+				// `\` stay as pasted: a shell escape (`Shot\,\ 1.png`) shown as `/`
+				// would read as a separator.
 				const env = process.env;
 				const overSsh = Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
 				const displayPath = truncateToWidth(
-					shortenPath(
+					shortenEmbeddedPaths(
 						sanitizeText(path)
 							.replace(/[\r\n\t]+/g, " ")
 							.trim(),
+						undefined,
+						true,
 					),
 					TRUNCATE_LENGTHS.CONTENT,
 				);

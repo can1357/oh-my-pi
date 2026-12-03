@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as os from "node:os";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -664,6 +665,11 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(t.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
 		// The missing path is never pasted as text.
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringMatching(/^Image not found at /));
+		// A missing shell-escaped path reads as pasted, not with its escapes turned into `/`.
+		await controller.handleImagePathPaste(`${os.homedir()}/Desktop/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png`);
+		expect(t.ctx.showStatus).toHaveBeenLastCalledWith(
+			"Image not found at ~/Desktop/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png",
+		);
 		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages).toHaveLength(0);
 	});
