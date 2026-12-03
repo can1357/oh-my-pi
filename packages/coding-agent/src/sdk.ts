@@ -5179,7 +5179,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// supplies the whole map.
 		const pinnedServiceTierFamilies: ServiceTierFamily[] = [];
 		if (options.openAIServiceTier !== undefined) pinnedServiceTierFamilies.push("openai");
-		if (modelSpeedFamily && modelSpeedFamily !== "openai") pinnedServiceTierFamilies.push(modelSpeedFamily);
+		if (modelSpeedFamily && !pinnedServiceTierFamilies.includes(modelSpeedFamily)) {
+			pinnedServiceTierFamilies.push(modelSpeedFamily);
+		}
 		const explicitServiceTierFamilies: readonly ServiceTierFamily[] =
 			resolvedServiceTierByFamily !== undefined ? SERVICE_TIER_FAMILIES : pinnedServiceTierFamilies;
 		const modelTierFamily = model ? serviceTierFamily(model) : undefined;

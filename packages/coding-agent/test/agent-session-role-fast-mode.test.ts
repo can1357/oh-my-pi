@@ -363,6 +363,22 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it("lets a `--model …:<speed>` suffix on an OpenAI model win over the role's preference, across /new", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-5.5" },
+			modelRoleFast: { default: true },
+		});
+		await startSession(
+			{ settings, seedRoleFast: true, modelSpeed: "std" },
+			async started => {
+				expect(started.serviceTierByFamily.openai).toBeUndefined();
+				await started.newSession();
+				expect(started.serviceTierByFamily.openai).toBeUndefined();
+			},
+			gpt(),
+		);
+	});
+
 	it("re-arms a tier enabled for a model that is not the active one", () => {
 		const current = createSession({ modelRoles: { default: "openai/gpt-5.5" } });
 		const rearm = vi.spyOn(modelRegistry.authStorage.limits, "rearmServiceTier");
