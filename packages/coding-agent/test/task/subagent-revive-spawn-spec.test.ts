@@ -12,6 +12,7 @@ import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
@@ -363,6 +364,47 @@ it("holds a per-call record that lacks its stored ceiling to the live task.maxEf
 	expect(cold.build.options.thinkingLevelCeiling).toBe(Effort.Low);
 	expect((await opened.wake(cold.session, spawned.id)).reasoning).toBe(Effort.Low);
 });
+
+it.each(["at its spawn", "after a revive in memory", "after a revive from the stored session"] as const)(
+	"holds a subagent to its model's task.maxEffortByModel ceiling %s",
+	async stage => {
+		// The entry caps the subagent's model, mock/mock-thinking, at low; every other model keeps task.maxEffort.
+		const opened = await openReviveEnv({ "task.maxEffortByModel": { "mock-thinking": "low" } });
+		env = opened;
+		const capped = opened.addModel("mock-thinking", { thinking: true });
+		const root = opened.createLiveParent();
+		opened.installColdReviver(root);
+		// An effort hint asks for more than the subagent's model may run at.
+		const spawned = await opened.spawn(
+			opened.taskSpawn(root, "PerModelCeiling", { model: "mock/mock-thinking", effort: "hi" }),
+		);
+		let session = localSession(AgentRegistry.global().get(spawned.id)?.session);
+		let build = opened.builds.findLast(candidate => candidate.options.agentId === spawned.id);
+		let reasoning = spawned.lastRequest.reasoning;
+		if (stage !== "at its spawn") {
+			await opened.park(spawned.id);
+			if (stage === "after a revive from the stored session") opened.dropWarmReviver(spawned.id);
+			({ session, build } = await opened.revive(spawned.id));
+		}
+		// What `agent://<id>/effort` writes on the live session: held to the ceiling of the session's model.
+		session.setThinkingLevel(Effort.High);
+		if (stage !== "at its spawn") reasoning = (await opened.wake(session, spawned.id)).reasoning;
+
+		expect(modelOf(session)).toBe("mock/mock-thinking");
+		expect(session.thinkingLevel).toBe(Effort.Low);
+		expect(reasoning).toBe(Effort.Low);
+		// The session keeps the ceiling per model: a fallback onto another model gets task.maxEffort.
+		expect(effortCeilingFor(build?.options.thinkingLevelCeiling, capped)).toBe(Effort.Low);
+		expect(effortCeilingFor(build?.options.thinkingLevelCeiling, opened.spawnModel)).toBe(
+			cfgTaskMaxEffort.get(opened.settings),
+		);
+		// The spawn spec stores a level, the task.maxEffort the spawn ran under, never the per-model resolver.
+		const [record] = await sessionInitRecords(spawned.sessionFile);
+		expect((record?.spawnSpec as Record<string, unknown> | undefined)?.thinkingLevelCeiling).toBe(
+			cfgTaskMaxEffort.get(opened.settings),
+		);
+	},
+);
 
 it("keeps a per-call worker's unset effort where it resumes on a reasoning parent's model", async () => {
 	const opened = await openReviveEnv({
