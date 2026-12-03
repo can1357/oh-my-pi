@@ -14,7 +14,13 @@ describe("builtin commands and detached drafts", () => {
 		const toggleRecording = vi.fn(async () => {});
 		const showError = vi.fn((_message: string) => {});
 		const ctx = createInteractiveModeContext({
-			composer: { text: () => text, setText: (next: string) => (text = next) },
+			composer: {
+				text: () => text,
+				setText: (next: string) => (text = next),
+				clearDraft: () => {
+					text = "";
+				},
+			},
 			toggleRecording,
 			showError,
 		});
