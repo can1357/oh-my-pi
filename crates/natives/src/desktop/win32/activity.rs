@@ -235,14 +235,29 @@ pub(super) fn admitted() -> CoreResult<bool> {
 	Ok(admission.holds(last_input()?, input_held()))
 }
 
-/// As a takeover brings its target forward, after it found its target: fails,
-/// with nothing sent, once the session has had input since [`admit`] or a
-/// button or modifier is held, or then the call has no time left. A takeover
-/// without an admission on this thread (the native tests' direct calls) goes
-/// ahead.
+/// Checks admission before bringing the target forward, without consuming it
+/// until the post-activation check.
 #[cfg(target_os = "windows")]
 pub(super) fn activating() -> CoreResult<()> {
-	activating_with(ADMITTED.take(), last_input, input_held, control::time_left)
+	activating_with(ADMITTED.get(), last_input, input_held, control::time_left)
+}
+
+/// Windows can wait during activation, while the user resumes or the deadline
+/// passes. Recheck before any takeover input is sent.
+#[cfg(target_os = "windows")]
+pub(super) fn activated(activate: impl FnOnce() -> CoreResult<()>) -> CoreResult<()> {
+	activated_with(ADMITTED.take(), last_input, input_held, control::time_left, activate)
+}
+
+fn activated_with(
+	admission: Option<Admission>,
+	last_input: impl FnOnce() -> CoreResult<Option<Duration>>,
+	held: impl FnOnce() -> bool,
+	time_left: impl FnOnce() -> Option<Duration>,
+	activate: impl FnOnce() -> CoreResult<()>,
+) -> CoreResult<()> {
+	activate()?;
+	activating_with(admission, last_input, held, time_left)
 }
 
 fn activating_with(
@@ -264,8 +279,7 @@ fn activating_with(
 	// Read last: the checks above can wait on OMP's own sends.
 	if time_left().is_some_and(|left| left.is_zero()) {
 		return Err(DesktopError::timeout(
-			"the call's deadline passed before its takeover target could come forward; nothing was \
-			 sent",
+			"the call's deadline passed before takeover input could be sent; nothing was sent",
 		));
 	}
 	Ok(())
@@ -465,6 +479,39 @@ mod tests {
 		assert_eq!(activate(admitted, 5_000, true, 0), Err(ErrorCode::UserIntervened));
 		assert_eq!(activate(admitted, 5_000, false, 20), Err(ErrorCode::Timeout));
 		assert_eq!(activate(None, 10_050, false, 20), Ok(()));
+	}
+
+	fn activation_after_wait(input: Option<Duration>, elapsed: Duration, expected: ErrorCode) {
+		let clock = Cell::new(ms(11_990));
+		let user = Cell::new(Some(ms(5_000)));
+		let activated = Cell::new(false);
+		let sent = Cell::new(false);
+		let result = activated_with(
+			Some(Admission { user: user.get() }),
+			|| Ok(user.get()),
+			|| false,
+			|| Some(ms(12_000).saturating_sub(clock.get())),
+			|| {
+				activated.set(true);
+				user.set(input);
+				clock.set(clock.get() + elapsed);
+				Ok(())
+			},
+		)
+		.map(|()| sent.set(true));
+		assert!(activated.get());
+		assert_eq!(result.map_err(|error| error.code), Err(expected));
+		assert!(!sent.get());
+	}
+
+	#[test]
+	fn activation_refuses_user_input_during_windows_wait() {
+		activation_after_wait(Some(ms(11_995)), ms(5), ErrorCode::UserIntervened);
+	}
+
+	#[test]
+	fn activation_refuses_deadline_expiring_during_windows_wait() {
+		activation_after_wait(Some(ms(5_000)), ms(20), ErrorCode::Timeout);
 	}
 
 	/// Runs an admission from `start` ms with a deadline at `limit` ms, the
