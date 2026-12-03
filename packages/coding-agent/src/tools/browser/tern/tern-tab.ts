@@ -146,6 +146,8 @@ import {
 	writeStorageInPage,
 } from "../storage-state";
 import {
+	type ExtractOptions,
+	extractArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -3085,8 +3087,11 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Readable text/markdown of the page. */
-	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
-		const format = formatArg ?? "markdown";
+	async extract(
+		formatArg?: ReadableFormat | ExtractOptions | null,
+		optsArg?: ReadableExtractOptions,
+	): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		return await this.#quickRead("tab.extract()", async () => {
 			const html = await this.pageContent();
 			const readable = await extractReadableFromHtml(html, this.#url, format, opts);

@@ -3,6 +3,7 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { buildAriaSnapshotScript } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
+import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -83,6 +84,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 			);
 			expect(filtered).toContain("Use brew.");
 			expect(filtered).not.toContain("Use apt.");
+			const optionsFirst = browserValue<string>(
+				await tab.run('return await tab.extract({ format: "text", selector: "#scope", filter: "macOS" });'),
+			);
+			expect(optionsFirst).toBe("Install macOS\n\nUse brew.\n\nSave settings");
+			const unknownFormat = await rejectionOf(tab.call("extract", "outline"));
+			expect(String(unknownFormat)).toContain('format must be "markdown" or "text", got "outline"');
 		} finally {
 			await tab.close();
 		}
