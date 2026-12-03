@@ -599,7 +599,7 @@ export function buildToolTitle(toolName: string, args: unknown, intent: string |
 	if (subject) {
 		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
-		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
+		if (extractUriScheme(subject)) return subject;
 		return `${toolName}: ${subject}`;
 	}
 
@@ -621,15 +621,8 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 	}
 }
 
-/**
- * Scheme-qualified subjects (`skill://`, `agent://`, `https://`, …) are not
- * local files: resolving them against cwd fabricates paths like
- * `/repo/skill:/react` and makes editors focus nonexistent files.
- */
-const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
-
 function existingFileLocationPath(raw: string | undefined, cwd?: string): string | undefined {
-	if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
+	if (!raw || extractUriScheme(raw)) return undefined;
 	const resolved = toAcpLocationPath(raw, cwd);
 	try {
 		return fs.statSync(resolved).isFile() ? resolved : undefined;
@@ -652,7 +645,7 @@ function readLocationBasePath(
 	toolName: string | undefined,
 ): string | undefined {
 	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || INTERNAL_URL_SUBJECT.test(raw)) return undefined;
+	if (!cwd || extractUriScheme(raw)) return undefined;
 
 	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
 	return existingFileLocationPath(candidate, cwd);
@@ -663,7 +656,7 @@ export function extractToolLocations(args: unknown, cwd?: string, toolName?: str
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
 	const pushPath = (raw: string | undefined) => {
-		if (!raw || INTERNAL_URL_SUBJECT.test(raw)) return;
+		if (!raw || extractUriScheme(raw)) return;
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) return;
 		seen.add(path);

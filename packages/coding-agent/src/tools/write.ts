@@ -444,6 +444,7 @@ export async function resolveWriteTarget(rawPath: string, resolvePath: (path: st
 	const router = InternalUrlRouter.instance();
 	const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 	const path = recovered.path;
+	assertWriteTargetAddressable(path, router);
 	const archive = await resolveArchiveWritePath(path, resolvePath);
 	if (archive) return { kind: "archive" as const, path, archive };
 	const sqlite = await resolveSqliteWritePath(path, resolvePath);

@@ -573,7 +573,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						if (this.tool.name === "write") {
 							locations = [];
 							const input = effectiveParams as { path?: unknown };
-							if (typeof input?.path === "string" && !extractUriScheme(unwrapHashlineHeaderPath(input.path))) {
+							if (
+								typeof input?.path === "string" &&
+								!extractUriScheme(unwrapHashlineHeaderPath(input.path).trim())
+							) {
 								try {
 									const target = await resolveWriteTarget(input.path, async path =>
 										resolveToCwd(path, this.runner.cwd),

@@ -534,6 +534,16 @@ describe("ACP event mapper", () => {
 		expect(normalizeReplayToolArguments(rawArgs).args).toBe(rawArgs);
 	});
 
+	it("does not navigate to opaque URIs while retaining Windows drive and plain paths", () => {
+		for (const input of ["C:\\x\\y.ts", "C:/x/y.ts", "src/a.ts"]) {
+			const update = one(start("extension_tool", { path: input }));
+			expect(update.locations).toEqual([{ path: input }]);
+		}
+		const uri = one(start("extension_tool", { path: "urn:example:document" }));
+		expect(uri.locations).toBeUndefined();
+		expect(uri.rawInput).toEqual({ path: "urn:example:document" });
+	});
+
 	describe("read locations", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-read-"));
 		fs.mkdirSync(path.join(dir, "docs"));

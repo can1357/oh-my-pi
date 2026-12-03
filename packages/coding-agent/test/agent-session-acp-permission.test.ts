@@ -345,6 +345,8 @@ it("does not turn extension tool source and destination arguments into file loca
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]!.rawInput).toEqual(input);
 	expect(bridge.requests[0]!.locations).toEqual([]);
+	await run(tool.name, { path: "urn:example:document" });
+	expect(bridge.requests[1]!.locations).toEqual([]);
 });
 
 it("keeps the published traced intent as the ACP permission title", async () => {
@@ -490,6 +492,7 @@ it("uses container locations for compound write approval targets", async () => {
 		"[hashline.txt#ABCD]",
 		"plain-new.txt",
 		"https://example.com/file",
+		" https://example.com/file",
 	])
 		await run("write", { path, content: "hello" });
 	expect(bridge.requests.map(request => request.locations)).toEqual([
@@ -499,6 +502,7 @@ it("uses container locations for compound write approval targets", async () => {
 		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
 		[],
+		[],
 	]);
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path: "approval.zip:member", content: "hello" },
@@ -507,6 +511,7 @@ it("uses container locations for compound write approval targets", async () => {
 		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
 		{ path: "https://example.com/file", content: "hello" },
+		{ path: " https://example.com/file", content: "hello" },
 	]);
 });
 
