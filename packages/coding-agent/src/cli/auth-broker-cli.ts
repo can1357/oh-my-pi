@@ -39,7 +39,8 @@ import {
 	openLocalAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { providerPauseReason, refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -753,16 +754,34 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 }
 
 async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
+	if (flags.dryRun) {
+		throw new Error("`omp auth-broker refresh` has no --dry-run: every refresh rotates the stored tokens.");
+	}
 	applyUnpausedProviders(await resolveEffectiveSettings());
+	const pauseReason = flags.provider ? providerPauseReason(flags.provider) : undefined;
+	if (flags.provider && pauseReason) {
+		if (flags.json) process.stdout.write(`${JSON.stringify({ ok: false, paused: pauseReason, results: [] })}\n`);
+		else process.stdout.write(`${flags.provider} is paused: ${pauseReason}\n`);
+		process.exitCode = 1;
+		return;
+	}
 	const store = await openLocalAuthCredentialStore();
 	// Broker storage, not the default local one: the vault also holds managed
 	// MCP OAuth rows, which only this refresher knows how to re-mint.
 	const storage = createBrokerAuthStorage(store);
 	try {
 		await storage.credentials.reload();
+		// The rows the broker sweep would refresh: renewable (a long-lived login stores no refresh token),
+		// owned here rather than by a remote broker, and of a provider that is not paused.
 		const targets = store
 			.listAuthCredentials(flags.provider)
-			.filter(entry => entry.credential.type === "oauth" && entry.credential.refresh !== REMOTE_REFRESH_SENTINEL);
+			.filter(
+				entry =>
+					entry.credential.type === "oauth" &&
+					entry.credential.refresh !== "" &&
+					entry.credential.refresh !== REMOTE_REFRESH_SENTINEL &&
+					providerPauseReason(entry.provider) === undefined,
+			);
 		if (targets.length === 0) {
 			const message = flags.provider
 				? `No refreshable OAuth credentials for ${flags.provider}.`
@@ -787,7 +806,7 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 						ok: false as const,
 						provider: entry.provider,
 						id: entry.id,
-						error: error instanceof Error ? error.message : String(error),
+						error: describeRefreshFailure(error),
 					};
 				}
 			}),
@@ -812,6 +831,15 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		// rotated token; closing the store directly would drop that save and spend the refresh token.
 		storage.close();
 	}
+}
+
+/**
+ * One line naming the failure without the provider's response: refresh errors can carry the whole
+ * response body, which may echo grant fields or contain line breaks.
+ */
+function describeRefreshFailure(error: unknown): string {
+	if (!(error instanceof AIError.OAuthError)) return "refresh failed";
+	return error.status === undefined ? error.kind : `${error.kind} (HTTP ${error.status})`;
 }
 
 async function runStatus(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
