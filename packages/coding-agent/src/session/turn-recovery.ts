@@ -2645,7 +2645,6 @@ export class TurnRecovery {
 	): Promise<boolean> {
 		signal.throwIfAborted();
 		const generation = this.#fallbackGeneration;
-		const ceiling = this.#host.thinkingLevelCeiling();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
 			: this.#host.agent.state.messages.findLast(
