@@ -808,7 +808,9 @@ async function runRefresh(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		}
 		if (!results.every(result => result.ok)) process.exitCode = 1;
 	} finally {
-		store.close();
+		// Closes the store only once a token exchange still running past its caller's budget has saved the
+		// rotated token; closing the store directly would drop that save and spend the refresh token.
+		storage.close();
 	}
 }
 
