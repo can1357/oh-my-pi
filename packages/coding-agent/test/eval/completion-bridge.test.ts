@@ -817,6 +817,77 @@ describe("runEvalCompletion", () => {
 	});
 });
 
+describe("runEvalCompletion model roles", () => {
+	const FAST_1 = makeModel("p", "fast1");
+	const FAST_2 = makeModel("p", "fast2");
+	const FALLBACK = makeModel("p", "fallback");
+
+	/** A session whose `fastrole` model role is `role`, with optional retry chains for it. */
+	function roleSession(
+		available: Model<Api>[],
+		role: string,
+		chains?: Record<string, string[]>,
+		extra: Partial<ToolSession> = {},
+	): ToolSession {
+		const session = makeSession({ available, chains });
+		session.settings.setModelRole("fastrole", role);
+		return { ...session, ...extra } as ToolSession;
+	}
+
+	it("resolves the configured first available model and calls completeSimple with that model", async () => {
+		const spy = mockCompletions(0);
+		const session = roleSession([FAST_1, FAST_2], "p/fast1");
+
+		const result = await complete(session, { model: "@fastrole" });
+
+		expect(result.details.model).toBe("p/fast1");
+		expect(calledIds(spy)).toEqual(["fast1"]);
+	});
+
+	it("tries the role's chain entry after the role model's completeSimple rejects", async () => {
+		const spy = mockCompletions(1, assistant({ text: "fallback answer" }));
+		const session = roleSession([FAST_1, FALLBACK], "p/fast1", { fastrole: ["p/fallback"] });
+
+		expect(await complete(session, { model: "@fastrole" })).toEqual({
+			text: "fallback answer",
+			details: { model: "p/fallback", tier: undefined, structured: false },
+		});
+		expect(calledIds(spy)).toEqual(["fast1", "fallback"]);
+	});
+
+	it("rejects an unknown role with an error naming it", async () => {
+		mockCompletions(0);
+		const session = roleSession([FAST_1], "p/fast1");
+
+		await expect(complete(session, { model: "@nosuchrole" })).rejects.toThrow("nosuchrole");
+	});
+
+	it("journals the role request under role fastrole", async () => {
+		const billed = assistant({ text: "ok" });
+		mockCompletions(0, billed);
+		const sessionManager = SessionManager.inMemory();
+		const session = roleSession([FAST_1], "p/fast1", undefined, { sessionManager } as Partial<ToolSession>);
+
+		await complete(session, { model: "@fastrole" });
+
+		const journaled = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(journaled).toHaveLength(1);
+		expect(journaled[0]).toMatchObject({ purpose: "completion", role: "fastrole" });
+	});
+
+	it("checks the session cost gate for the role request and records its cost", async () => {
+		const billed = assistant({ text: "ok" });
+		mockCompletions(0, billed);
+		const costGate = { check: vi.fn(() => undefined), record: vi.fn() };
+		const session = roleSession([FAST_1], "p/fast1", undefined, { costGate } as Partial<ToolSession>);
+
+		await complete(session, { model: "@fastrole" });
+
+		expect(costGate.check).toHaveBeenCalledTimes(1);
+		expect(costGate.record).toHaveBeenCalledWith(billed.usage.cost.total);
+	});
+});
+
 describe("completion() through eval runtimes", () => {
 	const tempDirs: TempDir[] = [];
 	afterEach(() => {
