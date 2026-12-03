@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { isFullyQualifiedPath, stripWindowsExtendedLengthPathPrefix, windowsPathToWslMount } from "../src/path";
+import * as path from "node:path";
+import {
+	expandTilde,
+	expandTildeSlash,
+	isFullyQualifiedPath,
+	stripWindowsExtendedLengthPathPrefix,
+	windowsPathToWslMount,
+} from "../src/path";
 
 describe("stripWindowsExtendedLengthPathPrefix", () => {
 	it("removes drive and UNC extended-length prefixes on Windows", () => {
@@ -46,5 +53,51 @@ describe("isFullyQualifiedPath", () => {
 		expect(isFullyQualifiedPath("/usr/local/bin/omp", "linux")).toBe(true);
 		expect(isFullyQualifiedPath("./omp", "darwin")).toBe(false);
 		expect(isFullyQualifiedPath("omp", "linux")).toBe(false);
+	});
+});
+
+describe("expandTilde", () => {
+	// Explicit home keeps the contract hermetic.
+	const home = "/home/tester";
+
+	it("expands a bare ~ to home", () => {
+		expect(expandTilde("~", home)).toBe(home);
+	});
+
+	it("expands ~/ segments under home", () => {
+		expect(expandTilde("~/a/b", home)).toBe(`${home}/a/b`);
+	});
+
+	it("expands ~user/ against that user's home", () => {
+		expect(expandTilde("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
+	});
+
+	it("leaves a bare ~name literal", () => {
+		expect(expandTilde("~foo.txt", home)).toBe("~foo.txt");
+	});
+});
+
+describe("expandTildeSlash", () => {
+	const home = "/home/tester";
+
+	it("expands ~/ and normalizes ..", () => {
+		expect(expandTildeSlash("~/a/b", home)).toBe(path.join(home, "a", "b"));
+		expect(expandTildeSlash("~/missing/../docs", home)).toBe(path.join(home, "docs"));
+	});
+
+	it("expands a lone ~ only when bare is set", () => {
+		expect(expandTildeSlash("~", home)).toBe("~");
+		expect(expandTildeSlash("~", home, { bare: true })).toBe(home);
+	});
+
+	it("expands ~user/ against that user's home, with or without bare", () => {
+		expect(expandTildeSlash("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
+		expect(expandTildeSlash("~bob/foo", home, { bare: true })).toBe(path.join(path.dirname(home), "bob", "foo"));
+	});
+
+	it("leaves bare ~name, backslashes, and plain paths literal", () => {
+		expect(expandTildeSlash("~foo.txt", home, { bare: true })).toBe("~foo.txt");
+		expect(expandTildeSlash("~\\scratch", home, { bare: true })).toBe("~\\scratch");
+		expect(expandTildeSlash("~\\scratch/child", home, { bare: true })).toBe("~\\scratch/child");
 	});
 });

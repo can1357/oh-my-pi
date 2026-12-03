@@ -30,6 +30,53 @@ describe("classifySource", () => {
 		expect(classifySource(source)).toBe(expected);
 	});
 
+	it("classifies POSIX absolute path as local", () => {
+		expect(classifySource("/abs/path")).toBe("local");
+	});
+
+	it("classifies '~/' prefix as local", () => {
+		expect(classifySource("~/my-marketplace")).toBe("local");
+	});
+
+	it("classifies '~user/' prefix as local", () => {
+		// Reachable: fetchMarketplace resolves it via expandTildeSlash's
+		// sibling-home rule. A bare '~name' (no slash) still throws below.
+		expect(classifySource("~bob/my-marketplace")).toBe("local");
+	});
+
+	it("classifies Windows absolute path as local", () => {
+		// C:\Users\me\marketplace — path.isAbsolute returns false on POSIX,
+		// so the WIN_ABS_RE fallback must handle this.
+		expect(classifySource("C:\\Users\\me\\marketplace")).toBe("local");
+	});
+
+	// ── url ───────────────────────────────────────────────────────────
+
+	it("classifies https .json URL as url", () => {
+		expect(classifySource("https://example.com/marketplace.json")).toBe("url");
+	});
+
+	// ── git ───────────────────────────────────────────────────────────
+
+	it("classifies https non-.json URL as git", () => {
+		expect(classifySource("https://github.com/owner/repo.git")).toBe("git");
+	});
+
+	it("classifies git@ SCP-style URL as git", () => {
+		expect(classifySource("git@github.com:owner/repo.git")).toBe("git");
+	});
+
+	it("classifies ssh:// URL as git", () => {
+		expect(classifySource("ssh://git@github.com/owner/repo")).toBe("git");
+	});
+
+	// ── github ────────────────────────────────────────────────────────
+
+	it("classifies owner/repo shorthand as github", () => {
+		expect(classifySource("owner/repo")).toBe("github");
+	});
+
+	// ── errors ────────────────────────────────────────────────────────
 	it("throws on bare name with suggestion", () => {
 		expect(() => classifySource("just-a-name")).toThrow(
 			"Unrecognized source format. Did you mean './just-a-name' (local) or 'owner/repo' (GitHub)?",

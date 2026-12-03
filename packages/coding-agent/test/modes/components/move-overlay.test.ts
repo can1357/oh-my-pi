@@ -68,6 +68,55 @@ function drive(cwd: string, ...steps: string[]) {
 	}
 }
 
+describe("resolveMovePath", () => {
+	it("expands ~ to homedir", () => {
+		expect(resolveMovePath("~", "/anywhere")).toBe(os.homedir());
+	});
+	it("expands ~/sub to homedir/sub", () => {
+		expect(resolveMovePath("~/foo", "/anywhere")).toBe(path.join(os.homedir(), "foo"));
+	});
+	it("keeps a literal backslash path cwd-relative on POSIX", () => {
+		// `~\scratch` is a literal filename on POSIX, not a home reference:
+		// the scoped tilde helper must not treat the backslash as a separator.
+		const expected =
+			process.platform === "win32"
+				? path.resolve("C:\\work", "~\\scratch")
+				: path.resolve("/anywhere", "~\\scratch");
+		expect(resolveMovePath("~\\scratch", process.platform === "win32" ? "C:\\work" : "/anywhere")).toBe(expected);
+	});
+	it("resolves relative paths against cwd", () => {
+		expect(resolveMovePath("foo/bar", "/parent")).toBe(path.resolve("/parent", "foo/bar"));
+	});
+	it("passes absolute paths through (normalized)", () => {
+		expect(resolveMovePath("/abs/path", "/anywhere")).toBe(path.normalize("/abs/path"));
+	});
+});
+
+describe("resolveExistingDirectory", () => {
+	let tmp: string;
+
+	beforeEach(async () => {
+		tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-move-resolve-"));
+	});
+	afterEach(async () => {
+		await fsp.rm(tmp, { recursive: true, force: true });
+	});
+
+	it("returns the resolved path for an existing directory", () => {
+		const sub = path.join(tmp, "sub");
+		fs.mkdirSync(sub);
+		expect(resolveExistingDirectory(sub, "/anywhere")).toBe(path.resolve(sub));
+	});
+	it("returns null for a non-existent path", () => {
+		expect(resolveExistingDirectory(path.join(tmp, "nope"), "/anywhere")).toBeNull();
+	});
+	it("returns null for a file (not a directory)", () => {
+		const file = path.join(tmp, "file.txt");
+		fs.writeFileSync(file, "x");
+		expect(resolveExistingDirectory(file, "/anywhere")).toBeNull();
+	});
+});
+
 describe("MoveOverlay", () => {
 	it("routes native selection, buttons and activation inside the mounted /move extension layer", async () => {
 		await using ui = await nativeShell();

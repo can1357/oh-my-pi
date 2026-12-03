@@ -181,4 +181,34 @@ describe("OpenCode MCP discovery", () => {
 			delete Bun.env.OMP_TEST_MCP_PATH;
 		}
 	});
+
+	test("keeps {file:~name} literal and config-relative while expanding {file:~/}", async () => {
+		await fs.writeFile(path.join(tempDir, "~literal-key.txt"), "literal-token\n");
+		await fs.writeFile(path.join(tempDir, "home-key.txt"), "home-token\n");
+		await fs.writeFile(
+			path.join(tempDir, "opencode.json"),
+			JSON.stringify({
+				mcp: {
+					"tilde-literal-server": {
+						type: "remote",
+						url: "https://mcp.example.xyz/mcp",
+						headers: { Authorization: "Bearer {file:~literal-key.txt}" },
+					},
+					"tilde-home-server": {
+						type: "remote",
+						url: "https://mcp.example.xyz/mcp",
+						headers: { Authorization: "Bearer {file:~/home-key.txt}" },
+					},
+				},
+			}),
+		);
+
+		const servers = await loadOpenCodeMcpConfig(tempDir);
+		const byName = Object.fromEntries(servers.map(server => [server.name, server]));
+
+		// A bare ~name is a literal filename resolved against the config dir;
+		// only ~/ consults the home directory.
+		expect(byName["tilde-literal-server"]?.headers).toEqual({ Authorization: "Bearer literal-token" });
+		expect(byName["tilde-home-server"]?.headers).toEqual({ Authorization: "Bearer home-token" });
+	});
 });
