@@ -24,7 +24,7 @@ interface ApprovalTerm {
 	readonly expanded: boolean;
 	readonly offset: number;
 	readonly detailRows?: number;
-	readonly layout?: { cap: number; total: number };
+	readonly focusLine?: number;
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -47,18 +47,16 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 		cx.height === undefined
 			? targetDetailRows
 			: Math.max(1, Math.min(targetDetailRows, cx.height - (4 + choiceCount)));
-	let lines = layout(inner);
-	if (lines.length > detailCap) lines = layout(inner - 1);
-	if (term.layout) {
-		term.layout.cap = detailCap;
-		term.layout.total = lines.length;
-	}
+	let laid = layout(inner);
+	if (laid.lines.length > detailCap) laid = layout(inner - 1);
+	const { lines, focusRow } = laid;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= detailCap)
 		for (const line of lines) content.push(truncate(line, inner, theme.symbols.ellipsis));
 	else {
-		const start = Math.max(0, Math.min(term.offset ?? 0, lines.length - detailCap));
+		const baseOffset = focusRow !== undefined && focusRow >= detailCap ? Math.max(0, focusRow - 2) : 0;
+		const start = Math.max(0, Math.min(baseOffset + (term.offset ?? 0), lines.length - detailCap));
 		const thumb = Math.max(1, Math.floor((detailCap * detailCap) / lines.length));
 		const at = Math.round((start / (lines.length - detailCap)) * (detailCap - thumb));
 		lines.slice(start, start + detailCap).forEach((line, i) => {
