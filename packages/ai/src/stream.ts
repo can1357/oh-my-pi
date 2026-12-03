@@ -21,6 +21,7 @@ import {
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
+import { usesVertexAdcAuth } from "@oh-my-pi/pi-catalog/compat/vertex-adc";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
@@ -106,7 +107,7 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 		((model.api === "openai-completions" &&
 			(isVertexExpressOpenAIUrl(model.baseUrl) || isVertexRawPredictUrl(model.baseUrl))) ||
 			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)) ||
-			(model.api === "openai-responses" && isVertexPublisherResponsesUrl(model.baseUrl)))
+			(usesVertexAdcAuth(model) && isVertexPublisherResponsesUrl(model.baseUrl)))
 	);
 }
 

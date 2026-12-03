@@ -15,6 +15,12 @@ provider "google-vertex" {
 	// Vertex rejects `output_config.effort` and its effort beta header;
 	// replaces the provider checks in anthropic.ts request shaping.
 	supports-output-effort #false
+	// Vertex AI partner-publisher Responses (`/publishers/meta/v1`, `/publishers/openai/v1`) take the
+	// Application Default Credentials Bearer token. `hosts.ts` still requires the Vertex AI URL shape
+	// before the token is sent.
+	on-api "openai-responses" {
+		vertex-adc-auth #true
+	}
 
 	// Vertex rejects maxOutputTokens=65536 for the Gemini 2.5 Flash-Lite line
 	// with 400 "supported range is from 1 (inclusive) to 65536 (exclusive)";
