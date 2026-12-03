@@ -1008,19 +1008,20 @@ mod foreground {
 				));
 			}
 			let mut guard = Self { previous, target, settle, armed: true };
-			if previous != target {
-				let activation = (|| {
+			let activation = activity::activated(|| {
+				if previous != target {
 					let _ = window::activate(target)?;
 					if !window::wait_for_foreground(target, ACTIVATION_TIMEOUT)? {
 						return Err(DesktopError::input_failed(format!(
 							"Windows refused to activate the exact target window {id}; no input was sent"
 						)));
 					}
-					control::wait(Duration::from_millis(20))
-				})();
-				if let Err(error) = activation {
-					return super::completed(Err(error), guard.restore()).map(|()| guard);
+					control::wait(Duration::from_millis(20))?;
 				}
+				Ok(())
+			});
+			if let Err(error) = activation {
+				return super::completed(Err(error), guard.restore()).map(|()| guard);
 			}
 			Ok(guard)
 		}
