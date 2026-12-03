@@ -95,7 +95,8 @@ interface ClickPoint {
 }
 
 type ActionabilityResult =
-	| { ok: true; x: number; y: number }
+	/** `throughLabel`: the point is on one of the element's labels, which the element's box does not follow. */
+	| { ok: true; x: number; y: number; throughLabel?: true }
 	| {
 			ok: false;
 			reason: string;
@@ -142,6 +143,8 @@ interface PageElement {
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
+	/** A `<label>`'s labeled control. */
+	readonly control?: PageElement | null;
 	matches(selector: string): boolean;
 	closest(selector: string): PageElement | null;
 	readonly innerText: string;
@@ -323,12 +326,16 @@ function coverRefusal(result: ActionabilityResult): string {
 
 interface ClickFlags {
 	viaLabel: boolean;
+	/** A click is about to go out: a labelled checkbox or radio hidden from the pointer may take it through its label. */
+	throughLabel: boolean;
+	/** The element is a label aimed at for its control: only a hit the label forwards, or one on that control, counts. */
+	asLabel?: boolean;
 }
 
-/** Page half of {@link isClickActionable}; `contains` is {@link composedContains}, bound in by `clickActionableInPage`. */
+/** One element's hit test for {@link checkClickTarget}; `contains` is {@link composedContains}, bound in by `clickActionableInPage`. */
 function checkClickActionable(
 	el: unknown,
-	{ viaLabel }: ClickFlags,
+	{ viaLabel, throughLabel, asLabel }: ClickFlags,
 	contains: typeof composedContains,
 	describe: typeof describeCover,
 ): ActionabilityResult {
@@ -396,10 +403,16 @@ function checkClickActionable(
 		}
 		return current === owner;
 	};
-	const onTarget =
-		contains(element, topElement) ||
-		contains(topElement, element) ||
-		(viaLabel && Array.from(element.labels ?? []).some(forwardedBy));
+	// A label's own checkbox or radio lying over it takes the label's left click in its place.
+	const control =
+		viaLabel && element.control?.matches('input[type="checkbox"], input[type="radio"]') ? element.control : null;
+	const forwarded = viaLabel && Array.from(element.labels ?? []).some(forwardedBy);
+	const onTarget = asLabel
+		? forwardedBy(element) || (control !== null && contains(control, topElement))
+		: contains(element, topElement) ||
+			contains(topElement, element) ||
+			forwarded ||
+			(control !== null && contains(control, topElement));
 	if (!onTarget) {
 		const tag = topElement.tagName.toLowerCase();
 		const id = topElement.id ? `#${topElement.id}` : "";
@@ -416,29 +429,97 @@ function checkClickActionable(
 			coverDialog: dialog,
 		};
 	}
+	// A labelled checkbox or radio whose point shows only a box around it is clipped out of sight; a click there would
+	// miss it, so its labels take the click ({@link checkClickTarget}).
+	if (
+		viaLabel &&
+		throughLabel &&
+		!forwarded &&
+		!contains(element, topElement) &&
+		(element.labels?.length ?? 0) > 0 &&
+		element.matches('input[type="checkbox"], input[type="radio"]')
+	) {
+		return { ok: false as const, reason: "clipped" };
+	}
 	return { ok: true as const, x: x - rect.left, y: y - rect.top };
 }
 
 /**
- * {@link checkClickActionable} with {@link composedContains} and {@link describeCover} bound in, as one self-contained
- * page function.
+ * Page half of {@link isClickActionable}: `check` ({@link checkClickActionable}) on the element and, for a checkbox or
+ * radio the page hides from the pointer (off-screen, zero-size, pointer-events:none, clipped to nothing), on its labels,
+ * which take its clicks as a user's do. A display:none one has no box for the caller to aim from.
+ */
+function checkClickTarget(
+	el: unknown,
+	flags: ClickFlags,
+	check: (el: unknown, flags: ClickFlags) => ActionabilityResult,
+): ActionabilityResult {
+	const element = el as unknown as PageElement;
+	const page = globalThis as unknown as PageGlobals;
+	let result = check(el, flags);
+	// A disabled or inert control takes no click, through a label or otherwise.
+	if (
+		result.ok ||
+		result.detached ||
+		result.coveredBy ||
+		!flags.viaLabel ||
+		!flags.throughLabel ||
+		!element.matches('input[type="checkbox"], input[type="radio"]') ||
+		element.matches(":disabled") ||
+		element.closest("[inert]") !== null ||
+		page.getComputedStyle(element).display === "none"
+	) {
+		return result;
+	}
+	const asLabel: ClickFlags = { ...flags, asLabel: true };
+	for (const label of Array.from(element.labels ?? [])) {
+		let through = check(label, asLabel);
+		// Scrolling the control into view need not bring a label elsewhere on the page with it.
+		if (!through.ok && through.reason === "off-viewport") {
+			label.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+			through = check(label, asLabel);
+		}
+		if (through.ok) {
+			const box = label.getBoundingClientRect();
+			const rect = element.getBoundingClientRect();
+			return {
+				ok: true as const,
+				x: through.x + box.left - rect.left,
+				y: through.y + box.top - rect.top,
+				throughLabel: true as const,
+			};
+		}
+		// The label a user would click is covered: that is the refusal to report, and to wait out.
+		if (!result.coveredBy && through.coveredBy) result = through;
+	}
+	return result;
+}
+
+/**
+ * {@link checkClickTarget} over {@link checkClickActionable}, with {@link composedContains} and {@link describeCover}
+ * bound in, as one self-contained page function.
  */
 const clickActionableInPage = new Function(
 	"el",
 	"flags",
-	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()});`,
+	`const check = (el, flags) => (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()});
+	return (${checkClickTarget.toString()})(el, flags, check);`,
 ) as (el: unknown, flags: ClickFlags) => ActionabilityResult;
 
 /**
  * Return a visible point relative to the element's box, or explain why it cannot receive a click.
- * A left click on one of the control's own `<label>`s counts as on-target, since the label forwards it.
+ * A left click on one of the control's own `<label>`s counts as on-target, since the label forwards it, as does one
+ * on a label's own control lying over the label; a checkbox or radio hidden from the pointer is clicked through a label.
  */
 export async function isClickActionable(
 	handle: ElementHandle,
 	signal?: AbortSignal,
-	options: Pick<ClickAtOptions, "button"> = {},
+	options: Pick<ClickAtOptions, "button"> & Partial<Pick<ClickFlags, "throughLabel">> = {},
 ): Promise<ActionabilityResult> {
-	const flags: ClickFlags = { viaLabel: (options.button ?? "left") === "left" };
+	const flags: ClickFlags = {
+		viaLabel: (options.button ?? "left") === "left",
+		throughLabel: options.throughLabel ?? false,
+	};
 	return await untilAborted(signal, () => handle.evaluate(clickActionableInPage, flags));
 }
 
@@ -469,16 +550,26 @@ async function actionableClickPoint(
 	);
 	let previous = await untilAborted(signal, () => handle.boundingBox());
 	let refusal: string | undefined;
+	let aimed: ClickPoint | undefined;
 	try {
 		while (true) {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => Bun.sleep(16));
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			const stable = sameBox(previous, current);
-			const result = await isClickActionable(handle, signal, options);
+			const result = await isClickActionable(handle, signal, { button: options.button, throughLabel: true });
 			if (!result.ok && result.detached) throw new ElementDetachedError(label);
 			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
-			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
+			const point = result.ok && current ? { x: current.x + result.x, y: current.y + result.y } : undefined;
+			// A point on a label moves with the label, which `current` does not follow: it must hold still too.
+			const settled =
+				!(result.ok && result.throughLabel) ||
+				(aimed !== undefined &&
+					point !== undefined &&
+					Math.abs(aimed.x - point.x) < 0.5 &&
+					Math.abs(aimed.y - point.y) < 0.5);
+			if (stable && settled && point) return point;
+			aimed = point;
 			// A cover counts once the target holds still and any `waitUnobscured` grace is over.
 			if (stable && !result.ok && result.coveredBy && Date.now() >= coverDeadline) {
 				const next =
@@ -698,9 +789,13 @@ export async function clickElement(
 				else state.reached = true;
 			};
 			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
-			// the window's sees an event a page handler stops before it reaches the target.
+			// the window's sees an event a page handler stops before it reaches the target, and one a label's own
+			// control took in the label's place.
+			const labelled = (el as unknown as PageElement).control;
+			const control = labelled?.matches('input[type="checkbox"], input[type="radio"]') ? labelled : null;
 			const onPage = (event: InputEvent) => {
-				if (event.composedPath().includes(el)) record(event);
+				const path = event.composedPath();
+				if (path.includes(el) || (control !== null && path.includes(control))) record(event);
 			};
 			const types = ["pointerdown", "mousedown", "click"];
 			const pageChanges = ["submit", "beforeunload", "pagehide"];

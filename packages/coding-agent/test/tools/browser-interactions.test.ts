@@ -12,6 +12,7 @@ import {
 	clickQueryHandlerText,
 	ElementDetachedError,
 	fillViaHandle,
+	isClickActionable,
 	resolveActionableQueryHandlerClickTarget,
 	setElementChecked,
 	TypingInterruptedError,
@@ -1580,6 +1581,86 @@ return await tab.evaluate(() => ({
 }));`;
 		// One trusted change per click: each one really reached its input.
 		expect(await runInTab(radiosHtml, code)).toEqual({ leave: "paternity", agree: true, changes: 3 });
+	}, 30_000);
+
+	test("clicks a checkbox hidden from the pointer through its label, and a label its own input lies over", async () => {
+		// Design-system checkboxes: the real input is pointer-events:none, off-screen, zero-size or clipped, and its
+		// label, around it or pointing at it with for=, is what the page draws. #material's transparent input lies over
+		// its label, as #notes does over its own. #veiled's label is under an overlay, #linked's centre is a link, and
+		// #far's label is a page below its fixed input.
+		const hiddenHtml = `<!doctype html><style>
+label { display: inline-block; padding: 6px 6px 6px 34px; position: relative }
+.row { position: relative; margin: 4px 0 }
+.pe { pointer-events: none; position: absolute; left: 6px; top: 10px; margin: 0 }
+.off { position: absolute; left: -999em }
+.zero { position: absolute; width: 0; height: 0; margin: 0; border: 0; appearance: none }
+.clip { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); border: 0 }
+#material, #notes { position: absolute; left: 0; top: 0; width: 160px; height: 34px; margin: 0; opacity: 0; z-index: 1 }
+#veil { position: absolute; left: 0; width: 300px; height: 40px; z-index: 1 }
+#far { position: fixed; left: 4px; top: 4px; margin: 0; pointer-events: none }
+</style>
+${["pe", "off", "zero", "clip"]
+	.map(
+		shape => `<div class="row"><label><input class="${shape}" type="checkbox">${shape} around</label></div>
+<div class="row"><input class="${shape}" type="checkbox" id="${shape}-for"><label for="${shape}-for">${shape} for</label></div>`,
+	)
+	.join("\n")}
+<div class="row"><input type="checkbox" id="material"><label for="material">Material</label></div>
+<div id="veil"></div><div class="row"><input class="off" type="checkbox" id="veiled"><label for="veiled">Veiled</label></div>
+<div class="row"><input class="pe" type="checkbox" id="linked"><label for="linked"><a href="#terms">the terms</a></label></div>
+<div class="row"><textarea id="notes"></textarea><label for="notes">Notes</label></div>
+<input type="checkbox" id="far"><div style="height: 3000px"></div><label for="far">Far</label>
+<script>
+window.changes = 0;
+window.links = 0;
+document.addEventListener("change", event => { if (event.isTrusted) changes++; });
+document.addEventListener("click", event => { if (event.target.closest("a")) { links++; event.preventDefault(); } });
+</script>`;
+		const code = `const { elements } = await tab.observe();
+for (const element of elements.filter(element => element.role === "checkbox" && / (around|for)$/.test(element.name))) {
+	await (await tab.id(element.id)).click();
+}
+await tab.click('label[for="material"]');
+await tab.click("#far");
+const refusal = click => click().then(() => "clicked", error => error.message);
+const veiled = await refusal(() => tab.click("#veiled"));
+const linked = await refusal(() => tab.click("#linked"));
+const notes = await refusal(() => tab.click('label[for="notes"]'));
+return await tab.evaluate(refusals => ({
+	checked: Array.from(document.querySelectorAll("input"), input => input.checked),
+	changes: window.changes,
+	links: window.links,
+	notesFocused: document.activeElement?.id === "notes",
+	...refusals,
+}), { veiled, linked, notes });`;
+		expect(await runInTab(hiddenHtml, code)).toEqual({
+			// The eight hidden shapes, #material, #veiled, #linked, #far.
+			checked: [true, true, true, true, true, true, true, true, true, false, false, true],
+			// One trusted change per click: each one really reached its input.
+			changes: 10,
+			links: 0,
+			notesFocused: false,
+			veiled: expect.stringContaining("blocked: covered by <div#veil>"),
+			linked: expect.stringContaining("blocked: covered by <a>"),
+			notes: expect.stringContaining("blocked: covered by <textarea#notes>"),
+		});
+	}, 30_000);
+
+	test("never aims a click at the label of a disabled or inert hidden checkbox", async () => {
+		await withPage(async page => {
+			await page.setContent(`<input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
+<div inert><input type="checkbox" id="asleep" style="pointer-events:none"></div><label for="asleep">Asleep</label>
+<input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>`);
+			const reasons: Record<string, unknown> = {};
+			for (const id of ["off", "asleep", "live"]) {
+				const handle = await page.$(`#${id}`);
+				if (!handle) throw new Error(`#${id} missing`);
+				const result = await isClickActionable(handle, undefined, { throughLabel: true });
+				reasons[id] = result.ok ? "ok" : result.reason;
+				await handle.dispose();
+			}
+			expect(reasons).toEqual({ off: "pointer-events:none", asleep: "pointer-events:none", live: "ok" });
+		});
 	}, 30_000);
 
 	test("scrolls below-the-fold text matches into view and clicks shadow-DOM buttons", async () => {
