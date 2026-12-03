@@ -1929,6 +1929,20 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
+ * Whether a session file is named for exactly `sessionId` (a lowercase UUID): only in `sessionDir`, listed through
+ * `storage`, when given, else under every project directory. Reads no file, so a launch that opens the session when
+ * it exists and starts it otherwise decides cheaply.
+ */
+export async function hasSessionFile(
+	sessionId: string,
+	sessionDir?: string,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<boolean> {
+	if (sessionDir !== undefined) return storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0;
+	return (await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
+}
+
+/**
  * Fail unless `sessionId` can name a new session: a lowercase UUID that no session file carries, in `sessionDir`
  * (listed through `storage`) or under any project directory, and whose ownership lease no live process holds.
  * Resume-by-id, the title index and the lease key on the id, so two sessions must never share one.
@@ -1942,8 +1956,8 @@ export async function assertSessionIdAvailable(
 	assertSessionIdFormat(sessionId);
 	const taken =
 		isSessionLeaseHeld(sessionId) === true ||
-		(sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) ||
-		(await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
+		(sessionDir !== undefined && (await hasSessionFile(sessionId, sessionDir, storage))) ||
+		(await hasSessionFile(sessionId));
 	if (taken) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 

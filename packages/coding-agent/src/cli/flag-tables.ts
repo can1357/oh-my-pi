@@ -56,7 +56,7 @@ const STRING_FIELDS = {
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
-	/** Start a new session under this id (a lowercase UUID) instead of a minted one. */
+	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
 	"--session-id": "sessionId",
 	"--export": "export",
 } as const;
@@ -312,7 +312,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-claude": true,
 	"--from-codex": true,
 	"--goal": true,
-	// The relaunch reopens the session `--session-id` created; naming it again would refuse the taken id.
+	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
 	"--session-id": true,
 };
 
