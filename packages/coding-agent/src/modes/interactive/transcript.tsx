@@ -229,6 +229,11 @@ export class TranscriptPresenter {
 	/** A member's last drawn form: what it keeps while a staged rebuild holds its block out of the list. */
 	readonly #lastGrouped = new WeakMap<RunMember, ToolPresentation>();
 	readonly #runs: Accessor<ReadonlyMap<RunMember | UsageMark, ToolRun>>;
+	/** Read call ids currently folded into a grouped run (their assistant-attached media stays hidden until unfolded). */
+	readonly #foldedReads: Accessor<ReadonlySet<string>>;
+	/** Active read groups (for telling whether an assistant's read-image media has a read group of its own). */
+	readonly #readGroups = new Set<ReadGroup>();
+	readonly #readGroupsRevision = signal(0);
 
 	constructor(host: PresenterHost) {
 		this.#host = host;
@@ -239,6 +244,21 @@ export class TranscriptPresenter {
 				return toolRuns(host.shell.transcript.blocks().map(block => this.#runItems.get(block)?.() ?? "break"));
 			},
 			{ equals: sameRuns },
+		);
+		this.#foldedReads = computed(
+			(): ReadonlySet<string> => {
+				const ids = new Set<string>();
+				if (host.display.toolActivity() !== "grouped" || host.display.toolOutputExpanded()) return ids;
+				const seen = new Set<ToolRun>();
+				for (const run of this.#runs().values()) {
+					if (seen.has(run)) continue;
+					seen.add(run);
+					if (!this.#folded(run)) continue;
+					for (const member of run) if (member.id !== undefined && member.tool === "read") ids.add(member.id);
+				}
+				return ids;
+			},
+			{ equals: sameStringSet },
 		);
 		// Runs opened in Tern fold again whenever the mode changes, even when the expand state does not.
 		effect(() => {
@@ -276,6 +296,15 @@ export class TranscriptPresenter {
 	/** Ctrl+O or a mode switch: every run folds again. */
 	#closeRuns(): void {
 		if (this.#openedRuns.peek().size > 0) this.#openedRuns.set(new Set());
+	}
+
+	/** Whether read `id` belongs to a mounted read group. */
+	#hasRead(id: string): boolean {
+		this.#readGroupsRevision();
+		for (const group of this.#readGroups) {
+			if (group.entries().some(entry => entry.id === id)) return true;
+		}
+		return false;
 	}
 
 	/** A request's usage row: it folds with the run of the calls above it. */
@@ -459,6 +488,23 @@ export class TranscriptPresenter {
 		};
 		const thinkingRate = signal(0);
 		const drawn = signal(false);
+		let lastFoldedReads: ReadonlySet<string> = new Set();
+		const visibleToolMedia = (): ReadonlyMap<string, ToolResultMedia> => {
+			const raw = signals.toolResultMedia();
+			if (raw.size === 0) return raw;
+			const current = this.#foldedReads();
+			if (!this.#host.shell.transcript.staged) lastFoldedReads = current;
+			const folded = this.#host.shell.transcript.staged && lastFoldedReads.size > 0 ? lastFoldedReads : current;
+			if (folded.size === 0) return raw;
+			let filtered: Map<string, ToolResultMedia> | undefined;
+			for (const id of raw.keys()) {
+				if (folded.has(id)) {
+					if (!filtered) filtered = new Map(raw);
+					filtered.delete(id);
+				}
+			}
+			return filtered ?? raw;
+		};
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -475,13 +521,10 @@ export class TranscriptPresenter {
 			figureCell: display.figureCell,
 			figureRows: display.figureRows,
 			embedHost: { cwd: () => sessionManager.getCwd(), capturePage },
-			// A folded run's images stay in its calls' cards, as their output does.
-			showToolResultImages: () =>
-				display.toolActivity() !== "hidden" &&
-				(display.toolActivity() !== "grouped" || display.toolOutputExpanded()),
+			showToolResultImages: () => display.toolActivity() !== "hidden",
 			onDrawn: value => drawn.set(value),
 			tableCharts: display.tableCharts,
-			toolResultMedia: signals.toolResultMedia,
+			toolResultMedia: visibleToolMedia,
 			linkTargets: signals.linkTargets,
 			...(options?.tone ? { tone: options.tone } : {}),
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
@@ -542,10 +585,23 @@ export class TranscriptPresenter {
 					}
 				});
 			});
+			this.#watchGrouped(
+				() => block,
+				() => [...visibleToolMedia().keys()],
+			);
 			return <AssistantMessageBlock model={model} />;
 		};
 		const block = this.#mount(factory, { before: options?.before });
-		this.#joinRuns(block, () => (drawn() ? "break" : "gap"));
+		this.#joinRuns(block, () => {
+			if (drawn()) return "break";
+			// An image-only read replayed without a read group draws its image on the assistant block alone.
+			if (display.toolActivity() !== "hidden" && display.showImages()) {
+				for (const id of signals.toolResultMedia().keys()) {
+					if (!this.#hasRead(id)) return "break";
+				}
+			}
+			return "gap";
+		});
 		const view: AssistantView = {
 			block,
 			model,
@@ -734,6 +790,7 @@ export class TranscriptPresenter {
 			}
 			effect(() => {
 				const value = display.toolOutputExpanded();
+				display.toolActivity();
 				untrack(() => {
 					call.setExpanded(value);
 					if (value) this.#closeRuns();
@@ -895,6 +952,7 @@ export class TranscriptPresenter {
 		const memberOf = (id: string): RunMember => {
 			const entry = () => group.entries().find(candidate => candidate.id === id);
 			const member = members.get(id) ?? {
+				id,
 				tool: "read",
 				label: "Read",
 				args: () => entry()?.args,
@@ -914,6 +972,12 @@ export class TranscriptPresenter {
 			return toolPresentation(answer, () => this.#stockPresentation(memberOf(read.id)));
 		});
 		const factory = () => {
+			this.#readGroups.add(group);
+			this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			onCleanup(() => {
+				this.#readGroups.delete(group);
+				this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			});
 			runItem = computed(
 				(): RunItem => {
 					// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
@@ -928,6 +992,7 @@ export class TranscriptPresenter {
 			);
 			effect(() => {
 				const value = display.toolOutputExpanded();
+				display.toolActivity();
 				untrack(() => {
 					group.setExpanded(value);
 					if (value) this.#closeRuns();
@@ -1153,6 +1218,12 @@ function eventFace(
 /** Rows compare by what they draw; a run row's `onOpen` does the same for any of its makes. */
 function samePresentation(a: ToolPresentation, b: ToolPresentation): boolean {
 	return a === b || (typeof a === "object" && JSON.stringify(a) === JSON.stringify(b));
+}
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const value of a) if (!b.has(value)) return false;
+	return true;
 }
 
 /** A presented block (a message, an event, a `!` run) between calls: nothing drawn when hidden. */
