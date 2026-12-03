@@ -525,10 +525,6 @@ export class VibeSessionRegistry {
 		return ids;
 	}
 
-	listIds(session: ToolSession): string[] {
-		return this.#listIds(this.ownerScope(session));
-	}
-
 	/** Ids of every live worker owned by `ownerId`, across all parent scopes (status-line tok/s aggregation). */
 	listIdsByOwner(ownerId: string): string[] {
 		const ids: string[] = [];
@@ -958,7 +954,6 @@ export class VibeSessionRegistry {
 			timeoutMs?: number;
 			signal?: AbortSignal;
 			toolCallId?: string;
-			hasActiveSpeculation?: () => boolean;
 		},
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
@@ -1036,7 +1031,6 @@ export class VibeSessionRegistry {
 						toolCallId,
 						() =>
 							!args.signal?.aborted &&
-							!args.hasActiveSpeculation?.() &&
 							runningTurns.every(
 								({ record, job }) =>
 									record.turn?.jobId === job.id &&

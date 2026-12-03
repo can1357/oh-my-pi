@@ -56,17 +56,6 @@ export const MONTH_MAP: Readonly<Record<string, number>> = {
 	dec: 12,
 };
 
-export const NAMED_TIMES: Readonly<Record<string, readonly [startHour: number, endHour: number]>> = {
-	morning: [6, 12],
-	afternoon: [12, 17],
-	evening: [17, 21],
-	night: [21, 6],
-	midnight: [0, 1],
-	noon: [12, 13],
-	dawn: [5, 7],
-	dusk: [18, 21],
-};
-
 const NAMED_TIME_KEYS = ["morning", "afternoon", "evening", "night", "midnight", "noon", "dawn", "dusk"] as const;
 
 function dateUtc(year: number, month: number, day: number): Date | undefined {
@@ -356,8 +345,4 @@ export function extractTemporal(text: string, reference?: QueryTime): TemporalIn
 		temporal_tags: allTags,
 		primary_signal: allTags[0] ?? null,
 	};
-}
-
-export function extractDateFromText(text: string, reference?: QueryTime): string | null {
-	return extractTemporal(text, reference).event_date;
 }

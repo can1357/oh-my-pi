@@ -29,7 +29,7 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
 const gatewayModel: Model = { ...baseModel, transport: "pi-native", baseUrl: "http://gateway.internal" };
@@ -268,11 +268,20 @@ describe("Agent", () => {
 			executed.push(value);
 			if (value === "first") for (const message of steers()) agent.steer(message);
 		};
-		const echo = valueTool("echo", onExecute, { concurrency: "exclusive", interruptible: true });
+		const echo = valueTool("echo", onExecute, {
+			interruptible: true,
+			// Each call follows the calls before it, so the steer the first queues aborts the second.
+			async execute(_toolCallId, params, signal, _onUpdate, context) {
+				await earlierSettledOf(context)(() => true);
+				signal?.throwIfAborted();
+				onExecute(params.value);
+				return { content: [{ type: "text", text: `echo:${params.value}` }], details: { value: params.value } };
+			},
+		});
 		const { agent } = mockAgent(
 			[callsTo("echo", "first", "second"), { content: ["done"] }, { content: ["done"] }],
 			{ tools: [echo] },
-			{ interruptMode: "immediate" },
+			{ interruptMode: "immediate", getToolContext: withToolCall },
 		);
 		const events = record(agent);
 

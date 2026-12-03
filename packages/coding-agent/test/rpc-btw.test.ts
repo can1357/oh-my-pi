@@ -155,7 +155,7 @@ describe("RPC /btw", () => {
 		expect(await settled(slow.id)).toMatchObject({ status: "cancelled" });
 		expect(await rpc.getBtwHistory()).toEqual([]);
 
-		expect((await rpc.switchSession(original)).cancelled).toBe(false);
+		expect((await rpc.switchSession({ sessionPath: original })).cancelled).toBe(false);
 		const history = await rpc.getBtwHistory();
 		expect(history.map(record => [record.id, record.status])).toEqual([[slow.id, "cancelled"]]);
 	}, 30_000);
