@@ -646,6 +646,10 @@ export interface ExecutorOptions {
 	mcpToolScope?: MCPToolScope;
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
+	/** Secret tokens the spawning session has authorized for this child. */
+	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
+	/** Match the parent registry's keyed placeholder scope. */
+	inheritedSecretKeyDir?: string;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -5619,6 +5623,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
 					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedNamedSecrets: options.inheritedNamedSecrets,
+					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:

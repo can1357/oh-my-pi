@@ -558,7 +558,9 @@ async function spillLargeResultToArtifact(
 		for (const part of textParts) totalBytes += Buffer.byteLength(part, "utf-8");
 		if (totalBytes <= threshold) return result;
 	}
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const joined = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	// This join can reconstruct a multiline secret split across content blocks.
+	const fullText = context?.toolSecrets?.sanitizeText(joined) ?? joined;
 
 	// Save the full output as an artifact so the elided bytes stay recoverable.
 	// In a persistent session this hits `Bun.write`, which can throw (disk full,
@@ -705,7 +707,8 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	const processed = await spillLargeResultToArtifact(safe, toolName, context);
 	const meta: OutputMeta | undefined = processed.details?.meta;
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
@@ -723,7 +726,8 @@ async function wrappedExecute(
 	let own: AgentToolResult;
 	let result: AgentToolResult;
 	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		const raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
 		if (context?.programmatic) return own;
@@ -749,7 +753,7 @@ async function wrappedExecute(
 		result = await shape({
 			tool: this.name,
 			toolCallId,
-			args: params,
+			args: context.toolSecrets?.sanitizeArguments(params, this.name) ?? params,
 			own,
 			result,
 			signal,

@@ -38,6 +38,9 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
 		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
+		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
+		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
+		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
 	});
 });
 

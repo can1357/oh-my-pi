@@ -80,6 +80,17 @@ export const ifBenchHelp = {
 	description:
 		"Benchmark instruction following and working memory: one cached thread of glyph array actions with a moving cat-sound directive",
 } satisfies CommandMetadata;
+/** Short help for the working-memory retrieval and sorting span benchmark. */
+export const wmBenchHelp = {
+	description:
+		"Estimate reliable working-memory span: filter and numerically sort progressively larger shuffled lists of Korean and Chinese names",
+} satisfies CommandMetadata;
+
+/** Short help for the incompressible knowledge and memorization parameter-size benchmark. */
+export const sizeBenchHelp = {
+	description:
+		"Estimate model parameter count and memory profile using incompressible Wikidata facts and public-domain text memorization",
+} satisfies CommandMetadata;
 export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
 } satisfies CommandMetadata;
@@ -141,6 +152,10 @@ export const sayHelp = {
 } satisfies CommandMetadata;
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
+
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
 
 export const sessionHelp = {
 	description:

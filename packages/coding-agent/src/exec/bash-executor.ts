@@ -148,6 +148,8 @@ export interface BashExecutorOptions {
 	minimize?: boolean;
 	/** Claims the spill file for output that overflows the inline view. */
 	allocateArtifact?: ArtifactAllocator;
+	/** Mask captured output before previews or spill files expose it. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Invoked when the native minimizer rewrote the command's output, giving
 	 * the caller a chance to persist the lossless original capture (typically
@@ -857,6 +859,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					}
 				: undefined,
 		allocateArtifact: options?.allocateArtifact,
+		sanitizeOutput: options?.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),

@@ -545,8 +545,10 @@ new process goes on with what the teardown cut off exactly as it would after a
 crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
 session restarts fresh.
 
-POSIX uses process-image replacement when available. Windows or a failed exec
-falls back to spawning the replacement with inherited terminal streams.
+POSIX uses process-image replacement when available. On Windows, a launcher
+keeps the terminal attached and starts each replacement after the old
+interactive process exits. It returns the final process's exit status. A failed
+POSIX exec falls back to spawning with inherited terminal streams.
 
 ## How session switching actually mutates runtime state
 

@@ -1,4 +1,4 @@
-The user attached a video preview as `[Video #{{index}}]` in their visible message.
+The user attached a video preview as `{% if ref %}{{ref}}{% else %}[Video #{{index}}]{% endif %}` in their visible message.
 
 Source path: `{{path}}`
 

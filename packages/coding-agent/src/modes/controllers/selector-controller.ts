@@ -5,7 +5,7 @@ import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -53,6 +53,8 @@ import type {
 	ResumeSessionOptions,
 	SubmittedUserInput,
 } from "../../modes/types";
+import { AgentRegistry } from "../../registry/agent-registry";
+import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
@@ -1570,7 +1572,12 @@ export class SelectorController {
 		done: () => void,
 		turn?: "edit" | "retry",
 	): Promise<void> {
-		const draft = { text: this.ctx.composer.text(), images: [...this.ctx.composer.pendingImages] };
+		const composer = this.ctx.composer;
+		const draft = {
+			richText: composer.richText(),
+			images: composer.pendingImages.slice(),
+			links: composer.pendingImageLinks.slice(),
+		};
 		try {
 			if (turn || this.ctx.session.isBusyForSnapshot) {
 				if (this.ctx.loopModeEnabled) this.ctx.pauseLoop();
@@ -1599,7 +1606,8 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					this.ctx.composer.setDraft(target.text, target.images);
+					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
+					else composer.setDraft(target.text, target.images);
 					if (turn === "retry") this.ctx.composer.submit();
 				}
 				done();
@@ -1644,7 +1652,8 @@ export class SelectorController {
 			}
 			this.ctx.statusLine.refresh();
 			if ("selectedText" in result) {
-				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
+				if (result.selectedRichText) composer.setRichText(result.selectedRichText, result.selectedImages);
+				else composer.setDraft(result.selectedText, result.selectedImages);
 				if (turn === "retry") this.ctx.composer.submit();
 			}
 			done();
@@ -1683,10 +1692,13 @@ export class SelectorController {
 	 * Undo of a transcript rewind: resumes `sessionFile`, the session the rewind branched from (left unchanged
 	 * on disk), and brings back `draft`, what the editor held before the rewind put a prompt there.
 	 */
-	async #undoRewind(sessionFile: string, draft: { text: string; images: ImageContent[] } | undefined): Promise<void> {
+	async #undoRewind(
+		sessionFile: string,
+		draft: { richText: readonly RichTextPart[]; images: ImageContent[]; links: (string | undefined)[] } | undefined,
+	): Promise<void> {
 		try {
 			if (!(await this.handleResumeSession(sessionFile))) return;
-			if (draft) this.ctx.composer.setDraft(draft.text, draft.images);
+			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
 			this.ctx.showStatus("Rewind undone");
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1941,8 +1953,10 @@ export class SelectorController {
 							await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 						}
 						await this.ctx.reloadTodos();
-						if (result.editorText && !this.ctx.composer.text().trim()) {
-							this.ctx.composer.setDraft(result.editorText, result.editorImages);
+						if (!this.ctx.composer.text().trim()) {
+							if (result.editorRichText)
+								this.ctx.composer.setRichText(result.editorRichText, result.editorImages ?? []);
+							else if (result.editorText) this.ctx.composer.setDraft(result.editorText, result.editorImages);
 						}
 						this.ctx.showStatus("Navigated to selected point");
 
@@ -2844,6 +2858,12 @@ export class SelectorController {
 					actions: transcriptActions,
 					hour12: this.ctx.shell.hour12,
 					inspectShell: source => presentShellInspector(this.ctx.shell, source),
+					obfuscator: remote
+						? undefined
+						: () => {
+								const session = AgentRegistry.global().get(agentId)?.session;
+								return session && isLocalAgentSession(session) ? session.obfuscator : undefined;
+							},
 					settings: this.ctx.settings,
 				});
 				viewer = this.#showScreen(() => fullscreenMenuView("agent-transcript", AgentTranscriptViewer({ model })), {

@@ -453,7 +453,7 @@ const CONTEXTUAL_NON_PRIMARY_HIDDEN_CUSTOM_TYPES: Record<string, true> = {
  * Notices persisted before they carried `{ index, path }` details hold only the text rendered
  * from `prompts/system/image-attachment.md`; these recover both fields from it.
  */
-const LEGACY_IMAGE_ATTACHMENT_INDEX = /`\[Image #(\d+)\]`/;
+const LEGACY_IMAGE_ATTACHMENT_INDEX = /`(?:\[Image #(\d+)\]|\$\$IMG(\d+)\$\$)`/;
 const LEGACY_IMAGE_ATTACHMENT_PATH = /^Source path: `(.+)`$/m;
 
 /** One-liner for custom/hook messages: `[irc] A → B: body…`. */
@@ -483,8 +483,8 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 			const text = contentToText(msg.content);
 			const path = str("path") || LEGACY_IMAGE_ATTACHMENT_PATH.exec(text)?.[1];
 			if (!path) return `[${msg.customType}] ${oneLine(text)}`;
-			const index =
-				typeof details.index === "number" ? details.index : (LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text)?.[1] ?? "?");
+			const indexMatch = LEGACY_IMAGE_ATTACHMENT_INDEX.exec(text);
+			const index = typeof details.index === "number" ? details.index : (indexMatch?.[1] ?? indexMatch?.[2] ?? "?");
 			return `[image-attachment] Image #${index}: ${path}`;
 		}
 		case "skill-prompt": {

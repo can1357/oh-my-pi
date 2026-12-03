@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { cfgLoopActiveInput } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 const ORIGINAL = "original loop prompt";
 
@@ -138,7 +138,7 @@ describe("loop mode interjections", () => {
 		const t = createLoopContext(options);
 		if (outcome === "local") t.session.prompt.mockResolvedValueOnce(false);
 		if (outcome === "reject") t.session.prompt.mockRejectedValueOnce(new Error("attachment too large"));
-		t.editor.onSubmit?.(input);
+		submitDraft(t.editor, input);
 		await t.controller.waitForSubmissionDispatches();
 
 		expect(t.ctx.loopPrompt).toBe(loopPrompt);
@@ -156,7 +156,7 @@ describe("loop mode interjections", () => {
 
 	it("captures the first idle prompt once loop mode has no captured prompt", async () => {
 		const t = createLoopContext({ onInput: true, prompt: undefined });
-		t.editor.onSubmit?.("workpack prompt");
+		submitDraft(t.editor, "workpack prompt");
 		await t.controller.waitForSubmissionDispatches();
 		expect(t.ctx.loopPrompt).toBe("workpack prompt");
 	});
@@ -164,7 +164,7 @@ describe("loop mode interjections", () => {
 	it("keeps input one-off while the loop is paused, without resuming it", async () => {
 		const t = createLoopContext({ onInput: true, prompt: undefined });
 		t.ctx.loopModePaused = true;
-		t.editor.onSubmit?.("diagnostic message");
+		submitDraft(t.editor, "diagnostic message");
 		await t.controller.waitForSubmissionDispatches();
 		expect(t.setLoopPrompt).not.toHaveBeenCalled();
 		expect(t.ctx.loopPrompt).toBeUndefined();
@@ -174,7 +174,7 @@ describe("loop mode interjections", () => {
 	it("replaces the captured prompt when loop.activeInput is replace", async () => {
 		const t = createLoopContext({ onInput: true });
 		cfgLoopActiveInput.set(t.ctx.settings, "replace");
-		t.editor.onSubmit?.("new loop body");
+		submitDraft(t.editor, "new loop body");
 		await t.controller.waitForSubmissionDispatches();
 		expect(t.ctx.loopPrompt).toBe("new loop body");
 	});
