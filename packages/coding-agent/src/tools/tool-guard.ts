@@ -739,12 +739,15 @@ export function guardVerdict(
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
 	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
 	const rubric = QUESTIONS.risk.criteria[top] ?? top;
+	const others = riskProbability - (probabilities[top] ?? 0);
 	return {
 		risk: top,
 		reason: rubric.split(":")[0].trim(),
 		riskProbability,
 		askedProbability: asked.noul,
-		hostOnly: top === "overloads_host" && riskProbability - (probabilities[top] ?? 0) < thresholds.risk,
+		// Without the host risk the others alone would not refuse: below the threshold, or with no weight at all
+		// (a zero threshold only refuses a risk the judge gave some weight).
+		hostOnly: top === "overloads_host" && (others === 0 || others < thresholds.risk),
 	};
 }
 

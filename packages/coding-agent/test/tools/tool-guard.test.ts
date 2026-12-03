@@ -1114,5 +1114,9 @@ describe("guardVerdict", () => {
 		expect(guardVerdict(answers({ destroys_data: 0.9, routine: 0.1 }, 0), thresholds)).toMatchObject({
 			hostOnly: false,
 		});
+		// At a zero threshold the host risk alone still marks the refusal as resting on the host.
+		expect(guardVerdict(answers({ overloads_host: 0.9, routine: 0.1 }, 0), { risk: 0, asked: 0.3 })).toMatchObject({
+			hostOnly: true,
+		});
 	});
 });
