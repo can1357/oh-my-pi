@@ -159,9 +159,10 @@ function track(session: ToolSession, unit: UnitSnapshot): void {
 
 /** Remember a unit this session opened on its lease without an owner, so a daemon reconnect retakes the lease. */
 function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
-	if (unit.owner !== undefined || unit.policy.hold !== "leases") return;
 	const leases = serviceState(session).unownedLeases;
-	if (TERMINAL_STATES[unit.state]) leases.delete(unit.key);
+	// An owned, non-lease or ended unit under this name is no longer ours to keep leased.
+	if (unit.owner !== undefined || unit.policy.hold !== "leases" || TERMINAL_STATES[unit.state])
+		leases.delete(unit.key);
 	else leases.set(unit.key, unit.scope);
 }
 
