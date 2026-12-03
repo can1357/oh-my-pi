@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `meta` on `card` props: muted facts drawn after the head, such as counts, a version or a wall time. Fold-group rows send their breakdown (`Bash ×3`, `Main, Reviewer`) in it ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
+- Added `meta` on `card` props: muted facts drawn after the head, such as counts, a version or a wall time. Fold-group rows send their detail (`5 steps`, `Main, Reviewer`) in it ([#21510](https://github.com/can1357/oh-my-pi/pull/21510) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 
