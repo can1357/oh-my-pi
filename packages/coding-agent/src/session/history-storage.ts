@@ -362,9 +362,11 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * A write found the store damaged where opening it does not look, such as the
 	 * full-text index. Reopens it through the open-time recovery, made to run an
 	 * integrity check first: a damaged store is quarantined and its readable rows
-	 * are copied into the replacement. False when the store could not be reopened.
+	 * are copied into the replacement. False when the store could not be repaired;
+	 * the instance then reopens the store as it is, so recall keeps working.
 	 */
 	#reopenRepaired(): boolean {
+		// Closed first: Windows cannot move history.db aside while this handle holds it.
 		this.#closeConnection();
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
@@ -387,10 +389,23 @@ ON CONFLICT(prompt) DO UPDATE SET
 			);
 		} catch (error) {
 			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
+			this.#reopenUnrepaired();
 			return false;
 		}
 		if (backupPath) this.#salvage(backupPath);
 		return true;
+	}
+
+	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
+	#reopenUnrepaired(): void {
+		try {
+			openSqliteDatabaseSync(this.#dbPath, db => {
+				this.#db = db;
+				this.#stmts = this.#attach();
+			});
+		} catch (error) {
+			logger.error("HistoryStorage could not reopen the store", { error: String(error) });
+		}
 	}
 
 	/**
