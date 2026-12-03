@@ -43,7 +43,7 @@ import {
 } from "./kernel";
 import { type CellTouchLog, openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
-import { resolveExplicitPythonRuntime } from "./runtime";
+import { envPassthroughKey, resolveExplicitPythonRuntime } from "./runtime";
 import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
 
 export type PythonKernelMode = "session" | "per-call";
@@ -430,9 +430,12 @@ async function executePerCall(code: string, cwd: string, options: PythonExecutor
 const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutorOptions, PythonResult, PythonSession>({
 	languageLabel: "Python",
 	cancelledErrorClass: PythonExecutionCancelledError,
-	buildSessionKey: (sessionId, cwd, interpreter) => {
+	// The environment is fixed at kernel start, so a changed `eval.envPassthrough.*` must land on a new kernel.
+	buildSessionKey: (sessionId, cwd, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
-		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, interpreter)}`;
+		const interpreter = normalizeExplicitInterpreter(normalizedCwd, options.interpreter);
+		const env = options.settings ? envPassthroughKey(options.settings) : "";
+		return `${sessionId}\0${normalizedCwd}\0${interpreter}\0${env}`;
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
 	startKernel,

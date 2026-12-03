@@ -217,8 +217,9 @@ fn block_end(node: Node<'_>, code: &str) -> Option<(u32, usize)> {
 	Some((node_start_line(node), node.end_byte()))
 }
 
-/// Is `node` a comment with a doc marker: `///` (not `////`) or `/** */` (not
-/// `/**/` or `/***`)?
+/// Is `node` a comment with a doc marker: `///` (not `////`, nor a `/// <…>`
+/// TypeScript directive or Doxygen trailing `///<`) or `/** */` (not `/**/` or
+/// `/***`)?
 fn is_doc_comment(node: Node<'_>, code: &str) -> bool {
 	if !node.is_extra() || !node.kind().contains("comment") {
 		return false;
@@ -226,7 +227,7 @@ fn is_doc_comment(node: Node<'_>, code: &str) -> bool {
 	let Some(text) = code.get(node.start_byte()..node.end_byte()) else {
 		return false;
 	};
-	(text.starts_with("///") && !text.starts_with("////"))
+	(text.starts_with("///") && !text.starts_with("////") && !text[3..].trim_start().starts_with('<'))
 		|| (text.starts_with("/**") && !text.starts_with("/**/") && !text.starts_with("/***"))
 }
 
@@ -980,6 +981,7 @@ mod tests {
 			("/**\n * @license MIT\n */\n\nimport { a } from \"a\";\n", "x.ts", 1, 3),
 			("class A {\n  void f() {}\n  /// Dangling.\n};\n", "x.cpp", 3, 3),
 			("// Note.\nfunction f() {\n  work();\n}\n", "x.ts", 1, 1),
+			("/// <reference types=\"node\" />\nimport { a } from \"a\";\n", "x.ts", 1, 1),
 		];
 		for (code, path, line, end_line) in cases {
 			assert_eq!(
