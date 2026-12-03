@@ -32,7 +32,7 @@ import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
-import type { AskToolDetails } from "./details/ask";
+import { isAskToolDetails } from "./details/ask";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	cfgToolGuardAllowances,
@@ -803,8 +803,8 @@ export function guardConsents(messages: readonly AgentMessage[]): string[] {
 	const texts = messages.flatMap(message => {
 		if (message.role !== "toolResult" || message.toolName !== "ask" || message.isError) return [];
 		// The ask tool's own record of the submitted form, set by the harness, never by the model.
-		const details = message.details as AskToolDetails | undefined;
-		if (!details || details.timedOut || !Array.isArray(details.answers)) return [];
+		const details = message.details;
+		if (!isAskToolDetails(details) || details.timedOut) return [];
 		const parts = details.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
 		for (const note of details.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
 		return parts.length > 0 ? [parts.join("; ")] : [];
