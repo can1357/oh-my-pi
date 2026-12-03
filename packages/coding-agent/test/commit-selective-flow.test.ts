@@ -1316,6 +1316,19 @@ describe("selective commit flow", () => {
 		expect(paths(draft)).toEqual(["a.ts", "notes.txt"]);
 	});
 
+	it("fails a take of a literal name whose file is gone instead of matching it as a glob", async () => {
+		const repo = await emptyRepo();
+		await Bun.write(repo.at("a[1].txt"), "literal\n");
+		await Bun.write(repo.at("a1.txt"), "another writer's file\n");
+		const draft = await repo.draft();
+		await draft.show("a1.txt");
+		await fs.rm(repo.at("a[1].txt"));
+
+		// Read as a glob, `a[1].txt` matches a1.txt: resolving the name again after the read selected that file.
+		await expect(draft.take({ path: "a[1].txt" })).rejects.toThrow(/No changed path matches/);
+		expect(draft.selection()).toEqual([]);
+	});
+
 	describe("large unrelated files (#20176)", () => {
 		const LARGE_BYTES = 8 * 1024 * 1024;
 		const LARGE_FILES = ["unrelated.asar", "unrelated.dmg"];
@@ -1381,6 +1394,20 @@ describe("selective commit flow", () => {
 			await Promise.all([draft.take({ path: "unrelated.asar" }), draft.take({ path: "unrelated.*" })]);
 
 			expect(paths(draft)).toEqual(["src.ts", ...LARGE_FILES]);
+		});
+
+		it("leaves the selection alone when a take is cancelled while it waits for another read", async () => {
+			const repo = await largeUnrelatedRepo();
+			const draft = await repo.draft();
+			const cancel = new AbortController();
+			const showing = draft.show("unrelated.asar");
+			// Caught at once: `expect(promise).rejects` would settle the take before the abort below.
+			const taking = draft.take({ path: "unrelated.asar" }, cancel.signal).catch((error: unknown) => error);
+			cancel.abort();
+
+			await showing;
+			expect(await taking).toMatchObject({ name: "AbortError" });
+			expect(paths(draft)).toEqual(["src.ts"]);
 		});
 
 		posixOnly.skipIf(process.getuid?.() === 0)(

@@ -137,6 +137,17 @@ type ReadFiles = (
 	signal?: AbortSignal,
 ) => Promise<{ files: FileChange[]; skipped: string[] }>;
 
+/** What a path argument named when it was resolved: the files read for it, and whether it was a glob. */
+interface Named {
+	files: FileChange[];
+	glob: boolean;
+}
+
+function unmatchedPath(target: string): Error {
+	const label = /[*?[{]/.test(target) ? target : `"${target}"`;
+	return new Error(`No changed path matches ${label}.`);
+}
+
 interface FileChangeBase {
 	path: string;
 	head: string | null;
@@ -412,7 +423,6 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		read(recorded, source.signal),
 		statUnread(root, unrecorded, headModes),
 	]);
-	skipped.push(...rest.skipped);
 	files.sort(byPathOrder);
 	for (const file of files) {
 		// A file without kept attribution has only unrecorded lines, all `other`: nothing to select.
@@ -440,7 +450,7 @@ export async function createDraft(source: DraftSource): Promise<Draft> {
 		unread: rest.unread,
 		read,
 		staged,
-		skipped,
+		skipped: skipped.concat(rest.skipped),
 		journaled: source.journal !== null,
 	});
 }
@@ -847,13 +857,14 @@ export class Draft {
 	 * @throws on an unmatched path or unit.
 	 */
 	async take(target: SelectionTarget, signal?: AbortSignal): Promise<string> {
-		if (target.path !== undefined) await this.#read(target.path, signal);
-		return this.#select(target, true);
+		const named = target.path === undefined ? undefined : await this.#read(target.path, signal);
+		return this.#select(target, true, named);
 	}
 
 	/** Deselect changes. Returns a one-line report. @throws on an unmatched path or unit. */
 	drop(target: SelectionTarget): string {
-		return this.#select(target, false);
+		// An unread path has nothing selected, so a drop reads nothing.
+		return this.#select(target, false, target.path === undefined ? undefined : this.#name(target.path));
 	}
 
 	/**
@@ -884,23 +895,18 @@ export class Draft {
 		return unmatched.length > 0 ? `${report} Unmatched: ${unmatched.join(", ")}.` : report;
 	}
 
-	#select(target: SelectionTarget, take: boolean): string {
+	/** `named`: what `target.path` resolved to; `undefined` for a target without a path, which covers every read file. */
+	#select(target: SelectionTarget, take: boolean, named: Named | undefined): string {
 		if (target.path === undefined && target.grep === undefined) {
 			throw new Error("Name a path, units, or grep pattern.");
 		}
 		if (target.units?.length && target.path === undefined) throw new Error("Units need a path.");
-		const files = target.path === undefined ? this.#files : this.#match(target.path);
+		const files = named?.files ?? this.#files;
 		const pattern = target.grep === undefined ? undefined : new RegExp(target.grep);
 		// Plan every file before changing any: a unit missing from one file rejects the whole request.
 		const plans = files.map(file => ({ file, ops: this.#targetOps(file, target.units, pattern) }));
 		// A bare path selects every unit of the file, so refuse when that adds lines of no agent in scope.
-		if (
-			take &&
-			target.path !== undefined &&
-			!target.units?.length &&
-			pattern === undefined &&
-			!this.#isGlob(target.path)
-		) {
+		if (take && named !== undefined && !named.glob && !target.units?.length && pattern === undefined) {
 			for (const { file, ops } of plans) {
 				if (ops === "whole") continue;
 				const foreign = this.#foreignUnits(file);
@@ -989,38 +995,32 @@ export class Draft {
 	}
 
 	/**
-	 * Read files a path argument names; unmatched paths and ambiguous suffixes throw. Unread paths
-	 * count as a match and are left out: {@link take} and {@link show} read them first, and
-	 * {@link drop} finds nothing selected in them.
+	 * What a path argument names right now: its read files, its unread paths, and whether it is a
+	 * glob. @throws on an unmatched path or an ambiguous suffix.
 	 */
-	#match(target: string): FileChange[] {
-		const { files, unread } = this.#resolve(target);
-		if (files.length === 0 && unread.length === 0) {
-			const label = /[*?[{]/.test(target) ? target : `"${target}"`;
-			throw new Error(`No changed path matches ${label}.`);
-		}
-		return files;
+	#name(target: string): Named & { unread: UnreadFile[] } {
+		const named = this.#resolve(target);
+		if (named.files.length === 0 && named.unread.length === 0) throw unmatchedPath(target);
+		return named;
 	}
 
-	/** A path argument is a glob unless it names one changed file exactly. */
-	#isGlob(target: string): boolean {
-		if (!/[*?[{]/.test(target)) return false;
-		return !this.#files.some(file => file.path === target) && !this.#unread.some(file => file.path === target);
-	}
-
-	/** Resolve an exact path, glob, or unique path suffix among read and unread paths. Only ambiguous suffixes throw. */
-	#resolve(target: string): { files: FileChange[]; unread: UnreadFile[] } {
-		const pick = (test: (file: string) => boolean) => ({
+	/**
+	 * Resolve an exact path, glob, or unique path suffix among read and unread paths. A name is a
+	 * glob unless it names one changed file exactly. Only ambiguous suffixes throw.
+	 */
+	#resolve(target: string): Named & { unread: UnreadFile[] } {
+		const pick = (glob: boolean, test: (file: string) => boolean) => ({
 			files: this.#files.filter(file => test(file.path)),
 			unread: this.#unread.filter(file => test(file.path)),
+			glob,
 		});
-		const exact = pick(file => file === target);
+		const exact = pick(false, file => file === target);
 		if (exact.files.length > 0 || exact.unread.length > 0) return exact;
 		if (/[*?[{]/.test(target)) {
 			const glob = new Bun.Glob(target);
-			return pick(file => glob.match(file));
+			return pick(true, file => glob.match(file));
 		}
-		const suffix = pick(file => file.endsWith(`/${target}`));
+		const suffix = pick(false, file => file.endsWith(`/${target}`));
 		if (suffix.files.length + suffix.unread.length > 1) {
 			const names = [...suffix.files, ...suffix.unread].sort(byPathOrder).map(file => file.path);
 			throw new Error(`"${target}" is ambiguous: ${names.join(", ")}`);
@@ -1029,22 +1029,35 @@ export class Draft {
 	}
 
 	/**
-	 * Read the unread paths `target` names and move them among the draft's files. A path that
-	 * matches HEAD after all leaves the draft.
+	 * Resolve `target` once, read the unread paths it names, and move them among the draft's
+	 * files. Returns what the target named: resolving it again after the read could turn a literal
+	 * name whose file is gone into a glob over other paths. A path that matches HEAD after all
+	 * leaves the draft. Reads run one at a time.
+	 * @throws on an unmatched path, when nothing the target named still differs from HEAD, or
+	 * when `signal` aborted while the call waited for its turn or read.
 	 */
-	#read(target: string, signal?: AbortSignal): Promise<void> {
+	#read(target: string, signal?: AbortSignal): Promise<Named> {
 		const run = this.#reading.then(async () => {
-			const { unread } = this.#resolve(target);
-			if (unread.length === 0) return;
-			const { files, skipped } = await this.#readFiles(unread, signal);
+			signal?.throwIfAborted();
+			const { files, unread, glob } = this.#name(target);
+			if (unread.length === 0) return { files, glob };
+			const read = await this.#readFiles(unread, signal);
+			// Nothing of the draft changed yet: a cancelled call leaves its paths unread.
+			signal?.throwIfAborted();
 			const done = new Set(unread);
 			this.#unread = this.#unread.filter(file => !done.has(file));
-			this.#files.push(...files);
-			this.#files.sort(byPathOrder);
-			this.#skipped.push(...skipped);
+			// No spread into push(): a glob can name more files than a call takes arguments.
+			this.#files = this.#files.concat(read.files).sort(byPathOrder);
+			for (const skipped of read.skipped) this.#skipped.push(skipped);
+			const named = files.concat(read.files).sort(byPathOrder);
+			if (named.length === 0) throw unmatchedPath(target);
+			return { files: named, glob };
 		});
 		// A failed read rejects its caller only; later reads still run.
-		this.#reading = run.catch(() => {});
+		this.#reading = run.then(
+			() => {},
+			() => {},
+		);
 		return run;
 	}
 
@@ -1210,8 +1223,10 @@ export class Draft {
 	 * or needs review.
 	 */
 	async show(target?: string, signal?: AbortSignal): Promise<string> {
-		if (target !== undefined) await this.#read(target, signal);
-		const files = target === undefined ? this.#files.filter(file => this.#needsAttention(file)) : this.#match(target);
+		const files =
+			target === undefined
+				? this.#files.filter(file => this.#needsAttention(file))
+				: (await this.#read(target, signal)).files;
 		if (files.length === 0) return "Nothing is partially selected or needs review.";
 		return files.map(file => this.#renderFile(file)).join("\n\n");
 	}
