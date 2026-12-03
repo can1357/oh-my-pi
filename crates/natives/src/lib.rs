@@ -64,6 +64,7 @@ mod nonce;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
+pub mod permissions;
 pub mod predict;
 pub mod sixel;
 pub mod snapcompact;

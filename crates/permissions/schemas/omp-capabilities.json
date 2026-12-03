@@ -1,0 +1,198 @@
+{
+  "builtins": [
+    {
+      "name": "omp.glob_star",
+      "description": "Anchored case-sensitive `*`-only glob match.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.pcre_match",
+      "description": "PCRE-compatible regex match (`pattern`, `flags`, `text`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.path_within",
+      "description": "Separator-bounded canonical path containment (`root`, `candidate`); both paths must be absolute (returns `false` on relative paths — call `omp.resolve_path` first).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.resolve_path",
+      "description": "Resolve a relative path against `base` (leaving absolute paths as-is; `~` is not expanded) and canonically normalize (`base`, `path`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "string" }
+      }
+    },
+    {
+      "name": "omp.internal.command_basename",
+      "description": "Internal basename extractor stripping POSIX `/` or Windows `\\` prefixes and trailing `.exe`; prefer `data.omp.lib.cli.command_basename`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" }
+        ],
+        "result": { "type": "string" }
+      }
+    },
+    {
+      "name": "omp.internal.pcre_match_any",
+      "description": "Internal batch PCRE regex matcher (`patterns`, `flags`, `text`) reusing the process regex cache.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.internal.parse_argv",
+      "description": "Internal POSIX/GNU getopt argv parser (`argv`, `start_index`, `glob_indices`, `opts`) backing `data.omp.lib.cli` (`cli.parse`, `cli.has_flag`, `cli.may_have_flag`, `cli.no_flag`, `cli.may_have_gnu_flag`, `cli.no_gnu_flag`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "number" },
+          { "type": "any" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.internal.subcommand",
+      "description": "Internal fail-closed subcommand extractor (`argv`, `start_index`, `glob_indices`, `opts`) returning `{name, offset, argv, args, glob_indices, name_is_glob}` or `null`, backing `data.omp.lib.cli.subcommand`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "number" },
+          { "type": "any" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "any" }
+      }
+    },
+    {
+      "name": "omp.internal.unwrap_launcher",
+      "description": "Internal nested launcher unwrapper (`argv`, `glob_indices`, `launcher_specs`) returning `{offset, name, argv, args, glob_indices, name_is_glob}` or `null`, backing `data.omp.lib.cli.unwrap_launcher`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "any" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "any" }
+      }
+    },
+    {
+      "name": "omp.internal.match_argv_spec",
+      "description": "Internal policy-free declarative argv/subcommand/flag spec matcher (`argv`, `start_index`, `glob_indices`, `spec`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "number" },
+          { "type": "any" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.internal.parse_bash",
+      "description": "Internal cached `omp-shell` AST and fallback shell parser (`command`, `shell`); prefer `bash_analysis` / `bash_commands`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.internal.match_bash_patterns",
+      "description": "Internal policy-free `bash.patterns` ordered matcher (`command`, `shell`, `bash_cfg`, `eligibility`) returning `{decision, matched_pattern}`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.internal.eval_bash_segments",
+      "description": "Internal policy-free compound `&&` per-segment approval status evaluator (`command`, `shell`, `auth_cfg`, `sess_cfg`, `clause_info`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "any" }
+      }
+    },
+    {
+      "name": "omp.internal.bash_interception_candidates",
+      "description": "Internal `bashInterceptor` candidate string extractor (`command`, `shell`, `tool_commands`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "array", "dynamic": { "type": "string" } }
+        ],
+        "result": { "type": "array", "dynamic": { "type": "string" } }
+      }
+    },
+    {
+      "name": "omp.internal.is_tool_command_line",
+      "description": "Internal check for whether a shell command line is led by a session tool command (`command`, `tool_commands`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "array", "dynamic": { "type": "string" } }
+        ],
+        "result": { "type": "boolean" }
+      }
+    }
+  ]
+}
