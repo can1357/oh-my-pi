@@ -29,6 +29,8 @@ export interface FoldMember {
 	readonly time?: FoldMemberTime;
 	/** The member's kind label (the tool's name, `read`, `eval`): a step the row counts. */
 	readonly label?: string;
+	/** How many calls of `label` the member stands for (a tool run's row); 1 when absent. */
+	readonly count?: number;
 }
 /** Terminal-only facts of a fold group row (`term`). */
 export type FoldGroupTerm = {
@@ -36,9 +38,9 @@ export type FoldGroupTerm = {
 	readonly count: number;
 	/** The span's true wall time: the first member's start to the last member's settle. */
 	readonly elapsedMs?: number;
-	/** `5 steps` (Tern's own count), or a summary row's own detail; undefined when nothing counts. */
+	/** `5 steps` (Tern's own count), or a summary row's own detail (`3 turns`, a tool run's recipients); undefined when nothing counts. */
 	readonly detail?: string;
-	/** A summary row's own head (a folded-turns row's {@link workedFor}), in place of the span's `Worked for`. */
+	/** A summary row's own head (a folded-turns row's {@link workedFor}, a tool run's `Waited for 19m 00s`), in place of the span's `Worked for`. */
 	readonly title?: string;
 };
 
@@ -57,6 +59,10 @@ export interface FoldGroupDisplay {
 	/** The members stowed behind the row. */
 	readonly folded: Accessor<boolean>;
 	readonly term: Accessor<FoldGroupTerm>;
+	/** The row draws nothing (a tool run's row while tool activity is hidden, like the calls it stands for). */
+	readonly hidden?: Accessor<boolean>;
+	/** The row is natively a note (a tool run's, see {@link FoldGroupSummary.note}). */
+	readonly note?: boolean;
 	/** A native or terminal fold toggle; the presenter answers by folding or expanding. */
 	toggle(collapsed: boolean): void;
 	/** The row's fold toggle (native or terminal) asked for a fold (`true`) or an expand (`false`). */
@@ -68,15 +74,19 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 	// No text child: the terminal row is the painter's alone, and natively the
 	// head and meta already carry the summary (a child repeating it painted a
 	// second, dotted line inside the card).
+	// A tool run's row sits inside a turn's work: as a note, Tern folds it into the
+	// work run around it instead of splitting that run.
 	return (
 		<card
 			role="omp.fold-group"
 			variant="bare"
+			{...(display.note ? { chatPart: "note" as const } : {})}
 			collapsible
 			collapsed={display.folded}
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
 			meta={() => term().detail}
 			onToggle={collapsed => display.toggle(collapsed)}
+			{...(display.hidden ? { hidden: display.hidden } : {})}
 			term={term}
 		/>
 	);
@@ -86,6 +96,7 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 function foldGroupFactory(
 	term: Accessor<FoldGroupTerm>,
 	folded: Signal<boolean>,
+	summary?: FoldGroupSummary,
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
@@ -93,6 +104,8 @@ function foldGroupFactory(
 	const display: FoldGroupDisplay = {
 		folded,
 		term,
+		...(summary?.hidden ? { hidden: summary.hidden } : {}),
+		...(summary?.note ? { note: true } : {}),
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -104,10 +117,17 @@ function foldGroupFactory(
 	};
 }
 
-/** A summary row's own head (`Worked for 4m 05s`) and detail (`3 turns`), in place of the span's step count. */
+/**
+ * A summary row's own head and detail, in place of the span's step count: a folded-turns row's
+ * (`Worked for 4m 05s`, `3 turns`) or a tool run's (`Waited for 19m 00s`, `4 calls`).
+ */
 export interface FoldGroupSummary {
 	readonly title: string;
 	readonly detail?: string;
+	/** The row draws nothing while this says so (a tool run's row, with the tool activity it stands for). */
+	readonly hidden?: Accessor<boolean>;
+	/** The row sits inside a turn's work (a tool run's): natively a note, which Tern folds into the work run around it. */
+	readonly note?: boolean;
 }
 
 /** The row facts of a group standing for `members`. */
@@ -126,9 +146,10 @@ function foldGroupTerm(
 	};
 }
 
-/** `5 steps`: the members Tern counts as steps (the labeled ones), Tern's own count; undefined when none is labeled. */
+/** `5 steps`: the members' calls (a tool run's row counting each), Tern's own count; undefined when none is labeled. */
 function stepCount(members: readonly FoldMember[]): string | undefined {
-	const steps = members.filter(member => member.label !== undefined).length;
+	let steps = 0;
+	for (const member of members) if (member.label !== undefined) steps += member.count ?? 1;
 	return steps > 0 ? formatCount("step", steps) : undefined;
 }
 
@@ -183,14 +204,14 @@ export function foldGroupBlock(
 	elapsedMs: number | undefined,
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
-	/** A summary row (folded turns'): its own head and detail in place of the span's step count. */
+	/** A summary row (folded turns', a tool run's): its own head and detail in place of the span's step count. */
 	summary?: FoldGroupSummary,
 ): FoldGroupHandle {
 	const folded = signal(true);
 	const current = signal<readonly FoldMember[]>([...initial]);
 	const facts = signal({ elapsedMs, summary });
 	const term = computed(() => foldGroupTerm(current(), facts().elapsedMs, facts().summary));
-	const { display, factory } = foldGroupFactory(term, folded);
+	const { display, factory } = foldGroupFactory(term, folded, summary);
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);
 	const replayIfRetired = (): void => {
