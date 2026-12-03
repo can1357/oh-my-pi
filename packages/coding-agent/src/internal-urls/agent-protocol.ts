@@ -33,7 +33,12 @@ import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
-import { cfgTaskAgentModelOverrides, cfgTaskCrossInstance, cfgTaskDisabledAgents } from "../task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskCrossInstance,
+	cfgTaskDisabledAgents,
+	cfgTaskPeerMessaging,
+} from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -120,8 +125,12 @@ function peersByProject(peers: MeshPeer[], own: string | undefined, now: number)
 }
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
-	const settings = context?.session?.settings ?? context?.settings;
-	return settings !== undefined && cfgTaskCrossInstance.get(settings);
+	const session = context?.session;
+	const settings = session?.settings ?? context?.settings;
+	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
+	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
+	const subagent = session !== undefined && ((session.taskDepth ?? 0) > 0 || session.tanFork === true);
+	return !subagent || cfgTaskPeerMessaging.get(settings);
 }
 
 function decodeSegment(segment: string): string {

@@ -2,6 +2,7 @@ import { afterEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
@@ -161,6 +162,19 @@ it("agent:// marks a published output as the previous run while the agent stream
 	const settled = await handler.resolve(new URL("agent://Visuals") as never);
 	expect(settled.content).toBe(published);
 	expect((await router.target("agent://Visuals"))?.kind).toBe("file");
+});
+
+it("does not list peer instances to a subagent with peer messaging off (#20963)", async () => {
+	const handler = new AgentProtocolHandler();
+	const peers = (peerMessaging: boolean) => {
+		const settings = Settings.isolated({ "task.crossInstance": true, "task.peerMessaging": peerMessaging });
+		return handler.resolve(new URL("agent://peers") as never, { session: { settings, taskDepth: 1 } } as never).then(
+			resource => resource.content,
+			(error: Error) => error.message,
+		);
+	};
+	expect(await peers(true)).toContain("No other omp instances");
+	expect(await peers(false)).not.toContain("No other omp instances");
 });
 
 it("leaves out the messaging guidance when the session cannot message other agents (#20963)", () => {
