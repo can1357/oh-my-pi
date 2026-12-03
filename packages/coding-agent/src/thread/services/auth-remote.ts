@@ -12,6 +12,7 @@ import type {
 	AnthropicSlowModeFailure,
 	AnthropicSlowModeRetry,
 	AnthropicSlowModeSignal,
+	ApiKeyConfig,
 	AuthCredentialStore,
 	AuthSource,
 	AuthSourceOptions,
@@ -269,7 +270,7 @@ class RemoteKeys
 		this.invalidate();
 		this.#remote.notify("keys.removeRuntime", provider);
 	}
-	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
+	setConfig(provider: string, apiKeyConfig: ApiKeyConfig, options?: { fallback?: boolean }): void {
 		this.invalidate();
 		this.#remote.notify("keys.setConfig", provider, apiKeyConfig, options);
 	}

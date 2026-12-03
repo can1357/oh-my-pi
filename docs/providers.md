@@ -85,6 +85,8 @@ providers:
 
 If `authHeader: true` is set on a custom provider, the resolved key is injected as an `Authorization: Bearer <key>` header on every request to that provider.
 
+`apiKey` also accepts a list of keys in priority order: a primary and its fallbacks. See [Auth and API key resolution order](./models.md#auth-and-api-key-resolution-order).
+
 ## Environment variables and `.env` files
 
 The variables below supply credentials after runtime/config overrides and stored OAuth/login credentials. Providers authenticated only through login may have no key variable. Ordinary fallback names come from catalog provider KDL; auth policies can override them with ordered names or computed resolvers.

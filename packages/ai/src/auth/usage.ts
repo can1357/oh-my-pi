@@ -829,7 +829,7 @@ export class UsageService implements UsageApi {
 				if (runtimeKey) {
 					apiKey = runtimeKey;
 				} else if (configKey !== undefined) {
-					apiKey = await this.#deps.overrides.resolve(configKey);
+					apiKey = (await this.#deps.overrides.resolveConfigKey(provider))?.apiKey;
 				} else {
 					const extensionUsageKeyConfig = this.#runtimeUsageProviderOverrides.get(provider)?.apiKey;
 					const extensionUsageKey = extensionUsageKeyConfig
