@@ -29,7 +29,7 @@ const targetName = "é.txt";
 
 function touchFrame(root: string, name: string | Buffer) {
 	return Buffer.concat([
-		Buffer.from(`\x01\x01\x01h${root}${path.sep}`),
+		Buffer.from(`\x01\x0a\x01h${root}${path.sep}`),
 		typeof name === "string" ? Buffer.from(name) : name,
 	]);
 }
@@ -38,7 +38,13 @@ async function runHook(
 	runtime: string,
 	flag: string,
 	code: string,
-	options?: { interruptFirst?: boolean; crossDirectory?: boolean; sync?: boolean },
+	options?: {
+		interruptFirst?: boolean;
+		crossDirectory?: boolean;
+		sync?: boolean;
+		setup?: (root: string) => void;
+		ack?: (root: string, body: Buffer) => number;
+	},
 ) {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "th-")));
 	const target = path.join(root, targetName);
@@ -56,15 +62,18 @@ async function runHook(
 			while (pending.length >= 4) {
 				const end = 4 + pending.readUInt32LE();
 				if (pending.length < end) return;
-				frames.push({ body: pending.subarray(4, end), connection, before: fs.readFileSync(target, "utf8") });
+				const body = pending.subarray(4, end);
+				frames.push({ body, connection, before: fs.readFileSync(target, "utf8") });
 				pending = pending.subarray(end);
 				if (options?.interruptFirst && frames.length === 1) process.kill(pid, "SIGINT"); // Withhold this ACK.
-				else conn.write(Buffer.from([frames.length === 1 ? 0 : 1]));
+				else conn.write(Buffer.from([options?.ack?.(root, body) ?? (frames.length === 1 ? 0 : 1)]));
 			}
 		});
 	});
 	try {
 		fs.writeFileSync(target, "before");
+		if (options?.setup) options.setup(root);
+		else fs.mkdirSync(path.join(root, ".git"));
 		if (options?.crossDirectory) {
 			for (const name of ["node_modules", ".jj", "site-packages"])
 				fs.mkdirSync(path.join(cwd, name), { recursive: true });
@@ -100,6 +109,31 @@ async function runHook(
 	}
 }
 
+for (const runtime of ["node", "bun"]) {
+	it.skipIf(!Bun.which(runtime))(
+		`${runtime}: replaces an inherited omp preload without dropping a user's preload`,
+		async () => {
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "th-upgrade-"));
+			try {
+				const user = path.join(root, "_omp_preload.cjs");
+				fs.writeFileSync(user, "process.env.USER_PRELOAD_RAN = 'yes';");
+				const stale = path.join(root, "cache", "touch-hook", "oldhash", "_omp_preload.cjs");
+				const env = {
+					...process.env,
+					NODE_OPTIONS: `--require ${JSON.stringify(user)} --require ${JSON.stringify(stale)}`,
+					BUN_OPTIONS: `--preload=${user} --preload=${stale}`,
+				};
+				const child = Bun.spawn([runtime, "-e", "process.exit(process.env.USER_PRELOAD_RAN === 'yes' ? 0 : 1)"], {
+					env: { ...env, ...touchHookEnv(await touchHookDir(), env) },
+				});
+				expect(await child.exited).toBe(0);
+			} finally {
+				fs.rmSync(root, { recursive: true, force: true });
+			}
+		},
+	);
+}
+
 describe.skipIf(process.platform === "win32")("Unix touch hooks", () => {
 	for (const [runtime, flag, code] of [
 		["node", "-e", js],
@@ -107,6 +141,121 @@ describe.skipIf(process.platform === "win32")("Unix touch hooks", () => {
 		["python3", "-c", py],
 		["python2.7", "-c", py],
 	] as const) {
+		it.skipIf(!Bun.which(runtime))(
+			`${runtime}: gates files by physical directory across nested checkouts`,
+			async () => {
+				const repo = "loose/checkout";
+				const blocked = `${repo}/blocked`;
+				const nested = `${blocked}/child/nested`;
+				const flip = `${repo}/flip`;
+				const flipBack = `${repo}/flip-back`;
+				const attempts = JSON.stringify([
+					...Array.from({ length: 64 }, (_, n) => `loose/plain/${n}.txt`),
+					"loose/missing/deep/file",
+					`${repo}/new`,
+					`${repo}/missing/deep/file`,
+					`${blocked}/first`,
+					`${blocked}/second`,
+					`${blocked}/child/third`,
+					`${nested}/new`,
+					`${repo}/file-only.log`,
+					`${repo}/ordinary`,
+					`${repo}/retry`,
+					`${repo}/retry`,
+					"alias/file",
+					flip,
+					"alias/file",
+					flipBack,
+					"alias/file",
+					"link/../through-link",
+					`${repo}/.gitignore`,
+					`${repo}/.gitignore`,
+					`${blocked}/later`,
+					`${repo}/file-only.log`,
+				]);
+				const script = runtime.startsWith("python")
+					? `import os
+for name in ${attempts}:
+    try:
+        with open(name, "wb") as f: f.write(b"x")
+    except IOError: pass
+os.rename("loose/standalone", "loose/moved")
+with open("loose/plain/outside", "wb") as f: f.write(b"x")
+os.mkdir("loose/plain/.git")
+with open("loose/plain/inside", "wb") as f: f.write(b"x")`
+					: `const fs = require("node:fs");
+for (const name of ${attempts}) {
+    try {
+        const fd = fs.openSync(name, "w");
+        fs.writeSync(fd, "x");
+        fs.closeSync(fd);
+    } catch (e) { if (e.code !== "ENOENT") throw e; }
+}
+fs.renameSync("loose/standalone", "loose/moved");
+fs.closeSync(fs.openSync("loose/plain/outside", "w"));
+fs.mkdirSync("loose/plain/.git");
+fs.closeSync(fs.openSync("loose/plain/inside", "w"));`;
+				let refused = false;
+				const { cwd, frames } = await runHook(runtime, flag, script, {
+					setup(root) {
+						for (const dir of [
+							"loose/plain",
+							"loose/standalone/.git",
+							repo,
+							nested,
+							"second/.git",
+							".metadata/objects",
+							".metadata/refs",
+						])
+							fs.mkdirSync(path.join(root, dir), { recursive: true });
+						fs.writeFileSync(path.join(root, ".metadata", "HEAD"), "ref: refs/heads/main\n");
+						fs.writeFileSync(path.join(root, repo, ".git"), "gitdir: ../../.metadata\n");
+						fs.writeFileSync(path.join(root, repo, ".gitignore"), "blocked/\n*.log\n");
+						fs.mkdirSync(path.join(root, nested, ".git"));
+						fs.symlinkSync(repo, path.join(root, "alias"));
+						fs.symlinkSync(blocked, path.join(root, "link"));
+					},
+					ack(root, body) {
+						const file = path.relative(root, body.subarray(4).toString());
+						if (file === `${blocked}/first`) return 3;
+						if (file === flip || file === flipBack) {
+							const alias = path.join(root, "alias");
+							fs.unlinkSync(alias);
+							fs.symlinkSync(file === flip ? blocked : "second", alias);
+						}
+						if (file === `${repo}/retry` && !refused) {
+							refused = true;
+							return 0;
+						}
+						return 1; // File-only ignores, unlike ignored directories, get an ordinary ACK.
+					},
+				});
+				expect(frames.map(frame => frame.body)).toEqual(
+					[
+						`${repo}/new`,
+						`${repo}/missing/deep/file`,
+						`${blocked}/first`,
+						`${nested}/new`,
+						`${repo}/file-only.log`,
+						`${repo}/ordinary`,
+						`${repo}/retry`,
+						`${repo}/retry`,
+						"alias/file",
+						flip,
+						flipBack,
+						"alias/file",
+						"link/../through-link",
+						`${repo}/.gitignore`,
+						`${repo}/.gitignore`,
+						`${blocked}/later`,
+						`${repo}/file-only.log`,
+						"loose/standalone",
+						"loose/plain/inside",
+					].map(name => touchFrame(cwd, name)),
+				);
+			},
+		);
+
 		for (const sync of [false, true]) {
 			it.skipIf(!Bun.which(runtime))(
 				`${runtime}: reports cross-directory writes before mutation (${sync ? "sync" : "dedup"})`,

@@ -1,6 +1,6 @@
 "use strict";
-// The writing thread waits while this client sends a binary Touch frame and receives one byte (0 or 1).
-// The shared word is -1 while waiting, 0 for refusal, 1 for acceptance, and 2 for transport failure.
+// The writing thread waits for a one-byte FilteredTouch ACK: 0 refused, 1 handled, 3 skip parent.
+// The shared word also uses -1 while waiting and 2 for a local transport failure.
 const net = require("node:net");
 const { parentPort, workerData } = require("node:worker_threads");
 
@@ -28,7 +28,7 @@ function connect() {
 	conn = socket;
 	socket.on("data", data => {
 		if (conn !== socket) return;
-		if (pending && data.length === 1 && (data[0] === 0 || data[0] === 1)) settle(data[0]);
+		if (pending && data.length === 1 && (data[0] === 0 || data[0] === 1 || data[0] === 3)) settle(data[0]);
 		else fail(socket);
 	});
 	socket.on("error", () => fail(socket));
