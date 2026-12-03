@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { $which, isRecord, logger, pathIsWithin, type WhichOptions } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
+import { effect } from "../config/registry";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
 	type ConfigFileAdapter,
@@ -12,6 +13,7 @@ import {
 import { BiomeClient } from "./clients/biome-client";
 import { SwiftLintClient } from "./clients/swiftlint-client";
 import DEFAULTS from "./defaults.json" with { type: "json" };
+import { cfgOperatorLspSources } from "./settings";
 import type { ServerConfig } from "./types";
 
 export interface LspConfig {
@@ -27,6 +29,8 @@ export interface LspConfig {
 	nested?: { cwd: string; servers: Record<string, ServerConfig> };
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
 	unresolved?: Record<string, ServerConfig>;
+	/** Source policy this config was loaded under; nested servers resolve with it. */
+	policy?: LspSourcePolicy;
 }
 
 // =============================================================================
@@ -295,21 +299,20 @@ export interface ResolveCommandOptions extends Pick<WhichOptions, "cache" | "PAT
 
 /**
  * Resolve a command to an executable path.
- * Checks project-local bin directories first, then falls back to $PATH.
+ * Checks project-local bin directories first (bare names only), then falls back to $PATH.
  *
  * @param command - The command name (e.g., "typescript-language-server")
  * @param cwd - Working directory to search from
  * @returns Absolute path to the executable, or null if not found
  */
 export function resolveCommand(command: string, cwd: string, options?: ResolveCommandOptions): string | null {
-	if (options?.localRoots) {
-		for (const root of options.localRoots) {
+	// A path-like command names one file; joining it onto a project bin dir would turn
+	// `/usr/bin/x` into `<root>/node_modules/.bin/usr/bin/x`.
+	if (!command.includes("/") && !command.includes("\\")) {
+		for (const root of options?.localRoots ?? [cwd]) {
 			const resolved = resolveCommandFromLocalRoot(command, root);
 			if (resolved) return resolved;
 		}
-	} else {
-		const resolved = resolveCommandFromLocalRoot(command, cwd);
-		if (resolved) return resolved;
 	}
 
 	if (!options) return $which(command);
@@ -444,6 +447,8 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * 5. Auto-detect from project markers + available binaries
  *
  * Config files are merged from lowest to highest priority; later files override earlier settings.
+ * `policy.projectConfig: false` drops sources 1-2 (and project-scoped plugins);
+ * `policy.localBinaries: false` resolves server binaries from PATH only.
  *
  * Config file format (JSON or YAML):
  * ```json
@@ -468,11 +473,27 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
 /** Default idle shutdown for language servers; `idleTimeoutMs: 0` (or negative) disables it. */
 export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 
-export function loadConfig(cwd: string): LspConfig {
+/** Which project-controlled sources LSP config loading may use (`lsp.projectConfig`, `lsp.localBinaries`). */
+export interface LspSourcePolicy {
+	/** Load server definitions from project files and project-scoped plugins. */
+	projectConfig: boolean;
+	/** Resolve server binaries from project-local bin directories before PATH. */
+	localBinaries: boolean;
+}
+
+let sourcePolicy: LspSourcePolicy = { projectConfig: true, localBinaries: true };
+
+/** Lookup roots for project-local binaries: none when the policy forbids them. */
+function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): ResolveCommandOptions {
+	return { localRoots: policy.localBinaries ? roots : [] };
+}
+
+export function loadConfig(cwd: string, policy: LspSourcePolicy = sourcePolicy): LspConfig {
 	let mergedServers = coerceServerConfigs(DEFAULTS);
 
 	const configSources = configFileSources("lsp", cwd, adaptConfig, {
 		pluginRootSource: marketplaceConfigSource,
+		project: policy.projectConfig,
 	}).reverse();
 
 	let idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS;
@@ -497,7 +518,7 @@ export function loadConfig(cwd: string): LspConfig {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
 		}
-		const resolved = resolveCommand(config.command, cwd);
+		const resolved = resolveCommand(config.command, cwd, localRootsFor(policy, [cwd]));
 		if (!resolved) {
 			unresolved[name] = config;
 			continue;
@@ -506,7 +527,7 @@ export function loadConfig(cwd: string): LspConfig {
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved };
+	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved, policy };
 }
 
 /**
@@ -537,7 +558,11 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
-		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [markerDir, nested.cwd] });
+		const resolved = resolveCommand(
+			serverConfig.command,
+			nested.cwd,
+			localRootsFor(config.policy ?? sourcePolicy, [markerDir, nested.cwd]),
+		);
 		if (!resolved) {
 			(config.unresolved ??= {})[name] = serverConfig;
 			continue;
@@ -568,6 +593,14 @@ function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolea
 
 // Cache config per cwd to avoid repeated file I/O
 export const configCache = new Map<string, LspConfig>();
+
+effect(cfgOperatorLspSources, policy => {
+	if (policy.projectConfig === sourcePolicy.projectConfig && policy.localBinaries === sourcePolicy.localBinaries) {
+		return;
+	}
+	sourcePolicy = policy;
+	configCache.clear();
+});
 
 export function getConfig(cwd: string): LspConfig {
 	let config = configCache.get(cwd);

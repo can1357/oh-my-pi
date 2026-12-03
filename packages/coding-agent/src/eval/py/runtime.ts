@@ -129,10 +129,36 @@ export interface PythonRuntime {
 }
 
 /**
- * Filter environment variables to a safe allowlist for Python subprocesses.
- * Removes sensitive API keys and limits to known-safe variables.
+ * Extra variables a user opted into passing through (`eval.envPassthrough.*` settings).
+ * Applied after the denylist, so provider API keys are never re-exposed.
  */
-export function filterEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+export interface EnvPassthrough {
+	/** Exact variable names to keep. */
+	names?: readonly string[];
+	/** Variable-name prefixes to keep. Blank entries are ignored. */
+	prefixes?: readonly string[];
+}
+
+function normalizeEntries(entries: readonly string[] | undefined): string[] {
+	const normalized: string[] = [];
+	for (const entry of entries ?? []) {
+		const trimmed = entry.trim();
+		if (trimmed) normalized.push(normalizeEnvKey(trimmed));
+	}
+	return normalized;
+}
+
+/**
+ * Filter environment variables to a safe allowlist for Python subprocesses.
+ * Removes sensitive API keys and limits to known-safe variables plus any user-configured
+ * `passthrough` names/prefixes (the denylist still wins).
+ */
+export function filterEnv(
+	env: Record<string, string | undefined>,
+	passthrough?: EnvPassthrough,
+): Record<string, string | undefined> {
+	const extraNames = new Set(normalizeEntries(passthrough?.names));
+	const extraPrefixes = normalizeEntries(passthrough?.prefixes);
 	const filtered: Record<string, string | undefined> = {};
 	for (const [key, value] of Object.entries(env)) {
 		if (value === undefined) continue;
@@ -143,7 +169,11 @@ export function filterEnv(env: Record<string, string | undefined>): Record<strin
 			filtered[destKey] = value;
 			continue;
 		}
-		if (NORMALIZED_ALLOW_PREFIXES.some(prefix => normalizedKey.startsWith(prefix))) {
+		if (
+			extraNames.has(normalizedKey) ||
+			NORMALIZED_ALLOW_PREFIXES.some(prefix => normalizedKey.startsWith(prefix)) ||
+			extraPrefixes.some(prefix => normalizedKey.startsWith(prefix))
+		) {
 			filtered[key] = value;
 		}
 	}

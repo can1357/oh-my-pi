@@ -5,11 +5,13 @@
  */
 
 import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { boundSettings } from "../capability";
 import { mcpCapability } from "../capability/mcp";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import type { MCPServer } from "../discovery";
 import { loadCapability } from "../discovery";
 import { readMCPConfigFile } from "./config-writer";
+import { cfgMcpAllowedServers } from "./settings";
 import { builtinDropFor, type MCPDroppedServer, type MCPTransformContext } from "./transforms";
 import type { MCPConfigFile, MCPServerConfig } from "./types";
 
@@ -166,8 +168,14 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 
 	// Scope exclusions drop entries entirely BEFORE deduplication: with project
 	// config disabled, a project entry must not shadow anything.
+	// The session allow-list (`mcp.allowedServers`, `--only-mcp`) drops every other name
+	// outright: an excluded server is not part of this session at all.
+	const settings = boundSettings();
+	const allowedServers = settings ? cfgMcpAllowedServers.get(settings) : [];
+	const allowed = allowedServers.length > 0 ? new Set(allowedServers) : undefined;
 	const includeServer = (server: MCPServer & { _source: SourceMeta }): boolean =>
-		enableProjectConfig || server._source.level !== "project";
+		(enableProjectConfig || server._source.level !== "project") &&
+		(!allowed || allowed.has(server.name) || server.name === options?.activate);
 
 	// Disabled servers are suppressed rather than dropped: they still own their
 	// name at key-level dedupe (a disabled project `foo` keeps a same-named,
@@ -179,6 +187,10 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	// `enabled: false`, except that an explicit enable outranks it. Items arrive
 	// highest priority first, so only the first entry of a name is the one that
 	// would have connected; a drop of a later one is not worth reporting.
+	//
+	// A `platforms` list that omits this OS suppresses the same way. Only an
+	// enable by name (`enabledServers`, `activate`) outranks it: the entry's own
+	// `enabled: true` describes the platforms it lists.
 	const transformContext = options?.builtinTransforms;
 	const claimed = new Set<string>();
 	let dropped: Record<string, MCPDroppedServer> | undefined;
@@ -187,12 +199,24 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		claimed.add(server.name);
 		if (server.name === options?.activate) return false;
 		if (!isMcpServerEnabled(server.name, server, overrideLists)) return true;
-		if (!transformContext || overrideLists.enabledServers.has(server.name) || server.enabled === true) return false;
+		const forced = overrideLists.enabledServers.has(server.name);
+		if (!forced && server.platforms && !server.platforms.includes(process.platform)) {
+			if (owner) {
+				dropped ??= {};
+				dropped[server.name] = {
+					kind: "platform",
+					reason: `configured for ${server.platforms.join(", ") || "no platform"}, not ${process.platform}`,
+					source: server._source,
+				};
+			}
+			return true;
+		}
+		if (!transformContext || forced || server.enabled === true) return false;
 		const drop = builtinDropFor(server, transformContext);
 		if (!drop) return false;
 		if (owner) {
 			dropped ??= {};
-			dropped[server.name] = { reason: drop.reason, source: server._source };
+			dropped[server.name] = { kind: "builtin", reason: drop.reason, source: server._source };
 			logger.debug("Built-in MCP transform dropped a server", { server: server.name, transform: drop.id });
 		}
 		return true;

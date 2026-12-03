@@ -17,6 +17,7 @@ import {
 	daemonEndpoint,
 	daemonHandoverPath,
 	daemonLockPath,
+	daemonStartFailurePath,
 	daemonTcpAddress,
 	daemonTokenPath,
 	daemonTouchEndpoint,
@@ -37,6 +38,7 @@ import {
 	type DaemonResults,
 	type DaemonWelcome,
 } from "./protocol";
+import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
 import { type UnitConnection, UnitTable } from "./units";
 
@@ -203,11 +205,16 @@ class Daemon {
 		});
 	}
 
-	async run(): Promise<void> {
+	/** Start the units and listen; rejects when the daemon cannot serve. */
+	async start(): Promise<void> {
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
-		await this.#finished.promise;
+	}
+
+	/** Settles once the daemon has shut down or replaced itself. */
+	get finished(): Promise<void> {
+		return this.#finished.promise;
 	}
 
 	async #listen(): Promise<void> {
@@ -567,6 +574,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	setProcessName("omp daemon");
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
+	let started = false;
 	try {
 		const token = await readOrCreateToken();
 		store = DaemonStore.open(daemonDbPath());
@@ -580,16 +588,27 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
-			await daemon.run();
+			await daemon.start();
+			started = true;
+			await fs.rm(daemonStartFailurePath(), { force: true });
+			await daemon.finished;
 		} finally {
 			cancelCleanup();
 		}
 	} catch (error) {
+		// Record a failed start (still under the lock) so clients back off instead of respawning per dial.
+		const failure = started ? undefined : await recordStartFailure(error).catch(() => undefined);
 		if (daemon) await daemon.shutdown();
 		else {
 			store?.close();
 			lock.release();
 		}
-		throw error;
+		if (!failure) throw error;
+		// The first failure of a kind reaches the fatal log; repeats only count up in the record.
+		if (failure.attempts > 1) {
+			process.exitCode = 1;
+			return;
+		}
+		throw new DaemonStartError(failure, error);
 	}
 }

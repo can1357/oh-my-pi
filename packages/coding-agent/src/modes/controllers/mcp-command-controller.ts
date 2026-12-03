@@ -747,14 +747,17 @@ export class MCPCommandController {
 			.filter(name => !configServerNames.has(name))
 			.map(name => `  ${fg("accent", name)}${fg("warning", " ◌ disabled")}`);
 		section("Disabled", " (discovered servers):", disabledRows);
-		// Servers a built-in transform left unconnected, with the way back
-		const replacedRows = builtinDrops
-			? [...builtinDrops].map(([name, drop]) => {
-					const detail = `${drop.reason} (${shortenPath(drop.source.path)})`;
-					return `  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${fg("dim", detail)}`;
-				})
-			: [];
+		// Servers discovery left unconnected, with the way back
+		const replacedRows: string[] = [];
+		const platformRows: string[] = [];
+		for (const [name, drop] of builtinDrops ?? []) {
+			const detail = fg("dim", `${drop.reason} (${shortenPath(drop.source.path)})`);
+			if (drop.kind === "platform")
+				platformRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ skipped:")} ${detail}`);
+			else replacedRows.push(`  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${detail}`);
+		}
 		section("Replaced by built-ins", " (/mcp enable <name> connects one anyway):", replacedRows);
+		section("Other platforms", " (/mcp enable <name> connects one anyway):", platformRows);
 		this.#showReport("Configured MCP Servers", lines.join("\n"));
 	}
 
@@ -889,7 +892,8 @@ export class MCPCommandController {
 		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
 		const found = await this.#findServer(name);
 		let scopeSuffix = "";
-		if (found) {
+		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
+		if (found && !(enabled && dropped?.kind === "platform")) {
 			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) return showAlready();
 			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
 			scopeSuffix = ` (${found.scope} config)`;

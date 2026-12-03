@@ -1,5 +1,6 @@
 /** Runtime resolution shared by the backends' `runtime.ts`: the memo, and the search for a usable interpreter. */
 import { Settings } from "../config/settings";
+import { evalEnvPassthrough } from "../eval/settings";
 import {
 	enumeratePythonRuntimes,
 	filterEnv,
@@ -43,7 +44,8 @@ export async function findWorkerRuntime(
 	probe: (candidate: PythonRuntime) => Promise<WorkerRuntime | undefined>,
 	unavailable: (tried: string) => DisasmUnavailableError,
 ): Promise<WorkerRuntime> {
-	const baseEnv = filterEnv((await Settings.init()).getShellConfig().env);
+	const settings = await Settings.init();
+	const baseEnv = filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 	const candidates = python
 		? [resolveExplicitPythonRuntime(python, cwd, baseEnv)]
 		: enumeratePythonRuntimes(cwd, baseEnv);

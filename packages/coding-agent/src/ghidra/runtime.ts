@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { $ } from "bun";
 import { Settings } from "../config/settings";
+import { evalEnvPassthrough } from "../eval/settings";
 import { DisasmUnavailableError, type WorkerRuntime } from "../disasm/backend";
 import { memoizeWorkerRuntime } from "../disasm/python-runtime";
 import { filterEnv, resolveExplicitPythonRuntime } from "../eval/py/runtime";
@@ -68,7 +69,8 @@ async function resolveRuntime(
 	cwd: string,
 ): Promise<WorkerRuntime> {
 	try {
-		const baseEnv = filterEnv((await Settings.init()).getShellConfig().env);
+		const settings = await Settings.init();
+		const baseEnv = filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 		const installed = await resolveInstallation(
 			configured ? path.resolve(cwd, configured) : undefined,
 			python === undefined,

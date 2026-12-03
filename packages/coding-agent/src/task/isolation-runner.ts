@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -40,7 +40,12 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { withRepoLock } from "../utils/repo-lock";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
-import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import {
+	needsNativeTeardown,
+	RETAINED_IN_PLACE_FILE,
+	RETAINED_ISOLATION_INFIX,
+	writeRetainedBackend,
+} from "./isolation-ownership";
 import type { NestedRepoPatch, SingleResult } from "./task-details";
 import {
 	applyNestedPatches,
@@ -391,10 +396,10 @@ export async function retainIsolationWorkspace(
 /**
  * Move a task-isolation base dir out of its deterministic slot into a unique
  * sibling and return the sibling, or `undefined` when the move keeps failing
- * (the workspace then stays where it is).
+ * (the workspace then stays where it is, marked with {@link RETAINED_IN_PLACE_FILE}).
  */
 export async function vacateIsolationSlot(baseDir: string): Promise<string | undefined> {
-	const retainedBase = `${baseDir}.retained-${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
+	const retainedBase = `${baseDir}${RETAINED_ISOLATION_INFIX}${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
 	// A valid move can still fail transiently (Windows AV/indexer locks);
 	// retry briefly before conceding the deterministic slot.
 	for (let attempt = 0; attempt < 3; attempt++) {
@@ -404,6 +409,11 @@ export async function vacateIsolationSlot(baseDir: string): Promise<string | und
 		} catch {
 			if (attempt < 2) await Bun.sleep(25);
 		}
+	}
+	try {
+		await Bun.write(path.join(baseDir, RETAINED_IN_PLACE_FILE), `${new Date().toISOString()}\n`);
+	} catch (error) {
+		logger.warn("Could not mark a retained task isolation kept in place", { baseDir, error: String(error) });
 	}
 	return undefined;
 }
