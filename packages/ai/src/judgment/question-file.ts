@@ -54,7 +54,8 @@ export type QuestionsFor<F extends QuestionFile> = { [K in keyof F]: QuestionFor
  */
 export function judgeQuestions<F extends QuestionFile>(file: F): QuestionsFor<F>;
 export function judgeQuestions(file: QuestionFile): Questions {
-	const questions: Questions = {};
+	// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+	const questions: Questions = Object.create(null);
 	for (const id in file) questions[id] = toQuestion(id, file[id]);
 	return questions;
 }

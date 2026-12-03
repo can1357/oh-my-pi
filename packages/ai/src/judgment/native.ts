@@ -450,7 +450,8 @@ export class NativeJudge implements Judge {
 	): Promise<JudgmentResult<Q>> {
 		const chunks: Questions[] = [];
 		for (let start = 0; start < ids.length; start += cap) {
-			const questions: Questions = {};
+			// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+			const questions: Questions = Object.create(null);
 			for (const id of ids.slice(start, start + cap)) questions[id] = request.questions[id];
 			chunks.push(questions);
 		}
@@ -475,7 +476,8 @@ export class NativeJudge implements Judge {
 		};
 		// Settle every worker, not just the first failure, so no sibling's billed result goes uncounted.
 		await Promise.allSettled(Array.from({ length: Math.min(CHUNK_PARALLEL, chunks.length) }, drain));
-		const answers: Record<string, Answer> = {};
+		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+		const answers: Record<string, Answer> = Object.create(null);
 		let settled = 0;
 		let input = 0;
 		let output = 0;
@@ -519,7 +521,8 @@ export class NativeJudge implements Judge {
 				kind: "envelope",
 			});
 		}
-		const answers: Record<string, Answer> = {};
+		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+		const answers: Record<string, Answer> = Object.create(null);
 		for (const id in request.questions) {
 			const type = request.questions[id].type;
 			if (decoded.refused.includes(id)) {

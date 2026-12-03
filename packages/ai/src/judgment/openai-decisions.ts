@@ -131,7 +131,8 @@ export const openaiDecisionsWire: JudgmentWire = {
 	},
 	decode(payload) {
 		if (!isRecord(payload) || !Array.isArray(payload.answers)) return undefined;
-		const answers: Record<string, Answer> = {};
+		// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+		const answers: Record<string, Answer> = Object.create(null);
 		const refused: string[] = [];
 		for (const entry of payload.answers) {
 			if (!isRecord(entry) || typeof entry.name !== "string") continue;

@@ -113,7 +113,8 @@ type WireQuestion = Exclude<Question, BoxQuestion> | Omit<BoxQuestion, "image">;
 
 /** `questions` as System One takes them: a box question's `image` only names the image its edges measure locally. */
 function wireQuestions(questions: Questions): Record<string, WireQuestion> {
-	const wire: Record<string, WireQuestion> = {};
+	// Null prototype: a question id such as __proto__ must become an own property, not set the prototype.
+	const wire: Record<string, WireQuestion> = Object.create(null);
 	for (const id in questions) {
 		const question = questions[id];
 		wire[id] = question.type === "box" ? { type: "box", instructions: question.instructions } : question;
