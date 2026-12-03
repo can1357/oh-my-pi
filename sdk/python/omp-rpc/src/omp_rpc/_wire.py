@@ -705,6 +705,8 @@ class BashResult:
     output_bytes: int
     exit_code: int | None = None
     timed_out: bool | None = None
+    output_incomplete: bool | None = None
+    """The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."""
     artifact_id: str | None = None
     artifact_elided_bytes: int | None = None
     elided_bytes: int | None = None
@@ -1542,6 +1544,8 @@ class BtwRecordEvent:
     """Full side-question record on every lifecycle change (started, complete, cancelled, error); the last one per id wins."""
     type: Literal["btw_record"] = "btw_record"
     record: BtwHistoryRecord
+    inject: str | None = None
+    """Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2210,6 +2214,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         output_bytes=required(payload, "outputBytes", decode_int, path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
+        output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
         artifact_id=optional(payload, "artifactId", decode_str, path),
         artifact_elided_bytes=optional(payload, "artifactElidedBytes", decode_int, path),
         elided_bytes=optional(payload, "elidedBytes", decode_int, path),
@@ -3127,6 +3132,7 @@ def parse_btw_record_event(value: object, path: str = "BtwRecordEvent") -> BtwRe
     required(payload, "type", cast('Decoder[Literal["btw_record"]]', literal(frozenset({"btw_record"}))), path)
     return BtwRecordEvent(
         record=required(payload, "record", parse_btw_history_record, path),
+        inject=optional(payload, "inject", decode_str, path),
     )
 
 
@@ -4038,12 +4044,14 @@ class WireClient:
         params["accepted"] = accepted
         self._command("predict_word_feedback", params)
 
-    def btw(self, question: str, *, record_id: str | None = None) -> BtwHistoryRecord:
+    def btw(self, question: str, *, record_id: str | None = None, inject: bool | None = None) -> BtwHistoryRecord:
         """Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running."""
         params: dict[str, object] = {}
         params["question"] = question
         if record_id is not None:
             params["recordId"] = record_id
+        if inject is not None:
+            params["inject"] = inject
         return required(expect_object(self._command("btw", params), "btw"), "record", parse_btw_history_record, "btw")
 
     def btw_cancel(self, record_id: str | None = None) -> bool:

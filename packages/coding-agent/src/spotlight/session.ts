@@ -92,7 +92,7 @@ export function noCredentialNotice(ranker: SpotlightRanker): string {
 		ranker === "auto"
 			? "the judge role ranks tool output in its place"
 			: "tool output is cut by the unranked fallback rules";
-	return `No Stencil credential: Spotlight ranking is off, and ${instead}. To restore it, run /login and choose Stencil, or set STENCIL_API_KEY.`;
+	return `No Stencil credential: Spotlight ranking is off, and ${instead}. To restore it, run /login and choose Stencil, sign in to Stencil in Tern, or set STENCIL_API_KEY.`;
 }
 
 /**

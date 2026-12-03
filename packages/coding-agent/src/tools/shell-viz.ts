@@ -1,6 +1,13 @@
 import { RunTrace, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import type { ShellTrace, ShellVizPreferences, ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import type {
+	ShellTrace,
+	ShellTraceHistoryEvent,
+	ShellTraceNode,
+	ShellTraceUnit,
+	ShellVizPreferences,
+	ShellVizPresentation,
+} from "@oh-my-pi/pi-wire";
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
@@ -33,6 +40,90 @@ export function shellVisualization(snapshot: ShellTrace): ShellVisualizationSour
 		held[kVisualization] = visualization;
 	}
 	return visualization ?? undefined;
+}
+
+/** Serialized bytes of replay history a persisted trace keeps, newest first; older records are evicted as the engine evicts them. */
+const PERSISTED_HISTORY_BYTES = 256 * 1024;
+/** A trace whose script and units alone serialize past this is not persisted; a restored card then shows the plain command. */
+const PERSISTED_TRACE_BYTES = 1024 * 1024;
+
+/**
+ * The snapshot a final bash result carries (session file, result event): the run's structure, states and timing,
+ * without the values it expanded (argv, assignments, redirect targets, loop variables), which a command that
+ * never printed them
+ * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
+ * run stays bound, so the current session keeps presenting the run itself. Live progress frames are not routed
+ * through here: they carry the full trace so live views can draw values while the run is going. Undefined when
+ * the structure alone is too large to persist, or when the run executed script text read at run time.
+ */
+export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
+	// A unit with a `runner` holds script text read at run time (`eval "$x"`, `. file`): its source and syntax
+	// archive carry expanded values that cannot be told apart from structure, so such a trace is not persisted.
+	if (trace.units.some(unit => unit.runner !== undefined)) return undefined;
+	let bytes = Buffer.byteLength(trace.script);
+	const units: ShellTraceUnit[] = [];
+	for (const unit of trace.units) {
+		const kept = unit.nodes.some(nodeHasValues) ? { ...unit, nodes: unit.nodes.map(nodeWithoutValues) } : unit;
+		bytes += Buffer.byteLength(JSON.stringify(kept));
+		if (bytes > PERSISTED_TRACE_BYTES) return undefined;
+		units.push(kept);
+	}
+	let history: ShellTraceHistoryEvent[] | undefined;
+	let evicted = false;
+	if (trace.history) {
+		history = [];
+		let budget = PERSISTED_HISTORY_BYTES;
+		for (let index = trace.history.length - 1; index >= 0; index--) {
+			const entry = historyEventWithoutValues(trace.history[index]!);
+			if (!entry) continue;
+			budget -= Buffer.byteLength(JSON.stringify(entry));
+			if (budget < 0) {
+				evicted = true;
+				break;
+			}
+			history.push(entry);
+		}
+		history.reverse();
+	}
+	// The spread keeps the live-run binding (`kVisualization`); serialization never sees it.
+	return {
+		...trace,
+		units,
+		...(history ? { history } : {}),
+		...(evicted ? { historyTruncated: true } : {}),
+	};
+}
+
+function nodeHasValues(node: ShellTraceNode): boolean {
+	return node.argv !== undefined || node.argc !== undefined || node.env !== undefined || node.redirs !== undefined;
+}
+
+/** Redirect targets are expanded (paths, here-strings), so they go with argv and assignments. */
+function nodeWithoutValues(node: ShellTraceNode): ShellTraceNode {
+	if (!nodeHasValues(node)) return node;
+	const kept = { ...node };
+	delete kept.argv;
+	delete kept.argc;
+	delete kept.env;
+	delete kept.redirs;
+	return kept;
+}
+
+/** A replay record without the values the run bound; undefined for a record that is only a value (an assignment). */
+function historyEventWithoutValues(event: ShellTraceHistoryEvent): ShellTraceHistoryEvent | undefined {
+	switch (event.kind) {
+		case "Assign":
+			return undefined;
+		case "CmdExpanded":
+			return { ...event, argv: [], assigns: [], ...(event.redirs ? { redirs: [] } : {}) };
+		case "FuncEnter":
+			return { ...event, argv: [] };
+		// An unnamed iteration still counts its loop, without binding a value.
+		case "IterStart":
+			return { ...event, name: "", value: "" };
+		default:
+			return event;
+	}
 }
 
 /** Python-like Pseudo, all layers enabled, one pane, live, paused, normal speed. */
