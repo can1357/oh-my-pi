@@ -2105,7 +2105,7 @@ describe("AgentSession retry fallback", () => {
 			model: fast,
 			respond: { [fast]: [RATE_LIMITED] },
 			settings: { enabledModels: [fast] },
-			session: { retryFallbackScopedToEnabledModels: true },
+			session: { modelFallbackScopedToEnabledModels: true },
 		});
 
 		await turn(session, "Retry on Fast instead of degrading to the excluded base model");
@@ -2922,6 +2922,21 @@ describe("AgentSession retry fallback", () => {
 			expect(sel(retry.session.model!)).toBe(disableModelFallback ? SONNET : MINI);
 		},
 	);
+
+	it.each([
+		{ scope: [MINI], promoted: false },
+		{ scope: [MINI, GPT4O], promoted: true },
+	])("promotes a scoped subagent's context only inside enabledModels $scope", async ({ scope, promoted }) => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested } = h.fallback({
+			model: windowed(MINI),
+			settings: { ...COMPACTING, enabledModels: scope },
+			session: { modelFallbackScopedToEnabledModels: true },
+		});
+		session.agent.appendMessage({ role: "user", content: [{ type: "text", text: BIG_TEXT }], timestamp: Date.now() });
+		await turn(session);
+		expect(requested.includes(GPT4O)).toBe(promoted);
+	});
 
 	const bigToolCall: ToolCall = {
 		type: "toolCall",

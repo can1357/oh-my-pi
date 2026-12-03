@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, expect, test, vi } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ModelRegistry } from "../src/config/model-registry";
-import { normalizeModelPatternList, resolveModelOverrideWithAuthFallback } from "../src/config/model-resolver";
+import {
+	enabledModelScope,
+	normalizeModelPatternList,
+	parseModelPattern,
+	resolveModelOverrideWithAuthFallback,
+} from "../src/config/model-resolver";
 import { cfgEnabledModels } from "../src/config/model-settings";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
@@ -163,6 +169,19 @@ test("reports a direct catalog refresh as pending discovery until it settles", a
 });
 
 test.each([
+	["a pinned entry admits only its upstream", "openrouter/z-ai/glm-4.7@cerebras", [true, false]],
+	["an unpinned entry admits every upstream", "openrouter/z-ai/glm-4.7", [true, true]],
+] as const)("checks routes against the enabledModels scope: %s", (_label, entry, expected) => {
+	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+	if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");
+	const inScope = enabledModelScope(Settings.isolated({ enabledModels: [entry] }), [row]);
+	const routes = ["cerebras", "sambanova"].map(
+		upstream => parseModelPattern(`openrouter/z-ai/glm-4.7@${upstream}`, [row]).model!,
+	);
+	expect(routes.map(route => inScope?.(route))).toEqual([...expected]);
+});
+
+test.each([
 	["inside", ["scope-test/allowed", "scope-test/forbidden"], "forbidden"],
 	["outside", ["scope-test/allowed"], undefined],
 ] as const)("arms a subagent prewalk target only when it is %s enabledModels", async (_label, scope, expected) => {
@@ -278,7 +297,7 @@ test.each([
 		settings,
 		modelRegistry: registry,
 		configWarnings: [],
-		retryFallbackScopedToEnabledModels: () => scoped,
+		modelFallbackScopedToEnabledModels: () => scoped,
 	} as unknown as TurnRecoveryHost);
 	// The child registers both chain models only after the chain was installed.
 	registerModels("late-provider", ["ready", "outside"]);

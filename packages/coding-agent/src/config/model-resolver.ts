@@ -2077,29 +2077,18 @@ export async function resolveModelOverrideWithAuthFallback(
 }> {
 	const disabledProviders = disabledProviderIds(settings);
 	const enabledPatterns = settings ? cfgEnabledModels.get(settings) : [];
-	if (enabledPatterns.length > 0) {
-		const unscopedRegistry = modelRegistry;
-		const available = unscopedRegistry.getAvailable();
-		const scopedModels = filterAvailableModelsByEnabledPatterns(
-			disabledProviders.size > 0 ? available.filter(model => !disabledProviders.has(model.provider)) : available,
+	let lookupRegistry: ModelLookupRegistry = modelRegistry;
+	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined || enabledPatterns.length > 0) {
+		const enabledModels = filterAvailableModelsByEnabledPatterns(
+			modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider)),
 			enabledPatterns,
 			settings,
 		);
-		modelRegistry = {
-			getAvailable: () => scopedModels,
-			getApiKey: (model, credentialSessionId) => unscopedRegistry.getApiKey(model, credentialSessionId),
-		};
-	}
-	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
-		lookupRegistry = { getAvailable: () => enabledModels };
+		const lookupModels =
+			options?.allowedProvider === undefined
+				? enabledModels
+				: enabledModels.filter(model => model.provider === options.allowedProvider);
+		lookupRegistry = { getAvailable: () => lookupModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
@@ -2382,6 +2371,26 @@ export function filterAvailableModelsByEnabledPatterns(
 	}
 
 	return markAllowList(includeSyntheticAllowedModels(available, allowedModels));
+}
+
+/**
+ * Membership test for the active `enabledModels` scope resolved over `models`, or `undefined` when
+ * no scope is configured. A scope entry pinned to one upstream admits only that route; an unpinned
+ * entry admits the model on any route.
+ */
+export function enabledModelScope(
+	settings: Settings,
+	models: Model<Api>[],
+): ((model: Model<Api>) => boolean) | undefined {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) return undefined;
+	const scoped = filterAvailableModelsByEnabledPatterns(models, patterns, settings);
+	return model =>
+		scoped.some(entry => {
+			if (!modelsAreEqual(entry, model)) return false;
+			const pin = getUpstreamPin(entry);
+			return pin === undefined || pin === getUpstreamPin(model);
+		});
 }
 function findExactCliModel(
 	selector: string,

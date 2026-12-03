@@ -40,7 +40,6 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -76,6 +75,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	enabledModelScope,
 	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -2361,10 +2361,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const restoreSessionModelSelector = (selector: string) => {
 		const restored = resolveSessionModelSelector(modelRegistry, selector);
 		if (!restored || !isSubagentSession) return restored;
-		const patterns = cfgEnabledModels.get(settings);
-		if (patterns.length === 0) return restored;
-		const scopedModels = filterAvailableModelsByEnabledPatterns(modelRegistry.getAvailable(), patterns, settings);
-		return scopedModels.some(scoped => modelsAreEqual(scoped, restored.model)) ? restored : undefined;
+		const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+		return !inScope || inScope(restored.model) ? restored : undefined;
 	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
@@ -3525,15 +3523,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-			const enabledPatterns = isSubagentSession ? cfgEnabledModels.get(settings) : [];
-			const scopedRuntimeModels =
-				enabledPatterns.length > 0
-					? filterAvailableModelsByEnabledPatterns(
-							modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
-							enabledPatterns,
-							settings,
-						)
-					: undefined;
+			const inRuntimeScope = isSubagentSession
+				? enabledModelScope(
+						settings,
+						modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+					)
+				: undefined;
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
 				pattern.split(",").some(selector => {
 					const trimmedSelector = selector.trim();
@@ -3556,11 +3551,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					return (
 						resolved.model !== undefined &&
 						!disabledProviders.has(resolved.model.provider) &&
-						(scopedRuntimeModels === undefined ||
-							scopedRuntimeModels.some(
-								candidate =>
-									candidate.provider === resolved.model?.provider && candidate.id === resolved.model?.id,
-							))
+						(inRuntimeScope === undefined || inRuntimeScope(resolved.model))
 					);
 				}),
 			);
@@ -3569,6 +3560,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.refresh("online-if-uncached"),
 				);
 			}
+			const enabledPatterns = isSubagentSession ? cfgEnabledModels.get(settings) : [];
 			const allEnabledModels = filterAvailableModelsByEnabledPatterns(
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
@@ -5712,7 +5704,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
-			retryFallbackScopedToEnabledModels: isSubagentSession,
+			modelFallbackScopedToEnabledModels: isSubagentSession,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
