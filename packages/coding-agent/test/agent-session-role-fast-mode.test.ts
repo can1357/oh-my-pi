@@ -192,6 +192,7 @@ describe("role model fast mode", () => {
 	async function startSession(
 		extra: Partial<CreateAgentSessionOptions>,
 		check: (started: AgentSession) => void | Promise<void>,
+		expectedModel: Model = sonnet(),
 	): Promise<void> {
 		const dir = TempDir.createSync("@pi-startup-fast-");
 		try {
@@ -208,7 +209,7 @@ describe("role model fast mode", () => {
 				...extra,
 			});
 			try {
-				expect(started.model?.id).toBe(sonnet().id);
+				expect(started.model?.id).toBe(expectedModel.id);
 				await check(started);
 			} finally {
 				await started.dispose();
@@ -237,8 +238,37 @@ describe("role model fast mode", () => {
 		});
 	});
 
-	it("lets an explicit tier option win over a main session's role preference", async () => {
+	it("lets an explicit OpenAI tier option win over a main session's role preference on an OpenAI model, across /new", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-5.5" },
+			modelRoleFast: { default: false },
+		});
+		await startSession(
+			{ settings, seedRoleFast: true, openAIServiceTier: "priority" },
+			async started => {
+				expect(started.serviceTierByFamily.openai).toBe("priority");
+				await started.newSession();
+				expect(started.serviceTierByFamily.openai).toBe("priority");
+			},
+			gpt(),
+		);
+	});
+
+	// `--service-tier` sets only the OpenAI entry, so it does not pin an Anthropic model's tier.
+	it("seeds an Anthropic main session from its role's preference despite an OpenAI tier option", async () => {
 		await startSession({ seedRoleFast: true, openAIServiceTier: null }, started => {
+			expect(started.serviceTierByFamily.anthropic).toBe("priority");
+		});
+	});
+
+	it("re-seeds an Anthropic main session's /new transcript despite an OpenAI tier option", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { default: false },
+		});
+		await startSession({ settings, seedRoleFast: true, openAIServiceTier: null }, async started => {
+			started.setFastMode(true);
+			await started.newSession();
 			expect(started.serviceTierByFamily.anthropic).toBeUndefined();
 		});
 	});
@@ -307,6 +337,23 @@ describe("role model fast mode", () => {
 			current.setFamilyFastTier(sonnet(), "priority");
 			expect(rearm).toHaveBeenCalledWith("anthropic", "priority", sonnet().id);
 			expect(current.serviceTierByFamily.anthropic).toBe("priority");
+		} finally {
+			rearm.mockRestore();
+		}
+	});
+
+	it("re-arms a kept fast tier when switching to a fast role, as /fast does", async () => {
+		const current = createSession({
+			modelRoles: { default: "openai/gpt-5.5", smol: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { smol: true },
+		});
+		// The family already runs `priority` (an earlier `/fast`), which a credential refusal may have parked.
+		current.setServiceTierFamily("anthropic", "priority");
+		const rearm = vi.spyOn(modelRegistry.authStorage.limits, "rearmServiceTier");
+		try {
+			await current.applyRoleModel({ role: "smol", model: sonnet(), explicitThinkingLevel: false });
+			expect(current.serviceTierByFamily.anthropic).toBe("priority");
+			expect(rearm).toHaveBeenCalledWith("anthropic", "priority", sonnet().id);
 		} finally {
 			rearm.mockRestore();
 		}

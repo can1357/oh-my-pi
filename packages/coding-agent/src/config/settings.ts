@@ -2600,10 +2600,16 @@ export class Settings {
 	 * {@link replaceModelRoles} for fast-mode preferences: the preset's map wins whole. In project
 	 * storage a role the preset omits but the global layer still sets is written as
 	 * {@link MODEL_ROLE_FAST_UNSET}, so it reads unset instead of inheriting the global preference.
+	 * Roles the persisted layers set count even while a runtime tombstone (a `--preset` launch) hides
+	 * them, so the replacement still reaches what later launches read.
 	 */
 	replaceModelRolesFast(fast: ReadOnlyDict<boolean>): void {
 		const project = cfgModelRoleStorage.get(this) === "project";
 		const roles = new Set([...Object.keys(this.getModelRolesFast()), ...Object.keys(fast)]);
+		for (const layer of [this.#global, this.#project]) {
+			const persisted = getByPath(layer, ["modelRoleFast"]);
+			if (isRecord(persisted)) for (const role of Object.keys(persisted)) roles.add(role);
+		}
 		for (const role of roles) {
 			const value = Object.hasOwn(fast, role) ? fast[role] : undefined;
 			if (project) {

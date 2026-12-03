@@ -1190,6 +1190,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #models: ModelControls;
 	/** Whether `/new` re-applies the session role's `modelRoleFast` preference ({@link AgentSessionConfig.seedRoleFast}). */
 	readonly #seedRoleFast: boolean;
+	/** Families an explicit tier option pins ({@link AgentSessionConfig.explicitServiceTierFamilies}). */
+	readonly #explicitServiceTierFamilies: readonly ServiceTierFamily[];
 	readonly #tools: SessionTools;
 	readonly #prewalk: PrewalkCoordinator;
 
@@ -2728,6 +2730,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
 		this.#seedRoleFast = config.seedRoleFast === true;
+		this.#explicitServiceTierFamilies = config.explicitServiceTierFamilies ?? [];
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -13623,8 +13626,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			// A fresh main-session transcript starts on its role's fast preference, as launch does.
-			if (!this.#seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole)) {
+			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
+			// explicit tier option pins the active model's family.
+			const family = this.model ? serviceTierFamily(this.model) : undefined;
+			const seedRoleFast =
+				this.#seedRoleFast && family !== undefined && !this.#explicitServiceTierFamilies.includes(family);
+			if (!seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole)) {
 				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 			}
 

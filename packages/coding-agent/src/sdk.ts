@@ -30,6 +30,7 @@ import type {
 	TextContent,
 } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce, withRequestServiceTier } from "@oh-my-pi/pi-ai/auth-retry";
+import { SERVICE_TIER_FAMILIES, type ServiceTierFamily, serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -5134,6 +5135,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
 		const explicitServiceTier = options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
+		// The families an explicit tier option pins: `--service-tier` (`openAIServiceTier`) sets only the
+		// OpenAI entry, while a resolver supplies the whole map.
+		const explicitServiceTierFamilies: readonly ServiceTierFamily[] =
+			resolvedServiceTierByFamily !== undefined
+				? SERVICE_TIER_FAMILIES
+				: options.openAIServiceTier !== undefined
+					? ["openai"]
+					: [];
+		const modelTierFamily = model ? serviceTierFamily(model) : undefined;
 		let persistInitialServiceTier = explicitServiceTier;
 		let initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
@@ -5145,9 +5155,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const aliasRole = options.modelRole ?? deferredModelRole;
 		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
 		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
-		// the tier.* settings) gives it, and explicit tier options win.
+		// the tier.* settings) gives it, and an explicit tier option for the model's family wins.
 		const startupRoleFast =
-			model && options.seedRoleFast && !hasExistingSession && !persistInitialServiceTier
+			model &&
+			modelTierFamily &&
+			options.seedRoleFast &&
+			!hasExistingSession &&
+			!explicitServiceTierFamilies.includes(modelTierFamily)
 				? settings.getRoleSwitchFast(aliasRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
@@ -5688,8 +5702,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
-			// Explicit tier options stay explicit for each `/new` transcript too.
-			seedRoleFast: options.seedRoleFast === true && !explicitServiceTier,
+			// Explicit tier options stay explicit for each `/new` transcript too, in the families they pin.
+			seedRoleFast: options.seedRoleFast === true,
+			explicitServiceTierFamilies,
 			sessionManager,
 			settings,
 			additionalExtensionPaths: options.additionalExtensionPaths,

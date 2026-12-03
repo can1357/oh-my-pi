@@ -191,6 +191,41 @@ describe("model presets", () => {
 		expect(reloaded.getModelRolesFast()).toEqual({});
 	});
 
+	it.each(["global", "project"] as const)(
+		"in %s storage, switching presets after a `--preset` launch replaces a fast preference the launch masked",
+		async storage => {
+			const dir = TempDir.createSync("@pi-model-presets-launch-fast-");
+			tempDirs.push(dir);
+			const projectDir = path.join(dir.path(), "project");
+			fs.mkdirSync(path.join(projectDir, ".omp"), { recursive: true });
+			fs.writeFileSync(
+				path.join(dir.path(), "config.yml"),
+				[
+					"modelRoleFast:",
+					"  default: true",
+					"modelPresets:",
+					"  launch:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"  p:",
+					`    modelRoles: { default: ${SONNET} }`,
+					"",
+				].join("\n"),
+			);
+			const load = () =>
+				Settings.loadIsolated({ cwd: projectDir, agentDir: dir.path(), overrides: { modelRoleStorage: storage } });
+			const settings = await load();
+			// `--preset launch`: the preset omits `default`, so a runtime tombstone hides its global preference.
+			expect(applyModelPresetOverrides(settings, "launch").kind).toBe("applied");
+			expect(settings.getModelRoleFast("default")).toBeUndefined();
+
+			const { result } = await applyPreset(settings);
+			expect(result.kind).toBe("switched");
+			await settings.flush();
+			// A later launch without `--preset` reads the switched preset's map, not the global preference.
+			expect((await load()).getModelRoleFast("default")).toBeUndefined();
+		},
+	);
+
 	it("in project storage, replaces project-scoped roles instead of leaving stale ones", async () => {
 		const settings = await projectSettings({
 			project: `modelRoles:\n  default: ${SONNET}\n  slow: ${SONNET_46}\n`,

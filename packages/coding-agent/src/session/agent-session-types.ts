@@ -17,6 +17,7 @@ import type {
 	Model,
 	OAuthAccountSummary,
 	ServiceTierByFamily,
+	ServiceTierFamily,
 	SimpleStreamOptions,
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
@@ -264,9 +265,11 @@ export interface AgentSessionConfig {
 	serviceTierByFamily?: ServiceTierByFamily;
 	/**
 	 * Main-session tier policy: `/new` starts the fresh transcript on the session role's
-	 * `modelRoleFast` preference, as launch does. Off for internal sessions and explicit tier options.
+	 * `modelRoleFast` preference, as launch does. Off for internal sessions.
 	 */
 	seedRoleFast?: boolean;
+	/** Families whose tier an explicit option pins (`--service-tier`: OpenAI); `/new` leaves their tier alone. */
+	explicitServiceTierFamilies?: readonly ServiceTierFamily[];
 	/** Prompt templates for expansion. */
 	promptTemplates?: PromptTemplate[];
 	/** File-based slash commands for expansion. */

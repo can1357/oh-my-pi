@@ -1067,8 +1067,19 @@ export class ModelControls {
 		if (!model) return false;
 		const fast = this.#host.settings.getRoleSwitchFast(role);
 		if (fast === undefined) return false;
-		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) === this.#serviceTierByFamily) return false;
-		return this.setFastMode(fast);
+		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) !== this.#serviceTierByFamily) {
+			return this.setFastMode(fast);
+		}
+		// The family already runs a fast tier the model takes: turn it back on as `/fast` does, so a
+		// cached credential refusal, a withheld mark or Anthropic's fast-mode fallback does not keep the
+		// fast role at standard speed. Nothing new is recorded.
+		const family = serviceTierFamily(model);
+		const tier = family ? this.#serviceTierByFamily[family] : undefined;
+		if (fast && (tier === "priority" || tier === "ultrafast")) {
+			if (family === "anthropic") clearAnthropicFastModeFallback(this.#host.providerSessionState);
+			this.setFamilyFastTier(model, tier);
+		}
+		return false;
 	}
 
 	/**
