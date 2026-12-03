@@ -371,8 +371,9 @@ export class TranscriptPresenter {
 	 * Under the automatic rule (`display.autoCollapseToolActivity`), fold the settled turns above
 	 * the `display.autoCollapseKeepTurns` most recent prompts into one `Earlier work` row: their
 	 * prompts, span rows and replies stow behind it, and an earlier row the run reaches gives way
-	 * to one standing for all of it. A turn still running work or ended by an error stays drawn
-	 * and splits the run; an `Earlier work` row the user opened leaves the history as it is.
+	 * to one standing for all of it. A span row the user opened folds again with its turn. A turn
+	 * still running work or ended by an error stays drawn and splits the run; an `Earlier work`
+	 * row the user opened leaves the history as it is.
 	 * Returns the display units it folded (the loose blocks stowed plus each new row).
 	 */
 	#foldEarlierTurns(isPrompt: (block: TranscriptBlock) => boolean): number {
@@ -450,8 +451,18 @@ export class TranscriptPresenter {
 			turns++;
 			const time = turnTime(turn.blocks, groups);
 			if (time !== undefined) workedMs = (workedMs ?? 0) + time;
-			blocks.push(...turn.blocks);
-			loose += turn.blocks.length;
+			for (const block of turn.blocks) {
+				// A span row the user opened folds first: its members stow behind it instead of
+				// joining this row beside it, where opening this row would draw them under it folded.
+				const span = groups.get(block);
+				if (span !== undefined && !span.folded()) {
+					span.refold();
+					if (span.folded()) loose += span.members.length;
+				}
+				if (transcript.indexOf(block) < 0) continue;
+				blocks.push(block);
+				loose++;
+			}
 		}
 		if (blocks.length === 0) return 0;
 		const index = transcript.indexOf(blocks[0]!);

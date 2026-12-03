@@ -82,28 +82,33 @@ function earlierRows(ctx: InteractiveModeContext): string[] {
 	return renderTranscript(ctx).filter(row => row.includes("Earlier work"));
 }
 
-/** The `Earlier work` rows' toggle nodes, in transcript order. */
-function earlierNodes(ctx: InteractiveModeContext): UiNode[] {
+/** The fold rows' toggle nodes (span rows and `Earlier work` rows), in transcript order. */
+function foldNodes(ctx: InteractiveModeContext): UiNode[] {
 	const rows: UiNode[] = [];
 	for (const block of ctx.shell.transcript.blocks()) {
 		const stack = [block.node];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
 			const props = node.props();
-			if (
-				"role" in props &&
-				props.role === "omp.fold-group" &&
-				"term" in props &&
-				typeof props.term === "object" &&
-				props.term !== null &&
-				"title" in props.term &&
-				props.term.title === "Earlier work"
-			)
-				rows.push(node);
+			if ("role" in props && props.role === "omp.fold-group") rows.push(node);
 			stack.push(...node.children());
 		}
 	}
 	return rows;
+}
+
+/** The `Earlier work` rows' toggle nodes, in transcript order. */
+function earlierNodes(ctx: InteractiveModeContext): UiNode[] {
+	return foldNodes(ctx).filter(node => {
+		const props = node.props();
+		return (
+			"term" in props &&
+			typeof props.term === "object" &&
+			props.term !== null &&
+			"title" in props.term &&
+			props.term.title === "Earlier work"
+		);
+	});
 }
 
 function toggle(node: UiNode, collapsed: boolean): void {
@@ -232,17 +237,7 @@ describe("earlier work", () => {
 		ctx.presentMessage(prompt("prompt-two"));
 		toggle(earlierNodes(ctx)[0]!, false);
 		// The span row of turn one, now drawn under the open Earlier work row.
-		const foldNodes: UiNode[] = [];
-		for (const block of ctx.shell.transcript.blocks()) {
-			const stack = [block.node];
-			while (stack.length > 0) {
-				const node = stack.pop()!;
-				const props = node.props();
-				if ("role" in props && props.role === "omp.fold-group") foldNodes.push(node);
-				stack.push(...node.children());
-			}
-		}
-		const span = foldNodes.find(node => !earlierNodes(ctx).includes(node));
+		const span = foldNodes(ctx).find(node => !earlierNodes(ctx).includes(node));
 		expect(span).toBeDefined();
 		toggle(span!, false);
 		expect(drawn()).toBe(true);
@@ -257,6 +252,36 @@ describe("earlier work", () => {
 		expect(at("prompt-one")).toBeGreaterThan(at("Earlier work"));
 		expect(at("answer-one")).toBeGreaterThan(at("prompt-one"));
 		expect(at("prompt-two")).toBeGreaterThan(at("answer-one"));
+		expect(drawn()).toBe(false);
+	});
+
+	it("a span row the user opened before its turn aged folds with the turn", () => {
+		const ctx = autoCtx(2);
+		ctx.presentMessage(prompt("prompt-one"));
+		const card = bash(ctx, "one");
+		ctx.presentAssistant(reply("answer-one")).finalized.set(true);
+		const drawn = () => ctx.shell.transcript.indexOf(card.block) >= 0;
+		ctx.presentMessage(prompt("prompt-two"));
+		expect(earlierNodes(ctx)).toHaveLength(0);
+		const span = foldNodes(ctx)[0];
+		expect(span).toBeDefined();
+		toggle(span!, false);
+		expect(drawn()).toBe(true);
+
+		bash(ctx, "two");
+		ctx.presentMessage(prompt("prompt-three"));
+		expect(earlierRows(ctx)[0]).toContain("1 turn");
+		// Opened, closed and opened again, the turn shows its span row folded over the card.
+		for (const collapsed of [false, true, false]) toggle(earlierNodes(ctx)[0]!, collapsed);
+		expect(shows(ctx, "prompt-one")).toBe(true);
+		expect(drawn()).toBe(false);
+
+		// A later row absorbing this one keeps the card behind the span row too.
+		toggle(earlierNodes(ctx)[0]!, true);
+		ctx.presentMessage(prompt("prompt-four"));
+		expect(earlierRows(ctx)[0]).toContain("2 turns");
+		toggle(earlierNodes(ctx)[0]!, false);
+		expect(shows(ctx, "prompt-one")).toBe(true);
 		expect(drawn()).toBe(false);
 	});
 
