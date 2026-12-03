@@ -19,7 +19,7 @@ export async function requestPermissionWithSteering(
 	signal: AbortSignal | undefined,
 	context: AgentToolContext | undefined,
 	request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
-	beforeWait?: () => void,
+	beforeWait?: () => void | Promise<void>,
 ): Promise<Extract<ClientBridgePermissionOutcome, { outcome: "selected" }>> {
 	if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 	type PermissionRaceResult =
@@ -103,7 +103,10 @@ export async function requestPermissionWithSteering(
 	}
 
 	try {
-		beforeWait?.();
+		// The announcement may flush the journal; keep the parked steering window active throughout it.
+		if (beforeWait) await beforeWait();
+		if (superseded) throw new ToolAbortError("Permission request superseded by user steering");
+		if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 		const raced = await host.waitForUser(() => {
 			const permissionPromise = request(userSteering.signal).then(outcome => ({
 				kind: "permission" as const,

@@ -1637,6 +1637,84 @@ it.each([{ closesFirst: false }, { closesFirst: true }])(
 	},
 );
 
+it("steers a parallel ACP gate while its approval journal flush is blocked", async () => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondFlushing = Promise.withResolvers<void>();
+	const releaseFlush = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, signal, steer) {
+			requests.push(call.toolCallId);
+			if (call.toolCallId === "delete-one") firstOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (signal?.aborted || steer?.aborted) cancel();
+			else {
+				signal?.addEventListener("abort", cancel, { once: true });
+				steer?.addEventListener("abort", cancel, { once: true });
+			}
+			return answer.promise;
+		},
+	};
+	const tool = Object.assign(makeFakeTool("delete"), {
+		parameters: type({ path: "string" }),
+		effect: "read" as const,
+		concurrency: "shared" as const,
+	});
+	const loopSteering = new AbortController();
+	await createSession([tool], {
+		bridge,
+		loopSteeringSignal: loopSteering.signal,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "delete-one", name: "delete", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "delete-two", name: "delete", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["delete"]);
+	const manager = session!.sessionManager;
+	const originalFlush = manager.flush.bind(manager);
+	// Both calls append their requested records before flushing; park the second flush.
+	let flushes = 0;
+	const flush = spyOn(manager, "flush").mockImplementation(async () => {
+		if (++flushes === 2) {
+			secondFlushing.resolve();
+			await releaseFlush.promise;
+		}
+		return originalFlush();
+	});
+	const prompt = session!.prompt("delete both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondFlushing.promise, 3000, "second journal flush did not start");
+		await userSteer("stop deleting")();
+		loopSteering.abort();
+		releaseFlush.resolve();
+		await withTimeout(prompt, 3000, "steer did not finish both tools");
+		expect(requests).toEqual(["delete-one"]);
+		expect(cancelled).toContain("delete-one");
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop deleting")).toBeGreaterThanOrEqual(0);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.filter(entry => entry.customType === "tool_approval_resolved")).toHaveLength(2);
+	} finally {
+		releaseFlush.resolve();
+		await session!.abort();
+		flush.mockRestore();
+	}
+});
+
 it("cancels every concurrent read permission on a single user steer", async () => {
 	const opened = Promise.withResolvers<void>();
 	const frames: AnyMessage[] = [];

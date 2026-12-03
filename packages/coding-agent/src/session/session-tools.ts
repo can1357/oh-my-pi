@@ -1424,35 +1424,42 @@ export class SessionTools {
 					if (persisted === "allow_always") {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
-					const settleApproval = await this.#announceAcpApproval(
-						toolCallId,
-						target.name,
-						mode,
-						acpResolved.reason,
-						permissionIntent.title,
-						ctx,
-					);
+					let settleApproval: (approved: boolean, reason?: string) => Promise<void> = async () => {};
 					try {
-						const outcome = await requestPermissionWithSteering(this.#host, signal, ctx, userSteering =>
-							bridge.requestPermission!(
-								{
+						const outcome = await requestPermissionWithSteering(
+							this.#host,
+							signal,
+							ctx,
+							userSteering =>
+								bridge.requestPermission!(
+									{
+										toolCallId,
+										toolName: target.name,
+										title: permissionIntent.title,
+										...(target.name === "bash" ? { kind: "execute" } : {}),
+										status: "pending",
+										rawInput: args,
+										...(commandContent ? { content: commandContent } : {}),
+										locations: extractPermissionLocations(
+											args,
+											this.#host.sessionManager.getCwd(),
+											permissionIntent.paths,
+										),
+									},
+									PERMISSION_OPTIONS,
+									signal,
+									userSteering,
+								),
+							async () => {
+								settleApproval = await this.#announceAcpApproval(
 									toolCallId,
-									toolName: target.name,
-									title: permissionIntent.title,
-									...(target.name === "bash" ? { kind: "execute" } : {}),
-									status: "pending",
-									rawInput: args,
-									...(commandContent ? { content: commandContent } : {}),
-									locations: extractPermissionLocations(
-										args,
-										this.#host.sessionManager.getCwd(),
-										permissionIntent.paths,
-									),
-								},
-								PERMISSION_OPTIONS,
-								signal,
-								userSteering,
-							),
+									target.name,
+									mode,
+									acpResolved.reason,
+									permissionIntent.title,
+									ctx,
+								);
+							},
 						);
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 						if (!selectedOption) {
