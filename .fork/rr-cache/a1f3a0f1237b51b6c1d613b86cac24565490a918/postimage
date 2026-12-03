@@ -15,11 +15,10 @@
  * sent yet). The native task's durable proof and regression contract authorizes
  * completion; a successful worker exit alone never does. Live parent checks are
  * re-registered by the stop hooks before the interrupted parent turn continues.
- * The parent receives the verified result as the ordinary `async-result` of a job
- * with the subagent's original id, so a parent waiting on that job finds it again.
- * A parent whose own restored turn was cut off in the `task` call that spawned
- * such subagents does not replay that call ({@link ContinuingSubagents}): it would
- * spawn them a second time.
+ * The parent receives the verified result as the ordinary `async-result` of the
+ * original job, so a parent waiting on that job finds it again. A parent whose own
+ * restored turn was cut off in the `task` call that spawned such subagents does not
+ * replay that call ({@link ContinuingSubagents}): it would spawn them a second time.
  *
  * `/restart` relaunches with `--restore` after a teardown that cuts every running
  * turn off as a process exit does, so a restart and a crash go on the same way.
@@ -109,8 +108,8 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
 	}
 	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
-	await session.recheckNativeTaskHooks?.();
 	await fillParkedToolCalls(session);
+	await session.recheckNativeTaskHooks?.();
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
 	return { turn, subagents: revivals.map(revival => revival.id) };
 }
@@ -199,9 +198,8 @@ async function startRevival(
 	revivals: readonly Revival[],
 	options: RestoreOptions,
 ): Promise<void> {
+	if (manager.getJob(revival.id)) return;
 	const { id, ref, sessionFile, init } = revival;
-	// Keep existing jobs in `revivals` so their spawning calls are not replayed either.
-	if (manager.getJob(id)) return;
 	const agentName = persistedAgentName(ref.displayName, init);
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
