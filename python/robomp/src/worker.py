@@ -19,12 +19,14 @@ import os
 import shutil
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from omp_rpc import (
+    HostTool,
     HostToolCompletedEvent,
+    HostToolContext,
     MessageUpdateEvent,
     RpcClient,
     RpcError,
@@ -558,6 +560,21 @@ def _rejection_error(result: Any) -> str:
     return "; ".join(["rejected before execute()", *texts])
 
 
+def _recording_entry(tools: list[HostTool[Any, Any]], entered: set[str]) -> list[HostTool[Any, Any]]:
+    """Copies of `tools` that add each call's `tool_call_id` to `entered` when `execute()` starts."""
+
+    def wrap(tool: HostTool[Any, Any]) -> HostTool[Any, Any]:
+        execute = tool.execute
+
+        def run(params: Any, context: HostToolContext[Any]) -> Any:
+            entered.add(context.tool_call_id)
+            return execute(params, context)
+
+        return replace(tool, execute=run)
+
+    return [wrap(tool) for tool in tools]
+
+
 def _rejected_tool_commands(result: Any, host_tool_names: set[str]) -> list[str]:
     """Host tools a `bash` call ran as tool commands that omp rejected before `execute()`.
 
@@ -591,13 +608,15 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
-    custom_tools = host_tools.build(bindings)
+    # Tool call ids whose host tool's `execute()` started; omp_rpc sends the call id on the `execute` context.
+    executed_calls: set[str] = set()
+    custom_tools = _recording_entry(host_tools.build(bindings), executed_calls)
     host_tool_names = {tool.name for tool in custom_tools}
-    # Per tool call: the `tool_calls` watermark and raw args taken at its start.
-    call_starts: dict[str, tuple[int, Any]] = {}
+    # Per tool call: the raw args taken at its start.
+    call_args: dict[str, Any] = {}
 
     def _on_tool_start(event: ToolExecutionStartEvent) -> None:
-        call_starts[event.tool_call_id] = (inputs.db.max_tool_call_id(bindings.issue_key), event.args)
+        call_args[event.tool_call_id] = event.args
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
@@ -618,17 +637,18 @@ def _run_rpc_blocking(
                 "ok": ok,
             },
         )
-        # A host tool that ran `execute()` writes its own audit row before omp
-        # sees the result; a call omp rejected before `execute()` writes none.
-        watermark, args = call_starts.pop(event.tool_call_id)
-        if event.is_error and tool_name in host_tool_names:
-            if not inputs.db.has_tool_call_after(bindings.issue_key, watermark):
-                inputs.db.log_tool_call(
-                    issue_key=bindings.issue_key,
-                    tool=tool_name,
-                    args=args if isinstance(args, dict) else {"raw": args},
-                    error=_rejection_error(event.result),
-                )
+        # A host tool whose `execute()` started may raise or audit on its own; only a call
+        # omp rejected before `execute()` (no `execute()` entry) gets the rejection row.
+        args = call_args.pop(event.tool_call_id)
+        executed = event.tool_call_id in executed_calls
+        executed_calls.discard(event.tool_call_id)
+        if event.is_error and tool_name in host_tool_names and not executed:
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=tool_name,
+                args=args if isinstance(args, dict) else {"raw": args},
+                error=_rejection_error(event.result),
+            )
         # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
         # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
         for rejected in _rejected_tool_commands(event.result, host_tool_names):

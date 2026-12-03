@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import stat
+import threading
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from omp_rpc import HostToolContext, RpcCommandError
 
 from robomp import worker
 from robomp.config import Settings
@@ -800,6 +802,52 @@ async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
             "rejected before execute(); Invalid arguments for classify_pr: rank must be one of: low, medium, high",
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_writes_no_rejection_row_for_host_tool_raised_in_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host tool that raised inside `execute()` writes no `rejected before execute()` row."""
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    bindings.issue = None  # `fetch_issue_thread` without issue context raises inside `execute()`
+    monkeypatch.setattr("robomp.worker.host_tools.build", build_host_tools)
+
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        tool = next(t for t in client.kwargs["custom_tools"] if t.name == "fetch_issue_thread")
+        context = HostToolContext(
+            tool_call_id="call-1", _cancel_event=threading.Event(), _send_update=lambda _result: None
+        )
+        # omp_rpc turns this exception into an `isError` host_tool_result for the call.
+        with pytest.raises(RpcCommandError):
+            tool.execute({}, context)
+        start = SimpleNamespace(tool_call_id="call-1", tool_name="fetch_issue_thread", args={})
+        for cb in client.tool_start_listeners:
+            cb(start)
+        end = SimpleNamespace(
+            tool_call_id="call-1",
+            tool_name="fetch_issue_thread",
+            result={"content": [{"type": "text", "text": "this tool requires issue context"}], "details": {}},
+            is_error=True,
+        )
+        for cb in client.tool_end_listeners:
+            cb(end)
+
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+
+    rows = inputs.db._conn.execute("SELECT tool, args_json, error FROM tool_calls").fetchall()
+    assert [tuple(row) for row in rows] == []
 
 
 @pytest.mark.asyncio
