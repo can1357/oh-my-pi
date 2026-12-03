@@ -52,6 +52,7 @@ import {
 	type Answer,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentGatewayRoute,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type JudgmentState,
@@ -364,6 +365,24 @@ function checkJudgmentImages(
 	}
 }
 
+/**
+ * The route a Bifrost gateway reports serving a request with in place of the model `sent`, or `undefined`.
+ *
+ * Bifrost writes `x-bifrost-routing-info-requested-provider`/`-requested-model` from what the caller sent
+ * (the provider is empty for a bare model) and `x-bifrost-routing-info-provider`/`-model` from the attempt
+ * that answered. Only a different model is a route: a bare id Bifrost merely resolved to a provider, or a
+ * fallback to the same model on another provider, is not. Headers that do not echo `sent` are ignored.
+ */
+export function bifrostGatewayRoute(headers: Headers, sent: string): JudgmentGatewayRoute | undefined {
+	const requestedModel = headers.get("x-bifrost-routing-info-requested-model");
+	const provider = headers.get("x-bifrost-routing-info-provider");
+	const model = headers.get("x-bifrost-routing-info-model");
+	if (!requestedModel || !provider || !model || model === requestedModel) return undefined;
+	const requestedProvider = headers.get("x-bifrost-routing-info-requested-provider");
+	if ((requestedProvider ? `${requestedProvider}/${requestedModel}` : requestedModel) !== sent) return undefined;
+	return { provider, model };
+}
+
 export class NativeJudge implements Judge {
 	readonly label: string;
 	/** True when the selected native wire and model or direct-call option permit image input. */
@@ -493,12 +512,15 @@ export class NativeJudge implements Judge {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
 			throw signal.reason;
 		}
+		// Chunks are routed independently; the first reported route stands for the judgment.
+		const gatewayRoute = results.find(result => result.gatewayRoute !== undefined)?.gatewayRoute;
 		return {
 			api: this.api,
 			provider: this.provider,
 			model: results[0].model,
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage: tokenUsage(input, output, cost),
+			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
 
@@ -511,7 +533,11 @@ export class NativeJudge implements Judge {
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
-		const payload = await withAuth(this.#apiKey, key => this.#attempt(body, key, signal, requestHeaders), { signal });
+		const { payload, headers } = await withAuth(
+			this.#apiKey,
+			key => this.#attempt(body, key, signal, requestHeaders),
+			{ signal },
+		);
 		const decoded = this.#wire.decode(payload, request);
 		if (!decoded) {
 			throw new AIError.ProviderResponseError(`${this.label} returned a malformed judgment response`, {
@@ -537,6 +563,7 @@ export class NativeJudge implements Judge {
 			}
 			answers[id] = answer;
 		}
+		const gatewayRoute = bifrostGatewayRoute(headers, this.model);
 		return {
 			api: this.api,
 			provider: this.provider,
@@ -544,6 +571,7 @@ export class NativeJudge implements Judge {
 			// Each id was checked against its question's type above.
 			answers: answers as JudgmentResult<Q>["answers"],
 			usage: decoded.usage,
+			...(gatewayRoute === undefined ? {} : { gatewayRoute }),
 		};
 	}
 
@@ -552,7 +580,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
-	): Promise<unknown> {
+	): Promise<{ payload: unknown; headers: Headers }> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
 			...this.#headers,
@@ -582,7 +610,7 @@ export class NativeJudge implements Judge {
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}
-			if (response.ok) return await response.json();
+			if (response.ok) return { payload: await response.json(), headers: response.headers };
 			const text = await response.text();
 			const error = new JudgmentApiError(`${this.label} API error (${response.status}): ${text}`, response.status, {
 				headers: response.headers,

@@ -33,6 +33,7 @@ import {
 	nativeJudgmentSupportsImages,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentGatewayRoute,
 	type JudgmentRequest,
 	type JudgmentResult,
 	type Model,
@@ -825,8 +826,15 @@ export class ChainJudge implements Judge {
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
 			const judge = createNativeJudge(model, { apiKey, headers });
+			const registry = this.#deps.registry;
 			return withCandidateSignal(
-				nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt)),
+				nativeJudge(
+					judge,
+					model,
+					this.#deps.cache,
+					attempt => this.#report(attempt),
+					route => servedCatalogModel(registry, model, route),
+				),
 				signal,
 			);
 		}
@@ -942,20 +950,43 @@ function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<str
 }
 
 /**
+ * The priced catalog model behind a gateway-reported route: the gateway-qualified id
+ * (`<gateway>/<provider>/<model>`, under the requested model's provider and under `bifrost`), then the
+ * plain upstream `<provider>/<model>`. Unpriced entries are skipped; `undefined` when none is priced.
+ */
+function servedCatalogModel(registry: ModelRegistry, requested: Model, route: JudgmentGatewayRoute): Model | undefined {
+	const qualified = `${route.provider}/${route.model}`;
+	const references: [string, string][] = [
+		[requested.provider, qualified],
+		["bifrost", qualified],
+		[route.provider, route.model],
+	];
+	for (const [provider, id] of references) {
+		const served = registry.find(provider, id);
+		if (served && (served.cost.input > 0 || served.cost.output > 0)) return served;
+	}
+	return undefined;
+}
+
+/**
  * Native judgment backend. Questions already answered about the same state
  * under this model come from `cache`; only the rest reach the provider (none
  * when every answer is cached). Each call reports exactly one attempt — failed
  * requests included so the ledger shows why a judgment errored — carrying the
  * state's identity and the answers the provider produced. Most judgment
  * APIs report tokens only, so a response without a billed amount is priced from
- * the catalog model; a route that bills (OpenRouter) keeps its reported cost.
- * Attempts and results carry the catalog id, not the wire id the judge sends.
+ * the catalog model (the served one when a gateway reports routing to another
+ * model the catalog prices, else the requested one); a route that bills
+ * (OpenRouter) keeps its reported cost. An answer a gateway routed to another
+ * model is never cached. Attempts and results carry the catalog id, not the
+ * wire id the judge sends.
  */
 function nativeJudge(
 	judge: NativeJudge,
 	model: Model,
 	cache: JudgmentCache | undefined,
 	report: (attempt: JudgmentAttempt) => void,
+	servedModel: (route: JudgmentGatewayRoute) => Model | undefined,
 ): Judge {
 	const cacheModel = `${model.provider}/${model.id}`;
 	return {
@@ -1036,8 +1067,11 @@ function nativeJudge(
 					throw error;
 				}
 				duration = Date.now() - sentAt;
-				if (fresh.usage.cost.total === 0) calculateCost(model, fresh.usage);
-				if (cache && cached) cache.record(cacheModel, cached, pending, fresh);
+				if (fresh.usage.cost.total === 0) {
+					calculateCost((fresh.gatewayRoute && servedModel(fresh.gatewayRoute)) ?? model, fresh.usage);
+				}
+				// A routed answer came from whatever model the gateway chose this time; never cache it.
+				if (cache && cached && fresh.gatewayRoute === undefined) cache.record(cacheModel, cached, pending, fresh);
 			}
 			const usage = fresh?.usage ?? tokenUsage(0, 0);
 			report({
@@ -1060,6 +1094,7 @@ function nativeJudge(
 				// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
 				answers: answers as JudgmentResult<Q>["answers"],
 				usage,
+				...(fresh?.gatewayRoute === undefined ? {} : { gatewayRoute: fresh.gatewayRoute }),
 			};
 		},
 	};
