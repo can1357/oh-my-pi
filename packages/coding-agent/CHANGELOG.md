@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `retry.fallbackRevertPolicy: cooldown-expiry` now waits for the fallback's prompt cache to go cold before returning to the primary model, so a revert no longer makes the primary re-read the whole conversation uncached while the fallback's cache entry is still warm
+- `retry.fallbackRevertPolicy: cooldown-expiry` now waits for the fallback's prompt cache to go cold before returning to the primary model, so a revert no longer makes the primary re-read the whole conversation uncached while the fallback's cache entry is still warm ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
