@@ -44,7 +44,7 @@
 
 ### Fixed
 
-- Subagents' `browser.open` results name the browser they opened and that the relay was skipped, and the parent's relay prompt names `app: "relay"` (and `app: "tern"` when Tern is the fallback) for delegated browser work ([#21278](https://github.com/can1357/oh-my-pi/issues/21278), [#PR](https://github.com/can1357/oh-my-pi/pull/21505) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Subagents' first `browser.open` says which browser it used and when the relay was skipped, and the parent's prompt tells it to pass `app: "relay"` for delegated browser work ([#21278](https://github.com/can1357/oh-my-pi/issues/21278), [#21505](https://github.com/can1357/oh-my-pi/pull/21505) by [@JamieJ5926](https://github.com/JamieJ5926))
 - The shell's `fd --prune` lists each matching directory and skips only its contents, instead of printing nothing
 - Relay `tab.downloads()` no longer returns `[]`, and `tab.waitForDownload()` no longer hangs, for downloads started in a popup or new tab or held behind Chrome's multiple-downloads prompt: relay downloads now come from Chrome's own download list, attributed to the omp tab that started them (never another tab's), and a wait that times out names what it saw
 - Browser clicks and inputs refused because another element covers the target now say what the cover says, or for a text-less backdrop what the nearest dialog says, even a hidden one; a refused click suggests `waitUnobscured`

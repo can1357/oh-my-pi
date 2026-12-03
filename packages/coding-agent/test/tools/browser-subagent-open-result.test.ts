@@ -49,4 +49,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser open result, read by the model tha
 		expect(text).toContain("on omp's headless Chromium");
 		expect(text).not.toContain("relay skipped");
 	});
+
+	it("says the relay was skipped only on a subagent's first open of a tab, not when it reuses the tab", async () => {
+		const open = openText({ "browser.relay": true }, 1);
+		const name = `sub-${crypto.randomUUID()}`;
+		expect(await open(name)).toContain(RELAY_SKIPPED);
+		const again = await open(name);
+		expect(again).toContain("Reused tab");
+		expect(again).not.toContain("relay skipped");
+	});
 });

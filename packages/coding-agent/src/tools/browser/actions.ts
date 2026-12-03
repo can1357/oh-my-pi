@@ -626,7 +626,9 @@ function relaySkippedNote(session: ToolSession, params: BrowserParams, kind: Bro
 		settingEnabled: cfgBrowserRelay.get(session.settings),
 		url: cfgBrowserRelayUrl.get(session.settings),
 	});
-	return relayWouldBeUsed ? 'relay skipped (subagent default); pass app: "relay" to drive the user\'s Chrome' : undefined;
+	return relayWouldBeUsed
+		? 'relay skipped (subagent default); pass app: "relay" to drive the user\'s Chrome'
+		: undefined;
 }
 
 async function openOnKind(
@@ -788,7 +790,7 @@ async function openOnKind(
 			...notes,
 			result.note,
 			relayNotice,
-			relaySkippedNote(session, params, kind),
+			result.created ? relaySkippedNote(session, params, kind) : undefined,
 		].filter((line): line is string => typeof line === "string");
 		return toolResult(details).text(lines.join("\n")).done();
 	} catch (error) {
