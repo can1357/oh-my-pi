@@ -241,9 +241,8 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			expect(draft.summary()).not.toContain("Review:");
 			expect(draft.summary()).not.toContain("Unrecorded");
 			const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
-			expect(
-				await journal.snapshots(records.filter(entry => entry.path === path.join(outside, "scratch.txt"))),
-			).toEqual([{ agent: "Main", before: null, after: "scratch\n" }]);
+			expect(records.some(entry => entry.path === path.join(outside, "scratch.txt"))).toBe(false);
+			expect(await Bun.file(path.join(outside, "scratch.txt")).text()).toBe("scratch\n");
 			expect(records.filter(entry => entry.path.includes("/out/"))).toEqual([]);
 			const notes = records.filter(entry => entry.path === path.join(root, "notes.md"));
 			expect(await journal.snapshots(notes)).toEqual([

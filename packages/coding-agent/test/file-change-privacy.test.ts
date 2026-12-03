@@ -8,6 +8,7 @@ import { type FileChangePrivacy, TouchSession } from "@oh-my-pi/pi-natives";
 import { __saveDirsForTests, setAgentDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { withEnv } from "./helpers/Ucodingagen4";
+import { initRepo } from "./helpers/tcodingagen38";
 import { trackedFilesPrefix } from "./helpers/tracked-files";
 
 async function reportedAfterEdit(file: string, privacy: FileChangePrivacy): Promise<string[]> {
@@ -20,6 +21,7 @@ async function reportedAfterEdit(file: string, privacy: FileChangePrivacy): Prom
 
 it("skips the configured system temp root even for managed worktrees, but records a workspace's own tmp directory", async () => {
 	await using workspace = await TempDir.create(trackedFilesPrefix("omp-touch-tmp-"));
+	await initRepo(workspace.path());
 	const tmp = workspace.join("scratch");
 	const work = path.join(tmp, "managed");
 	await fs.mkdir(work, { recursive: true });
@@ -37,6 +39,7 @@ it.skipIf(process.platform === "win32")(
 		for (const root of ["/tmp", "/var/tmp"]) {
 			await using temp = await TempDir.create(path.join(root, "omp-touch-"));
 			const physical = await fs.realpath(temp.path());
+			await initRepo(physical);
 			expect(await reportedAfterEdit(temp.join("logical.txt"), privacy)).toEqual([]);
 			// On macOS this also exercises /private/tmp and /private/var/tmp directly.
 			expect(await reportedAfterEdit(path.join(physical, "physical.txt"), privacy)).toEqual([]);
@@ -49,6 +52,7 @@ it.skipIf(process.platform === "win32")(
 
 it("reports project .omp edits inside relocated worktrees without journaling sibling credentials or either session's artifacts", async () => {
 	await using temp = await TempDir.create(trackedFilesPrefix("omp-touch-privacy-"));
+	await initRepo(temp.path());
 	const work = temp.join("custom-agent", "checkouts");
 	const repo = path.join(work, "repo");
 	const transcript = path.join(repo, "journal.txt");
@@ -102,6 +106,7 @@ it("opening a loose transcript leaves adjacent source visible; an explicitly des
 	await using temp = await TempDir.create(trackedFilesPrefix("omp-touch-session-dir-"));
 	const cwd = temp.join("project");
 	const storageDir = path.join(cwd, "records");
+	await initRepo(temp.path());
 	await fs.mkdir(cwd);
 	const restore = __saveDirsForTests();
 	try {
@@ -139,6 +144,7 @@ it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"a named profile hides shared split XDG state but not default or active-profile managed checkouts",
 	async () => {
 		await using temp = await TempDir.create(trackedFilesPrefix("omp-touch-xdg-"));
+		await initRepo(temp.path());
 		for (const category of ["data", "state", "cache"])
 			await fs.mkdir(temp.join(category, "omp", "profiles", "touch-test"), { recursive: true });
 		const restore = __saveDirsForTests();
