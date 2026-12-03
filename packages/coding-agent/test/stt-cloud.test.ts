@@ -190,6 +190,25 @@ describe("STTController cloud transcription", () => {
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("first clip");
 	});
 
+	it("routes the Codex subscription model through buffered cloud transcription without local dependencies", async () => {
+		const model = getBundledModel("openai-codex", "transcribe");
+		settings.setModelRole("dictation", "openai-codex/transcribe");
+		const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+			text: "codex transcript",
+			usage: ZERO_USAGE,
+		});
+		const download = vi.spyOn(downloader, "downloadSttModel");
+		const { stt, editor, options, samples } = capture(model);
+		await stt.toggle(editor, options);
+		samples(new Float32Array([0.5, -0.5]));
+		await stt.toggle(editor, options);
+
+		expect(download).not.toHaveBeenCalled();
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		expect(transcribe.mock.calls[0]![0]).toBe(model);
+		expect(editor.commitVolatileText).toHaveBeenCalledWith("codex transcript");
+	});
+
 	it("keeps local-inference models on the streaming worker path", async () => {
 		const model = getBundledModel("local", "whisper-base");
 		settings.setModelRole("dictation", "local/whisper-base");

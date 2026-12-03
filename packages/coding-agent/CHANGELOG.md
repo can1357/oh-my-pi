@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Speech-to-text dictation can transcribe through the ChatGPT/Codex subscription (`openai-codex/transcribe` as the `dictation` model), without an OpenAI API key ([#12853](https://github.com/can1357/oh-my-pi/pull/12853))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

@@ -13,6 +13,10 @@ const UPSTREAM_RESULT = {
 	usage: { input_tokens: 8, output_tokens: 3, total_tokens: 11, cost: 0.0025, seconds: 4.25 },
 };
 
+/** ChatGPT-OAuth access token whose JWT payload carries a `chatgpt_account_id`. */
+const CODEX_TOKEN =
+	"header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC0xMjMifX0.signature";
+
 interface UpstreamForm {
 	url: string;
 	authorization: string | null;
@@ -69,12 +73,23 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 	});
 	const boot = async () => {
 		gw = await startGateway({
-			keys: { openai: "openai-secret", openrouter: "openrouter-secret", xai: "xai-secret" },
+			keys: {
+				openai: "openai-secret",
+				openrouter: "openrouter-secret",
+				xai: "xai-secret",
+				"openai-codex": CODEX_TOKEN,
+			},
 			models: [
 				transcriptionModel("openai", "whisper-1"),
 				transcriptionModel("openrouter", "openai/whisper-large-v3"),
 				transcriptionModel("local", "whisper-small", "local-inference", "local://inference"),
 				transcriptionModel("xai", "grok-voice-transcribe-2.0", "xai-stt", "https://api.x.ai/v1"),
+				transcriptionModel(
+					"openai-codex",
+					"transcribe",
+					"openai-codex-transcriptions",
+					"https://chatgpt.com/backend-api",
+				),
 			],
 			upstream: async ({ url, auth, init }) => {
 				if (!(init?.body instanceof FormData)) throw new Error("Expected upstream multipart body");
@@ -149,6 +164,17 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 				mimeType: "audio/wav",
 				audio: AUDIO,
 			},
+		]);
+	});
+
+	it("dispatches Codex transcription models to the /transcribe endpoint", async () => {
+		const harness = await boot();
+		const response = await send(harness, form("openai-codex/transcribe"));
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({ text: "Hello from audio." });
+		expect(upstream).toMatchObject([
+			{ url: "https://chatgpt.com/backend-api/transcribe", authorization: `Bearer ${CODEX_TOKEN}` },
 		]);
 	});
 

@@ -65,6 +65,7 @@ export const RUNNER_APIS = [
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
+	"openai-codex-transcriptions",
 	"openai-transcriptions",
 	"xai-stt",
 ] as const;
@@ -85,6 +86,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
+	"openai-codex-transcriptions": "stt",
 	"openai-transcriptions": "stt",
 	"xai-stt": "stt",
 };
