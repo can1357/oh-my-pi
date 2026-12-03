@@ -1713,6 +1713,7 @@ export async function buildSessionOptions(
 	} else if (parsed.skills && parsed.skills.length > 0) {
 		cfgSkillsIncludeSkills.override(activeSettings, parsed.skills as string[]);
 	}
+	if (parsed.skillPaths && parsed.skillPaths.length > 0) options.skillPaths = parsed.skillPaths;
 	if (parsed.noRules) options.rules = [];
 	if (parsed.noContextFiles) options.noContextFiles = true;
 

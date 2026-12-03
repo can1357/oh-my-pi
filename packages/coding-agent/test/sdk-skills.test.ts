@@ -41,6 +41,17 @@ function createExtensionSkill(packageDir: string, skillName: string): void {
 const hasSkill = (skills: readonly Skill[], name: string) => skills.some(skill => skill.name === name);
 
 describe("createAgentSession skills option", () => {
+	it("loads skillPaths when skills is [] (the --no-skills case)", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-skill-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-explicit", "explicit body");
+		try {
+			const session = await createSession({ skills: [], skillPaths: [explicitDir] });
+			expect(session.skills.map(skill => skill.name)).toEqual(["demo-explicit"]);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
