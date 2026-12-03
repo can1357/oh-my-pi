@@ -562,10 +562,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						// The edit tool inspects free-form patches to find every affected path.
 						const editTargets =
 							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
+						const isNative =
+							this.tool instanceof WriteTool || this.runner.isNativeToolInstance?.(this.tool) === true;
 						let locations = (
 							editTargets?.length
-								? editTargets.flatMap(path => extractToolLocations({ path }, this.runner.cwd, this.tool.name))
-								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name)
+								? editTargets.flatMap(path =>
+										extractToolLocations({ path }, this.runner.cwd, this.tool.name, isNative),
+									)
+								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name, isNative)
 						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
 						if (this.tool instanceof WriteTool) {
 							locations = await this.tool.permissionLocations(effectiveParams, signal);
@@ -576,10 +580,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									toolCallId,
 									toolName: this.tool.name,
 									title: intent
-										? buildToolTitle(this.tool.name, effectiveParams, intent)
+										? buildToolTitle(this.tool.name, effectiveParams, intent, isNative)
 										: editTargets?.length
 											? `edit: ${editTargets.join(", ")}`
-											: buildToolTitle(this.tool.name, effectiveParams, undefined),
+											: buildToolTitle(this.tool.name, effectiveParams, undefined, isNative),
 									kind: mapToolKind(this.tool.name, effectiveParams),
 									status: "pending",
 									rawInput: effectiveParams,

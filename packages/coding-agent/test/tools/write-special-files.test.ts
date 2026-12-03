@@ -77,6 +77,8 @@ describe.skipIf(process.platform === "win32")("write on non-regular files", () =
 	});
 
 	it("rejects an existing FIFO before a main-thread file open can block", async () => {
+		const tool = new WriteTool(createSession(testDir));
+		expect(await tool.permissionLocations({ path: fifo, content: "blocked\n" })).toEqual([]);
 		const result = await writeInChild(fifo, testDir);
 
 		expect(result.signal).toBeNull();

@@ -539,14 +539,20 @@ describe("ACP event mapper", () => {
 		const target = "urn:example:document";
 		const args = { path: target, content: "file data" };
 		const expected = [{ path: path.join(cwd, target) }];
-		const started = one(start("write", args), { cwd });
-		const updated = one(progress("write", args, { content: [], details: {} }), { cwd });
+		const native = { cwd, isBuiltinTool: (name: string) => name === "write" };
+		const started = one(start("write", args), native);
+		const updated = one(progress("write", args, { content: [], details: {} }), native);
 		expect(started.locations).toEqual(expected);
 		expect(started.title).toBe(`write: ${target}`);
 		expect(started.rawInput).toEqual(args);
 		expect(updated.locations).toEqual(expected);
-		const extension = one(start("extension_tool", { path: target }), { cwd });
+		const extension = one(start("write", { path: target }), { cwd, isBuiltinTool: () => false });
+		const extensionUpdate = one(progress("write", { path: target }, { content: [], details: {} }), {
+			cwd,
+			isBuiltinTool: () => false,
+		});
 		expect(extension.locations).toBeUndefined();
+		expect(extensionUpdate.locations).toBeUndefined();
 		expect(extension.title).toBe(target);
 	});
 

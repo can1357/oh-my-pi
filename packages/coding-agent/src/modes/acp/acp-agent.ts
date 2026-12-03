@@ -407,6 +407,7 @@ type ManagedSessionRecord = {
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
+	toolNativeById: Map<string, boolean>;
 	extensionsConfigured: boolean;
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
@@ -2017,6 +2018,7 @@ export class AcpAgent implements Agent {
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
 			toolArgsById: new Map(),
+			toolNativeById: new Map(),
 			extensionsConfigured: false,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
@@ -2143,6 +2145,9 @@ export class AcpAgent implements Agent {
 
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
+			if (event.type === "tool_execution_start") {
+				record.toolNativeById.set(event.toolCallId, record.session.hasBuiltInTool?.(event.toolName) === true);
+			}
 		}
 
 		this.#prepareLiveAssistantMessage(record, event);
@@ -2160,6 +2165,7 @@ export class AcpAgent implements Agent {
 			event.message.role === "assistant" &&
 			event.assistantMessageEvent.type === "error";
 		for (const notification of mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
+			isBuiltinTool: () => "toolCallId" in event && record.toolNativeById.get(event.toolCallId) === true,
 			getMessageId: message => this.#getLiveMessageId(record, message),
 			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
@@ -2181,6 +2187,7 @@ export class AcpAgent implements Agent {
 		}
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
+			record.toolNativeById.delete(event.toolCallId);
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
 

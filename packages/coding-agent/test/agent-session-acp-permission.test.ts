@@ -488,12 +488,18 @@ it("uses container locations for compound write approval targets", async () => {
 	using db = new Database(tempDir.join("approval.sqlite"), { create: true });
 	db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT)");
 	await Bun.write(tempDir.join("text.sqlite"), "plain text");
+	await Bun.write(tempDir.join("not-a-directory"), "plain text");
+	await Bun.write(tempDir.join("directory.sqlite", "child"), "test");
 	for (const path of [
 		"approval.zip:member",
+		"missing-archive.zip:member",
 		"approval.sqlite:table:key",
+		"missing.sqlite:items:1",
+		"directory.sqlite:items:1",
 		"text.sqlite:table:key",
 		"[hashline.txt#ABCD]",
 		"plain-new.txt",
+		"not-a-directory/child.txt",
 		"urn:example:document",
 		"https://example.com/file",
 		" https://example.com/file",
@@ -501,20 +507,28 @@ it("uses container locations for compound write approval targets", async () => {
 		await run("write", { path, content: "hello" });
 	expect(bridge.requests.map(request => request.locations)).toEqual([
 		[{ path: tempDir.join("approval.zip") }],
+		[{ path: tempDir.join("missing-archive.zip") }],
 		[{ path: tempDir.join("approval.sqlite") }],
+		[],
+		[],
 		[],
 		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
+		[],
 		[{ path: tempDir.join("urn:example:document") }],
 		[],
 		[],
 	]);
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path: "approval.zip:member", content: "hello" },
+		{ path: "missing-archive.zip:member", content: "hello" },
 		{ path: "approval.sqlite:table:key", content: "hello" },
+		{ path: "missing.sqlite:items:1", content: "hello" },
+		{ path: "directory.sqlite:items:1", content: "hello" },
 		{ path: "text.sqlite:table:key", content: "hello" },
 		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
+		{ path: "not-a-directory/child.txt", content: "hello" },
 		{ path: "urn:example:document", content: "hello" },
 		{ path: "https://example.com/file", content: "hello" },
 		{ path: " https://example.com/file", content: "hello" },
@@ -572,6 +586,17 @@ it("uses generic locations for a replacement write tool with no content argument
 		undefined,
 		settings,
 	);
+	const native = new WriteTool(makeToolSession(bridge));
+	runner.setNativeToolResolver(name =>
+		name === "write"
+			? {
+					tool: native as AgentTool,
+					makeContext: () => {
+						throw new Error("native tool must not be invoked");
+					},
+				}
+			: undefined,
+	);
 	const replacement: AgentTool = {
 		name: "write",
 		label: "write",
@@ -591,13 +616,16 @@ it("uses generic locations for a replacement write tool with no content argument
 	await Bun.write(tempDir.join("replacement.zip"), "not an archive");
 	await run("write", { path: "replacement.zip:member" });
 	await run("write", { path: "replacement.txt" });
+	await run("write", { path: "urn:example:document" });
 	expect(bridge.requests.map(request => request.locations)).toEqual([
 		[{ path: tempDir.join("replacement.zip:member") }],
 		[{ path: tempDir.join("replacement.txt") }],
+		[],
 	]);
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path: "replacement.zip:member" },
 		{ path: "replacement.txt" },
+		{ path: "urn:example:document" },
 	]);
 });
 

@@ -524,16 +524,35 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const route = InternalUrlRouter.instance().writeTarget(target.path);
 			if (route && route.spec.write?.via !== "file") return [];
 			if (target.kind === "archive") return [{ path: target.archive.absolutePath }];
-			if (target.kind === "sqlite") return [{ path: target.sqlite.absolutePath }];
+			if (target.kind === "sqlite") return target.sqlite.exists ? [{ path: target.sqlite.absolutePath }] : [];
 			const cleanContent =
 				route?.spec.write?.payload === "verbatim"
 					? content
 					: this.#normalizeFileContent(content, route ? undefined : target.path).text;
 			await assertNotReadSelectorMisfire(target.path, cleanContent, this.session.cwd, true);
-			const path = await resolvePlanPath(this.session, target.path, signal);
-			if (route && (await statIfExists(path))?.isDirectory()) return [];
-			if (target.sqliteFallback && !(await Bun.file(path).exists())) return [];
-			return [{ path }];
+			const resolvedPath = await resolvePlanPath(this.session, target.path, signal);
+			const existing = await fs.stat(resolvedPath).catch(error => {
+				if (isEnoent(error)) return undefined;
+				throw error;
+			});
+			if (existing && !existing.isFile()) return [];
+			if (target.sqliteFallback && !existing) return [];
+			if (!existing) {
+				// A missing file is creatable only if its nearest existing parent is a directory.
+				let parent = path.dirname(resolvedPath);
+				for (;;) {
+					try {
+						if (!(await fs.stat(parent)).isDirectory()) return [];
+						break;
+					} catch (error) {
+						if (!isEnoent(error)) return [];
+						const next = path.dirname(parent);
+						if (next === parent) return [];
+						parent = next;
+					}
+				}
+			}
+			return [{ path: resolvedPath }];
 		} catch {
 			// Unknown, inaccessible, or non-file-backed targets are not editor locations.
 			return [];
