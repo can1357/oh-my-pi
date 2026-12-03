@@ -123,8 +123,8 @@ function segmentSpans(line: string): TspSpan[] | undefined {
 const DETAIL_ROWS = 8;
 /** Fraction of the viewport an expanded prompt's details may use before scrolling. */
 const EXPANDED_HEIGHT_RATIO = 0.5;
-/** Rows reserved for dialog chrome, choices, composer, and status bar when growing taller. */
-const RESERVED_ROWS = 12;
+/** Rows reserved for dialog chrome (4) + composer/status (4) when growing taller. */
+const BASE_RESERVED_ROWS = 8;
 export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const options = props.options ?? {};
 	const now = options.now ?? Date.now;
@@ -188,15 +188,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		navigated.set(true);
 	};
 	/** First details row the terminal shows (it clamps to the details). */
-	const offset = signal(0);
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const painted = { cap: DETAIL_ROWS, total: 0 };
 	const detailRows = (): number => {
 		if (!expanded()) return DETAIL_ROWS;
 		const rows = options.terminalSize?.().rows;
 		if (rows === undefined || rows <= 0) return DETAIL_ROWS;
-		return Math.max(DETAIL_ROWS, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), rows - RESERVED_ROWS));
+		const budget = rows - (BASE_RESERVED_ROWS + ids.length);
+		return Math.max(1, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), budget));
 	};
+	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const initialCompoundOffset = (): number => {
+		if (!expanded()) return 0;
+		const lines = details();
+		if (lines[0] !== "Command:") return 0;
+		const firstPromptIndex = lines.findIndex(line => line.trimStart().startsWith("? "));
+		const maxRows = detailRows();
+		return firstPromptIndex >= maxRows ? Math.max(0, firstPromptIndex - 2) : 0;
+	};
+	const offset = signal(initialCompoundOffset());
 	const totalDetailLines = (): number => {
+		if (options.terminalSize && painted.total > 0) return painted.total;
 		const lines = details();
 		const size = options.terminalSize?.();
 		if (!expanded() || !size || size.columns < 8) return lines.length;
@@ -207,15 +218,16 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	};
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
-		const maxRows = detailRows();
-		const page = Math.max(1, maxRows - 1);
-		const maxOffset = Math.max(0, totalDetailLines() - maxRows);
-		offset.set(Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), maxOffset)));
+		const cap = options.terminalSize ? painted.cap : detailRows();
+		const page = Math.max(1, cap - 1);
+		const maxOffset = Math.max(0, totalDetailLines() - cap);
+		const clamped = Math.max(0, Math.min(untrack(offset), maxOffset));
+		offset.set(Math.max(0, Math.min(clamped + (by === "page-down" ? page : -page), maxOffset)));
 	};
 	const toggle = () => {
 		if (!full) return;
 		expanded.set(!untrack(expanded));
-		offset.set(0);
+		offset.set(initialCompoundOffset());
 	};
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
@@ -253,6 +265,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					expanded: expanded(),
 					offset: offset(),
 					...(rows !== DETAIL_ROWS ? { detailRows: rows } : {}),
+					...(options.terminalSize ? { layout: painted } : {}),
 				};
 			}}
 			onKey={key => {

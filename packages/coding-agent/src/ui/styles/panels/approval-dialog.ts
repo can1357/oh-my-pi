@@ -1,12 +1,12 @@
 /**
  * The approval prompt in the terminal: a box titled with the call (and its
- * countdown), up to eight detail rows (accented, segments tinted, a
+ * countdown), scrollable detail rows (accented, segments tinted, a
  * scrollbar when they overflow), the choices (`❯` and the choice's tone on
  * the selected one), a rule, and the dim key hints.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
-import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
+import { stack, styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
@@ -26,6 +26,7 @@ interface ApprovalTerm {
 	readonly expanded: boolean;
 	readonly offset: number;
 	readonly detailRows?: number;
+	readonly layout?: { cap: number; total: number };
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -50,6 +51,10 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 			: Math.max(1, Math.min(targetDetailRows, cx.height - (4 + choiceCount)));
 	let lines = layout(inner);
 	if (lines.length > detailCap) lines = layout(inner - 1);
+	if (term.layout) {
+		term.layout.cap = detailCap;
+		term.layout.total = lines.length;
+	}
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= detailCap)

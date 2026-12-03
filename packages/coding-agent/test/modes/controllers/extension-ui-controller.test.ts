@@ -821,6 +821,66 @@ describe("ExtensionUiController tool approval", () => {
 		h.press("escape");
 		expect(await pending).toBe("deny");
 	});
+
+	it("keeps auto compact under detailed, expands under hidden, and collapses back with Ctrl+O", async () => {
+		const isolated = Settings.isolated();
+		const detailed = makeHarness({ settings: isolated, toolActivity: "detailed", columns: 80, rows: 40 });
+		const detailedPending = detailed.controller.showCollabAwareApproval({
+			full: "Allow tool: write\nPath: foo.ts\nContent:\nhidden-line-two",
+			compact: "Allow tool: write\nPath: foo.ts · Content: …",
+		});
+		expect(detailed.screen()).not.toContain("hidden-line-two");
+		expect(detailed.screen()).toContain("details");
+		detailed.press("escape");
+		expect(await detailedPending).toBe("deny");
+
+		const hidden = makeHarness({ settings: isolated, toolActivity: "hidden", columns: 80, rows: 40 });
+		const hiddenPending = hidden.controller.showCollabAwareApproval({
+			full: "Allow tool: write\nPath: foo.ts\nContent:\nhidden-line-two",
+			compact: "Allow tool: write\nPath: foo.ts · Content: …",
+		});
+		expect(hidden.screen()).toContain("hidden-line-two");
+		expect(hidden.screen()).toContain("less");
+		hidden.press("ctrl+o");
+		expect(hidden.screen()).not.toContain("hidden-line-two");
+		expect(hidden.screen()).toContain("details");
+		hidden.press("escape");
+		expect(await hiddenPending).toBe("deny");
+	});
+
+	it("fits crowded dock on short terminals and still scrolls to the final detail line", async () => {
+		const isolated = Settings.isolated();
+		const h = makeHarness({ settings: isolated, toolActivity: "concise", columns: 80, rows: 16 });
+		const fullLines = Array.from({ length: 14 }, (_, i) => `  row-${i + 1}: detail-item-${i + 1}`);
+		const pending = h.controller.showCollabAwareApproval({
+			full: ["Allow tool: bash", ...fullLines].join("\n"),
+			compact: "Allow tool: bash\n  row-1: detail-item-1 …",
+			session: "Approve bash for this session",
+			grants: [{ scope: "folder", label: "Approve Directory: .", alwaysLabel: "Always Approve Directory: ." }],
+		});
+		const initialScreen = h.screen();
+		expect(initialScreen).toContain("Allow tool: bash");
+		expect(initialScreen).toContain("row-1: detail-item-1");
+		expect(initialScreen).not.toContain("row-14: detail-item-14");
+		for (let i = 0; i < 6; i++) h.press("pageDown");
+		expect(h.screen()).toContain("row-14: detail-item-14");
+		h.press("escape");
+		expect(await pending).toBe("deny");
+	});
+
+	it("starts expanded compound bash prompts near the first prompted segment", async () => {
+		const isolated = Settings.isolated();
+		const h = makeHarness({ settings: isolated, toolActivity: "concise", columns: 80, rows: 24 });
+		const allowed = Array.from({ length: 14 }, (_, i) => `  ✓ echo step-${i + 1} (allowed: echo)`);
+		const pending = h.controller.showCollabAwareApproval({
+			full: ["Allow tool: bash", "Command:", ...allowed, "  ? rm -rf build (requires approval)"].join("\n"),
+			compact: "Allow tool: bash\nCommand:\n  ✓ … (11 allowed segments)\n  ? rm -rf build (requires approval)",
+		});
+		const screen = h.screen();
+		expect(screen).toContain("? rm -rf build (requires approval)");
+		h.press("escape");
+		expect(await pending).toBe("deny");
+	});
 });
 
 describe("ExtensionUiController hook dialogs", () => {
