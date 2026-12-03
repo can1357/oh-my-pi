@@ -24,6 +24,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { earlierCalls } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -35,7 +36,7 @@ import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } f
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -86,6 +87,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	renderCall?: (args: any, options: any, theme: any) => any;
 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
 	readonly loadMode: ToolLoadMode;
+	/** Where the adapted tool came from; `source` is `"builtin"` only for a settings-gated built-in the SDK adapts. */
+	get sourceInfo(): SourceInfo {
+		return this.registeredTool.sourceInfo;
+	}
 
 	constructor(
 		private registeredTool: RegisteredTool,
@@ -567,6 +572,46 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				}
 				context.providerSafetyApproved = true;
 			}
+		}
+
+		// 3. The tool guard: rule gates judge every call; its harm judge screens only calls the approval
+		// gate let through on its own. A call the user just approved in a prompt (here, or in this call's ACP
+		// permission dialog for the input that runs) was asked for; a tool
+		// command run inside `bash` passes its own approval above, so only its own prompt counts. An
+		// abort while a gate waits on its judge rejects: the call neither runs nor counts as refused.
+		// The model's name for the call, which rule scopes match: a custom wire name (`apply_patch`)
+		// when it used one. A call that is not the batch's own (bridged from an eval cell, or a tool
+		// command under its `bash` call) has none.
+		const userApproved = approvalCheck.required || (acpBypass && context?.acpPrompted === true);
+		const batchCall = context?.toolCall?.toolCalls[context.toolCall.index];
+		const calledName =
+			batchCall?.id === toolCallId &&
+			(batchCall.name === this.tool.name || batchCall.name === this.tool.customWireName)
+				? batchCall.name
+				: undefined;
+		let refusal: string | undefined;
+		try {
+			refusal = await this.runner.runToolGuard?.(
+				{
+					toolCallId,
+					tool: this.tool,
+					args: resolvedArgs,
+					tier: resolved.tier,
+					prompted: userApproved,
+					name: calledName,
+					// The calls of one message start together: the guard judges this one only once the earlier calls
+					// that can change what it reads for it have run.
+					earlier: matches => earlierCalls(context, signal, matches),
+				},
+				signal,
+			);
+		} catch (err) {
+			cancelPreflight();
+			throw err;
+		}
+		if (refusal !== undefined) {
+			cancelPreflight();
+			throw new Error(refusal);
 		}
 
 		// Execute the actual tool
