@@ -38,6 +38,8 @@ const BLOCK_TAG_NAMES =
 const BLOCK_TAGS = new Set(BLOCK_TAG_NAMES.split(" "));
 /** Never rendered as text; skipped below the extraction root. */
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+/** Inline styles that hide an element, as Readability reads them. */
+const HIDING_STYLE = /display\s*:\s*none|visibility\s*:\s*hidden/i;
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 
@@ -108,8 +110,8 @@ function blockText(root: DomNs.Element): string {
 /**
  * Extract readable content from raw HTML.
  * Tries Readability (article-isolation scoring) first, then falls back to a
- * CSS selector chain over the same pre-parsed DOM. Returns null if neither
- * path yields usable content.
+ * CSS selector chain over the page. Returns null if neither path yields usable
+ * content.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -123,6 +125,7 @@ export async function extractReadableFromHtml(
 	const selected = options.selector ? document.querySelector(options.selector) : null;
 	if (options.selector && !selected) return null;
 
+	let page = document;
 	// --- Primary: Readability article extraction ---
 	if (!selected) {
 		// Keep the article element: text mode walks it for block boundaries, which Readability's
@@ -141,6 +144,20 @@ export async function extractReadableFromHtml(
 				options,
 			);
 			if (result) return result;
+		} else {
+			// Readability consumes the document it parses and, finding no article, leaves its body empty.
+			// The chain reads a fresh parse instead, without the elements Readability drops as hidden or never rendered.
+			page = parseHTML(html).document;
+			for (const el of Array.from(page.body?.querySelectorAll("*") ?? [])) {
+				if (
+					SKIP_TAGS.has(el.tagName.toUpperCase()) ||
+					el.hasAttribute("hidden") ||
+					el.getAttribute("aria-hidden") === "true" ||
+					HIDING_STYLE.test(el.getAttribute("style") ?? "")
+				) {
+					el.remove();
+				}
+			}
 		}
 	}
 
@@ -149,16 +166,16 @@ export async function extractReadableFromHtml(
 		? [selected]
 		: [
 				...["[data-pagefind-body]", "main article", "article", "main", "[role='main']"].map(css =>
-					document.querySelector(css),
+					page.querySelector(css),
 				),
-				document.body,
+				page.body,
 			];
 	for (const el of candidates) {
 		if (!el) continue;
 		const innerHTML = el.innerHTML?.trim();
 		const textContent = format === "text" ? blockText(el) : el.textContent?.trim();
 		if (!innerHTML || !textContent) continue;
-		const meta = { title: document.title, excerpt: textContent.slice(0, 240) };
+		const meta = { title: page.title, excerpt: textContent.slice(0, 240) };
 		const result = await toReadableResult(url, format, textContent, () => innerHTML, meta, options);
 		if (result) return result;
 	}
