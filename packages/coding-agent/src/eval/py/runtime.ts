@@ -187,10 +187,16 @@ export function settingsPythonEnv(settings: Settings): Record<string, string | u
 	return filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 }
 
-/** Cache-key fragment for `settings`' `eval.envPassthrough.*`, so runtimes resolved under one passthrough never serve another. */
+/**
+ * Cache-key fragment for the environment `settings`' session hands Python: a hash of the filtered values,
+ * not just the passthrough names, so a runtime resolved with one session's values never serves another's.
+ */
 export function envPassthroughKey(settings: Settings): string {
-	const { names, prefixes } = evalEnvPassthrough(settings);
-	return `${names?.join("\x01") ?? ""}\x02${prefixes?.join("\x01") ?? ""}`;
+	const env = settingsPythonEnv(settings);
+	const entries = Object.keys(env)
+		.sort()
+		.map(key => `${key}=${env[key] ?? ""}`);
+	return Bun.hash(entries.join("\0")).toString(36);
 }
 
 /**

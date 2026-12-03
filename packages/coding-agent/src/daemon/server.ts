@@ -590,7 +590,10 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 		try {
 			await daemon.start();
 			started = true;
-			await fs.rm(daemonStartFailurePath(), { force: true });
+			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
+			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
+				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });
+			});
 			await daemon.finished;
 		} finally {
 			cancelCleanup();
