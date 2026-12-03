@@ -17,6 +17,18 @@ export const cfgMcpEnableProjectConfig = register({
 	},
 });
 
+const NO_ALLOWED_SERVERS: readonly string[] = [];
+
+/**
+ * Session scope for MCP discovery: when non-empty, only the configured servers with these
+ * names load; every other discovered server is skipped. `--only-mcp` sets it for one run.
+ */
+export const cfgMcpAllowedServers = register({
+	id: "mcp.allowedServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
 export const cfgMcpStartupTimeoutMs = register({
 	id: "mcp.startupTimeoutMs",
 	type: "number",

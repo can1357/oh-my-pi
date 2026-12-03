@@ -104,6 +104,7 @@ export async function runInteractiveBashPty(
 		/** The session shell's exports the program starts from. */
 		env: Record<string, string>;
 		allocateArtifact?: ArtifactAllocator;
+		sanitizeOutput?: (text: string) => string;
 		/** Called with the program's pid once the terminal spawned it. */
 		onStart?: (pid: number) => void;
 	},
@@ -113,6 +114,7 @@ export async function runInteractiveBashPty(
 	const newlines = new StreamNewlineNormalizer();
 	const sink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
 		headBytes: resolveOutputSinkHeadBytes(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
