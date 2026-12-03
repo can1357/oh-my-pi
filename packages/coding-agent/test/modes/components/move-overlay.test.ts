@@ -68,11 +68,6 @@ function drive(cwd: string, ...steps: string[]) {
 	}
 }
 
-const screen = (term: TestTerminal): string => {
-	term.render();
-	return term.screen().join("\n");
-};
-
 describe("resolveMovePath", () => {
 	it("expands ~ to homedir", () => {
 		expect(resolveMovePath("~", "/anywhere")).toBe(os.homedir());
