@@ -974,9 +974,7 @@ export class PlanReviewModel {
 		if (isDownKey(id, text)) {
 			const frame = this.reference();
 			const row = this.cursorRow(frame);
-			// A plan that fits cannot scroll, so Down leaves the body without moving the annotation cursor.
-			if (frame.maxOffset === 0 || (this.offsetIn(frame) >= frame.maxOffset && row >= frame.body.anchors.length - 1))
-				this.#setFocus("actions");
+			if (this.offsetIn(frame) >= frame.maxOffset && row >= frame.body.anchors.length - 1) this.#setFocus("actions");
 			else this.#moveBody(1);
 			return;
 		}
