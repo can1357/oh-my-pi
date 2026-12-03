@@ -248,6 +248,10 @@ function nativeCacheInUse(dir) {
 				if (fs.readFileSync(`${procDir}/maps`, "utf8").includes(prefix)) return true;
 			} catch (err) {
 				if (err.code === "ENOENT" || err.code === "ESRCH") continue;
+				// Another user's maps are unreadable to an unprivileged process,
+				// and PID 1 and other system daemons always are. Counting those as
+				// users would disable cleanup on every host, so a cache shared with
+				// other users can still be reclaimed under their running sessions.
 				if (
 					(err.code === "EACCES" || err.code === "EPERM") &&
 					fs.statSync(procDir, { throwIfNoEntry: false })?.uid !== process.geteuid()
