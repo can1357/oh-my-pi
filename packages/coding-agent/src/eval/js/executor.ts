@@ -177,7 +177,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				signal,
 				onReply: options.onReply,
 				onFileChange: options.onFileChange,
-				syncFileChanges: touchLog?.sync,
+				touchLog,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {

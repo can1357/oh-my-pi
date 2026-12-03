@@ -10,7 +10,7 @@
 ### Breaking Changes
 
 - `TouchOwner` now receives file reports for `TouchSession` directly; `reportTouch()` and the JSON touch socket protocol were removed.
-- `resolveTouchScope()` and `TouchScope` were removed. `TouchSession` and `ShellFilesystem.onFileChange` now filter at the destination rather than by launch directory; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
+- `resolveTouchScope()` and `TouchScope` were removed. `TouchSession` and `ShellFilesystem.onFileChange` filter by the destination worktree's ignore rules rather than by launch directory and skip writes outside Git; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
 - `resolveSnapcompactFont()` returns a promise and runs on a worker; the first lookup reads only each face's `cmap` table instead of the whole font file once per face ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
 
 ### Changed
