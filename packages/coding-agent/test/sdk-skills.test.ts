@@ -52,6 +52,18 @@ describe("createAgentSession skills option", () => {
 		}
 	});
 
+	it("keeps skillPaths loaded across a reloadSkills rediscovery", async () => {
+		const explicitDir = path.join(os.tmpdir(), `pi-explicit-reload-${Math.random().toString(36).slice(2)}`);
+		writeSkill(explicitDir, "demo-reload", "explicit body");
+		try {
+			const session = await createSession({ skillPaths: [explicitDir] });
+			await session.reloadSkills();
+			expect(hasSkill(session.skills, "demo-reload")).toBe(true);
+		} finally {
+			removeSyncWithRetries(explicitDir);
+		}
+	});
+
 	let tempDir: string;
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
