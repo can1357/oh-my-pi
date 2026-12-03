@@ -75,6 +75,7 @@ export function terminalCapabilities(overrides: Partial<TerminalCapabilities> = 
 		emoji: { vs16Wide: false, bareFits: false },
 		styledUnderlines: false,
 		italics: true,
+		glyphs: false,
 		...overrides,
 	};
 }
