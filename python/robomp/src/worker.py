@@ -30,6 +30,7 @@ from omp_rpc import (
     RpcError,
     RpcProcessExitError,
     ToolExecutionEndEvent,
+    ToolExecutionStartEvent,
 )
 
 from robomp import host_tools, persona, pragmas
@@ -551,6 +552,12 @@ def _build_prompt(
     raise ValueError(f"unknown task kind: {task_kind!r}")
 
 
+def _rejection_error(result: Any) -> str:
+    """Error text for a `tool_calls` row of a call omp rejected before `execute()`."""
+    texts = [block["text"] for block in result.get("content", []) if block.get("type") == "text"]
+    return "; ".join(["rejected before execute()", *texts])
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -564,6 +571,13 @@ def _run_rpc_blocking(
     settings = inputs.settings
 
     tools_called: set[str] = set()
+    custom_tools = host_tools.build(bindings)
+    host_tool_names = {tool.name for tool in custom_tools}
+    # Per tool call: the `tool_calls` watermark and raw args taken at its start.
+    call_starts: dict[str, tuple[int, Any]] = {}
+
+    def _on_tool_start(event: ToolExecutionStartEvent) -> None:
+        call_starts[event.tool_call_id] = (inputs.db.max_tool_call_id(bindings.issue_key), event.args)
 
     def _on_tool_end(event: ToolExecutionEndEvent) -> None:
         tool_name = event.tool_name
@@ -584,6 +598,17 @@ def _run_rpc_blocking(
                 "ok": ok,
             },
         )
+        # A host tool that ran `execute()` writes its own audit row before omp
+        # sees the result; a call omp rejected before `execute()` writes none.
+        watermark, args = call_starts.pop(event.tool_call_id)
+        if event.is_error and tool_name in host_tool_names:
+            if not inputs.db.has_tool_call_after(bindings.issue_key, watermark):
+                inputs.db.log_tool_call(
+                    issue_key=bindings.issue_key,
+                    tool=tool_name,
+                    args=args if isinstance(args, dict) else {"raw": args},
+                    error=_rejection_error(event.result),
+                )
 
     def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:
         # Fires for every dispatch path (top-level, a tool command run inside a
@@ -673,7 +698,7 @@ def _run_rpc_blocking(
         provider=settings.provider,
         thinking=chosen_thinking if chosen_thinking != "off" else None,
         append_system_prompt=append_system_prompt,
-        custom_tools=host_tools.build(bindings),
+        custom_tools=custom_tools,
         request_timeout=settings.request_timeout_seconds,
         startup_timeout=60.0,
         max_event_history=50_000,
@@ -709,6 +734,7 @@ def _run_rpc_blocking(
         register_cancel_hook(_cancel_hook)
         try:
             client.install_headless_ui()
+            client.on_tool_execution_start(_on_tool_start)
             client.on_tool_execution_end(_on_tool_end)
             client.on_host_tool_completed(_on_host_tool_completed)
             client.on_message_update(_on_msg)

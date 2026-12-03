@@ -1108,6 +1108,22 @@ class Database:
             )
             return int(cur.lastrowid or 0)
 
+    def max_tool_call_id(self, issue_key: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM tool_calls WHERE issue_key=?",
+                (issue_key,),
+            ).fetchone()
+        return int(row[0])
+
+    def has_tool_call_after(self, issue_key: str, after_id: int) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tool_calls WHERE issue_key=? AND id>? LIMIT 1",
+                (issue_key, after_id),
+            ).fetchone()
+        return row is not None
+
     def has_successful_tool_call(self, issue_key: str, tool: str) -> bool:
         with self._lock:
             row = self._conn.execute(

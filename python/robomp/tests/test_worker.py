@@ -8,6 +8,7 @@ whether the workspace's omp session directory already holds a JSONL transcript.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import stat
 from collections.abc import Callable
 from functools import partial
@@ -19,7 +20,9 @@ import pytest
 
 from robomp import worker
 from robomp.config import Settings
+from robomp.db import Database
 from robomp.git_ops import DirtyState
+from robomp.host_tools import build as build_host_tools
 
 
 class _FakeRpcClient:
@@ -35,7 +38,9 @@ class _FakeRpcClient:
         self.kwargs = kwargs
         self.on_prompt = on_prompt
         self.prompts: list[str] = []
+        self.tool_start_listeners: list[Callable[[Any], None]] = []
         self.tool_end_listeners: list[Callable[[Any], None]] = []
+        self._call_ids = itertools.count(1)
         self.host_tool_completed_listeners: list[Callable[[Any], None]] = []
         self.set_todos_calls: list[list[dict]] = []
         self.get_todos_calls = 0
@@ -51,6 +56,9 @@ class _FakeRpcClient:
 
     def install_headless_ui(self) -> None:
         pass
+
+    def on_tool_execution_start(self, cb) -> None:
+        self.tool_start_listeners.append(cb)
 
     def on_tool_execution_end(self, cb) -> None:
         self.tool_end_listeners.append(cb)
@@ -74,8 +82,20 @@ class _FakeRpcClient:
         self.get_todos_calls += 1
         return ()
 
-    def emit_tool_end(self, tool_name: str, *, result: Any = None, is_error: bool | None = None) -> None:
-        event = SimpleNamespace(tool_name=tool_name, result={} if result is None else result, is_error=is_error)
+    def emit_tool_end(
+        self, tool_name: str, *, result: Any = None, is_error: bool | None = None, args: Any = None
+    ) -> None:
+        tool_call_id = f"call-{next(self._call_ids)}"
+        # omp reports every call's start before its end, including calls it rejects.
+        start = SimpleNamespace(tool_call_id=tool_call_id, tool_name=tool_name, args=args)
+        for cb in self.tool_start_listeners:
+            cb(start)
+        event = SimpleNamespace(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            result={} if result is None else result,
+            is_error=is_error,
+        )
         for cb in self.tool_end_listeners:
             cb(event)
 
@@ -141,7 +161,7 @@ def _make_inputs(
     repo = SimpleNamespace(full_name="acme/widgets", owner="acme", name="widgets")
     issue = SimpleNamespace(repo="acme/widgets", number=1, title="bug")
 
-    db = SimpleNamespace(set_event_model=lambda _did, _model: None, get_issue=lambda _key: None)
+    db = Database(tmp_path / "robomp.sqlite")
     github = SimpleNamespace()
 
     inputs = worker.TaskInputs(
@@ -691,6 +711,41 @@ async def test_run_rpc_stops_reminding_after_terminal_tool(
     fake = _FakeRpcClient.instances[0]
     # kickoff + 1 reminder; second reminder NOT sent because gh_open_pr fired.
     assert len(fake.prompts) == 2, fake.prompts
+
+
+@pytest.mark.asyncio
+async def test_run_rpc_records_host_tool_call_rejected_before_execute(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-tool call omp rejects before `execute()` still leaves a `tool_calls` row."""
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr("robomp.worker.host_tools.build", build_host_tools)
+
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        client.emit_tool_end(
+            "classify_pr",
+            args={"rank": "urgent"},
+            result={"content": [{"type": "text", "text": "rank must be one of: low, medium, high"}]},
+            is_error=True,
+        )
+
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+
+    rows = inputs.db._conn.execute("SELECT tool, args_json, error FROM tool_calls").fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("classify_pr", '{"rank":"urgent"}', "rejected before execute(); rank must be one of: low, medium, high")
+    ]
 
 
 @pytest.mark.asyncio
