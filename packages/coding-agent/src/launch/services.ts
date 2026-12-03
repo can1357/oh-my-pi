@@ -423,14 +423,14 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	// The daemon counts from the launch on its monotonic clock; `startedAt` is its wall clock, which this
-	// process's may not match. An older daemon does not say: count from `startedAt`.
-	const sinceLaunchMs = opened.launchedMsAgo ?? Date.now() - launched.startedAt;
-	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - sinceLaunchMs);
+	// The daemon ends the wait at the launch's own deadline, on its monotonic clock, so the time this
+	// reply and the wait request spend between the processes counts too. An older daemon ignores
+	// `launchTimeoutMs` and waits `timeoutMs` from the request: the launch was moments ago.
+	const readyTimeoutMs = proc.ready?.timeoutMs ?? 0;
 	try {
 		const waited = await request(
 			session,
-			{ op: "wait", unit: ref, for: "ready", timeoutMs },
+			{ op: "wait", unit: ref, for: "ready", timeoutMs: readyTimeoutMs, launchTimeoutMs: readyTimeoutMs },
 			signal ? AbortSignal.any([signal, readyInterrupt]) : readyInterrupt,
 		);
 		track(session, waited.unit);

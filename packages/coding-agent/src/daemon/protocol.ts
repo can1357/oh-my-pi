@@ -98,12 +98,6 @@ export interface OpenResult {
 	lease?: string;
 	/** The request created the unit rather than adopting a live one. */
 	created: boolean;
-	/**
-	 * `proc` units this daemon image launched: milliseconds since the latest launch, on the
-	 * daemon's monotonic clock. A client counts a readiness wait from it, not from `startedAt`,
-	 * since its wall clock may differ from the daemon's or step meanwhile.
-	 */
-	launchedMsAgo?: number;
 }
 
 /** Control-mode operations. */
@@ -130,7 +124,19 @@ export type DaemonOp =
 			cursor?: number;
 			timeoutMs: number;
 	  }
-	| { op: "wait"; unit: UnitRef; for: "ready" | "exit"; pattern?: string; timeoutMs: number }
+	| {
+			op: "wait";
+			unit: UnitRef;
+			for: "ready" | "exit";
+			pattern?: string;
+			timeoutMs: number;
+			/**
+			 * End the wait this long after the unit's latest launch, on the daemon's clock, instead of
+			 * `timeoutMs` after this request: the time a reply and the next request spend between the
+			 * processes counts too. An older daemon ignores it and waits `timeoutMs`.
+			 */
+			launchTimeoutMs?: number;
+	  }
 	| { op: "send"; unit: UnitRef; data?: string; signal?: DaemonSignal }
 	/** Abort this connection's in-flight `wait`/follow-`logs` request. */
 	| { op: "cancel"; requestId: string }

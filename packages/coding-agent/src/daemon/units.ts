@@ -111,7 +111,8 @@ interface ProcRuntime {
 	launch: number;
 	/**
 	 * `performance.now()` at this image's latest launch; absent for a process an earlier image
-	 * launched. Uptime counts from it, so a step of the wall clock does not move it.
+	 * launched. Uptime and a launch's ready deadline count from it, so a step of the wall clock
+	 * does not move them.
 	 */
 	launchedAt?: number;
 	log?: UnitLog;
@@ -190,6 +191,15 @@ function identity(kind: string, scope: UnitScope, key: string): string {
 
 function copySnapshot(snapshot: UnitSnapshot): UnitSnapshot {
 	return { ...snapshot, pids: [...snapshot.pids], readyPending: snapshot.readyPending && [...snapshot.readyPending] };
+}
+
+/**
+ * Milliseconds since the unit's latest launch: on the monotonic clock for a launch of this image,
+ * else from the recorded wall-clock start, the one clock both images share.
+ */
+function msSinceLaunch(snapshot: UnitSnapshot, runtime: ProcRuntime | undefined): number {
+	const launchedAt = runtime?.launchedAt;
+	return launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - launchedAt;
 }
 
 async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
@@ -684,13 +694,7 @@ export class UnitTable {
 			}
 		}
 		this.#assertNotDetached(entry);
-		const launchedAt = entry.procRuntime?.launchedAt;
-		return {
-			unit: copySnapshot(entry.snapshot),
-			lease,
-			created,
-			launchedMsAgo: launchedAt === undefined ? undefined : performance.now() - launchedAt,
-		};
+		return { unit: copySnapshot(entry.snapshot), lease, created };
 	}
 
 	release(connection: UnitConnection, leaseId: string): DaemonResults["release"] {
@@ -843,7 +847,12 @@ export class UnitTable {
 			if (operation.for === "exit") return isTerminal(entry.snapshot.state);
 			return readyObserved() || isTerminal(entry.snapshot.state);
 		};
-		const woke = await this.#waitFor(entry, condition, operation.timeoutMs, signal);
+		// A launch timeout ends the wait at the launch's own deadline, however late the request came.
+		const timeoutMs =
+			operation.launchTimeoutMs === undefined
+				? operation.timeoutMs
+				: operation.launchTimeoutMs - msSinceLaunch(entry.snapshot, entry.procRuntime);
+		const woke = await this.#waitFor(entry, condition, timeoutMs, signal);
 		if (signal?.aborted) throw new Error(`Unit ${entry.snapshot.key} wait cancelled`);
 		this.#assertNotDetached(entry);
 		if (generationEnded()) {
@@ -2253,9 +2262,7 @@ export class UnitTable {
 		const restart = snapshot.policy.restart;
 		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
 		if (shouldRestart && !this.#shuttingDown) {
-			// A launch of an earlier image has only the recorded wall-clock start, the one clock both images share.
-			const uptime =
-				runtime.launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - runtime.launchedAt;
+			const uptime = msSinceLaunch(snapshot, runtime);
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
 			snapshot.restartCount++;
 			snapshot.readyAt = undefined;

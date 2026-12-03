@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A jump of the system clock (an NTP correction, a resumed VM) no longer stretches or cuts short the daemon's waits: a service's ready timeout, the reconnect grace before an idle stop, the restart backoff after a crash, the waits for the daemon to start and to exit, a language server's startup timeout, and the retry and save delays of shared locks, provider slots and text prediction
+- Fixed the daemon's timeouts and retry delays (service ready timeouts, idle grace periods, crash backoff, daemon start) running long or ending early when the system clock jumps ([#21371](https://github.com/can1357/oh-my-pi/pull/21371) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 

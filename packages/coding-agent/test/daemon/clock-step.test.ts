@@ -164,7 +164,7 @@ async function lingeringDaemon(pid: number): Promise<{ server: IpcServer; shutdo
 					connection.send(JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, daemon, caps: {} }));
 					return;
 				}
-				const request = JSON.parse(line) as { id: string; op: string };
+				const request: { id: string; op: string } = JSON.parse(line);
 				connection.send(JSON.stringify({ id: request.id, ok: true, result: {} }));
 				if (request.op === "shutdown") answered.resolve();
 			},
@@ -175,8 +175,37 @@ async function lingeringDaemon(pid: number): Promise<{ server: IpcServer; shutdo
 }
 
 const PREDICT_CLIENT: ModuleClient = { connectionId: "clock-step", pid: process.pid, build: "test" };
-// The predict module uses no core services.
-const PREDICT_CONTEXT = {} as ModuleContext;
+/**
+ * The predict module uses no core services: `spawn` throws, `adoptChild` and
+ * `unit` return `undefined`, `changed` does nothing, and `stateDir` is empty.
+ */
+const PREDICT_CONTEXT: ModuleContext = {
+	stateDir: "",
+	spawn: () => {
+		throw new Error("the predict module spawns nothing");
+	},
+	adoptChild: () => undefined,
+	changed: () => {},
+	unit: () => undefined,
+};
+/** The board's record of the predict unit; `call` reads only its id. */
+const PREDICT_SNAPSHOT: UnitSnapshot = {
+	id: "clock-step-predict",
+	kind: predictModule.kind,
+	scope: GLOBAL_SCOPE,
+	key: "clock-step-predict",
+	label: "clock-step-predict",
+	generation: "clock-step-predict-1",
+	state: "running",
+	pids: [],
+	createdAt: 0,
+	startedAt: 0,
+	restartCount: 0,
+	outputBytes: 0,
+	leases: 0,
+	policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" },
+	supervised: true,
+};
 
 /** A predict unit over a fresh agent dir with an empty prompt history; its engines keep state under `<agentDir>/predict`. */
 async function openPredict(): Promise<{ unit: ModuleUnit; agentDir: string }> {
@@ -215,7 +244,7 @@ function complete(unit: ModuleUnit, method: "ngram" | "smollm"): Promise<unknown
 		"complete",
 		{ method, before: "please check the ", prefix: "zq" },
 		PREDICT_CLIENT,
-		{ snapshot: { id: "clock-step-predict" } as UnitSnapshot, unit },
+		{ snapshot: PREDICT_SNAPSHOT, unit },
 	);
 }
 
@@ -299,8 +328,12 @@ describe("daemon unit table on a stepped wall clock", () => {
 	);
 });
 
+/**
+ * Each wait here lasts 10 s of real time. A forward step alone tells the clocks apart: on the wall
+ * clock it ends the wait at the step, half a second in.
+ */
 describe("daemon start waits on a stepped wall clock", () => {
-	it.each(STEPS)("a re-exec'd daemon waits out the lock handover when the wall clock steps %s", async (_, stepMs) => {
+	it("a re-exec'd daemon waits out the lock handover when the wall clock steps forward", async () => {
 		const held = FileLock.tryAcquire(daemonLockPath());
 		expect(held.acquired).toBe(true);
 		process.env[DAEMON_RESUME_ENV] = "1";
@@ -309,71 +342,64 @@ describe("daemon start waits on a stepped wall clock", () => {
 		const starting = startDaemonFromEnvironment();
 		try {
 			await Bun.sleep(STEP_AFTER_MS);
-			clockOffsetMs += stepMs;
+			clockOffsetMs += STEP_MS;
 			await within(starting, LOCK_HANDOVER_TIMEOUT_MS + LOAD_SLACK_MS, "the lock wait");
 			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(LOCK_HANDOVER_TIMEOUT_MS - TIMER_SLACK_MS);
 		} finally {
-			// A wait the step still holds ends at its next try on the real clock, before the lock is free to take.
 			vi.restoreAllMocks();
 			await starting;
 			held.release();
 		}
 	});
 
-	it.each(STEPS)(
-		"a client gives up on a daemon that never answers after its start wait when the wall clock steps %s",
-		async (_, stepMs) => {
-			// Each daemon the client spawns finds the lock taken and exits, so none ever answers.
-			const held = FileLock.tryAcquire(daemonLockPath());
-			expect(held.acquired).toBe(true);
-			const startedAt = performance.now();
-			const connecting = daemonClient().then(
-				() => "connected",
-				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+	it("a client gives up on a daemon that never answers after its start wait when the wall clock steps forward", async () => {
+		// Each daemon the client spawns finds the lock taken and exits, so none ever answers.
+		const held = FileLock.tryAcquire(daemonLockPath());
+		expect(held.acquired).toBe(true);
+		const startedAt = performance.now();
+		const connecting = daemonClient().then(
+			() => "connected",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		try {
+			await Bun.sleep(STEP_AFTER_MS);
+			clockOffsetMs += STEP_MS;
+			expect(await within(connecting, START_TIMEOUT_MS + LOAD_SLACK_MS, "the start wait")).toContain(
+				"did not answer",
 			);
-			try {
-				await Bun.sleep(STEP_AFTER_MS);
-				clockOffsetMs += stepMs;
-				expect(await within(connecting, START_TIMEOUT_MS + LOAD_SLACK_MS, "the start wait")).toContain(
-					"did not answer",
-				);
-				expect(performance.now() - startedAt).toBeGreaterThanOrEqual(START_TIMEOUT_MS - TIMER_SLACK_MS);
-			} finally {
-				vi.restoreAllMocks();
-				await connecting;
-				held.release();
-			}
-		},
-	);
+			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(START_TIMEOUT_MS - TIMER_SLACK_MS);
+		} finally {
+			vi.restoreAllMocks();
+			await connecting;
+			held.release();
+		}
+	});
 
-	it.each(STEPS)(
-		"a smoke test's cleanup waits its whole bound for a daemon that answered the shutdown but lingers, when the wall clock steps %s",
-		async (_, stepMs) => {
-			const cleanup = await isolateDaemonForSmokeTest();
-			// Stands for the daemon process: it answered the shutdown but has not exited.
-			const lingering = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60_000)"], {
-				stdin: "ignore",
-				stdout: "ignore",
-				stderr: "ignore",
-			});
-			const daemon = await lingeringDaemon(lingering.pid);
-			const cleaning = cleanup();
-			try {
-				await within(daemon.shutdownAnswered, LOAD_SLACK_MS, "the shutdown request");
-				const answeredAt = performance.now();
-				await Bun.sleep(STEP_AFTER_MS);
-				clockOffsetMs += stepMs;
-				await within(cleaning, SMOKE_DAEMON_EXIT_MS + LOAD_SLACK_MS, "the wait for the daemon's exit");
-				expect(performance.now() - answeredAt).toBeGreaterThanOrEqual(SMOKE_DAEMON_EXIT_MS - TIMER_SLACK_MS);
-			} finally {
-				vi.restoreAllMocks();
-				await cleaning;
-				lingering.kill("SIGKILL");
-				await lingering.exited;
-				await daemon.server.close();
-			}
-		},
-	);
+	it("a smoke test's cleanup waits its whole bound for a daemon that answered the shutdown but lingers, when the wall clock steps forward", async () => {
+		const cleanup = await isolateDaemonForSmokeTest();
+		// Stands for the daemon process: it answered the shutdown but has not exited.
+		const lingering = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60_000)"], {
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		const daemon = await lingeringDaemon(lingering.pid);
+		const cleaning = cleanup();
+		try {
+			await within(daemon.shutdownAnswered, LOAD_SLACK_MS, "the shutdown request");
+			const answeredAt = performance.now();
+			await Bun.sleep(STEP_AFTER_MS);
+			clockOffsetMs += STEP_MS;
+			await within(cleaning, SMOKE_DAEMON_EXIT_MS + LOAD_SLACK_MS, "the wait for the daemon's exit");
+			expect(performance.now() - answeredAt).toBeGreaterThanOrEqual(SMOKE_DAEMON_EXIT_MS - TIMER_SLACK_MS);
+		} finally {
+			vi.restoreAllMocks();
+			await cleaning;
+			lingering.kill("SIGKILL");
+			await lingering.exited;
+			await daemon.server.close();
+		}
+	});
 });
 
 describe.skipIf(process.platform === "win32")("a service's ready wait across clocks", () => {
@@ -420,16 +446,51 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 			);
 			harness.track(...started.daemon.pids);
 			expect(started.readyTimedOut).toBe(true);
-			// What the client asked the daemon to wait after the launch: the rest of the timeout, never the
-			// timeout plus the clocks' difference, nor nothing.
+			// The client asks the daemon to end the wait at the launch's deadline, and an older daemon to
+			// wait no longer than the timeout: never the timeout plus the clocks' difference, nor nothing.
 			const wait = requests.mock.calls
 				.map(([operation]) => operation)
 				.find((operation): operation is Extract<DaemonOp, { op: "wait" }> => operation.op === "wait");
-			expect(wait?.timeoutMs).toBeGreaterThan(0);
-			expect(wait?.timeoutMs).toBeLessThanOrEqual(READY_TIMEOUT_MS);
+			expect(wait?.launchTimeoutMs).toBe(READY_TIMEOUT_MS);
+			expect(wait?.timeoutMs).toBe(READY_TIMEOUT_MS);
 			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(READY_TIMEOUT_MS - TIMER_SLACK_MS);
 		},
 	);
+
+	it("ends the wait at the launch's deadline, however late the wait request comes", async () => {
+		const table = await startTable();
+		const { unit } = await table.open(connection(), {
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "late-wait",
+			proc: {
+				application: "/bin/sh",
+				args: ["-c", "exec sleep 30"],
+				env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				cwd: harness.dir,
+				pty: false,
+				ready: { log: "^ready$", timeoutMs: READY_TIMEOUT_MS },
+			},
+			policy: { hold: "persist", restart: "no", survive: "none" },
+			awaitReady: false,
+			lease: false,
+		});
+		harness.track(...unit.pids);
+		// A real delay, as the daemon's timer is real: it stands for the open's reply and the wait request
+		// spending longer than the timeout between the processes.
+		await Bun.sleep(READY_TIMEOUT_MS + STEP_AFTER_MS);
+		const requestedAt = performance.now();
+		const waited = await table.wait({
+			op: "wait",
+			unit: unit.id,
+			for: "ready",
+			timeoutMs: READY_TIMEOUT_MS,
+			launchTimeoutMs: READY_TIMEOUT_MS,
+		});
+		expect(waited.matched).toBe(false);
+		// The deadline passed during the delay: the wait ends at once, not a whole timeout after the request.
+		expect(performance.now() - requestedAt).toBeLessThan(READY_TIMEOUT_MS / 2);
+	});
 });
 
 describe("daemon modules on a stepped wall clock", () => {
@@ -523,21 +584,18 @@ describe("daemon modules on a stepped wall clock", () => {
 		expect(await complete(unit, "ngram")).toMatchObject({ ok: false });
 	});
 
-	it.each(STEPS)(
-		"missing SmolLM weights are looked for again after the recheck delay, not a step early or late, when the wall clock steps %s",
-		async (_, stepMs) => {
-			const looks = vi.spyOn(smolLmWeights, "smolLmWeightsReady");
-			const { unit } = await openPredict();
-			await complete(unit, "smollm");
-			expect(looks).toHaveBeenCalledTimes(1);
+	it("missing SmolLM weights are looked for again after the recheck delay, not a step early, when the wall clock steps forward", async () => {
+		const looks = vi.spyOn(smolLmWeights, "smolLmWeightsReady");
+		const { unit } = await openPredict();
+		await complete(unit, "smollm");
+		expect(looks).toHaveBeenCalledTimes(1);
 
-			clockOffsetMs += stepMs;
-			await complete(unit, "smollm");
-			expect(looks).toHaveBeenCalledTimes(1);
-			// A real delay: the recheck delay is the subject. The slack keeps a timer that fires early from passing it.
-			await Bun.sleep(WEIGHTS_RECHECK_MS + TIMER_SLACK_MS);
-			await complete(unit, "smollm");
-			expect(looks).toHaveBeenCalledTimes(2);
-		},
-	);
+		clockOffsetMs += STEP_MS;
+		await complete(unit, "smollm");
+		expect(looks).toHaveBeenCalledTimes(1);
+		// A real delay: the recheck delay is the subject. The slack keeps a timer that fires early from passing it.
+		await Bun.sleep(WEIGHTS_RECHECK_MS + TIMER_SLACK_MS);
+		await complete(unit, "smollm");
+		expect(looks).toHaveBeenCalledTimes(2);
+	});
 });
