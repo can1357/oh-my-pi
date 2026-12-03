@@ -76,10 +76,11 @@ describe("InputController.handleFollowUp image forwarding", () => {
 		expect(t.handleGoalModeCommand).toHaveBeenCalledWith(
 			'set Ship the release <IMG id="1" path="local://draft.png"/>',
 			{
-			images: [image],
-			imageLinks: ["local://draft.png"],
-			richText: ["set Ship the release ", { type: "image", n: 1, link: "local://draft.png" }],
-		});
+				images: [image],
+				imageLinks: ["local://draft.png"],
+				richText: ["set Ship the release ", { type: "image", n: 1, link: "local://draft.png" }],
+			},
+		);
 		expect(t.editor.pendingImages).toEqual([]);
 		expect(t.editor.pendingImageLinks).toEqual([]);
 	});

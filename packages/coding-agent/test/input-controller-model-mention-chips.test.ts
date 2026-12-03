@@ -87,8 +87,6 @@ describe("model mention chips", () => {
 		const rich = [{ ...OPUS, agent: "m1" }, ' review <model agent="m9" name="X"/>'];
 		ctx.composer.setRichText(rich);
 		term.press("enter");
-		expect(submitted).toEqual([
-			['<MDL id="1" agent="m1" name="Opus"/> review <model agent="m9" name="X"/>', rich],
-		]);
+		expect(submitted).toEqual([['<MDL id="1" agent="m1" name="Opus"/> review <model agent="m9" name="X"/>', rich]]);
 	});
 });

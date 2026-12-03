@@ -955,9 +955,7 @@ describe("AgentSession aside delivery", () => {
 			for (const [method, text] of [first, second]) await queueMentionVia[method](session, text);
 		});
 		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toEqual([
-			texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"')) - 1,
-		]);
+		expect(notices).toEqual([texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"')) - 1]);
 		expect(texts).toContain(plain);
 	});
 

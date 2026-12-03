@@ -187,9 +187,7 @@ describe("parser and secret projections", () => {
 		expect(clip.richtextJson).not.toContain(value);
 		expect(clip.text).toBe("ssh://@s:deploy@host @s:deploy");
 		expect(collectSecretIdsFromRichText(masked)).toEqual(new Set([named.id]));
-		expect(richTextToLlmText(masked, { obfuscator })).toBe(
-			`<ATT id="1">\nssh://${token}@host ${token}\n</ATT>`,
-		);
+		expect(richTextToLlmText(masked, { obfuscator })).toBe(`<ATT id="1">\nssh://${token}@host ${token}\n</ATT>`);
 	});
 
 	it("reads legacy and XML media/model tags without teaching those encodings to typed input", () => {
@@ -241,7 +239,12 @@ describe("parser and secret projections", () => {
 			[image],
 		);
 		const turn2 = refs.bindSubmission(
-			["Second ", { type: "image", n: 1, dims: { w: 64, h: 64 } }, " with ", { type: "model", selector: "anthropic/opus", agent: "m1", name: "Opus" }],
+			[
+				"Second ",
+				{ type: "image", n: 1, dims: { w: 64, h: 64 } },
+				" with ",
+				{ type: "model", selector: "anthropic/opus", agent: "m1", name: "Opus" },
+			],
 			[image],
 		);
 		expect(richTextToLlmText(turn1.richText!)).toBe(
@@ -260,7 +263,12 @@ describe("parser and secret projections", () => {
 		const resolver = buildWireReferenceResolver(
 			[
 				{ role: "user", content: [{ type: "text", text: "First" }, image], richText: turn1.richText, timestamp: 1 },
-				{ role: "user", content: [{ type: "text", text: "Second" }, image], richText: turn2.richText, timestamp: 2 },
+				{
+					role: "user",
+					content: [{ type: "text", text: "Second" }, image],
+					richText: turn2.richText,
+					timestamp: 2,
+				},
 			],
 			[{ agent: "m1", selector: "anthropic/opus", name: "Opus" }],
 		);
