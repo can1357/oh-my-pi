@@ -472,17 +472,18 @@ export class AppFrame {
 	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
 	readonly dictationLevel: Signal<number> = signal(0);
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
-	#startupKeys: (() => void) | undefined;
+	#startupKeys: ((replay?: boolean) => void) | undefined;
 
 	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupKeys}. */
-	holdStartupKeys(release: () => void): void {
+	holdStartupKeys(release: (replay?: boolean) => void): void {
 		this.#startupKeys = release;
 	}
 
-	/** Drop the prepaint's emergency keys (the interactive mode's key handlers took over). */
-	releaseStartupKeys(): void {
-		this.#startupKeys?.();
+	/** Drop the prepaint handler; only an initialized input pipeline may replay its buffered paste. */
+	releaseStartupKeys(options?: { replay: boolean }): void {
+		const release = this.#startupKeys;
 		this.#startupKeys = undefined;
+		release?.(options?.replay);
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 

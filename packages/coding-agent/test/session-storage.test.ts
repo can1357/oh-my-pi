@@ -296,6 +296,14 @@ describe("deleteSessionWithArtifacts", () => {
 			const name = table.split(" ")[0];
 			db.run(`INSERT INTO ${name} (session_id, ${value}) VALUES (?, 'old'), ('other-session', 'live')`, [sessionId]);
 		}
+		db.run(`
+CREATE TABLE composer_prediction_offers (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL);
+CREATE TABLE composer_prediction_accepts (
+	offer_id INTEGER PRIMARY KEY REFERENCES composer_prediction_offers(id) ON DELETE CASCADE
+);
+		`);
+		db.run("INSERT INTO composer_prediction_offers VALUES (1, ?), (2, 'other-session')", [sessionId]);
+		db.run("INSERT INTO composer_prediction_accepts VALUES (1), (2)");
 		db.close();
 		// Nested subagent transcript under the artifacts dir, like a real run leaves.
 		const nestedPath = path.join(artifactsDir(), "subagent.jsonl");
@@ -316,6 +324,8 @@ describe("deleteSessionWithArtifacts", () => {
 		expect(column(historyDbPath, "SELECT prompt FROM history")).toEqual(["other prompt"]);
 		expect(column(historyDbPath, "SELECT session_id FROM session_titles")).toEqual(["other-session"]);
 		expect(column(historyDbPath, "SELECT session_id FROM session_recaps")).toEqual(["other-session"]);
+		expect(column(historyDbPath, "SELECT session_id FROM composer_prediction_offers")).toEqual(["other-session"]);
+		expect(column(historyDbPath, "SELECT CAST(offer_id AS TEXT) FROM composer_prediction_accepts")).toEqual(["2"]);
 		const ftsSql = "SELECT h.prompt FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?";
 		expect(column(historyDbPath, ftsSql, `"${marker}"`)).toEqual([]);
 		for (const table of statsTables) expect(column(statsDbPath, `SELECT session_file FROM ${table}`)).toEqual([keep]);

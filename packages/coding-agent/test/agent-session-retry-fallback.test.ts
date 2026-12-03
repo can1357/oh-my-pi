@@ -1674,9 +1674,9 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an id-prefixed wildcard entry re-prefixing the bare id",
-			model: FLASH,
+			model: "google/gemini-3.5-flash",
 			chains: { "google/*": ["openrouter/google/*"] },
-			to: "openrouter/google/gemini-2.5-flash",
+			to: "openrouter/google/gemini-3.5-flash",
 			role: "google/*",
 		},
 		{
@@ -2774,12 +2774,26 @@ describe("AgentSession retry fallback", () => {
 
 	it("keeps exact @-suffixed model IDs in fallback selectors", async () => {
 		const vertex = "google-vertex/claude-opus-4-8@default";
-		const { session, requested } = h.fallback({ model: MINI, chains: [vertex], respond: { [MINI]: [RATE_LIMITED] } });
+		// Vertex partner rows carry a `{project}`/`{location}` URL template; the registry only offers them
+		// once both are configured.
+		const savedEnv = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"].map(key => [key, process.env[key]] as const);
+		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
+		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
+		try {
+			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"));
+			const { session, requested } = h.fallback({
+				model: MINI,
+				chains: [vertex],
+				respond: { [MINI]: [RATE_LIMITED] },
+			});
 
-		await turn(session);
+			await turn(session);
 
-		expect(requested).toEqual([MINI, vertex]);
-		expect(sel(session.model!)).toBe(vertex);
+			expect(requested).toEqual([MINI, vertex]);
+			expect(sel(session.model!)).toBe(vertex);
+		} finally {
+			for (const [key, value] of savedEnv) restoreEnvValue(key, value);
+		}
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {

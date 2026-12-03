@@ -96,6 +96,35 @@ export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undef
 	return undefined;
 }
 
+/** `process.platform` values an MCP server's `platforms` list may name. */
+const MCP_PLATFORMS: Record<NodeJS.Platform, true> = {
+	aix: true,
+	android: true,
+	cygwin: true,
+	darwin: true,
+	freebsd: true,
+	haiku: true,
+	linux: true,
+	netbsd: true,
+	openbsd: true,
+	sunos: true,
+	win32: true,
+};
+
+/**
+ * Parse an MCP `platforms` list. Anything but an array of known `process.platform`
+ * values is dropped, so a typo such as `"windows"` cannot hide the server everywhere.
+ */
+export function parseMcpPlatforms(value: unknown): NodeJS.Platform[] | undefined {
+	if (
+		!Array.isArray(value) ||
+		!value.every(entry => typeof entry === "string" && Object.hasOwn(MCP_PLATFORMS, entry))
+	) {
+		return undefined;
+	}
+	return value as NodeJS.Platform[];
+}
+
 /**
  * Parse a comma-separated string into an array of trimmed, non-empty strings.
  */
@@ -217,6 +246,7 @@ export interface ParsedAgentFields {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
 	readSummarize?: boolean;
+	memory?: boolean;
 	blocking?: boolean;
 	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
@@ -293,6 +323,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const blocking = parseBoolean(frontmatter.blocking);
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
+	const memory = parseBoolean(frontmatter.memory);
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -320,6 +351,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		structured,
 		autoloadSkills,
 		readSummarize,
+		memory,
 		prewalk,
 		advisor,
 	};

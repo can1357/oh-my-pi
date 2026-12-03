@@ -5,7 +5,9 @@
 //! selects entries with it, [`crate::grep`] and ast-grep discovery restrict the
 //! files they read with it, so one pattern means the same paths everywhere.
 //! Patterns use [`crate::pattern`] syntax against `/`-separated walk-relative
-//! paths, after pi's normalisation: backslashes become `/`, unclosed `{`
+//! paths, after pi's normalisation: backslashes become `/`, a closed `{…}`
+//! group without a top-level `,` is literal text (`{rule}*.md` names files
+//! starting `{rule}`, as in shell brace expansion), unclosed `{`
 //! groups are closed, and in recursive mode a pattern without `/` that does
 //! not start with `**` (and is not an exact brace union) matches at any
 //! depth, as if prefixed with `**/`. The same compiled glob also prunes the
@@ -40,11 +42,12 @@ pub struct Selector {
 	git:          bool,
 }
 
-/// pi's normalisation: backslashes become `/`, a recursive pattern without
-/// `/` that neither starts with `**` nor is an exact brace union gets a
-/// `**/` prefix, and unclosed `{` groups are closed.
+/// pi's normalisation: backslashes become `/`, comma-less `{…}` groups become
+/// literal braces, a recursive pattern without `/` that neither starts with
+/// `**` nor is an exact brace union gets a `**/` prefix, and unclosed `{`
+/// groups are closed.
 fn build_pattern(pattern: &str, recursive: bool) -> String {
-	let normalized = pattern.replace('\\', "/");
+	let normalized = escape_literal_braces(&pattern.replace('\\', "/"));
 	let mut out = if !recursive
 		|| normalized.contains('/')
 		|| normalized.starts_with("**")
@@ -57,6 +60,64 @@ fn build_pattern(pattern: &str, recursive: bool) -> String {
 	let opens = out.bytes().filter(|&b| b == b'{').count();
 	let closes = out.bytes().filter(|&b| b == b'}').count();
 	out.extend(std::iter::repeat_n('}', opens.saturating_sub(closes)));
+	out
+}
+
+/// Escapes each closed `{…}` group that has no top-level `,`, so it matches
+/// its braces literally instead of being a one-alternative union. Braces
+/// inside a `[…]` class are already literal and stay untouched; unclosed
+/// groups are left for [`build_pattern`] to close.
+fn escape_literal_braces(pattern: &str) -> String {
+	let bytes = pattern.as_bytes();
+	if !bytes.contains(&b'{') {
+		return pattern.to_owned();
+	}
+	// (index of `{`, saw a top-level `,`) per open group.
+	let mut open: Vec<(usize, bool)> = Vec::new();
+	let mut literal: Vec<usize> = Vec::new();
+	let mut i = 0;
+	while i < bytes.len() {
+		match bytes[i] {
+			b'[' => {
+				let mut j = i + 1;
+				if matches!(bytes.get(j), Some(b'!' | b'^')) {
+					j += 1;
+				}
+				if bytes.get(j) == Some(&b']') {
+					j += 1;
+				}
+				if let Some(close) = bytes[j.min(bytes.len())..].iter().position(|&b| b == b']') {
+					i = j + close;
+				}
+			},
+			b'{' => open.push((i, false)),
+			b',' => {
+				if let Some(group) = open.last_mut() {
+					group.1 = true;
+				}
+			},
+			b'}' => {
+				if let Some((start, false)) = open.pop() {
+					literal.push(start);
+					literal.push(i);
+				}
+			},
+			_ => {},
+		}
+		i += 1;
+	}
+	if literal.is_empty() {
+		return pattern.to_owned();
+	}
+	literal.sort_unstable();
+	let mut out = String::with_capacity(pattern.len() + literal.len());
+	let mut last = 0;
+	for at in literal {
+		out.push_str(&pattern[last..at]);
+		out.push('\\');
+		last = at;
+	}
+	out.push_str(&pattern[last..]);
 	out
 }
 
@@ -421,6 +482,13 @@ mod tests {
 		assert_eq!(build_pattern("*.{ts,js}", true), "**/*.{ts,js}");
 		assert_eq!(build_pattern("{alpha.txt,beta.txt}", true), "{alpha.txt,beta.txt}");
 		assert_eq!(build_pattern("{*.ts,*.tsx}", true), "**/{*.ts,*.tsx}");
+		assert_eq!(build_pattern("{rule}*.md", true), "**/\\{rule\\}*.md");
+		assert_eq!(build_pattern("{a{b},c}", true), "**/{a\\{b\\},c}");
+		assert_eq!(build_pattern("[{]rule[}]*.md", true), "**/[{]rule[}]*.md");
+		assert_eq!(build_pattern("{rule", true), "**/{rule}");
+		let literal = Selector::new("notes/{rule}*.md", true).expect("compile");
+		assert!(literal.matches(b"notes/{rule} a.md"));
+		assert!(!literal.matches(b"notes/rule a.md"));
 		assert!(Selector::new("*.{ts,tsx,js", true).is_ok());
 	}
 

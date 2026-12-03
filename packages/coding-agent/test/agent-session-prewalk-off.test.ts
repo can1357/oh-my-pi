@@ -60,7 +60,7 @@ describe("AgentSession /prewalk off", () => {
 			settings,
 			collabGuest: false,
 			showStatus: vi.fn(),
-			composer: { setText: vi.fn() },
+			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const run = (command: string) => executeBuiltinSlashCommand(command, { ctx });

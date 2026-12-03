@@ -53,9 +53,13 @@ const STRING_FIELDS = {
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",
 	"--append-system-prompt": "appendSystemPrompt",
+	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
+	"--agent-name": "agentName",
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
+	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
+	"--session-id": "sessionId",
 	"--export": "export",
 } as const;
 
@@ -229,6 +233,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		else result.thinking = thinking;
 	},
 	"--skills": assign("skills", commaList),
+	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
 };
 
@@ -310,6 +315,8 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-claude": true,
 	"--from-codex": true,
 	"--goal": true,
+	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
+	"--session-id": true,
 };
 
 /**

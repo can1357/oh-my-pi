@@ -39,6 +39,7 @@ import {
 } from "./html-form/parse";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
+import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 import type { AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
@@ -484,9 +485,13 @@ async function askFieldByField(
 // =============================================================================
 
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
-export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
+export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits run while the user answers. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Ask";
 	readonly summary = "Ask the user to fill in a form";
 	readonly parameters = askSchema;
@@ -498,8 +503,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	// surface (`ExtensionUiController` has no queue and overwrites the active
 	// dialog on each call), so two concurrent `ask` calls would clobber each
 	// other: the second steals focus and orphans the first, whose promise then
-	// hangs until the user aborts the whole turn.
-	readonly concurrency = "exclusive";
+	// hangs until the user aborts the whole turn. `execute` therefore waits for
+	// every earlier call of its batch, an earlier `ask` included, so the user
+	// also sees those results before answering.
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {}
@@ -573,6 +579,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AskToolDetails>> {
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		// Headless fallback
 		if (!context?.hasUI || !context.ui) {
 			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's

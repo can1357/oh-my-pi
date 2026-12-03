@@ -12,8 +12,6 @@
  * their session identity colour (`agent-identity.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { ThemeSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspAgentProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
@@ -30,7 +28,6 @@ import { shortenPath } from "../../utils/render-utils";
 import { stripGeneratedOutputNotice } from "../../tools/output-meta-format";
 import { AgentThreadNodes } from "../fleet/thread";
 import type { FleetView } from "../fleet/types";
-import { expandKeyLabel } from "../keys/hints";
 import { ErrorText, NoteText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -47,7 +44,7 @@ import {
 	runTally,
 	taskSummary,
 } from "./task/model";
-import { type Line, linesToSpans, nestedResultLines, type RowContext, toolCallDetail } from "./task/rows";
+import { toolCallDetail } from "./task/rows";
 
 /** What the task look draws from (`term.task`). */
 export interface TaskTerm {
@@ -442,36 +439,3 @@ export const taskPresenter: ToolPresenter<Partial<TaskParams>, TaskToolDetails> 
 };
 
 registerToolPresenter("task", taskPresenter);
-
-/**
- * Glyphs of nested rows sent natively (the terminal look draws its theme's). Tern lays
- * them out with its own fonts, kitty-style: U+FE0F icons are wide and bare marks fit a cell.
- */
-const NATIVE_SYMBOLS = new ThemeSymbols({ preset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-
-/**
- * Settled child task snapshots as a tree of agent rows (the task card's
- * nested results; the `task` subprocess view): one `text` node, its rows as
- * spans; the terminal look (`omp.task.nested`) redraws them with the theme's
- * glyphs and agent identity colours.
- */
-export function NestedTaskResults(props: {
-	readonly snapshots: readonly TaskToolDetails[];
-	readonly expanded: boolean;
-}): JSXNode {
-	const cx: RowContext = {
-		glyph: key => NATIVE_SYMBOLS.symbol(key),
-		expandKey: () => expandKeyLabel(currentTheme()),
-		expanded: props.expanded,
-		nowMs: Date.now(),
-		frozen: false,
-	};
-	const lines: Line[] = nestedResultLines(cx, props.snapshots, Number.POSITIVE_INFINITY);
-	return (
-		<text
-			spans={linesToSpans(lines)}
-			wrap="word"
-			term={{ role: "omp.task.nested", snapshots: props.snapshots, expanded: props.expanded }}
-		/>
-	);
-}

@@ -257,16 +257,37 @@ describe("createTerminalDriver terminal quirks", () => {
 
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
+		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
+			tmux: [{ multiplexer: "tmux" }, {}],
+			herdr: [{ multiplexer: "herdr" }, {}],
+			// herdr-core keeps history server-side; ED3 + replay would erase it (#21099).
+			herdrDesktop: [{}, { HC_TERMINAL_ID: "t7" }],
+			tmuxInsideHerdrDesktop: [{ multiplexer: "tmux" }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopConpty: [{ conpty: true }, { HC_TERMINAL_ID: "t7" }],
+			herdrDesktopInOrca: [{ multiplexer: "orca" }, { HC_TERMINAL_ID: "t7" }],
+			// WSL counts as ConPTY, but there the core's Linux pty owns the history.
+			...(process.platform === "linux"
+				? { herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }] }
+				: {}),
+		};
 		const replays: Record<string, boolean | undefined> = {};
-		for (const multiplexer of ["tmux", "herdr"] as const) {
-			const { driver } = await setup({ multiplexer }, {}, { PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
+		for (const [name, [identity, env]] of Object.entries(cases)) {
+			const { driver } = await setup(identity, {}, { ...env, PI_TUI_RESIZE_SCROLLBACK: "rebuild" }, driver => {
 				driver.onReplay(() => {});
 			});
 
-			replays[multiplexer] = driver.replaysOnResize?.();
+			replays[name] = driver.replaysOnResize?.();
 			await driver.stop();
 		}
-		expect(replays).toEqual({ tmux: true, herdr: false });
+		expect(replays).toEqual({
+			tmux: true,
+			herdr: false,
+			herdrDesktop: false,
+			tmuxInsideHerdrDesktop: true,
+			herdrDesktopConpty: true,
+			herdrDesktopInOrca: false,
+			...(process.platform === "linux" ? { herdrDesktopWsl: false } : {}),
+		});
 	});
 
 	it("hands the terminal back once when it goes away, and reports why", async () => {
@@ -281,7 +302,11 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("<restore>");
 	});
 
-	it("declares a terminal whose output stopped draining for good disconnected", async () => {
+	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
+		["a frame", driver => driver.present({ viewport: ["live"], cursor: null })],
+		["a raw (TSP) write", driver => driver.writeRaw("\x1b_tsp\x1b\\")],
+	];
+	it.each(stallingWrites)("declares a terminal that stopped draining %s for good disconnected", async (_, write) => {
 		vi.useFakeTimers();
 		try {
 			let pending = 0;
@@ -290,7 +315,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			const reasons: string[] = [];
 			driver.onDisconnect(reason => reasons.push(reason));
 			pending = 100 * 1024 * 1024;
-			driver.present({ viewport: ["live"], cursor: null });
+			write(driver);
 			vi.advanceTimersByTime(59_000);
 			expect(reasons).toEqual([]);
 			vi.advanceTimersByTime(2_000);
