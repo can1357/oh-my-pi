@@ -2,4 +2,4 @@ The user attached an image as `[Image #{{index}}]` {% if askAnswer %}to their as
 
 Source path: `{{path}}`
 
-The attached image is stored in this file on disk. Use the source path directly with file tools (for example `read {{path}}`) when you need the file itself — to inspect, copy, or upload it.
+The image itself is already attached and visible in your context — do not `read` the file just to look at it again. Use the source path with file tools only when you need the file's bytes — to copy, upload, or pass it to a tool that cannot take an image.
