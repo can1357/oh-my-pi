@@ -7,6 +7,14 @@ import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
+const BROWSER_OVERRIDES = [
+	"PI_BROWSER_RELAY",
+	"PI_BROWSER_TERN",
+	"PI_BROWSER_CMUX",
+	"PI_BROWSER_WEBKIT",
+	"PI_BROWSER_WEBKIT_PATH",
+];
+
 const RELAY_SKIPPED = 'relay skipped (subagent default); pass app: "relay" to drive the user\'s Chrome';
 
 function openText(settings: Record<string, unknown>, taskDepth: number) {
@@ -38,14 +46,17 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser open result, read by the model that opened the tab", () => {
-	// An inherited PI_BROWSER_RELAY overrides browser.relay, so clear it for these opens.
-	const savedRelay = process.env.PI_BROWSER_RELAY;
+	// Inherited browser-selection overrides beat the settings these opens set (PI_BROWSER_TERN=1 opens Tern
+	// even with browser.tern false), so clear them for these opens and restore them after.
+	const saved = Object.fromEntries(BROWSER_OVERRIDES.map(key => [key, process.env[key]]));
 	beforeEach(() => {
-		delete process.env.PI_BROWSER_RELAY;
+		for (const key of BROWSER_OVERRIDES) delete process.env[key];
 	});
 	afterEach(() => {
-		if (savedRelay === undefined) delete process.env.PI_BROWSER_RELAY;
-		else process.env.PI_BROWSER_RELAY = savedRelay;
+		for (const key of BROWSER_OVERRIDES) {
+			if (saved[key] === undefined) delete process.env[key];
+			else process.env[key] = saved[key];
+		}
 	});
 
 	it("tells a subagent which browser its open without app used and that the relay was skipped", async () => {
