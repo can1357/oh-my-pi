@@ -8,8 +8,26 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { createAcpConnection, type AcpSessionFactory } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { ndJsonStream } from "@oh-my-pi/pi-utils/acp";
 import { createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+
+const OWNER_SCRIPT = path.join(import.meta.dir, "acp-session-delete-owner.ts");
+
+/** Reads the owner's two report lines (transcript path, session id) from its stdout. */
+async function readOwnerReport(owner: Bun.Subprocess<"pipe", "pipe", "pipe">) {
+	const reader = owner.stdout.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	while (text.split("\n").length < 3) {
+		const { value, done } = await reader.read();
+		if (done) throw new Error(`owner exited before reporting: ${text}`);
+		text += decoder.decode(value, { stream: true });
+	}
+	reader.releaseLock();
+	const [transcript, sessionId] = text.split("\n");
+	return { transcript: transcript!, sessionId: sessionId! };
+}
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
@@ -162,6 +180,30 @@ describe("ACP session/delete (#19864)", () => {
 			expect(fs.existsSync(artifactsDir)).toBe(false);
 		} finally {
 			await peer.close();
+		}
+	});
+
+	it("session/delete keeps a stored transcript another omp process holds the lease for", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const owner = Bun.spawn([process.execPath, OWNER_SCRIPT, cwd], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: process.env,
+		});
+		const { transcript, sessionId } = await readOwnerReport(owner);
+		const peer = await connectRawPeer(async () => session);
+		try {
+			expect(isSessionLeaseHeld(sessionId)).toBe(true);
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId });
+			expect(deleted.error?.code).toBe(-32003);
+			expect(fs.existsSync(transcript)).toBe(true);
+		} finally {
+			await peer.close();
+			owner.stdin.end();
+			await owner.exited;
 		}
 	});
 

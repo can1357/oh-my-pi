@@ -3541,8 +3541,14 @@ export class AcpAgent implements Agent {
 			(moved ? await this.#findStoredSessionById(moved) : undefined) ??
 			(await this.#findStoredSessionById(sessionId));
 		if (!stored) throw RequestError.resourceNotFound(sessionId);
+		const storage = new FileSessionStorage();
+		if (storage.isSessionOwnedElsewhere(stored.path)) {
+			throw RequestError.sessionBusy("Session is open in another omp process", {
+				reason: "session_owned_elsewhere",
+			});
+		}
 		try {
-			await new FileSessionStorage().deleteSessionWithArtifacts(stored.path);
+			await storage.deleteSessionWithArtifacts(stored.path);
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
 		}
