@@ -1718,30 +1718,44 @@ return await tab.evaluate(refusals => ({
 		await withPage(async page => {
 			// #managed's label cancels its click and sets the box itself, so no click reaches the input. #picked, already
 			// checked, lies over its label and takes its click without changing state; #kept, already checked and
-			// hidden, has a label that cancels its click. #ctl carries a `control` that is no element.
+			// hidden, has a label that cancels its click. #ctl and the label #odd carry a `control` that is no element.
 			await page.setContent(`<input type="checkbox" id="managed" style="pointer-events:none">
 <label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>
 <div style="position:relative"><input type="radio" checked id="picked" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label for="picked" style="display:inline-block;padding:8px 40px">Picked</label></div>
 <input type="radio" checked id="kept" style="pointer-events:none"><label for="kept" onclick="event.preventDefault()">Kept</label>
 <button id="ctl" onclick="this.dataset.clicked = 'yes'">Ctl</button>`);
-			await page.evaluate(`ctl.control = "not an element"`);
+			await page.evaluate(`ctl.control = "not an element";
+document.body.insertAdjacentHTML("beforeend", '<label id="odd" onclick="this.dataset.clicked = \\'yes\\'">Odd</label>');
+Object.defineProperty(odd, "control", { get: () => "a controller" });`);
 			// In closed shadow roots, where the window's event path names only the host: a label its own checkbox lies
-			// over, and a hidden checkbox and an already-selected hidden radio whose root stops every pointer event
-			// before it reaches the label or the control.
-			const [label, stopped, selected] = await Promise.all(
+			// over; a hidden checkbox and an already-selected hidden radio whose root stops every pointer event before it
+			// reaches the label or the control; and an already-selected hidden radio whose host stops them.
+			const [label, stopped, selected, hosted] = await Promise.all(
 				[
-					`<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>`,
-					`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Stopped</label>`,
-					`<input type="radio" checked id="box" style="pointer-events:none"><label for="box">Selected</label>`,
-				].map(async (html, index) =>
+					[
+						`<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>`,
+						"",
+					],
+					[`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Stopped</label>`, "root"],
+					[
+						`<input type="radio" checked id="box" style="pointer-events:none"><label for="box">Selected</label>`,
+						"root",
+					],
+					[
+						`<input type="radio" checked id="box" style="pointer-events:none"><label for="box">Hosted</label>`,
+						"host",
+					],
+				].map(async ([html, stopAt]) =>
 					(
 						await page.evaluateHandle(
 							`(() => {
-	const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "closed" });
+	const host = document.body.appendChild(document.createElement("div"));
+	const root = host.attachShadow({ mode: "closed" });
 	root.innerHTML = ${JSON.stringify(html)};
-	for (const type of ["pointerdown", "mousedown", "click"]) root.addEventListener(type, event => ${index} && event.stopPropagation(), true);
+	const stopper = { root, host }[${JSON.stringify(stopAt)}];
+	for (const type of ["pointerdown", "mousedown", "click"]) stopper?.addEventListener(type, event => event.stopPropagation(), true);
 	(window.boxes ??= []).push(root.querySelector("input"));
-	return root.querySelector(${index} ? "input" : "label");
+	return root.querySelector(${JSON.stringify(stopAt ? "input" : "label")});
 })()`,
 						)
 					).asElement(),
@@ -1751,24 +1765,29 @@ return await tab.evaluate(refusals => ({
 			const picked = await page.$('label[for="picked"]');
 			const kept = await page.$("#kept");
 			const ctl = await page.$("#ctl");
-			if (!label || !stopped || !selected || !managed || !picked || !kept || !ctl) {
+			const odd = await page.$("#odd");
+			const handles = [label, stopped, selected, hosted, managed, picked, kept, ctl, odd];
+			if (!label || !stopped || !selected || !hosted || !managed || !picked || !kept || !ctl || !odd) {
 				throw new Error("fixture missing");
 			}
 			await clickElement(label as ElementHandle, "label");
 			await clickElement(stopped as ElementHandle, "stopped");
 			await clickElement(selected as ElementHandle, "selected");
+			await clickElement(hosted as ElementHandle, "hosted");
 			await clickElement(managed, "managed");
 			await clickElement(picked, "picked");
 			await clickElement(kept, "kept");
 			await clickElement(ctl, "ctl");
+			await clickElement(odd, "odd");
 			expect(await page.evaluate("[...window.boxes.map(box => box.checked), managed.checked]")).toEqual([
 				true,
 				true,
 				true,
 				true,
+				true,
 			]);
-			expect(await page.evaluate("ctl.dataset.clicked")).toBe("yes");
-			await Promise.all([label, stopped, selected, managed, picked, kept, ctl].map(handle => handle.dispose()));
+			expect(await page.evaluate("[ctl.dataset.clicked, odd.dataset.clicked]")).toEqual(["yes", "yes"]);
+			await Promise.all(handles.map(handle => handle?.dispose()));
 		});
 	}, 30_000);
 

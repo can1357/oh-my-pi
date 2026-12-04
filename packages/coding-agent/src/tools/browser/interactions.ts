@@ -422,13 +422,12 @@ function checkClickActionable(
 		}
 		return current === owner;
 	};
-	// A label's own checkbox or radio lying over it takes the label's left click in its place.
+	// A label's own checkbox or radio lying over it takes the label's left click in its place; a page's label may
+	// define a `control` of its own that is no element.
+	const labelled = viaLabel && throughLabel && element.matches("label") ? element.control : null;
 	const control =
-		viaLabel &&
-		throughLabel &&
-		element.matches("label") &&
-		element.control?.matches('input[type="checkbox"], input[type="radio"]')
-			? element.control
+		typeof labelled?.matches === "function" && labelled.matches('input[type="checkbox"], input[type="radio"]')
+			? labelled
 			: null;
 	const forwarded = viaLabel && Array.from(element.labels ?? []).some(forwardedBy);
 	const onTarget = asLabel
@@ -808,14 +807,9 @@ export async function clickElement(
 			// past a closed shadow root that stopped them.
 			const owner = el as unknown as PageElement;
 			const checkable = 'input[type="checkbox"], input[type="radio"]';
-			const control = owner.matches("label") ? owner.control : null;
-			const box = !leftClick
-				? null
-				: owner.matches(checkable)
-					? owner
-					: control?.matches(checkable)
-						? control
-						: null;
+			const labelled = owner.matches("label") ? owner.control : null;
+			const control = typeof labelled?.matches === "function" && labelled.matches(checkable) ? labelled : null;
+			const box = !leftClick ? null : owner.matches(checkable) ? owner : control;
 			const wasChecked = box?.checked;
 			const state = {
 				get detached() {
@@ -852,12 +846,16 @@ export async function clickElement(
 			const standIns = box === owner ? Array.from(owner.labels ?? []) : box ? [box] : [];
 			const listened = [target, ...standIns.map(node => node as unknown as typeof target)];
 			// A listener on a closed shadow root sees the real path there, even past a capture listener of the page's
-			// that stops the event at that root.
+			// that stops the event at that root. One the page stops at the root's host shows the window only that host:
+			// for a control inside, reaching it counts, as it does for the hit test.
 			const scope = owner.getRootNode();
 			const scopes = scope.host ? [page, scope as unknown as typeof page] : [page];
+			const closedHost = box !== null && scope.host?.shadowRoot === null ? scope.host : null;
 			const onPage = (event: InputEvent) => {
 				const path = event.composedPath();
-				if (listened.some(node => path.includes(node))) record(event);
+				if (listened.some(node => path.includes(node)) || (closedHost !== null && path.includes(closedHost))) {
+					record(event);
+				}
 			};
 			const types = ["pointerdown", "mousedown", "click"];
 			const pageChanges = ["submit", "beforeunload", "pagehide"];
