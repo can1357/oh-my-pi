@@ -61,7 +61,7 @@ const DEVIN_ENUMS = [
 async function collectCursorMessages(): Promise<string[]> {
 	const symbols = new Set<string>();
 	const importPattern = /import(?:\s+type)?\s*\{([^}]*)\}\s*from\s*["']([^"']+)["'];/g;
-	const namespacePattern = /import\s+\*\s+as\s+([\w$]+)\s+from\s*["']([^"']+)["'];/g;
+	const namespacePattern = /import(?:\s+type)?\s+\*\s+as\s+([\w$]+)\s+from\s*["']([^"']+)["'];/g;
 	const addSymbol = (symbol: string) => symbols.add(symbol.endsWith("Schema") ? symbol.slice(0, -6) : symbol);
 	const sourceFiles = await collectTypeScriptFiles(CURSOR_CONSUMER_DIRS);
 
