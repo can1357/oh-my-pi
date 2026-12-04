@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `vcs.resolveHooksDir`, `vcs.findPostCheckoutHook` and, on `vcs.runPostCheckoutHook`, a `{ hooksDir }` option that runs the hook in exactly that directory and an `outputTailBytes` option that keeps only the end of each output stream ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
+- Added `vcs.resolveHooksDir`, `vcs.findPostCheckoutHook`, `vcs.stripGitRepoLocationEnv` and, on `vcs.runPostCheckoutHook`, a `{ hooksDir }` option that runs the hook in exactly that directory and an `outputTailBytes` option that keeps only the end of each output stream ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 
 ### Fixed
 
