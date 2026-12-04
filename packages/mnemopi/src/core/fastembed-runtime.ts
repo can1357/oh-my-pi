@@ -58,6 +58,12 @@ export function fastembedRuntimeInstallPlan(): FastembedRuntimeInstallPlan {
 			dependencies: { fastembed: FASTEMBED_SPEC },
 			overrides: { "@anush008/tokenizers": TOKENIZERS_SPEC },
 			trustedDependencies: ["onnxruntime-node"],
+			// onnxruntime-node's postinstall downloads the CUDA EP archive from GitHub
+			// even on hosts without a GPU, and the download 404s when the upstream
+			// release assets are unavailable — failing the whole install for a CPU-only
+			// embedding runtime. CPU binaries ship in the npm package, so skip the CUDA
+			// download unless the caller explicitly opted into it (#21731).
+			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: "skip" },
 		},
 	};
 }
@@ -340,11 +346,22 @@ async function loadResolvedFastembed(entry: string, fastembedPackageDir: string)
 
 async function loadFromRuntimeInstall(): Promise<FastembedModule> {
 	const plan = fastembedRuntimeInstallPlan();
-	const runtimeDir = await ensureRuntimeInstalled({
-		runtimeDir: path.join(getFastembedRuntimeDir(), plan.versionKey),
-		install: plan.install,
-		probePackage: "fastembed",
-	});
+	let runtimeDir: string;
+	try {
+		runtimeDir = await ensureRuntimeInstalled({
+			runtimeDir: path.join(getFastembedRuntimeDir(), plan.versionKey),
+			install: plan.install,
+			// A failed install can leave fastembed extracted while onnxruntime-node
+			// (whose postinstall downloads the CUDA EP) is missing; probing both
+			// makes an incomplete install retry instead of being trusted forever (#21731).
+			probePackage: ["fastembed", "onnxruntime-node"],
+		});
+	} catch (error) {
+		logger.warn("mnemopi: fastembed runtime install failed; local embeddings unavailable", {
+			error: String(error),
+		});
+		throw error;
+	}
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	// The compiled-binary resolver ignores `main`/`exports` for real-FS bare
 	// specifiers (Bun #1763); route the runtime graph's requires (fastembed →
