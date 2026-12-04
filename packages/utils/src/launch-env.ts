@@ -9,7 +9,8 @@ import { parseEnv } from "node:util";
  * runs — including inside `bun build --compile` binaries — so a snapshot of
  * `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux
  * keeps the original exec environment in procfs, which is authoritative.
- * Returns `undefined` when no pre-dotenv snapshot is available.
+ * Returns `undefined` when no pre-dotenv snapshot is available. Keys are folded
+ * with {@link foldEnvName}, so look names up folded too.
  */
 export function readLaunchEnv(options?: {
 	/** Read procfs on Linux (default true); tests turn it off to run the snapshot branch. */
@@ -17,8 +18,10 @@ export function readLaunchEnv(options?: {
 	/** Fall back to a `Bun.env` snapshot under `--no-env-file` (default true). */
 	snapshot?: boolean;
 	execArgv?: readonly string[];
+	platform?: NodeJS.Platform;
 }): ReadonlyMap<string, string> | undefined {
-	if (process.platform === "linux" && options?.procfs !== false) {
+	const platform = options?.platform ?? process.platform;
+	if (platform === "linux" && options?.procfs !== false) {
 		try {
 			const values = new Map<string, string>();
 			for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
@@ -33,7 +36,7 @@ export function readLaunchEnv(options?: {
 	const values = new Map<string, string>();
 	for (const key in Bun.env) {
 		const value = Bun.env[key];
-		if (value !== undefined) values.set(key, value);
+		if (value !== undefined) values.set(foldEnvName(key, platform), value);
 	}
 	return values;
 }
@@ -108,22 +111,36 @@ export function dotenvFileNames(
 	return [".env", mode, ".env.local", `${mode}.local`];
 }
 
+/** Files named by Bun's `--env-file` flags (`--env-file <file>`, `--env-file=<file>`, also via `BUN_OPTIONS`). */
+function envFileArgs(execArgv: readonly string[]): string[] {
+	const files: string[] = [];
+	for (let i = 0; i < execArgv.length; i++) {
+		const arg = execArgv[i];
+		if (arg === "--env-file" && i + 1 < execArgv.length) files.push(execArgv[++i]);
+		else if (arg.startsWith("--env-file=")) files.push(arg.slice("--env-file=".length));
+	}
+	return files;
+}
+
 /**
- * Whether a dotenv file Bun may have autoloaded from `cwd` defines `key`. Without a
- * launch snapshot `NODE_ENV` may itself come from dotenv, so the default
- * `development` mode files are checked as well.
+ * Whether a dotenv file Bun may have loaded defines `key`: the files it autoloads from
+ * `cwd`, and any file a `--env-file` flag in `execArgv` names. Without a launch snapshot
+ * `NODE_ENV` may itself come from dotenv, so the default `development` mode files are
+ * checked as well.
  */
 export function dotenvDefinesKey(
 	cwd: string,
 	key: string,
 	nodeEnv: string | undefined,
 	platform: NodeJS.Platform = process.platform,
+	execArgv: readonly string[] = process.execArgv,
 ): boolean {
 	// On Windows `omp_resume_prefix` in a dotenv file sets `OMP_RESUME_PREFIX`.
 	const wanted = foldEnvName(key, platform);
-	const names = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
-	for (const name of names) {
-		if (Object.keys(parseEnvFile(path.join(cwd, name))).some(k => foldEnvName(k, platform) === wanted)) return true;
+	const files = new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined), ...envFileArgs(execArgv)]);
+	for (const file of files) {
+		if (Object.keys(parseEnvFile(path.resolve(cwd, file))).some(k => foldEnvName(k, platform) === wanted))
+			return true;
 	}
 	return false;
 }

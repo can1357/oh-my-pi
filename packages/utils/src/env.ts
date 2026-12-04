@@ -162,7 +162,7 @@ function filterChildShellEnvInternal(
 		for (const key in expandedLaunchEnv) onDotenvValue(expandedLaunchEnv[key]!);
 	}
 	for (const key in allLaunchEnv) {
-		const launchValue = runtimeLaunchEnvValues?.get(key);
+		const launchValue = runtimeLaunchEnvValues?.get(foldEnvName(key));
 		if (launchValue !== undefined) {
 			// Launcher-owned name: it keeps the launcher's own value. Bun overwrites
 			// an empty launcher value with the dotenv one, so restore the launcher

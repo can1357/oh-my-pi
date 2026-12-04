@@ -52,11 +52,31 @@ describe("dotenvDefinesKey", () => {
 		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "win32")).toBe(true);
 		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux")).toBe(false);
 	});
+
+	it("finds a key in a file a --env-file flag names, in either flag form", async () => {
+		await Bun.write(path.join(dir.path(), "custom.env"), "WANTED=2\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", [])).toBe(false);
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", ["--env-file", "custom.env"])).toBe(true);
+		const absolute = `--env-file=${path.join(dir.path(), "custom.env")}`;
+		expect(dotenvDefinesKey(path.join(dir.path(), "elsewhere"), "WANTED", undefined, "linux", [absolute])).toBe(true);
+	});
 });
 
 describe("readLaunchEnv", () => {
 	it("has no launch environment without procfs or a --no-env-file snapshot", () => {
 		expect(readLaunchEnv({ procfs: false, snapshot: false, execArgv: ["--no-env-file"] })).toBeUndefined();
+	});
+
+	it("folds snapshot keys on Windows, so a lower-case launcher name is found by its folded name", () => {
+		const name = "omp_launch_env_case_test";
+		Bun.env[name] = "launcher";
+		try {
+			const options = { procfs: false, execArgv: ["--no-env-file"] };
+			expect(readLaunchEnv({ ...options, platform: "win32" })?.get(name.toUpperCase())).toBe("launcher");
+			expect(readLaunchEnv({ ...options, platform: "linux" })?.get(name.toUpperCase())).toBeUndefined();
+		} finally {
+			delete Bun.env[name];
+		}
 	});
 });
 
