@@ -1321,10 +1321,12 @@ export async function discoverOpenAIModelsList(
 		// runtime state and provider-reported values still win; proxy-specific
 		// headers/baseUrl/cost stay local.
 		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
-		const referenceCompat = reference?.compat as OpenAICompat | undefined;
-		// Whether `reasoning_effort` is sent is a host contract, not a model fact, so
-		// only a same-provider reference lends it, as with its thinking.
-		const sameProviderCompat = reference?.provider === providerConfig.provider ? referenceCompat : undefined;
+		// Whether `reasoning_effort` is sent, and which wire value each tier maps to,
+		// are host contracts, not model facts, so only a same-provider reference
+		// lends them, as with its thinking. Class-wide effort maps still resolve
+		// for this provider through its own compat rules.
+		const sameProviderCompat =
+			reference?.provider === providerConfig.provider ? (reference.compat as OpenAICompat | undefined) : undefined;
 		// codex-lb and similar registries nest the route's identity beside its
 		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
 		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
@@ -1419,7 +1421,9 @@ export async function discoverOpenAIModelsList(
 				...(sameProviderCompat?.supportsReasoningEffort !== undefined
 					? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 					: {}),
-				...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
+				...(sameProviderCompat?.reasoningEffortMap
+					? { reasoningEffortMap: sameProviderCompat.reasoningEffortMap }
+					: {}),
 				...(sameProviderCompat?.omitReasoningEffort !== undefined
 					? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 					: {}),
