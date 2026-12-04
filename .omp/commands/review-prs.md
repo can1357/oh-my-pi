@@ -48,15 +48,14 @@ MUST use `github pr_checkout`, not raw `gh pr checkout`: it creates a dedicated 
 
 #### Symlink build artifacts
 
-Before any worktree build/test, from the worktree symlink main-checkout outputs to avoid `bun check` / `cargo build` / native-loader recompilation:
+Before any worktree build/test, from the worktree symlink main-checkout outputs to avoid `cargo build` / native-loader recompilation:
 
 ```bash
 MAIN="<absolute path to main worktree, e.g. ~/Projects/pi>"
 WT="$(pwd)"
 
-# Rust target dir + JS deps (root-level in this monorepo)
+# Rust target dir
 ln -snf "$MAIN/target"        "$WT/target"
-ln -snf "$MAIN/node_modules"  "$WT/node_modules"
 
 # Prebuilt native addon (avoids 30s+ napi-rs rebuild). Link only the .node
 # binaries — the rest of packages/natives/native/ is tracked by git, so
@@ -66,13 +65,14 @@ for f in "$MAIN"/packages/natives/native/*.node; do
 done
 ```
 
-Before `pr_checkout`, derive `$MAIN` from original cwd: `git rev-parse --show-toplevel`. Symlinks MUST use absolute paths: worktree is outside main repo; relative paths break. MUST NOT symlink whole `packages/natives/native/`: it shadows tracked PR changes.
+Before `pr_checkout`, derive `$MAIN` from original cwd: `git rev-parse --show-toplevel`. Symlinks MUST use absolute paths: worktree is outside main repo; relative paths break. NEVER symlink `$MAIN/node_modules` (hoisted `@oh-my-pi/*` links resolve into `$MAIN/packages/*`, inherits stale deps, skips `prepare`) or whole `packages/natives/native/` (shadows tracked PR changes).
 
 #### Rebase
 
 ```bash
 git fetch origin main
 git rebase origin/main
+bun install --frozen-lockfile
 ```
 
 Mechanical conflicts (formatting, import order, adjacent edits): resolve, continue. Semantic conflicts: abort, note final report, do not commit.
