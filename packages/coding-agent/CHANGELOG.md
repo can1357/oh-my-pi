@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed browser `request(id)` returning GraphQL (`application/graphql`) and NDJSON (`application/x-ndjson`) response bodies as `{ base64 }`; a body of another type that declares a `charset` and is valid UTF-8 also reads as text ([#21666](https://github.com/can1357/oh-my-pi/pull/21666) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed browser `request(id)` returning GraphQL (`application/graphql`) and NDJSON (`application/x-ndjson`) response bodies as `{ base64 }`; a body of another type that declares a `charset` and decodes in it also reads as text ([#21666](https://github.com/can1357/oh-my-pi/pull/21666) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.3] - 2026-12-04
 
