@@ -49,6 +49,11 @@ import {
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
 // ═══════════════════════════════════════════════════════════════════════════
+/** A regex-discovered secret value and its minted placeholder, exported without polluting named secrets. */
+export interface DynamicSecretMapping {
+	value: string;
+	placeholder: string;
+}
 
 export interface SecretEntry {
 	type: "plain" | "regex";
@@ -623,6 +628,34 @@ export class SecretObfuscator {
 		return Array.from(this.#namedSecrets.values(), ({ value, info }) => ({ ...info, value }));
 	}
 
+	/** Export regex-discovered placeholders so child sessions and reconfigurations can deobfuscate them without polluting named secrets. */
+	exportDynamicMappings(): DynamicSecretMapping[] {
+		const entries: DynamicSecretMapping[] = [];
+		for (const [value, placeholder] of this.#regexPlaceholders.entries()) {
+			if (this.findNamedSecretIdByValue(value) !== undefined) continue;
+			entries.push({ value, placeholder });
+		}
+		return entries;
+	}
+
+	/** Import regex-discovered placeholders without registering synthetic named secrets. */
+	importDynamicMappings(mappings: readonly DynamicSecretMapping[], options?: { deobfuscateOnly?: boolean }): void {
+		const deobfuscateOnly = options?.deobfuscateOnly === true;
+		for (const { value, placeholder } of mappings) {
+			if (!value || !placeholder) continue;
+			if (!this.#regexPlaceholders.has(value)) {
+				this.#regexPlaceholders.set(value, placeholder);
+			}
+			if (!deobfuscateOnly) {
+				if (!this.#plainMappings.has(value)) {
+					this.#plainMappings.set(value, placeholder);
+				}
+				this.#mintedSecretValues.add(value);
+			}
+			this.#registerDeobfuscationAlias(placeholder, value, false, false);
+		}
+	}
+
 	hasNamedSecret(id: string): boolean {
 		return this.#namedSecrets.has(id);
 	}
@@ -720,7 +753,7 @@ export class SecretObfuscator {
 	}
 
 	hasSecrets(): boolean {
-		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0;
+		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0 || this.#regexPlaceholders.size > 0;
 	}
 
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
