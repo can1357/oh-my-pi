@@ -334,6 +334,27 @@ describe("RPC goal command", () => {
 		expect(await prompts.statusOf(first)).toBe("completed");
 	}, 30_000);
 
+	test("an extension navigation while the continuation run waits on a background job admits no second continuation turn", async () => {
+		const rpc = await start({ continuation: true, script: "idle" });
+		await rpc.promptAndWait("/goaltest-hold-job");
+		{
+			// The continuation turn's model loop ends, but the job keeps its run open: the wire reports the pause as an
+			// agent_end that awaits async work, and nothing streams.
+			using paused = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+			await rpc.goal("create", { objective: "long task" });
+			await withTimeout(paused.promise, 10_000, "Continuation run never paused on the job");
+		}
+		expect((await rpc.getState()).isStreaming).toBe(false);
+		// Navigation within the session resumes the goal, but the run that holds the continuation turn is still open.
+		await rpc.promptAndWait("/goaltest-navigate-here");
+		await untilSettled(rpc, "Job-held continuation run", () => rpc.promptAndWait("/goaltest-release-job"));
+		// That turn made no progress, so the loop stops after it, as it does without the navigation.
+		expect(await continuationCount(rpc)).toBe(1);
+		// A turn nobody prompted re-arms the loop, and one more continuation turn follows.
+		await untilSettled(rpc, "Unprompted turn", () => rpc.promptAndWait("/goaltest-wake"));
+		expect(await continuationCount(rpc)).toBe(2);
+	}, 30_000);
+
 	test("an extension reload detaches the live run and closes its prompt as aborted", async () => {
 		const rpc = await start({ continuation: false, script: "slow", persist: true });
 		using prompts = watchPromptResults(rpc);
