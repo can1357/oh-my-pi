@@ -628,8 +628,11 @@ export class ModelControls {
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
 	 * giving external readers an authoritative selection receipt before the next
 	 * user turn. Later classifications persist only changed concrete resolutions.
+	 * Returns whether the selection changed state, so manual entry points can
+	 * signal ownership transfers (the fallback recovery's epoch) without also
+	 * firing for no-op re-applications.
 	 */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): boolean {
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
@@ -653,7 +656,7 @@ export class ModelControls {
 				this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING);
 				this.#host.emit({ type: "thinking_level_changed", thinkingLevel: provisional, configured: AUTO_THINKING });
 			}
-			return;
+			return isChanging;
 		}
 
 		const wasAuto = this.#autoThinking;
@@ -680,6 +683,7 @@ export class ModelControls {
 			}
 			this.#host.emit({ type: "thinking_level_changed", thinkingLevel: effectiveLevel });
 		}
+		return isChanging;
 	}
 
 	/**
