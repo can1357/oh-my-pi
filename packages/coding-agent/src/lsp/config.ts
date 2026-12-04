@@ -537,10 +537,14 @@ function selectTypescriptServer(
 	if (providerLegacy) {
 		const legacy = servers["typescript-language-server"];
 		if (legacy) {
-			// A provider wrapper that misses extensions keeps the native server for them.
-			if (serverCoversServer(legacy, native)) delete servers["typescript-native"];
+			const nativeSpeaksLsp = typescriptSpeaksLsp(native.resolvedCommand, cwd);
+			// A provider wrapper that misses extensions keeps the native server for them only
+			// when that server can serve LSP; TS 6 has no `--lsp` and nothing else covers them.
+			if (serverCoversServer(legacy, native) || !nativeSpeaksLsp) {
+				delete servers["typescript-native"];
+			}
 			// A fingerprint-only provider still runs the default wrapper; keep the alias fallback.
-			if (isDefaultLegacyTypescriptCommand(legacy) && !typescriptSpeaksLsp(native.resolvedCommand, cwd)) {
+			if (isDefaultLegacyTypescriptCommand(legacy) && !nativeSpeaksLsp) {
 				const fallback = withTsserverFallback(legacy, native.resolvedCommand);
 				if (fallback) servers["typescript-language-server"] = fallback;
 			}
@@ -699,7 +703,7 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 		} finally {
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
-			if (running || killReason !== undefined) {
+			if (running || killReason !== undefined || signal?.aborted) {
 				running = false;
 				proc.kill(killReason ?? new ptree.AbortError(signal?.reason, proc.peekStderr()));
 			}
@@ -1066,7 +1070,9 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			}
 			selectTypescriptServer(selection, projectDir, nested.providerOwned);
 			for (const name of resolvedInScope) {
-				if (activated[name] !== undefined && selection[name] === undefined) delete activated[name];
+				if (activated[name] === undefined) continue;
+				if (selection[name] === undefined) delete activated[name];
+				else activated[name] = selection[name];
 			}
 		}
 		// A server this scope pruned (a provider-native server covers it here) stays pending

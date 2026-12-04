@@ -29,6 +29,7 @@ import {
 	formatContent,
 	getDiagnosticsForFile,
 	INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
+	isUnverifiedOnly,
 	limitDiagnosticMessages,
 	type ServerVersionMap,
 	unreportedSummary,
@@ -320,11 +321,6 @@ function mergeDiagnostics(
 		unreported: unreported.size > 0 ? Array.from(unreported) : undefined,
 		formatter,
 	};
-}
-
-/** A late result that adds nothing: no diagnostics, and some server still unanswered. */
-function isUnverifiedOnly(diagnostics: FileDiagnosticsResult): boolean {
-	return diagnostics.messages.length === 0 && diagnostics.unreported !== undefined;
 }
 
 async function scheduleDeferredDiagnosticsFetch(args: {

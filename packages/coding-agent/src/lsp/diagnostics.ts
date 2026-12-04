@@ -92,6 +92,11 @@ export function unreportedSummary(servers: readonly string[], reported?: string)
 	return reported ? `${reported}; ${unverified}` : unverified;
 }
 
+/** A late result that adds nothing: no diagnostics, and some server still unanswered. */
+export function isUnverifiedOnly(diagnostics: FileDiagnosticsResult): boolean {
+	return diagnostics.messages.length === 0 && diagnostics.unreported !== undefined;
+}
+
 export const PROJECT_INDEXED_ACTIONS: ReadonlySet<string> = new Set([
 	"definition",
 	"type_definition",

@@ -295,6 +295,24 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		});
 	});
 
+	test("keeps the selected tsserver fallback in a nested TypeScript 6 alias install", async () => {
+		const app = path.join(cwd, "app");
+		const old = path.join(app, "node_modules", "@typescript", "old");
+		await localBin(app, ["typescript-language-server"]);
+		await Bun.write(path.join(app, "node_modules", "typescript", "package.json"), "{}");
+		await Bun.write(path.join(old, "package.json"), "{}");
+		await writeExecutable(path.join(old, "bin", "tsc"), "#!/bin/sh\nexit 0\n");
+		await Bun.write(path.join(old, "lib", "tsserver.js"), "");
+		await fs.promises.symlink("../@typescript/old/bin/tsc", path.join(app, "node_modules", ".bin", "tsc"));
+
+		const config = await loadConfigAsync(cwd);
+		const servers = new Map(getServersForFile(config, path.join(app, "main.ts")));
+		expect([...servers.keys()]).toEqual(["typescript-language-server"]);
+		expect(servers.get("typescript-language-server")?.initOptions?.tsserver).toEqual({
+			fallbackPath: path.join(await fs.promises.realpath(app), "node_modules/@typescript/old/lib/tsserver.js"),
+		});
+	});
+
 	test("does not retain the native default for TypeScript 6 when the provider legacy server is nested-only", async () => {
 		await localBin(cwd, ["tsc"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
@@ -749,6 +767,27 @@ await fs.promises.rename("started.tmp", "started");`);
 		}
 	});
 
+	test("kills an exited provider's descendant group when cancellation follows its exit", async () => {
+		await provideWithInheritedPipes("exit");
+		const ready = waitForFile("started");
+		const controller = new AbortController();
+		const load = loadConfigAsync(cwd, controller.signal);
+		await ready;
+		const { provider, descendant } = await Bun.file(path.join(cwd, "started")).json();
+		try {
+			// The wrapper exits after writing `started`; only its descendant keeps the pipes open.
+			await waitForExit(provider);
+			controller.abort();
+			await expect(load).rejects.toBeInstanceOf(ToolAbortError);
+			await waitForExit(descendant);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			try {
+				process.kill(descendant, "SIGKILL");
+			} catch {}
+		}
+	});
+
 	test("shares a single provider invocation without letting one waiter cancel the other", async () => {
 		await providerScript(`
 import * as fs from "node:fs";
@@ -835,6 +874,22 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(js.get("typescript-language-server")?.resolvedCommand).toBe(
 			path.join(cwd, "node_modules", ".bin", "typescript-language-server"),
 		);
+	});
+
+	test("drops a TypeScript 6 native server a narrowed provider wrapper leaves uncovered", async () => {
+		await localBin(cwd, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		await provide({
+			servers: { "typescript-language-server": { fingerprint: "provider-ts", fileTypes: [".ts"] } },
+		});
+
+		const config = await loadConfigAsync(cwd);
+		expect(getServersForFile(config, path.join(cwd, "main.ts")).map(([name]) => name)).toEqual([
+			"typescript-language-server",
+		]);
+		// TS 6 has no `--lsp`, so the omitted extensions have no usable TS server.
+		expect(getServersForFile(config, path.join(cwd, "index.js"))).toEqual([]);
 	});
 
 	test("a nested-only provider-native TypeScript server stays out of the root scope", async () => {
