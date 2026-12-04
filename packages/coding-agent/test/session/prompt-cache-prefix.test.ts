@@ -6,6 +6,7 @@
  * earlier one, naming the first byte where it stops on failure.
  */
 import { afterEach, expect, it, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -13,6 +14,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -391,4 +393,73 @@ it("the automatic thinking level keeps its effort on a model with no per-message
 	expect(resolved).toEqual([Effort.Low]);
 	expect(requests).toHaveLength(2);
 	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+/**
+ * A prompt run on the gateway's `modelId` with `setLevels` applied first, then the side request `side` sends over the
+ * run's history: the side request continues the run's request and sends its tool choice and thinking settings.
+ * Returns both requests.
+ */
+async function expectSideRequestReadsRun(
+	modelId: string,
+	setLevels: (session: AgentSession) => void,
+	side: (session: AgentSession) => Promise<unknown>,
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prompt-cache-side-request-");
+	const requests = mockMessagesFetch();
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			setLevels(session);
+			await session.prompt("task");
+			await side(session);
+		},
+		{ modelId },
+	);
+
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
+	return requests;
+}
+
+/** A `/btw` side turn over the session's history. */
+function btw(session: AgentSession) {
+	return runBtwTurn(session, {
+		question: "What was the last answer?",
+		conversationKey: "btw:prefix",
+		onTextDelta: () => {},
+		signal: new AbortController().signal,
+	});
+}
+
+// A `/btw` side turn after a run on claude-sonnet-4-5, which thinks on a token budget, must send the run's
+// `thinkingBudgets.low` budget, not the provider's own default for `low`.
+it("a side turn on a budget-thinking model sends the main loop's thinking budget", async () => {
+	const [run] = await expectSideRequestReadsRun(
+		"claude-sonnet-4-5",
+		session => session.setThinkingLevel(ThinkingLevel.Low),
+		btw,
+	);
+	// Precondition: the run thinks on the `thinkingBudgets.low` budget.
+	expect(run?.thinking).toMatchObject({ type: "enabled", budget_tokens: 2048 });
+}, 60_000);
+
+// The agent alone runs with thinking off while the session's level stays `low`, as a collab guest applies its host's
+// level. A cap on a side turn then changes no thinking parameter, so the cap check must allow it, and the capped side
+// turn must send the thinking settings the run sent.
+it("the side-turn cap check reads the thinking settings the main loop sends", async () => {
+	let capPreservesRequest: boolean | undefined;
+	await expectSideRequestReadsRun(
+		"claude-sonnet-4-5",
+		session => {
+			session.setThinkingLevel(ThinkingLevel.Low);
+			session.agent.setDisableReasoning(true);
+		},
+		async session => {
+			capPreservesRequest = session.ephemeralMaxTokensPreservesRequest();
+			await session.runEphemeralTurn({ promptText: "Predict.", maxTokens: capPreservesRequest ? 64 : undefined });
+		},
+	);
+	expect(capPreservesRequest).toBe(true);
 }, 60_000);
