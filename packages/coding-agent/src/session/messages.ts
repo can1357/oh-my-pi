@@ -63,7 +63,13 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
-import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	copyPerCallContextMessage,
+	copyReplyLeftOut,
+	isReplyLeftOut,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
@@ -1514,8 +1520,23 @@ function convertOneCached(
 	}
 	const fragment = convertOne(m, interruptedNext, obfuscator);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
+	// A session rebuild's mark of a reply left out after `m` follows its last fragment.
+	const last = fragment.at(-1);
+	if (last) copyReplyLeftOut(last, m);
 	convertCache.set(m, { interruptedNext, projection: key, fragment });
 	return fragment;
+}
+
+/**
+ * Marks the developer message that ends `out` as followed by a reply the conversion left out ({@link isReplyLeftOut}),
+ * on a copy: the request that got that reply ended with it.
+ */
+function markReplyLeftOutAtEnd(out: Message[]): void {
+	const last = out.at(-1);
+	if (last?.role !== "developer" || isReplyLeftOut(last)) return;
+	const marked: Message & ReplyLeftOutCarrier = { ...last };
+	markReplyLeftOut(marked);
+	out[out.length - 1] = marked;
 }
 
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
@@ -1600,6 +1621,8 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		}
 		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert);
 		for (const msg of fragment) out.push(msg);
+		// An assistant turn converts to nothing only when it is an empty interrupted one.
+		if (fragment.length === 0 && messages[i].role === "assistant") markReplyLeftOutAtEnd(out);
 	}
 	if (len === 0) prefixOutputLen = 0;
 
