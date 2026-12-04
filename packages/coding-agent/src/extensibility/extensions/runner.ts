@@ -49,6 +49,7 @@ import {
 	accumulateToolCallResult,
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
+	mergeSessionCompactingResult,
 } from "../shared-events";
 import { readonlySkillCopy, type Skill } from "../skills";
 import { aggregateExtensionFlags } from "./flags";
@@ -2426,6 +2427,7 @@ export class ExtensionRunner {
 		// subscribed; building `ctx` for a zero-handler event is pure waste.
 		let ctx: ExtensionContext | undefined;
 		let result: SessionBeforeEventResult | SessionCompactingResult | SessionStopEventResult | undefined;
+		let compactingResult: SessionCompactingResult | undefined;
 
 		if (this.#isSessionShutdownEvent(event)) {
 			const timeoutMs = handlerTimeoutForEvent(event.type);
@@ -2483,7 +2485,11 @@ export class ExtensionRunner {
 					}
 
 					if (event.type === "session.compacting" && handlerResult) {
-						result = handlerResult as SessionCompactingResult;
+						compactingResult = mergeSessionCompactingResult(
+							compactingResult,
+							handlerResult as SessionCompactingResult,
+						);
+						result = compactingResult;
 					}
 
 					if (event.type === "session_stop" && handlerResult) {
