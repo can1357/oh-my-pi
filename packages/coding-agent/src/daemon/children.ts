@@ -48,6 +48,15 @@ export type PinnedProcess =
 	| { state: "unverified"; reason: string };
 
 /**
+ * `target.startMark()`, or `null` when the loaded addon's `Process` has no `startMark`: an addon built before marks,
+ * which a checkout loads beside this code until `bun run build:native` rebuilds it (a workspace load skips the release
+ * check). Its marks cannot be read, as on a host that hides them.
+ */
+export function startMarkOf(target: Process): string | null {
+	return typeof target.startMark === "function" ? target.startMark() : null;
+}
+
+/**
  * The process `pin` recorded at `pid`, if it still runs. A pin with a mark is compared exactly: no
  * wall-clock step moves a mark, and a process that reused the pid within the same second has another.
  * Only a record from before marks is compared by its start time. A live pid that cannot be pinned (no
@@ -70,7 +79,7 @@ export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedP
 		}
 		return startedAround(target, pin.startedAt) ? { state: "same", process: target } : { state: "gone" };
 	}
-	const mark = target.startMark();
+	const mark = startMarkOf(target);
 	if (mark === null) {
 		return target.status() === "running"
 			? { state: "unverified", reason: "its start mark cannot be read" }
@@ -231,7 +240,7 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 	return new RawManagedChild({
 		pid: raw.pid,
 		startedAt: pinned?.startTime() ?? Date.now(),
-		startMark: pinned?.startMark() ?? null,
+		startMark: pinned ? startMarkOf(pinned) : null,
 		stdin: raw.stdin,
 		stdout: raw.stdout,
 		stderr: raw.stderr,

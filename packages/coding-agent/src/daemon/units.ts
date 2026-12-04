@@ -26,6 +26,7 @@ import {
 	type ProcessPin,
 	processStartTime,
 	spawnManagedChild,
+	startMarkOf,
 	verifyProcess,
 } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
@@ -1647,7 +1648,7 @@ export class UnitTable {
 		snapshot.state = "running";
 		snapshot.pids = [pid];
 		entry.pidStartedAt = target.startTime() ?? undefined;
-		entry.pidStartMark = target.startMark();
+		entry.pidStartMark = startMarkOf(target);
 		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
@@ -1924,7 +1925,7 @@ export class UnitTable {
 		const pid = entry.snapshot.pids[0];
 		const target = pid === undefined ? null : Process.fromPid(pid);
 		entry.pidStartedAt = target?.startTime() ?? undefined;
-		entry.pidStartMark = target?.startMark() ?? null;
+		entry.pidStartMark = target ? startMarkOf(target) : null;
 	}
 
 	#ptyHandlers(entry: UnitEntry, launch: number, session: PtySession): (error: Error | null, chunk: string) => void {
@@ -2553,7 +2554,7 @@ export class UnitTable {
 		const pid = stored.snapshot.pids[0] ?? stored.pid;
 		const found: PinnedProcess = wasLive ? verifyProcess(pid, pidPin(entry)) : { state: "gone" };
 		// A record of a daemon from before marks, matched by its start time: pinned by its mark from now on.
-		if (found.state === "same") entry.pidStartMark ??= found.process.startMark() ?? undefined;
+		if (found.state === "same") entry.pidStartMark ??= startMarkOf(found.process) ?? undefined;
 		const running = found.state !== "gone" && stored.snapshot.state !== "stopping";
 		const alive = running && found.state === "same";
 		if (running && survive === "detached") {
