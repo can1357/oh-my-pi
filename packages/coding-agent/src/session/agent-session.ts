@@ -13673,6 +13673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				this.#resetTranscriptModelCallState();
 				this.ttsrManager?.resetSession();
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
@@ -13741,7 +13742,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
-			this.#resetTranscriptModelCallState();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({

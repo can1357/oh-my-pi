@@ -476,6 +476,33 @@ it("(e4) keeps the call spent by a prompt in the successful switch reconciler", 
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
+it("(e4) keeps the call spent by a prompt in the new session reconciler", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	await session.sessionManager.ensureOnDisk();
+	const previous = session.sessionFile;
+	const reconcile = vi.fn(async () => {
+		expect(session.sessionFile).toBeDefined();
+		expect(session.sessionFile).not.toBe(previous);
+		const frame = await harness.prompt("reconciled");
+		expect(frame.status).toBe("error");
+		expect(frame.error?.message).toContain("overloaded_error");
+	});
+	session.setSessionSwitchReconciler(reconcile);
+
+	expect(await session.newSession()).toBe(true);
+	expect(reconcile).toHaveBeenCalledTimes(1);
+	await reconcile.mock.results[0]!.value;
+	expect(provider.calls).toHaveLength(1);
+
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
 it("(e4) keeps the call spent by a prompt the accepted cwd change starts in the target file", async () => {
 	const toolStarted = Promise.withResolvers<void>();
 	const finishTool = Promise.withResolvers<void>();
