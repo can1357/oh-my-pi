@@ -201,6 +201,23 @@ struct Post {
 	mtime:     Option<i64>,
 }
 
+/// How a directory whose handle the window closed can be taken back
+/// ([`Cx::reopen`], [`Cx::hold`]).
+#[derive(Clone, Copy)]
+enum Reopen {
+	/// Provider directory (a path, with no host identity): open again by path.
+	Unchecked,
+	/// Host directory: open again only when the handle has this identity.
+	Checked(FileId),
+	/// Host directory whose identity could not be read when the window closed
+	/// it: cannot be checked if opened again, so no subdirectory of it is
+	/// opened.
+	Unidentified(io::ErrorKind),
+	/// Another directory stood at this one's path when the walk took its
+	/// handle back: no subdirectory of it is opened again.
+	Lost,
+}
+
 /// A listed directory on the traversal stack.
 struct Frame {
 	listing:  Listing,
@@ -214,17 +231,10 @@ struct Frame {
 	depth:    usize,
 	ignore:   Option<Arc<IgnoreFrame>>,
 	/// The open directory, for relative child opens; `None` while the window
-	/// of [`MAX_OPEN_DIRS`] keeps it closed, and once it is lost.
+	/// of [`MAX_OPEN_DIRS`] keeps it closed, and once it cannot be taken back.
 	dir:      Option<Arc<Dir>>,
-	/// Identity of `dir`, recorded when the window closed it, to check the
-	/// handle the walk takes back ([`Cx::reopen`], [`Cx::hold`]). `None` when
-	/// it could not be read, and for a provider directory: the walk then opens
-	/// the directory again by path without that check before it opens a
-	/// subdirectory.
-	id:       Option<FileId>,
-	/// Another directory stood at this one's path when the walk took its
-	/// handle back: no subdirectory of it is opened again.
-	lost:     bool,
+	/// How `dir` is taken back once the window closes it.
+	reopen:   Reopen,
 	/// Lengths of this directory's own paths in [`Cx::rel`] and [`Cx::abs`].
 	own_rel:  usize,
 	own_abs:  usize,
@@ -597,10 +607,10 @@ impl Drop for Stack {
 /// returns there, through its child's `..` ([`Cx::reopen`]), else by path
 /// before it opens a subdirectory there ([`Cx::hold`]), each time only with
 /// the recorded identity. So every directory opens relative to its parent
-/// however deep the tree, and deep trees cannot exhaust descriptors. A
-/// directory whose identity cannot be read closes all the same, and the walk
-/// opens it again by path without the check; provider directories, which are
-/// paths, keep only this many the same way.
+/// however deep the tree, and deep trees cannot exhaust descriptors. A host
+/// directory whose identity cannot be read closes all the same, and its
+/// remaining subdirectories fail instead of opening unchecked; provider
+/// directories, which are paths, keep only this many and open again by path.
 pub(crate) const MAX_OPEN_DIRS: usize = 64;
 
 /// Where a [`Tree`] is in its traversal.
@@ -754,6 +764,8 @@ impl Tree {
 				scratch: Vec::new(),
 				#[cfg(test)]
 				by_path: Arc::default(),
+				#[cfg(test)]
+				id_fault: None,
 			},
 		})
 	}
@@ -795,6 +807,13 @@ impl Tree {
 			.iter()
 			.filter(|frame| frame.dir.is_some())
 			.count()
+	}
+
+	/// Makes the identity read of the directory at walk-relative path `rel`
+	/// fail when the window closes it.
+	#[cfg(all(test, unix))]
+	pub(crate) fn fail_identity_of(&mut self, rel: &str) {
+		self.cx.id_fault = Some(rel.as_bytes().to_vec());
 	}
 
 	/// Runs the traversal to the next report.
@@ -906,11 +925,11 @@ impl Tree {
 	}
 
 	/// Pushes `frame`, the new deepest directory. Past [`MAX_OPEN_DIRS`] open
-	/// directories the shallowest one below the root that keeps one closes
-	/// it. A host directory records its identity first, to check the handle
-	/// the walk takes back; one whose identity cannot be read, and a provider
-	/// directory, record none, and [`Cx::hold`] opens them again by path
-	/// without the check.
+	/// directories the shallowest one below the root that keeps one closes it.
+	/// A host directory records its identity first, to check the handle the
+	/// walk takes back, or records that the read failed so [`Cx::hold`] refuses
+	/// its remaining subdirectories instead of opening it unchecked; a provider
+	/// directory records none and [`Cx::hold`] opens it again by path.
 	async fn push(&mut self, frame: Frame) {
 		let stack = &mut self.stack.0;
 		stack.push(frame);
@@ -926,7 +945,16 @@ impl Tree {
 		};
 		self.cx.open_dirs -= 1;
 		if self.cx.fs.is_native() {
-			frame.id = self.cx.session.identify_dir(&dir).await.ok();
+			let read = self.cx.session.identify_dir(&dir).await;
+			#[cfg(test)]
+			let read = match self.cx.injected_identity_failure(frame.own_rel) {
+				Some(error) => Err(error),
+				None => read,
+			};
+			frame.reopen = match read {
+				Ok(id) => Reopen::Checked(id),
+				Err(error) => Reopen::Unidentified(error.kind()),
+			};
 		}
 	}
 }
@@ -980,6 +1008,9 @@ struct Cx {
 	/// Counts directory opens by path.
 	#[cfg(test)]
 	by_path:   Arc<AtomicUsize>,
+	/// Walk-relative path of a directory whose identity read fails.
+	#[cfg(test)]
+	id_fault:  Option<Vec<u8>>,
 }
 
 /// `bytes` (built from encoded `OsStr` pieces) as a path.
@@ -992,6 +1023,12 @@ fn as_path(bytes: &[u8]) -> &Path {
 /// What opening a subdirectory of a lost directory fails with.
 fn moved() -> io::Error {
 	io::Error::other("the directory was moved or replaced during the walk")
+}
+
+/// What opening a subdirectory fails with when the window closed its parent
+/// without reading the parent's identity.
+fn unidentified(kind: io::ErrorKind) -> io::Error {
+	io::Error::new(kind, "the directory's identity could not be read when the window closed it")
 }
 
 fn record_name<'n>(names: &'n [u8], record: &Record) -> &'n [u8] {
@@ -1010,6 +1047,17 @@ impl Cx {
 			size:      post.size,
 			mtime:     post.mtime,
 		}
+	}
+
+	/// The identity read failure a test asked for the directory whose
+	/// walk-relative path is the first `own_rel` bytes of [`Cx::rel`].
+	#[cfg(test)]
+	fn injected_identity_failure(&self, own_rel: usize) -> Option<io::Error> {
+		let fault = self.id_fault.as_deref()?;
+		if fault != &self.rel[..own_rel] {
+			return None;
+		}
+		Some(io::Error::other("an identity read failed"))
 	}
 
 	/// Truncates the paths to the lengths in effect before an entry.
@@ -1085,10 +1133,10 @@ impl Cx {
 	/// `parent` recorded. Otherwise [`Cx::hold`] opens it by path, should the
 	/// walk open one of its subdirectories.
 	async fn reopen(&mut self, parent: &mut Frame, child: &Frame) {
-		if parent.dir.is_some() || parent.lost {
+		if parent.dir.is_some() {
 			return;
 		}
-		let (Some(id), Some(dir)) = (parent.id, child.dir.as_deref()) else {
+		let (Reopen::Checked(id), Some(dir)) = (parent.reopen, child.dir.as_deref()) else {
 			return;
 		};
 		let Ok(up) = self.session.open_parent(dir) else {
@@ -1101,32 +1149,37 @@ impl Cx {
 		}
 	}
 
-	/// Gives `parent` back the handle the window closed, when
-	/// [`Cx::reopen`] did not, before the walk opens one of its
-	/// subdirectories: by path, and taken only with the identity `parent`
-	/// recorded. A directory with no recorded identity is opened again by
-	/// path without the check. An open that fails fails only the
+	/// Gives `parent` back the handle the window closed, when [`Cx::reopen`]
+	/// did not, before the walk opens one of its subdirectories: by path, and
+	/// taken only with the identity `parent` recorded. A provider directory is
+	/// opened again by path with no check. A host directory whose identity
+	/// could not be read when the window closed it is not opened again: each
+	/// remaining subdirectory fails with that error, a link followed under
+	/// [`Follow::Always`] included. An open that fails fails only the
 	/// subdirectory being entered, and the next one tries again. Another
-	/// directory there means `parent` was moved or replaced while the walk
-	/// was below it: it is lost, and no subdirectory of it is opened, a link
+	/// directory there means `parent` was moved or replaced while the walk was
+	/// below it: it is lost, and no subdirectory of it is opened, a link
 	/// followed under [`Follow::Always`] included.
 	async fn hold(&mut self, parent: &mut Frame) -> io::Result<()> {
-		if parent.lost {
-			return Err(moved());
-		}
 		if parent.dir.is_some() {
 			return Ok(());
 		}
+		let expected = match parent.reopen {
+			Reopen::Lost => return Err(moved()),
+			Reopen::Unidentified(kind) => return Err(unidentified(kind)),
+			Reopen::Checked(id) => Some(id),
+			Reopen::Unchecked => None,
+		};
 		#[cfg(test)]
 		self.by_path.fetch_add(1, Ordering::Relaxed);
 		let dir = self
 			.session
 			.open_dir(as_path(&self.abs[..parent.own_abs]))
 			.await?;
-		if let Some(id) = parent.id
+		if let Some(id) = expected
 			&& self.session.identify_dir(&dir).await? != id
 		{
-			parent.lost = true;
+			parent.reopen = Reopen::Lost;
 			return Err(moved());
 		}
 		parent.dir = Some(Arc::new(dir));
@@ -1289,8 +1342,7 @@ impl Cx {
 			depth,
 			ignore,
 			dir: Some(Arc::new(dir)),
-			id: None,
-			lost: false,
+			reopen: Reopen::Unchecked,
 			own_rel: self.rel.len(),
 			own_abs: self.abs.len(),
 			rel_len: saved.0,

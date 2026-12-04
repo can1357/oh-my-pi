@@ -1471,14 +1471,16 @@ fn parent_below_the_window(name: &str) -> (TempDir, String) {
 }
 
 /// Walks the tree of [`parent_below_the_window`] with no read-ahead under
-/// `follow`, calling `at_leaf` when the walk reports `p/a`'s `leaf` and
-/// `at_error` at each error, with `q`'s absolute path: the entries and
-/// errors below `q`, relative to it, without those below `p/a`.
+/// `follow`, after `setup` has run on the new [`Tree`], calling `at_leaf` when
+/// the walk reports `p/a`'s `leaf` and `at_error` at each error, with `q`'s
+/// absolute path: the entries and errors below `q`, relative to it, without
+/// those below `p/a`.
 #[cfg(unix)]
 async fn walk_below_q(
 	tmp: &TempDir,
 	q: &str,
 	follow: Follow,
+	setup: impl FnOnce(&mut Tree),
 	mut at_leaf: impl FnMut(&Path),
 	mut at_error: impl FnMut(&Path),
 ) -> (Vec<String>, Vec<(String, String)>) {
@@ -1487,6 +1489,7 @@ async fn walk_below_q(
 	let mut cursor = Tree::new(&Fs::native(), tmp.path(), &opts)
 		.await
 		.expect("tree");
+	setup(&mut cursor);
 	let (mut seen, mut errors) = (Vec::new(), Vec::new());
 	while let Some(event) = cursor.next().await {
 		match event {
@@ -1531,6 +1534,7 @@ async fn a_parent_replaced_while_the_walk_is_below_it_fails_only_its_own_subdire
 		&tmp,
 		&q,
 		Follow::Always,
+		|_| {},
 		|q| {
 			std::fs::rename(q.join("p/a"), o.join("a")).expect("a moves out");
 			std::fs::rename(q.join("p"), q.join("p-old")).expect("p moves away");
@@ -1561,6 +1565,7 @@ async fn a_parent_the_walk_cannot_open_again_fails_only_the_subdirectory_entered
 		&tmp,
 		&q,
 		Follow::Roots,
+		|_| {},
 		|q| {
 			std::fs::rename(q.join("p/a"), o.join("a")).expect("a moves out");
 			std::fs::rename(q.join("p"), q.join("p-away")).expect("p moves away");
@@ -1571,6 +1576,34 @@ async fn a_parent_the_walk_cannot_open_again_fails_only_the_subdirectory_entered
 	let missing = std::io::Error::from_raw_os_error(libc::ENOENT).to_string();
 	assert_eq!(seen, ["p", "p/a", "p/y", "p/z", "p/z/kept", "r", "r/kept"]);
 	assert_eq!(errors, [("p/y".to_owned(), missing)]);
+}
+
+/// A parent whose identity could not be read when the window closed its handle
+/// is not opened again by path when the walk returns, since no check could tell
+/// it from a replacement: its remaining subdirectories are reported with that
+/// failure, not entered, and the walk goes on past it. Here the read of `p`'s
+/// identity fails and `p` is replaced by a directory whose `z/impostor` was
+/// walked as `p`'s once `p` was opened again unchecked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_whose_identity_could_not_be_read_is_not_opened_again_unchecked() {
+	let (tmp, q) = parent_below_the_window("tree-unidentified");
+	let p = format!("{q}/p");
+	let (seen, errors) = walk_below_q(
+		&tmp,
+		&q,
+		Follow::Roots,
+		|tree| tree.fail_identity_of(&p),
+		|q| {
+			std::fs::rename(q.join("p"), q.join("p-old")).expect("p moves away");
+			std::fs::create_dir_all(q.join("p/z/impostor")).expect("p is replaced");
+		},
+		|_| {},
+	)
+	.await;
+	let unread = "the directory's identity could not be read when the window closed it".to_owned();
+	assert_eq!(seen, ["p", "p/a", "p/z", "r", "r/kept"]);
+	assert_eq!(errors, [("p/z".to_owned(), unread)]);
 }
 
 /// Stopping at the leaf of an ignore chain as deep as path syscalls reach
