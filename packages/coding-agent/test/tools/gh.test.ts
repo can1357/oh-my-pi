@@ -1348,6 +1348,31 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(await pathExists(hookMarkerOf(worktreeOf(again)))).toBe(false);
 		}, 30_000);
 
+		it("keeps warning about a hook that failed after pointing core.hooksPath into the worktree", async () => {
+			await installGitDirHook("git config core.hooksPath .husky\nexit 3");
+			expect(textOf(await checkout(322))).toContain("Warning: post-checkout hook exited with 3");
+			const again = await checkout(322);
+			expect(reusedOf(again)).toBe(true);
+			expect(textOf(again)).toContain("Warning: earlier post-checkout hook exited with 3");
+		}, 30_000);
+
+		it("drops the marker of a fork PR's failed add on reuse, even when git cannot locate the hooks directory", async () => {
+			const original = VcsGitRepo.prototype.worktreeAdd;
+			vi.spyOn(VcsGitRepo.prototype, "worktreeAdd").mockImplementationOnce(async function (
+				this: VcsGitRepo,
+				...args
+			) {
+				await original.apply(this, args);
+				throw new Error("checkout interrupted");
+			});
+			await expect(checkoutFork(323)).rejects.toThrow("checkout interrupted");
+			vi.spyOn(vcs, "resolveHooksDir").mockResolvedValue(null);
+			const again = await checkoutFork(323);
+			vi.restoreAllMocks();
+			expect(reusedOf(again)).toBe(true);
+			expect(textOf(again)).not.toContain("Warning:");
+		}, 30_000);
+
 		it("reports the worktree with a warning when the hook phase throws", async () => {
 			await installGitDirHook(`echo ran >> "${hookLog}"`);
 			vi.spyOn(VcsGitRepo.prototype, "resolveRef").mockRejectedValue(new Error("ref store unavailable"));
