@@ -66,15 +66,18 @@ function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, ind
 		else if (entry.kind === "all") matches = hub.searchTotal;
 	}
 	// Entries a search cannot reach dim but keep their place.
-	const muted = entry.locked === true || matches === 0 || (counts !== null && entry.kind === "roles");
+	const muted =
+		entry.locked === true || matches === 0 || (counts !== null && (entry.kind === "roles" || entry.kind === "task"));
 	const icon =
 		entry.kind === "recent"
 			? symbol("icon.time")
 			: entry.kind === "roles"
 				? symbol("icon.extensionSkill")
-				: entry.kind === "all"
-					? symbol("icon.model")
-					: symbol(muted ? "status.shadowed" : "status.enabled");
+				: entry.kind === "task"
+					? symbol("icon.agents")
+					: entry.kind === "all"
+						? symbol("icon.model")
+						: symbol(muted ? "status.shadowed" : "status.enabled");
 	const frames = theme.symbols.spinnerFrames;
 	const annotation = hub.isRefreshing(entry.providerId)
 		? theme.style("warning", frames[Math.floor(now / 80) % frames.length] ?? "")
@@ -95,6 +98,8 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 	if (assigning !== null) {
 		const enter = keyLabel(theme, "enter");
 		const cancel = bindingGlyph("tui.select.cancel", "escape", theme);
+		if (assigning.kind === "taskModel")
+			return cut(theme.style("accent", ` Adding a task model — ${enter} adds the model, ${cancel} cancels`));
 		if (assigning.kind === "fallbackKey")
 			return cut(
 				theme.style("accent", ` New fallback chain — ${enter} picks the model it protects, ${cancel} cancels`),
@@ -121,6 +126,9 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 			break;
 		case "roles":
 			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
+			break;
+		case "task":
+			text = `Task models · ${hub.taskSummary()}`;
 			break;
 		case "provider":
 			text = entry.locked
@@ -159,9 +167,12 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		ROLE_TABS.map(tab => (tab === "kind" ? "kinds" : tab)),
 		Math.max(0, ROLE_TABS.indexOf(hub.roleTab)),
 	);
+	const taskView = hub.taskView();
 	const lines = [
 		cut(
-			`${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${preset}`,
+			taskView
+				? theme.style("dim", ` ${hub.taskFootnote()}`)
+				: `${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${preset}`,
 		),
 	];
 	let tagWidth = 0;
@@ -184,11 +195,45 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 				lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
 				continue;
 			case "newRole":
-			case "newFallback": {
-				const label = row.kind === "newRole" ? "+ New role…" : "+ New fallback…";
+			case "newFallback":
+			case "newTaskModel": {
+				const label =
+					row.kind === "newRole"
+						? "+ New role…"
+						: row.kind === "newFallback"
+							? "+ New fallback…"
+							: "+ Add task model…";
 				lines.push(
 					finishRow(theme, ` ${cursor} ${theme.style(selected ? "accent" : "dim", label)}`, width, hovered),
 				);
+				continue;
+			}
+			case "taskModel": {
+				const info = hub.taskModelInfo(row.entry);
+				const missing = info.kind === "exact" && !info.model;
+				const refused = info.kind !== "glob" && info.grantedBy.length === 0;
+				const slash = info.kind === "exact" ? row.entry.lastIndexOf("/") : -1;
+				const tail = row.entry.slice(slash + 1);
+				const name = `${theme.style("dim", row.entry.slice(0, slash + 1))}${selected ? theme.style("accent", tail) : tail}`;
+				const dot = info.isDefault
+					? theme.style("accent", symbol("status.enabled"))
+					: theme.style(missing || refused ? "warning" : "dim", symbol("status.shadowed"));
+				const note = missing
+					? theme.style("warning", "not in catalog")
+					: refused
+						? theme.style("warning", "no chat role grants it")
+						: info.kind === "glob"
+							? theme.style("dim", "glob")
+							: theme.style("dim", `via ${info.grantedBy.join(", ")}`);
+				const notes = info.isDefault
+					? `${theme.style("accent", "task default")}${theme.style("dim", " · ")}${note}`
+					: note;
+				const right = info.cap ? theme.style(info.cap.own ? "accent" : "dim", `cap ${info.cap.effort}`) : "";
+				let line = ` ${cursor} ${dot} ${name}  ${notes}`;
+				const lineWidth = visibleWidth(line);
+				if (right && lineWidth + visibleWidth(right) + 2 <= width)
+					line = `${line}${" ".repeat(width - lineWidth - visibleWidth(right) - 1)}${right}`;
+				lines.push(finishRow(theme, line, width, hovered));
 				continue;
 			}
 			case "chainKey": {
@@ -250,7 +295,7 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		lines.push(cut(theme.style("dim", `   ${parts.join("   ")}`)));
 	}
 	while (lines.length < rows - 1) lines.push("");
-	if (rows >= 2) {
+	if (rows >= 2 && !taskView) {
 		const cycleKey = keyLabel(theme, "ctrl+p");
 		if (cycle.length > 0) {
 			const selectedRow = hub.rolesRows[hub.roleIndex];
@@ -347,6 +392,7 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		const choose = keyLabels(theme, ["left", "right"]);
 		if (strip.kind === "role") return `${choose} choose · ${enter} assign/clear · ${cancel} cancel`;
 		if (strip.kind === "scope") return `${choose} save scope · ${enter} choose · ${cancel} cancel`;
+		if (strip.kind === "cap") return `${choose} effort cap · ${enter} save · ${cancel} cancel`;
 		return `${choose} thinking level · ${enter} apply · ${cancel} keep`;
 	}
 	const assigning = hub.assigning;
@@ -359,11 +405,15 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 				? "pick fallback"
 				: assigning.kind === "fallbackKey"
 					? "pick the protected model"
-					: "assign";
+					: assigning.kind === "taskModel"
+						? "add task model"
+						: "assign";
 		return `${enter} ${pick} · ${browse}`;
 	}
 	const entry = hub.activeEntry();
-	if (entry.kind === "roles") {
+	if (entry.kind === "task" && hub.focus !== "list")
+		return `${upDown} providers · ${enterRight} task models · ${cancel} close`;
+	if (entry.kind === "roles" || entry.kind === "task") {
 		const presets = hub.presets().names.length > 0;
 		if (hub.focus !== "list")
 			return `${upDown} providers · ${enterRight} roles · ${kind} tabs${presets ? ` · ${keyLabels(theme, ["ctrl+left", "ctrl+right"])} preset` : ""} · ${cancel} close`;
@@ -376,6 +426,12 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 			const thinking = hub.resolveFallbackEntry(row.role, row.chainIndex) ? " · t thinking" : "";
 			return `${upDown} rows · ${enter} replace · f add another · x remove${thinking}${compaction} · [/] reorder · ${left} providers`;
 		}
+		if (row?.kind === "taskModel") {
+			const exact = hub.taskModelInfo(row.entry).model !== undefined;
+			const edits = exact ? `${enter} task default · t effort cap · f add fallback · ` : "";
+			return `${upDown} rows · ${edits}x remove · n add model${compaction} · ${left} providers`;
+		}
+		if (row?.kind === "newTaskModel") return `${upDown} rows · ${enter} add a task model · ${left} providers`;
 		if (row?.kind === "chainKey")
 			return `${upDown} rows · ${keyLabels(theme, ["enter", "f"])} add fallback · x clear chain · ${left} providers`;
 		if (row?.kind === "newFallback")
@@ -422,6 +478,7 @@ export function stripRow(
 	}
 	let prefix: string;
 	if (strip.kind === "role") prefix = `${theme.style("accent", strip.item.id)}${theme.style("dim", " →")} `;
+	else if (strip.kind === "cap") prefix = `${theme.style("accent", strip.key)}${theme.style("dim", " effort cap →")} `;
 	else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");
 		prefix = `${theme.fg(info.color ?? "muted", (info.tag ?? strip.role ?? "").toLowerCase())}${theme.style("dim", ` · ${strip.item.id} →`)} `;

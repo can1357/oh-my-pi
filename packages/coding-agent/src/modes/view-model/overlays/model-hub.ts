@@ -1,4 +1,5 @@
 import type { CredentialsApi, KeysApi, Model } from "@oh-my-pi/pi-ai";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 
@@ -13,6 +14,26 @@ export interface ModelHubSource extends ModelBrowserSource {
 	getModelRoleSource(role: string): "global" | "project" | "default";
 	/** Saved model presets (in switch order) and the one the current role setup matches; absent hosts have none. */
 	getModelPresets?(): { names: readonly string[]; active: string | undefined };
+	/** The per-call task model settings the Task models scope edits; absent hosts show no such scope. */
+	readonly taskModels?: TaskModelsSource;
+}
+
+/** `task.*` settings behind the hub's Task models scope, read from the operator's layers. */
+export interface TaskModelsSource {
+	/** `task.perCallModel`: whether a subagent call may pick its model. */
+	readonly perCallModel: "off" | "eval" | "on";
+	/** `task.perCallModelAllow`: exact models, `@role`s or scoped globs a per-call pick must match. */
+	readonly allow: readonly string[];
+	/** `task.maxEffortByModel` as configured: model substring → effort. */
+	readonly maxEffortByModel: Readonly<Record<string, string>>;
+	/** `task.maxEffort`. */
+	readonly maxEffort: Effort;
+	/** The effort ceiling a task spawn on `model` runs under (`task.maxEffort` lowered by `task.maxEffortByModel`). */
+	effortCeiling(model: Model): Effort | undefined;
+	/** The chat roles whose values grant per-call picks, each with the exact selectors it grants. */
+	grantingRoles(
+		registry: ModelBrowserRegistry,
+	): ReadonlyArray<{ readonly role: string; readonly patterns: readonly string[] }>;
 }
 
 /** Catalog capabilities the /models hub needs. */
@@ -57,6 +78,10 @@ export interface ModelHubCallbacks {
 	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */
 	onFallbackChainChange?: (role: string, chain: string[]) => void;
+	/** Add `entry` to (`member`) or drop it from the Global `task.perCallModelAllow`. */
+	onTaskModelChange?: (entry: string, member: boolean) => void;
+	/** Set the Global `task.maxEffortByModel` entry `key`; `undefined` removes it. */
+	onTaskEffortCeilingChange?: (key: string, effort: Effort | undefined) => void;
 	/** Locked provider activation: forward to the /login flow. */
 	onLoginRequest?: (providerId: string) => void;
 	/** Open a provider's `manage-url`, where the user turns its access on or off at the host. */

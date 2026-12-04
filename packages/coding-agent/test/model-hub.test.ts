@@ -14,6 +14,12 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgTaskMaxEffortByModel,
+	cfgTaskPerCallModel,
+	cfgTaskPerCallModelAllow,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -1118,6 +1124,150 @@ describe("ModelHub", () => {
 			expect(refreshProvider).toHaveBeenLastCalledWith("prov-a", "online", CREDENTIALS);
 			await Bun.sleep(0);
 			expect(screen(hub)).not.toContain("refreshing model list");
+		});
+	});
+
+	describe("Task models", () => {
+		const TASK_CONFIG = {
+			modelRoles: { task: "openai/gpt-5.5", smol: "openai/gpt-5.6" },
+			task: {
+				perCallModel: "on",
+				perCallModelAllow: ["openai/gpt-5.5", "openai/gpt-5.6", "@smol", "test/*", "test/model-a", "openai/gone"],
+				maxEffortByModel: { "openai/gpt-5.6": "low" },
+			},
+			retry: { fallbackChains: { "openai/gpt-5.5": ["openai/gpt-5.6"] } },
+		};
+
+		/** TASK_CONFIG written to the Global layer, where the hub's writes land. */
+		function globalSettings(): Settings {
+			const settings = Settings.isolated({});
+			settings.setModelRole("task", "openai/gpt-5.5");
+			settings.setModelRole("smol", "openai/gpt-5.6");
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, [...TASK_CONFIG.task.perCallModelAllow]);
+			cfgTaskMaxEffortByModel.set(settings, { ...TASK_CONFIG.task.maxEffortByModel });
+			cfgRetryFallbackChains.set(settings, structuredClone(TASK_CONFIG.retry.fallbackChains));
+			return settings;
+		}
+
+		/** A hub on the Task models rows; its write callbacks persist like the controller's. */
+		function taskHub(settings: Settings = globalSettings()) {
+			const onTaskModelChange = vi.fn((entry: string, member: boolean) =>
+				cfgTaskPerCallModelAllow.setMember(settings, entry, { member }),
+			);
+			const onTaskEffortCeilingChange = vi.fn((key: string, effort: Effort | undefined) =>
+				cfgTaskMaxEffortByModel.setEntry(settings, key, effort),
+			);
+			const created = createHub([GPT_55, GPT_56, MODEL_A], {
+				scoped: true,
+				settings,
+				callbacks: { onTaskModelChange, onTaskEffortCeilingChange },
+			});
+			press(created.hub, UP, UP, ENTER); // All models → Roles → Task models, into its rows.
+			return { ...created, settings, onTaskModelChange, onTaskEffortCeilingChange };
+		}
+
+		/** The pane under the status row, cut at its first blank line, whitespace collapsed. */
+		function taskRows(hub: LayerTerminal): string[] {
+			const frame = lines(hub);
+			const status = frame.findIndex(line => line.includes(" Task models · "));
+			const column = frame[status]!.indexOf(" Task models · ");
+			const rows: string[] = [];
+			for (const line of frame.slice(status + 1)) {
+				const text = line.slice(column).replace(/│\s*$/, "").replace(/\s+/g, " ").trim();
+				if (!text) break;
+				rows.push(text);
+			}
+			return rows;
+		}
+
+		test("lists each allowlist entry with its task default, granting roles, chain and effort cap", () => {
+			const { hub } = taskHub(Settings.isolated(structuredClone(TASK_CONFIG)));
+			expect(screen(hub)).toContain(
+				"Task models · Per-call model picks on for task items and eval · edits save to Global",
+			);
+			expect(taskRows(hub)).toEqual([
+				"A per-call pick needs a listed model that a chat role grants",
+				"❯ ● openai/gpt-5.5 task default · via task",
+				"↳ openai/gpt-5.6",
+				"○ openai/gpt-5.6 via smol cap low",
+				"○ @smol via smol",
+				"○ test/* glob",
+				"○ test/model-a no chat role grants it",
+				"○ openai/gone not in catalog",
+				"+ Add task model…",
+			]);
+		});
+
+		test("an empty allowlist says per-call picks are not narrowed", () => {
+			const { hub } = taskHub(Settings.isolated({ task: { perCallModel: "eval" } }));
+			expect(screen(hub)).toContain("Task models · Per-call model picks on for eval only");
+			expect(taskRows(hub)).toEqual([
+				"Empty list: a per-call pick may use any model a chat role grants; add models to narrow it",
+				"❯ + Add task model…",
+			]);
+		});
+
+		test("Enter makes a task model the task role's default", () => {
+			const { hub, onAssign } = taskHub();
+			press(hub, DOWN, DOWN, ENTER); // gpt-5.5, its fallback, gpt-5.6.
+			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "task" });
+		});
+
+		test("t sets and clears a model's effort cap among the efforts it supports", () => {
+			const { hub, settings, onTaskEffortCeilingChange } = taskHub();
+			press(hub, DOWN, DOWN, "t");
+			expect(footer(hub)).toContain("openai/gpt-5.6 effort cap →");
+			expectText(footer(hub), ["[ low ]", "no cap", "max"]);
+			press(hub, ENTER); // The preselected cap is confirmation.
+			expect(onTaskEffortCeilingChange).not.toHaveBeenCalled();
+			press(hub, "t", RIGHT, ENTER);
+			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", "medium");
+			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual({ "openai/gpt-5.6": "medium" });
+			expect(rowWith(hub, "via smol")).toContain("cap medium");
+			press(hub, "t", LEFT, LEFT, ENTER);
+			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", undefined);
+			expect(rowWith(hub, "via smol")).not.toContain("cap");
+		});
+
+		test("x drops the entry from the allowlist and keeps its fallback chain", () => {
+			const { hub, settings, onTaskModelChange, onFallbackChainChange } = taskHub();
+			press(hub, "x");
+			expect(onTaskModelChange).toHaveBeenCalledWith("openai/gpt-5.5", false);
+			expect(cfgTaskPerCallModelAllow.get(settings)).not.toContain("openai/gpt-5.5");
+			expect(taskRows(hub)[1]).toBe("❯ ○ openai/gpt-5.6 via smol cap low");
+			expect(onFallbackChainChange).not.toHaveBeenCalled();
+		});
+
+		test("f adds to the chain keyed by the model and lands back on Task models", () => {
+			const { hub, onFallbackChainChange } = taskHub();
+			press(hub, "f", ..."model-a", ENTER);
+			expect(onFallbackChainChange).toHaveBeenCalledWith("openai/gpt-5.5", ["openai/gpt-5.6", "test/model-a"]);
+			expect(taskRows(hub).slice(1, 4)).toEqual([
+				"● openai/gpt-5.5 task default · via task",
+				"↳ openai/gpt-5.6",
+				"❯ ↳ test/model-a",
+			]);
+		});
+
+		test("n adds the picked chat model to the allowlist", () => {
+			const { hub, settings, onTaskModelChange } = taskHub(Settings.isolated({ task: { perCallModel: "on" } }));
+			press(hub, "n", ..."model-a", ENTER);
+			expect(onTaskModelChange).toHaveBeenCalledWith("test/model-a", true);
+			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(["test/model-a"]);
+			expect(taskRows(hub).slice(1)).toEqual(["❯ ○ test/model-a no chat role grants it", "+ Add task model…"]);
+		});
+
+		test("opening and browsing Task models leaves an existing config as it was", () => {
+			const { hub, settings, onAssign, onTaskModelChange, onTaskEffortCeilingChange, onFallbackChainChange } =
+				taskHub(Settings.isolated(structuredClone(TASK_CONFIG)));
+			press(hub, DOWN, DOWN, DOWN, UP, LEFT, DOWN, UP);
+			for (const write of [onAssign, onTaskModelChange, onTaskEffortCeilingChange, onFallbackChainChange])
+				expect(write).not.toHaveBeenCalled();
+			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(TASK_CONFIG.task.perCallModelAllow);
+			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual(TASK_CONFIG.task.maxEffortByModel);
+			expect(cfgRetryFallbackChains.get(settings)).toEqual(TASK_CONFIG.retry.fallbackChains);
+			expect(settings.getModelRole("task")).toBe("openai/gpt-5.5");
 		});
 	});
 });
