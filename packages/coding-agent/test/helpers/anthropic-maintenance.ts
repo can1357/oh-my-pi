@@ -4,6 +4,7 @@ import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-me
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -137,6 +138,7 @@ export async function withMaintenanceSession(
 		seedPrompt?: string;
 		nativeCompaction?: boolean;
 		toolNames?: string[];
+		extensions?: readonly ExtensionFactory[];
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -214,6 +216,7 @@ export async function withMaintenanceSession(
 				customTools: [tool],
 				contextFiles: [],
 				skills: [],
+				extensions: options?.extensions ? [...options.extensions] : undefined,
 			});
 			try {
 				await use(session);

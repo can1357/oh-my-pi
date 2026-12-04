@@ -23,6 +23,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** True when this custom message actually initiated a model turn. */
+	startedTurn?: boolean;
 	timestamp: number;
 }
 

@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -288,4 +289,189 @@ it("keeps the failed request's tool declaration when tools change after an empty
 		},
 		{ toolNames: [PROBE, "read"] },
 	);
+}, 60_000);
+
+// A pass-through `context` handler causes `ExtensionRunner.emitContext` to run `structuredClone(messages)`,
+// which drops symbol-keyed properties. Restored failed turns must survive it.
+const passThroughContext: ExtensionFactory = pi => {
+	pi.on("context", event => ({ messages: event.messages }));
+};
+
+// The failed request at low effort stays in the live context, so the next request sends its low control before the
+// failed prompt and a high one before its own. The rebuild leaves the empty error turn out: the resumed request must
+// still send both controls where the live request sent them, including when a pass-through `context` hook runs.
+it.each([
+	["", undefined],
+	[" with a pass-through context handler", [passThroughContext]],
+] as const)(
+	"keeps the controls the live requests sent on a warm resume after an empty 429 at another effort%s",
+	async (_label, extensions) => {
+		const controls = (request: MessagesRequest) =>
+			request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await promptWithEmptyRateLimit(session);
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort again");
+
+				expect(requests).toHaveLength(3);
+				const live = requests[2]!;
+				const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+				const highControl = { role: "system", content: [], output_config: { effort: "high" } };
+				expect(controls(live)).toEqual([
+					{ index: 2, message: lowControl },
+					{ index: 4, message: highControl },
+				]);
+				expect(textOf(live.messages[3]?.content)).toContain("Refused prompt");
+				expect(textOf(live.messages[5]?.content)).toContain("Answer at high effort again");
+			},
+			{
+				extensions,
+				resume: async (session, requests) => {
+					expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+					const before = requests.at(-1)!;
+					await session.prompt("Continue in the resumed process");
+
+					expect(requests).toHaveLength(4);
+					const after = requests[3]!;
+					expectContinues(before, after);
+					expect(controls(after)).toEqual(controls(before));
+					expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+				},
+			},
+		);
+	},
+	60_000,
+);
+
+// Bare Resume after two empty 429s separated by a `triggerTurn: true` custom message and followed by a
+// `triggerTurn: false` note: live bare Resume drops only the second empty 429 and keeps the first (so its effort
+// control stays). A reopened bare Resume must remove only that same second empty 429 and send the same controls.
+it("reopen and bare Resume after two empty 429s and a trailing triggerTurn: false note matches live bare Resume", async () => {
+	const controls = (request: MessagesRequest) =>
+		request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 || turn === 3 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Seed answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Prompt refused at low effort");
+				session.setThinkingLevel(ThinkingLevel.Medium);
+				await session.sendCustomMessage(
+					{
+						customType: "trigger-note",
+						content: "Custom message triggering a turn at medium effort.",
+						display: false,
+						attribution: "agent",
+					},
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				await session.sendCustomMessage(
+					{
+						customType: "non-turn-note",
+						content: "Trailing note without a turn.",
+						display: false,
+						attribution: "agent",
+					},
+					{ triggerTurn: false },
+				);
+				expect(requests).toHaveLength(3);
+				if (!reopenBeforeResume) {
+					session.setThinkingLevel(ThinkingLevel.High);
+					await session.resume();
+					await session.waitForIdle();
+					expect(requests).toHaveLength(4);
+					resumedRequest = requests[3];
+				}
+			},
+			reopenBeforeResume
+				? {
+						resume: async (session, requests) => {
+							session.setThinkingLevel(ThinkingLevel.High);
+							await session.resume();
+							await session.waitForIdle();
+							expect(requests).toHaveLength(4);
+							resumedRequest = requests[3];
+						},
+					}
+				: undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(controls(reopened.request)).toEqual(controls(live.request));
+	expect(JSON.stringify(controls(reopened.request))).toContain('"effort":"low"');
+	expect(JSON.stringify(controls(reopened.request))).not.toContain('"effort":"medium"');
+}, 60_000);
+
+// An empty 429 at the tail, then bare Resume (live vs reopened) drops the empty 429 and sends the same request.
+it("reopen and bare Resume after an empty 429 at the tail matches live bare Resume", async () => {
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Seed answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Prompt refused at low effort");
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeResume) {
+					session.setThinkingLevel(ThinkingLevel.High);
+					await session.resume();
+					await session.waitForIdle();
+					expect(requests).toHaveLength(3);
+					resumedRequest = requests[2];
+				}
+			},
+			reopenBeforeResume
+				? {
+						resume: async (session, requests) => {
+							session.setThinkingLevel(ThinkingLevel.High);
+							await session.resume();
+							await session.waitForIdle();
+							expect(requests).toHaveLength(3);
+							resumedRequest = requests[2];
+						},
+					}
+				: undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(JSON.stringify(reopened.request.messages)).not.toContain('"effort":"low"');
 }, 60_000);
