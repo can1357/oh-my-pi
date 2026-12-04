@@ -27,7 +27,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", max_chars_total: 10_000 };
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {

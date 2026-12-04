@@ -19,6 +19,8 @@ import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout 
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 40;
+/** GA caps excerpts across all results; the beta cap was 10k chars per result, so keep that for the default count. */
+const MAX_EXCERPT_CHARS_TOTAL = DEFAULT_NUM_RESULTS * 10_000;
 const PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp";
 
 /** Query-string caps for Parallel: natural-language objective, no field operators. */
@@ -185,7 +187,7 @@ async function searchWithAuthStorage(
 					objective,
 					search_queries: queries,
 					mode: "fast",
-					max_chars_total: 10_000,
+					max_chars_total: MAX_EXCERPT_CHARS_TOTAL,
 					...(sourcePolicy && { advanced_settings: { source_policy: sourcePolicy } }),
 				}),
 				signal: withHardTimeout(params.signal, params.timeoutMs),
