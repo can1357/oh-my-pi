@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A selective commit no longer adopts a staged rename when more than one source or destination matches, so a file staged independently is left as is with a note instead of being overwritten (follow-up to [#20298](https://github.com/can1357/oh-my-pi/issues/20298))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
