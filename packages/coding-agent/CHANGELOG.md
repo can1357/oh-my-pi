@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Shared inherited skill lists across in-thread subagents to reduce memory retained by kept-alive subagents ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

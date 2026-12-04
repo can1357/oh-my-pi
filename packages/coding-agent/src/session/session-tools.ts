@@ -239,7 +239,7 @@ interface SessionToolsOptions {
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
 	systemPromptSources?: SystemPromptSources;
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
@@ -600,8 +600,8 @@ export class SessionTools {
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
-	#skills: Skill[];
-	#promptSkills: Skill[];
+	#skills: readonly Skill[];
+	#promptSkills: readonly Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
@@ -748,12 +748,12 @@ export class SessionTools {
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
-	get skills(): Skill[] {
+	get skills(): readonly Skill[] {
 		return this.#skills;
 	}
 
 	/** Skills the system prompt renders; behind {@link skills} after {@link reloadSkills}. */
-	get promptSkills(): Skill[] {
+	get promptSkills(): readonly Skill[] {
 		return this.#promptSkills;
 	}
 
@@ -2740,7 +2740,16 @@ export class SessionTools {
 		resetCapabilities();
 		if (!this.#skillsReloadable) return;
 		const { discovered, skillsSettings } = await this.#discoverSkills();
-		this.#skills = discovered.skills;
+		// Discovery builds new skill objects on every pass. Keep the list when they equal its skills: subagents spawned
+		// from it share the one frozen copy `spawnedSubagentSkills` keeps for this list, and a new list would give each
+		// later spawn a copy of its own.
+		const skills = discovered.skills;
+		if (
+			skills.length !== this.#skills.length ||
+			!skills.every((skill, index) => Bun.deepEquals(skill, this.#skills[index], true))
+		) {
+			this.#skills = skills;
+		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 		if (this.#host.agentKind() === "main") {
