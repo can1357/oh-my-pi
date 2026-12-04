@@ -5044,10 +5044,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						sessionManager,
 					)
 				: undefined;
+			const memoryRecallBlock = memoryBackend?.buildRecallPromptBlock?.(settings, session, taskDepth);
 			// Advisors get the same memory block (sharpshooter decisions, mnemopi/
-			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(memoryInstructions);
+			// hindsight instructions + active recall) wrapped as shared background
+			// knowledge; the tool-availability caveat lives in the wrapper template.
+			advisorMemoryPrompt = formatAdvisorMemoryPrompt(
+				[memoryInstructions, memoryRecallBlock].filter(Boolean).join("\n\n") || undefined,
+			);
 			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
 			const inlineToolDescriptors = resolveInlineToolDescriptors();
 			// A fixed string or array in systemPrompt replaces all generated blocks.
@@ -5257,11 +5260,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeRepoContext,
 			});
 
+			const builtPrompt = memoryRecallBlock
+				? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
+				: defaultPrompt;
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
-				return defaultPrompt;
+				return builtPrompt;
 			}
-			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const customPrompt = options.systemPrompt(builtPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
 			const catalog = defaultPrompt.toolCatalog;
 			const toolCatalog = catalog && promptBlocks.some(block => block.includes(catalog.text)) ? catalog : undefined;
@@ -5269,7 +5275,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return {
 				systemPrompt: promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
-				sources: defaultPrompt.sources,
+				sources: builtPrompt.sources,
 				toolCatalog,
 			};
 		};

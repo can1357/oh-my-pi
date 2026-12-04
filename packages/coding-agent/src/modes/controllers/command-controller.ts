@@ -40,7 +40,7 @@ import {
 	seedAlreadyExists,
 	summarizeMentalModel,
 } from "../../hindsight";
-import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
+import { buildMemoryPromptPayload, memoryStatsUnavailableMessage, resolveMemoryBackend } from "../../memory-backend";
 import { jobDisplayLabel } from "../../async/job-label";
 import { promptCacheDetails } from "../view-model/status-line/prompt-cache";
 import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
@@ -1169,7 +1169,7 @@ export class CommandController {
 		const backend = await resolveMemoryBackend(settings);
 
 		if (action === "view") {
-			const payload = await backend.buildDeveloperInstructions(agentDir, cwd, settings, session);
+			const payload = await buildMemoryPromptPayload(backend, agentDir, cwd, settings, session);
 			if (!payload) {
 				this.ctx.showWarning("Memory payload is empty (memory backend off, disabled, or no memory available).");
 				return;

@@ -1,9 +1,33 @@
 import type { Settings } from "../config/settings";
+import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import { localBackend } from "./local-backend";
 import { offBackend } from "./off-backend";
 import type { MemoryBackend } from "./types";
 
 import { cfgMemoryBackend } from "./settings";
+
+/** Combine a backend's developer instructions and active recall block for `/memory view` or advisors. */
+export async function buildMemoryPromptPayload(
+	backend: MemoryBackend,
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	session?: AgentSession,
+	taskDepth?: number,
+	sessionManager?: SessionManager,
+): Promise<string | undefined> {
+	const instructions = await backend.buildDeveloperInstructions(
+		agentDir,
+		cwd,
+		settings,
+		session,
+		taskDepth,
+		sessionManager,
+	);
+	const recall = backend.buildRecallPromptBlock?.(settings, session, taskDepth);
+	return [instructions, recall].filter(Boolean).join("\n\n") || undefined;
+}
 
 /**
  * Pick the active memory backend for a Settings instance.

@@ -137,6 +137,16 @@ export interface MemoryBackend {
 		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
 
+	/**
+	 * Active recalled `<memories>` block for this session (or inherited from a parent alias).
+	 *
+	 * Backends that promote recall via {@link beforeAgentStartPrompt} return the cached block here
+	 * instead of inlining it into {@link buildDeveloperInstructions}, so base-prompt rebuilds place
+	 * it as a trailing system-prompt block matching first-turn promotion rather than relocating it
+	 * into `<project-context>` and invalidating the prompt cache.
+	 */
+	buildRecallPromptBlock?(settings: Settings, session?: AgentSession, taskDepth?: number): string | undefined;
+
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;
 
