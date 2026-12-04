@@ -1,0 +1,10 @@
+auth "aiwave" {
+	name "AIWave"
+	env "AIWAVE_API_KEY"
+	login "api-key" {
+		auth-url "https://aiwave.live/sign-in"
+		instructions "Create an API key in the AIWave console (Console → API keys)"
+		prompt "Paste your AIWave API key" placeholder="AIWAVE_API_KEY"
+		validate "models-endpoint" label="AIWave" url="https://aiwave.live/v1/models"
+	}
+}

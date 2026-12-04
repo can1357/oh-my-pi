@@ -5941,3 +5941,34 @@ export function arkaneCloudModelManagerOptions(config?: ModelManagerConfig): Mod
 		mapModel: mapArkaneCloudModel,
 	});
 }
+
+// ---------------------------------------------------------------------------
+// 25. AIWave (aiwave.live)
+// ---------------------------------------------------------------------------
+
+export interface AiwaveModelManagerConfig {
+	apiKey?: string;
+	baseUrl?: string;
+	fetch?: FetchImpl;
+}
+
+export function isLikelyAiwaveChatModelId(id: string): boolean {
+	const normalized = id.trim().toLowerCase();
+	if (!normalized) return false;
+	return !isExcludedModel("aiwave", normalized);
+}
+
+export function aiwaveModelManagerOptions(
+	config?: AiwaveModelManagerConfig,
+): ModelManagerOptions<"openai-completions"> {
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "aiwave",
+		defaultBaseUrl: "https://aiwave.live/v1",
+		config,
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (_entry, model) => isLikelyAiwaveChatModelId(model.id),
+		mapModel: mapWithBundledReference,
+	});
+}
