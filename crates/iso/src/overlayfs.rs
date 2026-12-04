@@ -76,7 +76,7 @@ mod imp {
 		collections::BTreeMap,
 		ffi::CString,
 		fs,
-		os::unix::ffi::OsStrExt,
+		os::unix::{ffi::OsStrExt, fs::MetadataExt},
 		path::{Path, PathBuf},
 		process::{Command, Stdio},
 		sync::{
@@ -168,8 +168,8 @@ mod imp {
 
 	pub fn stop(merged: &Path) -> IsoResult<()> {
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
-		let result = {
-			let flavor = ACTIVE_MOUNTS.lock().remove(&merged);
+		let flavor = ACTIVE_MOUNTS.lock().remove(&merged);
+		if is_mounted(&merged) {
 			match flavor {
 				Some(MountFlavor::Fuse) => fuse_umount(&merged),
 				Some(MountFlavor::Kernel) | None => {
@@ -185,15 +185,33 @@ mod imp {
 						}
 					})
 				},
-			}
-		};
-		result?;
+			}?;
+		}
 
 		if let Some(base) = merged.parent() {
 			remove_dir_if_exists(&base.join("upper"), "overlay upper")?;
 			remove_dir_if_exists(&base.join("work"), "overlay work")?;
 		}
 		remove_dir_if_exists(&merged, "overlay merged")
+	}
+
+	/// Whether anything is mounted at `merged`, checked before unmounting
+	/// because an unprivileged `umount2` answers `EPERM` before it checks for
+	/// a mount and fusermount refuses a non-mount, so neither can tell
+	/// "already gone" (e.g. a workspace retained across a reboot) from
+	/// failure. Overlay and FUSE roots carry their own device, so a directory
+	/// on its parent's device is not a mount. Any stat failure but `ENOENT`
+	/// (a dead FUSE daemon gives `ENOTCONN`) counts as mounted so the unmount
+	/// still runs.
+	fn is_mounted(merged: &Path) -> bool {
+		let parent_dev = merged
+			.parent()
+			.and_then(|parent| fs::metadata(parent).ok())
+			.map(|meta| meta.dev());
+		match fs::metadata(merged) {
+			Ok(meta) => parent_dev != Some(meta.dev()),
+			Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+		}
 	}
 
 	fn kernel_mount(merged: &Path, opts: &str) -> IsoResult<()> {
@@ -405,6 +423,27 @@ mod imp {
 				assert!(message.ends_with("Device or resource busy"), "{message}");
 			}
 			let _ = fs::remove_dir_all(&root);
+		}
+
+		/// A workspace whose mount is already gone (e.g. retained across a
+		/// reboot) must be removed: unprivileged `umount2` reports `EPERM`
+		/// rather than "not mounted", and fusermount refuses a non-mount, so
+		/// neither may decide the outcome.
+		#[test]
+		fn stop_removes_workspace_whose_mount_is_gone() {
+			let base = std::env::temp_dir().join(format!("pi-iso-stale-{}", std::process::id()));
+			let _ = fs::remove_dir_all(&base);
+			let merged = base.join("m");
+			for dir in [&merged, &base.join("upper"), &base.join("work")] {
+				fs::create_dir_all(dir).expect("create workspace dir");
+			}
+			fs::write(base.join("upper/file"), "x").expect("write upper file");
+
+			stop(&merged).expect("unmounted workspace is cleared");
+			for name in ["m", "upper", "work"] {
+				assert!(!base.join(name).exists(), "{name} left behind");
+			}
+			let _ = fs::remove_dir_all(&base);
 		}
 	}
 }
