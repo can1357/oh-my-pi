@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
+- Deleting a SQL- or Redis-backed session whose removal fails after the transcript is already gone now still purges its `history.db` and `stats.db` rows while reporting the error, instead of leaving orphaned rows behind ([#<PARTIALDELETE>](https://github.com/can1357/oh-my-pi/pull/<PARTIALDELETE>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
