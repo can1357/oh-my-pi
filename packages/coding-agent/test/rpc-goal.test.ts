@@ -264,9 +264,9 @@ describe("RPC goal command", () => {
 			label: "an extension's new session",
 			refuse: async (rpc: RpcClient) => {
 				await rpc.promptAndWait("/goaltest-new-session");
-				const refusal = Bun.file(path.join(directory!, "goaltest-new-session-error.txt"));
-				expect(await refusal.exists()).toBe(true);
-				expect(await refusal.text()).toContain("vibe mode is active");
+				// A missing file fails the read, so no existence check comes first.
+				const refusal = await Bun.file(path.join(directory!, "goaltest-new-session-error.txt")).text();
+				expect(refusal).toContain("vibe mode is active");
 			},
 		},
 	])(
