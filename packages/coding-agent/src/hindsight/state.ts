@@ -56,6 +56,8 @@ export interface HindsightSessionStateApi {
 	readonly retainTags?: string[];
 	readonly recallTags?: string[];
 	readonly recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
+	/** The folder the project tag names; see `BankScope.projectRoot`. */
+	readonly projectRoot?: string;
 	readonly config: HindsightConfig;
 	readonly banksSet: HindsightBankSet;
 	readonly lastRecallSnippet?: string;
@@ -73,6 +75,8 @@ export interface HindsightSessionStateOptions {
 	/** Tag filter applied to every recall/reflect — non-empty in per-project-tagged mode. */
 	recallTags?: string[];
 	recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
+	/** The folder the project tag names, recorded on project-scoped retains; see `BankScope.projectRoot`. */
+	projectRoot?: string;
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
@@ -136,7 +140,13 @@ export class HindsightRetainQueue {
 		const state = this.#state;
 		if (items.some(item => item.scope === "global")) state.assertGlobalRetainAvailable();
 		this.#pending += await this.#getOutbox().enqueue(
-			{ sessionId: state.sessionId, toolCallId, context: state.config.retainContext, tags: state.retainTags },
+			{
+				sessionId: state.sessionId,
+				toolCallId,
+				context: state.config.retainContext,
+				tags: state.retainTags,
+				projectRoot: state.projectRoot,
+			},
 			items,
 		);
 		if (this.#pending >= RETAIN_FLUSH_BATCH_SIZE) {
@@ -257,6 +267,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	/** Tag filter applied to every recall/reflect — non-empty in per-project-tagged mode. */
 	recallTags?: string[];
 	recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
+	/** The folder the project tag names, recorded on project-scoped retains; see `BankScope.projectRoot`. */
+	projectRoot?: string;
 	config: HindsightConfig;
 	session: AgentSession;
 	banksSet: HindsightBankSet;
@@ -309,6 +321,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.retainTags = options.retainTags;
 		this.recallTags = options.recallTags;
 		this.recallTagsMatch = options.recallTagsMatch;
+		this.projectRoot = options.projectRoot;
 		this.config = options.config;
 		this.session = options.session;
 		this.banksSet = options.banksSet;
@@ -474,10 +487,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
 			context: this.config.retainContext,
-			metadata: { session_id: this.sessionId },
 			tags: conversationTags.length
 				? [...new Set([...(this.retainTags ?? []), ...conversationTags])]
 				: this.retainTags,
+			metadata: this.projectRoot
+				? { session_id: this.sessionId, project_root: this.projectRoot }
+				: { session_id: this.sessionId },
 			timestamp: sourceTimestamp,
 			async: true,
 			signal: options.signal,

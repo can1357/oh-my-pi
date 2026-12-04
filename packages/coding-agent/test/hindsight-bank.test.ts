@@ -52,6 +52,7 @@ describe("computeBankScope", () => {
 			retainTags: [`project:${label}`],
 			recallTags: [`project:${label}`],
 			recallTagsMatch: "any",
+			...(cwd ? { projectRoot: cwd } : {}),
 		});
 	});
 
