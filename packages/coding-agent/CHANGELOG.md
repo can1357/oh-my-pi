@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent spawned with an `effort` hint and revived from its saved session, for example after a restart, stays at or below `task.maxEffort` / `task.maxEffortByModel`: a level raised with `agent://<id>/effort` or by a retry fallback entry stops at the ceiling, as it did before the revive ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
