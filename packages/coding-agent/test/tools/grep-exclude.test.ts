@@ -138,7 +138,7 @@ describe("grep `!glob` exclusions", () => {
 			expect(targets("https://example.com/a.txt;!*.map")).toEqual(targets(undefined));
 			// A real file whose name holds `;!` is searched whole, so it keys itself.
 			await Bun.write(path.join(cwd, "report;!draft"), "needle\n");
-			expect(targets("report;!draft")?.some(key => key.includes("report;!draft"))).toBe(true);
+			expect(targets("report;!draft")?.some(key => String(key).includes("report;!draft"))).toBe(true);
 		} finally {
 			await removeWithRetries(outside);
 		}

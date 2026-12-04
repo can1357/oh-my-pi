@@ -119,7 +119,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 	readonly name = "ast_grep";
 	readonly approval = searchPathTier;
 	/** `always-ask-cached` keys: the tree (or file) of every root it searches, as `grep` reports them. */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined =>
+	readonly approvalCacheTargets = (args: unknown) =>
 		searchApprovalCacheTargets(
 			toPathList((args as { path?: string } | null | undefined)?.path),
 			this.session.cwd,

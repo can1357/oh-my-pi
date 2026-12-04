@@ -14,6 +14,7 @@ import {
 	hasFsCode,
 	isEnoent,
 	relativePathWithinNormalizedRoot,
+	isUnresolvableEquivalentPath,
 	resolveEquivalentPath,
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
@@ -396,6 +397,8 @@ export async function moveProject(source: string, destination: string): Promise<
 		const lexical = mapPath(value, ...roots);
 		if (lexical !== value || !path.isAbsolute(value)) return lexical;
 		const physical = resolveEquivalentPath(value, { throughMissing: true });
+		// A path with no physical destination is not rebased: its sentinel is not a path.
+		if (isUnresolvableEquivalentPath(physical)) return value;
 		const mapped = mapPath(physical, ...roots);
 		return mapped === physical ? value : mapped;
 	};
@@ -412,6 +415,9 @@ export async function moveProject(source: string, destination: string): Promise<
 		...stores.map(([, file]) => file),
 	]) {
 		const canonical = resolveEquivalentPath(internal, { throughMissing: true });
+		if (isUnresolvableEquivalentPath(canonical)) {
+			throw new CliUsageError("Cannot move the active OMP profile directory");
+		}
 		if (rebase(canonical) !== canonical) throw new CliUsageError("Cannot move the active OMP profile directory");
 	}
 

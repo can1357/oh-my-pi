@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed restricted-folder approval of a dangling symlink so the prompt names where the write would land, while a path that cannot be resolved (a symlink cycle, a link past a missing directory, or a path that cannot be read) still asks every time and is never remembered as a grant. Only a detected cycle is described as one. Denying the prompt leaves the missing file uncreated ([#21730](https://github.com/can1357/oh-my-pi/pull/21730) by [@zbh13782-lang](https://github.com/zbh13782-lang))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

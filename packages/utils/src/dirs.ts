@@ -177,9 +177,12 @@ export interface EquivalentPathOptions {
 	 *
 	 * A symlink whose target does not exist yet is followed too: `open`/`write` create that target,
 	 * so the equivalent path is where the bytes land, not the link's own name. Relative targets
-	 * resolve against the link's parent; absolute targets stay absolute. A cycle has no physical
-	 * destination, so the result is {@link UNRESOLVABLE_EQUIVALENT_PATH} rather than the link's own
-	 * lexical path, which a caller could otherwise mistake for a safe location.
+	 * resolve against the link's parent; absolute targets stay absolute. A cycle, a chain past
+	 * {@link MAX_SYMLINK_HOPS}, a link whose target runs more than one component past a missing
+	 * directory, or a path that cannot be read, has no physical destination. Those return an
+	 * {@link UnresolvableEquivalentPath} rather than the link's own lexical path, which a caller could
+	 * otherwise mistake for a safe location. The value is not a path: it must not be passed to
+	 * `path.resolve` or compared as one.
 	 */
 	throughMissing?: boolean;
 }
@@ -187,12 +190,92 @@ export interface EquivalentPathOptions {
 /** `open` follows this many links before giving up; past it a chain is a cycle or hostile. */
 const MAX_SYMLINK_HOPS = 40;
 
+/** Why {@link resolveEquivalentPath} could not name where a path physically lands. */
+export const EQUIVALENT_PATH_FAILURES = ["cycle", "too-deep", "missing-parent", "unreadable"] as const;
+export type EquivalentPathFailure = (typeof EQUIVALENT_PATH_FAILURES)[number];
+
 /**
- * Stand-in for a path whose physical destination cannot be judged (a symlink cycle, or a chain past
- * {@link MAX_SYMLINK_HOPS}). It is not a path on any platform: it contains `..` segments, so it is
- * inside no directory a caller compares against, and it never equals the symlink's lexical path.
+ * Stand-in for a path whose physical destination cannot be judged. It is not a path on any platform:
+ * it contains `..` segments, so passing it to `path.resolve` must not be treated as recovering a real
+ * location, it sits inside no directory a caller compares against, and it never equals the symlink's
+ * lexical path. `cause` says which failure produced it; two failures never share a string, so a grant
+ * keyed on one cannot cover another.
  */
-export const UNRESOLVABLE_EQUIVALENT_PATH = `${path.sep}..${path.sep}..${path.sep}omp-unresolvable-symlink`;
+export type UnresolvableEquivalentPath = {
+	readonly unresolvable: true;
+	cause: EquivalentPathFailure;
+	toString(): string;
+};
+
+const UNRESOLVABLE_BY_CAUSE: Record<EquivalentPathFailure, UnresolvableEquivalentPath> = {
+	cycle: unresolvable("cycle"),
+	"too-deep": unresolvable("too-deep"),
+	"missing-parent": unresolvable("missing-parent"),
+	unreadable: unresolvable("unreadable"),
+};
+
+function unresolvable(cause: EquivalentPathFailure): UnresolvableEquivalentPath {
+	const token = `${path.sep}..${path.sep}..${path.sep}omp-unresolvable-symlink:${cause}`;
+	return {
+		unresolvable: true,
+		cause,
+		toString: () => token,
+	};
+}
+
+/** A cycle. Kept for callers that still compare against one shared unresolvable value. */
+export const UNRESOLVABLE_EQUIVALENT_PATH: UnresolvableEquivalentPath = UNRESOLVABLE_BY_CAUSE.cycle;
+
+function unresolvableFor(cause: EquivalentPathFailure): UnresolvableEquivalentPath {
+	return UNRESOLVABLE_BY_CAUSE[cause];
+}
+
+const UNRESOLVABLE_MARKER = `${path.sep}..${path.sep}..${path.sep}omp-unresolvable-symlink`;
+
+/** Whether `value` is an {@link UnresolvableEquivalentPath}, including ones minted before this process. */
+export function isUnresolvableEquivalentPath(value: unknown): value is UnresolvableEquivalentPath {
+	if (typeof value === "object" && value !== null && (value as { unresolvable?: unknown }).unresolvable === true) {
+		return true;
+	}
+	return unresolvableCauseOf(value) !== undefined;
+}
+
+/**
+ * The failure that produced `value`, or `undefined` when it is not a sentinel.
+ *
+ * A sentinel can arrive as its text rather than the object — a directory key used to stringify it —
+ * and that string has no `cause` field. Reading `cause` off it yields `undefined`, so a real cycle
+ * would not be reported as one. The cause is recovered from the text instead.
+ */
+export function unresolvableCauseOf(value: unknown): EquivalentPathFailure | undefined {
+	if (typeof value === "object" && value !== null && (value as { unresolvable?: unknown }).unresolvable === true) {
+		const cause = (value as { cause?: unknown }).cause;
+		return EQUIVALENT_PATH_FAILURES.find(candidate => candidate === cause);
+	}
+	if (typeof value !== "string") return undefined;
+	const bare = value.replace(/[/\\]+$/, "");
+	if (bare === UNRESOLVABLE_MARKER) return "cycle";
+	return EQUIVALENT_PATH_FAILURES.find(candidate => bare === `${UNRESOLVABLE_MARKER}:${candidate}`);
+}
+
+/** `path.sep` plus the other separator Windows accepts, so a link text using either is walked once. */
+const PATH_SEPARATORS = new Set<string>([path.sep, path.win32.sep, path.posix.sep]);
+
+/** Components after `root`, dropping blanks and `.`. The root itself is never a component. */
+function componentsAfterRoot(linkText: string, root: string): string[] {
+	const parts: string[] = [];
+	let part = "";
+	for (const char of linkText.slice(root.length)) {
+		if (PATH_SEPARATORS.has(char)) {
+			if (part !== "" && part !== ".") parts.push(part);
+			part = "";
+			continue;
+		}
+		part += char;
+	}
+	if (part !== "" && part !== ".") parts.push(part);
+	return parts;
+}
 
 /**
  * Where a not-yet-existing path physically lands once `throughMissing` is set.
@@ -204,8 +287,10 @@ export const UNRESOLVABLE_EQUIVALENT_PATH = `${path.sep}..${path.sep}..${path.se
  * destination: `Bun.write` creates the directories in between and then the file, whether or not a
  * symlink stands between the path and that directory. A symlink whose own target runs past a directory
  * that does not exist yet is not: the write fails with ENOENT and creates nothing, so the result is
- * {@link UNRESOLVABLE_EQUIVALENT_PATH} rather than a plausible path that lands nowhere. A cycle, or a
- * chain longer than {@link MAX_SYMLINK_HOPS}, returns the same.
+ * {@link UnresolvableEquivalentPath} (`missing-parent`) rather than a plausible path that lands
+ * nowhere. A cycle, a chain longer than {@link MAX_SYMLINK_HOPS}, or a path that cannot be read returns
+ * its own cause. Only a symlink traversal spends a hop; walking up a missing, symlink-free suffix does
+ * not.
  */
 
 /**
@@ -215,12 +300,15 @@ export const UNRESOLVABLE_EQUIVALENT_PATH = `${path.sep}..${path.sep}..${path.se
  * `landed` is the deepest component that exists. `pending` is what comes after it: the final name a
  * write would create, or several names when the link runs on past a directory that is not there yet.
  * The walk stops at the first missing component, so `pending` is never itself a symlink to resolve.
+ *
+ * `current` starts at the parsed root (a drive, a UNC share, or `/`), and only the text after that
+ * root is walked. Re-appending the root's own tokens would turn `C:\missing` into `C:\C:\missing`.
  */
 function climbLinkTarget(linkText: string): { landed: string; pending: string[] } | undefined {
 	const pending: string[] = [];
-	let current = path.parse(linkText).root;
-	for (const part of linkText.split(path.sep)) {
-		if (part === "" || part === ".") continue;
+	const root = path.parse(linkText).root;
+	let current = root;
+	for (const part of componentsAfterRoot(linkText, root)) {
 		if (pending.length > 0) {
 			pending.push(part);
 			continue;
@@ -261,16 +349,21 @@ function climbLinkTarget(linkText: string): { landed: string; pending: string[] 
 	return { landed: current, pending };
 }
 
-function resolveThroughMissing(resolvedPath: string): string {
+type ThroughMissing = string | UnresolvableEquivalentPath;
+
+function resolveThroughMissing(resolvedPath: string): ThroughMissing {
 	const seen = new Set<string>();
 	let current = resolvedPath;
 	const missing: string[] = [];
-	for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops++) {
+	// Only a symlink traversal spends a hop. Climbing a missing, symlink-free suffix does not: a write
+	// creates those directories, however deep, and they are not a cycle.
+	let hops = 0;
+	for (;;) {
 		let stat: fs.Stats;
 		try {
 			stat = fs.lstatSync(current);
 		} catch (error) {
-			if (!isEnoent(error) && !isEnotdir(error)) return UNRESOLVABLE_EQUIVALENT_PATH;
+			if (!isEnoent(error) && !isEnotdir(error)) return unresolvableFor("unreadable");
 			const parent = path.dirname(current);
 			if (parent === current) return path.join(resolvedPath, ...missing);
 			missing.unshift(path.basename(current));
@@ -278,16 +371,17 @@ function resolveThroughMissing(resolvedPath: string): string {
 			continue;
 		}
 		if (stat.isSymbolicLink()) {
-			// Only the links still being expanded count as a cycle. A link reached again after its own
-			// expansion finished (two chains joining) is not one, so it is dropped once the walk moves on.
-			if (seen.has(current)) return UNRESOLVABLE_EQUIVALENT_PATH;
+			// A link still on the stack is a cycle: the walk has returned to it through its own target.
+			// This is checked before the hop limit so a short cycle is not reported as merely too deep.
+			if (seen.has(current)) return unresolvableFor("cycle");
+			if (hops >= MAX_SYMLINK_HOPS) return unresolvableFor("too-deep");
+			hops++;
 			seen.add(current);
-			const expanding = current;
 			let target: string;
 			try {
 				target = fs.readlinkSync(current);
 			} catch {
-				return UNRESOLVABLE_EQUIVALENT_PATH;
+				return unresolvableFor("unreadable");
 			}
 			// Walk the link text one component at a time. `path.resolve` would cancel `..` lexically, but
 			// the kernel cancels it only after entering the directory, so a `..` that climbs out of a
@@ -296,32 +390,47 @@ function resolveThroughMissing(resolvedPath: string): string {
 			// because `dir` may be a symlink. Concatenating keeps every component for the walk below.
 			const linkText = path.isAbsolute(target) ? target : `${path.dirname(current)}${path.sep}${target}`;
 			const climbed = climbLinkTarget(linkText);
-			if (!climbed) return UNRESOLVABLE_EQUIVALENT_PATH;
+			if (!climbed) return unresolvableFor("unreadable");
 			// A suffix appended after the link is re-resolved wherever the link lands, and a write creates
 			// the directories in it. The link text itself is not: only its deepest existing component can be
 			// followed, and more than one component past that is a directory the write cannot create.
 			current = climbed.landed;
-			if (climbed.pending.length > 1) return UNRESOLVABLE_EQUIVALENT_PATH;
+			if (climbed.pending.length > 1) return unresolvableFor("missing-parent");
 			if (climbed.pending.length === 1) current = path.join(current, climbed.pending[0]);
 			if (missing.length > 0) {
 				current = path.join(current, ...missing);
 				missing.length = 0;
 			}
-			seen.delete(expanding);
+			// Keep every link of this chain until it lands on something that is not a link. Dropping one
+			// as soon as its own text is entered hides a cycle: `a -> b -> a` returns to `a` only on the
+			// next hop. A chain that lands (two chains joining at a file) is not a cycle, so the set is
+			// cleared there and a later chain may visit the same links again.
 			continue;
 		}
 		// Existing non-link: `realpath` folds the symlinks above it, then the missing suffix (which
 		// cannot itself be a link, or the walk would still be following it) is where the write lands.
+		seen.clear();
 		try {
 			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
 		} catch {
-			return UNRESOLVABLE_EQUIVALENT_PATH;
+			return unresolvableFor("unreadable");
 		}
 	}
-	return UNRESOLVABLE_EQUIVALENT_PATH;
 }
 
-export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
+export function resolveEquivalentPath(inputPath: string): string;
+export function resolveEquivalentPath(
+	inputPath: string,
+	options: EquivalentPathOptions & { throughMissing: true },
+): string | UnresolvableEquivalentPath;
+export function resolveEquivalentPath(
+	inputPath: string,
+	options?: EquivalentPathOptions,
+): string | UnresolvableEquivalentPath;
+export function resolveEquivalentPath(
+	inputPath: string,
+	options?: EquivalentPathOptions,
+): string | UnresolvableEquivalentPath {
 	const resolvedPath = path.resolve(inputPath);
 	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
 	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
@@ -333,8 +442,19 @@ export function resolveEquivalentPath(inputPath: string, options?: EquivalentPat
 	return resolveThroughMissing(resolvedPath);
 }
 
-function comparablePath(inputPath: string, options?: EquivalentPathOptions): string {
+/**
+ * A path safe to compare. An unresolvable result is not passed through `path.resolve`: that would
+ * cancel its `..` segments and turn the sentinel into a real location.
+ */
+function comparablePath(inputPath: string): string;
+function comparablePath(
+	inputPath: string,
+	options: EquivalentPathOptions | undefined,
+): string | UnresolvableEquivalentPath;
+function comparablePath(inputPath: string, options?: EquivalentPathOptions): string | UnresolvableEquivalentPath {
 	const resolvedPath = resolveEquivalentPath(inputPath, options);
+	// Without `throughMissing` the result is the lexical path, never the sentinel.
+	if (isUnresolvableEquivalentPath(resolvedPath)) return resolvedPath;
 	return process.platform === "win32" ? resolvedPath.toLowerCase() : resolvedPath;
 }
 
@@ -372,10 +492,14 @@ export function pathIsWithinLexical(root: string, candidate: string): boolean {
 	return relativePathWithinNormalizedRoot(root, candidate) !== null;
 }
 
-/** `options` apply to `candidate` only. */
+/**
+ * `options` apply to `candidate` only. A candidate whose physical destination cannot be judged is
+ * outside every root: its sentinel is not resolved into a path before the comparison.
+ */
 export function pathIsWithin(root: string, candidate: string, options?: EquivalentPathOptions): boolean {
 	const normalizedRoot = normalizePathForComparison(root);
 	const normalizedCandidate = comparablePath(candidate, options);
+	if (isUnresolvableEquivalentPath(normalizedCandidate)) return false;
 	return relativePathWithinNormalizedRoot(normalizedRoot, normalizedCandidate) !== null;
 }
 

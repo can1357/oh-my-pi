@@ -84,8 +84,8 @@ import {
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
-import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { approvalDirectoryKey, isRememberableApprovalPath } from "./approval-cache";
+import { approvalTargetNamesFile, approvalTargetResolution, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -1219,7 +1219,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * PDF image-member syntax keeps its target — that read is exec-tier, and
 	 * its remembered grant is what silences the prompt.
 	 */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	readonly approvalCacheTargets = (args: unknown) => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
@@ -1235,8 +1235,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// only from inside this machine or network, so it is gated like a file.
 			if (isApprovalPublicUrl(selectorless)) return undefined;
 		}
-		const key = approvalTargetKey(this.session.cwd, selectorless);
-		if (key === undefined) return undefined;
+		const resolved = approvalTargetResolution(this.session.cwd, selectorless);
+		if (resolved === undefined) return undefined;
+		// No physical destination: report the sentinel's own identity so the prompt stays per-call. It is
+		// not a grant key (recording skips it) and it is not passed to `path.resolve`.
+		if (!isRememberableApprovalPath(resolved)) return [resolved];
+		const key = resolved;
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
@@ -1250,7 +1254,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (isSingleWebUrl(readPath)) return [];
-		return readPath.includes(";") ? undefined : this.approvalCacheTargets(args);
+		const targets = readPath.includes(";") ? undefined : this.approvalCacheTargets(args);
+		return targets?.filter(isRememberableApprovalPath);
 	}
 	readonly label = "Read";
 	readonly loadMode = "essential";

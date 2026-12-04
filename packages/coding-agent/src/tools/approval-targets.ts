@@ -2,7 +2,8 @@
 import { isReadableUrlPath } from "./details/read";
 import * as fs from "node:fs";
 import { InternalUrlRouter } from "../internal-urls/router";
-import { approvalCacheKeyForPath } from "./approval-cache";
+import type { UnresolvableEquivalentPath } from "@oh-my-pi/pi-utils";
+import { approvalCacheKeyForPath, isRememberableApprovalPath } from "./approval-cache";
 import { resolveToCwd } from "./path-utils";
 
 /** Key prefix for a recursive search of a tree: opaque, so no folder or file grant matches it. */
@@ -22,8 +23,22 @@ const PRIVATE_IPV4: readonly (readonly [number, number, number])[] = [
 /** Entries a listing scans before it stops: the counts become lower bounds, and huge folders cannot stall a prompt. */
 const APPROVAL_FOLDER_SCAN_LIMIT = 200;
 
-/** Cache key for a recursive search: it reads below subfolders, so only a grant for that same tree covers it. */
-export function approvalTreeSearchKey(directoryKey: string): string {
+/**
+ * Cache key for a recursive search: it reads below subfolders, so only a grant for that same tree covers it.
+ * A string directory key is a string tree key. Only an unresolvable directory comes back as the object,
+ * so a caller that already narrowed to a real directory keeps a grant key it can record as text.
+ */
+export function approvalTreeSearchKey(directoryKey: string): string;
+export function approvalTreeSearchKey(directoryKey: UnresolvableEquivalentPath): UnresolvableEquivalentPath;
+export function approvalTreeSearchKey(
+	directoryKey: string | UnresolvableEquivalentPath,
+): string | UnresolvableEquivalentPath;
+export function approvalTreeSearchKey(
+	directoryKey: string | UnresolvableEquivalentPath,
+): string | UnresolvableEquivalentPath {
+	// An unresolvable directory stays the object. Prefixing its text would mint a fresh string that
+	// the sentinel check does not recognize, and every such directory would share that one grant key.
+	if (!isRememberableApprovalPath(directoryKey)) return directoryKey;
 	return `${APPROVAL_TREE_SEARCH_PREFIX}${directoryKey}`;
 }
 
@@ -70,8 +85,22 @@ export function approvalTargetNamesFile(target: string): boolean {
 	}
 }
 
-/** One tool argument's approval-cache key (raw text when unresolvable), or `undefined` when blank. */
+/**
+ * One tool argument's approval-cache key, or `undefined` when blank or when the path has no physical
+ * destination. An unresolved path is omitted rather than returned as text: that text would be one
+ * shared grant key for every such target, and passing it to `path.resolve` would cancel its `..`
+ * segments into a real path. Callers that must still prompt for it use {@link approvalTargetResolution}.
+ */
 export function approvalTargetKey(cwd: string, target: string): string | undefined {
+	const resolved = approvalTargetResolution(cwd, target);
+	return isRememberableApprovalPath(resolved) ? resolved : undefined;
+}
+
+/**
+ * {@link approvalTargetKey}, except a path with no physical destination returns the
+ * {@link UnresolvableEquivalentPath} object itself. Its text is not a key and must not be resolved.
+ */
+export function approvalTargetResolution(cwd: string, target: string): string | UnresolvableEquivalentPath | undefined {
 	// Trimming only tests for blank input: surrounding spaces are real filename bytes.
 	const trimmed = target.trim();
 	if (trimmed.length === 0) return undefined;

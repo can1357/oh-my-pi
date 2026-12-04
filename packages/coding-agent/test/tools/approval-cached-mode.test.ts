@@ -20,7 +20,7 @@ import { requestApproval, resolveApproval } from "@oh-my-pi/pi-coding-agent/tool
 import {
 	APPROVAL_CACHE_FILENAME,
 	type ApprovalGrants,
-	approvalDirectoryKey,
+	rememberableDirectoryKey,
 	approvalGrantKey,
 	clearApprovalGrants,
 	getApprovalGrants,
@@ -88,13 +88,13 @@ describe("always-ask-cached resolution", () => {
 		fs.mkdirSync(path.join(cwd, "dir", "sub"), { recursive: true });
 		const read = pathTool("read", "read", cwd);
 		const grants = getApprovalGrants(agentDir, "s1");
-		grants.record(approvalGrantKey("read", approvalDirectoryKey(path.join(cwd, "dir"))), "read", "session");
+		grants.record(approvalGrantKey("read", rememberableDirectoryKey(path.join(cwd, "dir"))), "read", "session");
 
 		expect(cached(read, { path: "dir/a.ts" }, grants).policy).toBe("allow");
 		expect(cached(read, { path: "dir/sub/a.ts" }, grants).policy).toBe("prompt");
 		const subDir: AgentTool = {
 			...read,
-			approvalCacheTargets: () => [approvalDirectoryKey(path.join(cwd, "dir", "sub"))],
+			approvalCacheTargets: () => [rememberableDirectoryKey(path.join(cwd, "dir", "sub"))],
 		};
 		expect(cached(subDir, {}, grants).policy).toBe("prompt");
 	});
@@ -182,17 +182,17 @@ describe("grant choices in the prompt", () => {
 	it.each<[string, (dir: string) => string[], ExtensionApprovalGrant["scope"][]]>([
 		[
 			"a directory and a file in another directory",
-			(dir: string) => [approvalDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
+			(dir: string) => [rememberableDirectoryKey(dir), approvalTargetKey(path.dirname(dir), "a.md")!],
 			["target"],
 		],
 		[
 			"a file and a recursive search of its directory",
-			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(approvalDirectoryKey(dir))],
+			(dir: string) => [approvalTargetKey(dir, "a.md")!, approvalTreeSearchKey(rememberableDirectoryKey(dir))],
 			["target"],
 		],
 		["a file and an internal URL", (dir: string) => [approvalTargetKey(dir, "a.md")!, "local://a.md"], ["target"]],
 		// A call naming just a directory gets only the directory answer.
-		["only that directory", (dir: string) => [approvalDirectoryKey(dir)], ["folder"]],
+		["only that directory", (dir: string) => [rememberableDirectoryKey(dir)], ["folder"]],
 	])("offers grant scopes for %s that cover every target", async (_, targets, scopes) => {
 		const dir = path.join(freshAgentDir(), "work");
 		fs.mkdirSync(dir);
@@ -215,7 +215,7 @@ describe("grant choices in the prompt", () => {
 			{ path: "notes.txt" },
 			{ grants: true, broker: null },
 		);
-		const label = shortenPath(approvalDirectoryKey(desktop).replace(/[\\/]+$/, ""));
+		const label = shortenPath(rememberableDirectoryKey(desktop).replace(/[\\/]+$/, ""));
 		expect(prompts[0]!.grants).toEqual([
 			{ scope: "folder", label: `Approve Directory: ${label}`, alwaysLabel: `Always Approve Directory: ${label}` },
 			{ scope: "target", label: "Approve File", alwaysLabel: "Always Approve File" },

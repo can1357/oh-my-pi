@@ -135,7 +135,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	 * the walkable base `parseFindPattern` finds — no glob is expanded — and each
 	 * costs a single stat; see {@link searchApprovalCacheTargets}.
 	 */
-	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+	readonly approvalCacheTargets = (args: unknown) => {
 		return searchApprovalCacheTargets(
 			toPathList(globSearchPath(args)),
 			this.session.cwd,

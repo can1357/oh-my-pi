@@ -3,7 +3,13 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
-import { getAgentDir, logger, resolveEquivalentPath, UNRESOLVABLE_EQUIVALENT_PATH } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	isUnresolvableEquivalentPath,
+	logger,
+	resolveEquivalentPath,
+	type UnresolvableEquivalentPath,
+} from "@oh-my-pi/pi-utils";
 
 export const APPROVAL_CACHE_FILENAME = "approval-cache.db";
 
@@ -113,20 +119,50 @@ function caseFold(resolved: string): string {
  * ancestor for a path that does not exist yet, following a final symlink whose target does not exist
  * yet to where the write would create it), case-folded on Windows.
  *
- * A symlink cycle has no physical destination. Its key is the raw {@link UNRESOLVABLE_EQUIVALENT_PATH}
- * sentinel — not the link's lexical path, and not case-folded — so it matches no folder, no remembered
- * grant, and no previously approved path. Callers that only allow a call when its key sits inside an
- * approved folder therefore fail closed on it.
+ * A path with no physical destination — a symlink cycle, a chain past the hop limit, a link that runs
+ * past a missing directory, or a path that cannot be read — returns the {@link UnresolvableEquivalentPath}
+ * itself. That value is not a grant key: two such targets must not approve each other, and the sentinel
+ * is not passed through `path.resolve` (which would cancel its `..` segments into a real path). Callers
+ * that only allow a call when its key sits inside an approved folder therefore fail closed on it, and
+ * callers that record grants skip it so the prompt stays per-call.
  */
-export function approvalCacheKeyForPath(target: string): string {
+export function approvalCacheKeyForPath(target: string): string | UnresolvableEquivalentPath {
 	const resolved = resolveEquivalentPath(target, { throughMissing: true });
-	if (resolved === UNRESOLVABLE_EQUIVALENT_PATH) return resolved;
+	if (isUnresolvableEquivalentPath(resolved)) return resolved;
 	return caseFold(resolved);
 }
 
-/** Cache key for a directory grant: {@link approvalCacheKeyForPath} plus a trailing separator. */
-export function approvalDirectoryKey(directory: string): string {
+/** Whether `target` has a physical destination that a remembered grant may name. */
+export function isRememberableApprovalPath(target: unknown): target is string {
+	return typeof target === "string" && !isUnresolvableEquivalentPath(target);
+}
+
+/**
+ * The directory key as a string, for a directory the caller knows exists.
+ *
+ * {@link approvalDirectoryKey} also returns the unresolvable sentinel, and a test that builds a grant
+ * for a real directory cannot pass that union where a grant key is read as text. This throws instead of
+ * silently stringifying the sentinel into a key every unresolvable directory would share.
+ */
+export function rememberableDirectoryKey(directory: string): string {
+	const key = approvalDirectoryKey(directory);
+	if (!isRememberableApprovalPath(key)) {
+		throw new Error(`No physical directory to grant: ${directory}`);
+	}
+	return key;
+}
+
+/**
+ * Cache key for a directory grant: {@link approvalCacheKeyForPath} plus a trailing separator.
+ * A directory with no physical destination returns the sentinel's own text. That text contains `..`,
+ * so it is inside no folder a caller compares, and grant recording skips any target that is not a path.
+ */
+export function approvalDirectoryKey(directory: string): string | UnresolvableEquivalentPath {
 	const key = approvalCacheKeyForPath(directory);
+	// A directory that cannot be resolved is not a folder. Returning its text would let a trailing
+	// separator (or a `tree` prefix a caller adds later) slip past the sentinel check and become a
+	// grant key shared by every unresolvable directory. The object itself is what callers exclude.
+	if (!isRememberableApprovalPath(key)) return key;
 	return key.endsWith(path.sep) ? key : `${key}${path.sep}`;
 }
 

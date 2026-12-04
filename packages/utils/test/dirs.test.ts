@@ -11,6 +11,7 @@ import {
 	getTestTempDir,
 	relativePathWithinNormalizedRoot,
 	relativePathWithinRoot,
+	isUnresolvableEquivalentPath,
 	resolveEquivalentPath,
 	setProjectDir,
 	UNRESOLVABLE_EQUIVALENT_PATH,
@@ -255,7 +256,8 @@ describe("resolveEquivalentPath", () => {
 				return;
 			}
 			const resolved = resolveEquivalentPath(link, { throughMissing: true });
-			expect(resolved).toBe(UNRESOLVABLE_EQUIVALENT_PATH);
+			expect(isUnresolvableEquivalentPath(resolved) && resolved.cause).toBe("missing-parent");
+			expect(resolved).not.toBe(UNRESOLVABLE_EQUIVALENT_PATH);
 			expect(resolved).not.toBe(path.join(fs.realpathSync(secret), "no", "such.txt"));
 		} finally {
 			fs.rmSync(temp, { recursive: true, force: true });
@@ -275,8 +277,45 @@ describe("resolveEquivalentPath", () => {
 			}
 			const resolved = resolveEquivalentPath(a, { throughMissing: true });
 			expect(resolved).toBe(UNRESOLVABLE_EQUIVALENT_PATH);
+			expect(isUnresolvableEquivalentPath(resolved) && resolved.cause).toBe("cycle");
 			expect(resolved).not.toBe(path.resolve(a));
 			expect(resolved).not.toBe(path.resolve(b));
+			// The sentinel is not a path: resolving its text would cancel the `..` segments.
+			expect(String(resolved)).not.toBe(path.resolve(String(resolved)));
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a symlink-free missing suffix however many components it has", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-deep-missing-"));
+		try {
+			const real = path.join(temp, "real");
+			fs.mkdirSync(real);
+			const suffix = Array.from({ length: 41 }, (_, index) => `m${index}`);
+			const missing = path.join(real, ...suffix);
+			expect(resolveEquivalentPath(missing, { throughMissing: true })).toBe(
+				path.join(fs.realpathSync(real), ...suffix),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("names a link that runs past a missing directory without calling it a cycle", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-cause-"));
+		try {
+			const secret = path.join(temp, "secret");
+			fs.mkdirSync(secret);
+			const link = path.join(temp, "twomiss");
+			try {
+				fs.symlinkSync(path.join(secret, "no", "such.txt"), link);
+			} catch {
+				return;
+			}
+			const resolved = resolveEquivalentPath(link, { throughMissing: true });
+			expect(isUnresolvableEquivalentPath(resolved) && resolved.cause).toBe("missing-parent");
+			expect(resolved).not.toBe(UNRESOLVABLE_EQUIVALENT_PATH);
 		} finally {
 			fs.rmSync(temp, { recursive: true, force: true });
 		}

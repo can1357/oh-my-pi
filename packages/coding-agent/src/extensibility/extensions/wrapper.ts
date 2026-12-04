@@ -25,7 +25,7 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { getApprovalGrants } from "../../tools/approval-cache";
+import { getApprovalGrants, isRememberableApprovalPath } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -462,7 +462,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			resolved.policy === "prompt" &&
 			resolved.source === "mode" &&
 			pendingSafetyChecks.length === 0;
-		const cacheTargets = grantable ? (this.tool.approvalCacheTargets?.(resolvedArgs)?.length ?? 0) > 0 : false;
+		// A target with no physical destination is not a grant key. Offering one would record the same
+		// sentinel for every unresolved path, so a later cycle would be allowed by an earlier one — even
+		// when the earlier call failed before it wrote anything. The prompt stays per-call instead.
+		const reportedTargets = this.tool.approvalCacheTargets?.(resolvedArgs) ?? [];
+		const rememberableTargets = reportedTargets.filter(isRememberableApprovalPath);
+		const cacheTargets =
+			grantable && reportedTargets.length > 0 && rememberableTargets.length === reportedTargets.length;
 		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
 		// can be remembered by target instead, which keeps the grant to what it touches.
 		const sessionScope =

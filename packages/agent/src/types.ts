@@ -1231,7 +1231,7 @@ export interface AgentTool<
 	 * targets) this call touches. When every key is already granted the call skips its prompt;
 	 * approving the call can record them. Omit it (or return `undefined`) and the call prompts by tier.
 	 */
-	approvalCacheTargets?: (args: unknown) => readonly string[] | undefined;
+	approvalCacheTargets?: (args: unknown) => readonly unknown[] | undefined;
 
 	/**
 	 * Capture per-invocation targets after extension preflight, before final approval and execution.

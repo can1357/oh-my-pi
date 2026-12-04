@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `resolveEquivalentPath({ throughMissing: true })` so it follows a dangling symlink to the path a write would create. A Windows drive or UNC root is not appended twice, and only real symlink traversals count toward the hop limit, so a deep missing suffix under an existing directory still resolves. A cycle, a link that runs past a missing directory, and a path that cannot be read each return their own unresolvable result instead of a path ([#21730](https://github.com/can1357/oh-my-pi/pull/21730) by [@zbh13782-lang](https://github.com/zbh13782-lang))
+
 ## [19.4.3] - 2026-12-04
 
 ### Breaking Changes
