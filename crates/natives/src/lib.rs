@@ -59,6 +59,7 @@ pub mod line_match;
 pub mod live;
 pub mod memory;
 pub mod mermaid;
+mod nonce;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
@@ -88,7 +89,6 @@ pub mod text;
 pub mod tokens;
 pub mod transcripts;
 pub mod tts;
-pub mod tty_writer;
 pub(crate) mod utils;
 pub mod vectors;
 pub mod workspace;

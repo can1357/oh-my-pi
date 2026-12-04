@@ -843,6 +843,11 @@ export declare class RunTrace {
    * roundtrip.
    */
   present(options: ShellVizOptions): string
+  /**
+   * Render a finished run off the UI thread. Callers polling snapshots of a
+   * running command use `present` so a poll never waits behind this work.
+   */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** Persistent embedded bash engine shell session. */
@@ -939,7 +944,11 @@ export declare class ShellDeadline {
  */
 export declare class ShellVisualization {
   constructor(snapshot: string)
+  /** Decode a persisted trace without blocking the UI thread. */
+  static restore(snapshot: string): Promise<ShellVisualization>
   present(options: ShellVizOptions): string
+  /** Reduce and render the stored trace off the UI thread. */
+  presentAsync(options: ShellVizOptions): Promise<string>
 }
 
 /** One word-completion engine running on its own thread. */
@@ -989,66 +998,52 @@ export declare class TextPredictor {
   persist(): Promise<void>
 }
 
-/**
- * The touch channel of an eval cell (a Unix socket, or a named pipe on
- * Windows): the hooks in the cell's processes send each path before
- * changing it, the host snapshots the ones git would track, and `flush()`
- * (a mid-cell sync) or `close()` (the cell's end) returns what they became,
- * as `ShellFilesystem.onFileChange` reports a command's changes.
- */
-export declare class TouchSession {
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
   /**
-   * Binds a fresh touch channel: a socket in the temp directory, or a
-   * named pipe on Windows.
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
    */
-  static open(): TouchSession
-  /** The channel path, for `PI_TOUCH_SOCK`. */
-  get socketPath(): string
-  /**
-   * What the paths heard so far became, in files git would track; the
-   * channel stays open, and a path heard again is snapshotted afresh.
-   */
-  flush(): Promise<Array<ShellFileChange>>
-  /**
-   * Unbinds the channel, then returns what the paths heard since the last
-   * flush became, in files git would track.
-   */
-  close(): Promise<Array<ShellFileChange>>
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
 }
 
 /**
- * Dedicated, cancellable terminal writer.
- *
- * The destination must be a TTY (reopened independently when possible, else
- * duplicated) on unix or a console on Windows; pipes and files are
- * deliberately rejected.
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
+ * as `ShellFilesystem.onFileChange` reports a command's changes. Only small
+ * non-ignored host text files inside a destination Git worktree qualify;
+ * new and unindexed files are eligible.
  */
-export declare class TtyWriter {
+export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string, privacy?: FileChangePrivacy | undefined | null): TouchSession
+  /** Snapshot a path before a host-side write, without registering a route. */
+  static snapshot(path: string, privacy?: FileChangePrivacy | undefined | null): Promise<TouchSession>
   /**
-   * Start a writer on its own handle to the terminal. onDrain runs when the
-   * pending bound crosses from above drainThreshold to at/below it, and on
-   * fatal writes even below the threshold. It does not retain the event loop.
+   * Snapshot one write independently, sharing this cell's destination
+   * worktree and privacy policy without draining its pending changes.
    */
-  constructor(fd: number, drainThreshold: number, onDrain: () => void)
+  beforeWrite(path: string): Promise<TouchSession>
   /**
-   * Copy UTF-16 into pooled storage without UTF-8 sizing or transcoding on
-   * JS's thread. Returns a conservative pending UTF-8 byte upper bound.
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
    */
-  write(data: string): number
-  /** Conservative UTF-8 bytes not yet written (tightened by the worker). */
-  pending(): number
-  /** True after a terminal write failed; all pending output is dropped. */
-  get dead(): boolean
-  /** Wait for queued output until the deadline. False on timeout or failure. */
-  flushSync(timeoutMs: number): boolean
-  /**
-   * Drain until the deadline, then cancel and join. Nothing is written after
-   * return, except one chunk whose write could not be aborted (a Windows
-   * console refusing to, a blocking duplicate on unix). Already
-   * queued JS callbacks may still run; callers must ignore callbacks from a
-   * stopped writer.
-   */
-  stop(flushTimeoutMs: number): void
+  flush(): Promise<Array<ShellFileChange>>
+  /** Unregisters the route and returns tracked changes since the last flush. */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /** In-process Git repository handle. */
@@ -2354,6 +2349,12 @@ export declare function editAutoGeneratedMessage(absolutePath: string, displayPa
 /** Tool description markdown for `mode`. */
 export declare function editDescription(mode: string): string
 
+/**
+ * Render a numbered diff on the blocking pool, or `null` if it exceeds the
+ * line edit budget.
+ */
+export declare function editDiffPreview(oldText: string, newText: string, path: string, maxEdits: number): Promise<EditDiffResult | null>
+
 /** Numbered unified diff plus the first changed line. */
 export interface EditDiffResult {
   diff: string
@@ -2663,6 +2664,19 @@ export interface ExtractSegmentsResult {
   after: string
   /** Visible width of the `after` segment. */
   afterWidth: number
+}
+
+/**
+ * Host storage excluded from automatic shell and eval snapshots, including
+ * relocated session files.
+ */
+export interface FileChangePrivacy {
+  /** Private state directories, except for strictly nested work roots. */
+  stateRoots: Array<string>
+  /** Managed work directories which may live inside private state or a cache. */
+  workRoots: Array<string>
+  /** Always private, including descendants. Overrides a work root. */
+  privatePaths: Array<string>
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */
@@ -3152,6 +3166,9 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/** Shared credential basename policy for host change tracking and jfind. */
+export declare function isCredentialFileName(name: string): boolean
 
 /** Kind enum of the backend selected by default for this build target. */
 export declare function isoBackend(): IsoBackendKind
@@ -4306,12 +4323,6 @@ export interface ReplayPlan {
 export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
- * Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
- * and ignored directory writes without syscalls.
- */
-export declare function resolveTouchScope(cwd: string): TouchScope | null
-
-/**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
  * stdin is no longer a console or refuses the mode; always false off Windows.
  */
@@ -4495,17 +4506,16 @@ export interface ShellFilesystem {
    * injected filesystem and receives every path, host paths included.
    */
   nativeLocalPaths?: boolean
+  /** Host-private files and state directories excluded from change reports. */
+  changePrivacy?: FileChangePrivacy
   /**
    * Called for each host text file a command changed itself: a builtin's
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-   * target of a redirection, once the command is done with it. Only files
-   * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each. What a spawned program writes on its own is not, except
-   * while the environment names a touch channel (`PI_TOUCH_SOCK`: a Unix
-   * socket, or a named pipe on Windows) with the coding agent's hooks
-   * preloaded: then what any Python, Node or Bun in its process tree
-   * changed (`python3`, `uv run`, `bun x.ts`, `npm run`) is reported once
-   * it exits.
+   * target of a redirection, once the command is done with it. Eligible
+   * non-ignored host text files in Git worktrees are reported, at most
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**
@@ -4915,6 +4925,13 @@ export interface ShellRunResult {
    * with it off.
    */
   errexit: boolean
+  /**
+   * The output callback stopped receiving output before the command's
+   * output ended: a forward stalled past the per-chunk deadline or the
+   * callback failed, and later output was discarded so the child could not
+   * wedge. The exit status is still the command's own.
+   */
+  outputIncomplete: boolean
 }
 
 /** The application's speech synthesizer, injected into a shell run. */
@@ -5003,6 +5020,8 @@ export interface ShellVizOptions {
   speed: number
   selectedNode?: string
   expandedNodes: Array<string>
+  /** The caller supplies live output separately. */
+  omitOutput?: boolean
   /**
    * The script is a command still streaming in, not yet run: its
    * unfinished end is drawn as it will most likely continue.
@@ -5239,23 +5258,6 @@ export declare enum ThinkingReplay {
    * for the rest.
    */
   SignatureGated = 4,
-}
-
-/**
- * Repository root(s) and provably gitignored directory basenames for
- * fast-path hook filtering.
- */
-export interface TouchScope {
-  /**
-   * Absolute root path(s) of the git worktree (canonical root, plus
-   * logical root if `cwd` uses a symlinked prefix).
-   */
-  roots: Array<string>
-  /**
-   * Directory basenames git ignores with no conflicting `!` whitelist
-   * rules.
-   */
-  skip: Array<string>
 }
 
 /** A tool call with its result and the reasoning before it. */

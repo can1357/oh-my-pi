@@ -135,6 +135,3 @@ export const MAGIC_KEYWORDS = [
 
 /** Settings key suffix of a registered keyword. */
 export type MagicKeywordId = (typeof MAGIC_KEYWORDS)[number]["id"];
-
-/** Hidden custom-message type carrying a keyword's notice. */
-export type MagicKeywordNoticeType = `${MagicKeywordId}-notice`;
