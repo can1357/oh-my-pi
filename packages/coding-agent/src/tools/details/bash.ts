@@ -33,6 +33,8 @@ export interface BashToolDetails {
 	exitCode?: number;
 	/** True when the command was killed by its timeout deadline (not a failure). */
 	timedOut?: boolean;
+	/** True when the shell stopped delivering output before the command's output ended, so the output lacks its tail. */
+	outputIncomplete?: boolean;
 	/** Text the command wrote to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
 	/**
@@ -55,7 +57,7 @@ export interface BashToolDetails {
 	/**
 	 * Files the run's builtins and redirections changed, each as the tool that would have made the change
 	 * shows it: an `edit` dispatch (diff) for a file that existed before the run, a `write` dispatch
-	 * (content) for one it created. Only files git would track, text up to 4 MiB.
+	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
 	 */
 	changes?: ToolCommandRenderDispatch[];
 	/** What the session's Spotlight shaping did to the output. */
@@ -96,6 +98,15 @@ export function formatWallTimeNotice(wallTimeMs: number): string {
 export function formatTimeoutNotice(timeoutMs?: number): string {
 	if (timeoutMs === undefined) return "timed out";
 	return `timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`;
+}
+
+/**
+ * Body of the notice on a run whose output stream stopped before the command's output ended (the native bridge
+ * gave up on a stalled or failed consumer and discarded the rest); callers bracket it, as `OutputSink.dump` does.
+ */
+export function formatOutputIncompleteNotice(exitCode: number | undefined): string {
+	const status = exitCode === undefined ? "" : `; exit code ${exitCode} is still the command's own`;
+	return `output incomplete: the shell stopped delivering output before the command finished, later output was lost${status}`;
 }
 
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */

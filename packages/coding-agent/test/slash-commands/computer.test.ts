@@ -10,6 +10,7 @@ function computer(enabled = false, available = true, extra: Record<string, unkno
 		getEvalPreludes: () => (cfgComputerEnabled.get(settings) && available ? [{ name: "computer" }] : []),
 		isFastModeEnabled: () => false,
 		isUltrafastModeEnabled: () => false,
+		isSlowModeEnabled: () => false,
 	});
 	return { ...h, enabled: () => cfgComputerEnabled.get(settings), settings };
 }

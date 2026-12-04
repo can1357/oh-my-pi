@@ -25,7 +25,6 @@ import {
 	parseSpillUrl,
 	prompt,
 	readImageMetadata,
-	untilAborted,
 } from "@oh-my-pi/pi-utils";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
@@ -84,6 +83,7 @@ import {
 	scanFileForConflicts,
 } from "./conflict-detect";
 import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } from "./fetch";
+import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
@@ -1196,7 +1196,7 @@ function isSingleWebUrl(readPath: string): boolean {
  * Reads files with support for images, converted documents (via markit), and text.
  * Directories return a formatted listing with modification times.
  */
-export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
+export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, FileTouchingTool {
 	readonly name = "read";
 	readonly readsSkillUris = true;
 	readonly approval = (args: unknown): ToolTier => {
@@ -1243,6 +1243,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (path.isAbsolute(key) && !approvalTargetNamesFile(key)) return [approvalDirectoryKey(key)];
 		return [key];
 	};
+	/**
+	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
+	 * unknown for a `;` list.
+	 */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
+		if (isSingleWebUrl(readPath)) return [];
+		return readPath.includes(";") ? undefined : this.approvalCacheTargets(args);
+	}
 	readonly label = "Read";
 	readonly loadMode = "essential";
 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
@@ -1864,12 +1873,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		// Running beside an earlier call that may write (a `bash` before this read
-		// in the same message), the read could finish before that write lands. The
-		// model sees the batch's results only after every call ends, so waiting for
-		// those calls costs no turn latency. A single web fetch reads nothing on disk.
-		const earlierEffects = isSingleWebUrl(params.path) ? undefined : toolContext?.toolCall?.earlierEffectsSettled;
-		if (earlierEffects) await untilAborted(signal, earlierEffects);
+		// Beside an earlier call that may change files (a `bash` before this read in the same message), wait for it
+		// so the read returns the file as it left it. The model sees the batch's results only after every call ends,
+		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
+		const earlier = isSingleWebUrl(params.path)
+			? undefined
+			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(params)));
+		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, params, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;
 		const list = innerDetails?.[kReadList];

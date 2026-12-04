@@ -16,7 +16,7 @@ interface PendingFrame {
 	/** Speculation store to refresh; `undefined` when caching is off or unavailable. */
 	readonly cache: StartupCache | undefined;
 	/** Drops the prepaint key handler (emergency Ctrl+C / Ctrl+D). */
-	readonly releaseKeys: () => void;
+	readonly releaseKeys: (replay?: boolean) => void;
 }
 
 let pending: PendingFrame | undefined;
@@ -32,10 +32,10 @@ export class ComposerLease {
 	readonly frame: AppFrame;
 	/** Settles once the frame drew its first frame (the interactive mode adopts a started frame). */
 	readonly ready: Promise<void>;
-	readonly #releaseKeys: () => void;
+	readonly #releaseKeys: (replay?: boolean) => void;
 	#adopted = false;
 
-	constructor(frame: AppFrame, ready: Promise<void>, releaseKeys: () => void) {
+	constructor(frame: AppFrame, ready: Promise<void>, releaseKeys: (replay?: boolean) => void) {
 		this.frame = frame;
 		this.ready = ready;
 		this.#releaseKeys = releaseKeys;

@@ -11,7 +11,7 @@
  */
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { Effort } from "../effort";
-import { MODEL_KINDS, type ThinkingControlMode } from "../types";
+import { MODEL_KINDS, SAMPLING_PARAMETER_NAMES, type ThinkingControlMode } from "../types";
 import { FACTORY_DROID_UPSTREAMS } from "../wire/factory-droid";
 
 /** Value shape a directive accepts (see `rules/README.md`). */
@@ -293,6 +293,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-mid-conversation-system": wire("supportsMidConversationSystem", ["anthropic"]),
 	"supports-mid-conversation-tool-changes": wire("supportsMidConversationToolChanges", ["anthropic"]),
 	"supports-per-message-effort": wire("supportsPerMessageEffort", ["anthropic"]),
+	"supports-thinking-display-updates": wire("supportsThinkingDisplayUpdates", ["anthropic"]),
 	"supports-server-compaction": wire("supportsServerCompaction", ["anthropic", "bedrock"]),
 	"supports-message-threads": wire("supportsMessageThreads", ["anthropic"]),
 	"supports-between-tools-thinking": wire("supportsBetweenToolsThinking", ["anthropic"]),
@@ -337,7 +338,16 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"stream-idle-timeout-ms": wire("streamIdleTimeoutMs", [...OAI, "anthropic", "bedrock", "google"]),
 	"strip-image-input": wire("stripImageInput", [...OAI, "anthropic", "google"]),
 	"supports-forced-tool-choice": wire("supportsForcedToolChoice", [...OAI, "anthropic", "bedrock"]),
-	"supports-sampling-params": wire("supportsSamplingParams", [...OAI, "anthropic", "bedrock", "devin", "google"]),
+	"supports-none-tool-choice": wire("supportsNoneToolChoice", ["anthropic"]),
+	"sampling-parameters": wire("samplingParameters", [...OAI, "google"], "array", SAMPLING_PARAMETER_NAMES),
+	"supports-sampling-params": wire("supportsSamplingParams", [
+		...OAI,
+		"anthropic",
+		"bedrock",
+		"devin",
+		"google",
+		"ollama",
+	]),
 
 	// ── thinking control surface ──
 	"thinking-default-level": { key: "defaultLevel", set: "thinking", shape: "scalar", values: EFFORTS },

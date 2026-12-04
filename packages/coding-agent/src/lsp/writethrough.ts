@@ -12,7 +12,7 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { getConfig, getServersForFile } from "./config";
+import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -98,6 +98,8 @@ export interface WritethroughOptions {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** `lsp.requestTimeout` in seconds; raises the late-diagnostics wait for slow (cold-starting) servers. */
 	requestTimeoutSec?: number;
+	/** The writing session's operator LSP source policy (`cfgOperatorLspSources`); defaults to the settings' defaults. */
+	sourcePolicy?: LspSourcePolicy;
 }
 
 /** Internal resolved form of {@link WritethroughOptions} that the writethrough machinery operates on. */
@@ -107,6 +109,7 @@ type ResolvedWritethroughOptions = {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** Per-server wait budget (ms) for diagnostics delivered late through the deferred channel. */
 	deferredWaitMs: number;
+	sourcePolicy: LspSourcePolicy;
 };
 
 /** Per-file deferred LSP diagnostics wiring for {@link WritethroughCallback}. */
@@ -467,7 +470,7 @@ async function runLspWritethrough(
 		return { finalContent, diagnostics: undefined };
 	}
 
-	const config = getConfig(cwd);
+	const config = getConfig(cwd, options.sourcePolicy);
 	// Match extensions and nested root markers on the input path, as the lsp tool does.
 	const servers = getServersForFile(config, dst);
 
@@ -730,6 +733,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		enableDiagnostics: options?.enableDiagnostics ?? false,
 		transformDiagnostics: options?.transformDiagnostics,
 		deferredWaitMs: deferredDiagnosticsWaitMs(options?.requestTimeoutSec),
+		sourcePolicy: options?.sourcePolicy ?? DEFAULT_LSP_SOURCE_POLICY,
 	};
 	return async (
 		dst: string,

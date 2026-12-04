@@ -120,6 +120,7 @@ import {
 	piTimeout,
 	shellDeadlineSeconds,
 } from "./cursor/exec-modern";
+import type { ToolEffect } from "../tool-effects";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
 
@@ -1990,28 +1991,50 @@ async function handleShellStreamArgs(
 	log("shellStream", "done", { elapsed: performance.now() - startTs });
 }
 
-/** Frames that mutate files: omp runs `edit`, `write` and `delete` alone. */
-const EXCLUSIVE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+/** Frames that mutate files. */
+const WRITE_EXEC_CASES: Partial<Record<ExecCase, true>> = {
 	writeArgs: true,
 	deleteArgs: true,
 	piEditArgs: true,
 	piWriteArgs: true,
 };
 
-/** Whether an MCP frame runs alone, classified by the host from the tool it will run; a throwing classifier means yes. */
-function classifyMcpExecFrame(
+/** Frames that only read files. */
+const READ_EXEC_CASES: Partial<Record<ExecCase, true>> = {
+	readArgs: true,
+	lsArgs: true,
+	grepArgs: true,
+	diagnosticsArgs: true,
+	piReadArgs: true,
+	piGrepArgs: true,
+	piFindArgs: true,
+	piLsArgs: true,
+	readMcpResourceExecArgs: true,
+	listMcpResourcesExecArgs: true,
+};
+
+/**
+ * What an exec frame does ({@link effectWaitsFor}). An edit-owned read/write writes; an MCP call is classified by the
+ * host from the tool it will run (a throwing classifier writes); frames that run nothing (static replies, approval
+ * probes) have no effect; anything else executes.
+ */
+function execFrameEffect(
 	execMsg: proto.ExecServerMessage,
+	execCase: ExecCase,
+	editOwned: boolean,
 	execHandlers: CursorExecHandlers | undefined,
-): { exclusive: boolean; call?: CursorMcpCall } {
-	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp || !execHandlers.mcpConcurrency) {
-		return { exclusive: false };
-	}
+): { effect: ToolEffect | undefined; call?: CursorMcpCall } {
+	if (editOwned || WRITE_EXEC_CASES[execCase]) return { effect: "write" };
+	if (READ_EXEC_CASES[execCase]) return { effect: "read" };
+	if (STATIC_EXEC_REPLIES[execCase]) return { effect: undefined };
+	if (execMsg.message.case !== "mcpArgs" || !execHandlers?.mcp) return { effect: "exec" };
 	const call = decodeMcpCall(execMsg.message.value);
-	if (call.approvalOnly) return { exclusive: false, call };
+	if (call.approvalOnly) return { effect: undefined, call };
+	if (!execHandlers.mcpEffect) return { effect: "exec", call };
 	try {
-		return { exclusive: execHandlers.mcpConcurrency(call) === "exclusive", call };
+		return { effect: execHandlers.mcpEffect(call), call };
 	} catch {
-		return { exclusive: true, call };
+		return { effect: "write", call };
 	}
 }
 
@@ -2054,11 +2077,11 @@ async function handleExecServerMessage(execMsg: proto.ExecServerMessage, ctx: Cu
 	if (order === undefined || execCase === undefined || execCase === "requestContextArgs") {
 		return runExecServerMessage(execMsg, ctx);
 	}
-	const mcp = classifyMcpExecFrame(execMsg, ctx.execHandlers);
 	const callId = execFrameCallId(execMsg);
 	const editOwned =
 		(execCase === "readArgs" || execCase === "writeArgs") && isEditOwnedToolCallId(ctx.state, ctx.output, callId);
-	const reached = await order.enter(callId, editOwned || mcp.exclusive || EXCLUSIVE_EXEC_CASES[execCase] === true);
+	const mcp = execFrameEffect(execMsg, execCase, editOwned, ctx.execHandlers);
+	const reached = await order.enter(callId, mcp.effect);
 	try {
 		if (reached) await runExecServerMessage(execMsg, ctx, mcp.call);
 	} finally {
@@ -5201,10 +5224,13 @@ function buildCursorConversationState(
 	const tools = collectCursorToolHistory(messages, historyEnd);
 	const replays = resolveCursorRecordReplays(messages, historyEnd, model.provider, model.id, wireRoute, tools);
 	if (replays.size > 0) {
-		log("info", "replayedServerRecords", {
-			turns: replays.size,
-			records: [...replays.values()].reduce((count, replay) => count + replay.records.length, 0),
-		});
+		let records = 0;
+		let bytes = 0;
+		for (const replay of replays.values()) {
+			records += replay.records.length;
+			for (const record of replay.records) bytes += record.byteLength;
+		}
+		log("info", "replayedServerRecords", { turns: replays.size, records, bytes });
 	}
 	const history: CursorHistory = {
 		messages,
