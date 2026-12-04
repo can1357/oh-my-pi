@@ -10,6 +10,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { toPiNativeModelSpec } from "@oh-my-pi/pi-catalog/discovery/pi-native";
+import { getBundledModelReferenceIndex, resolveModelReference } from "@oh-my-pi/pi-catalog/identity";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1288,6 +1289,28 @@ describe("ModelRegistry", () => {
 			expect(builtin?.omitMaxOutputTokens).toBe(true);
 			expect(builtin?.maxTokens).toBeGreaterThan(0);
 			expect(registry.find("ollama", glm.id)).toMatchObject({ omitMaxOutputTokens: true, maxTokens: 202752 });
+		});
+
+		test("custom models borrow reasoning-effort pins only from a same-provider reference", () => {
+			const id = "kimi-k2.7-code";
+			const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+			expect(reference?.provider).toBe("fireworks");
+			expect(reference?.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+			const custom = (provider: string) =>
+				finalizeCustomModel(
+					{
+						id,
+						provider,
+						api: "openai-completions",
+						baseUrl: "https://gw.example/v1",
+						reasoning: true,
+						compat: { thinkingFormat: "openai" },
+					},
+					{ useDefaults: true },
+				).compatConfig;
+			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
+			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
+			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
 		});
 
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
