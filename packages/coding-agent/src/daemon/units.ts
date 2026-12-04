@@ -897,6 +897,15 @@ export class UnitTable {
 		if (operation.data === undefined && operation.signal === undefined) {
 			throw new Error("send requires data or signal");
 		}
+		// A signal's process is verified before any data is written: a refused signal leaves the input unsent, so a retry
+		// does not deliver it twice. A Windows PTY is signalled through its own handle.
+		let target: Process | undefined;
+		if (operation.signal && !(process.platform === "win32" && runtime.pty)) {
+			const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
+			if (found.state === "unverified") throw unverifiedError(entry, found.reason);
+			if (found.state === "gone") throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
+			target = found.process;
+		}
 		if (operation.data !== undefined) {
 			if (entry.snapshot.policy.survive === "detached") {
 				throw new Error(`Unit ${entry.snapshot.key} runs detached and has no stdin; only signals can be sent`);
@@ -909,15 +918,9 @@ export class UnitTable {
 			} else throw new Error(`Unit ${entry.snapshot.key} stdin is unavailable`);
 		}
 		if (operation.signal) {
-			if (process.platform === "win32" && runtime.pty) {
-				if (operation.signal === "SIGINT") runtime.pty.write("\u0003");
-				else runtime.pty.kill();
-			} else {
-				const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
-				if (found.state === "unverified") throw unverifiedError(entry, found.reason);
-				if (found.state === "gone") throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
-				found.process.killTree(SIGNAL_NUMBER[operation.signal]);
-			}
+			if (target) target.killTree(SIGNAL_NUMBER[operation.signal]);
+			else if (operation.signal === "SIGINT") runtime.pty?.write("\u0003");
+			else runtime.pty?.kill();
 		}
 		return { unit: copySnapshot(entry.snapshot) };
 	}

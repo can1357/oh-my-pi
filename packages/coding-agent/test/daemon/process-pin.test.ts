@@ -306,6 +306,44 @@ describe.skipIf(process.platform === "win32")("a unit whose process cannot be ve
 		expect(policy.survive).not.toBe("detached");
 	}, 30_000);
 
+	it("writes none of a send's data when the signal sent with it is refused", async () => {
+		const { dir, store } = freshStore();
+		const table = await startTable(store);
+		cleanups.push(() => table.shutdown());
+		const client: UnitConnection = {
+			client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
+			closed: false,
+			send() {},
+		};
+		const { unit } = await table.open(client, {
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "reader",
+			proc: shProc('while read -r line; do echo "got $line"; done', dir),
+		});
+		const pid = unit.pids[0];
+		cleanups.push(() => void realFromPid(pid)?.signal(os.constants.signals.SIGKILL));
+		const faulty = { on: true };
+		spyOn(Process, "fromPid").mockImplementation(candidate => {
+			const pinned = realFromPid(candidate);
+			return candidate === pid && pinned && faulty.on ? withoutMark(pinned) : pinned;
+		});
+
+		const sending = table.send({ op: "send", unit: "reader", data: "first\n", signal: "SIGTERM" });
+		const refused = `process ${pid} cannot be verified (its start mark cannot be read); it was not signalled`;
+		expect(await rejection(sending)).toContain(refused);
+		faulty.on = false;
+		// The pipe keeps order: had the first line been written, it would be read before this one.
+		await table.send({ op: "send", unit: "reader", data: "second\n" });
+		const log = path.join(dir, "units", unit.id, "output.log");
+		const output = await until(() => {
+			const text = fs.existsSync(log) ? fs.readFileSync(log, "utf8") : "";
+			return text.includes("got second") ? text : undefined;
+		}, "the second line's echo in the unit's log");
+		expect(output).not.toContain("got first");
+		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid] });
+	}, 30_000);
+
 	it.each(["a stop", "its own idle stop", "a switch to detached"] as const)(
 		"keeps a lease-less unit's idle stop scheduled when %s is refused, so the unit stops once its process can be verified",
 		async route => {
