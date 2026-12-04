@@ -27,7 +27,6 @@ import {
 	AgentBusyError,
 	type AgentEvent,
 	type AgentMessage,
-	type AgentPreModelCallStop,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -761,12 +760,16 @@ class PromptPreflightError extends Error {}
 /**
  * A user prompt was dropped before reaching the agent or session file.
  *
- * `message` names a refusal when available; resubmitting after the refusal is
- * cleared is safe. Callers of {@link AgentSession.prompt} opt in with `throwOnDrop`.
+ * `refusal` is the cost-gate refusal of the prompt's own dispatch, when the gate refused it, and
+ * `message` then names it; resubmitting after the refusal is cleared is safe. Callers of
+ * {@link AgentSession.prompt} and {@link AgentSession.promptCustomMessage} opt in with `throwOnDrop`.
  */
 export class PromptDroppedError extends Error {
-	constructor(reason?: string) {
-		super(reason ?? "Prompt dropped before provider dispatch.");
+	readonly refusal: CostCapRefusal | undefined;
+
+	constructor(refusal?: CostCapRefusal) {
+		super(refusal?.message ?? "Prompt dropped before provider dispatch.");
+		this.refusal = refusal;
 		this.name = "PromptDroppedError";
 	}
 }
@@ -3537,7 +3540,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let removeCostCapGate: (() => void) | undefined;
 		const syncCostCapGate = () => {
 			if (this.#costGate.capped) {
-				removeCostCapGate ??= this.agent.addBeforeModelCall(() => this.#refuseOverCostCap());
+				removeCostCapGate ??= this.agent.addBeforeModelCall(() => {
+					const refusal = this.#refuseOverCostCap();
+					return refusal ? { stop: true, reason: refusal.message } : undefined;
+				});
 			} else if (removeCostCapGate) {
 				removeCostCapGate();
 				removeCostCapGate = undefined;
@@ -4341,11 +4347,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
-	#refuseOverCostCap(): AgentPreModelCallStop | undefined {
+	#refuseOverCostCap(): CostCapRefusal | undefined {
 		const refusal = this.#costGate.check();
 		if (!refusal) return undefined;
 		this.reportCostCapRefusal(refusal);
-		return { stop: true, reason: refusal.message };
+		return refusal;
 	}
 
 	/** A gate seeded with this session file's recorded spend. */
@@ -9715,9 +9721,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * steer/follow-up. Callers that render a UI or manage turn lifecycle (e.g.
 	 * the ACP agent) use this to know whether to expect an `agent_end` event.
 	 *
-	 * A prompt dropped before dispatch also resolves `true` (RPC reports it as
-	 * aborted once no run started); pass `throwOnDrop: true` to reject with
-	 * {@link PromptDroppedError} instead.
+	 * A prompt dropped before dispatch also resolves `true` unless `throwOnDrop`
+	 * is set. RPC sets it and reports the drop from the {@link PromptDroppedError}
+	 * rejection.
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#admitSubmission(() => this.#prompt(text, options));
@@ -10198,10 +10204,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#startTurnObservation([message])
 				: undefined;
 		let turnError: unknown;
-		let dispatched = false;
-		const refusalBeforeDispatch = this.#costCapRefusal;
+		let dispatchResult: boolean | CostCapRefusal;
 		try {
-			dispatched = await this.#promptWithMessage(message, input.display, {
+			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
 				followUpBatch: followUps,
 				images: normalizedImages,
@@ -10224,29 +10229,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Detached: settling owned async work may outlast this prompt call.
 			void this.#finishTurnObservation(observation, turnError);
 		}
-		outcome.sessionClaimed = dispatched;
-		const refusal = this.#costCapRefusal !== refusalBeforeDispatch ? this.#costCapRefusal : undefined;
-		if (!dispatched) {
+		outcome.sessionClaimed = dispatchResult === true;
+		if (dispatchResult !== true) {
+			const refusal = dispatchResult === false ? undefined : dispatchResult;
 			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
 			// prompt never reached the agent or the session file. Hand it back to the
 			// host so the user can edit/resubmit instead of losing it (tree/branch
 			// can't offer a message that was never persisted).
 			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
 		}
-		if (!dispatched && options?.throwOnDrop) throw new PromptDroppedError(refusal?.message);
 		return true;
 	}
 
 	/**
 	 * @returns true when the message is (or will be) picked up by an agent turn
-	 * — queued into a running turn, or a new turn started synchronously. false
-	 * when dispatch bailed before invoking the agent (e.g. a concurrent abort
-	 * won the generation race), so hosts waiting on a terminal `agent_end` can
-	 * stop instead of hanging.
+	 * — queued into a running turn, or a new turn started synchronously. A drop
+	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
+	 * a drop during image preparation or aside queueing resolves `true`, and a
+	 * drop during turn setup resolves `false`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+		options?: Pick<
+			PromptOptions,
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -10257,7 +10265,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+		options?: Pick<
+			PromptOptions,
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -10312,7 +10323,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options:
-			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+			| (Pick<
+					PromptOptions,
+					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -10357,7 +10371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new AgentBusyError();
 			}
 
-			await this.#queueCustomMessage(message, streamingBehavior, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -10365,6 +10379,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (!queued && options?.throwOnDrop) {
+				outcome.sessionClaimed = false;
+				throw new PromptDroppedError();
+			}
 			outcome.sessionClaimed = true;
 			return true;
 		}
@@ -10390,6 +10408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
 
@@ -10404,7 +10423,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			await this.#queueCustomMessage(message, streamingBehavior, {
+			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
 				prependMessages: queuedNotices,
@@ -10413,15 +10432,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (!queued && options?.throwOnDrop) {
+				outcome.sessionClaimed = false;
+				throw new PromptDroppedError();
+			}
 			outcome.sessionClaimed = true;
 			return true;
 		}
-		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
+		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
 			prependMessages: keywordNotices.length > 0 ? keywordNotices : undefined,
 		});
-		if (!outcome.sessionClaimed) this.#reportDroppedCustomPrompt(message, options, followUps);
+		outcome.sessionClaimed = dispatchResult === true;
+		if (dispatchResult !== true) {
+			const refusal = dispatchResult === false ? undefined : dispatchResult;
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
+		}
 		return outcome.sessionClaimed;
 	}
 
@@ -10696,11 +10724,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 		},
-	): Promise<boolean> {
-		// Returns false when the prompt was dropped before reaching the agent —
-		// every pre-dispatch bail (generation bump from abort, disposal, usage
-		// preflight denial) exits silently, and prompt() uses the outcome to hand
-		// the typed text back to the host instead of losing it.
+	): Promise<boolean | CostCapRefusal> {
+		// Returns true when dispatched, the prompt's own cost refusal when capped,
+		// or false for another pre-dispatch drop. The caller can hand back the unsent prompt.
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
 		// and released when its bracket settles; callers that reach this
@@ -10720,7 +10746,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (userTask) await this.#prewalk.beginAutoTask(message);
 			// A capped session hands the prompt back rather than start a run whose first request it refuses; refusing
 			// before the judges spares their calls and keeps `escalate` from moving a task that will not run.
-			if (this.#refuseOverCostCap()) return false;
+			const refusal = this.#refuseOverCostCap();
+			if (refusal) return refusal;
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -12121,7 +12148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return [message, ...preparedMessages];
 	}
 
-	/** Queue a custom message without starting a turn, matching steer/follow-up/aside delivery. */
+	/** Queue a custom message without starting a turn; returns false if a session change drops an aside. */
 	async #queueCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		deliverAs: "steer" | "followUp" | "aside",
@@ -12136,7 +12163,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 		},
-	): Promise<void> {
+	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
 		const skillSteering =
@@ -12167,7 +12194,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? { ...appMessage, content: preprocessed.content }
 			: await this.#normalizeAgentMessageImages(appMessage);
 		if (deliverAs === "aside") {
-			if (await this.#sessionGenerationChanged(sessionGeneration)) return;
+			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
 			// entry, so no drain-retry latch and no idle-queue drain scheduling.
@@ -12178,7 +12205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// left to drain it. Resuming here is a no-op while streaming and wakes/folds
 			// correctly once idle, matching #queueUserMessage's aside branch.
 			this.#resumeStrandedIrcAsides();
-			return;
+			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
 		// Keyword notices and their user message must enter the queue in one synchronous phase.
@@ -12192,6 +12219,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onPromptQueued?.([...prependMessages, normalizedAppMessage]);
 		onPromptAdmitted?.();
 		this.#scheduleIdleQueueDrain();
+		return true;
 	}
 
 	/**
