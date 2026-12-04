@@ -563,7 +563,9 @@ function selectTypescriptServer(
 	}
 
 	if (typescriptSpeaksLsp(native.resolvedCommand, cwd)) {
-		delete servers["typescript-language-server"];
+		const legacy = servers["typescript-language-server"];
+		// Keep a wrapper that covers extensions the native server cannot serve.
+		if (!legacy || serverCoversServer(native, legacy)) delete servers["typescript-language-server"];
 		return;
 	}
 	delete servers["typescript-native"];
