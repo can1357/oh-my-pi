@@ -79,7 +79,7 @@ export async function resolveAriaRefHandle(page: Page | Frame, ref: string): Pro
  * Playwright-only selector engines/pseudos no backend can parse; matched to fail fast instead of
  * waiting out the action timeout. Skipped for query-handler prefixes ({@link SELECTOR_ENGINE_PREFIXES}).
  */
-const PLAYWRIGHT_ONLY_SELECTOR_RE =
+export const PLAYWRIGHT_ONLY_SELECTOR_RE =
 	/:has-text\(|:text\(|:text-is\(|:text-matches\(|:visible\b|:hidden\b|:nth-match\(|:near\(|:above\(|:below\(|:right-of\(|:left-of\(/;
 
 function describeNonString(selector: unknown): string {
