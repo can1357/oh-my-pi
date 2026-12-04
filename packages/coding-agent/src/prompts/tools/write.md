@@ -1,2 +1,3 @@
 SHOULD `edit` existing files; `write` for required new files or whole-file replacement. NEVER create docs or emojis unless requested.
+Optional `invalid: true` authors an intentionally malformed fixture in a plain text file only, preserving supplied UTF-8 content exactly (no formatting or line-ending conversion). It bypasses syntax checks only; all other write guards remain. Not supported for URLs, archive members, or SQLite selectors.
 {{#if readActive}}Archive members and SQLite rows are writable too: xd://read/sources.{{else}}`archive.ext:member`: ZIP/tar families and `.asar` writable, others read-only. `db.sqlite:table`: insert; `db.sqlite:table:key`: JSON update, empty content deletes.{{/if}}

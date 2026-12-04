@@ -217,6 +217,7 @@ async function assertNotReadSelectorMisfire(target: string, content: string, cwd
 const writeSchema = type({
 	path: "string",
 	content: "string",
+	"invalid?": "boolean",
 });
 
 /**
@@ -941,7 +942,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 	async execute(
 		_toolCallId: string,
-		{ path: rawPath, content }: WriteParams,
+		{ path: rawPath, content, invalid = false }: WriteParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
@@ -961,6 +962,17 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
 		const path = recovered.path;
 		const target = router.writeTarget(path);
+		if (
+			invalid &&
+			(target ||
+				path.includes("://") ||
+				parseArchivePathCandidates(path).some(candidate => candidate.archivePath !== path) ||
+				parseSqlitePathCandidates(path).some(candidate => candidate.sqlitePath !== path))
+		) {
+			throw new ToolError(
+				"invalid: true supports plain text files only, not URLs, archive members or SQLite selectors.",
+			);
+		}
 		const policy = target?.spec.write;
 		// Coordination writes (peer messages, background-work cancellation) and replies to the
 		// user touch no files, so neither gate below applies to them.
@@ -997,7 +1009,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			// Text payloads get hashline display prefixes ([PATH#HASH] + LINE:) stripped if the model
 			// copied them from read output. Verbatim payloads (messages, process stdin, setting
 			// values, conflict directives) reach their handler exactly as the model wrote them.
-			const verbatim = policy?.payload === "verbatim";
+			const verbatim = invalid || policy?.payload === "verbatim";
 			const { text: cleanContent, stripped } = verbatim
 				? { text: content, stripped: false }
 				: stripWriteContent(this.session, content, {
@@ -1160,7 +1172,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				bridge.writeTextFile !== undefined &&
 				(await shouldRouteWriteThroughBridge(this.session, path, absolutePath));
 			const convention =
-				existing?.isFile() && !editorOwnsFile
+				existing?.isFile() && !editorOwnsFile && !invalid
 					? await readTextFileConvention(absolutePath, existing.size, signal).catch(() => undefined)
 					: undefined;
 			// `untilAborted` has already rejected the call if it was cancelled during the scan; don't write.
@@ -1184,7 +1196,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 			// Try ACP bridge first for editor-visible filesystem paths. Internal
 			// artifacts such as local:// plans are owned by OMP, not the editor.
-			const bridgeWrite = await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
+			const bridgeWrite = invalid
+				? undefined
+				: await routeWriteThroughBridge(this.session, path, absolutePath, cleanContent, signal);
 			if (bridgeWrite) {
 				journal(bridgeWrite.text);
 				// `write` always replaces the whole file, so (unlike hashline's
@@ -1208,7 +1222,9 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				};
 			}
 
-			const { writethrough, deferred } = this.#lspWritethrough();
+			const { writethrough, deferred } = invalid
+				? { writethrough: writethroughNoop, deferred: undefined }
+				: this.#lspWritethrough();
 			// Linters read a shebang's execute bits (Ruff's EXE001), so they are set once the final
 			// bytes land, before the writethrough collects diagnostics for them.
 			let madeExecutable = false;
