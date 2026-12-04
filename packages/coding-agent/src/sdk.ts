@@ -257,6 +257,7 @@ import {
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
+	restoreLeftOutTurns,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -5081,7 +5082,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const current = messages.some(isLegacyImageDescription)
 				? messages.filter(message => !isLegacyImageDescription(message))
 				: messages;
-			const withContext = await extensionRunner.emitContext(current, signal);
+			const withLeftOut = restoreLeftOutTurns(current);
+			const withContext = await extensionRunner.emitContext(withLeftOut, signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -6618,7 +6620,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
-					transformContext: async messages => wrapSteeringForModel(messages),
+					transformContext: async messages => wrapSteeringForModel(restoreLeftOutTurns(messages)),
 					// The primary's chain and reminder placements, so the capture matches its cached prompt.
 					transformProviderContext: createTransformProviderContext({
 						...createSessionDateCwdReminderJournal(sessionManager),

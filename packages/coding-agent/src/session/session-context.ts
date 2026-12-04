@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
+	type AssistantMessage,
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
@@ -21,13 +22,17 @@ import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
+	getLeftOutTurns,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isUserWrittenPrompt,
+	type LeftOutTurnsCarrier,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
+	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
+	setLeftOutTurns,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
@@ -587,19 +592,67 @@ export function buildSessionContext(
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
 
+	// Assistant entries durably marked as replaced by Retry or resume on this branch.
+	const retryReplacedEntryIds = new Set<string>();
+	if (!options?.transcript) {
+		for (const entry of path) {
+			if (
+				entry.type === "custom" &&
+				entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE &&
+				isRecord(entry.data) &&
+				typeof entry.data.entryId === "string"
+			) {
+				retryReplacedEntryIds.add(entry.data.entryId);
+			}
+		}
+	}
+	const retriedToolCallIds = new Set<string>();
+
+	// Empty error turns left out since the last message kept. The live context
+	// keeps such a turn until a retry drops it, and the requests it sends
+	// meanwhile place their controls around it, so the turns ride on the message
+	// before them (`getLeftOutTurns`) and are restored into the request history
+	// before extension context hooks run. An assistant turn right after them
+	// answered a retry sent without them.
+	let leftOutTurns: AssistantMessage[] = [];
+	const keepLeftOutTurns = () => {
+		const previous = messages.at(-1);
+		if (previous && leftOutTurns.length > 0) {
+			const carrier: AgentMessage & LeftOutTurnsCarrier = { ...previous };
+			setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
+			messages[messages.length - 1] = carrier;
+		}
+		leftOutTurns = [];
+	};
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (
+			if (!options?.transcript && entry.message.role === "assistant") {
+				const retried = Boolean(entry.message.retryRecovery) || retryReplacedEntryIds.has(entry.id);
+				leftOutTurns = [];
+				if (retried) {
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") retriedToolCallIds.add(block.id);
+					}
+					return;
+				}
+				if (isEmptyErrorTurn(entry.message)) {
+					if (entry.message.requestControls) leftOutTurns.push(entry.message);
+					return;
+				}
+			} else if (
 				!options?.transcript &&
-				entry.message.role === "assistant" &&
-				(entry.message.retryRecovery || isEmptyErrorTurn(entry.message))
+				entry.message.role === "toolResult" &&
+				retriedToolCallIds.has(entry.message.toolCallId)
 			) {
 				return;
+			} else {
+				keepLeftOutTurns();
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
+			keepLeftOutTurns();
 			if (
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
@@ -611,6 +664,7 @@ export function buildSessionContext(
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
+			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
 	};
@@ -865,6 +919,10 @@ export function buildSessionContext(
 			appendMessage(entry);
 		}
 	}
+
+	// Turns left out at the end ride on the last message too: the provider puts
+	// them back once a request goes out after them.
+	keepLeftOutTurns();
 
 	if (notes) {
 		const renderedNotes = renderContextNotes(path);

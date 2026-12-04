@@ -1544,6 +1544,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#activeAgentContinue: ActiveAgentContinue | undefined;
 	#agentContinueSchedulerToken = 0;
 	#pendingAgentContinueCount = 0;
+	/**
+	 * Records emitted via `#recordWithoutTurn` (not a run's input), so `#queueMessageEndPersistence` does not mark
+	 * `startedTurn`.
+	 */
+	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
 
 	readonly #streamingEditGuard: StreamingEditGuard;
 	readonly #loopGuards: LoopGuards;
@@ -1939,6 +1944,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  (extension-ui-controller's #applyCustomMessageDisplay), matching IrcBridge.flushPending(). */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		for (const record of records) {
+			this.#withoutTurnRecords.add(record);
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
 		}
@@ -2584,6 +2590,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
+			recordWithoutTurn: records => this.#recordWithoutTurn(records),
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
@@ -4954,6 +4961,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
+		// One rule at one point: every custom message a run takes as its input (whether the run's start message
+		// or a delivered queued message) gets `startedTurn: true` here, which live checks read and
+		// `#persistMessageEnd` stores. Non-turn paths (`#recordWithoutTurn`, `IrcBridge.flushPending`,
+		// `excludeFromContext`) are excluded.
+		if (message.role === "custom" && !message.excludeFromContext && !this.#withoutTurnRecords.has(message)) {
+			message.startedTurn = true;
+		}
 		const key = sessionMessagePersistenceKey(message);
 		const pending = this.#messageEndPersistenceTail
 			.then(() => this.#persistMessageEnd(message, promptGeneration))
@@ -5210,6 +5224,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
+					message.role === "custom" ? message.startedTurn : undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
