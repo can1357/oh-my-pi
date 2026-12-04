@@ -1585,13 +1585,16 @@ return await tab.evaluate(() => ({
 
 	test("names the exact label of a checkbox or radio hidden from the pointer when its click times out", async () => {
 		// Design-system inputs the page keeps from the pointer, whose labels draw the control. #zero's and #decoy's labels
-		// share #pe's text. #terms's first label is a link, #nap's is inert and #veil's is covered, so each hint names the
-		// second; #agreed's label id would need an escape the tool reads as Playwright syntax. The frame's #pe would
+		// share #pe's text. #terms's first label is a link, #nap's is inert, #veil's is covered, #shade's is under its
+		// wrapper's ::after and #mapped's holds an image map, so each hint names the second; #agreed's label id would
+		// need an escape the tool reads as Playwright syntax. The frame's #pe would
 		// resolve to the top one by a bare selector, so it gets no hint.
 		const hiddenHtml = `<!doctype html><style>
 .pe { pointer-events: none }
 .off { position: absolute; left: -999em }
 .zero { width: 0; height: 0; margin: 0; border: 0; appearance: none }
+.shade { position: relative; display: inline-block }
+.shade::after { content: ""; position: absolute; inset: 0 }
 </style>
 <div><input type="checkbox" class="pe" id="pe"><label for="pe">Accept</label></div>
 <div><label><input type="radio" class="off" id="off">Off screen</label></div>
@@ -1602,6 +1605,9 @@ return await tab.evaluate(() => ({
 <div><input type="checkbox" class="pe" id="nap"><div inert><label id="nap-inert" for="nap">Nap</label></div><label id="nap-live" for="nap">Nap now</label></div>
 <div><input type="checkbox" class="pe" id="veil"><span style="position: relative; display: inline-block"><label id="veil-under" for="veil">Veil</label><span style="position: absolute; inset: 0"></span></span> <label id="veil-open" for="veil">Veil open</label></div>
 <div><input type="checkbox" class="pe" id="agreed"><label id="form:visible" for="agreed">Agreed</label></div>
+<div><input type="checkbox" class="pe" id="shade"><span class="shade"><label id="shade-under" for="shade">Shade</label></span> <label id="shade-open" for="shade">Shade open</label></div>
+<div><input type="checkbox" class="pe" id="mapped"><label id="mapped-map" for="mapped"><img usemap="#spots" width="60" height="20" alt="Map"></label> <label id="mapped-open" for="mapped">Mapped</label></div>
+<map name="spots"><area href="#spot" shape="default" alt="Spot"></map>
 <iframe id="frame" srcdoc='<input type="checkbox" id="pe" style="pointer-events:none"><label for="pe">Framed</label>'></iframe>
 <script>
 window.changes = {};
@@ -1611,7 +1617,7 @@ document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) 
 		await withTab(hiddenHtml, async tab => {
 			// A 4 s cell gives each click a 3 s deadline; they run out together.
 			const named = await tab.run<string[]>(
-				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed"].map(selector =>
+				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed", "#shade", "#mapped"].map(selector =>
 	tab.click(selector).then(() => "clicked", ${hint}),
 ));`,
 				4,
@@ -1625,6 +1631,8 @@ document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) 
 				'label[id="nap-live"]',
 				'label[id="veil-open"]',
 				'label[for="agreed"]',
+				'label[id="shade-open"]',
+				'label[id="mapped-open"]',
 			]);
 			const framed = await tab.run(
 				`const frame = await tab.frame("#frame");
@@ -1634,7 +1642,18 @@ return await frame.click("#pe").then(() => "clicked", ${hint});`,
 			expect(framed).toBe("none");
 			const changes = await tab.run(`for (const selector of ${JSON.stringify(named)}) await tab.click(selector);
 return await tab.evaluate(() => window.changes);`);
-			expect(changes).toEqual({ pe: 1, off: 1, zero: 1, post: 1, terms: 1, nap: 1, veil: 1, agreed: 1 });
+			expect(changes).toEqual({
+				pe: 1,
+				off: 1,
+				zero: 1,
+				post: 1,
+				terms: 1,
+				nap: 1,
+				veil: 1,
+				agreed: 1,
+				shade: 1,
+				mapped: 1,
+			});
 		});
 	}, 40_000);
 
