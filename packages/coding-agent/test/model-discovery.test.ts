@@ -21,7 +21,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -2037,30 +2037,46 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
 
-	test.each(["openai-models-list", "proxy"] as const)(
-		"%s discovery sends reasoning_effort when the bundled reference's own host omits it",
-		async type => {
-			// The reference row's `supportsReasoningEffort: false` is its host's contract,
-			// not the model's; a gateway serving the same model keeps its own default.
-			const reference = buildModel({
-				id: "host-pinned-model",
-				name: "Host Pinned Model",
-				provider: "pinned-host",
-				api: "openai-completions",
-				baseUrl: "https://pinned-host.example/v1",
-				reasoning: true,
-				input: ["text"],
-				cost: ZERO_COST,
-				contextWindow: 128_000,
-				maxTokens: 16_384,
-				compat: { supportsReasoningEffort: false },
-			});
-			vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
-				buildModelReferenceIndex([reference]),
-			);
-			const [model] = await discoverRows([{ id: "vendor/host-pinned-model" }], type);
-			expect(model?.reasoning).toBe(true);
-			expect(await sentReasoningEffort(model!, { reasoning: Effort.High })).toBe("high");
+	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
+	async function discoverWithReference(
+		type: "openai-models-list" | "proxy",
+		referenceProvider: string,
+		compat: OpenAICompat,
+	): Promise<Model> {
+		const reference = buildModel({
+			id: "host-pinned-model",
+			name: "Host Pinned Model",
+			provider: referenceProvider,
+			api: "openai-completions",
+			baseUrl: "https://pinned-host.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: ZERO_COST,
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat,
+		});
+		vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
+			buildModelReferenceIndex([reference]),
+		);
+		const [model] = await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+		expect(model?.reasoning).toBe(true);
+		return model!;
+	}
+
+	// The reference row's `supportsReasoningEffort: false` is its host's contract,
+	// not the model's: a "custom" reference is the discovering host and binds it,
+	// while a gateway serving another host's model keeps its own default.
+	test.each([
+		["openai-models-list", "pinned-host", "high"],
+		["proxy", "pinned-host", "high"],
+		["openai-models-list", "custom", undefined],
+		["proxy", "custom", undefined],
+	] as const)(
+		"%s discovery from a %s reference that omits reasoning_effort sends %p",
+		async (type, referenceProvider, expected) => {
+			const model = await discoverWithReference(type, referenceProvider, { supportsReasoningEffort: false });
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
 		},
 	);
 
