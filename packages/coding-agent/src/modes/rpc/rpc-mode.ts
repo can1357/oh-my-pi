@@ -2064,9 +2064,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					result = await change();
 					return result;
 				} finally {
-					// Reattaches only if the session actually changed, then re-checks settlement.
-					// A change that throws may already have detached the run: count it as detached.
-					await goalController.endSessionChange({ detachedRun: detachesRun && result?.cancelled !== true });
+					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
+					// while the turn still streams (a refusal) detached nothing; one that throws after it stopped the
+					// turn still counts as detaching it.
+					await goalController.endSessionChange({
+						detachedRun: detachesRun && (result ? !result.cancelled : !session.isStreaming),
+					});
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live
@@ -2502,9 +2505,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
 				} finally {
-					// Branch and fork switch files in-process without detaching a run (fork requires idle).
+					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
+					// throws while the turn still streams detached nothing: a refusal (vibe mode, for example) throws
+					// before the change stops the turn, so the turn's agent_end still comes. A change that throws after
+					// it stopped the turn still counts as detaching it, as before.
+					const detaches = command.type !== "branch" && command.type !== "fork";
 					await goalController.endSessionChange({
-						detachedRun: command.type !== "branch" && command.type !== "fork" && result?.data.cancelled !== true,
+						detachedRun: detaches && (result ? !result.data.cancelled : !session.isStreaming),
 					});
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
