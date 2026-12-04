@@ -5,16 +5,11 @@
 ### Fixed
 
 - Cursor tool-call markup (`<|open|>toolscall`) that cursor-agent returns as text now ends the turn with an error saying the call did not run, instead of being stored as assistant text ([#8495](https://github.com/can1357/oh-my-pi/issues/8495), [#20421](https://github.com/can1357/oh-my-pi/pull/20421) by [@JamieJ5926](https://github.com/JamieJ5926))
+## [19.4.3] - 2026-12-04
+
 ### Added
 
 - Capture `output_tokens_details.thinking_tokens` (and `reasoning_tokens`) from Anthropic-compatible usage payloads such as MiniMax into `usage.reasoningTokens`, and omit `tools`/`tool_choice` for `toolChoice: "none"` on Anthropic endpoints that declare `supportsNoneToolChoice: false` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
-
-### Fixed
-
-- Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
-- Anthropic subscription replies that the server pauses (output limit, time limit, or `pause_turn`) and marks resumable now continue in the same message instead of stopping.
-- `thinkingProgressUpdates` stream option: on Claude models that write progress updates between tool calls, show those instead of thinking summaries.
-- `anthropicCacheKeepalive` stream option: keeps a Claude subscription session's 1-hour prompt cache warm while the session is active, where Anthropic offers it.
 
 ### Changed
 
@@ -22,6 +17,10 @@
 
 ### Fixed
 
+- Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+- Anthropic subscription replies that the server pauses (output limit, time limit, or `pause_turn`) and marks resumable now continue in the same message instead of stopping.
+- `thinkingProgressUpdates` stream option: on Claude models that write progress updates between tool calls, show those instead of thinking summaries.
+- `anthropicCacheKeepalive` stream option: keeps a Claude subscription session's 1-hour prompt cache warm while the session is active, where Anthropic offers it.
 - The Anthropic connection warm-up now probes `/api/hello` like Claude Code instead of the API root, so warm-ups no longer log a `cowork transport rejected` 404.
 
 ## [19.4.2] - 2026-12-03
@@ -2252,19 +2251,4 @@
 - Fixed connection 404 errors when using Google Vertex AI in multi-region locations (eu and us) by correctly resolving regional endpoint (REP) hosts.
 - Fixed a resource leak in SqliteAuthCredentialStore.close() where unclosed prepared statements kept the SQLite connection alive, preventing database file cleanup (especially on Windows where files remained locked).
 
-## [17.1.7] - 2026-07-27
-
-### Changed
-
-- Upstream `403 Forbidden` responses (e.g. Anthropic `permission_error` plan/model denials, Copilot model-policy rejections) now rotate through sibling credentials like usage limits do, instead of failing the session on the first denied account. The denied credential is soft-blocked for 60s and re-validated — never removed — and the original 403 surfaces only once every sibling has been tried.
-- Usage report filtering in the auth-broker remote store is memoized per (reports, snapshot) with a precomputed per-provider OAuth credential map, replacing an O(reports × credentials) scan on every credential-selection and status refresh
-- Cursor and Devin Connect-frame readers no longer copy every stream chunk through `Buffer.concat` when the pending buffer is empty
-
-## [17.1.6] - 2026-07-27
-
-### Added
-
-- Added `getProxyForUrl()` for transports that need provider-specific and standard proxy environment resolution with `NO_PROXY` support ([#6770](https://github.com/can1357/oh-my-pi/issues/6770)).
-- Added SiliconFlow and SiliconFlow (China) to the built-in API-key login provider catalog so `omp login siliconflow` / `omp login siliconflow-cn` stores a reusable credential validated against each region's `/v1/models` endpoint.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@6160f427fd5b](https://github.com/can1357/oh-my-pi/blob/6160f427fd5b981f564bc74bd2e20f27e9dca78f/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@40201ec6ad06](https://github.com/can1357/oh-my-pi/blob/40201ec6ad06835ab87797a1d00203aed60c8549/packages/ai/CHANGELOG.md).
