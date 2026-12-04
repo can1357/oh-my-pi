@@ -7,6 +7,7 @@
  * current execution and forwards to the same `callSessionTool` implementation
  * the JavaScript bridge uses.
  */
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../../tools";
 import type { FileChange } from "../../tools/file-changes";
@@ -21,6 +22,7 @@ export interface PyToolBridgeEntry {
 	 */
 	signal?: AbortSignal;
 	parentToolCallId?: string;
+	parentToolContext?: () => AgentToolContext | undefined;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	/**
@@ -92,6 +94,7 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 	const call = callSessionTool(name, args, {
 		session: entry.toolSession,
 		parentToolCallId: entry.parentToolCallId,
+		parentToolContext: entry.parentToolContext,
 		signal: entry.signal,
 		cellTimeoutMs: entry.cellTimeoutMs,
 		emitStatus: entry.emitStatus,

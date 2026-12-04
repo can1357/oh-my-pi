@@ -430,7 +430,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			emitUpdate: EmitUpdate | undefined,
 			foreground: () => boolean,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, ctx);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
@@ -547,6 +547,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		emitUpdate: EmitUpdate | undefined,
 		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
 		foreground: () => boolean,
+		parentToolContext?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
@@ -634,6 +635,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					cwd: session.cwd,
 					sessionId: session.getEvalSessionId?.() ?? defaultEvalSessionId(session),
 					parentToolCallId: cell.toolCallId,
+					parentToolContext: () => (foreground() ? parentToolContext : undefined),
 					sessionFile: session.getSessionFile?.() ?? undefined,
 					kernelOwnerId: session.getEvalKernelOwnerId?.() ?? undefined,
 					signal: AbortSignal.any(signals),

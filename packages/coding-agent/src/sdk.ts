@@ -4503,7 +4503,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// registry may still hold the session's own `edit` (any mode) when
 				// this session did not start on Cursor.
 				getEditReplaceTool: getCursorBridgeEditTool,
-				getToolContext: () => ({ ...toolContextStore.getContext(), primarySessionToolCall: true }),
+				getToolContext: () => ({
+					...toolContextStore.getContext(),
+					primarySessionToolCall: true,
+					userSteeringInterruptible: session.agent.getInterruptMode() !== "wait",
+				}),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
 				mcpResources: cursorMcpResources,
 				emitEvent: event => cursorEventEmitter?.(event),

@@ -1,3 +1,5 @@
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { evalToolContext } from "./tool-context";
 /**
  * Host-side handler for the eval `sh` helper.
  *
@@ -38,6 +40,7 @@ export interface EvalShellBridgeOptions {
 	signal?: AbortSignal;
 	/** Enclosing eval call, for the tool commands the command runs. */
 	parentToolCallId?: string;
+	parentToolContext?: () => AgentToolContext | undefined;
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Each file the command changed, for the eval card; the session's journal records it either way. */
 	onFileChange?: (change: FileChange) => void;
@@ -70,7 +73,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let length = 0;
 	let truncated = false;
 	const names = toolCommandNames(session);
-	const toolContext = session.getToolContext?.();
+	const toolContext = evalToolContext(session, options.parentToolContext);
 	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
 	const interception = bashInterception(
 		session.settings,

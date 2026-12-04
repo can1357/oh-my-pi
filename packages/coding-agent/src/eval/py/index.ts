@@ -72,6 +72,7 @@ export default {
 			onReply: opts.onReply,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
+			parentToolContext: opts.parentToolContext,
 			toolSession: opts.session,
 		};
 		const result = await executePython(code, executorOptions);

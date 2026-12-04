@@ -1,5 +1,6 @@
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	validateAgentToolArguments,
@@ -17,6 +18,7 @@ import { type EvalPreludeCallInfo, findEnabledEvalPrelude, invokeEvalPrelude } f
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
 import { EVAL_BUDGET_BRIDGE_NAME, type EvalBudgetResult, runEvalBudget } from "../budget-bridge";
 import { withBridgeTimeoutPause } from "../bridge-timeout";
+import { evalToolContext } from "../tool-context";
 import { EVAL_COMPLETION_BRIDGE_NAME, type EvalCompletionHandleResult, runEvalCompletion } from "../completion-bridge";
 import {
 	EVAL_JUDGMENT_BATCH_BRIDGE_NAME,
@@ -54,6 +56,7 @@ const NO_REPLY_SINK =
 export type { JsStatusEvent } from "./shared/types";
 
 export interface ToolBridgeOptions {
+	parentToolContext?: () => AgentToolContext | undefined;
 	session: ToolSession;
 	parentToolCallId?: string;
 	signal?: AbortSignal;
@@ -306,7 +309,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 						parentToolCallId: options.parentToolCallId,
 						signal,
 						cellTimeoutMs: options.cellTimeoutMs,
-						context: options.session.getToolContext?.(),
+						context: evalToolContext(options.session, options.parentToolContext),
 						syncFileChanges: options.touchLog?.sync,
 						print: options.onText,
 					}),
@@ -450,13 +453,17 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
+				const context = evalToolContext(options.session, options.parentToolContext);
 				return await tool.execute(
 					toolCallId,
 					validatedArgs,
 					options.signal,
 					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
+					context && {
+						...context,
+						programmatic: true,
+						parentToolCallId: options.parentToolCallId,
+					},
 				);
 			} finally {
 				settled = true;

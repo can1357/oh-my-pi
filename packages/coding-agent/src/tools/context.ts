@@ -20,6 +20,10 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolCall?: ToolCallContext;
 		/** The tool call belongs to this session's primary agent loop. */
 		primarySessionToolCall?: boolean;
+		/** Owning loop signal for a primary call dispatched outside the agent tool loop. */
+		permissionSteeringSignal?: AbortSignal;
+		/** User-steering policy for a primary call dispatched outside the agent tool loop. */
+		userSteeringInterruptible?: boolean;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**

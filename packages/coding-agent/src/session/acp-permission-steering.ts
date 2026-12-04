@@ -32,8 +32,9 @@ export async function requestPermissionWithSteering(
 	// signal keeps the primary gate on the loop's own policy. Advisor,
 	// detached and direct calls use the owning session's arrival signal:
 	// their own loop signals do not observe the primary steering queue.
+	const primarySteeringSignal = context?.toolCall?.steeringSignal ?? context?.permissionSteeringSignal;
 	const steeringSignal = context?.primarySessionToolCall
-		? (context.toolCall?.steeringSignal ?? host.steeringArrivalSignal())
+		? (primarySteeringSignal ?? host.steeringArrivalSignal())
 		: host.steeringArrivalSignal();
 	// The shared promotion includes user-arrival groups only; agent-authored
 	// steering stays in its original queue position. Identity avoids matching
@@ -50,7 +51,8 @@ export async function requestPermissionWithSteering(
 	// the next batch boundary once the call this dialog
 	// guards finishes normally.
 	const userSteeringInterruptible =
-		!context?.primarySessionToolCall || context.toolCall?.userSteeringInterruptible !== false;
+		!context?.primarySessionToolCall ||
+		(context.toolCall?.userSteeringInterruptible ?? context.userSteeringInterruptible) !== false;
 	const userSteering = new AbortController();
 	let superseded = false;
 	const finishSteer = (): void => {
@@ -74,7 +76,7 @@ export async function requestPermissionWithSteering(
 	};
 	// Side loops observe the session queue directly; primary calls must also satisfy
 	// the loop's interrupt policy, signalled by its batch steering signal.
-	const canInterrupt = !context?.primarySessionToolCall || steeringSignal.aborted;
+	const canInterrupt = !context?.primarySessionToolCall || !primarySteeringSignal || steeringSignal.aborted;
 	if (canInterrupt) onLoopSteer();
 	if (steeringSignal.aborted) {
 		onLoopSteer();

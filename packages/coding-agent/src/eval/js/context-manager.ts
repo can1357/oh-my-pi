@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as WorkerThreads from "node:worker_threads";
@@ -66,6 +67,7 @@ export { rewriteImports, wrapCode } from "./shared/rewrite-imports";
 
 export interface VmRunState {
 	signal?: AbortSignal;
+	parentToolContext?: () => AgentToolContext | undefined;
 	parentToolCallId?: string;
 	onText?: (chunk: string) => void;
 	onDisplay?: (output: EvalDisplayOutput) => void;
@@ -805,6 +807,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
 			parentToolCallId: pending.runState.parentToolCallId,
+			parentToolContext: pending.runState.parentToolContext,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onReply: pending.runState.onReply,
