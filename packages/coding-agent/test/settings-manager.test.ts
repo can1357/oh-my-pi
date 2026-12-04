@@ -37,6 +37,7 @@ import {
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
+	cfgProvidersWebSearchExclude,
 	cfgRetryFallbackChains,
 	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
@@ -1240,12 +1241,8 @@ describe("Settings", () => {
 					"web/tavily",
 				]),
 			),
-			chainCase(
-				"providers.webSearchExclude",
-				["xai", "public"],
-				"web",
-				MODEL_PRIO.web.filter(selector => selector !== "web/public"),
-			),
+			// Live: only filters web_search at query time, never materializes a chain.
+			["providers.webSearchExclude", ["xai", "public"], {}, {}],
 			["providers.webSearchGeminiModel", "gemini-custom", {}, {}],
 			chainCase(
 				"providers.imageOrder",
@@ -1288,7 +1285,10 @@ describe("Settings", () => {
 				expect(saved.modelRoles ?? {}).toEqual(expectedRoles);
 				expect((saved.retry as Record<string, unknown> | undefined)?.fallbackChains ?? {}).toEqual(expectedChains);
 				expect(Object.hasOwn(saved, legacyPath)).toBe(false);
-				expect(Object.hasOwn((saved[root] as Record<string, unknown> | undefined) ?? {}, key)).toBe(false);
+				// `webSearchExclude` also stays a live setting (normalized to the nested form).
+				const keptNested = legacyPath === "providers.webSearchExclude";
+				expect((saved[root] as Record<string, unknown> | undefined)?.[key]).toEqual(keptNested ? value : undefined);
+				if (keptNested) expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(value as string[]);
 			}
 		});
 
@@ -1349,6 +1349,22 @@ describe("Settings", () => {
 				memory: "local/lfm2-1.2b,custom/memory",
 			});
 			expect(cfgRetryFallbackChains.get(settings)).toEqual(chains);
+		});
+
+		it.each([
+			["project settings.json", {}],
+			["a runtime override", { overrides: { "providers.webSearchExclude": ["brave"] } }],
+		] as const)("keeps the global web role when %s sets only webSearchExclude", async (source, options) => {
+			await writeSettings({ modelRoles: { web: "web/kagi" }, retry: { fallbackChains: { web: [] } } });
+			if (source === "project settings.json") {
+				await Bun.write(projectSettingsJson(), JSON.stringify({ providers: { webSearchExclude: ["brave"] } }));
+			}
+
+			const settings = await init(options);
+
+			expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(["brave"]);
+			expect(cfgModelRoles.get(settings)).toEqual({ web: "web/kagi" });
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ web: [] });
 		});
 	});
 

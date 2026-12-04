@@ -9,6 +9,7 @@
 ### Added
 
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
+- web_search accepts an optional `provider` to force one search engine per request; `providers.webSearchExclude` is a live setting that refuses excluded engines ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
