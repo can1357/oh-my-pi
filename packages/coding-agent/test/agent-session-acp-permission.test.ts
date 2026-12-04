@@ -1078,6 +1078,8 @@ it("redacts ACP permission input and broker journal when the dialog fails", asyn
 		.getEntries()
 		.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
 	expect(journal.map(entry => entry.customType)).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	expect(requests[0]).toMatchObject({ kind: "other", title: "write" });
+	expect(requests[0]).not.toHaveProperty("locations");
 	const observed = JSON.stringify([requests, journal]);
 	expect(observed).not.toContain(secret);
 	expect(observed).toContain(token);
