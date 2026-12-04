@@ -152,6 +152,41 @@ describe("Enter while a file attachment is loading", () => {
 		},
 	);
 
+	it("lets Esc cancel a multi-path paste stuck on a video, keeping its paths as text", async () => {
+		using dir = TempDir.createSync("@omp-paste-cancel-");
+		const [clip, shot] = ["clip.mp4", "shot.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
+		await Promise.all([Bun.write(clip!, ""), Bun.write(shot!, PNG_1X1)]);
+		const { ctx, term } = setup();
+		const probing = Promise.withResolvers<void>();
+		vi.spyOn(video, "probeVideo").mockImplementationOnce((_path, signal) => {
+			// A probe that never finishes on its own, like ffprobe on a stalled network mount.
+			const stuck = Promise.withResolvers<never>();
+			signal?.addEventListener("abort", () => stuck.reject(new video.VideoError("Video operation aborted.")));
+			probing.resolve();
+			return stuck.promise;
+		});
+		const insert = ctx.composer.insertText.bind(ctx.composer);
+		const rest = Promise.withResolvers<void>();
+		vi.spyOn(ctx.composer, "insertText").mockImplementation(text => {
+			insert(text);
+			if (text.includes("shot.png")) rest.resolve();
+		});
+		try {
+			term.paste([clip, shot].map(path => `"${path}"`).join("\n"));
+			await probing.promise;
+			ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } } as never);
+			await rest.promise;
+			term.type("ok");
+
+			expect(ctx.composer.text()).toContain(clip!);
+			expect(ctx.composer.text()).toContain(shot!);
+			expect(ctx.composer.text().endsWith("ok")).toBe(true);
+			expect(ctx.composer.pendingImages).toEqual([]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("includes a failed video's path in the waiting submission, not the next draft", async () => {
 		using dir = TempDir.createSync("@omp-paste-video-");
 		const path = join(dir.path(), "broken.mp4");
