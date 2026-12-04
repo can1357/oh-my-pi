@@ -674,18 +674,24 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 				);
 				// A blocked decoy can finish on Chrome's internal error document, which still refuses debugging.
 				// Check the submitted document from the fixture before navigating away, not by retrying a refused read.
-				await page.waitForFrame(
-					() => {
-						const frames = page.mainFrame().childFrames();
-						return (
-							frames.length === 4 &&
-							frames.every(
-								frame => frame.url() === "about:srcdoc" || frame.url() === "chrome-error://chromewebdata/",
-							)
-						);
-					},
-					{ timeout: 10_000 },
-				);
+				// Poll: puppeteer's waitForFrame re-checks only on a frame attach or navigation, and the last frame to
+				// settle may bring neither.
+				const frameUrls = () =>
+					page
+						.mainFrame()
+						.childFrames()
+						.map(frame => frame.url());
+				const settledBy = Date.now() + 10_000;
+				while (
+					!(
+						frameUrls().length === 4 &&
+						frameUrls().every(url => url === "about:srcdoc" || url === "chrome-error://chromewebdata/")
+					)
+				) {
+					if (Date.now() > settledBy)
+						throw new Error(`the page's frames never settled: ${JSON.stringify(frameUrls())}`);
+					await Bun.sleep(50);
+				}
 				expect(await page.title()).toBe("Signed in");
 				expect(page.frames().filter(frame => frame.url().startsWith("chrome-extension://"))).toEqual([]);
 				await page.goto(`${fixture.origin}/second`);
