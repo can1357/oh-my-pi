@@ -468,6 +468,18 @@ interface ToolCommandMountNoticeProjection {
 }
 
 /** Owns tool registration, presentation, prompt rebuilding, skills, and permissions. */
+/**
+ * How `#applyActiveToolsByName` decides whether to rebuild the base system prompt:
+ * - `"implicit"`: rebuild only when `triggerSignature` changed, and freeze if the
+ *   transcript is prefix-bound (background/implicit roster updates ride notices).
+ * - `"on-change"`: rebuild only when `triggerSignature` changed, never freezing
+ *   (explicit settings-gated tool reconciles: skips no-op edits such as raising
+ *   `task.maxRecursionDepth` at depth 0, while still rebuilding when a tool was
+ *   added/removed or a live tool description/wire name changed).
+ * - `"force"`: always rebuild even when `triggerSignature` matches, never freezing.
+ */
+type PromptRefreshMode = "implicit" | "on-change" | "force";
+
 export class SessionTools {
 	readonly #host: SessionToolsHost;
 	#autoApprove: boolean;
@@ -536,6 +548,8 @@ export class SessionTools {
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#lastAppliedToolSignature: string | undefined;
+	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
+	#initialToolSignature: string | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
 	/** A frozen roster change is held out of {@link #baseSystemPrompt}, riding notices instead. */
@@ -686,6 +700,25 @@ export class SessionTools {
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 		this.#promptTemplate = this.#currentPromptTemplate();
+		this.captureInitialToolSignature();
+	}
+
+	/**
+	 * Snapshots the startup tool signature once host closures referencing the session
+	 * have bound. No-op `reconcileBuiltinTools` calls before the first commit compare
+	 * against this baseline so they do not trigger a redundant prompt rebuild.
+	 */
+	captureInitialToolSignature(): void {
+		if (this.#lastAppliedToolSignature !== undefined) return;
+		const initialMountedTools = [...(this.#toolCommands?.mountedNames ?? [])].flatMap(name => {
+			const tool = this.#toolRegistry.get(name);
+			return tool ? [tool] : [];
+		});
+		this.#initialToolSignature = this.#computeAppliedToolSignature(
+			this.#host.agent.state.tools.map(tool => tool.name),
+			this.#host.agent.state.tools,
+			initialMountedTools,
+		);
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -1722,12 +1755,16 @@ export class SessionTools {
 	/** Applies an enabled tool set and reconciles its tool command partition. */
 	applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
 		return this.runToolRegistryMutation(
-			() => this.#applyActiveToolsByName(toolNames, forcePromptRefresh, signal),
+			() => this.#applyActiveToolsByName(toolNames, forcePromptRefresh ? "force" : "implicit", signal),
 			signal,
 		);
 	}
 
-	async #applyActiveToolsByName(toolNames: string[], forcePromptRefresh = false, signal?: AbortSignal): Promise<void> {
+	async #applyActiveToolsByName(
+		toolNames: string[],
+		refreshMode: PromptRefreshMode = "implicit",
+		signal?: AbortSignal,
+	): Promise<void> {
 		signal?.throwIfAborted();
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
@@ -1847,13 +1884,16 @@ export class SessionTools {
 					(candidate.mcpRoutes !== this.#promptSurface.mcpRoutes ||
 						mcpInstructionsSignature(candidate.mcpInstructions) !==
 							mcpInstructionsSignature(this.#promptSurface.mcpInstructions));
+				const baselineSignature =
+					refreshMode === "on-change"
+						? (this.#lastAppliedToolSignature ?? this.#initialToolSignature)
+						: this.#lastAppliedToolSignature;
+				const signatureChanged = triggerSignature !== baselineSignature;
 				const freezeImplicitPromptRefresh =
-					!forcePromptRefresh &&
-					triggerSignature !== this.#lastAppliedToolSignature &&
-					this.#implicitRebuildBinding() === "frozen";
+					refreshMode === "implicit" && signatureChanged && this.#implicitRebuildBinding() === "frozen";
 				if (freezeImplicitPromptRefresh) {
 					frozenSignature = triggerSignature;
-				} else if (forcePromptRefresh || triggerSignature !== this.#lastAppliedToolSignature) {
+				} else if (refreshMode === "force" || signatureChanged) {
 					const signature = computeSignature(candidate);
 					const built = await untilAborted(
 						signal,
@@ -1863,7 +1903,7 @@ export class SessionTools {
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
 					rebuiltSources = built.sources;
-					if (!forcePromptRefresh) implicitRebuildSignature = triggerSignature;
+					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
 					rebuiltToolCommandCatalogNames = built.toolCommandCatalogNames;
 					candidateSurface = candidate;
@@ -2831,7 +2871,7 @@ export class SessionTools {
 			normalized.filter(name => !mounted.has(name) && !this.#transportDemotedNames.has(name)),
 		);
 		try {
-			await this.#applyActiveToolsByName(normalized, forcePromptRefresh, signal);
+			await this.#applyActiveToolsByName(normalized, forcePromptRefresh ? "force" : "implicit", signal);
 		} catch (error) {
 			this.#runtimeSelectedToolNames = previousRuntimeSelectedToolNames;
 			throw error;
@@ -2901,7 +2941,9 @@ export class SessionTools {
 	 * Re-resolves settings-gated tools (built-in factories, image/speech generation,
 	 * tool command mounting) against live settings: registers newly allowed tools,
 	 * unregisters disallowed ones, and reapplies the enabled set. By default the
-	 * prompt is rebuilt unconditionally (an explicit settings change). With
+	 * prompt is rebuilt whenever the reconciled tool set or any live tool metadata
+	 * changed (never freezing an explicit settings edit), while no-op edits that
+	 * leave the rendered tool signature identical skip the rebuild. With
 	 * `refreshPrompt: false` (judge rejections, role edits) the change is applied
 	 * as an implicit one: a no-op delta returns early, and a prefix-bound
 	 * transcript keeps its prompt while the roster change rides its notices.
@@ -2929,7 +2971,7 @@ export class SessionTools {
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
 			if (!refreshPrompt && !toolCommandChanged && delta.added.length === 0 && delta.removed.length === 0) return;
-			await this.#applyActiveToolsByName([...enabled], refreshPrompt);
+			await this.#applyActiveToolsByName([...enabled], refreshPrompt ? "on-change" : "implicit");
 		});
 	}
 

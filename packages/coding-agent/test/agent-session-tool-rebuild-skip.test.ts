@@ -1131,4 +1131,36 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		}
 		expect(session.getMountedToolCommandNames()).toContain("rpc_reader");
 	});
+
+	it("skips prompt rebuild on a no-op reconcileBuiltinTools while still rebuilding when live tool metadata changes", async () => {
+		let mode = "hashline";
+		const editTool = basicTool("edit", "Edit");
+		Object.defineProperty(editTool, "description", { get: () => `edit:${mode}` });
+		const { session, rebuilds, systemPrompts } = newSession({
+			responses: 3,
+			prefixBound: true,
+			extraTools: [editTool],
+			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
+			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+		});
+
+		await session.setActiveToolsByName(session.getActiveToolNames());
+		await session.prompt("turn 1");
+		const rebuildsAfterTurn1 = rebuilds();
+
+		// A no-op settings-gated reconcile (e.g. raising task.maxRecursionDepth from 1 to 2 at depth 0)
+		// leaves the tool roster and metadata unchanged, so it must not rebuild the cached prompt prefix.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1);
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+
+		// Changing live tool metadata (e.g. edit.mode or eval.py) with an empty add/remove delta
+		// still rebuilds on an explicit reconcile even when the transcript is prefix-bound.
+		mode = "patch";
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
+		await session.prompt("turn 3");
+		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
 });
