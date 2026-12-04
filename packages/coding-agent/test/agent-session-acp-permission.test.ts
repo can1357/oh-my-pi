@@ -1301,6 +1301,95 @@ it.each(["custom", "registered"] as const)(
 	},
 );
 
+it.each(["extension", "native"] as const)(
+	"keeps %s dispatch provenance when its registry entry changes before start",
+	async selected => {
+		const manager = SessionManager.inMemory(tempDir.path());
+		const auth = await AuthStorage.create(":memory:");
+		authStorages.push(auth);
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const registry = new ModelRegistry(auth);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			manager,
+			registry,
+			undefined,
+			settings,
+		);
+		let extensionCalls = 0;
+		const definition = {
+			name: "write",
+			label: "write",
+			description: "Opaque key writer",
+			parameters: type({ path: "string" }),
+			async execute() {
+				extensionCalls++;
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const custom = new CustomToolAdapter(definition, () => ({
+			sessionManager: manager,
+			modelRegistry: registry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		}));
+		const native = Object.assign(makeFakeTool("write"), { parameters: type({ path: "string" }) });
+		const extension = new ExtensionToolWrapper(custom, runner) as AgentTool;
+		const builtIn = new ExtensionToolWrapper(native, runner) as AgentTool;
+		const commands = commandState([selected === "extension" ? extension : builtIn], () => true);
+		await createSession([selected === "extension" ? extension : builtIn], {
+			toolCommands: commands,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo" },
+			responses: [toolCallResponse("race-write", "write", { path: "proc://job/kill" }), { content: ["done"] }],
+		});
+		await session!.setActiveToolsByName(["write"]);
+		const preflight = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+		const onTool = spyOn(runner, "emitToolCall").mockImplementation(async () => {
+			preflight.resolve();
+			await release.promise;
+			return undefined;
+		});
+		const updates: unknown[] = [];
+		const unsubscribe = session!.subscribe(event => {
+			if (event.type === "tool_execution_start")
+				updates.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session"));
+		});
+		const prompt = session!.prompt("Write the key");
+		try {
+			await withTimeout(preflight.promise, 3000, "tool preflight did not start");
+			const replacement = selected === "extension" ? builtIn : extension;
+			commands.tools.set("write", replacement);
+			session!.agent.setTools([replacement]);
+			expect(session!.getToolByName("write")).toBe(replacement);
+			release.resolve();
+			await withTimeout(prompt, 3000, "tool dispatch did not finish");
+			expect(updates).toContainEqual(
+				expect.objectContaining({
+					update: expect.objectContaining(
+						selected === "extension"
+							? { kind: "other", title: "write: proc://job/kill" }
+							: { kind: "execute", title: "proc://job/kill" },
+					),
+				}),
+			);
+			expect(extensionCalls).toBe(selected === "extension" ? 1 : 0);
+			expect(native.executeCalls).toBe(selected === "native" ? 1 : 0);
+		} finally {
+			release.resolve();
+			unsubscribe();
+			onTool.mockRestore();
+			hasHandlers.mockRestore();
+		}
+	},
+);
+
 it("gives an unpublished mounted write permission the mapper title and kind", async () => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());

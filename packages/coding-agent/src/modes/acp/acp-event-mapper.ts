@@ -22,8 +22,6 @@ interface MessageProgress {
 }
 
 export interface AcpEventMapperOptions {
-	/** Live tool provenance; unavailable for historical transcripts. */
-	isNativeTool?: (toolName: string) => boolean;
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -206,7 +204,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				toolName: event.toolName,
 				args: event.args,
 				intent: event.intent,
-				isNative: options.isNativeTool?.(event.toolName),
+				isNative: event.isExtensionTool === undefined ? undefined : !event.isExtensionTool,
 				cwd: options.cwd,
 			});
 			return [toSessionNotification(sessionId, update)];

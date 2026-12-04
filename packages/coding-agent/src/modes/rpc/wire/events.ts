@@ -55,6 +55,7 @@ export const eventDefs = {
 		toolName: "string",
 		"args?": "unknown",
 		"intent?": "string",
+		"isExtensionTool?": "boolean",
 	},
 	ToolExecutionUpdateEvent: {
 		type: "'tool_execution_update'",

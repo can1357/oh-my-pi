@@ -960,6 +960,7 @@ export interface ToolExecutionStartEvent {
 	toolName: string;
 	args?: unknown;
 	intent?: string;
+	isExtensionTool?: boolean;
 }
 
 export interface ToolExecutionUpdateEvent {

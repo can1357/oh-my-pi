@@ -4133,6 +4133,9 @@
 				"args": {},
 				"intent": {
 					"type": "string"
+				},
+				"isExtensionTool": {
+					"type": "boolean"
 				}
 			},
 			"required": [

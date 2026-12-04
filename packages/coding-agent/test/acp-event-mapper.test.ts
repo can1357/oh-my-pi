@@ -204,8 +204,8 @@ describe("ACP event mapper", () => {
 	});
 
 	it("treats a shadowing extension write as an opaque tool on live updates", () => {
-		const opts = { cwd: "/tmp", isNativeTool: () => false };
-		const update = one(start("write", { path: "proc://job/kill" }), opts);
+		const opts = { cwd: "/tmp" };
+		const update = one({ ...start("write", { path: "proc://job/kill" }), isExtensionTool: true }, opts);
 		expect(update).toMatchObject({ kind: "other", title: "write: proc://job/kill" });
 		const args = { path: "agent://peer", content: "opaque key" };
 		const events = [start("write", args), progress("write", args, { content: [] }), end("write", { content: [] })];

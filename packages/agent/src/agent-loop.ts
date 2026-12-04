@@ -3672,6 +3672,7 @@ async function executeToolCalls(
 				toolName: toolCall.name,
 				args: record.args,
 				intent: toolCall.intent,
+				...(record.tool && { isExtensionTool: record.tool.isExtensionTool?.() === true }),
 			});
 		}
 		stream.push({
@@ -3778,6 +3779,7 @@ async function executeToolCalls(
 			toolName: toolCall.name,
 			args: observableArgs,
 			intent: toolCall.intent,
+			...(tool && { isExtensionTool: tool.isExtensionTool?.() === true }),
 		});
 
 		const toolSpan = startExecuteToolSpan(telemetry, {
