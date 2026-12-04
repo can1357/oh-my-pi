@@ -1,7 +1,7 @@
 /**
- * CLI launch contract for `--session-id`: a missing or flag-looking value is a usage error,
- * `--mode acp` refuses the flag, `--goal` rejects an id that resolves to a stored session, and a
- * launch that another launch beats to a new id is refused as the id check refuses it.
+ * CLI launch contract for `--session-id`: a missing or flag-looking value is a usage error before anything is
+ * written or ACP starts, `--mode acp` refuses the flag, and a launch that another launch beats to a new id is refused
+ * as the id check refuses it. Its `--goal` cases are in `cli-goal-flag.test.ts`.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -11,11 +11,9 @@ import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { loadSessionFile, readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TERMINAL_OWNER_ENV } from "@oh-my-pi/pi-coding-agent/tools/browser/terminal-owner";
-import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -227,46 +225,6 @@ async function raceForSessionId(
 	}
 }
 
-/** Runs `runRootCommand` interactively up to session construction. */
-async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; constructed: Constructed[] }> {
-	using authDir = TempDir.createSync("@omp-session-id-goal-auth-");
-	const authStorage = await AuthStorage.create(path.join(authDir.path(), "auth.db"));
-	const constructed: Constructed[] = [];
-	const parsed = { ...parseArgs(rawArgs), noExtensions: true, noSkills: true, noRules: true, noLsp: true };
-	const previousHost = setInteractiveHost(false);
-	const previousTerminalOwner = process.env[TERMINAL_OWNER_ENV];
-	const originalIsTTY = process.stdin.isTTY;
-	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-	vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
-		throw new Error(`process.exit(${code})`);
-	}) as typeof process.exit);
-	vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-	try {
-		await runRootCommand(parsed, rawArgs, {
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off", "goal.enabled": true }),
-			discoverAuthStorage: async () => authStorage,
-			createAgentSession: async options => {
-				const manager = options!.sessionManager!;
-				constructed.push({ sessionId: manager.getSessionId(), entries: manager.getEntries().length });
-				await manager.close();
-				throw new Error(STOP);
-			},
-		});
-		return { thrown: undefined, constructed };
-	} catch (error) {
-		return { thrown: error, constructed };
-	} finally {
-		vi.restoreAllMocks();
-		Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
-		setInteractiveHost(previousHost);
-		// The interactive launch claimed the terminal (`claimTerminal`) in this process's env.
-		if (previousTerminalOwner === undefined) delete process.env[TERMINAL_OWNER_ENV];
-		else process.env[TERMINAL_OWNER_ENV] = previousTerminalOwner;
-		authStorage.close();
-	}
-}
-
 describe("--session-id missing value", () => {
 	it("records an invalid flag value for bare --session-id and a flag-looking successor", () => {
 		const bare = parseArgs(["--session-id"]);
@@ -313,6 +271,47 @@ describe("--session-id missing value", () => {
 		});
 		expect(result.stderr).toContain("--session-id requires a session id.");
 	}, 60_000);
+
+	it("refuses a bare --session-id beside --fork with exit 2 before the fork is written", async () => {
+		using home = TempDir.createSync("@omp-session-id-novalue-home-");
+		using dir = TempDir.createSync("@omp-session-id-novalue-fork-");
+		using model = await startModel(path.join(home.path(), "agent"));
+		const sourceId = crypto.randomUUID();
+		const source = await storeSession(dir.path(), dir.path(), sourceId);
+		const result = await launchCli(
+			["--model", "fake/fake-model", "-p", "hello", "--fork", source, "--session-id"],
+			dir.path(),
+			home.path(),
+		);
+		const stored = await storedSessionIds(dir.path());
+		expect({ exitCode: result.exitCode, modelRequests: model.requests, storedSessionIds: stored }).toEqual({
+			exitCode: 2,
+			modelRequests: 0,
+			storedSessionIds: [sourceId],
+		});
+		expect(result.stderr).toContain("--session-id requires a session id.");
+	}, 60_000);
+});
+
+describe("--session-id beside an extension flag of that name", () => {
+	it("keeps --session-id built-in, since it selects the session before extensions load", () => {
+		const id = crypto.randomUUID();
+		const stringFlag = new Map<string, { type: "boolean" | "string" }>([["session-id", { type: "string" }]]);
+		const booleanFlag = new Map<string, { type: "boolean" | "string" }>([["session-id", { type: "boolean" }]]);
+		const valued = parseArgs(["--session-id", id], stringFlag);
+		const bare = parseArgs(["--session-id"], booleanFlag);
+		expect({
+			sessionId: valued.sessionId,
+			extensionValues: [...valued.unknownFlags],
+			bareErrors: bare.invalidFlagValues,
+			bareExtensionValues: [...bare.unknownFlags],
+		}).toEqual({
+			sessionId: id,
+			extensionValues: [],
+			bareErrors: ["--session-id requires a session id."],
+			bareExtensionValues: [],
+		});
+	});
 });
 
 describe("--session-id beside --mode acp", () => {
@@ -394,42 +393,31 @@ describe("--session-id beside --mode acp", () => {
 		expect(exitCode, stderr).toBe(2);
 		expect(stderr).toContain("--session-id is not supported in ACP mode.");
 	}, 60_000);
-});
 
-describe("--session-id beside --goal", () => {
-	it("starts a fresh goal session under an unused --session-id", async () => {
-		using dir = TempDir.createSync("@omp-session-id-goal-new-");
-		const id = crypto.randomUUID();
-		const { thrown, constructed } = await launchInteractive([
-			"--session-dir",
-			dir.path(),
-			"--session-id",
-			id,
-			"--goal",
-			"x",
-		]);
-		expect(thrown instanceof Error ? thrown.message : thrown).toBe(STOP);
-		expect(constructed).toEqual([{ sessionId: id, entries: 0 }]);
-	}, 30_000);
-
-	it("refuses --goal when --session-id resolves to a stored session", async () => {
-		using dir = TempDir.createSync("@omp-session-id-goal-stored-");
-		const id = crypto.randomUUID();
-		await storeSession(dir.path(), dir.path(), id);
-		const { thrown, constructed } = await launchInteractive([
-			"--session-dir",
-			dir.path(),
-			"--session-id",
-			id,
-			"--goal",
-			"x",
-		]);
-		expect({ thrown: thrown instanceof Error ? thrown.message : thrown, constructed }).toEqual({
-			thrown: "--goal requires a fresh session (no resume, continue, fork, or import).",
-			constructed: [],
+	it("exits 2 for a bare `omp acp --session-id` with extension discovery on, before ACP starts", async () => {
+		using home = TempDir.createSync("@omp-session-id-acp-bare-home-");
+		using dir = TempDir.createSync("@omp-session-id-acp-bare-");
+		const proc = Bun.spawn([process.execPath, cliEntry, "acp", "--session-dir", dir.path(), "--session-id"], {
+			cwd: dir.path(),
+			env: cliEnv(home.path()),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
 		});
-		expect(thrown).toBeInstanceOf(CliUsageError);
-	}, 30_000);
+		// A server that started would wait for client requests; stop it so the assertions report it.
+		const started = setTimeout(() => proc.kill(), 30_000);
+		try {
+			const [exitCode, stdout, stderr] = await Promise.all([
+				proc.exited,
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+			]);
+			expect({ exitCode, stdout }, stderr).toEqual({ exitCode: 2, stdout: "" });
+			expect(stderr).toContain("--session-id requires a session id.");
+		} finally {
+			clearTimeout(started);
+		}
+	}, 60_000);
 });
 
 describe("--session-id raced by another launch", () => {

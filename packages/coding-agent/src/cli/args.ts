@@ -81,8 +81,30 @@ export function validateGoalLaunch(args: Args, interactive: boolean): void {
 	if (!interactive) {
 		throw new CliUsageError("--goal requires an interactive terminal (not --print or --mode).");
 	}
+	validateGoalFreshSession(args);
+}
+
+/**
+ * Reject a `--goal` launch that does not start a fresh session. A lookup that turns `--session-id` into a resume
+ * runs it too, so the refusal rests on the same lookup that selects the session.
+ */
+export function validateGoalFreshSession(args: Args): void {
+	if (args.goal === undefined) return;
 	if (args.continue || args.resume || args.fork || args.fromClaude || args.fromCodex) {
 		throw new CliUsageError("--goal requires a fresh session (no resume, continue, fork, or import).");
+	}
+}
+
+/**
+ * Reject a `--session-id` the launch cannot use: a missing value, or any value in ACP mode, where each client
+ * request names its own session. Judged on the startup parse, which no extension flag can change for this
+ * reserved flag, so it fails before session resolution writes a fork or ACP starts.
+ */
+export function validateSessionIdLaunch(args: Args, mode: string): void {
+	const missingValue = REQUIRED_VALUE_ERRORS["--session-id"];
+	if (args.invalidFlagValues.includes(missingValue)) throw new CliUsageError(missingValue);
+	if (mode === "acp" && args.sessionId !== undefined) {
+		throw new CliUsageError("--session-id is not supported in ACP mode.");
 	}
 }
 
@@ -145,6 +167,15 @@ const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
 	"--preset": "--preset requires a preset name.",
 	"--session-id": "--session-id requires a session id.",
+};
+
+/**
+ * Built-ins no extension flag may shadow, because they act before extensions load: `--preset` picks the settings and
+ * `--session-id` the session.
+ */
+const RESERVED_FLAGS: Readonly<Record<string, true>> = {
+	"--preset": true,
+	"--session-id": true,
 };
 
 const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {
@@ -217,8 +248,9 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		const valueLike = hasValue && (inlineValue || !next.startsWith("-"));
 
 		// Extension-registered flags shadow same-named built-ins: a value-taking built-in branch would
-		// eat the user's message. `--preset` is reserved: it applies before extensions load.
-		const extFlag = arg.startsWith("--") && arg !== "--preset" ? extensionFlags?.get(arg.slice(2)) : undefined;
+		// eat the user's message. Reserved flags apply before extensions load.
+		const extFlag =
+			arg.startsWith("--") && !Object.hasOwn(RESERVED_FLAGS, arg) ? extensionFlags?.get(arg.slice(2)) : undefined;
 		if (extFlag) {
 			// A standalone `--` stays the end-of-options marker; `--flag=--` passes a literal "--".
 			if (extFlag.type === "boolean") {

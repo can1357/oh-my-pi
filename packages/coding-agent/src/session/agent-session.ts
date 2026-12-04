@@ -13764,15 +13764,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Check a caller-chosen id for {@link newSession} and claim it, before the caller changes anything: when another
-	 * process claimed the id since the check, this throws and nothing has changed. While the result is held,
-	 * `newSession` with that id uses this claim instead of checking again, which would count this claim as the id in
-	 * use, and the new session joins it. Dispose the result after `newSession` returns, or when the caller stops before.
+	 * process claimed the id since the check, or saved a session under it and exited, this throws and nothing has
+	 * changed. While the result is held, `newSession` with that id uses this claim instead of checking again, which
+	 * would count this claim as the id in use, and the new session joins it. Dispose the result after `newSession`
+	 * returns, or when the caller stops before.
 	 * @throws SessionIdError when the id is not a lowercase UUID, another session carries it, or another process holds
 	 *   it.
 	 */
 	async claimSessionIdForNewSession(sessionId: string, sessionDir?: string): Promise<Disposable> {
 		await this.sessionManager.assertSessionIdAvailable(sessionId, sessionDir);
-		const claim = this.sessionManager.claimSessionIdForNewSession(sessionId, {
+		const claim = await this.sessionManager.claimSessionIdForNewSession(sessionId, {
 			sessionDir,
 			additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 		});

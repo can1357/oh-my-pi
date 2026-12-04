@@ -42,9 +42,9 @@ if (role === "loser") {
 	};
 } else {
 	const create = SessionManager.create.bind(SessionManager);
-	SessionManager.create = (...args: Parameters<typeof create>): SessionManager => {
-		const manager = create(...args);
-		if (args[3]?.sessionId === sessionId) pause();
+	SessionManager.create = (cwd, sessionDir, storage, options) => {
+		const manager = create(cwd, sessionDir, storage, options);
+		if (options?.sessionId === sessionId) pause();
 		return manager;
 	};
 }

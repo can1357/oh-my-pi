@@ -26,16 +26,16 @@ const pause = (): void => {
 };
 
 const create = SessionManager.create.bind(SessionManager);
-SessionManager.create = (...args: Parameters<typeof create>): SessionManager => {
-	if (args[3]?.sessionId !== sessionId) return create(...args);
+SessionManager.create = (cwd, sessionDir, storage, options) => {
+	if (options?.sessionId !== sessionId) return create(cwd, sessionDir, storage, options);
 	if (role === "loser") pause();
-	const manager = create(...args);
+	const manager = create(cwd, sessionDir, storage, options);
 	if (role === "winner") pause();
 	return manager;
 };
 
 const forkFrom = SessionManager.forkFrom.bind(SessionManager);
-SessionManager.forkFrom = (...args: Parameters<typeof forkFrom>): Promise<SessionManager> => {
-	if (role === "loser" && args[4]?.sessionId === sessionId) pause();
-	return forkFrom(...args);
+SessionManager.forkFrom = (sourcePath, cwd, sessionDir, storage, options) => {
+	if (role === "loser" && options?.sessionId === sessionId) pause();
+	return forkFrom(sourcePath, cwd, sessionDir, storage, options);
 };

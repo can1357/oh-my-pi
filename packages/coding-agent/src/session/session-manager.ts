@@ -106,6 +106,7 @@ import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity
 import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
+	findSavedSessionId,
 	findSessionContinuation,
 	isEmptySession,
 	listAllSessions,
@@ -3663,11 +3664,12 @@ export class SessionManager {
 	/**
 	 * Claim a caller-chosen id, checked with {@link assertSessionIdAvailable}, for the session {@link newSession} will
 	 * start with `options`, before the caller tears down the current session: when another process claimed the id since
-	 * the check, this throws and the current session, its claim and its file stay as they are. `newSession` joins this
-	 * claim when it claims the id; dispose the result after that, or when the caller stops before it.
-	 * @throws SessionIdError when another live process holds the id.
+	 * the check, or saved a session under it and exited, this throws and the current session, its claim and its file
+	 * stay as they are. `newSession` joins this claim when it claims the id; dispose the result after that, or when the
+	 * caller stops before it.
+	 * @throws SessionIdError when another live process holds the id, or a saved session carries it.
 	 */
-	claimSessionIdForNewSession(sessionId: string, options?: NewSessionOptions): Disposable {
+	async claimSessionIdForNewSession(sessionId: string, options?: NewSessionOptions): Promise<Disposable> {
 		if (!this.#persist || !this.#storage.claimSession) return { [Symbol.dispose]: () => {} };
 		const dir = options?.sessionDir ? path.resolve(options.sessionDir) : this.#sessionDir;
 		const workspace = normalizeSessionWorkspace({
@@ -3681,7 +3683,27 @@ export class SessionManager {
 			{ draftCwd: this.#cwd, draftDirectories: additionalWorkspaceDirectories(workspace) },
 		);
 		if (!release) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		await this.#refuseSavedSessionId(sessionId, dir, release);
 		return { [Symbol.dispose]: release };
+	}
+
+	/**
+	 * Refuse a caller-chosen id that this process has just claimed for a new session when a saved session carries it.
+	 * The claim refuses a process that holds the id, but not one that saved a session under it and exited after the
+	 * caller's check: that process left the lease free, and its file names another path. Gives up the claim
+	 * (`release`) before it throws.
+	 * @throws SessionIdError when a saved session in `sessionDir` or in any project's sessions carries the id.
+	 */
+	async #refuseSavedSessionId(sessionId: string, sessionDir: string, release: () => void): Promise<void> {
+		if ((await findSavedSessionId(sessionId, sessionDir, this.#storage)) === undefined) return;
+		release();
+		throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+	}
+
+	/** Gives up the claim of a new session refused before anything was written. */
+	#releaseRefusedSessionClaim(): void {
+		this.#sessionClaim?.release?.();
+		this.#sessionClaim = undefined;
 	}
 
 	getSessionFile(): string | undefined {
@@ -4743,7 +4765,8 @@ export class SessionManager {
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
 	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
-	 * @throws SessionIdError when another live process holds `options.sessionId`.
+	 * @throws SessionIdError when another live process holds `options.sessionId` ({@link createWithSessionId} also
+	 *   refuses an id a saved session carries).
 	 */
 	static create(
 		cwd: string,
@@ -4754,6 +4777,24 @@ export class SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#resetToNewSession(options, undefined, options?.sessionId !== undefined);
+		return manager;
+	}
+
+	/**
+	 * {@link create} under a caller-chosen id that the caller checked (see {@link resolveExplicitSessionId}). Besides an
+	 * id another live process holds, it refuses one that another process saved a session under and exited since the
+	 * check.
+	 * @throws SessionIdError before anything is written, when another live process holds `sessionId` or a saved session
+	 *   in `sessionDir` or in any project's sessions carries it.
+	 */
+	static async createWithSessionId(
+		cwd: string,
+		sessionDir: string,
+		sessionId: string,
+		storage: SessionStorage = new FileSessionStorage(),
+	): Promise<SessionManager> {
+		const manager = SessionManager.create(cwd, sessionDir, storage, { sessionId });
+		await manager.#refuseSavedSessionId(sessionId, manager.#sessionDir, () => manager.#releaseRefusedSessionClaim());
 		return manager;
 	}
 
@@ -4787,7 +4828,8 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
-	 * @throws SessionIdError when another live process holds `options.sessionId`, before the fork is written.
+	 * @throws SessionIdError when another live process holds `options.sessionId` or a saved session carries it, before
+	 *   the fork is written.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -4834,6 +4876,11 @@ export class SessionManager {
 			options?.sessionFile,
 			options?.sessionId !== undefined,
 		);
+		if (options?.sessionId !== undefined) {
+			await manager.#refuseSavedSessionId(options.sessionId, manager.#sessionDir, () =>
+				manager.#releaseRefusedSessionClaim(),
+			);
+		}
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
