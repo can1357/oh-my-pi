@@ -2287,6 +2287,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt race (AgentBusyError), so nothing is started.
 	 */
 	#startTurnObservation(records: AgentMessage[]): TurnObservation | undefined {
+		// A task executor monitor drives this session's run ({@link ownContinuations}) and already watches every turn
+		// in it, whatever starts the turn (a continuation, an idle delivery, a user prompt, an IRC wake): observed here
+		// too, its `yield` would also reach the parent as a second job (`<id>-2`).
+		if (this.#continuationOwners > 0) return undefined;
 		const open = this.#openTurnObservation;
 		if (open) {
 			if (!open.turnEnded) return undefined;
@@ -6364,12 +6368,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					releasePending(false);
 					const coalescedSources = new Set([options.source]);
 					let observation: TurnObservation | undefined;
-					// A continuation while a task executor monitor drives this session's run ({@link ownContinuations})
-					// belongs to that run, which already watches it: observed here too, its `yield` would also reach the
-					// parent as a second job (`<id>-2`), as a restored subagent's did after `omp --restore`.
 					const onStart = this.#ircWakeTurnObserver
 						? () => {
-								if (this.#continuationOwners > 0) return;
 								observation = this.#startTurnObservation(options.turnRecords ?? []);
 							}
 						: undefined;
@@ -15282,7 +15282,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Has the continuations this session schedules (retries, `omp --restore`'s resumed turn) belong to the task
+	 * Has every turn of this session (continuations, idle deliveries, user prompts, IRC wakes) belong to the task
 	 * executor monitor driving its run, until the returned release: the IRC wake observer opens no observation of
 	 * its own for them. The executor takes it only while that monitor is attached. Returns the release.
 	 */
