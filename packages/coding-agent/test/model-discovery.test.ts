@@ -11,6 +11,8 @@ import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shar
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
+import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -2034,6 +2036,33 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery sends reasoning_effort when the bundled reference's own host omits it",
+		async type => {
+			// The reference row's `supportsReasoningEffort: false` is its host's contract,
+			// not the model's; a gateway serving the same model keeps its own default.
+			const reference = buildModel({
+				id: "host-pinned-model",
+				name: "Host Pinned Model",
+				provider: "pinned-host",
+				api: "openai-completions",
+				baseUrl: "https://pinned-host.example/v1",
+				reasoning: true,
+				input: ["text"],
+				cost: ZERO_COST,
+				contextWindow: 128_000,
+				maxTokens: 16_384,
+				compat: { supportsReasoningEffort: false },
+			});
+			vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
+				buildModelReferenceIndex([reference]),
+			);
+			const [model] = await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+			expect(model?.reasoning).toBe(true);
+			expect(await sentReasoningEffort(model!, { reasoning: Effort.High })).toBe("high");
+		},
+	);
 
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
