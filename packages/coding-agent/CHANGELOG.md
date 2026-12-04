@@ -5,9 +5,7 @@
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
-### Added
-
-- macOS background drags no longer report success when their slider or scroll bar did not move. A Chrome or Electron slider the drag did not leave at the release is pressed once at the path's end and the result names the value read back; such a slider is never stepped, and one the drag did not move to a value the release can mean throws `InputFailed` naming the value read. A slider that exposes its thumb is stepped toward the release, and a slider the pointer moved is left there with its value in the result ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
