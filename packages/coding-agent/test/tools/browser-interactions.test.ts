@@ -1676,6 +1676,7 @@ return await tab.evaluate(refusals => ({
 <div style="display: none"><input type="checkbox" id="gone"></div>
 <div role="toolbar" id="bar">Bar</div>
 <div style="position:relative"><input type="checkbox" disabled id="dim" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label id="dim-label" for="dim" style="display:inline-block;padding:8px 40px">Dim</label></div>
+<div style="position:relative"><input type="checkbox" id="lid" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label id="lid-label" for="lid" style="display:inline-block;padding:8px 40px">Lid</label></div>
 <input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>
 <div inert><dialog id="modal"><input type="checkbox" id="inside" style="pointer-events:none"><label for="inside">Inside</label></dialog></div>
 <dialog id="upper"><input type="checkbox" id="stacked" style="pointer-events:none"><label for="stacked">Stacked</label></dialog>
@@ -1693,18 +1694,25 @@ return await tab.evaluate(refusals => ({
 	return { boxed: tiny.getElementById("boxed"), nested: nest.getElementById("nested"), closed: sealed.getElementById("closed") };
 })()`);
 			const aims: Record<string, unknown> = {};
-			const aim = async (id: string) => {
+			const aim = async (id: string, button?: "right") => {
 				const handle = ["boxed", "nested", "closed"].includes(id)
 					? (await shadowed.getProperty(id)).asElement()
 					: await page.$(`#${id}`);
 				if (!handle) throw new Error(`#${id} missing`);
-				const result = await isClickActionable(handle as ElementHandle, undefined, { throughLabel: true });
-				aims[id] = result.ok ? (result.label === undefined ? "point" : "label") : result.reason;
+				const result = await isClickActionable(handle as ElementHandle, undefined, { button, throughLabel: true });
+				aims[button ? `${id}:${button}` : id] = result.ok
+					? result.label === undefined
+						? "point"
+						: "label"
+					: result.reason;
 				await handle.dispose();
 			};
 			for (const id of ["off", "asleep", "styled", "boxed", "nested", "closed", "veiled", "faint", "dim-label"]) {
 				await aim(id);
 			}
+			// A label's own checkbox lying over it takes only the left click the label forwards.
+			await aim("lid-label");
+			await aim("lid-label", "right");
 			for (const id of ["gone", "bar", "live"]) await aim(id);
 			aims.scrolled = await page.evaluate("scrollY");
 			await page.evaluate(`modal.showModal(); modal.append(document.querySelector('label[for="outside"]'))`);
@@ -1721,6 +1729,8 @@ return await tab.evaluate(refusals => ({
 				veiled: "point",
 				faint: "point",
 				"dim-label": "covered",
+				"lid-label": "point",
+				"lid-label:right": "covered",
 				gone: "zero-size",
 				bar: "point",
 				live: "label",
@@ -1732,28 +1742,38 @@ return await tab.evaluate(refusals => ({
 		});
 	}, 30_000);
 
-	test("aims past a label holding a closed shadow root, where its point cannot be checked", async () => {
+	test("aims past a label whose point lands on a closed shadow root, where it cannot be checked", async () => {
 		await withPage(async page => {
-			// A plain <span> in each first label hosts a closed shadow root with a link at the label's centre. #shut
-			// has no other label; #twice has a plain second one.
-			await page.setContent(`<input type="checkbox" id="shut" style="pointer-events:none"><label for="shut"><span></span></label>
-<input type="checkbox" id="twice" style="pointer-events:none"><label for="twice"><span></span></label><label for="twice">Twice</label>`);
-			await page.evaluate(`window.linkClicks = 0;
-for (const span of document.querySelectorAll("label span")) {
-	span.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault(); window.linkClicks++">the terms and conditions</a>';
-}`);
-			const [shut, twice] = await Promise.all(["#shut", "#twice"].map(selector => page.$(selector)));
-			if (!shut || !twice) throw new Error("fixture missing");
-			const refused = await clickElement(shut, "shut", AbortSignal.timeout(1_000)).then(
-				() => "clicked",
-				(error: Error) => (error instanceof ClickRefusedError ? error.refusal : error.message),
-			);
+			// At the centre of each first label, a plain <span> hosts a closed shadow root with a link: in #twice's label
+			// itself, in #slotted's through a slot of the open root the label sits in. Each has a plain second label.
+			// #icon's only label holds a closed root away from its centre, which the click never reaches.
+			await page.setContent(`<input type="checkbox" id="twice" style="pointer-events:none"><label for="twice"><span class="shut"></span></label><label for="twice">Twice</label>
+<x-slot><span class="shut"></span></x-slot>
+<input type="checkbox" id="icon" style="pointer-events:none"><label for="icon">Icon<span class="shut" style="display:none"></span></label>`);
+			const slotted = (
+				await page.evaluateHandle(`(() => {
+	window.linkClicks = 0;
+	for (const span of document.querySelectorAll(".shut")) {
+		span.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault(); window.linkClicks++">the terms and conditions</a>';
+	}
+	const root = document.querySelector("x-slot").attachShadow({ mode: "open" });
+	root.innerHTML = '<input type="checkbox" id="box" style="pointer-events:none"><label for="box"><slot></slot></label><label for="box">Slotted</label>';
+	window.slottedBox = root.getElementById("box");
+	return window.slottedBox;
+})()`)
+			).asElement();
+			const [twice, icon] = await Promise.all(["#twice", "#icon"].map(selector => page.$(selector)));
+			if (!slotted || !twice || !icon) throw new Error("fixture missing");
 			await clickElement(twice, "twice");
-			expect({ refused, state: await page.evaluate("[shut.checked, twice.checked, linkClicks]") }).toEqual({
-				refused: "pointer-events:none",
-				state: [false, true, 0],
-			});
-			await Promise.all([shut.dispose(), twice.dispose()]);
+			await clickElement(slotted as ElementHandle, "slotted");
+			await clickElement(icon, "icon");
+			expect(await page.evaluate("[twice.checked, slottedBox.checked, icon.checked, linkClicks]")).toEqual([
+				true,
+				true,
+				true,
+				0,
+			]);
+			await Promise.all([slotted, twice, icon].map(handle => handle.dispose()));
 		});
 	}, 30_000);
 
@@ -1774,7 +1794,10 @@ for (const span of document.querySelectorAll("label span")) {
 document.addEventListener("click", event => { if (event.isTrusted && event.target.id) hits[event.target.id] = (hits[event.target.id] ?? 0) + 1; }, true);
 ctl.control = "not an element";
 Object.defineProperty(odd, "control", { get: () => "a controller" });
-Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved"); } });`);
+Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved"); } });
+const foreign = document.body.appendChild(document.createElementNS("urn:demo", "label"));
+foreign.id = "foreign";
+foreign.textContent = "Foreign";`);
 			// In a closed shadow root, where the window's event path names only the host: a label its own checkbox lies
 			// over, which takes the click.
 			const label = (
@@ -1785,10 +1808,15 @@ Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved");
 	return root.querySelector("label");
 })()`)
 			).asElement();
-			const [managed, picked, kept, ctl, odd, wrong] = await Promise.all(
-				["#managed", 'label[for="picked"]', "#kept", "#ctl", "#odd", "#wrong"].map(selector => page.$(selector)),
+			const [managed, picked, kept, ctl, odd, wrong, foreign] = await Promise.all(
+				["#managed", 'label[for="picked"]', "#kept", "#ctl", "#odd", "#wrong", "#foreign"].map(selector =>
+					page.$(selector),
+				),
 			);
-			if (!label || !managed || !picked || !kept || !ctl || !odd || !wrong) throw new Error("fixture missing");
+			const handles = [label, managed, picked, kept, ctl, odd, wrong, foreign];
+			if (!label || !managed || !picked || !kept || !ctl || !odd || !wrong || !foreign) {
+				throw new Error("fixture missing");
+			}
 			await clickElement(label as ElementHandle, "label");
 			await clickElement(managed, "managed");
 			await clickElement(picked, "picked");
@@ -1796,14 +1824,15 @@ Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved");
 			await clickElement(ctl, "ctl");
 			await clickElement(odd, "odd");
 			await clickElement(wrong, "wrong");
+			await clickElement(foreign, "foreign");
 			expect(await page.evaluate("[overBox.checked, managed.checked, picked.checked, kept.checked, hits]")).toEqual([
 				true,
 				true,
 				true,
 				true,
-				{ "managed-label": 1, picked: 1, "kept-label": 1, ctl: 1, odd: 1, wrong: 1 },
+				{ "managed-label": 1, picked: 1, "kept-label": 1, ctl: 1, odd: 1, wrong: 1, foreign: 1 },
 			]);
-			await Promise.all([label, managed, picked, kept, ctl, odd, wrong].map(handle => handle.dispose()));
+			await Promise.all(handles.map(handle => handle?.dispose()));
 		});
 	}, 30_000);
 

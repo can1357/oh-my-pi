@@ -146,8 +146,6 @@ interface PageElement {
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
-	/** A `<label>`'s labeled control. */
-	readonly control?: PageElement | null;
 	matches(selector: string): boolean;
 	closest(selector: string): PageElement | null;
 	readonly innerText: string;
@@ -194,7 +192,7 @@ interface PageGlobals {
 	File: new (parts: Uint8Array[], name: string, options: { type: string; lastModified?: number }) => unknown;
 	DataTransfer: new () => { items: { add(file: unknown): void }; files: unknown };
 	DragEvent: new (type: string, options: { bubbles: boolean; cancelable: boolean; dataTransfer: unknown }) => unknown;
-	HTMLLabelElement: { prototype: object };
+	HTMLLabelElement: { new (): PageElement; prototype: object };
 	MessageChannel: new () => {
 		port1: { onmessage: (() => void) | null; close(): void };
 		port2: { postMessage(message: null): void; close(): void };
@@ -418,7 +416,7 @@ function checkClickActionable(
 	// A label's own enabled checkbox or radio lying over it takes the label's left click in its place. The native
 	// getter reads it, since a page may give a label a `control` of its own.
 	const control =
-		!onTarget && !asLabel && viaLabel && throughLabel && element.matches("label")
+		!onTarget && !asLabel && viaLabel && throughLabel && element instanceof page.HTMLLabelElement
 			? (Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(element) as
 					| PageElement
 					| null
@@ -574,25 +572,54 @@ function sameBox(previous: BoundingBox | null, current: BoundingBox | null): boo
 }
 
 /**
- * Whether label `index` of the element holds a closed shadow root: a page script sees only its host there, not what a
- * point lands on inside it, which may be a link. The protocol's pierced read of the label's subtree shows those roots.
+ * What a point on label `index` of the element lands on, at `x`, `y` in the element's box: `"closed"` when it is the
+ * host of a closed shadow root, where a page script sees only the host and not what the point hits inside it (it may be
+ * a link), and `"moved"` when it is no longer on that label. The protocol's pierced read of the hit shows such a root.
  */
-async function labelHoldsClosedRoot(handle: ElementHandle, index: number, signal?: AbortSignal): Promise<boolean> {
-	const label = await untilAborted(signal, () =>
-		handle.evaluateHandle((el, i) => (el as unknown as PageElement).labels?.[i] ?? null, index),
+async function labelPointHit(
+	handle: ElementHandle,
+	index: number,
+	x: number,
+	y: number,
+	signal?: AbortSignal,
+): Promise<"clear" | "closed" | "moved"> {
+	const picked = await untilAbortedOrReleased(
+		signal,
+		handle.evaluateHandle(
+			(el, index, x, y) => {
+				const element = el as unknown as PageElement;
+				const page = globalThis as unknown as PageGlobals;
+				const label = element.labels?.[index];
+				const rect = element.getBoundingClientRect();
+				const px = rect.left + x;
+				const py = rect.top + y;
+				let hit = page.document.elementFromPoint(px, py);
+				for (let depth = 0; hit?.shadowRoot && depth < 16; depth++) {
+					const nested = hit.shadowRoot.elementFromPoint(px, py);
+					if (!nested || nested === hit) break;
+					hit = nested;
+				}
+				let current = hit;
+				while (current && current !== label) {
+					current = current.assignedSlot ?? current.parentElement ?? current.getRootNode().host ?? null;
+				}
+				return label && current === label ? hit : null;
+			},
+			index,
+			x,
+			y,
+		),
+		late => late.dispose(),
 	);
 	try {
-		const objectId = label.remoteObject().objectId;
-		if (!objectId) return true;
+		const objectId = picked.asElement() ? picked.remoteObject().objectId : undefined;
+		if (!objectId) return "moved";
 		const { node } = await untilAborted(signal, () =>
-			handle.frame.client.send("DOM.describeNode", { objectId, depth: -1, pierce: true }),
+			handle.frame.client.send("DOM.describeNode", { objectId, depth: 1, pierce: true }),
 		);
-		const holdsClosed = (node: Protocol.DOM.Node): boolean =>
-			(node.shadowRoots ?? []).some(root => root.shadowRootType === "closed" || holdsClosed(root)) ||
-			(node.children ?? []).some(holdsClosed);
-		return holdsClosed(node);
+		return node.shadowRoots?.some(root => root.shadowRootType === "closed") ? "closed" : "clear";
 	} finally {
-		await label.dispose();
+		void picked.dispose().catch(() => undefined);
 	}
 }
 
@@ -642,8 +669,11 @@ async function actionableClickPoint(
 					Math.abs(aimed.x - point.x) < 0.5 &&
 					Math.abs(aimed.y - point.y) < 0.5);
 			if (stable && settled && point) {
-				if (point.label === undefined || !(await labelHoldsClosedRoot(handle, point.label, signal))) return point;
-				opaque.push(point.label);
+				if (point.label === undefined || !result.ok) return point;
+				const hit = await labelPointHit(handle, point.label, result.x, result.y, signal);
+				if (hit === "clear") return point;
+				// What the point lands on inside a closed shadow root cannot be checked: aim through another label.
+				if (hit === "closed") opaque.push(point.label);
 				aimed = undefined;
 				continue;
 			}
@@ -781,10 +811,9 @@ export async function focusElement(handle: ElementHandle, signal?: AbortSignal):
 
 /**
  * Click an element only after verifying the dispatched point is not occluded, then confirm the browser
- * delivered the click to it: the target got the `mousedown` or `click` (a label's forwarded `click` counts
- * for its control), the checkbox or radio it is or labels changed state, or the page consumed its `pointerdown`
- * with `preventDefault()`, which suppresses the mouse events after it. A disabled control gets only an unconsumed
- * `pointerdown` and an inert subtree
+ * delivered the click to it: the target, or the label it was clicked through, got the `mousedown` or `click` (a
+ * label's forwarded `click` counts for its control), or the page consumed its `pointerdown` with `preventDefault()`,
+ * which suppresses the mouse events after it. A disabled control gets only an unconsumed `pointerdown` and an inert subtree
  * nothing, so a click the page never saw fails instead of reporting success. When the page took the record
  * with it, a navigation or a frame removed after the release counts as delivered. A child frame the page
  * removed while the first press was down took the element before any click, so that click fails as
@@ -820,7 +849,7 @@ export async function clickElement(
 					addEventListener: Listen;
 					removeEventListener: Listen;
 					location: { href: string };
-					HTMLLabelElement: { prototype: object };
+					HTMLLabelElement: { new (): PageElement; prototype: object };
 					document: { documentElement: unknown };
 					MutationObserver: new (callback: (records: Mutation[]) => void) => {
 						observe(node: unknown, options: Record<string, boolean>): void;
@@ -879,7 +908,7 @@ export async function clickElement(
 				const other =
 					standIn.label >= 0
 						? (owner.labels?.[standIn.label] ?? null)
-						: standIn.leftClick && owner.matches("label")
+						: standIn.leftClick && owner instanceof page.HTMLLabelElement
 							? (Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(
 									owner,
 								) as PageElement | null | undefined)
