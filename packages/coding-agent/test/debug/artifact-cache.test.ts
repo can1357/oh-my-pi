@@ -858,4 +858,113 @@ describe("artifact cache", () => {
 		expect(await exists(sharedSpill)).toBe(true);
 		expect(await Bun.file(sharedSpill).text()).toBe("a");
 	});
+
+	/**
+	 * A copy whose transcript header cannot be read can share any temporary root, so no temporary root can be
+	 * dated. The stats count every spill, and the clear keeps the shared root's spills but removes the stale
+	 * spill in the other copy's own folder.
+	 */
+	it("keeps every shared temporary local root when it cannot read a transcript's header", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const customSessionFilesDir = await tempDir("omp-artifact-cache-registry-");
+		const terminalSessionsDir = await tempDir("omp-artifact-cache-terminal-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const stale = path.join(root, "-project-a", `copy-${"x".repeat(140)}`);
+		const broken = path.join(root, "-project-b", `copy-${"x".repeat(140)}`);
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const spills = Object.entries({ "1.log": "a", "2.log": "bb" });
+		const ownSpill = path.join(stale, "3.bash.log");
+
+		for (const dir of [stale, broken]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+		}
+		await Bun.write(`${stale}.jsonl`, header);
+		await fs.mkdir(stale);
+		await Bun.write(ownSpill, "cccc");
+		for (const [name, content] of spills) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await fs.mkdir(broken, { recursive: true });
+		// A transcript that links to itself fails every read with ELOOP, for root too.
+		await fs.symlink(`${broken}.jsonl`, `${broken}.jsonl`);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[ownSpill, 60],
+			[`${stale}.jsonl`, 60],
+			[shared, 60],
+			[stale, 60],
+			[broken, 0],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir, customSessionFilesDir, terminalSessionsDir } as const;
+		expect((await getArtifactCacheStats(root, options)).count).toBe(3);
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 1 });
+		expect(await exists(ownSpill)).toBe(false);
+		for (const [name, content] of spills) {
+			const file = path.join(shared, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+	});
+
+	/**
+	 * A transcript-only copy in the sessions folder can be a symlink to a transcript elsewhere, and the
+	 * custom-session-files registry records it. A recent write to its target keeps the temporary root that it
+	 * shares with a stale copy, and the stats date that root's spills by that write.
+	 */
+	it("keeps a shared temporary local root that a registered symlinked transcript uses", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const target = await tempDir("omp-artifact-cache-target-");
+		const customSessionFilesDir = await tempDir("omp-artifact-cache-registry-");
+		const terminalSessionsDir = await tempDir("omp-artifact-cache-terminal-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const stale = path.join(root, "-project-a", `copy-${"x".repeat(140)}`);
+		const linked = path.join(root, "-project-b", `copy-${"x".repeat(140)}`);
+		const real = path.join(target, "transcript.jsonl");
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const spills = Object.entries({ "1.log": "a", "2.log": "bb" });
+
+		for (const dir of [stale, linked]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+		}
+		await Bun.write(`${stale}.jsonl`, header);
+		await fs.mkdir(stale);
+		await Bun.write(real, header);
+		for (const [name, content] of spills) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await fs.mkdir(path.dirname(linked), { recursive: true });
+		await fs.symlink(real, `${linked}.jsonl`);
+		await Bun.write(path.join(customSessionFilesDir, "marker"), `${linked}.jsonl`);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[`${stale}.jsonl`, 60],
+			[shared, 60],
+			[stale, 60],
+			[real, 0],
+		];
+		for (const [file, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(file, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir, customSessionFilesDir, terminalSessionsDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({ count: 2, totalSize: 3, oldestDate: new Date(now) });
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 0 });
+		for (const [name, content] of spills) {
+			const file = path.join(shared, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+	});
 });
