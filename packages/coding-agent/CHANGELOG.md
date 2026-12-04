@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `autolearn.captureTools` so the Auto-Learn capture turn can check a lesson with `read`, `grep` or `glob` before saving it; a notice lists the reads it ran ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
+- Added `autolearn.captureTools` so the Auto-Learn capture turn can check a lesson with `read`, `grep`, `glob` or `ast_grep` before saving it; a notice lists the reads it ran ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
 
 ### Changed
 

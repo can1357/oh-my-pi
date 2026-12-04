@@ -6679,18 +6679,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
-			// Only the read-only built-ins the setting may name and the user has not turned off, never an
-			// extension or SDK tool that replaced one; each call still needs the session's approval policy.
+			// Only the read-only built-ins the setting may name and the main turn shows at the top level (so the
+			// capture's tool list keeps the primary's cached prefix), never an extension or SDK tool that replaced
+			// one; each call still needs the session's approval policy.
 			// The operator's layers only: a repository's settings must not turn on hidden reads.
 			captureReadTools: () => {
 				// No read tools and no note naming them while reads are blocked, so the capture spends no turns on them.
 				if (captureReadsBlocked(settings)) return [];
-				const enabled = new Set(session.getEnabledToolNames());
+				const active = new Set(session.getActiveToolNames());
 				return [...new Set(cfgAutolearnCaptureTools.get(settings.grantAuthority()))]
 					.filter(
 						name =>
 							(AUTOLEARN_CAPTURE_READ_TOOLS as readonly string[]).includes(name) &&
-							enabled.has(name) &&
+							active.has(name) &&
 							session.hasBuiltInTool(name),
 					)
 					.map(name => session.getToolByName(name))

@@ -45,11 +45,15 @@ async function captureReading(
 	});
 	fs.writeFileSync(kit.dir.join("note.txt"), NOTE);
 	const captureBodies: string[] = [];
+	let primaryBody = "";
 	const done = Promise.withResolvers<void>();
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch((_input, init) => {
 			const body = String(init?.body ?? "");
-			if (!body.includes(CAPTURE_MARKER)) return sse({ content: "ok" }, "stop");
+			if (!body.includes(CAPTURE_MARKER)) {
+				if (!primaryBody && body.includes('"hello"')) primaryBody = body;
+				return sse({ content: "ok" }, "stop");
+			}
 			captureBodies.push(body);
 			if (captureBodies.length === 1) return sse(readCall, "tool_calls");
 			done.resolve();
@@ -74,7 +78,14 @@ async function captureReading(
 	await session.sendUserMessage("hello");
 	await done.promise;
 	// The kit disposes the session on return, so a notice must arrive before that.
-	return { followUp: captureBodies[1] ?? "", notice: awaitNotice ? await notice.promise : undefined };
+	const toolNames = (body: string): string[] =>
+		(JSON.parse(body).tools ?? []).map((tool: { function: { name: string } }) => tool.function.name);
+	return {
+		followUp: captureBodies[1] ?? "",
+		notice: awaitNotice ? await notice.promise : undefined,
+		primaryTools: toolNames(primaryBody),
+		captureTools: toolNames(captureBodies[0] ?? "{}"),
+	};
 }
 
 it("lets the capture read a file when autolearn.captureTools lists read, and reports the read", async () => {
@@ -122,4 +133,15 @@ it("reads nothing while restricted folders are configured, even a file outside t
 
 	expect(followUp).not.toContain(NOTE);
 	expect(followUp).toContain("not available during an auto-learn capture turn");
+});
+
+it("keeps the primary's tool list when a listed read tool is not a top-level tool, and leaves it out", async () => {
+	// An enabled `ast_grep` is mounted as a bash tool command by default, not shown at the top level.
+	const { primaryTools, captureTools } = await captureReading({
+		"astGrep.enabled": true,
+		"autolearn.captureTools": ["ast_grep"],
+	});
+
+	expect(primaryTools).not.toContain("ast_grep");
+	expect(captureTools).toEqual(primaryTools);
 });
