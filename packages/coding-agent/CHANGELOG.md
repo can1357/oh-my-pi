@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A `task.perCallModelAllow` entry in your global settings (or `--config`) now approves that exact model for per-call picks on its own, without also naming it in a chat role; a project's list still only narrows
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

@@ -3,16 +3,17 @@
  * `workpool()`.
  *
  * A model-facing selector may only pick a chat model the operator already
- * names: a configured chat role's value, the selected agent's own frontmatter
- * model (only when that agent is bundled or user-level), or the parent's live
- * model. Glob values route roles as usual but never grant. Grants come from
+ * names: a configured chat role's value, an entry of the operator's
+ * `task.perCallModelAllow`, the selected agent's own frontmatter model (only
+ * when that agent is bundled or user-level), or the parent's live model. Glob
+ * values route roles as usual but never grant. Grants come from
  * {@link Settings.grantAuthority}, which
  * leaves out project settings: a repository's files are writable by the agent,
  * so they and subagent-injected settings can only narrow the result (allowlist,
  * disabled agents). Catalog membership, credentials, built-in role defaults,
  * project agent frontmatter, other agents' frontmatter and saved transcripts
- * grant nothing. `task.perCallModelAllow`, when set, narrows the result to the
- * exact models it lists.
+ * grant nothing. A non-empty `task.perCallModelAllow` (the operator's or the
+ * live one) also narrows the result to the exact models it lists.
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import type { AgentSource } from "./task-details";
@@ -111,6 +112,8 @@ export function parentModelGrantPattern(model: Model<Api>): string | undefined {
 export interface PerCallModelAdvertisement {
 	roles: { role: string; patterns: string[] }[];
 	allowlist: string[];
+	/** True when {@link allowlist} holds the operator's entries, each of which approves its model on its own. */
+	allowlistApproves: boolean;
 	/**
 	 * True when the caller's live model cannot be written as one selector, or a non-empty allowlist does not list it,
 	 * so the own-model clause would name a model dispatch refuses.
@@ -248,6 +251,7 @@ function advertisedGrants(
 		allowlist: [...new Set((operatorAllow.length > 0 ? operatorAllow : liveAllow).map(entry => entry.trim()))].filter(
 			entry => allowlistsAdmitIdentity(allowlists, entry),
 		),
+		allowlistApproves: operatorAllow.length > 0,
 		allowlists,
 	};
 }
@@ -270,6 +274,7 @@ export function getPerCallModelAdvertisement(
 	return {
 		roles: grants.roles,
 		allowlist: grants.allowlist,
+		allowlistApproves: grants.allowlistApproves,
 		// Same literal comparison dispatch applies to the allowlist.
 		parentModelWithheld:
 			parentModel !== undefined &&
@@ -302,7 +307,10 @@ function computeGranted(
 	chat: Model<Api>[],
 	catalog: Model<Api>[],
 ): boolean {
-	if (!allowlistsAdmitIdentity(perCallAllowlists(grants.settings), target)) return false;
+	const allowlists = perCallAllowlists(grants.settings);
+	if (!allowlistsAdmitIdentity(allowlists, target)) return false;
+	// The operator listed this exact model: the entry is a grant in the same authority layer as a role.
+	if (allowlists[0].some(entry => entry.trim() === target)) return true;
 	return perCallModelGrantPatterns(grants).some(pattern => {
 		// Full-catalog literals win even when unavailable, so :low and [1m] never broaden a grant.
 		const exact = exactIdentity(pattern, catalog);
@@ -359,6 +367,6 @@ export function assertPerCallModelApproved(
 		? " It must also be listed in task.perCallModelAllow."
 		: "";
 	throw new PerCallModelError(
-		`Per-call model ${target} is not approved for agent "${grants.agentName}": use a model named by a chat role configured outside project settings, the selected agent's own frontmatter (bundled or user-level agents only), or the parent's model.${allowGuidance} Catalog or credentials alone do not approve a model.`,
+		`Per-call model ${target} is not approved for agent "${grants.agentName}": use a model named by a chat role or a task.perCallModelAllow entry configured outside project settings, the selected agent's own frontmatter (bundled or user-level agents only), or the parent's model.${allowGuidance} Catalog or credentials alone do not approve a model.`,
 	);
 }
