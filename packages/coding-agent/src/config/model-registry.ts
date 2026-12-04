@@ -3567,14 +3567,11 @@ export class ModelRegistry {
 			// context-v9 invalidates rows cached before the OpenRouter-style
 			// `reasoning: { supported_efforts, default_effort, mandatory }` object
 			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
-			// context-v10 invalidates rows cached before catalog-known ids on silent
-			// gateways deferred to the endpoint (#21656); warm v9 rows injected the
-			// reference's reasoning dial into gateways that reject the fields.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v9`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3582,16 +3579,15 @@ export class ModelRegistry {
 			// provider id) pinned gateway ids at `reasoning: false`. The opt-out
 			// gets its own namespace for the same reason it does above: under the
 			// `offline` strategy nothing else would refetch the other mode's rows.
-			// context-v8 invalidates rows cached before catalog-known ids on silent
-			// gateways deferred to the endpoint (#21656); warm v7 rows injected the
-			// reference's reasoning dial into gateways that reject the fields.
-			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v8`;
+			// context-v7 invalidates rows cached before the `reasoning` object
+			// ladder was read, as context-v9 does for openai-models-list above.
+			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v7`;
 		}
 		if (providerConfig.discovery.type === "lm-studio") {
-			// LM Studio rows go through the openai-models-list parser. context-v2
-			// invalidates rows cached before catalog-known ids on silent gateways
-			// deferred to the endpoint (#21656). The opt-out splits off as above.
-			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
+			// LM Studio rows go through the openai-models-list parser. context-v1
+			// leaves the bare provider id, where pre-fix builds cached rows without
+			// the `reasoning` object ladder; the opt-out splits off as above.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
 			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted

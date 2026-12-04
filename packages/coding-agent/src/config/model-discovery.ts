@@ -31,7 +31,6 @@ import {
 import {
 	type AdvertisedReasoning,
 	withAdvertisedEfforts,
-	withoutReasoning,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
 	type KindApiKind,
@@ -1424,11 +1423,7 @@ export async function discoverOpenAIModelsList(
 			},
 		} as ModelSpec<Api>;
 		const prepared = skipAmbiguousModel(providerConfig.provider, id, () =>
-			withAdvertisedEfforts(
-				deferSilentReferenceReasoning(spec, advertisedReasoning, providerConfig, api === "anthropic-messages"),
-				advertisedReasoning,
-				api === "anthropic-messages",
-			),
+			withAdvertisedEfforts(spec, advertisedReasoning, api === "anthropic-messages"),
 		);
 		if (prepared) specs.push(prepared);
 	}
@@ -1653,50 +1648,11 @@ export async function discoverProxyModels(
 					},
 		} as ModelSpec<Api>;
 		const model = skipAmbiguousModel(providerConfig.provider, id, () =>
-			buildProviderModel(
-				providerConfig,
-				// A catalog-known row on a gateway that says nothing about reasoning
-				// must not inherit the reference's reasoning dial: the gateway may
-				// forward the injected top-level fields as SDK kwargs and hard-fail
-				// the whole request (#21656). The bundled reference still identifies
-				// the model, but whether the route accepts vendor reasoning fields
-				// is a wire fact only the endpoint can state. Anthropic rows keep
-				// the dial (extended thinking is standard Anthropic wire), and the
-				// `advertisedReasoning: false` opt-out keeps the reference-driven
-				// behavior for gateways that route reasoning without advertising it.
-				withAdvertisedEfforts(
-					deferSilentReferenceReasoning(spec, advertised, providerConfig, isAnthropic),
-					advertised,
-					isAnthropic,
-				),
-			),
+			buildProviderModel(providerConfig, withAdvertisedEfforts(spec, advertised, isAnthropic)),
 		);
 		if (model) discovered.push(model);
 	}
 	return discovered;
-}
-
-/**
- * Drop the bundled reference's reasoning dial from a catalog-known row whose
- * gateway endpoint stayed silent about reasoning. The reference identifies the
- * model, but whether the route accepts vendor reasoning fields is a wire fact
- * only the endpoint can state: a plain relay forwards the injected top-level
- * fields as SDK kwargs and hard-fails the request (#21656). Rows that
- * advertise reasoning (or declare `reasoning: false`) are handled by
- * `withAdvertisedEfforts`; unlisted ids keep their generic unverified default;
- * `discovery.advertisedReasoning: false` opts back into reference-driven
- * behavior; anthropic rows keep the dial (extended thinking is standard
- * Anthropic wire, not a vendor extension).
- */
-function deferSilentReferenceReasoning(
-	spec: ModelSpec<Api>,
-	advertised: AdvertisedReasoning | undefined,
-	providerConfig: DiscoveryProviderConfig,
-	isAnthropic: boolean,
-): ModelSpec<Api> {
-	if (isAnthropic || advertised !== undefined || !advertisedReasoningEnabled(providerConfig)) return spec;
-	if (!spec.reasoning && !spec.thinking) return spec;
-	return withoutReasoning(spec, false);
 }
 
 function normalizeLlamaCppBaseUrl(baseUrl?: string): string {
