@@ -4510,6 +4510,19 @@ export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions):
 	return driveFollowUpTurn(options, await ensureLocalLive(options.id), startTime);
 }
 
+/**
+ * Attaches the monitor that drives `session`'s run, and leaves the continuations the session schedules meanwhile
+ * (retries, `omp --restore`'s resumed turn) to that monitor instead of its IRC wake observer. Returns the detach.
+ */
+function attachDrivingMonitor(monitor: SubagentRunMonitor, session: AgentSession): () => void {
+	const detach = monitor.attach(session);
+	const disown = session.ownContinuations();
+	return () => {
+		disown();
+		detach();
+	};
+}
+
 /** The follow-up turn itself, on `live`, the subagent's revived local session. */
 async function driveFollowUpTurn(
 	options: FollowUpTurnOptions,
@@ -4603,7 +4616,7 @@ async function driveFollowUpTurn(
 	// neither marks this batch yielded nor leaks into its result, restore the
 	// ordinary contract so the wake cannot consume pooled items, wait it out,
 	// then reinstall and reattach for the retry.
-	let attemptUnsubscribe = monitor.attach(session);
+	let attemptUnsubscribe = attachDrivingMonitor(monitor, session);
 	const structured = usesYield(options.outputSchema);
 	// As in a first run: this turn's monitor would take a wake turn's answer
 	// (or its `yield`) as this turn's result, so non-parent wakes wait for it.
@@ -4628,7 +4641,7 @@ async function driveFollowUpTurn(
 					});
 					resetYieldTurnState(session.getToolByName("yield"));
 					await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
-					attemptUnsubscribe = monitor.attach(session);
+					attemptUnsubscribe = attachDrivingMonitor(monitor, session);
 					// The wake that won the race has settled this same id by now; republish this
 					// turn's start so observers do not treat its progress as a straggler.
 					// A fresh object: observers dedupe frames by identity across both buses.
@@ -5970,7 +5983,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				await awaitAbortable(Promise.all(pendingExtensionMessages.splice(0)));
 			}
 
-			unsubscribe = monitor.attach(session);
+			unsubscribe = attachDrivingMonitor(monitor, session);
 
 			checkAbort();
 			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
