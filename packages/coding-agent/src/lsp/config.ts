@@ -1332,8 +1332,11 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
 	for (const [name, , project] of externalProjects(config, filePath)) {
-		const server = project?.servers[name];
+		if (!project) continue;
+		const server = project.servers[name];
 		if (server) matches.set(name, server);
+		// The external project's own TypeScript choice replaces the workspace's cached one.
+		else if (name === "typescript-language-server" || name === "typescript-native") matches.delete(name);
 	}
 
 	// A nested TypeScript choice stays in the project that made it: another project's

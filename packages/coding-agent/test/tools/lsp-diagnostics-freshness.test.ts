@@ -162,6 +162,29 @@ function deferred() {
 	return { late: late.promise, start: () => handle };
 }
 
+/** Expire the writethrough's 5s budget while the initializer capture is pending; returns a real timeout helper. */
+function expireBudgetDuringCapture() {
+	const budgetTimeout = new AbortController();
+	const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+	vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
+		ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
+	const stalled = Promise.withResolvers<never>();
+	vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(() => {
+		budgetTimeout.abort();
+		return stalled.promise;
+	});
+	return realTimeout;
+}
+
+/** Await a deferred delivery, failing instead of hanging when it never arrives. */
+function awaitDeferred(late: Promise<FileDiagnosticsResult>, realTimeout: typeof AbortSignal.timeout) {
+	const watchdog = Promise.withResolvers<never>();
+	realTimeout(1_000).addEventListener("abort", () => watchdog.reject(new Error("no deferred diagnostics")), {
+		once: true,
+	});
+	return Promise.race([late, watchdog.promise]);
+}
+
 const hasMessage = (messages: string[] | undefined, part: string) => messages?.some(m => m.includes(part)) ?? false;
 
 describe("LSP diagnostics freshness", () => {
@@ -619,28 +642,29 @@ describe("LSP diagnostics freshness", () => {
 			},
 			true,
 		);
-		const budgetTimeout = new AbortController();
-		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
-		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
-			ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
-		vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(() => {
-			budgetTimeout.abort();
-			return new Promise(() => {});
-		});
-
+		const realTimeout = expireBudgetDuringCapture();
 		const { late, start } = deferred();
 		const inline = await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
 		expect(inline.diagnostics?.unreported).toEqual(["test-lsp"]);
-		const lateResult = await Promise.race([
-			late,
-			new Promise<never>((_, reject) =>
-				realTimeout(1_000).addEventListener("abort", () => reject(new Error("no deferred diagnostics")), {
-					once: true,
-				}),
-			),
-		]);
+		const lateResult = await awaitDeferred(late, realTimeout);
 		expect(hasMessage(lateResult.messages, "late initializer error")).toBe(true);
 		expect(await Bun.file(filePath).text()).toBe(TYPE_ERROR);
+	});
+
+	it("keeps the cold-publish version for deferred early-exit diagnostics", async () => {
+		const filePath = file("early-exit-cold.ts");
+		const clock = installVirtualTime();
+		mockLspServer(cwd, (client, uri) => {
+			clock.in(10, () => publishDiagnostics(client, uri, [], null));
+			clock.in(700, () => publishDiagnostics(client, uri, [createDiagnostic("completed early-exit error")], null));
+		});
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		const inline = await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		expect(inline.diagnostics?.unreported).toEqual(["test-lsp"]);
+		const lateResult = await awaitDeferred(late, realTimeout);
+		expect(lateResult.errored).toBe(true);
+		expect(hasMessage(lateResult.messages, "completed early-exit error")).toBe(true);
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */

@@ -332,17 +332,17 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	waitMs: number;
 	signal: AbortSignal;
 	callback: (diagnostics: FileDiagnosticsResult) => void;
-	/** Work the early-exit path skipped before diagnostics can be read (sync + didSave). */
-	prepare?: (signal: AbortSignal) => Promise<void>;
+	/** Work the early-exit path skipped before diagnostics can be read; returns the post-sync versions. */
+	prepare?: (signal: AbortSignal) => Promise<ServerVersionMap | undefined>;
 }): Promise<void> {
 	try {
 		const deferredTimeout = AbortSignal.timeout(Math.max(25_000, args.waitMs + DIAGNOSTICS_PIPELINE_GRACE_MS));
 		const combined = AbortSignal.any([args.signal, deferredTimeout]);
-		await args.prepare?.(combined);
+		const expectedDocumentVersions = args.prepare ? await args.prepare(combined) : args.expectedDocumentVersions;
 		const diagnostics = await getDiagnosticsForFile(args.documentPath, args.cwd, args.servers, {
 			signal: combined,
 			minVersions: args.minVersions,
-			expectedDocumentVersions: args.expectedDocumentVersions,
+			expectedDocumentVersions,
 			timeoutMs: args.waitMs,
 		});
 		if (args.signal.aborted || diagnostics === undefined || isUnverifiedOnly(diagnostics)) return;
@@ -536,10 +536,13 @@ async function runLspWritethrough(
 				waitMs: options.deferredWaitMs,
 				signal: deferred.signal,
 				callback: deferred.onDeferredDiagnostics,
-				// This exit never reached the normal sync/save, so the delayed read needs both.
+				// This exit never reached the normal sync/save, so the delayed read needs both,
+				// plus the post-sync versions the cold-publish check keys on.
 				prepare: async signal => {
 					await syncFileContent(documentPath, finalContent, cwd, servers, signal, enableDiagnostics);
+					const versions = await captureOpenFileVersions(documentPath, cwd, servers, signal);
 					await notifyFileSaved(documentPath, cwd, servers, signal, enableDiagnostics);
+					return versions;
 				},
 			});
 		}

@@ -1156,6 +1156,31 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(servers.get("typescript-native")?.resolvedCommand).toBe(path.join(cwd, "node_modules", ".bin", "tsc"));
 	});
 
+	test("applies an external project's TypeScript choice over cached workspace servers", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		for (const project of [a, b]) await localBin(project, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(a, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		const external = dir.join("external");
+		const bin = dir.join("path-bin");
+		await Bun.write(path.join(external, "package.json"), "{}");
+		await writeExecutable(path.join(bin, "tsc"), "#!/bin/sh\nprintf 'Version 7.0.0\\n'\n");
+		const originalPath = process.env.PATH;
+		process.env.PATH = `${bin}${path.delimiter}${originalPath ?? ""}`;
+		try {
+			const config = await loadConfigAsync(cwd);
+			const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+			expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+			expect(forFile(path.join(b, "main.ts"))).toEqual(["typescript-language-server"]);
+			expect(forFile(path.join(external, "main.ts"))).toEqual(["typescript-native"]);
+		} finally {
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+		}
+	});
+
 	test("selects the native server in each nested TypeScript 7 project", async () => {
 		const a = path.join(cwd, "a");
 		const b = path.join(cwd, "b");
