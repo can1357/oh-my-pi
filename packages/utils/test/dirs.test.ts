@@ -198,6 +198,18 @@ describe("resolveEquivalentPath", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("preserves a backslash in a dangling symlink target filename", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-backslash-"));
+		try {
+			const filename = "part\\name.txt";
+			const link = path.join(temp, "link");
+			fs.symlinkSync(filename, link);
+			expect(resolveEquivalentPath(link, { throughMissing: true })).toBe(path.join(fs.realpathSync(temp), filename));
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
 	it("follows a symlink whose target climbs back through another symlink", () => {
 		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-dotdot-"));
 		try {

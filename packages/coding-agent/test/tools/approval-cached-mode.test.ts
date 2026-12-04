@@ -26,7 +26,7 @@ import {
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
-import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isRecord, setAgentDir, TempDir, UNRESOLVABLE_EQUIVALENT_PATH } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
 /** Tool that keys `args.path` like read/write/edit do. */
@@ -375,6 +375,34 @@ describe("always-ask-cached wrapper cycle", () => {
 		await expect(run(session, select, tool, { path: "a.txt" })).rejects.toThrow("denied by user");
 		await run(session, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(3);
+	});
+
+	it("only offers per-call approval when any target is unresolvable, even with a session grant", async () => {
+		const cwd = path.join(agentDir, "work");
+		const session = SessionManager.inMemory(cwd);
+		const select = picking("Deny");
+		const runner = runnerWith(session, select);
+		const tool: AgentTool = {
+			...pathTool("write", "write", cwd),
+			approvalCacheTargets: () => [path.join(cwd, "ordinary.txt"), UNRESOLVABLE_EQUIVALENT_PATH],
+		};
+		const execute = vi.spyOn(tool, "execute");
+		const hasSessionApproval = vi.spyOn(runner, "hasSessionApproval");
+		const wrapper = new ExtensionToolWrapper(tool, runner);
+		const runCall = (id: string) => wrapper.execute(id, {}, undefined, undefined, context(session));
+		try {
+			await expect(runCall("u1")).rejects.toThrow("denied by user");
+			expect(select.mock.calls[0]![1]).toEqual(["Approve", "Deny"]);
+
+			hasSessionApproval.mockReturnValue(true);
+			await expect(runCall("u2")).rejects.toThrow("denied by user");
+			expect(select.mock.calls[1]![1]).toEqual(["Approve", "Deny"]);
+			expect(hasSessionApproval).not.toHaveBeenCalled();
+			expect(execute).not.toHaveBeenCalled();
+		} finally {
+			hasSessionApproval.mockRestore();
+			execute.mockRestore();
+		}
 	});
 
 	it("offers an exec call without targets the session answer, not grants", async () => {

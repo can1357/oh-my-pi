@@ -258,15 +258,12 @@ export function unresolvableCauseOf(value: unknown): EquivalentPathFailure | und
 	return EQUIVALENT_PATH_FAILURES.find(candidate => bare === `${UNRESOLVABLE_MARKER}:${candidate}`);
 }
 
-/** `path.sep` plus the other separator Windows accepts, so a link text using either is walked once. */
-const PATH_SEPARATORS = new Set<string>([path.sep, path.win32.sep, path.posix.sep]);
-
 /** Components after `root`, dropping blanks and `.`. The root itself is never a component. */
 function componentsAfterRoot(linkText: string, root: string): string[] {
 	const parts: string[] = [];
 	let part = "";
 	for (const char of linkText.slice(root.length)) {
-		if (PATH_SEPARATORS.has(char)) {
+		if (char === path.sep || (process.platform === "win32" && char === "/")) {
 			if (part !== "" && part !== ".") parts.push(part);
 			part = "";
 			continue;
