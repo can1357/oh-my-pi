@@ -832,11 +832,9 @@ function buildLspConfig(
 	}
 
 	const native = mergedServers["typescript-native"];
-	// A provider-owned native server with only a fingerprint still asks OMP to drop
-	// the unconfigured legacy wrapper; an explicit command keeps full user control.
-	const selectDefaultTypescript =
-		native?.command === DEFAULTS["typescript-native"].command &&
-		(!native.fingerprint || providerOwned.has("typescript-native"));
+	// Only an explicit different `tsc` command opts out of the built-in choice; a
+	// fingerprint (provider or file) still runs the default binary and needs selection.
+	const selectDefaultTypescript = native?.command === DEFAULTS["typescript-native"].command;
 
 	// Filter to servers whose project markers exist and whose binary resolves (local or $PATH)
 	const servers: Record<string, ServerConfig> = {};

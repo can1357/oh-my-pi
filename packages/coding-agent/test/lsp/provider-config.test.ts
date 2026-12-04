@@ -945,6 +945,25 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(config.servers["typescript-language-server"]).toBeUndefined();
 	});
 
+	test.each(["file fingerprint", "file command over provider fingerprint"] as const)(
+		"keeps TypeScript selection for a %s",
+		async kind => {
+			await localBin(cwd, ["tsc", "typescript-language-server"]);
+			await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+			if (kind === "file command over provider fingerprint") {
+				await provide({ servers: { "typescript-native": { fingerprint: "provider-ts" } } });
+			}
+			const fileServer = kind === "file fingerprint" ? { fingerprint: "file-ts" } : { command: "tsc" };
+			await Bun.write(path.join(cwd, "lsp.json"), JSON.stringify({ servers: { "typescript-native": fileServer } }));
+
+			const config = await loadConfigAsync(cwd);
+			expect(Object.keys(config.servers)).toEqual(["typescript-native"]);
+			expect(getServersForFile(config, path.join(cwd, "main.ts")).map(([name]) => name)).toEqual([
+				"typescript-native",
+			]);
+		},
+	);
+
 	test("keeps the legacy wrapper for extensions a narrowed provider-native server drops", async () => {
 		await localBin(cwd, ["tsc", "typescript-language-server"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
