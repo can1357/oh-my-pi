@@ -2743,10 +2743,32 @@ const streamAnthropicOnce = (
 						continue;
 					}
 					// An in-message rate limit or overload after a block that showed nothing
-					// is a pre-content refusal too (see `canRetry`).
+					// is a pre-content refusal too (see `canRetry`). The hook reads only the
+					// slow-lane signal, so such a refusal reaches it only when the server did
+					// not veto its retry (`x-should-retry: false`).
+					const postBlockRefusal = !beforeContent && streamFailure instanceof AnthropicStreamRefusalError;
+					// Runs before a resend replaces that refusal. After a caller abort during the
+					// wait or the hook nothing is resent: the turn ends as a caller abort ends here,
+					// keeping the refused attempt's usage. Otherwise report the attempt, whose
+					// `message_start` usage may be billed, as a copy the reset cannot clear.
+					// Accounting never fails the request it accounts for.
+					const discardRefusedAttempt = (): void => {
+						if (!postBlockRefusal) return;
+						if (activeAbortTracker.wasCallerAbort()) throw streamFailure;
+						if (output.usage.totalTokens <= 0 && output.usage.aiu === undefined) return;
+						const attempt: AssistantMessage = {
+							...output,
+							content: [...output.content],
+							stopReason: "error",
+							errorMessage: streamFailureMessage,
+						};
+						try {
+							options?.onDiscardedAttempt?.(attempt, "provider-error");
+						} catch {}
+					};
 					if (
 						slowMode &&
-						(beforeContent || streamFailure instanceof AnthropicStreamRefusalError) &&
+						(beforeContent || (postBlockRefusal && AIError.isProviderRetryableError(streamFailure))) &&
 						!streamedReplayUnsafeContent &&
 						!activeAbortTracker.wasCallerAbort()
 					) {
@@ -2775,6 +2797,7 @@ const streamAnthropicOnce = (
 							if (slowRetry.delayMs > 0) {
 								await waitForRetry(options?.providerRetryWait, slowRetry.delayMs, options?.signal);
 							}
+							discardRefusedAttempt();
 							resetStreamOutputState();
 							continue;
 						}
@@ -2804,7 +2827,7 @@ const streamAnthropicOnce = (
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
 						(!isLocalIdleTimeout &&
-							(beforeContent || streamFailure instanceof AnthropicStreamRefusalError) &&
+							(beforeContent || postBlockRefusal) &&
 							!streamedReplayUnsafeContent &&
 							AIError.isProviderRetryableError(streamFailure));
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
@@ -2821,6 +2844,7 @@ const streamAnthropicOnce = (
 					}
 					const delayMs = headerDelayMs !== undefined ? Math.max(headerDelayMs, backoffDelayMs) : backoffDelayMs;
 					await waitForRetry(options?.providerRetryWait, delayMs, options?.signal);
+					discardRefusedAttempt();
 					resetStreamOutputState("transient");
 				}
 			}

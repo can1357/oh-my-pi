@@ -798,6 +798,61 @@ describe("anthropic stream envelope handling", () => {
 		expect(contentOf(result)).toEqual([{ type: "text", text: "recovered" }]);
 	});
 
+	// A rate limit after a block that showed nothing, once `message_start` reported 30 input tokens.
+	const refusedStart = {
+		type: "message_start",
+		message: { id: "msg_refused", usage: { input_tokens: 30, output_tokens: 0 } },
+	};
+	const refusedAttempt = [
+		sseFrame(refusedStart),
+		sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } }),
+		sseFrame({ type: "error", error: rateLimited }),
+	];
+
+	it("reports the attempt that a resent rate limit after a content block showing nothing discards", async () => {
+		// `message_start` reported the refused attempt's input tokens, which the
+		// provider may bill. The resend replaces that attempt: unreported, its
+		// tokens and cost never reach the caller's usage journal.
+		const bodies = stubCreate(attempt => rawSse(attempt === 1 ? refusedAttempt : textFrames("recovered")));
+		const discarded: Array<{ reason: string; message: AssistantMessage }> = [];
+
+		const { result } = await run({
+			providerRetryWait: async () => {},
+			onDiscardedAttempt: (message, reason) => void discarded.push({ reason, message }),
+		});
+
+		expect(bodies).toHaveLength(2);
+		expect(result.stopReason).toBe("stop");
+		expect(discarded).toHaveLength(1);
+		expect(discarded[0]?.reason).toBe("provider-error");
+		expect(discarded[0]?.message).toMatchObject({
+			stopReason: "error",
+			errorMessage: `Anthropic stream error (rate_limit_error): ${rateLimitMessage}`,
+			usage: { input: 30, output: 0, totalTokens: 30 },
+		});
+		expect(result.usage).toMatchObject({ input: 12, output: 4, totalTokens: 16 });
+	});
+
+	it("ends a turn aborted while waiting to resend a refused attempt, keeping the attempt's usage", async () => {
+		// A retry wait can return after the caller aborted, and then nothing replaces
+		// the refused attempt. Treated as a resend, the attempt is reported as
+		// discarded and cleared from the aborted turn, so the turn loses its tokens.
+		const controller = new AbortController();
+		const bodies = stubCreate(attempt => rawSse(attempt === 1 ? refusedAttempt : textFrames("recovered")));
+		const discarded: AssistantMessage[] = [];
+
+		const { result } = await run({
+			signal: controller.signal,
+			providerRetryWait: async () => controller.abort(),
+			onDiscardedAttempt: message => void discarded.push(message),
+		});
+
+		expect(bodies).toHaveLength(1);
+		expect(discarded).toEqual([]);
+		expect(result.stopReason).toBe("aborted");
+		expect(result.usage).toMatchObject({ input: 30, totalTokens: 30 });
+	});
+
 	it("does not resend a request whose gateway web search already ran", async () => {
 		// The Umans gateway runs `web_search` itself and streams the call and its
 		// result as blocks the turn leaves out. They show the caller nothing, but the

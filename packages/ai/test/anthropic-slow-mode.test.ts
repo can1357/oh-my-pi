@@ -38,15 +38,16 @@ function rateLimited(headers: Record<string, string>): Response {
 	);
 }
 
-/** A 200 stream that sends the `preamble` events, then an in-band `error` refusal of `type`. */
+/** A 200 stream: the `preamble` events, then an in-band `error` refusal of `type`; `extra` adds unprefixed headers. */
 function streamedErrorResponse(
 	type: string,
 	headers: Record<string, string>,
 	preamble: AnthropicEvent[] = [],
+	extra: Record<string, string> = {},
 ): Response {
 	const frame = { type: "error", error: { type, message: `${type} test` } };
 	const body = [...preamble, frame].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { headers: { "content-type": "text/event-stream", ...unified(headers) } });
+	return new Response(body, { headers: { "content-type": "text/event-stream", ...unified(headers), ...extra } });
 }
 
 /**
@@ -250,6 +251,55 @@ describe("Anthropic provider slow mode", () => {
 			httpStatus: 429,
 			signal: { status: "slot_busy", retryAfterMs: 20_000 },
 		});
+	});
+
+	it("surfaces a vetoed rate limit after a block that showed nothing without asking the hook", async () => {
+		// The hook reads only the slow-lane signal, not `x-should-retry`: handed a
+		// `slot_busy` refusal the server marked final, it returns a capacity wait and
+		// the request is sent again despite the veto.
+		const ignoredBlock = { type: "content_block_start", index: 0, content_block: { type: "future_block" } };
+		const slotBusy = { "slow-status": "slot_busy", "slow-retry-after": "20" };
+		const run = await runSlowMode(
+			[
+				() =>
+					streamedErrorResponse("rate_limit_error", slotBusy, [messageStart(), ignoredBlock], {
+						"x-should-retry": "false",
+					}),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+			{ providerRetryWait: async () => {} },
+		);
+		expect(run.usageLimitHeaders).toHaveLength(1);
+		expect(run.failures).toEqual([]);
+		expect(run.result.stopReason).toBe("error");
+	});
+
+	it("ends a turn aborted while the hook decides on a refused attempt, keeping the attempt's usage", async () => {
+		// The hook can answer with an undelayed retry after the caller aborted, and
+		// no wait follows to notice the abort. Treated as a resend, the refused
+		// attempt is reported as discarded and cleared from the aborted turn.
+		const ignoredBlock = { type: "content_block_start", index: 0, content_block: { type: "future_block" } };
+		const slotBusy = { "slow-status": "slot_busy", "slow-retry-after": "20" };
+		const controller = new AbortController();
+		const reported: string[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedErrorResponse("rate_limit_error", slotBusy, [messageStart(), ignoredBlock]),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			() => {
+				controller.abort();
+				return { delayMs: 0, capacityWait: false };
+			},
+			{ signal: controller.signal, onDiscardedAttempt: (_message, reason) => void reported.push(reason) },
+		);
+		expect(run.usageLimitHeaders).toHaveLength(1);
+		expect(reported).toEqual([]);
+		expect(run.result.stopReason).toBe("aborted");
+		expect(run.result.usage).toMatchObject({ input: 12, totalTokens: 12 });
 	});
 
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {
