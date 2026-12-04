@@ -24,7 +24,7 @@ import {
 	readRelayInstalls,
 	syncRelayInstalls,
 } from "../../src/tools/browser/relay/installs";
-import { writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
+import { refreshRelayNativeHost, writeRelayNativeHost } from "../../src/tools/browser/relay/native-host-manifest";
 import { type RelayServer, startRelayServer } from "../../src/tools/browser/relay/server";
 
 const OLD = "1.2.3";
@@ -271,8 +271,11 @@ describe("Chrome native host install", () => {
 			await Bun.write(source, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
 			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
 			await writeRelayNativeHost([], options);
-			// A reinstall repairs a launcher whose text is current but that Chrome can no longer run.
-			await fs.chmod(path.join(dir, "native-host"), 0o600);
+			// A startup refresh leaves the launcher's mode; an explicit install repairs one Chrome can no longer run.
+			const file = path.join(dir, "native-host");
+			await fs.chmod(file, 0o600);
+			await refreshRelayNativeHost([], options);
+			expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
 			await writeRelayNativeHost([], options);
 			const launcher = Bun.spawn([path.join(dir, "native-host"), "chrome-extension://unused/"], { stdout: "pipe" });
 			expect(await new Response(launcher.stdout).json()).toEqual(["browser-relay", "native-host"]);
