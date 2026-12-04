@@ -691,6 +691,34 @@ export function dropsForeignThinking(
 	return modelRouter || resolveCatalogPolicy(model).classifierCotExtraction === true;
 }
 
+/**
+ * The model that wrote a turn with no `fallback` block. A router may serve
+ * another model under the requested id; the turn then names the server in
+ * `upstreamModel` (Anthropic and OpenRouter read it from the signed thinking),
+ * and that model wrote the thinking. A served id of the requested model (a
+ * dated id, a namespaced one) is the same model. A router reading its own
+ * turns keeps judging them as its own: it filters them by the model it picks
+ * after this transform (Devin's `keepAssignedModelThinking`).
+ */
+function noBoundaryAuthor(
+	turn: Pick<AssistantMessage, "provider" | "api" | "model" | "upstreamModel">,
+	reader: ForeignThinkingReader,
+): Pick<AssistantMessage, "provider" | "api" | "model"> {
+	const served = turn.upstreamModel;
+	if (served === undefined || served === turn.model) return turn;
+	if (reader.compat !== undefined && "modelRouter" in reader.compat && reader.compat.modelRouter === true) return turn;
+	const requested = classifyModel(turn.provider, turn.model, { lenient: true });
+	const serving = classifyModel(turn.provider, served, { lenient: true });
+	if (
+		requested.class === serving.class &&
+		requested.family === serving.family &&
+		requested.revision === serving.revision
+	) {
+		return turn;
+	}
+	return { provider: turn.provider, api: turn.api, model: served };
+}
+
 /** Shared by every turn whose thinking all drops, so such a turn allocates no filter. */
 const dropsEveryBlock = (): boolean => true;
 
@@ -704,15 +732,16 @@ const dropsEveryBlock = (): boolean => true;
  * request opted in, the requested model when it did not (a gateway can opt in
  * for it). Each `fallback` block hands the rest of the turn from `from.model`
  * to `to.model`, so each segment is judged by {@link dropsForeignThinking} for
- * the model that wrote it.
+ * the model that wrote it. A turn with no `fallback` block is judged for the
+ * model that served it ({@link noBoundaryAuthor}).
  */
 export function thinkingDropsByAuthor(
-	turn: Pick<AssistantMessage, "provider" | "api" | "model" | "content">,
+	turn: Pick<AssistantMessage, "provider" | "api" | "model" | "upstreamModel" | "content">,
 	reader: ForeignThinkingReader,
 ): ((index: number) => boolean) | undefined {
 	const content = turn.content;
 	const first = content.find((block): block is AnthropicFallbackContent => block.type === "fallback");
-	if (!first) return dropsForeignThinking(turn, reader) ? dropsEveryBlock : undefined;
+	if (!first) return dropsForeignThinking(noBoundaryAuthor(turn, reader), reader) ? dropsEveryBlock : undefined;
 	let author = first.from.model;
 	let dropsAuthor: boolean | undefined;
 	const drops: boolean[] = [];

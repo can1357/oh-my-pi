@@ -192,6 +192,40 @@ describe("Claude history on the Anthropic wire", () => {
 		expect(body).toContain("sig_own");
 	});
 
+	it("judges a turn by the Claude model that served it, as its signed thinking names it", async () => {
+		// A router served the requested Opus 4.8 turn: the turn keeps the requested id, `upstreamModel` the server.
+		const servedBy = async (upstreamModel: string) =>
+			send([
+				{ role: "user", content: "Fix the parser.", timestamp: 0 },
+				{
+					...assistant(
+						[
+							{ type: "thinking", thinking: FOREIGN_THINKING, thinkingSignature: "sig_served" },
+							{ type: "toolCall", id: "toolu_served", name: "read", arguments: { path: "config.ts" } },
+						],
+						"anthropic-messages",
+						"anthropic",
+						"claude-opus-4-8",
+					),
+					upstreamModel,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "toolu_served",
+					toolName: "read",
+					content: [{ type: "text", text: "export const config = {};" }],
+					isError: false,
+					timestamp: 2,
+				},
+			]);
+
+		const bySonnet = await servedBy("claude-sonnet-4-6");
+		expect(bySonnet).not.toContain(FOREIGN_THINKING);
+		expect(bySonnet).toContain('"type":"tool_use"');
+		// A dated id of the requested model names the same model: its thinking stays.
+		expect(await servedBy("claude-opus-4-8-20260101")).toContain(FOREIGN_THINKING);
+	});
+
 	it("sends a mid-tool-loop switch from another Claude model as it sends any other model's loop", async () => {
 		const loopCall = { type: "toolCall", id: "toolu_loop", name: "read", arguments: { path: "config.ts" } } as const;
 		const sonnet = assistant(
