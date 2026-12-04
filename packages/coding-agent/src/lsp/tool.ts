@@ -14,7 +14,7 @@ import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
 import { truncateForPrompt } from "../tools/approval";
-import { formatPathRelativeToCwd, resolveToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, resolveSyscallTarget, resolveToCwd } from "../tools/path-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
@@ -143,36 +143,28 @@ interface FileRenamePair {
 async function enumerateRenamePairs(
 	source: string,
 	dest: string,
-	cwd: string,
-): Promise<{ pairs: FileRenamePair[]; directory: boolean; exceeded: boolean }> {
-	const pairFor = async (oldPath: string, newPath: string): Promise<FileRenamePair> => {
-		const [oldDocument, newDocument] = await Promise.all([
-			workspaceDocumentPath(cwd, oldPath),
-			workspaceDocumentPath(cwd, newPath),
-		]);
-		return { oldUri: fileToUri(oldDocument), newUri: fileToUri(newDocument) };
-	};
-	const stat = await fs.promises.stat(source);
-	if (!stat.isDirectory()) {
-		return {
-			pairs: [await pairFor(source, dest)],
-			directory: false,
-			exceeded: false,
-		};
+	directory: boolean,
+): Promise<{ pairs: FileRenamePair[]; exceeded: boolean }> {
+	const pairFor = (oldPath: string, newPath: string): FileRenamePair => ({
+		oldUri: fileToUri(oldPath),
+		newUri: fileToUri(newPath),
+	});
+	if (!directory) {
+		return { pairs: [pairFor(source, dest)], exceeded: false };
 	}
 	const entries = await fs.promises.readdir(source, { recursive: true, withFileTypes: true });
 	const pairs: FileRenamePair[] = [];
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
 		if (pairs.length >= MAX_RENAME_PAIRS) {
-			return { pairs, directory: true, exceeded: true };
+			return { pairs, exceeded: true };
 		}
 		const parent = entry.parentPath ?? source;
 		const absOld = path.join(parent, entry.name);
 		const rel = path.relative(source, absOld);
-		pairs.push(await pairFor(absOld, path.join(dest, rel)));
+		pairs.push(pairFor(absOld, path.join(dest, rel)));
 	}
-	return { pairs, directory: true, exceeded: false };
+	return { pairs, exceeded: false };
 }
 
 function formatRenameStatPath(filePath: string, cwd: string): string {
@@ -777,7 +769,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 			let sourceStat: fs.Stats;
 			try {
-				sourceStat = await fs.promises.stat(source);
+				sourceStat = await fs.promises.lstat(source);
 			} catch (err) {
 				// Only ENOENT means "missing". Reporting EACCES/ELOOP/EIO as a
 				// missing path sends the caller hunting the wrong problem — and
@@ -824,7 +816,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				}
 			}
 
-			const enumerated = await enumerateRenamePairs(source, dest, this.session.cwd);
+			// Rename follows ancestors, but moves the final directory entry, even a dangling symlink.
+			const [renameSource, renameDest] = await Promise.all([
+				resolveSyscallTarget(source, false),
+				resolveSyscallTarget(dest, false),
+			]);
+			if (renameSource === null || renameDest === null) {
+				throw new ToolError("Cannot resolve the parent directory of the rename source or destination");
+			}
+			const enumerated = await enumerateRenamePairs(renameSource, renameDest, sourceStat.isDirectory());
 			if (enumerated.exceeded) {
 				return {
 					content: [
@@ -893,7 +893,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						}
 					}
 					try {
-						await ensureWorkspaceFolders(client, [...byDir.values()], signal);
+						await ensureWorkspaceFolders(client, [...byDir.values()], signal, { canonical: true });
 					} catch (err) {
 						if (err instanceof ToolAbortError || signal?.aborted) throw err;
 						folderError = err;
@@ -1104,7 +1104,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// Apply the reference edits and move as one unit: a failed move rolls
 			// the reference edits back so the source, destination, and every
 			// reference file are left unchanged.
-			await applyEditsThenRename(referenceEdits, source, dest);
+			await applyEditsThenRename(referenceEdits, renameSource, renameDest);
 			summary.push(`  Renamed ${sourceLabel} → ${destLabel}`);
 
 			for (const [serverName, serverConfig] of servers) {
