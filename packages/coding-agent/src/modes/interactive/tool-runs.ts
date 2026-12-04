@@ -11,7 +11,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspSpan } from "@oh-my-pi/pi-wire";
 import type { CompactRow } from "../../ui/transcript/tool-block";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
-import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { toolCallSummary } from "../view-model/overlays/agent-activity";
 
 /** One call as its run sees it; a stable handle for the life of its block. */
@@ -83,6 +83,25 @@ export function toolRuns(items: readonly RunItem[]): ReadonlyMap<RunMember | Usa
 	return runs;
 }
 
+/**
+ * The heads of the runs of `runs` that fold into their summary row (two or more calls, none opened),
+ * decided once per run. A run is told apart by its head, the one call that stays the same when
+ * {@link sameRuns} keeps a value equal to the last whose arrays differ.
+ */
+export function foldedHeads(
+	runs: ReadonlyMap<RunMember | UsageMark, ToolRun>,
+	opened: (member: RunMember) => boolean,
+): ReadonlySet<RunMember> {
+	const heads = new Set<RunMember>();
+	const seen = new Set<ToolRun>();
+	for (const run of runs.values()) {
+		if (seen.has(run)) continue;
+		seen.add(run);
+		if (run.length > 1 && !run.some(opened)) heads.add(run[0]!);
+	}
+	return heads;
+}
+
 const isLive = (status: TspCardStatus): boolean => status === "pending" || status === "running";
 
 function runStatus(statuses: readonly TspCardStatus[]): TspCardStatus {
@@ -106,11 +125,6 @@ function headingOf(calls: readonly RunMember[], oneTool: boolean): string {
 	const words = COUNTED.get(calls[0]!.tool);
 	return words ? `${words[0]} ${counted(calls.length, words[1])}` : counted(calls.length, `${title(calls[0]!)} call`);
 }
-
-/** Columns of a call's target in the row. */
-const TARGET_WIDTH = 24;
-/** Targets a one-tool run names. */
-const NAMED_TARGETS = 2;
 
 const TARGET_ARG: ReadonlyMap<string, string> = new Map([
 	["bash", "command"],
@@ -139,7 +153,9 @@ function tally(members: readonly RunMember[]): string {
 }
 
 function newestTargets(members: readonly RunMember[]): string {
-	const named = members.slice(-NAMED_TARGETS).map(member => truncate(target(member), TARGET_WIDTH));
+	const named = members
+		.slice(-PREVIEW_LIMITS.RUN_TARGETS)
+		.map(member => truncate(target(member), TRUNCATE_LENGTHS.RUN_TARGET));
 	const older = members.length - named.length;
 	return [...(older > 0 ? [`+${older}`] : []), ...named].join(" · ");
 }

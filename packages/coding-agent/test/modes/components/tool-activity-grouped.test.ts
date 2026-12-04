@@ -3,13 +3,16 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { foldedHeads, type RunMember, toolRuns } from "@oh-my-pi/pi-coding-agent/modes/interactive/tool-runs";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SpotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
-import { type NativeNode, nativeShell } from "../../helpers/native-shell";
+import { type NativeNode, type NativeSurface, nativeShell } from "../../helpers/native-shell";
 import { useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { assistantMessage } from "../../helpers/ucodingagen12";
 
@@ -500,8 +503,82 @@ describe("grouped tool activity", () => {
 	});
 });
 
+describe("a shaped result's Spotlight notice in a grouped run", () => {
+	const SHAPED: SpotlightDetails = {
+		tool: "bash",
+		steps: ["window"],
+		inChars: 48_800,
+		outChars: 2_400,
+		inTokens: 52_000,
+		outTokens: 12_000,
+		savedTokens: 40_000,
+		original: { url: "local://7.log", lines: 5, start: 1, heat: "1-29", kept: [[1, 1]] },
+	};
+	const noticeOf = (node: UiNode): UiNode | undefined => {
+		if (node.props().role === "omp.tool.spotlight") return node;
+		for (const child of node.children()) {
+			const found = noticeOf(child);
+			if (found) return found;
+		}
+		return undefined;
+	};
+
+	it("folds into the run's summary row, and shows again when every call opens", () => {
+		const ctx = context();
+		const shaped = (id: string, command: string) => {
+			const pending = ctx.presentToolCall({ name: "bash", args: { command }, tool: undefined, id, cwd: "/" });
+			pending.setExecutionStarted(id);
+			pending.updateResult({ content: [{ type: "text", text: "out" }], details: { spotlight: SHAPED } }, false, id);
+			pending.seal();
+			return pending;
+		};
+		const drawn = (pending: { readonly block: { readonly node: UiNode } }): boolean =>
+			noticeOf(pending.block.node)!.props().hidden !== true;
+
+		const first = shaped("a", "one");
+		// A lone call draws its own row, and its notice rides with it.
+		expect(drawn(first)).toBe(true);
+
+		const second = shaped("b", "two");
+		// Both calls fold into one row: the head's notice goes with the row, the other's with its hidden call.
+		expect([drawn(first), drawn(second)]).toEqual([false, false]);
+
+		contextDisplay(ctx).toolOutputExpanded.set(true);
+		expect([drawn(first), drawn(second)]).toEqual([true, true]);
+	});
+});
+
+describe("which tool runs fold", () => {
+	const call = (): RunMember => ({ tool: "bash", label: "bash", args: () => ({}), status: () => "done" });
+
+	it("is worked out once per run, not once per call", () => {
+		const calls = Array.from({ length: 500 }, call);
+		const runs = toolRuns([calls]);
+		let checks = 0;
+		const folded = foldedHeads(runs, () => {
+			checks++;
+			return false;
+		});
+		expect([...folded]).toEqual([calls[0]]);
+		expect(checks).toBeLessThanOrEqual(calls.length);
+	});
+
+	it("keeps a run open once one of its calls is opened, and a lone call never folds", () => {
+		const [lone, first, second] = [call(), call(), call()];
+		const runs = toolRuns([[lone], "break", [first, second]]);
+		expect([...foldedHeads(runs, () => false)]).toEqual([first]);
+		expect([...foldedHeads(runs, member => member === second)]).toEqual([]);
+	});
+});
+
+/** What `shownTools` reads of a native shell: its surface's top-level nodes and any node by wire id. */
+interface NativeTree {
+	surface(): NativeSurface;
+	get(id: string): NativeNode;
+}
+
 /** The tool rows Tern shows, in order. */
-function shownTools(ui: Awaited<ReturnType<typeof nativeShell>>): NativeNode[] {
+function shownTools(ui: NativeTree): NativeNode[] {
 	const tools: NativeNode[] = [];
 	const walk = (id: string): void => {
 		const found = ui.get(id);
