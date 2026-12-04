@@ -1225,7 +1225,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						timeout: false,
 					});
 					if (!response.ok) {
-						if (getShouldRetryFromHeaders(response.headers) === false) {
+						if (response.status === 429 || getShouldRetryFromHeaders(response.headers) === false) {
 							skipOuterProviderRetry = true;
 						}
 						const errorText = await response.text().catch(() => "");
@@ -1361,7 +1361,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 		{
 			retryEmptyCompletion: false,
 			retryProviderErrors: true,
-			maxProviderErrorRetries: 2,
+			maxProviderErrorRetries: 1,
 		},
 	);
 }
