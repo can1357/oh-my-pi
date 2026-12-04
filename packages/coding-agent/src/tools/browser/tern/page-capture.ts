@@ -126,7 +126,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 	// The text of a body: a textual type decodes as UTF-8; any other type only when its Content-Type declares a charset,
 	// strictly through that charset (UTF-8 for bytes re-encoded from text the page already decoded), so a binary body
 	// mislabelled with a charset stays base64. A body cut at LIMIT may end inside a character. Undefined when not text.
-	const bodyText = (type, bytes, cut, encoded) => {
+	const decodeBody = (type, bytes, cut, encoded) => {
 		const base = String(type || "").split(";")[0].trim().toLowerCase();
 		if (base.startsWith("text/") || base.endsWith("+json") || base.endsWith("+xml") ||
 			["application/json", "application/x-ndjson", "application/graphql", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base)) return new TextDecoder().decode(bytes);
@@ -143,7 +143,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 	const remember = (id, bytes, contentType, knownSize, encoded) => {
 		const size = Math.max(bytes.byteLength, knownSize || 0);
 		const capped = bytes.byteLength > LIMIT ? bytes.subarray(0, LIMIT) : bytes;
-		let value = bodyText(contentType, capped, size > LIMIT, encoded);
+		let value = decodeBody(contentType, capped, size > LIMIT, encoded);
 		const isText = value !== undefined;
 		if (!isText) {
 			let binary = "";
@@ -228,7 +228,9 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 					response = await originalFetch.call(this, request);
 				}
 				const headers = headerRecord(response.headers);
-				track(id, readBounded(id, response.clone(), headers["content-type"]));
+				// A fulfilled body is the route's string, UTF-8 whatever charset its Content-Type names.
+				if (local) rememberText(id, rule.fulfill.body == null ? "" : String(rule.fulfill.body), headers["content-type"]);
+				else track(id, readBounded(id, response.clone(), headers["content-type"]));
 				send({ kind: "response", id, url: response.url || url, status: response.status, statusText: response.statusText, headers, durationMs: Date.now() - started, routed: !!rule, local });
 				return response;
 			} catch (error) {
