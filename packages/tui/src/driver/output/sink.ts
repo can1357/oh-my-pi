@@ -35,17 +35,28 @@ export interface StreamSink extends OutputSink {
 	onDrain(callback: () => void): void;
 	/**
 	 * Write synchronously from now on, for teardown that cannot await (a crash, a hard exit).
-	 * `"flush"` first writes every queued byte, blocking; `"drop"` discards a stale frame backlog
-	 * (a tail of at most 8 KiB still goes out) and closes what it cut off ({@link STREAM_RESET})
-	 * before the next write. A write the OS already holds completes either way; `flush()` awaits it.
+	 * `"flush"` first writes every queued byte, blocking, and if an async write is still in
+	 * flight, closes it with {@link STREAM_RESET} and replays {@link STREAM_RESET} after it
+	 * completes without repeating stack-modifying sequences;
+	 * `"drop"` discards a stale frame backlog (a tail of at most 8 KiB still goes out) and closes
+	 * what it cut off ({@link STREAM_RESET}) before the next write. A write the OS already holds
+	 * completes either way; `flush()` awaits it.
 	 */
-	syncWrites?(queued: QueuedBytes): void;
+	syncWrites?(queued: QueuedBytes): SyncWritesResult | void;
 	/** Queue writes asynchronously again: the session restarted after {@link StreamSink.syncWrites}. */
 	asyncWrites?(): void;
+	/**
+	 * Drop queued bytes without entering synchronous write mode or calling `fs.writeSync`.
+	 * Returns `"flushed"` when nothing is in flight and the unsent tail is small enough to keep.
+	 */
+	dropQueued?(): SyncWritesResult;
 }
 
 /** What {@link StreamSink.syncWrites} does with bytes queued but not yet handed to the OS. */
 export type QueuedBytes = "flush" | "drop";
+
+/** Outcome of {@link StreamSink.syncWrites}. */
+export type SyncWritesResult = "flushed" | "dropped" | "in-flight";
 
 /** Largest single write a ConPTY host gets. */
 export const CONPTY_CHUNK_BYTES = 16 * 1024;
@@ -331,6 +342,7 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 						syncReplayTail = "";
 						try {
 							writeSyncAll(fd, Buffer.from(replay, "utf8"));
+							needsSyncReset = false;
 						} catch (err) {
 							writeError = err;
 						}
@@ -413,10 +425,11 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 					let prefixApplied = false;
 					for (const chunk of chunks) {
 						if (chunk.length === 0) continue;
-						const payload = !prefixApplied && resetPrefix ? `${resetPrefix}${chunk}` : chunk;
+						const hadPrefix = !prefixApplied && resetPrefix.length > 0;
+						const payload = hadPrefix ? `${resetPrefix}${chunk}` : chunk;
 						prefixApplied = true;
 						if (inFlightBytes > 0 && syncReplayTail.length + payload.length <= SMALL_SYNC_TAIL_BYTES) {
-							syncReplayTail += payload;
+							syncReplayTail += hadPrefix && syncReplayTail === STREAM_RESET ? chunk : payload;
 						}
 						writeSyncAll(fd, Buffer.from(payload, "utf8"));
 					}
@@ -426,9 +439,16 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				}
 				return;
 			}
+			const resetPrefix = needsSyncReset ? STREAM_RESET : "";
+			let prefixApplied = false;
 			for (const chunk of chunks) {
 				if (chunk.length === 0) continue;
-				const buf = Buffer.from(chunk, "utf8");
+				const payload = !prefixApplied && resetPrefix.length > 0 ? `${resetPrefix}${chunk}` : chunk;
+				if (!prefixApplied && resetPrefix.length > 0) {
+					needsSyncReset = false;
+					prefixApplied = true;
+				}
+				const buf = Buffer.from(payload, "utf8");
 				queue.push(buf);
 				queuedBytes += buf.byteLength;
 			}
@@ -466,9 +486,30 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			const parts = writeError === undefined ? unsent() : [];
 			let unsentBytes = 0;
 			for (const part of parts) unsentBytes += part.byteLength;
-			// A short tail with nothing in flight is cheap to finish; a stale backlog is not worth the wait.
-			if (inFlightBytes > 0) needsSyncReset = true;
-			if (queued === "flush" || (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES)) {
+			let result: SyncWritesResult = "flushed";
+			if (queued === "flush") {
+				if (inFlightBytes > 0) {
+					if (unsentBytes > 0) {
+						const resetBuf = Buffer.from(STREAM_RESET, "utf8");
+						try {
+							writeSyncAll(fd, Buffer.concat([resetBuf, ...parts], resetBuf.byteLength + unsentBytes));
+						} catch (err) {
+							writeError = err;
+						}
+						syncReplayTail = STREAM_RESET;
+					} else {
+						needsSyncReset = true;
+						syncReplayTail = STREAM_RESET;
+					}
+					result = "in-flight";
+				} else if (unsentBytes > 0) {
+					try {
+						writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
+					} catch (err) {
+						writeError = err;
+					}
+				}
+			} else if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) {
 				if (unsentBytes > 0) {
 					try {
 						writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
@@ -478,6 +519,8 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				}
 			} else {
 				needsSyncReset = true;
+				if (inFlightBytes > 0) syncReplayTail = STREAM_RESET;
+				result = unsentBytes > 0 ? "dropped" : "in-flight";
 			}
 			queueGen++;
 			queue.length = 0;
@@ -485,6 +528,26 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			queuedBytes = 0;
 			resolveWaiters(drainWaiters);
 			if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+			return result;
+		},
+		dropQueued() {
+			if (!useAsyncFd) return "flushed";
+			if (retryTimer !== undefined) {
+				clearTimeout(retryTimer);
+				retryTimer = undefined;
+			}
+			const parts = writeError === undefined ? unsent() : [];
+			let unsentBytes = 0;
+			for (const part of parts) unsentBytes += part.byteLength;
+			if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
+			if (inFlightBytes > 0) needsSyncReset = true;
+			queueGen++;
+			queue.length = 0;
+			headOffset = 0;
+			queuedBytes = 0;
+			resolveWaiters(drainWaiters);
+			if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+			return unsentBytes > 0 ? "dropped" : "in-flight";
 		},
 		asyncWrites() {
 			syncMode = false;

@@ -50,9 +50,7 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 			out.write(painter.flush());
 		}
 	} finally {
-		out.off("resize", onResize);
-		control.dispose();
-		out.write(painter.end());
+		cleanup(false);
 	}
 }
 
@@ -160,7 +158,6 @@ class PlaybackControl {
 	#wake = Promise.withResolvers<void>();
 	readonly #raw: boolean;
 	#disposed = false;
-	readonly #unregisterCleanup: () => void;
 
 	constructor() {
 		const stdin = process.stdin;
@@ -168,7 +165,6 @@ class PlaybackControl {
 		if (this.#raw) stdin.setRawMode(true);
 		stdin.on("data", this.#onData);
 		stdin.resume();
-		this.#unregisterCleanup = postmortem.register("playback-control", () => this.dispose());
 	}
 
 	readonly #onData = (data: Buffer): void => {
@@ -204,10 +200,17 @@ class PlaybackControl {
 	dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
-		this.#unregisterCleanup();
+		this.#quit = true;
+		this.#wake.resolve();
 		const stdin = process.stdin;
 		stdin.off("data", this.#onData);
-		if (this.#raw) stdin.setRawMode(false);
-		stdin.pause();
+		try {
+			if (this.#raw) stdin.setRawMode(false);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EIO" && code !== "EBADF" && code !== "ENXIO" && code !== "ENOTTY") throw error;
+		} finally {
+			stdin.pause();
+		}
 	}
 }

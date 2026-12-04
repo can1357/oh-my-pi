@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream.
+
 ## [19.4.3] - 2026-12-04
 
 ### Fixed

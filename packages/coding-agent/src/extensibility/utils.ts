@@ -1,5 +1,6 @@
 import * as path from "node:path";
-import { activeTerminalDriver, type ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, activeTerminalStdinListeners } from "@oh-my-pi/pi-tui/driver/session";
+import type { ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
@@ -108,6 +109,11 @@ let hostGuardTerminalDriver: ProcessTerminalDriver | null = null;
  *   (#5618). Any `data`/`readable`/`end`/`close`/`error` listener the module
  *   adds is removed, and the stream's paused and raw-mode state is restored to
  *   the pre-load snapshot.
+ *   If the owning terminal driver stops or is replaced during the guard window,
+ *   full stdin restoration is skipped: a replaced driver preserves its own
+ *   stdin listeners while module-added listeners are still removed, and a
+ *   stopped driver only has newly added listeners removed (and stdin paused if
+ *   needed) without re-attaching stale listeners or touching raw mode.
  *
  * Nested and concurrent guard windows are safe: only the outermost guard
  * snapshots and restores host state.
@@ -159,7 +165,8 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				process.reallyExit = hostGuardOriginalReallyExit;
 				hostGuardOriginalReallyExit = null;
 			}
-			if (hostGuardStdinListeners && activeTerminalDriver() === hostGuardTerminalDriver) {
+			const currentDriver = activeTerminalDriver();
+			if (hostGuardStdinListeners && currentDriver === hostGuardTerminalDriver) {
 				const stdin = process.stdin;
 				for (const event of HOST_GUARD_STDIN_EVENTS) {
 					const before = hostGuardStdinListeners[event];
@@ -189,6 +196,41 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 					stdin.pause();
 				} else if (!hostGuardStdinWasPaused && stdin.isPaused()) {
 					stdin.resume();
+				}
+			} else if (hostGuardStdinListeners && hostGuardTerminalDriver !== null && currentDriver === null) {
+				const stdin = process.stdin;
+				let removedAny = false;
+				for (const event of HOST_GUARD_STDIN_EVENTS) {
+					const before = [...hostGuardStdinListeners[event]];
+					for (const listener of stdin.rawListeners(event) as StdinGuardListener[]) {
+						const index = before.indexOf(listener);
+						if (index !== -1) {
+							before.splice(index, 1);
+						} else {
+							stdin.off(event, listener);
+							removedAny = true;
+						}
+					}
+				}
+				if (removedAny || (stdin.listenerCount("data") === 0 && stdin.listenerCount("readable") === 0)) {
+					if (!stdin.isPaused()) stdin.pause();
+				}
+			} else if (hostGuardStdinListeners && currentDriver !== null && currentDriver !== hostGuardTerminalDriver) {
+				const ownerListeners = activeTerminalStdinListeners();
+				if (ownerListeners) {
+					const stdin = process.stdin;
+					for (const event of HOST_GUARD_STDIN_EVENTS) {
+						const before = [...hostGuardStdinListeners[event]];
+						const ownerListener = ownerListeners[event];
+						for (const listener of stdin.rawListeners(event) as StdinGuardListener[]) {
+							const index = before.indexOf(listener);
+							if (index !== -1) {
+								before.splice(index, 1);
+							} else if (listener !== ownerListener) {
+								stdin.off(event, listener);
+							}
+						}
+					}
 				}
 			}
 			hostGuardStdinListeners = null;
