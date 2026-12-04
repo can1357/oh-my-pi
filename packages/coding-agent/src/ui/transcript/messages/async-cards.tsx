@@ -429,7 +429,7 @@ export function IrcMessageBlock(props: {
 		timestamp,
 	};
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
 		</ToolActivity>
 	);
