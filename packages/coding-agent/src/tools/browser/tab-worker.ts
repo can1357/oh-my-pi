@@ -495,7 +495,7 @@ interface TabApi {
 		timeout?: number;
 	}): Promise<HTTPResponse | null>;
 	id(n: number): PendingElement<ActionableHandle>;
-	ref(id: string): PendingElement<ActionableHandle>;
+	ref(id: string, snapshotId?: string): PendingElement<ActionableHandle>;
 	cookies(opts?: CookieQueryOptions): Promise<BrowserCookie[]>;
 	setCookies(...cookies: unknown[]): Promise<void>;
 	clearCookies(opts?: ClearCookiesOptions): Promise<void>;
@@ -3588,7 +3588,7 @@ export class WorkerCore {
 				return op("tab.waitForResponse()", w, sig => this.#waitForResponse(pattern, w, sig));
 			},
 			id: id => pendingElement(this.#resolveCachedHandle(id).then(enrich)),
-			ref: id => pendingElement(this.#resolveAriaRef(id).then(enrich)),
+			ref: (id, snapshotId) => pendingElement(this.#resolveAriaRef(id, snapshotId).then(enrich)),
 			// The browser keeps cookies, so a dialog stopping the page's script does not stop this read.
 			cookies: opts =>
 				op("tab.cookies()", quickOpMs, sig => readCookies(page, opts, sig), { awaitNavigation: true }),
@@ -4488,12 +4488,12 @@ export class WorkerCore {
 		return handle;
 	}
 
-	async #resolveAriaRef(id: string): Promise<ElementHandle> {
+	async #resolveAriaRef(id: string, snapshotId?: string): Promise<ElementHandle> {
 		const ref = parseAriaRefSelector(id) ?? id.trim();
-		const handle = await resolveAriaRefHandle(this.#requirePage(), ref);
+		const handle = await resolveAriaRefHandle(this.#requirePage(), ref, snapshotId);
 		if (!handle) {
 			throw new ToolError(
-				`Unknown ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
+				`${snapshotId === undefined ? "Unknown" : "Stale"} ARIA ref ${JSON.stringify(ref)}. Run tab.ariaSnapshot() to refresh refs (they renumber each snapshot).`,
 			);
 		}
 		return handle;
