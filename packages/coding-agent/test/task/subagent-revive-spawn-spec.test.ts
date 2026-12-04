@@ -406,6 +406,55 @@ it.each(["at its spawn", "after a revive in memory", "after a revive from the st
 	},
 );
 
+/** Spawns `task.maxEffort` caps, each under `low`: an effort hint, and a per-call model the review role approves. */
+const LOW_CEILING_SPAWNS = {
+	"an effort hint": {
+		settings: { "task.maxEffort": "low" },
+		spawn: { model: "mock/mock-thinking", effort: "hi" },
+	},
+	"a per-call model": {
+		settings: {
+			"task.perCallModel": "on",
+			"task.maxEffort": "low",
+			modelRoles: { default: SPAWN_MODEL, review: "mock/mock-thinking" },
+		},
+		spawn: { perCallModel: "mock/mock-thinking:high" },
+	},
+} as const;
+
+it.each([
+	{ kind: "an effort hint", stage: "in memory", ceiling: Effort.Low },
+	{ kind: "an effort hint", stage: "from the stored session", ceiling: Effort.High },
+	{ kind: "a per-call model", stage: "in memory", ceiling: Effort.Low },
+	{ kind: "a per-call model", stage: "from the stored session", ceiling: Effort.High },
+] as const)(
+	"holds a subagent spawned with $kind to main's ceiling after task.maxEffort is raised, on a revive $stage",
+	async ({ kind, stage, ceiling }) => {
+		const opened = await openReviveEnv(LOW_CEILING_SPAWNS[kind].settings);
+		env = opened;
+		opened.addModel("mock-thinking", { thinking: true });
+		const root = opened.createLiveParent();
+		opened.installColdReviver(root);
+		const spawned = await opened.spawn(opened.taskSpawn(root, "RaisedCeiling", LOW_CEILING_SPAWNS[kind].spawn));
+		await opened.park(spawned.id);
+		// The user raises task.maxEffort after the spawn.
+		cfgTaskMaxEffort.override(opened.settings, Effort.High);
+		if (stage === "from the stored session") opened.dropWarmReviver(spawned.id);
+
+		const { session, build } = await opened.revive(spawned.id);
+		// What `agent://<id>/effort` writes on the live session: held to the session's ceiling.
+		session.setThinkingLevel(Effort.High);
+		const { reasoning } = await opened.wake(session, spawned.id);
+
+		// As on `main`: the revive in memory keeps the spawn's ceiling, low; the one from the stored session takes the
+		// live one, high, never capped at the level its spawn spec stores.
+		expect(modelOf(session)).toBe("mock/mock-thinking");
+		expect(build.options.thinkingLevelCeiling).toBe(ceiling);
+		expect(session.thinkingLevel).toBe(ceiling);
+		expect(reasoning).toBe(ceiling);
+	},
+);
+
 it("keeps a per-call worker's unset effort where it resumes on a reasoning parent's model", async () => {
 	const opened = await openReviveEnv({
 		"task.perCallModel": "on",

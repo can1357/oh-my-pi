@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -23,6 +22,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, SessionManager } from "../session/session-manager";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { EventBus } from "../utils/event-bus";
@@ -34,7 +34,6 @@ import {
 	createSubagentSettings,
 	type ExplicitBuildModel,
 	type LegacyBuildModel,
-	liveEffortCeiling,
 	perCallModelAssertion,
 	RevivedModels,
 	reopenParkedSubagent,
@@ -67,7 +66,7 @@ import {
 	type ParentPolicy,
 	parentPolicy,
 } from "./revive-parent-inputs";
-import { cfgTaskMaxEffort, cfgTaskMaxRuntimeMs } from "./settings";
+import { cfgTaskMaxRuntimeMs, taskEffortCeiling } from "./settings";
 import {
 	jsonValue,
 	mayReviveUseParentModel,
@@ -333,7 +332,7 @@ export async function prepareColdRevive(
 	const allowedProvider = cfgOffline.get(live.settingsParent) ? (parentModel?.provider ?? null) : undefined;
 	const guard = subagentDispatchAssertion(allowedProvider, undefined);
 	const perCall = isPerCallRecord(parts, init);
-	const ceiling = liveEffortCeiling(storedEffortCeiling(parts, perCall, settingsParent), settingsParent);
+	const ceiling = coldReviveEffortCeiling(parts, perCall, settingsParent);
 	let model: ExplicitBuildModel | undefined;
 	let grants: PerCallGrantInputs | undefined;
 	let ceilingNotice: string | undefined;
@@ -445,13 +444,17 @@ function isPerCallRecord(parts: SpawnSpecParts, init: PersistedSessionInit): boo
 }
 
 /**
- * The spawn's effort ceiling as the record stores it, the `task.maxEffort` it ran under. A per-call spawn always
- * stores one, so a per-call record that holds none (an older record, or a thinking part without its ceiling) stands
- * on the live `task.maxEffort`, never on no ceiling. Each build lowers the level on its model by the live
- * `task.maxEffortByModel` ({@link liveEffortCeiling}); for such a record that is `main`'s live `taskEffortCeiling`.
+ * The effort ceiling of a revive from the stored session: `main`'s, the live {@link taskEffortCeiling}, where the
+ * spawn set one. It is never capped at the level the record stores, so a `task.maxEffort` raised since the spawn
+ * holds, as on `main`. A per-call spawn always sets one; any other did where its record stores that level (an effort
+ * hint), which the revive reads for this alone.
  */
-function storedEffortCeiling(parts: SpawnSpecParts, perCall: boolean, settings: Settings): Effort | undefined {
-	return parts.thinking?.thinkingLevelCeiling ?? (perCall ? cfgTaskMaxEffort.get(settings) : undefined);
+function coldReviveEffortCeiling(
+	parts: SpawnSpecParts,
+	perCall: boolean,
+	settings: Settings,
+): ThinkingLevelCeiling | undefined {
+	return perCall || parts.thinking?.thinkingLevelCeiling !== undefined ? taskEffortCeiling(settings) : undefined;
 }
 
 /** The agent the spawn selected, as the live discovery scope finds it now: what its grants rest on. */
@@ -555,13 +558,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		customTools: [...prepared.customTools],
 		// The main session whose tree the revived agent joins: the one its record names, else the live root's.
 		rootSessionId: spec.rootSessionId,
+		thinkingLevelCeiling: coldReviveEffortCeiling(parts, spawnSpec.perCallModel, settingsParent),
 		// Offline mode holds every request to the live parent's provider; a per-call model is held to the
-		// operator's grants as they are now, and to the effort ceiling.
+		// operator's grants as they are now, and to the live effort ceiling, as on `main`.
 		assertDispatchModel: subagentDispatchAssertion(
 			prepared.allowedProvider,
-			approve
-				? perCallModelAssertion(approve, () => liveEffortCeiling(spawnSpec.thinkingLevelCeiling, settingsParent))
-				: undefined,
+			approve ? perCallModelAssertion(approve, () => taskEffortCeiling(settingsParent)) : undefined,
 		),
 	};
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
@@ -706,7 +708,7 @@ function coldReviveSpawnSpec(
 		v: SPAWN_SPEC_VERSION,
 		model: parts.model?.model ?? null,
 		thinkingLevel: parts.thinking?.thinkingLevel ?? null,
-		thinkingLevelCeiling: storedEffortCeiling(parts, perCall, settingsParent),
+		thinkingLevelCeiling: parts.thinking?.thinkingLevelCeiling,
 		perCallModel: perCall,
 		prewalk: parts.prewalk,
 		settings: parts.settings ?? legacySubagentSettings(id, init, settingsParent),

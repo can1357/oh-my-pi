@@ -13,7 +13,6 @@ import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } fr
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
-import { type Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
@@ -4796,6 +4795,11 @@ export interface SubagentLiveInputs extends Pick<CreateAgentSessionOptions, Suba
 	 * approved model at or below the spawn's effort ceiling; absent where neither applies.
 	 */
 	assertDispatchModel?: (model: Model) => void;
+	/**
+	 * The effort ceiling the session runs under; absent where the spawn set none. At the spawn and a warm revive it
+	 * is the spawn's {@link taskEffortCeiling}, which `main`'s revive in memory keeps; at a cold revive, the live one.
+	 */
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Settings a revive restores the subagent's overlay over, and whose live values a build reads. */
 	settingsParent: Settings;
 	/** Bus a revived session's wake-turn monitor reports its lifecycle frames on. */
@@ -5140,20 +5144,6 @@ function narrowedToLive(stored: boolean | undefined, allowed: boolean | undefine
 }
 
 /**
- * The effort ceiling of a build whose spawn spec stores `ceiling`: `main`'s task ceiling as the live settings give
- * it ({@link taskEffortCeiling}: `task.maxEffort`, lowered on each model by `task.maxEffortByModel`), never above
- * `ceiling`, the `task.maxEffort` the spawn ran under. Where a per-model entry is set it is a resolver, so the session
- * re-derives it for whichever model it runs on, as a spawn's does; undefined where the spawn set no ceiling.
- */
-export function liveEffortCeiling(ceiling: Effort | undefined, settings: Settings): ThinkingLevelCeiling | undefined {
-	if (ceiling === undefined) return undefined;
-	const live = taskEffortCeiling(settings);
-	const capped = (effort: Effort | undefined): Effort =>
-		effort !== undefined && THINKING_EFFORTS.indexOf(effort) < THINKING_EFFORTS.indexOf(ceiling) ? effort : ceiling;
-	return typeof live === "function" ? model => capped(live(model)) : capped(live);
-}
-
-/**
  * A subagent's telemetry, derived from its parent's: the child loop's spans nest under the parent's
  * active span (OTEL context propagation links them), carry the subagent's own identity, and use the
  * subagent's own session id as `gen_ai.conversation.id` (the parent's is cleared).
@@ -5305,7 +5295,7 @@ function subagentBaseOptions(input: SubagentCreateInput): SubagentBaseOptions {
 					disableServerSideFallback: true,
 				}
 			: {}),
-		thinkingLevelCeiling: liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent),
+		thinkingLevelCeiling: live.thinkingLevelCeiling,
 		cacheWarming: policy.cacheWarming,
 		toolNames: tools.toolNames,
 		mountedToolNames: input.mountedToolNames,
@@ -5711,7 +5701,7 @@ export async function switchedOrHeldModel(
 	}
 	const models = new RevivedModels(live.modelRegistry, live.settingsParent, discoveryRan);
 	const model = await models.resolve(switched);
-	const ceiling = liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent);
+	const ceiling = live.thinkingLevelCeiling;
 	const reason = unusableModelReason(models, live.modelRegistry, switched, model, ceiling, live.assertDispatchModel);
 	if (reason === undefined) return { kind: "model", model, thinkingLevel: undefined };
 	logger.warn(reason, {
@@ -6324,6 +6314,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						: undefined,
 				),
 				subagentEventBus: options.subagentEventBus,
+				// `main`'s ceiling of this spawn: the session's, and a warm revive's, as `main`'s revive in memory keeps it.
+				thinkingLevelCeiling: spawnEffortCeiling,
 				mcpManager: options.mcpManager,
 				customTools: options.customTools,
 				settingsParent: settings,
@@ -6369,8 +6361,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					thinkingLevel: effectiveThinkingLevel,
-					// The spec holds a JSON level, never the resolver: the `task.maxEffort` the spawn ran under. Each
-					// build lowers it on its model by the live `task.maxEffortByModel` (`liveEffortCeiling`).
+					// The spec holds a JSON level, never the resolver: the `task.maxEffort` the spawn ran under. A revive
+					// from the stored session reads only whether it is there, and takes the live ceiling (`main`'s).
 					thinkingLevelCeiling: effortCeilingFor(spawnEffortCeiling, undefined),
 				},
 				prompt: {
