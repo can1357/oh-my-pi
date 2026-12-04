@@ -41,7 +41,7 @@ There is no native `PhotonImage` class or `image.rs` in the addon. General-purpo
 | `snapcompactSupportedChars(font, chars)`                | `snapcompact_supported_chars`  | `snapcompact.rs` |
 | `renderHtml(html, options?)`                            | `render_html`                  | `web.rs`         |
 | `new Reader(options?)`                                  | `Reader`                       | `web.rs`         |
-| `copyToClipboard(text)`                                 | `copy_to_clipboard`            | `clipboard.rs`   |
+| `copyToClipboard(text, primary?)`                       | `copy_to_clipboard`            | `clipboard.rs`   |
 | `readImageFromClipboard()`                              | `read_image_from_clipboard`    | `clipboard.rs`   |
 | `countTokens(input, encoding?)`                         | `count_tokens`                 | `tokens.rs`      |
 | `detectMacOSAppearance()`                               | `detect_macos_appearance`      | `appearance.rs`  |
@@ -128,7 +128,7 @@ judging.
 
 ### Clipboard (`clipboard`)
 
-- `copyToClipboard(text)` is a synchronous native call using `arboard::Clipboard::set_text`. On Linux a single process-lifetime `Clipboard` instance is kept alive (X11/Wayland selection ownership); macOS/Windows use a transient instance per call.
+- `copyToClipboard(text, primary?)` is a synchronous native call using `arboard::Clipboard::set_text`; on Linux it writes through `SetExtLinux` (`set().clipboard(kind)`), with `primary` to `LinuxClipboardKind::Primary`, and off Linux `primary` is a no-op. On Linux a single process-lifetime `Clipboard` instance is kept alive (X11/Wayland selection ownership); macOS/Windows use a transient instance per call.
 - `readImageFromClipboard()` runs in `task::blocking("clipboard.read_image", (), ...)`.
 - Image read returns `null`/`undefined` when `arboard` reports `ContentNotAvailable`.
 - Successful image read converts clipboard RGBA data into PNG bytes and returns `{ data: Uint8Array, mimeType: "image/png" }`.
@@ -198,7 +198,7 @@ Failure transitions (the synchronous form throws; the asynchronous form rejects)
 
 ### Clipboard lifecycle
 
-- Text copy calls `set_text` synchronously; macOS/Windows construct a transient `arboard::Clipboard` per call, while Linux initializes one process-lifetime instance on first copy and reuses it.
+- Text copy writes synchronously (Linux: the clipboard or, with `primary`, the primary selection); macOS/Windows construct a transient `arboard::Clipboard` per call, while Linux initializes one process-lifetime instance on first copy and reuses it.
 - Image read constructs an `arboard::Clipboard`, calls `get_image`, encodes PNG on success, maps `ContentNotAvailable` to `None`, and tries the Windows raw-DIB fallback before rejecting other image-read errors.
 
 ### Work profiling lifecycle

@@ -1840,11 +1840,12 @@ export interface ContextLine {
  *
  * # Parameters
  * - `text`: UTF-8 text to place on the clipboard.
+ * - `primary`: write the Linux primary selection instead (no-op elsewhere).
  *
  * # Errors
  * Returns an error if clipboard access fails.
  */
-export declare function copyToClipboard(text: string): void
+export declare function copyToClipboard(text: string, primary?: boolean | undefined | null): void
 
 /**
  * All pairs `(i, j)` with `i < j` whose cosine similarity meets `threshold`.

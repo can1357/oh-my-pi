@@ -456,13 +456,23 @@ export const cfgTuiScreen = register({
 
 export const cfgTuiCopyOnSelect = register({
 	id: "tui.copyOnSelect",
-	type: "boolean",
-	default: true,
+	type: "enum",
+	values: ["off", "clipboard", "primary"] as const,
+	default: "clipboard",
 	ui: {
 		tab: "appearance",
 		group: "Display",
 		label: "Fullscreen Copy on Select",
-		description: "Copy a fullscreen text selection on release (default true).",
+		description: "Where a fullscreen text selection is copied on release; the copy keys always use the clipboard",
+		options: [
+			{ value: "off", label: "Off", description: "Copy only with the copy keys" },
+			{ value: "clipboard", label: "Clipboard", description: "The clipboard (Ctrl+V)" },
+			{
+				value: "primary",
+				label: "Primary selection",
+				description: "The primary selection (middle-click paste on Linux)",
+			},
+		],
 	},
 });
 

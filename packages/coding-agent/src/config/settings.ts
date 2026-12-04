@@ -3345,6 +3345,15 @@ export class Settings {
 			raw["snapcompact.systemPrompt"] = raw["snapcompact.systemPrompt"] ? "all" : "none";
 		}
 
+		// tui.copyOnSelect: boolean -> enum (off | clipboard | primary); a quoted-dotted key promotes, nested wins.
+		const tui = raw.tui;
+		if (Object.hasOwn(raw, "tui.copyOnSelect") && !(isRecord(tui) && Object.hasOwn(tui, "copyOnSelect"))) {
+			setByPath(raw, ["tui", "copyOnSelect"], raw["tui.copyOnSelect"]);
+		}
+		delete raw["tui.copyOnSelect"];
+		const tuiObj = isRecord(raw.tui) ? raw.tui : undefined;
+		if (typeof tuiObj?.copyOnSelect === "boolean") tuiObj.copyOnSelect = tuiObj.copyOnSelect ? "clipboard" : "off";
+
 		// display.hideToolActivity (boolean) -> display.toolActivity (detailed |
 		// concise | hidden): true hid tool calls, false drew full cards. Nested
 		// values win over quoted-dotted ones; an explicit new mode wins over both.

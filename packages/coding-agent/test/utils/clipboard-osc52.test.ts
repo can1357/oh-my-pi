@@ -9,7 +9,7 @@ import * as natives from "@oh-my-pi/pi-natives/clipboard";
 import { type ActiveTerminalHarness, startActiveTerminal } from "../helpers/active-terminal";
 import { usePlatformEnv } from "../helpers/ucodingagen14";
 
-const osc52 = (text: string) => `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+const osc52 = (text: string, target = "c") => `\x1b]52;${target};${Buffer.from(text).toString("base64")}\x07`;
 const setPlatform = usePlatformEnv();
 
 describe("copyToClipboard OSC 52 routing", () => {
@@ -59,6 +59,15 @@ describe("copyToClipboard OSC 52 routing", () => {
 		await copyToClipboard("remote selection", { terminalOnly: true });
 		expect(harness.routed).toEqual([osc52("remote selection")]);
 		expect(natives.copyToClipboard).not.toHaveBeenCalled();
+	});
+
+	it("writes a primary-selection copy to the primary selection, through the terminal and natively", async () => {
+		harness = await startActiveTerminal();
+		await copyToClipboard("selected", { primary: true });
+		expect(harness.routed).toEqual([osc52("selected", "p")]);
+		expect(natives.copyToClipboard).toHaveBeenCalledWith("selected", true);
+		await copyToClipboard("remote", { primary: true, terminalOnly: true });
+		expect(natives.copyToClipboard).toHaveBeenCalledTimes(1);
 	});
 
 	it("writes OSC 52 straight to stdout once the terminal has stopped", async () => {

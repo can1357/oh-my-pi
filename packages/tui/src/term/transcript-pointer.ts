@@ -4,7 +4,7 @@ import { withImageGutter } from "../driver/images/viewport";
 import { coveredCells } from "../driver/output/ansi";
 import type { UiNode } from "../node";
 import type { Theme } from "../theme/contract";
-import type { SelectionMotion } from "./backend";
+import type { CopySource, SelectionMotion } from "./backend";
 import { plainTranscriptText, styleTranscriptCells, transcriptLine } from "./transcript-cells";
 import type { TranscriptDocument } from "./transcript-document";
 import { TranscriptWheel } from "./transcript-wheel";
@@ -27,7 +27,7 @@ interface PointerHost {
 	now(): number;
 	wheelLines(): number;
 	copyOnSelect(): boolean;
-	copy?: (text: string) => void;
+	copy?: (text: string, source: CopySource) => void;
 }
 
 /** A span on a painted block row, independent of the window and of any nodes inserted above it. */
@@ -208,7 +208,7 @@ export class TranscriptPointer {
 		return bounds.first !== bounds.last || bounds.start < bounds.end ? bounds : undefined;
 	}
 
-	copy(): boolean {
+	copy(source: CopySource = "command"): boolean {
 		if (!this.#active || !this.host.copy || !this.host.available()) return false;
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
@@ -228,7 +228,7 @@ export class TranscriptPointer {
 		}
 		const text = lines.join("\n");
 		if (!text) return false;
-		this.host.copy(text);
+		this.host.copy(text, source);
 		return true;
 	}
 
@@ -356,7 +356,7 @@ export class TranscriptPointer {
 		if (mouse.action === "release") {
 			this.#stopEdge();
 			this.#press = undefined;
-			if (this.host.copyOnSelect()) this.copy();
+			if (this.host.copyOnSelect()) this.copy("select");
 		} else {
 			this.#lastClick = undefined;
 			this.#autoScroll(pointer);
