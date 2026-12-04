@@ -28,6 +28,7 @@ const deepseek = getBundledModel("fireworks", "deepseek-v4-flash")!; // No image
 // Takes image input, but reads an archive's text better than its frames (catalog `snapcompact-text-archive`).
 const deepseekFlash = getBundledModel("opencode-go", "deepseek-v4.1-flash")!;
 const textOnlyClaude: Model = { ...claude, input: ["text"] };
+const textOnlyFlash: Model = { ...deepseekFlash, input: ["text"] };
 const IMAGE = {
 	type: "image",
 	mimeType: "image/png",
@@ -299,20 +300,41 @@ describe("snapcompact archive read by another model", () => {
 		expectOriginalIntact(reader);
 	});
 
-	it("sends DeepSeek V4.1 Flash the frames of an archive with no kept source text", async () => {
+	// Written before `Archive.text` (or by an extension): its middle exists only as frames, or not at all.
+	const framesOnly = (archive: snapcompact.Archive) => delete archive.text;
+	const edgesOnly = (archive: snapcompact.Archive) => {
+		delete archive.text;
+		archive.frames = [];
+		archive.textHead = "edge line of archived history\n".repeat(4_000);
+	};
+	const smallFlash: Model = { ...deepseekFlash, contextWindow: 20_000 };
+	it.each([
+		["its frames to the image profile, then text to the text-only one", framesOnly, [deepseekFlash, textOnlyFlash]],
+		["text to the text-only profile, then its frames to the image one", framesOnly, [textOnlyFlash, deepseekFlash]],
+		["text within a small window's share when it has no frames either", edgesOnly, [smallFlash]],
+	] as const)("sends DeepSeek V4.1 Flash an archive with no kept source text: %s", async (_, legacy, models) => {
 		const sessionManager = SessionManager.inMemory();
 		const { archive } = await seedArchive(sessionManager);
-		// Written before `Archive.text` (or by an extension): its middle exists only as frames.
 		const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		const stored = entry?.type === "compaction" ? entry.preserveData?.[snapcompact.PRESERVE_KEY] : undefined;
 		if (!stored) throw new Error("Expected a stored snapcompact archive");
-		delete (stored as snapcompact.Archive).text;
-		const { session, mock } = startSession(sessionManager, deepseekFlash);
+		legacy(stored as snapcompact.Archive);
+		const { session, mock } = startSession(sessionManager, models[0]);
 
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls.at(-1)?.context.messages);
-		expect(images).toEqual(archive.frames.map(frame => frame.data));
-		expect(text).toContain(FRAME_LEGEND);
+		for (const model of models) {
+			await session.setModel(model);
+			await session.prompt("Continue.");
+			const { text, images } = requestContent(mock.calls.at(-1)?.context.messages);
+			if (model.input.includes("image") && legacy === framesOnly) {
+				expect(images).toEqual(archive.frames.map(frame => frame.data));
+				expect(text).toContain(FRAME_LEGEND);
+			} else {
+				expect(images).toEqual([]);
+				expect(text).not.toContain(FRAME_LEGEND);
+				// The archive takes at most its share of the window (0.6 of the compaction threshold).
+				expect(session.agent.tokenizer.countTokens(text)).toBeLessThan((model.contextWindow ?? 0) * 0.6);
+			}
+		}
 	});
 
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
