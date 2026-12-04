@@ -62,6 +62,7 @@ import type {
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
+import type { SessionGoalsProvider } from "../../session/host-events";
 
 installLegacyPiSpecifierShim();
 
@@ -248,11 +249,8 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		this.extension.handlers.set(event, list);
 	}
 
-	registerStopAction(
-		name: string,
-		execute: (args: Record<string, unknown>, signal: AbortSignal, ctx: ExtensionContext) => Promise<void>,
-	): void {
-		const actions = (this.extension.stopActions ??= new Map());
+	registerStopAction(name: string, execute: (args: Record<string, unknown>, signal: AbortSignal, ctx: ExtensionContext) => Promise<void>): void {
+		const actions = this.extension.stopActions ??= new Map();
 		if (actions.has(name)) throw new Error(`Duplicate stop action ${name}`);
 		actions.set(name, execute);
 	}
@@ -408,6 +406,13 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			throw new TypeError(`Todo backend "${id}" apply must be a function`);
 		}
 		(this.extension.todoBackends ??= new Map()).set(id, definition);
+	}
+
+	registerSessionGoals(provider: SessionGoalsProvider): void {
+		if (typeof provider !== "function") {
+			throw new TypeError(`registerSessionGoals expects a function, got ${typeof provider}`);
+		}
+		this.extension.sessionGoals = provider;
 	}
 
 	getFlag(name: string): boolean | string | undefined {
@@ -731,9 +736,9 @@ export async function bindPreparedExtensions(
 	};
 }
 
-/** Whether a file name is a JS/TS module the loader imports; hook factories and directory scans use it. */
+/** Whether a file name is a JS/TS module the loader imports; hook factories and directory scans use it. A leading `_` marks a scratch or helper file. */
 export function isExtensionFile(name: string): boolean {
-	return name.endsWith(".ts") || name.endsWith(".js");
+	return !name.startsWith("_") && (name.endsWith(".ts") || name.endsWith(".js"));
 }
 
 const CONFIGURED_EXTENSION_DIRECTORY_OPTIONS = {
