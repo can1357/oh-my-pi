@@ -11,6 +11,7 @@
  */
 import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { constants as osConstants } from "node:os";
 import { isDarkBackground } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
@@ -130,6 +131,26 @@ const PROBE_GUARD_END = "\x1b[28m\x1b[?7h\x1b8";
  * exit so the shell after us does not inherit it either.
  */
 const NORMAL_KEYS = "\x1b[?1l\x1b>";
+
+// A revoked pty (terminal closed) cannot be restored and needs no restoring; these are the only
+// raw-mode restore failures consistent with a lost terminal. Anything else (e.g. EINVAL on a live
+// tty) still propagates. Uses the platform's errno constants so the same allowlist serves both the
+// `.code` guard and Bun's codeless "setRawMode failed with errno: <n>" error.
+const RAW_MODE_REVOKED_ERRNO_CODES = new Set<string>(
+	(["EIO", "EBADF", "ENXIO", "ENOTTY"] as const).filter(code => typeof osConstants.errno[code] === "number"),
+);
+const RAW_MODE_REVOKED_ERRNO_VALUES = new Set<number>(
+	(["EIO", "EBADF", "ENXIO", "ENOTTY"] as const).map(code => osConstants.errno[code]),
+);
+const RAW_MODE_ERRNO_MESSAGE = /setRawMode failed with errno: (\d+)$/;
+
+function isRevokedRawModeError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code) return RAW_MODE_REVOKED_ERRNO_CODES.has(code);
+	const message = error instanceof Error ? error.message : "";
+	const match = message.match(RAW_MODE_ERRNO_MESSAGE);
+	return match !== null && RAW_MODE_REVOKED_ERRNO_VALUES.has(Number(match[1]));
+}
 /** OSC 9;4 progress: indeterminate, and cleared. */
 const PROGRESS_ACTIVE = "\x1b]9;4;3\x07";
 const PROGRESS_CLEAR = "\x1b]9;4;0;\x07";
@@ -658,12 +679,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		try {
 			stdin.setRawMode(this.#wasRaw);
 		} catch (error) {
-			// A revoked pty (terminal closed) cannot be restored and needs no restoring.
-			// Bun's node:tty throws a plain Error ("setRawMode failed with errno: 9") with no `.code`,
-			// so also match the message, not just known errno codes.
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "EIO" || code === "EBADF" || code === "ENXIO" || code === "ENOTTY") return;
-			if (error instanceof Error && /setRawMode failed/.test(error.message)) return;
+			if (isRevokedRawModeError(error)) return;
 			throw error;
 		}
 	}

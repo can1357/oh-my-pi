@@ -147,10 +147,16 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(() => live.input.stop()).toThrow("boom");
 	});
 
-	it("ignores Bun's plain setRawMode errno error (no .code) on a closed terminal", async () => {
+	it("ignores Bun's codeless setRawMode errno message only for revoked-terminal errnos", async () => {
 		const h = await started();
-		h.stdin.rawError = new Error("setRawMode failed with errno: 9");
+		h.stdin.rawError = new Error("setRawMode failed with errno: 9"); // EBADF
 		await h.input.stop();
+		const live = await started();
+		live.stdin.rawError = new Error("setRawMode failed with errno: 22"); // EINVAL
+		expect(() => live.input.stop()).toThrow("errno: 22");
+		const other = await started();
+		other.stdin.rawError = new Error("boom"); // codeless, not a setRawMode errno message
+		expect(() => other.input.stop()).toThrow("boom");
 	});
 
 	it("restores the terminal, DEC 2027 included, on process exit while running", () => {
