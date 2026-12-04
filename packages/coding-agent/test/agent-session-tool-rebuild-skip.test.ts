@@ -208,7 +208,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 					? { ...model, thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true } }
 					: model,
 				systemPrompt: ["initial"],
-				tools: [...builtIns, initialMcp, ...extraTools],
+				tools: [...builtIns, ...extraTools, initialMcp],
 				messages: options.initialMessages ?? [],
 			},
 			convertToLlm,
@@ -1199,5 +1199,34 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(rebuilds()).toBe(rebuildsAfterTurn1 + 1);
 		await session.prompt("turn 3");
 		expect(systemPrompts[2]).toEqual([expect.stringContaining("edit:patch")]);
+	});
+
+	it("preserves prefix-bound freezing for later implicit changes after a startup no-op reconcileBuiltinTools", async () => {
+		let findAllowed = true;
+		const { session, rebuilds, systemPrompts, toolRegistry } = newSession({
+			responses: 2,
+			prefixBound: true,
+			extraTools: [basicTool("find", "Find")],
+			reconcileSettingsGatedTools: async () => {
+				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
+				return { added: [], removed, toolCommands: undefined };
+			},
+		});
+
+		// No prior apply occurred; a startup no-op reconcile skips rebuilding and adopts the startup signature.
+		await session.reconcileBuiltinTools();
+		expect(rebuilds()).toBe(0);
+
+		await session.prompt("turn 1");
+		expect(rebuilds()).toBe(0);
+
+		// After a prefix-bound reply, an implicit roster change must freeze the prompt rather than rebuilding.
+		findAllowed = false;
+		await session.reconcileBuiltinTools({ refreshPrompt: false });
+		expect(rebuilds()).toBe(0);
+		expect(session.getActiveToolNames()).not.toContain("find");
+
+		await session.prompt("turn 2");
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
 	});
 });
