@@ -10,6 +10,7 @@ import { parseHtmlForm } from "../../../../src/tools/html-form/parse";
 import { HtmlFormDialog, HtmlFormModel } from "../../../../src/ui/forms/html-form";
 import { AskDialog, AskDialogModel, type AskDialogOptions } from "../../../../src/ui/overlays/panels/ask-dialog";
 import "../../../../src/ui/styles/panels/ask-dialog";
+import { keyGlyph } from "../../../../src/ui/styles/panels/common";
 import { type Driver, panelSuite } from "./harness";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
@@ -130,7 +131,7 @@ test("Submit sends with an earlier multi-select left empty instead of reopening 
 
 test.each([
 	["stays the transcript's when the open question shows in full (#7837)", CASES.single!(), false],
-	["expands and collapses a cut question", questions(), true],
+	["expands and collapses a cut question, named under it (#21743)", questions(), true],
 ])("Ctrl+O %s", (_label, asked, cut) => {
 	const model = new AskDialogModel(
 		asked,
@@ -138,8 +139,12 @@ test.each([
 		{ terminalRows: () => 30 },
 	);
 	const term = createTestTerminal(() => ({ main: [<AskDialog model={model} />] }), { columns: 80, rows: 30 });
+	const key = keyGlyph("ctrl+o");
 	for (const expanded of [true, false]) {
 		term.render();
+		const screen = term.screen().join("\n");
+		if (cut) expect(screen).toContain(`${key} ${expanded ? "expand" : "collapse"}`);
+		else expect(screen).not.toContain(key);
 		expect(model.key("ctrl+o", undefined)).toBe(cut);
 		expect(model.expanded).toBe(cut && expanded);
 		if (!cut) break;

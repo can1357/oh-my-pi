@@ -2,7 +2,8 @@
  * The ask card in the terminal (`omp.ask.card`): a box titled `Ask` (the
  * countdown, how many questions are answered) holding every question in one
  * scrolling column — the open one whole (header, mark and question capped at
- * four rows, its answer rows with descriptions, previews and notes), the rest
+ * four rows, a Ctrl+O expand/collapse hint while anything is cut, its answer
+ * rows with descriptions, previews and notes), the rest
  * folded to their question over a row of option chips — then the skip
  * notice. Collapsed (alt+h) it is one line naming the question.
  *
@@ -24,7 +25,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { AskDialogModel, AskFoldSummary, AskPill, AskRow } from "../../overlays/panels/ask-dialog";
 import { foldPills, inlineCodeSpans, inlineText } from "../../overlays/panels/ask-dialog";
-import { bindingGlyph, boxRows, termOf } from "./common";
+import { bindingGlyph, boxRows, keyGlyph, termOf } from "./common";
 
 const DIALOG_HEIGHT_RATIO = 0.7;
 const MIN_DIALOG_ROWS = 10;
@@ -186,6 +187,9 @@ function openLines(theme: Theme, model: AskDialogModel, width: number): { lines:
 	}
 	if (title.length === 0) title = [""];
 	title.forEach((line, i) => lines.push(`${i === 0 ? `${mark} ` : OPEN_INDENT}${line}`));
+	// The cut text is only readable through Ctrl+O, so say so right under it.
+	if (model.revealable)
+		lines.push(`${OPEN_INDENT}${theme.fg("dim", `${keyGlyph("ctrl+o")} ${model.expanded ? "collapse" : "expand"}`)}`);
 	const starts: number[] = [];
 	model.rows(question).forEach((row, i) => {
 		starts.push(lines.length);
