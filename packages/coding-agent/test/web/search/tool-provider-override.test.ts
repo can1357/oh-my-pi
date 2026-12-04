@@ -16,7 +16,7 @@ import {
 	cfgRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { runSearchQuery, webSearchSchema, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
+import { runSearchQuery, type SearchToolParams, webSearchSchema, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
@@ -123,7 +123,7 @@ describe("web_search provider parameter", () => {
 
 	it("ignores a model selector smuggled into tool arguments", async () => {
 		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
-		const smuggled = { query: "anything", model: "web/mojeek" } as Parameters<WebSearchTool["execute"]>[1];
+		const smuggled = { query: "anything", model: "web/mojeek" } as SearchToolParams;
 		await new WebSearchTool({ authStorage, modelRegistry, settings } as unknown as ToolSession).execute(
 			"call",
 			smuggled,
