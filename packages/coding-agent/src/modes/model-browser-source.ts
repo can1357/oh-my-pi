@@ -11,6 +11,15 @@ import {
 	cfgModelRoleStorage,
 } from "../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers } from "../session/settings";
+import { getPerCallModelAdvertisement } from "../task/model-approval";
+import {
+	cfgTaskMaxEffort,
+	cfgTaskMaxEffortByModel,
+	cfgTaskPerCallModelAllow,
+	perCallModelEnabled,
+	taskEffortCeiling,
+} from "../task/settings";
+import { effortCeilingFor } from "../thinking/levels";
 import type { ModelHubSource } from "./view-model/overlays/model-hub";
 
 /**
@@ -73,5 +82,34 @@ export function createModelBrowserSource(
 		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),
 		compactionPointFor: model => describeModelCompactionPoint(settings, model),
+		// Grants come from the operator's layers: project settings can only narrow them.
+		taskModels: {
+			get perCallModel() {
+				return perCallModelEnabled(settings, "task")
+					? "on"
+					: perCallModelEnabled(settings, "eval")
+						? "eval"
+						: "off";
+			},
+			get allow() {
+				return cfgTaskPerCallModelAllow.get(settings.grantAuthority());
+			},
+			get liveAllow() {
+				return cfgTaskPerCallModelAllow.get(settings);
+			},
+			get allowShadowedBy() {
+				// Runtime and `--config` layers rank above project and Global, so the live provenance names them.
+				const provenance = settings.getProvenance(cfgTaskPerCallModelAllow);
+				return provenance === "overlay" || provenance === "runtime" ? provenance : undefined;
+			},
+			get maxEffortByModel() {
+				return cfgTaskMaxEffortByModel.get(settings);
+			},
+			get maxEffort() {
+				return cfgTaskMaxEffort.get(settings);
+			},
+			effortCeiling: model => effortCeilingFor(taskEffortCeiling(settings), model),
+			grantingRoles: registry => getPerCallModelAdvertisement(settings, undefined, registry).roles,
+		},
 	};
 }

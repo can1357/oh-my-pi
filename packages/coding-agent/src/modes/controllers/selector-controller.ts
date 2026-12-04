@@ -179,10 +179,11 @@ import { cfgBranchSummaryEnabled } from "../../session/context-settings";
 import { cfgCycleOrder, cfgDisabledProviders, cfgModelRoleStorage } from "../../config/model-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgSessionWorktreeScope } from "../../session/settings";
 import { cfgTreeFilterMode } from "../settings";
-import { cfgTaskAgentModelOverrides } from "../../task/settings";
+import { cfgTaskAgentModelOverrides, cfgTaskMaxEffortByModel, cfgTaskPerCallModelAllow } from "../../task/settings";
 import { previewTheme } from "../../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { listThemes } from "@oh-my-pi/pi-tui/theme/loader";
+import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 
 /** First-use boundary for the provider auth catalog. */
 async function loadProviderAuthUi() {
@@ -1232,6 +1233,33 @@ export class SelectorController {
 						chain.length > 0
 							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
 							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+					);
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+			},
+			// The allowlist and effort ceilings narrow what the operator grants, so both write Global.
+			onTaskModelChange: (entry, member) => {
+				try {
+					cfgTaskPerCallModelAllow.setMember(this.ctx.settings, entry, { member });
+					const empty = cfgTaskPerCallModelAllow.get(this.ctx.settings.grantAuthority()).length === 0;
+					const label = sanitizeDisplaySingleLine(entry);
+					this.ctx.showStatus(
+						member
+							? `Task models: added ${label}`
+							: empty
+								? `Task models: removed ${label}; the list is empty, so per-call picks may use any granted model`
+								: `Task models: removed ${label}`,
+					);
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+			},
+			onTaskEffortCeilingChange: (key, effort) => {
+				try {
+					cfgTaskMaxEffortByModel.setEntry(this.ctx.settings, key, effort);
+					this.ctx.showStatus(
+						effort === undefined ? `${key}: effort cap removed` : `${key}: task effort capped at ${effort}`,
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));

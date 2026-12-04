@@ -37,18 +37,20 @@ import "../../styles/pickers/model-hub";
 import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
+	capStripReach,
 	compactionConfirmPending,
 	MODEL_KIND_LABELS,
 	MODEL_KIND_TABS,
 	ModelHubState,
-	ROLE_TABS,
 	type RolesAction,
 	type RolesRow,
 	rolesRowKey,
 	type StripState,
+	TASK_MODEL_STATUS_NOTES,
 } from "./model-hub-state";
 import { closeAction, pickerAction } from "./select-sheet";
 import { confirmKbd } from "../../keys/hints";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 
 /** Fact columns of the Roles view. */
 const ROLE_PICKER_COLUMNS: readonly TspPickerColumn[] = [
@@ -167,7 +169,13 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 						)
 				: pickerAction(
 						"stripApply",
-						strip.kind === "thinking" ? "Apply" : strip.kind === "scope" ? "Save to scope" : "Assign / clear",
+						strip.kind === "thinking"
+							? "Apply"
+							: strip.kind === "scope"
+								? "Save to scope"
+								: strip.kind === "cap"
+									? "Set effort cap"
+									: "Assign / clear",
 						"enter",
 						{ primary: true },
 					);
@@ -185,7 +193,9 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				? "Pick fallback"
 				: assigning.kind === "fallbackKey"
 					? "Pick protected model"
-					: "Assign";
+					: assigning.kind === "taskModel"
+						? "Add task model"
+						: "Assign";
 		return present([pickerAction("assign", label, confirmKbd(), { primary: true }), refresh, closeAction("Cancel")]);
 	}
 	if (hub.rolesView()) {
@@ -239,6 +249,20 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				break;
 			case "newRole":
 				actions.push(action("pick", "New role", "enter", true));
+				break;
+			case "taskModel": {
+				const exact = hub.taskModelInfo(row.entry).model !== undefined;
+				actions.push(
+					exact ? action("pick", "Task default", "enter", true) : undefined,
+					exact ? action("thinking", "Effort cap", "t") : undefined,
+					hub.taskAllowEditable() ? action("clear", "Remove", "x") : undefined,
+					compaction,
+					hub.taskAllowEditable() ? action("new", "Add model", "n") : undefined,
+				);
+				break;
+			}
+			case "newTaskModel":
+				actions.push(action("pick", "Add task model", "enter", true));
 				break;
 		}
 		return present([...actions, closeAction()]);
@@ -300,6 +324,13 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 					{ s: "mono", t: strip.item.id },
 					{ s: "muted", t: " to" },
 				];
+	} else if (strip.kind === "cap") {
+		const reach = capStripReach(strip.alsoCaps);
+		label = [
+			{ s: "muted", t: "Effort cap for " },
+			{ s: "mono", t: strip.key },
+			...(reach ? [{ s: "warning", t: ` (${reach})` }] : []),
+		];
 	} else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");
 		label = [
@@ -323,6 +354,7 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 			const dot = level !== undefined ? thinkingDotToken(level) : undefined;
 			const on =
 				chip.action === "unassign" ||
+				(strip.kind === "cap" && chip.effort === strip.initial) ||
 				(strip.kind === "thinking" &&
 					chip.thinkingLevel !== undefined &&
 					chip.thinkingLevel === strip.initialThinkingLevel);
@@ -347,6 +379,23 @@ function rolePickerItems(hub: ModelHubState): TspPickerItem[] {
 			case "newFallback":
 				items.push({ id, label: "New fallback chain…", icon: "plus", tone: "muted" });
 				return;
+			case "newTaskModel":
+				items.push({ id, label: "Add task model…", icon: "plus", tone: "muted" });
+				return;
+			case "taskModel": {
+				// A plain model id; the effort cap shows in the preview, the Thinking column stays empty.
+				const info = hub.taskModelInfo(row.entry);
+				items.push({
+					id,
+					label: sanitizeDisplaySingleLine(row.entry),
+					mono: true,
+					// The detail column is narrow in native hosts; the preview carries the long note.
+					...(info.status === "granted"
+						? {}
+						: { detail: TASK_MODEL_STATUS_NOTES[info.status].short, tone: "muted" as const }),
+				});
+				return;
+			}
 			case "chainKey":
 				items.push({ id, label: row.role, mono: true, icon: "git-branch", detail: "fallback chain" });
 				return;
@@ -391,6 +440,16 @@ function rolePickerItems(hub: ModelHubState): TspPickerItem[] {
 
 /** Roles-view order: separators become group heads (chat roles, kind roles, model fallback chains). */
 function rolePickerOrder(hub: ModelHubState): (string | TspPickerGroup)[] {
+	if (hub.taskView()) {
+		const order: (string | TspPickerGroup)[] = [{ group: "taskRole", label: "Task role", count: 1 }];
+		const picks = { group: "task", label: "Per-call models · per-call picks don't fall back", count: 0 };
+		hub.rolesRows.forEach((row, index) => {
+			if (row.kind === "separator") order.push(picks);
+			else order.push(rolesRowKey(row, index));
+			if (row.kind === "taskModel") picks.count++;
+		});
+		return order;
+	}
 	const order: (string | TspPickerGroup)[] = [];
 	let head: { group: string; label: string; count: number } | undefined;
 	const open = (group: string, label: string): void => {
@@ -480,6 +539,45 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 				/>,
 			);
 			break;
+		case "taskModel": {
+			const info = hub.taskModelInfo(row.entry);
+			if (info.model) children.push(...modelPreview(hub.browser, itemOf(info.model), "full", hub.currentSelector));
+			else
+				children.push(
+					<text spans={[{ s: "mono", t: sanitizeDisplaySingleLine(row.entry) }]} role="omp.picker.title" />,
+				);
+			children.push(
+				<kv
+					items={[
+						{ k: [{ s: "muted", t: "Task default" }], v: info.isDefault ? "yes" : "no" },
+						...(info.status === "granted"
+							? []
+							: [
+									{
+										k: [{ s: "muted" as const, t: "Per-call pick" }],
+										v: TASK_MODEL_STATUS_NOTES[info.status].long,
+									},
+								]),
+						{
+							k: [{ s: "muted", t: "Effort cap" }],
+							v: info.cap
+								? `${info.cap.effort}${info.cap.own ? "" : " (from task.maxEffort or a pattern)"}`
+								: "none",
+						},
+						...(hub.strip?.kind === "cap" && hub.strip.alsoCaps.length > 0
+							? [{ k: [{ s: "muted" as const, t: "Cap also applies to" }], v: hub.strip.alsoCaps.join(", ") }]
+							: []),
+					]}
+				/>,
+			);
+			break;
+		}
+		case "newTaskModel":
+			children.push(
+				<text role="omp.picker.title" text="Add task model" />,
+				<text spans={[{ s: "muted", t: hub.taskFootnote() }]} wrap="word" />,
+			);
+			break;
 	}
 	return children;
 }
@@ -512,6 +610,7 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		if (hub.assignmentPending) return "Applying model…";
 		const assigning = hub.assigning;
 		if (assigning !== null) {
+			if (assigning.kind === "taskModel") return "Adding a task model — pick the model";
 			if (assigning.kind === "fallbackKey") return "New fallback chain — pick the model it protects";
 			const info = hub.source.getRoleInfo(assigning.role);
 			const verb =
@@ -533,6 +632,7 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 				{ s: "muted", t: `F6 manages access at ${manageUrl}` },
 			];
 		}
+		if (hub.taskView()) return hub.taskSummary();
 		const presets = rolesView ? hub.presets() : undefined;
 		if (presets && presets.names.length > 0)
 			return [
@@ -548,7 +648,7 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		title: "Models",
 		subtitle: subtitle(),
 		icon: "cpu",
-		noun: rolesView ? "roles" : "models",
+		noun: hub.taskView() ? "task models" : rolesView ? "roles" : "models",
 		size: "lg",
 		layout: "rows",
 		preview: "side",
@@ -566,11 +666,14 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 		const row = hub.rolesRows[hub.roleIndex];
 		return {
 			...base,
-			tabs: ROLE_TABS.map(tab => ({
+			tabs: hub.roleTabs().map(tab => ({
 				id: tab,
-				label: tab === "all" ? "All" : tab === "chat" ? "Chat" : "Kinds",
-				count: hub.visibleRoleIds().filter(role => tab === "all" || hub.source.getRoleInfo(role).section === tab)
-					.length,
+				label: tab === "all" ? "All" : tab === "chat" ? "Chat" : tab === "kind" ? "Kinds" : "Task",
+				count:
+					tab === "task"
+						? (hub.source.taskModels?.allow.length ?? 0)
+						: hub.visibleRoleIds().filter(role => tab === "all" || hub.source.getRoleInfo(role).section === tab)
+								.length,
 			})),
 			tab: hub.roleTab,
 			columns: ROLE_PICKER_COLUMNS,

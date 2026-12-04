@@ -16,14 +16,15 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import {
+	capStripReach,
 	COMPACTION_INPUT_HINT,
 	compactionConfirmPending,
 	MODEL_KIND_TABS,
 	type ModelHubState,
 	NAME_INPUT_HINT,
-	ROLE_TABS,
 	type SidebarEntry,
 	type StripState,
+	TASK_MODEL_STATUS_NOTES,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { keyLabel } from "../../keys/hints";
@@ -38,6 +39,7 @@ import {
 	hubSidebarRows,
 } from "./hub-frame";
 import { modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 
 /** What the hub's picker carries in `term`. */
 export type ModelHubTerm = {
@@ -95,6 +97,8 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 	if (assigning !== null) {
 		const enter = keyLabel(theme, "enter");
 		const cancel = bindingGlyph("tui.select.cancel", "escape", theme);
+		if (assigning.kind === "taskModel")
+			return cut(theme.style("accent", ` Adding a task model — ${enter} adds the model, ${cancel} cancels`));
 		if (assigning.kind === "fallbackKey")
 			return cut(
 				theme.style("accent", ` New fallback chain — ${enter} picks the model it protects, ${cancel} cancels`),
@@ -120,7 +124,9 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 			text = `Recently used models${scoped}`;
 			break;
 		case "roles":
-			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
+			text = hub.taskView()
+				? `Task models · ${hub.taskSummary()}`
+				: "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
 			break;
 		case "provider":
 			text = entry.locked
@@ -154,14 +160,16 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		names.length > 0
 			? `   ${theme.style("dim", "Preset:")} ${active ? theme.style("accent", active) : theme.style("muted", "custom")}  ${theme.style("dim", presetKeys)}`
 			: "";
+	const tabIds = hub.roleTabs();
 	const tabs = segmentTrack(
 		theme,
-		ROLE_TABS.map(tab => (tab === "kind" ? "kinds" : tab)),
-		Math.max(0, ROLE_TABS.indexOf(hub.roleTab)),
+		tabIds.map(tab => (tab === "kind" ? "kinds" : tab)),
+		Math.max(0, tabIds.indexOf(hub.roleTab)),
 	);
+	const taskView = hub.taskView();
 	const lines = [
 		cut(
-			`${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${preset}`,
+			`${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${taskView ? "" : preset}`,
 		),
 	];
 	let tagWidth = 0;
@@ -181,14 +189,41 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		const cursor = selected && listFocused ? theme.style("accent", symbol("nav.cursor")) : " ";
 		switch (row.kind) {
 			case "separator":
-				lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
+				if (taskView) {
+					// The task tab's one separator heads the per-call models.
+					const head = " Per-call models · per-call picks don't fall back ";
+					lines.push(
+						cut(
+							`   ${theme.style("dim", head)}${theme.style("border", "─".repeat(Math.max(1, width - 6 - head.length)))}`,
+						),
+					);
+				} else lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
 				continue;
 			case "newRole":
-			case "newFallback": {
-				const label = row.kind === "newRole" ? "+ New role…" : "+ New fallback…";
+			case "newFallback":
+			case "newTaskModel": {
+				const label =
+					row.kind === "newRole"
+						? "+ New role…"
+						: row.kind === "newFallback"
+							? "+ New fallback…"
+							: "+ Add task model…";
 				lines.push(
 					finishRow(theme, ` ${cursor} ${theme.style(selected ? "accent" : "dim", label)}`, width, hovered),
 				);
+				continue;
+			}
+			case "taskModel": {
+				const info = hub.taskModelInfo(row.entry);
+				const warning = info.status === "granted" ? undefined : TASK_MODEL_STATUS_NOTES[info.status].long;
+				// The raw entry stays the key for removal; only its label is cleaned for the terminal.
+				const entryLabel = sanitizeDisplaySingleLine(row.entry);
+				const slash = info.kind === "exact" ? entryLabel.lastIndexOf("/") : -1;
+				const tail = entryLabel.slice(slash + 1);
+				const value = `${theme.style("dim", entryLabel.slice(0, slash + 1))}${selected ? theme.style("accent", tail) : tail}`;
+				const note = warning ? theme.style("warning", `  ${warning}`) : "";
+				const dot = theme.style(warning ? "warning" : "dim", symbol("status.shadowed"));
+				lines.push(finishRow(theme, ` ${cursor} ${dot} ${value}${note}`, width, hovered));
 				continue;
 			}
 			case "chainKey": {
@@ -250,7 +285,8 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		lines.push(cut(theme.style("dim", `   ${parts.join("   ")}`)));
 	}
 	while (lines.length < rows - 1) lines.push("");
-	if (rows >= 2) {
+	if (rows >= 2 && taskView) lines[rows - 1] = cut(theme.style("dim", `  ${hub.taskFootnote()}`));
+	else if (rows >= 2) {
 		const cycleKey = keyLabel(theme, "ctrl+p");
 		if (cycle.length > 0) {
 			const selectedRow = hub.rolesRows[hub.roleIndex];
@@ -347,6 +383,7 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		const choose = keyLabels(theme, ["left", "right"]);
 		if (strip.kind === "role") return `${choose} choose · ${enter} assign/clear · ${cancel} cancel`;
 		if (strip.kind === "scope") return `${choose} save scope · ${enter} choose · ${cancel} cancel`;
+		if (strip.kind === "cap") return `${choose} effort cap · ${enter} save · ${cancel} cancel`;
 		return `${choose} thinking level · ${enter} apply · ${cancel} keep`;
 	}
 	const assigning = hub.assigning;
@@ -359,7 +396,9 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 				? "pick fallback"
 				: assigning.kind === "fallbackKey"
 					? "pick the protected model"
-					: "assign";
+					: assigning.kind === "taskModel"
+						? "add task model"
+						: "assign";
 		return `${enter} ${pick} · ${browse}`;
 	}
 	const entry = hub.activeEntry();
@@ -376,6 +415,13 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 			const thinking = hub.resolveFallbackEntry(row.role, row.chainIndex) ? " · t thinking" : "";
 			return `${upDown} rows · ${enter} replace · f add another · x remove${thinking}${compaction} · [/] reorder · ${left} providers`;
 		}
+		if (row?.kind === "taskModel") {
+			const exact = hub.taskModelInfo(row.entry).model !== undefined;
+			const edits = exact ? `${enter} task default · t effort cap · ` : "";
+			const list = hub.taskAllowEditable() ? "x remove · n add model" : "list is read-only";
+			return `${upDown} rows · ${edits}${list}${compaction} · ${kind} tabs`;
+		}
+		if (row?.kind === "newTaskModel") return `${upDown} rows · ${enter} add a task model · ${left} providers`;
 		if (row?.kind === "chainKey")
 			return `${upDown} rows · ${keyLabels(theme, ["enter", "f"])} add fallback · x clear chain · ${left} providers`;
 		if (row?.kind === "newFallback")
@@ -422,17 +468,22 @@ export function stripRow(
 	}
 	let prefix: string;
 	if (strip.kind === "role") prefix = `${theme.style("accent", strip.item.id)}${theme.style("dim", " →")} `;
-	else {
+	else if (strip.kind === "cap") {
+		const reach = capStripReach(strip.alsoCaps);
+		prefix = `${theme.style("accent", strip.key)}${theme.style("dim", " effort cap")}${reach ? theme.style("warning", ` (${reach})`) : ""}${theme.style("dim", " →")} `;
+	} else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");
 		prefix = `${theme.fg(info.color ?? "muted", (info.tag ?? strip.role ?? "").toLowerCase())}${theme.style("dim", ` · ${strip.item.id} →`)} `;
 	}
 	const symbol = (key: string): string => theme.symbols.symbol(key);
 	const chips = strip.chips.map(chip => spansText(theme, hub.chipSpans(chip, symbol)));
-	const start = hubChipWindowStart(
-		chips.map(chip => visibleWidth(` ${chip} `)),
-		strip.index,
-		Math.max(1, width - visibleWidth(prefix)),
-	);
+	const widths = chips.map(chip => visibleWidth(` ${chip} `));
+	// The prefix (a long key plus its reach notice) never crowds out the selected chip: keep room for
+	// the widest chip in brackets behind a `… ` marker, so the chip Enter saves stays visible.
+	const reserve = Math.max(0, ...widths) + 2 + 3;
+	if (visibleWidth(prefix) > width - reserve)
+		prefix = `${truncate(prefix, Math.max(1, width - reserve - 1), theme.symbols.ellipsis)} `;
+	const start = hubChipWindowStart(widths, strip.index, Math.max(1, width - visibleWidth(prefix)));
 	return hubChipRow(theme, width, prefix, chips, strip.index, start);
 }
 
