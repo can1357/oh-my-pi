@@ -74,7 +74,7 @@
 
 ### Fixed
 
-- Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a tab the parent opened can still be opened by its subagents
+- Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a tab the parent opened can still be opened by its subagents ([#21676](https://github.com/can1357/oh-my-pi/pull/21676) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.3] - 2026-12-04
 
