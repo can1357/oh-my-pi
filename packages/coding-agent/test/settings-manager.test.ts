@@ -282,7 +282,7 @@ const migrationCases: MigrationCase[] = [
 		{ providers: { webSearchOrder: ["exa"] }, "providers.webSearchOrder": ["gemini"] },
 		{ modelRoles: { web: webExaCandidates[0] }, "retry.fallbackChains": { web: webExaCandidates.slice(1) } },
 	],
-	// Legacy defaults are dropped without materializing kind roles.
+	// Legacy defaults are dropped without materializing kind roles; the live `webSearchExclude` keeps its explicit `[]`.
 	[
 		{
 			providers: {
@@ -302,7 +302,7 @@ const migrationCases: MigrationCase[] = [
 			stt: { modelName: "parakeet" },
 		},
 		{ modelRoles: {}, "retry.fallbackChains": {} },
-		{ modelRoles: undefined, retry: undefined, providers: undefined, stt: undefined },
+		{ modelRoles: undefined, retry: undefined, providers: { webSearchExclude: [] }, stt: undefined },
 	],
 ];
 
@@ -1365,6 +1365,20 @@ describe("Settings", () => {
 			expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(["brave"]);
 			expect(cfgModelRoles.get(settings)).toEqual({ web: "web/kagi" });
 			expect(cfgRetryFallbackChains.get(settings)).toEqual({ web: [] });
+		});
+
+		it.each([
+			["project settings.json", {}],
+			["a runtime override", { overrides: { "providers.webSearchExclude": [] } }],
+		] as const)("lets %s clear an inherited webSearchExclude with []", async (source, options) => {
+			await writeSettings({ providers: { webSearchExclude: ["brave"] } });
+			if (source === "project settings.json") {
+				await Bun.write(projectSettingsJson(), JSON.stringify({ providers: { webSearchExclude: [] } }));
+			}
+
+			const settings = await init(options);
+
+			expect(cfgProvidersWebSearchExclude.get(settings)).toEqual([]);
 		});
 	});
 
