@@ -603,14 +603,21 @@ export type TabOpener = Pick<
 >;
 
 /**
- * Whether an open naming `tab` may take it over. Tab names are one namespace across the agents of a process, so an
- * agent's open takes over its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a subagent
- * by name), and is refused another agent's: it would drive or close a page that agent is still using.
+ * Refuses an open naming `tab` that would take over another agent's tab. Tab names are one namespace across the agents
+ * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
+ * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
+ * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
+ * tab would belong to the caller and close the page the ancestor may still be using.
  */
-export function claimTabName(tab: TabSession, opener: TabOpener): "own" | "ancestor" {
-	if (!tab.ownerSessionId || !opener.ownerSessionId || tab.ownerSessionId === opener.ownerSessionId) return "own";
-	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) return "ancestor";
+export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
+	if (!tab.ownerSessionId || !opener.ownerSessionId || tab.ownerSessionId === opener.ownerSessionId) return;
 	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
+	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
+		if (use === "reuse") return;
+		throw new ToolError(
+			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
+		);
+	}
 	throw new ToolError(
 		`Tab ${JSON.stringify(tab.name)} is open in another agent${owner}; open your own tab under another name.`,
 	);
@@ -684,17 +691,19 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
-		claimTabName(existing, opts);
+		claimTabName(existing, opts, "reuse");
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
 			throw existing.ternTab.rendererFailure;
 		}
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
 			if (existing.backend === "cmux" && existing.cmuxAttachedSurface !== requestedCmuxSurface) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
@@ -702,6 +711,7 @@ async function acquireTabImpl(
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
@@ -809,6 +819,7 @@ async function acquireTabImpl(
 				return { tab: tabs.get(name)!, created: false, note };
 			}
 		} else {
+			claimTabName(existing, opts, "replace");
 			if (existing.browser === browser) {
 				holdBrowser(browser);
 				tempHold = true;
