@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Bash and eval no longer wait for daemon startup when the operating system denies access to the daemon socket.
+- Bash and eval no longer wait for daemon startup when the operating system denies access to the daemon socket ([#21720](https://github.com/can1357/oh-my-pi/pull/21720) by [@mrcfps](https://github.com/mrcfps)).
 
 ## [19.4.3] - 2026-12-04
 
