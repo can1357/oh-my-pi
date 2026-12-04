@@ -159,6 +159,12 @@ describe("EvalTool printed views", () => {
 		expect(resultText(await execute(blank, [{ type: "status", event: { op: "log", message: "done" } }]))).toBe(
 			"log():\ndone",
 		);
+
+		// Printed text and an exit notice that leave no room for the count leave the log lines out.
+		const full = `${"p".repeat(DEFAULT_MAX_BYTES - 40)}\n`;
+		const failed = resultText(await execute(full, logged, { exitCode: 1 }));
+		expect(Buffer.byteLength(failed)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+		expect(failed).not.toContain("log()");
 	});
 
 	it("still answers (no output) for a cell whose only events are not log() lines", async () => {
