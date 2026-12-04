@@ -12,6 +12,7 @@ import {
 	hashPath,
 	TempDir,
 } from "@oh-my-pi/pi-utils";
+import { projectKeyOf } from "../src/hindsight/bank";
 import { readSessionHeaderPrefix } from "../src/session/session-header-id";
 import { sessionDirForCwd } from "../src/session/session-paths";
 import { tryAcquireSessionLease } from "../src/session/session-storage";
@@ -325,36 +326,15 @@ test("virtual move rebases OMP state for a directory the caller already moved", 
 	});
 });
 
-test("moves the folder's Hindsight memories to the new project tag, again on a second move", async () => {
-	// Its own repository: the temp folder sits inside this checkout, whose name would be the tag.
-	expect(Bun.spawnSync(["git", "init", "-q", source]).exitCode).toBe(0);
-	const id = crypto.randomUUID();
-	await Bun.write(sessionFile(source, id), newJournal(source, id, ""));
-	const docs = [
-		{
-			id: "legacy",
-			tags: ["project:before"],
-			memory_unit_count: 3,
-			document_metadata: { session_id: id },
-		},
-		{
-			id: "by-root",
-			tags: ["project:before", "team:x"],
-			memory_unit_count: 2,
-			document_metadata: { session_id: "fresh", project_root: source },
-		},
-		{
-			id: "other",
-			tags: ["project:before"],
-			memory_unit_count: 5,
-			document_metadata: { session_id: "elsewhere" },
-		},
-	];
+/** A fake Hindsight server over `docs`: listing by tag with offsets, PATCH applying remove then add. */
+function fakeHindsight(docs: { id: string; tags: string[]; [key: string]: unknown }[]) {
+	const requests: string[] = [];
 	const patches: { id: string; body: { add_tags: string[]; remove_tags: string[] } }[] = [];
-	using server = Bun.serve({
+	const server = Bun.serve({
 		port: 0,
 		async fetch(request) {
 			const url = new URL(request.url);
+			requests.push(`${request.method} ${url.pathname}`);
 			const id = decodeURIComponent(url.pathname.split("/").pop() ?? "");
 			if (request.method === "PATCH") {
 				const body = (await request.json()) as { add_tags: string[]; remove_tags: string[] };
@@ -368,27 +348,82 @@ test("moves the folder's Hindsight memories to the new project tag, again on a s
 			return Response.json({ items: docs.filter(doc => tag && doc.tags.includes(tag)).slice(offset) });
 		},
 	});
+	return { server, requests, patches };
+}
+
+async function hindsightConfig(port: number | undefined): Promise<void> {
 	await Bun.write(
 		path.join(agentDir, "config.yml"),
-		`memory:\n  backend: hindsight\nhindsight:\n  apiUrl: http://127.0.0.1:${server.port}\n  scoping: per-project-tagged\n`,
+		`memory:\n  backend: hindsight\nhindsight:\n  apiUrl: http://127.0.0.1:${port}\n  scoping: per-project-tagged\n`,
 	);
+}
+
+test("leaves Hindsight alone without --memories", async () => {
+	const fake = fakeHindsight([{ id: "a", tags: ["project:before"] }]);
+	using _server = fake.server;
+	await hindsightConfig(fake.server.port);
 
 	const result = await cli(source, destination);
 
 	expect(result.code).toBe(0);
+	expect(fake.requests).toEqual([]);
+	expect(result.stderr).toBe("");
+});
+
+test("refuses --memories before moving when the project's own settings choose the server", async () => {
+	const fake = fakeHindsight([]);
+	using _server = fake.server;
+	await hindsightConfig(fake.server.port);
+	await Bun.write(path.join(source, ".omp", "config.yml"), "hindsight:\n  apiUrl: http://127.0.0.1:9/\n");
+
+	const result = await cli("--memories", source, destination);
+
+	expect(result.code).not.toBe(0);
+	expect(result.stderr).toContain("the project's own settings choose hindsight.apiUrl");
+	expect(fake.requests).toEqual([]);
+	expect(await Bun.file(path.join(source, "nested", "keep.txt")).text()).toBe("workspace data");
+});
+
+test("--memories moves the folder's Hindsight memories to the new project tag, again on a second move", async () => {
+	// Its own repository: the temp folder sits inside this checkout, whose name would be the tag.
+	expect(Bun.spawnSync(["git", "init", "-q", source]).exitCode).toBe(0);
+	const id = crypto.randomUUID();
+	await Bun.write(sessionFile(source, id), newJournal(source, id, ""));
+	const docs = [
+		{ id: "legacy", tags: ["project:before"], memory_unit_count: 3, document_metadata: { session_id: id } },
+		{
+			id: "by-key",
+			tags: ["project:before", "team:x"],
+			memory_unit_count: 2,
+			document_metadata: { session_id: "fresh", project_key: projectKeyOf(source) },
+		},
+		{
+			id: "other",
+			tags: ["project:before"],
+			memory_unit_count: 5,
+			document_metadata: { session_id: "elsewhere", project_key: "another-install" },
+		},
+	];
+	const fake = fakeHindsight(docs);
+	using _server = fake.server;
+	await hindsightConfig(fake.server.port);
+
+	const result = await cli("--memories", source, destination);
+
+	expect(result.code).toBe(0);
 	expect(result.stdout.trim()).toBe(destination);
 	const tag = `project:${path.basename(destination).toLowerCase()}`;
-	expect(patches.map(({ id }) => id).toSorted()).toEqual(["by-root", "legacy"]);
-	expect(patches[0].body).toEqual({ add_tags: [tag], remove_tags: ["project:before"] });
+	expect(fake.patches.map(({ id }) => id).toSorted()).toEqual(["by-key", "legacy"]);
+	expect(fake.patches[0].body).toEqual({ add_tags: [tag], remove_tags: ["project:before"] });
 	expect(result.stderr).toContain(`moved 2 document(s) (5 memories) from project:before to ${tag}`);
 
-	// `by-root`'s metadata still names the first path; the root the first move recorded locally wins.
+	// `by-key`'s key still names the first path; the root the first move recorded locally wins.
 	const third = path.join(root, "third");
-	const again = await cli(destination, third);
+	const again = await cli("--memories", destination, third);
 	expect(again.code).toBe(0);
 	expect(Object.fromEntries(docs.map(doc => [doc.id, doc.tags]))).toEqual({
 		legacy: ["project:third"],
-		"by-root": ["team:x", "project:third"],
+		"by-key": ["team:x", "project:third"],
 		other: ["project:before"],
 	});
 });

@@ -66,7 +66,7 @@ export class RemoteHindsightSessionState
 		retainTags: "get",
 		recallTags: "get",
 		recallTagsMatch: "get",
-		projectRoot: "get",
+		projectKey: "get",
 		config: "get",
 		lastRecallSnippet: "get",
 		mentalModelsSnippet: "get",

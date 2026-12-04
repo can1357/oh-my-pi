@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { computeBankScope, ensureBankExists } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
+import { computeBankScope, ensureBankExists, projectKeyOf } from "@oh-my-pi/pi-coding-agent/hindsight/bank";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { hindsightConfig as config } from "./helpers/ucodingagen25";
@@ -52,7 +52,7 @@ describe("computeBankScope", () => {
 			retainTags: [`project:${label}`],
 			recallTags: [`project:${label}`],
 			recallTagsMatch: "any",
-			...(cwd ? { projectRoot: cwd } : {}),
+			...(cwd ? { projectKey: projectKeyOf(cwd) } : {}),
 		});
 	});
 

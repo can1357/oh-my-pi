@@ -1,17 +1,19 @@
 /**
- * Carry Hindsight project tags across `omp mv`.
+ * `omp mv --memories`: carry Hindsight project tags across a folder move.
  *
  * `per-project-tagged` scoping names a project by its root folder (`bank.ts`), so renaming that
  * folder leaves every memory under the old `project:` tag, which no session in the new folder
- * recalls. After a move, this finds the documents that belong to the moved folder and swaps
+ * recalls. After the move, this finds the documents that belong to the moved folder and swaps
  * their tag.
  *
- * A document's root is the folder its current tag names. Retains record it as `project_root`
- * metadata, which cannot change afterwards, so a move records each moved document's new root
- * locally (the `hindsight_document_roots` table of the history database) and later moves read
- * that first. A document belongs to the moved folder when its root lies inside it, or, for
- * documents retained before `project_root` existed, when its `session_id` is a moved session's.
- * Documents of another folder that shares the old name keep their tag.
+ * Retains record `project_key`, a hash of the install id and the root's real path. Before the
+ * move this collects the keys of the roots inside the moved folder (its own and its moved
+ * sessions'), so a document matches by key without the path ever leaving the machine, and a
+ * folder of the same path on another machine never matches. Metadata cannot change once
+ * retained, so a move records each moved document's new root locally (the
+ * `hindsight_document_roots` table of the history database) and later moves read that first.
+ * Documents retained before `project_key` existed match through a moved session whose root lies
+ * inside the moved folder.
  */
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
@@ -19,28 +21,45 @@ import * as path from "node:path";
 import { getHistoryDbPath, relativePathWithinNormalizedRoot, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { Settings } from "../config/settings";
+import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgHindsightApiUrl } from "./settings";
 import type { MovedSession } from "../session/project-move";
-import { computeBankScope, projectTagOf } from "./bank";
-import { createHindsightClient, type HindsightClientApi } from "./client";
-import { isHindsightConfigured, loadHindsightConfig } from "./config";
+import { computeBankScope, projectKeyOf, projectTagOf } from "./bank";
+import { createHindsightClient, type HindsightApi } from "./client";
+import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
 import { destinationKey } from "./outbox";
 
 const PAGE = 100;
+/** How long a move waits for retains the server accepted but has not stored yet. */
+const SETTLE_MS = 60_000;
+const SETTLE_POLL_MS = 1_000;
+
+/** The client calls a retag makes. */
+export type ProjectMemoryClient = Pick<
+	HindsightApi,
+	"listDocuments" | "updateDocument" | "getDocument" | "listOperations"
+>;
 
 export interface ProjectMemoryMove {
 	bankId: string;
 	/** The moved folder before and after the move; `from` may list the given and the real path. */
 	from: readonly string[];
 	to: string;
-	/** Roots earlier moves recorded, by document id; they win over `project_root` metadata. */
+	/** Roots earlier moves recorded, by document id; they win over the retained metadata. */
 	knownRoots: ReadonlyMap<string, string>;
-	/** Tags the moved folder's documents can carry: the folder's own and each moved session's. */
+	/** Old roots inside the moved folder by their `project_key`: the tag each carried and its real path. */
+	keys: ReadonlyMap<string, { tag: string; root: string }>;
+	/** Tags the moved folder's documents can carry: those of the roots in `keys`. */
 	oldTags: ReadonlySet<string>;
-	/** Moved sessions by journal id: their tag before the move and their working directory after it. */
-	sessions: ReadonlyMap<string, { tag: string; movedCwd: string }>;
+	/** Moved sessions by journal id whose old root lies inside the moved folder: that root's tag and the root. */
+	sessions: ReadonlyMap<string, { tag: string; root: string }>;
 	/** The project tag of a directory after the move, and the folder it names. */
 	scopeAfter: (directory: string) => { tag: string; root: string };
+	/** How long to wait for accepted retains before scanning; default one minute. */
+	settleMs?: number;
+	/** Persists the moved documents' new roots; called once, before any update is sent. */
+	recordRoots?: (roots: readonly { id: string; root: string }[]) => void;
 }
 
 export interface ProjectMemoryMoveResult {
@@ -52,6 +71,8 @@ export interface ProjectMemoryMoveResult {
 	unscanned: { tag: string; error: string }[];
 	/** New roots of the documents that moved, retagged or not, for later moves. */
 	roots: { id: string; root: string }[];
+	/** Retains were still processing when the wait ran out; documents they create keep the old tag. */
+	unsettled: boolean;
 }
 
 interface Retag {
@@ -67,11 +88,11 @@ interface DocumentItem {
 	id?: unknown;
 	tags?: unknown;
 	memory_unit_count?: unknown;
-	document_metadata?: { project_root?: unknown; session_id?: unknown } | null;
+	document_metadata?: { project_key?: unknown; session_id?: unknown } | null;
 }
 
 /** Lists every document carrying `tag`; all pages are read before any update shifts the offsets. */
-async function documentsTagged(client: HindsightClientApi, bankId: string, tag: string): Promise<DocumentItem[]> {
+async function documentsTagged(client: ProjectMemoryClient, bankId: string, tag: string): Promise<DocumentItem[]> {
 	const items: DocumentItem[] = [];
 	for (let offset = 0; ; offset += PAGE) {
 		const page = await client.listDocuments(bankId, { tags: [tag], tagsMatch: "any_strict", limit: PAGE, offset });
@@ -81,19 +102,50 @@ async function documentsTagged(client: HindsightClientApi, bankId: string, tag: 
 	}
 }
 
+function errorText(error: unknown): string {
+	return memoryNoticeErrorText(error instanceof Error ? error.message : String(error));
+}
+
+/**
+ * Waits, up to `timeoutMs`, until the bank has no retain the server accepted but has not turned
+ * into a document yet: one created after the scan would keep the old tag. False on timeout.
+ */
+async function retainsSettled(client: ProjectMemoryClient, bankId: string, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		let busy = false;
+		// Pending first: a retain that starts processing between the two reads is still seen.
+		for (const status of ["pending", "processing"]) {
+			const page = await client.listOperations(bankId, status);
+			const operations = Array.isArray(page.operations) ? page.operations : [];
+			// Past one page of 100, unseen operations may be retains.
+			busy ||=
+				(typeof page.total === "number" && page.total > operations.length) ||
+				operations.some(
+					(op: { operation_type?: unknown }) =>
+						typeof op?.operation_type === "string" && op.operation_type.includes("retain"),
+				);
+		}
+		if (!busy) return true;
+		if (Date.now() >= deadline) return false;
+		await Bun.sleep(SETTLE_POLL_MS);
+	}
+}
+
 export async function moveProjectMemories(
-	client: HindsightClientApi,
+	client: ProjectMemoryClient,
 	move: ProjectMemoryMove,
 ): Promise<ProjectMemoryMoveResult> {
-	const result: ProjectMemoryMoveResult = { moved: [], failed: [], unscanned: [], roots: [] };
+	const result: ProjectMemoryMoveResult = { moved: [], failed: [], unscanned: [], roots: [], unsettled: false };
 	const retags = new Map<string, Retag>();
 	const seen = new Set<string>();
+	result.unsettled = !(await retainsSettled(client, move.bankId, move.settleMs ?? SETTLE_MS).catch(() => false));
 	for (const oldTag of move.oldTags) {
 		let documents: DocumentItem[];
 		try {
 			documents = await documentsTagged(client, move.bankId, oldTag);
 		} catch (error) {
-			result.unscanned.push({ tag: oldTag, error: error instanceof Error ? error.message : String(error) });
+			result.unscanned.push({ tag: oldTag, error: errorText(error) });
 			continue;
 		}
 		for (const doc of documents) {
@@ -101,25 +153,26 @@ export async function moveProjectMemories(
 			// A document is taken once, under the tag that names its root; another of its tags may come first.
 			if (typeof id !== "string" || seen.has(id) || !Array.isArray(tags) || !tags.includes(oldTag)) continue;
 			const metadata = doc.document_metadata ?? {};
-			const recorded =
-				move.knownRoots.get(id) ?? (typeof metadata.project_root === "string" ? metadata.project_root : undefined);
+			// The owner: a root an earlier move recorded wins; else the key's or the legacy session's.
+			// Each names the tag it carried, and a document under another tag is not this owner's.
+			const known = move.knownRoots.get(id);
+			let owner: { tag: string; root: string } | undefined;
+			if (known !== undefined)
+				owner = {
+					tag: `project:${path.basename(known).toLowerCase()}`,
+					root: resolveEquivalentPath(known, { throughMissing: true }),
+				};
+			else if (typeof metadata.project_key === "string") owner = move.keys.get(metadata.project_key);
+			else if (typeof metadata.session_id === "string") owner = move.sessions.get(metadata.session_id);
+			if (owner === undefined || owner.tag !== oldTag) continue;
+			const { root } = owner;
 			let movedDir: string | undefined;
-			if (recorded !== undefined) {
-				// Retains record the root as the session spelled it (`/tmp` or `/private/tmp`); the folder
-				// is gone by now, so its symlinked parents resolve through the missing suffix.
-				const root = resolveEquivalentPath(recorded, { throughMissing: true });
-				// The tag names this root; another tag on the document is not ours to move.
-				if (`project:${path.basename(root).toLowerCase()}` !== oldTag) continue;
-				for (const from of move.from) {
-					const relative = relativePathWithinNormalizedRoot(from, root);
-					if (relative !== null) {
-						movedDir = path.join(move.to, relative);
-						break;
-					}
+			for (const from of move.from) {
+				const relative = relativePathWithinNormalizedRoot(from, root);
+				if (relative !== null) {
+					movedDir = path.join(move.to, relative);
+					break;
 				}
-			} else if (typeof metadata.session_id === "string") {
-				const session = move.sessions.get(metadata.session_id);
-				if (session?.tag === oldTag) movedDir = session.movedCwd;
 			}
 			if (movedDir === undefined) continue;
 			seen.add(id);
@@ -133,15 +186,23 @@ export async function moveProjectMemories(
 		}
 	}
 
+	// Recorded before any update and whatever its outcome: a PATCH that applies while its reply
+	// (or this process) is lost must not leave the document behind its recorded root.
+	for (const retag of retags.values()) result.roots.push({ id: retag.id, root: retag.root });
+	move.recordRoots?.(result.roots);
 	const totals = new Map<string, ProjectMemoryMoveResult["moved"][number]>();
 	for (const retag of retags.values()) {
 		try {
 			await client.updateDocument(move.bankId, retag.id, { removeTags: [retag.from], addTags: [retag.to] });
 		} catch (error) {
-			result.failed.push({ id: retag.id, error: error instanceof Error ? error.message : String(error) });
-			continue;
+			// The server may have applied the update and lost the reply: read the document once.
+			const current = await client.getDocument(move.bankId, retag.id).catch(() => null);
+			const tags = current?.tags;
+			if (!Array.isArray(tags) || !tags.includes(retag.to) || tags.includes(retag.from)) {
+				result.failed.push({ id: retag.id, error: errorText(error) });
+				continue;
+			}
 		}
-		result.roots.push({ id: retag.id, root: retag.root });
 		const key = `${retag.from}\0${retag.to}`;
 		const total = totals.get(key) ?? { from: retag.from, to: retag.to, documents: 0, memories: 0 };
 		total.documents += 1;
@@ -196,81 +257,118 @@ export function writeDocumentRoots(destination: string, roots: readonly { id: st
 	})();
 }
 
+/**
+ * The settings a retag depends on; source and destination must agree on all of them. The server
+ * must come from the operator (environment, own config, `--config`), never from a project's own
+ * `.omp` settings: the token goes with every request.
+ */
+function target(
+	settings: Settings,
+	directory: string,
+): (HindsightConfig & { hindsightApiUrl: string; bankId: string }) | string {
+	if (cfgMemoryBackend.get(settings) !== "hindsight") return "memory.backend is not hindsight";
+	if (cfgHindsightApiUrl.provenance(settings) === "project")
+		return "the project's own settings choose hindsight.apiUrl; set it in your config or HINDSIGHT_API_URL";
+	const config = loadHindsightConfig(settings);
+	if (!isHindsightConfigured(config)) return "hindsight.apiUrl is not set";
+	if (config.scoping !== "per-project-tagged") return `hindsight.scoping is ${config.scoping}, not per-project-tagged`;
+	return { ...config, bankId: computeBankScope(config, directory).bankId };
+}
+
 export interface ProjectMemoryMover {
-	/** For `moveProject`'s `beforeMove`: reads the old tags while the old paths exist. */
+	/** For `moveProject`'s `beforeMove`: reads the old roots and tags while the old paths exist. */
 	beforeMove: (sessions: readonly MovedSession[]) => void;
 	/**
-	 * Reads the moved folder's settings and, under Hindsight `per-project-tagged` scoping, retags
-	 * its memories. Returns the lines to report; settings and server failures become lines too.
+	 * After the move: retags the moved folder's memories and returns the lines to report. Never
+	 * throws: settings and server failures become lines too. The caller holds the memory-move
+	 * lock across the move and this call, so a second `omp mv --memories` cannot scan meanwhile.
 	 */
 	afterMove: (destination: string) => Promise<string[]>;
 }
 
 /**
- * The memory half of `omp mv`. Before the move it reads only paths: settings are read after it,
- * from the folder at its new place (its project settings move with it), so `omp mv` reads no
- * settings for a move that does not happen. It finds documents under the folder's own tag and
- * the tags of its moved sessions; a nested project with no session left keeps its old tag.
+ * The memory half of `omp mv --memories`, or a reason it cannot run. The server must come from
+ * the operator's own config or environment, and the source and destination settings must name
+ * the same server, token and bank, so a move never sends the token anywhere new.
  */
-export function projectMemoryMover(source: string): ProjectMemoryMover {
+export async function projectMemoryMover(source: string): Promise<ProjectMemoryMover | string> {
 	const given = path.resolve(source);
+	const before = target(await Settings.loadReadOnly({ cwd: given }), given);
+	if (typeof before === "string") return before;
 	const from = [given];
+	const keys = new Map<string, { tag: string; root: string }>();
 	const oldTags = new Set<string>();
-	const sessions = new Map<string, { tag: string; movedCwd: string }>();
+	const sessions = new Map<string, { tag: string; root: string }>();
 	let unread: string | undefined;
+	const collect = (directory: string) => {
+		const { tag, root } = projectTagOf(directory);
+		// `projectKeyOf` canonicalizes as the retain did; the real path is what the move compares.
+		const owner = { tag, root: resolveEquivalentPath(root, { throughMissing: true }) };
+		if (!from.some(dir => relativePathWithinNormalizedRoot(dir, owner.root) !== null)) return undefined;
+		keys.set(projectKeyOf(root), owner);
+		oldTags.add(tag);
+		return owner;
+	};
 	return {
 		beforeMove(moved) {
 			// Memory never blocks the folder move: a failure here is reported after it.
 			try {
 				const real = fs.realpathSync(given);
 				if (real !== given) from.unshift(real);
-				oldTags.add(projectTagOf(real).tag);
+				collect(real);
 				for (const session of moved) {
-					const { tag } = projectTagOf(session.cwd);
-					oldTags.add(tag);
-					sessions.set(session.id, { tag, movedCwd: session.movedCwd });
+					const owner = collect(session.cwd);
+					if (owner) sessions.set(session.id, owner);
 				}
 			} catch (error) {
-				unread = error instanceof Error ? error.message : String(error);
+				unread = errorText(error);
 			}
 		},
 		async afterMove(destination) {
-			if (unread !== undefined) return [`Hindsight memories were not retagged: ${unread}`];
-			const settings = await Settings.loadReadOnly({ cwd: destination });
-			if (cfgMemoryBackend.get(settings) !== "hindsight") return [];
-			const config = loadHindsightConfig(settings);
-			if (!isHindsightConfigured(config) || config.scoping !== "per-project-tagged") return [];
-			const { bankId } = computeBankScope(config, destination);
-			const key = destinationKey(config.hindsightApiUrl, bankId);
-			const result = await moveProjectMemories(createHindsightClient(config), {
-				bankId,
-				from,
-				to: destination,
-				knownRoots: readDocumentRoots(key),
-				oldTags,
-				sessions,
-				scopeAfter: projectTagOf,
-			});
-			const lines = result.moved.map(
-				({ from: oldTag, to: newTag, documents, memories }) =>
-					`Hindsight: moved ${documents} document(s) (${memories} memories) from ${oldTag} to ${newTag}; the server rebuilds their observations.`,
-			);
-			for (const { tag, error } of result.unscanned)
-				lines.push(
-					`Hindsight: could not list ${tag} (${error}); its memories of this folder may keep the old tag.`,
-				);
-			if (result.failed.length > 0)
-				lines.push(
-					`Hindsight: ${result.failed.length} document(s) kept the old tag (${result.failed[0].error}); retag them on the server.`,
-				);
 			try {
-				writeDocumentRoots(key, result.roots);
-			} catch (error) {
-				lines.push(
-					`Hindsight: could not record the moved documents' folder (${error instanceof Error ? error.message : String(error)}); a later move of it may miss them.`,
+				if (unread !== undefined) return [`Hindsight memories were not retagged: ${unread}`];
+				const after = target(await Settings.loadReadOnly({ cwd: destination }), destination);
+				if (typeof after === "string") return [`Hindsight memories were not retagged: at the new path, ${after}.`];
+				if (
+					after.hindsightApiUrl !== before.hindsightApiUrl ||
+					after.hindsightApiToken !== before.hindsightApiToken ||
+					after.bankId !== before.bankId
+				)
+					return [
+						"Hindsight memories were not retagged: the new path's settings name another server, token or bank.",
+					];
+				const key = destinationKey(before.hindsightApiUrl, before.bankId);
+				const result = await moveProjectMemories(createHindsightClient(before), {
+					bankId: before.bankId,
+					from,
+					to: destination,
+					knownRoots: readDocumentRoots(key),
+					keys,
+					oldTags,
+					sessions,
+					scopeAfter: projectTagOf,
+					recordRoots: roots => writeDocumentRoots(key, roots),
+				});
+				const lines = result.moved.map(
+					({ from: oldTag, to: newTag, documents, memories }) =>
+						`Hindsight: moved ${documents} document(s) (${memories} memories) from ${oldTag} to ${newTag}; the server rebuilds their observations.`,
 				);
+				if (result.unsettled)
+					lines.push(
+						"Hindsight: could not confirm the server had stored every retain; documents it stores later keep the old tag.",
+					);
+				for (const { tag, error } of result.unscanned)
+					lines.push(
+						`Hindsight: could not list ${tag} (${error}); its memories of this folder may keep the old tag.`,
+					);
+				if (result.failed.length > 0)
+					lines.push(
+						`Hindsight: ${result.failed.length} document(s) kept the old tag (${result.failed[0].error}); retag them on the server.`,
+					);
+				return lines;
+			} catch (error) {
+				return [`Hindsight memories were not retagged: ${errorText(error)}`];
 			}
-			return lines;
 		},
 	};
 }

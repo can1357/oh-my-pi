@@ -90,7 +90,7 @@ export type HindsightSessionStateProtocol = {
 	retainTags: RpcMethod<[], string[] | undefined>;
 	recallTags: RpcMethod<[], string[] | undefined>;
 	recallTagsMatch: RpcMethod<[], "any" | "all" | "any_strict" | "all_strict" | undefined>;
-	projectRoot: RpcMethod<[], string | undefined>;
+	projectKey: RpcMethod<[], string | undefined>;
 	config: RpcMethod<[], HindsightConfig>;
 	lastRecallSnippet: RpcMethod<[], string | undefined>;
 	mentalModelsSnippet: RpcMethod<[], string | undefined>;

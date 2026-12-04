@@ -1,21 +1,32 @@
 import { describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import type { HindsightClientApi, ListDocumentsOptions, UpdateDocumentOptions } from "../src/hindsight/client";
-import { moveProjectMemories, type ProjectMemoryMove } from "../src/hindsight/project-move";
+import type { ListDocumentsOptions, UpdateDocumentOptions } from "../src/hindsight/client";
+import { moveProjectMemories, type ProjectMemoryClient, type ProjectMemoryMove } from "../src/hindsight/project-move";
 
-interface Doc {
+type Doc = {
 	id: string;
 	tags: string[];
 	memory_unit_count: number;
 	document_metadata: Record<string, string>;
-}
+};
 
-/** An in-memory bank whose listing pages by offset and whose updates apply `remove_tags` then `add_tags`. */
-function fakeBank(docs: Doc[], fail: { list?: boolean; update?: Set<string> } = {}) {
+/**
+ * An in-memory bank whose listing pages by offset and whose updates apply `remove_tags` then
+ * `add_tags`. `fail.update` refuses those ids; `fail.lostReply` applies the update, then throws.
+ * `retainsLeft` is how many operation polls still report a pending retain.
+ */
+function fakeBank(
+	docs: Doc[],
+	fail: { list?: boolean; update?: Set<string>; lostReply?: Set<string>; retainsLeft?: number } = {},
+) {
 	const updates: { id: string; options: UpdateDocumentOptions }[] = [];
-	const client = {
+	let retainsLeft = fail.retainsLeft ?? 0;
+	const client: ProjectMemoryClient = {
+		async listOperations(_bankId: string, status: string) {
+			if (status !== "pending" || retainsLeft === 0) return { operations: [] };
+			retainsLeft -= 1;
+			return { operations: [{ operation_type: "batch_retain", status }] };
+		},
 		async listDocuments(_bankId: string, options?: ListDocumentsOptions) {
 			if (fail.list) throw new Error("listing failed");
 			const tag = options?.tags?.[0];
@@ -31,9 +42,14 @@ function fakeBank(docs: Doc[], fail: { list?: boolean; update?: Set<string> } = 
 				doc.tags = doc.tags.filter(tag => !options.removeTags?.includes(tag));
 				doc.tags.push(...(options.addTags ?? []));
 			}
+			if (fail.lostReply?.has(id)) throw new Error("socket closed");
 			return {};
 		},
-	} as unknown as HindsightClientApi;
+		async getDocument(_bankId: string, id: string) {
+			const doc = docs.find(item => item.id === id);
+			return doc ? structuredClone(doc) : null;
+		},
+	};
 	return { client, updates };
 }
 
@@ -52,8 +68,9 @@ function move(overrides: Partial<ProjectMemoryMove> = {}): ProjectMemoryMove {
 		from: ["/src/app"],
 		to: "/src/web",
 		knownRoots: new Map(),
+		keys: new Map([["key-app", { tag: "project:app", root: "/src/app" }]]),
 		oldTags: new Set(["project:app"]),
-		sessions: new Map([["s1", { tag: "project:app", movedCwd: "/src/web" }]]),
+		sessions: new Map([["s1", { tag: "project:app", root: "/src/app" }]]),
 		scopeAfter: byName,
 		...overrides,
 	};
@@ -62,9 +79,10 @@ function move(overrides: Partial<ProjectMemoryMove> = {}): ProjectMemoryMove {
 describe("moveProjectMemories", () => {
 	it("retags the moved folder's documents and leaves another folder with the same name alone", async () => {
 		const docs = [
-			doc("by-root", ["project:app", "team:x"], { session_id: "fresh-id", project_root: "/src/app" }),
+			doc("by-key", ["project:app", "team:x"], { session_id: "fresh-id", project_key: "key-app" }),
 			doc("legacy", ["project:app"], { session_id: "s1" }),
-			doc("other-repo", ["project:app"], { session_id: "s9", project_root: "/elsewhere/app" }),
+			// Same name, other machine or folder: its key is not one of the moved folder's.
+			doc("other-key", ["project:app"], { session_id: "s1", project_key: "key-elsewhere" }),
 			doc("other-legacy", ["project:app"], { session_id: "s9" }),
 		];
 		const { client } = fakeBank(docs);
@@ -72,9 +90,9 @@ describe("moveProjectMemories", () => {
 		const result = await moveProjectMemories(client, move());
 
 		expect(Object.fromEntries(docs.map(item => [item.id, item.tags]))).toEqual({
-			"by-root": ["team:x", "project:web"],
+			"by-key": ["team:x", "project:web"],
 			legacy: ["project:web"],
-			"other-repo": ["project:app"],
+			"other-key": ["project:app"],
 			"other-legacy": ["project:app"],
 		});
 		expect(result).toEqual({
@@ -82,16 +100,15 @@ describe("moveProjectMemories", () => {
 			failed: [],
 			unscanned: [],
 			roots: [
-				{ id: "by-root", root: "/src/web" },
+				{ id: "by-key", root: "/src/web" },
 				{ id: "legacy", root: "/src/web" },
 			],
+			unsettled: false,
 		});
 	});
 
 	it("reads every page before it retags, so removing the old tag skips nothing", async () => {
-		const docs = Array.from({ length: 250 }, (_, i) =>
-			doc(`d${i}`, ["project:app"], { project_root: "/src/app" }, 1),
-		);
+		const docs = Array.from({ length: 250 }, (_, i) => doc(`d${i}`, ["project:app"], { project_key: "key-app" }, 1));
 		const { client, updates } = fakeBank(docs);
 
 		const result = await moveProjectMemories(client, move());
@@ -102,75 +119,103 @@ describe("moveProjectMemories", () => {
 	});
 
 	it("keeps the tag of a repository inside a moved workspace and records its new root", async () => {
-		const docs = [doc("inner", ["project:lib"], { project_root: "/src/app/lib" })];
+		const docs = [doc("inner", ["project:lib"], { project_key: "key-lib" })];
 		const { client, updates } = fakeBank(docs);
 
-		const result = await moveProjectMemories(client, move({ oldTags: new Set(["project:lib"]) }));
+		const result = await moveProjectMemories(
+			client,
+			move({
+				keys: new Map([["key-lib", { tag: "project:lib", root: "/src/app/lib" }]]),
+				oldTags: new Set(["project:lib"]),
+			}),
+		);
 
 		expect(updates).toEqual([]);
 		expect(result.roots).toEqual([{ id: "inner", root: "/src/web/lib" }]);
 	});
 
 	it("takes a document carrying two project tags under the tag that names its root", async () => {
-		const docs = [doc("both", ["project:app", "project:lib"], { project_root: "/src/app/lib" })];
+		const docs = [doc("both", ["project:app", "project:lib"], { project_key: "key-lib" })];
 		const { client } = fakeBank(docs);
 
-		const result = await moveProjectMemories(client, move({ oldTags: new Set(["project:app", "project:lib"]) }));
+		const result = await moveProjectMemories(
+			client,
+			move({
+				keys: new Map([["key-lib", { tag: "project:lib", root: "/src/app/lib" }]]),
+				oldTags: new Set(["project:app", "project:lib"]),
+			}),
+		);
 
 		expect(result.roots).toEqual([{ id: "both", root: "/src/web/lib" }]);
 	});
 
-	it("prefers the root an earlier move recorded over the retained metadata", async () => {
-		// Retained in standalone /src/old/app; an earlier move put it inside repository /src/app,
-		// whose name became its tag. The metadata still names /src/old/app.
-		const docs = [doc("moved-in", ["project:app"], { project_root: "/src/old/app" })];
-		const { client } = fakeBank(docs);
+	it("follows the root an earlier move recorded, and never falls back to the old key", async () => {
+		// Moved earlier from /src/old/app into repository /src/app; its key still names /src/old/app.
+		const moved = fakeBank([doc("moved-in", ["project:app"], { project_key: "key-old" })]);
+		await moveProjectMemories(
+			moved.client,
+			move({ knownRoots: new Map([["moved-in", "/src/app"]]), keys: new Map() }),
+		);
+		expect(moved.updates.map(update => update.id)).toEqual(["moved-in"]);
 
-		await moveProjectMemories(client, move({ knownRoots: new Map([["moved-in", "/src/app"]]) }));
-
-		expect(docs[0].tags).toEqual(["project:web"]);
+		// Moved earlier to /src/elsewhere; a new folder at its old path must not take it back by key.
+		const away = fakeBank([doc("gone", ["project:app"], { project_key: "key-app" })]);
+		await moveProjectMemories(away.client, move({ knownRoots: new Map([["gone", "/src/elsewhere/app"]]) }));
+		expect(away.updates).toEqual([]);
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"matches a project root recorded through a symlinked parent after the folder is gone",
-		async () => {
-			using dir = TempDir.createSync("@hindsight-project-move-");
-			const real = await fs.realpath(dir.path());
-			const link = path.join(real, "link");
-			await fs.mkdir(path.join(real, "data"));
-			await fs.symlink(path.join(real, "data"), link);
-			const docs = [doc("linked", ["project:app"], { project_root: path.join(link, "app") })];
-			const { client } = fakeBank(docs);
+	it("ignores a legacy document of a session whose root stayed outside the moved folder", async () => {
+		// Moving /src/app/sub out of repository /src/app: the session's root is the repository.
+		const docs = [doc("legacy", ["project:app"], { session_id: "s1" })];
+		const { client, updates } = fakeBank(docs);
 
-			await moveProjectMemories(
-				client,
-				move({
-					from: [path.join(real, "data", "app")],
-					to: path.join(real, "data", "web"),
-					scopeAfter: () => ({ tag: "project:web", root: path.join(real, "data", "web") }),
-				}),
-			);
+		await moveProjectMemories(
+			client,
+			move({ from: ["/src/app/sub"], to: "/src/sub", keys: new Map(), sessions: new Map() }),
+		);
 
-			expect(docs[0].tags).toEqual(["project:web"]);
-		},
-	);
+		expect(updates).toEqual([]);
+	});
+
+	it("counts an update whose reply was lost once the server shows it applied", async () => {
+		const docs = [doc("a", ["project:app"], { project_key: "key-app" })];
+		const { client } = fakeBank(docs, { lostReply: new Set(["a"]) });
+
+		const result = await moveProjectMemories(client, move());
+
+		expect(result.failed).toEqual([]);
+		expect(result.roots).toEqual([{ id: "a", root: "/src/web" }]);
+	});
 
 	it("reports a failed listing and a failed update without throwing", async () => {
-		const listing = fakeBank([doc("a", ["project:app"], { project_root: "/src/app" })], { list: true });
+		const listing = fakeBank([doc("a", ["project:app"], { project_key: "key-app" })], { list: true });
 		expect(await moveProjectMemories(listing.client, move())).toEqual({
 			moved: [],
 			failed: [],
 			unscanned: [{ tag: "project:app", error: "listing failed" }],
 			roots: [],
+			unsettled: false,
 		});
 
 		const docs = [
-			doc("a", ["project:app"], { project_root: "/src/app" }),
-			doc("b", ["project:app"], { project_root: "/src/app" }),
+			doc("a", ["project:app"], { project_key: "key-app" }),
+			doc("b", ["project:app"], { project_key: "key-app" }),
 		];
 		const update = fakeBank(docs, { update: new Set(["a"]) });
 		const result = await moveProjectMemories(update.client, move());
 		expect(result.failed).toEqual([{ id: "a", error: "update failed" }]);
 		expect(result.moved).toEqual([{ from: "project:app", to: "project:web", documents: 1, memories: 2 }]);
+	});
+
+	it("waits for retains the server has not stored, and says when they outlast the wait", async () => {
+		const docs = [doc("a", ["project:app"], { project_key: "key-app" })];
+		const settling = fakeBank(docs, { retainsLeft: 2 });
+		expect((await moveProjectMemories(settling.client, move({ settleMs: 5_000 }))).unsettled).toBe(false);
+		expect(settling.updates.map(update => update.id)).toEqual(["a"]);
+
+		const stuck = fakeBank([doc("b", ["project:app"], { project_key: "key-app" })], { retainsLeft: 1_000 });
+		const result = await moveProjectMemories(stuck.client, move({ settleMs: 0 }));
+		expect(result.unsettled).toBe(true);
+		expect(result.moved).toHaveLength(1);
 	});
 });

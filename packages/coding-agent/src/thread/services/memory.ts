@@ -58,7 +58,7 @@ const serveHindsightState: RpcServe<HindsightSessionState, HindsightSessionState
 	retainTags: state => state.retainTags,
 	recallTags: state => state.recallTags,
 	recallTagsMatch: state => state.recallTagsMatch,
-	projectRoot: state => state.projectRoot,
+	projectKey: state => state.projectKey,
 	config: state => state.config,
 	lastRecallSnippet: state => state.lastRecallSnippet,
 	mentalModelsSnippet: state => state.mentalModelsSnippet,

@@ -42,8 +42,8 @@ export interface OutboxEvent {
 	content: string;
 	context: string;
 	sessionId: string;
-	/** The folder a project-scoped event's tag names; events an older release published have none. */
-	projectRoot?: string;
+	/** A project-scoped event's project identity (`BankScope.projectKey`); events an older release published have none. */
+	projectKey?: string;
 }
 
 export interface RetainCall {
@@ -53,8 +53,8 @@ export interface RetainCall {
 	context: string;
 	/** Tags of project-scoped items; global items are retained untagged. */
 	tags: string[] | undefined;
-	/** The folder the project tag names, recorded on project-scoped items. */
-	projectRoot?: string;
+	/** The project identity (`BankScope.projectKey`) recorded on project-scoped items. */
+	projectKey?: string;
 }
 
 export interface DrainResult {
@@ -212,7 +212,7 @@ export class HindsightOutbox {
 			content,
 			context,
 			sessionId: this.#clean(call.sessionId),
-			...(scope === "project" && call.projectRoot ? { projectRoot: this.#clean(call.projectRoot) } : {}),
+			...(scope === "project" && call.projectKey ? { projectKey: call.projectKey } : {}),
 		};
 	}
 
@@ -297,7 +297,7 @@ export class HindsightOutbox {
 				this.#options.bankId,
 				batch.map(({ event }): MemoryItemInput => {
 					const metadata: Record<string, string> = { session_id: event.sessionId };
-					if (event.projectRoot) metadata.project_root = event.projectRoot;
+					if (event.projectKey) metadata.project_key = event.projectKey;
 					return {
 						content: event.content,
 						context: event.context,
@@ -444,7 +444,7 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 			typeof event.content === "string" &&
 			typeof event.context === "string" &&
 			typeof event.sessionId === "string" &&
-			(event.projectRoot === undefined || typeof event.projectRoot === "string") &&
+			(event.projectKey === undefined || typeof event.projectKey === "string") &&
 			(event.sequence === undefined || isSequence(event.sequence));
 		return valid ? { file, event, published } : undefined;
 	} catch {

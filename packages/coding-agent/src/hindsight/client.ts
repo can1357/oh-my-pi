@@ -88,6 +88,10 @@ export interface ListDocumentsResponse {
 	[key: string]: unknown;
 }
 
+export interface ListOperationsResponse {
+	[key: string]: unknown;
+}
+
 /** Mirrors the shape accepted by `POST /v1/default/banks/{bank_id}/memories`. */
 export interface MemoryItemInput {
 	content: string;
@@ -454,6 +458,19 @@ export class HindsightApi implements HindsightClientApi {
 				},
 				signal: options?.signal,
 			},
+		);
+	}
+
+	/**
+	 * List a bank's background operations with one status (`pending`, `processing`, …); one page
+	 * of at most 100. Not part of {@link HindsightClientApi}: only `omp mv --memories` reads it.
+	 */
+	async listOperations(bankId: string, status: string): Promise<ListOperationsResponse> {
+		return this.#request<ListOperationsResponse>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/operations`,
+			"listOperations",
+			{ query: { status, limit: 100 } },
 		);
 	}
 

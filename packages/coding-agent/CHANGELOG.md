@@ -526,6 +526,7 @@
 - Memory recall and shutdown no longer hang indefinitely when the local embedding worker never finishes starting; the load fails after 15 minutes instead ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#21552](https://github.com/can1357/oh-my-pi/pull/21552) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - In RPC mode, a client that stops reading stdout can no longer fill the disk or keep the process from exiting: the output spool holds at most 128 MiB of undelivered output, and shutdown gives up on pending output after 30 seconds without progress, exiting with code `1` ([#21437](https://github.com/can1357/oh-my-pi/pull/21437) by [@Xytronix](https://github.com/Xytronix))
 - `omp mv` moves a folder's Hindsight memories to its new `project:` tag under `per-project-tagged` scoping, so a renamed project keeps its memory; `--keep-memory-tags` skips it. Project-scoped retains now record `project_root` metadata to tell the folder's memories from those of another folder with the same name.
+- `omp mv --memories` also moves a folder's Hindsight memories to its new `project:` tag under `per-project-tagged` scoping, so a renamed project keeps its memory. Project-scoped retains now record `project_key` metadata, a hash of this install's id and the project root's real path, so a move retags only the folder's own memories.
 
 ## [19.4.3] - 2026-12-04
 
