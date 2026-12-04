@@ -1190,15 +1190,23 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 				"Warning: post-checkout hook failed when this worktree was created: post-checkout hook exited",
 			);
 			// Its own line, short enough for the display cap whatever the repository path.
-			const clearMarker = "\nWarning: run the hook, then delete omp-post-checkout-hook in `git rev-parse --git-dir`";
-			expect(textOf(second)).toContain(clearMarker);
+			const clearMarker =
+				'\nWarning: run the hook, then rm "$(git rev-parse --git-dir)/omp-post-checkout-hook" in the worktree\n';
+			expect(`${textOf(second)}\n`).toContain(clearMarker);
 
 			// A marker that does not parse reads as unfinished, without throwing.
 			await Bun.write(hookMarkerOf(worktreeOf(first)), "{not json");
 			const third = await checkout(305);
 			expect(reusedOf(third)).toBe(true);
 			expect(textOf(third)).toContain("Warning: post-checkout hook did not finish");
-			expect(textOf(third)).toContain(clearMarker);
+			expect(`${textOf(third)}\n`).toContain(clearMarker);
+
+			// Following the instruction in the worktree clears the warning.
+			const followed = Bun.spawnSync(["sh", "-c", 'rm "$(git rev-parse --git-dir)/omp-post-checkout-hook"'], {
+				cwd: worktreeOf(first),
+			});
+			expect(followed.exitCode).toBe(0);
+			expect(textOf(await checkout(305))).not.toContain("Warning:");
 		}, 30_000);
 
 		it("hands a concurrent checkout of the same PR the unfinished marker, and the first call the failure", async () => {

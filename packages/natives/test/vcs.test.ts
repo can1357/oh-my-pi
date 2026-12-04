@@ -495,6 +495,9 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		const full = await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir });
 		expect(full.stdout.byteLength).toBe(200_004);
 		expect(full.stderr.byteLength).toBe(100_004);
+
+		const none = await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir, outputTailBytes: 0 });
+		expect([none.exitCode, none.stdout.byteLength, none.stderr.byteLength]).toEqual([0, 0, 0]);
 	});
 
 	test("runPostCheckoutHook keeps only outputTailBytes of the output of a hook git runs", async () => {

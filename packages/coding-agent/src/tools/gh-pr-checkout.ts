@@ -525,7 +525,7 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 		if (isEnoent(error)) return [];
 		return [`post-checkout hook state could not be read: ${error instanceof Error ? error.message : String(error)}`];
 	}
-	const clear = `run the hook, then delete ${HOOK_MARKER} in \`git rev-parse --git-dir\` to stop this warning`;
+	const clear = `run the hook, then rm "$(git rev-parse --git-dir)/${HOOK_MARKER}" in the worktree`;
 	let marker: unknown;
 	try {
 		marker = JSON.parse(text);

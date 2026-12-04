@@ -311,7 +311,7 @@ async function readTail(stream, limit) {
 	for await (const chunk of stream) {
 		chunks.push(chunk);
 		size += chunk.byteLength;
-		while (size - chunks[0].byteLength >= limit) size -= chunks.shift().byteLength;
+		while (chunks.length > 1 && size - chunks[0].byteLength >= limit) size -= chunks.shift().byteLength;
 	}
 	const bytes = Buffer.concat(chunks);
 	return bytes.subarray(Math.max(0, bytes.byteLength - limit));
