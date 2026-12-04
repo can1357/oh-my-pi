@@ -1124,11 +1124,14 @@ public static class Pager {
 		let token = CancellationSource::default().token();
 		let target = Target::Window(pager.window.expose_provenance().to_string());
 		let mut per_notch = 3_u32;
+		let mut characters = 3_u32;
 		// SAFETY: this action writes one u32 to the pointer given.
 		unsafe {
 			SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut per_notch).cast(), 0);
+			SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, (&raw mut characters).cast(), 0);
 		}
 		assert!((1..=20).contains(&per_notch), "the test needs 1 to 20 wheel lines per notch");
+		assert!(characters > 0, "the test needs horizontal wheel scrolling enabled");
 		pager.post(FRONT);
 		assert!(window::wait_for_foreground(pager.window, Duration::from_secs(2)).unwrap());
 		let request = Request::Capture {
