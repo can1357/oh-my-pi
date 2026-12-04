@@ -8,6 +8,21 @@
 - Mermaid flowchart and state diagram subgraph frames no longer run over a box outside them or over the frame beside them at small paddings, a frame below another keeps its title rows, and a subgraph title no longer covers an arrowhead: it moves to an empty part of its row outside any box, cut short when no part fits it ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
 - Mermaid flowchart and state diagram edge labels no longer hide arrowheads or route crossings, cover a subgraph wall only where growing the chart within a few redraws does not make room, and charts with labels are often narrower: a label is sized by its widest line and kept off other routes where it can be ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
 
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
+
+### Added
+
+- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
+
+### Fixed
+
+- Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
+- Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

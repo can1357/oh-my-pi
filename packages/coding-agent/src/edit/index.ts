@@ -105,6 +105,7 @@ import {
 	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 
 export type {
@@ -218,6 +219,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
