@@ -531,6 +531,8 @@ export class ChildProcess<In extends InMask = InMask> {
 	 * Read stdout up to `maxBytes`, keeping the read registered with process-tree
 	 * cleanup while it is open. Reading `stdout` directly leaves `kill()` unable to
 	 * see a descendant that still holds the pipe after the wrapper exited.
+	 * Truncation kills the tree while the reader is still registered: unread output
+	 * cannot be drained, and a dead leader's descendant would otherwise survive.
 	 */
 	async stdoutBounded(
 		maxBytes: number,
@@ -539,7 +541,11 @@ export class ChildProcess<In extends InMask = InMask> {
 		this.#openPipeReaders++;
 		this.#syncAbortListeners();
 		try {
-			return await readBoundedBody(new Response(this.proc.stdout), maxBytes, options);
+			const body = await readBoundedBody(new Response(this.proc.stdout), maxBytes, options);
+			if (body?.truncated) {
+				this.kill(new AbortError("stdout exceeded the size limit.", this.#stderrTail));
+			}
+			return body;
 		} finally {
 			this.#openPipeReaders--;
 			this.#syncAbortListeners();

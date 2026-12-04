@@ -736,6 +736,19 @@ await Bun.write("started.tmp", JSON.stringify({ provider: process.pid, descendan
 await fs.promises.rename("started.tmp", "started");`);
 	}
 
+	async function provideWithOverflowingStdoutOnlyDescendant(): Promise<void> {
+		await providerScript(`
+import * as fs from "node:fs";
+const child = Bun.spawn(["sh", "-c", "trap '' TERM PIPE; sleep 0.2; head -c 9000000 /dev/zero; sleep 30"], {
+	stdout: "inherit",
+	stderr: "ignore",
+});
+child.unref();
+console.log('{"disabled":true}');
+await Bun.write("started.tmp", JSON.stringify({ provider: process.pid, descendant: child.pid }));
+await fs.promises.rename("started.tmp", "started");`);
+	}
+
 	test.each(["abort", "timeout"] as const)(
 		"returns promptly on %s, sends SIGTERM before SIGKILL, and reaps descendants",
 		async kind => {
@@ -830,6 +843,28 @@ await fs.promises.rename("started.tmp", "started");`);
 			await expect(load).rejects.toBeInstanceOf(ToolAbortError);
 			await waitForExit(descendant);
 			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			try {
+				process.kill(descendant, "SIGKILL");
+			} catch {}
+		}
+	});
+
+	test("kills a stdout-only descendant when provider output overflows after exit", async () => {
+		await provideWithOverflowingStdoutOnlyDescendant();
+		const ready = waitForFile("started");
+		const load = loadConfigAsync(cwd);
+		await ready;
+		const { provider, descendant } = await Bun.file(path.join(cwd, "started")).json();
+		try {
+			await waitForExit(provider);
+			expect((await load).servers).toEqual({});
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn).toHaveBeenCalledWith(
+				"LSP config provider output exceeded size limit.",
+				expect.objectContaining({ cwd }),
+			);
+			await waitForExit(descendant);
 		} finally {
 			try {
 				process.kill(descendant, "SIGKILL");
@@ -1049,6 +1084,21 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		// sibling scopes; a repeat lookup must not resurrect it beside the selected server.
 		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
 		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
+	});
+
+	test("selects the native server in each nested TypeScript 7 project", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		for (const project of [a, b]) {
+			await localBin(project, ["tsc", "typescript-language-server"]);
+			await Bun.write(path.join(project, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		}
+
+		const config = await loadConfigAsync(cwd);
+		const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(b, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
 	});
 
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {

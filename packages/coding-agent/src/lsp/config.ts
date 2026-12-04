@@ -1043,14 +1043,27 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 	}
 	if (projectDir !== undefined) {
 		if (!nested.skipDefaultTypescriptSelection) {
-			// A sibling this scope pruned above stays pending for the sibling scopes it still
-			// serves; including the server this scope already activated keeps a later lookup
-			// from activating the pruned one beside it.
+			// Both TypeScript candidates decide which one serves a marker scope. A sibling
+			// this scope pruned stays pending for the scopes it still serves, so probe the
+			// other candidate here instead of activating the pending one on its own.
 			const selection: Record<string, ServerConfig> = { ...activated };
 			for (const name of ["typescript-language-server", "typescript-native"] as const) {
+				if (selection[name]) continue;
 				const active = config.servers[name];
-				if (selection[name] || !active) continue;
-				if (nested.typescriptServerRoots?.get(name) === projectDir) selection[name] = active;
+				if (active && nested.typescriptServerRoots?.get(name) === projectDir) {
+					selection[name] = active;
+					continue;
+				}
+				const candidate = nested.candidates[name];
+				if (!candidate || nested.providerOwned?.has(name)) continue;
+				const markerDir = nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers);
+				if (markerDir !== projectDir) continue;
+				const resolvedCommand = resolveCommand(
+					candidate.command,
+					nested.cwd,
+					localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
+				);
+				if (resolvedCommand) selection[name] = { ...candidate, resolvedCommand };
 			}
 			selectTypescriptServer(selection, projectDir, nested.providerOwned);
 			for (const name of Object.keys(activated)) {
