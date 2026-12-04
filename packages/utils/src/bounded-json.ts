@@ -15,12 +15,14 @@ export class BoundedJsonReadError extends Error {
  * oversized body cannot balloon memory. `bytes` never exceeds the cap;
  * `truncated` reports that the body continued past it. Returns `null` when the
  * message has no readable body. An abort of `signal` cancels the read and
- * rejects with its reason, so a peer that never closes cannot stall the caller.
+ * rejects with its reason, so a peer that never closes cannot stall the caller;
+ * an abort of `stopSignal` cancels the read and returns the bytes collected so
+ * far.
  */
 export async function readBoundedBody(
 	response: Response | Request,
 	maxBytes: number,
-	options: { signal?: AbortSignal } = {},
+	options: { signal?: AbortSignal; stopSignal?: AbortSignal } = {},
 ): Promise<{ bytes: Uint8Array; truncated: boolean } | null> {
 	const reader = response.body?.getReader();
 	if (!reader) return null;
@@ -37,11 +39,22 @@ export async function readBoundedBody(
 		aborted?.reject(signal?.reason);
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
+	const stopped = options.stopSignal ? Promise.withResolvers<"stopped">() : undefined;
+	const onStop = (): void => stopped?.resolve("stopped");
+	options.stopSignal?.addEventListener("abort", onStop, { once: true });
 	try {
 		while (true) {
-			const read = reader.read();
-			const { done, value } = aborted ? await Promise.race([read, aborted.promise]) : await read;
+			const waits: Array<Promise<{ done: boolean; value?: Uint8Array } | "stopped">> = [reader.read()];
+			if (aborted) waits.push(aborted.promise);
+			if (stopped) waits.push(stopped.promise);
+			const result = await Promise.race(waits);
+			if (result === "stopped") {
+				await reader.cancel().catch(() => {});
+				break;
+			}
+			const { done, value } = result;
 			if (done) break;
+			if (!value) continue;
 			const accepted = Math.min(value.byteLength, maxBytes - size);
 			if (size + accepted > buffer.byteLength) {
 				const grown = new Uint8Array(Math.min(maxBytes, Math.max(size + accepted, buffer.byteLength * 2)));
@@ -58,6 +71,7 @@ export async function readBoundedBody(
 		}
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
+		options.stopSignal?.removeEventListener("abort", onStop);
 		reader.releaseLock();
 	}
 	// Cancelling the reader resolves the pending read as `done`; only the signal

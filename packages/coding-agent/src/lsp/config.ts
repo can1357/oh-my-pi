@@ -10,6 +10,7 @@ import {
 	untilAborted,
 	type WhichOptions,
 } from "@oh-my-pi/pi-utils";
+import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import { throwIfAborted } from "../tools/tool-errors";
@@ -592,25 +593,19 @@ export function hasLspConfigProvider(): boolean {
 	return Boolean(process.env.PI_LSP_CONFIG_COMMAND?.trim());
 }
 
-interface ProviderPipeReader {
-	read(): Promise<{ done?: false; value: Uint8Array } | { done: true }>;
-}
-
-async function readProviderStdout(reader: ProviderPipeReader, onOverflow: () => void): Promise<string> {
-	const decoder = new TextDecoder();
-	let text = "";
-	let bytes = 0;
-	for (;;) {
-		const result = await reader.read();
-		if (result.done) return text + decoder.decode();
-		const { value } = result;
-		bytes += value.byteLength;
-		if (bytes > MAX_PROVIDER_STDOUT_BYTES) {
-			onOverflow();
-			return "";
-		}
-		text += decoder.decode(value, { stream: true });
+async function readProviderStdout(
+	stream: ReadableStream<Uint8Array>,
+	onOverflow: () => void,
+	signal?: AbortSignal,
+	stopSignal?: AbortSignal,
+): Promise<string> {
+	const body = await readBoundedBody(new Response(stream), MAX_PROVIDER_STDOUT_BYTES, { signal, stopSignal });
+	if (!body) return "";
+	if (body.truncated) {
+		onOverflow();
+		return "";
 	}
+	return new TextDecoder().decode(body.bytes);
 }
 
 function trimUtf8Tail(text: string, maxBytes: number): string {
@@ -634,11 +629,7 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 		});
 		// Prevent unhandled rejection when proc.kill() aborts the child.
 		proc.exited.catch(() => {});
-		// Cancel through the reader: cancelling a locked stream directly rejects.
-		const stdout = proc.stdout.getReader();
-		const cancelStdout = () => {
-			void stdout.cancel().catch(() => {});
-		};
+		const drain = new AbortController();
 		const stopped = Promise.withResolvers<"abort" | "timeout" | "overflow">();
 		const onAbort = () => stopped.resolve("abort");
 		const onTimeout = () => stopped.resolve("timeout");
@@ -651,16 +642,17 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 			running = false;
 			clearTimeout(timer);
 			// A detached descendant may keep the inherited pipes open after exit.
-			drainTimer = setTimeout(cancelStdout, PROVIDER_PIPE_DRAIN_MS);
+			drainTimer = setTimeout(() => drain.abort(), PROVIDER_PIPE_DRAIN_MS);
 			return exitCode;
 		});
 		signal?.addEventListener("abort", onAbort, { once: true });
 		let killReason: ptree.Exception | undefined;
 		try {
-			const result = await Promise.race([
-				Promise.all([exited, readProviderStdout(stdout, onOverflow)]),
-				stopped.promise,
-			]);
+			const stdout = readProviderStdout(proc.stdout, onOverflow, signal, drain.signal).catch(error => {
+				if (signal?.aborted) return "";
+				throw error;
+			});
+			const result = await Promise.race([Promise.all([exited, stdout]), stopped.promise]);
 			throwIfAborted(signal);
 			if (result === "overflow") {
 				killReason = new ptree.AbortError("LSP config provider output exceeded size limit.", proc.peekStderr());
@@ -699,7 +691,7 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 				proc.kill(killReason ?? new ptree.AbortError(signal?.reason, proc.peekStderr()));
 			}
 			clearTimeout(drainTimer);
-			cancelStdout();
+			drain.abort();
 		}
 	} catch (error) {
 		throwIfAborted(signal);
@@ -978,10 +970,16 @@ function activateNestedServers(config: LspConfig, filePath: string): boolean {
 	if (!nested || !isInside(filePath, nested.cwd)) return true;
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
-	const typescriptName = "typescript-language-server";
-	const scopedTypescript = nested.providerOwned?.has(typescriptName) ? nested.servers[typescriptName] : undefined;
+	// Whichever TypeScript server the provider owns keeps its own marker scope; the
+	// other one must still serve files outside it.
+	const typescriptName = nested.providerOwned?.has("typescript-language-server")
+		? "typescript-language-server"
+		: nested.providerOwned?.has("typescript-native")
+			? "typescript-native"
+			: undefined;
+	const scopedTypescript = typescriptName ? nested.servers[typescriptName] : undefined;
 	let inTypescriptRoot = !scopedTypescript;
-	if (scopedTypescript && serverHandlesFile(scopedTypescript, filePath)) {
+	if (scopedTypescript && typescriptName && serverHandlesFile(scopedTypescript, filePath)) {
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, scopedTypescript.rootMarkers);
 		if (markerDir) {
 			// A provider server can resolve differently in each marked subproject.
@@ -1243,10 +1241,15 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
  * Returns servers sorted with primary (non-linter) servers first.
  */
 export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
+	const nested = config.nested;
+	const ownsLegacy = nested?.providerOwned?.has("typescript-language-server") === true;
+	const ownsNative = nested?.providerOwned?.has("typescript-native") === true;
 	const inTypescriptRoot = activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		if (name === "typescript-language-server" && !inTypescriptRoot) continue;
+		// A provider TS server stays inside its marker scope; the other one covers the rest.
+		if (!inTypescriptRoot && name === "typescript-language-server" && ownsLegacy) continue;
+		if (!inTypescriptRoot && name === "typescript-native" && ownsNative) continue;
 		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
@@ -1257,9 +1260,6 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 
 	// A provider TypeScript server wins on files it claims; a partially covering one
 	// leaves the other TypeScript server available for the remaining extensions.
-	const nested = config.nested;
-	const ownsLegacy = nested?.providerOwned?.has("typescript-language-server") === true;
-	const ownsNative = nested?.providerOwned?.has("typescript-native") === true;
 	if (inTypescriptRoot && !nested?.skipDefaultTypescriptSelection && ownsLegacy !== ownsNative) {
 		const providerName = ownsLegacy ? "typescript-language-server" : "typescript-native";
 		const providerTs = matches.get(providerName);

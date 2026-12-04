@@ -764,6 +764,31 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(config.servers["typescript-language-server"]).toBeUndefined();
 	});
 
+	test("a nested-only provider-native TypeScript server stays out of the root scope", async () => {
+		await localBin(cwd, ["typescript-language-server"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		const app = path.join(cwd, "app");
+		await localBin(app, ["tsc"]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await provide({
+			servers: { "typescript-native": { fingerprint: "nested-native", rootMarkers: ["custom-ts.json"] } },
+		});
+
+		const config = await loadConfigAsync(cwd);
+		const rootFile = path.join(cwd, "main.ts");
+		expect(getServersForFile(config, rootFile).map(([name]) => name)).toEqual(["typescript-language-server"]);
+
+		const nested = new Map(getServersForFile(config, path.join(app, "main.ts")));
+		expect(nested.get("typescript-native")?.resolvedCommand).toBe(path.join(app, "node_modules", ".bin", "tsc"));
+		expect(nested.has("typescript-language-server")).toBe(false);
+
+		const rootAgain = new Map(getServersForFile(config, rootFile));
+		expect(rootAgain.get("typescript-language-server")?.resolvedCommand).toBe(
+			path.join(cwd, "node_modules", ".bin", "typescript-language-server"),
+		);
+		expect(rootAgain.has("typescript-native")).toBe(false);
+	});
+
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {
 		await provideWithInheritedPipes("terminate");
 		await Bun.write(path.join(cwd, "taplo.toml"), "");

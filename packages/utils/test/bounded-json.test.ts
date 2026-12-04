@@ -45,4 +45,14 @@ describe("bounded body reads", () => {
 		controller.abort(new Error("deadline"));
 		await expect(read).rejects.toThrow("deadline");
 	});
+
+	it("returns the bytes read so far when the stop signal aborts", async () => {
+		const controller = new AbortController();
+		const read = readBoundedBody(chunked(["partial"], { close: false }), 64, { stopSignal: controller.signal });
+		await Bun.sleep(0);
+		controller.abort();
+		const body = await read;
+		expect(new TextDecoder().decode(body?.bytes)).toBe("partial");
+		expect(body?.truncated).toBe(false);
+	});
 });
