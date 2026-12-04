@@ -169,9 +169,10 @@ describe("anthropic message threads", () => {
 		expect(next.body.thread).toEqual({ type: "continue", previous_message_id: "msg_1" });
 		expect(userTexts(next.body)).toEqual(["second"]);
 		if (apiKey.includes("oat01")) {
-			// Billing attestation rehashes each body; the remaining system content is fixed.
-			const system = (body: MessageCreateParams) => JSON.stringify(body.system).replace(/cch=[0-9a-f]{5}/g, "cch");
-			expect(system(next.body)).toBe(system(create.body));
+			// The billing block re-attests and re-attributes every request; the rest of system is fixed.
+			const system = (body: MessageCreateParams) => (Array.isArray(body.system) ? body.system.slice(1) : []);
+			expect(next.body.system?.[0]).not.toEqual(create.body.system?.[0]);
+			expect(system(next.body)).toEqual(system(create.body));
 			expect(next.body.tools).toEqual(create.body.tools);
 		} else {
 			expect(next.body.system).toBeUndefined();

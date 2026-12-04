@@ -5224,10 +5224,13 @@ function buildCursorConversationState(
 	const tools = collectCursorToolHistory(messages, historyEnd);
 	const replays = resolveCursorRecordReplays(messages, historyEnd, model.provider, model.id, wireRoute, tools);
 	if (replays.size > 0) {
-		log("info", "replayedServerRecords", {
-			turns: replays.size,
-			records: [...replays.values()].reduce((count, replay) => count + replay.records.length, 0),
-		});
+		let records = 0;
+		let bytes = 0;
+		for (const replay of replays.values()) {
+			records += replay.records.length;
+			for (const record of replay.records) bytes += record.byteLength;
+		}
+		log("info", "replayedServerRecords", { turns: replays.size, records, bytes });
 	}
 	const history: CursorHistory = {
 		messages,
