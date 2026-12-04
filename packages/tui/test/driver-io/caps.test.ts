@@ -123,6 +123,8 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "vscode", TMUX: "/tmp/t,1,0" }, false],
 		[{ TERM_PROGRAM: "ghostty" }, true],
 		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+		[{ TERM: "xterm-256color", SSH_CONNECTION: "a 1 b 22" }, false],
+		[{ TERM_PROGRAM: "ghostty", SSH_CONNECTION: "a 1 b 22" }, false],
 	] as const)("replays prompt marks for %j: %s", (env, expected) => {
 		const { identity } = detectTerminal(env, { platform: "darwin", tmux: () => null });
 		expect(replaysPromptMarks(identity)).toBe(expected);
