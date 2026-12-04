@@ -35,23 +35,28 @@ export function readArgsCollapseIntoGroup(args: unknown): boolean {
 }
 
 /**
- * The grouped read calls that can own a turn's usage row: a turn of grouped reads, or the grouped
- * reads a turn of other calls ends on (their group is its last block). Other mixed-tool turns and
- * visible content after a read keep the standalone row so request metrics keep their transcript order.
- * `showImages`: whether the transcript draws the reply's images (`terminal.showImages`).
+ * The grouped read calls that can own a turn's usage row: a turn of grouped reads, or natively the
+ * grouped reads a turn of other calls ends on (their group is its last block). Other mixed-tool turns
+ * and visible content after a read keep the standalone row so request metrics keep their transcript order.
+ * `showImages`: whether a native transcript draws the reply's images (`terminal.showImages`); the
+ * terminal counts every image as shown.
  */
-export function groupedReadUsageCallIds(message: AssistantMessage, showImages: boolean): string[] | undefined {
+export function groupedReadUsageCallIds(
+	message: AssistantMessage,
+	native: boolean,
+	showImages: boolean,
+): string[] | undefined {
 	const toolCallIds: string[] = [];
 	let sawToolCall = false;
 	for (const content of message.content) {
 		if (content.type === "toolCall") {
 			if (content.name !== "read" || !readArgsCollapseIntoGroup(content.arguments))
-				return trailingGroupedReadCallIds(message, showImages);
+				return native ? trailingGroupedReadCallIds(message, showImages) : undefined;
 			sawToolCall = true;
 			toolCallIds.push(content.id);
 			continue;
 		}
-		if (sawToolCall && shows(content, showImages)) return undefined;
+		if (sawToolCall && shows(content, !native || showImages)) return undefined;
 	}
 	return toolCallIds.length > 0 ? toolCallIds : undefined;
 }

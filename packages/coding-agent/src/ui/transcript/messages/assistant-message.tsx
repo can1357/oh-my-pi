@@ -613,6 +613,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			)}
 		</For>,
 	);
+	/** A thinking section's slot, or that of the column its extensions draw in. */
+	const isThinkingSlot = (slot: string | undefined): boolean => {
+		const kind = slot === undefined ? undefined : parts().get(slot)?.kind;
+		return kind === "thinking" || kind === "thinkingExtension";
+	};
 	/** A card draws the thinking: only while it is all the reply draws (no prose, image or error part). */
 	const hosted = computed(() => flag(model.thinkingHosted, false) && slots().every(isThinkingSlot));
 	model.onHostedThinking?.(() =>
@@ -708,11 +713,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 
 function sameSlots(a: readonly string[], b: readonly string[]): boolean {
 	return a.length === b.length && a.every((slot, i) => slot === b[i]);
-}
-
-/** A thinking section's slot, or that of the column its extensions draw in (`k{i}`, `x{i}`). */
-function isThinkingSlot(slot: string | undefined): boolean {
-	return slot !== undefined && (slot.startsWith("k") || slot.startsWith("x"));
 }
 
 function errorPart(message: AssistantMessage, model: AssistantMessageModel): ErrorPart | undefined {
