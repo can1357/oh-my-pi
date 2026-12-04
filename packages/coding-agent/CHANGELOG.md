@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed models found by `openai-models-list` or `proxy` discovery sending no `reasoning_effort` when another provider's bundled row for the same model does not take it, which showed once `compat.thinkingFormat`, `compat.reasoningDisableMode` or `type` stopped thinking probes
+- Fixed models found by `openai-models-list` discovery sending the `reasoning_effort` values another provider's bundled row for the same model uses (for example `high` in place of `xhigh`) instead of the levels you picked
 
 ## [19.4.3] - 2026-12-04
 

@@ -2080,6 +2080,20 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
+	test.each([
+		["pinned-host", "high"],
+		["custom", "max"],
+	] as const)(
+		"openai-models-list discovery from a %s reference with a reasoning-effort map sends %p",
+		async (referenceProvider, expected) => {
+			const model = await discoverWithReference("openai-models-list", referenceProvider, {
+				reasoningEffortMap: { [Effort.High]: "max" },
+			});
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
 		async type => {
