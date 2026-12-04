@@ -1880,38 +1880,53 @@ foreign.textContent = "Foreign";`);
 		await withPage(async page => {
 			// Hovering the pointer brings up, without touching the DOM, a link over the centre of #veiled's label (#bold's
 			// navigates), a closed shadow root's host with a link inside over #shy's, and a button that is the label
-			// `#tip`'s own control over that label: the click goes to each, and none counts.
+			// `#tip`'s own control over that label. On the pointer's arrival, #plain's label text becomes a link and #swap's
+			// label points at #decoy. The click goes to each, and none counts. #held's label consumes the press and
+			// reloads the page on release, which still counts.
 			await page.setContent(`<style>.hover { position: relative; display: inline-block } .hover > .pop { display: none; position: absolute; inset: 0 } .hover:hover > .pop { display: block }</style>
 <input type="checkbox" id="veiled" style="pointer-events:none"><label for="veiled" class="hover">Veiled label<a class="pop" href="#terms" onclick="event.preventDefault()">terms</a></label>
 <input type="checkbox" id="shy" style="pointer-events:none"><label for="shy" class="hover">Shy label<span class="pop" id="shut"></span></label>
 <input type="checkbox" id="bold" style="pointer-events:none"><label for="bold" class="hover">Bold label<a class="pop" href="#wrong">wrong</a></label>
-<span class="hover"><label id="tip" for="pop">Tip label</label><button id="pop" class="pop">Pop</button></span>`);
+<input type="checkbox" id="plain" style="pointer-events:none"><label for="plain"><a onpointerenter="this.setAttribute('href', '#plain')">Plain label</a></label>
+<input type="checkbox" id="swap" style="pointer-events:none"><input type="checkbox" id="decoy"><label for="swap" onpointerenter="this.htmlFor = 'decoy'">Swap label</label>
+<span class="hover"><label id="tip" for="pop">Tip label</label><button id="pop" class="pop">Pop</button></span>
+<input type="checkbox" id="held" style="pointer-events:none"><label for="held" onpointerdown="event.preventDefault()" onpointerup="location.reload()">Held label</label>`);
 			await page.evaluate(
 				`shut.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault()">the terms</a>'`,
 			);
-			const [veiled, shy, bold, tip] = await Promise.all(
-				["#veiled", "#shy", "#bold", "#tip"].map(selector => page.$(selector)),
+			const handles = await Promise.all(
+				["#veiled", "#shy", "#bold", "#plain", "#swap", "#tip", "#held"].map(selector => page.$(selector)),
 			);
-			if (!veiled || !shy || !bold || !tip) throw new Error("fixture missing");
+			const [veiled, shy, bold, plain, swap, tip, held] = handles;
+			if (!veiled || !shy || !bold || !plain || !swap || !tip || !held) throw new Error("fixture missing");
 			const outcome = async (handle: ElementHandle, name: string) =>
 				await clickElement(handle, name).then(
 					() => "clicked",
 					(error: Error) => (error.message.includes("could not confirm") ? "unconfirmed" : error.message),
 				);
-			expect({
+			const outcomes = {
 				veiled: await outcome(veiled, "veiled"),
 				shy: await outcome(shy, "shy"),
 				bold: await outcome(bold, "bold"),
+				plain: await outcome(plain, "plain"),
+				swap: await outcome(swap, "swap"),
 				tip: await outcome(tip, "tip"),
-				state: await page.evaluate("[veiled.checked, shy.checked, bold.checked, location.hash]"),
-			}).toEqual({
+				state: await page.evaluate(
+					"[veiled.checked, shy.checked, bold.checked, plain.checked, swap.checked, decoy.checked, location.hash]",
+				),
+				held: await outcome(held, "held"),
+			};
+			expect(outcomes).toEqual({
 				veiled: "unconfirmed",
 				shy: "unconfirmed",
 				bold: "unconfirmed",
+				plain: "unconfirmed",
+				swap: "unconfirmed",
 				tip: "unconfirmed",
-				state: [false, false, false, "#wrong"],
+				state: [false, false, false, false, false, true, "#plain"],
+				held: "clicked",
 			});
-			await Promise.all([veiled, shy, bold, tip].map(handle => handle.dispose()));
+			await Promise.all(handles.map(handle => handle?.dispose().catch(() => undefined)));
 		});
 	}, 30_000);
 

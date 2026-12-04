@@ -864,7 +864,7 @@ export async function clickElement(
 	const standIn = { label: point.label ?? -1, leftClick: (options.button ?? "left") === "left" };
 	const watch = await untilAborted(signal, () =>
 		handle.evaluateHandle(
-			(el, { overlayHostTag, standIn }, aimedHit) => {
+			(el, { overlayHostTag, standIn, interactiveContent }, aimedHit) => {
 				interface InputEvent {
 					type: string;
 					defaultPrevented: boolean;
@@ -938,12 +938,14 @@ export async function clickElement(
 				// in the target's place takes those events instead, from a point it forwards, as does the checkbox or radio
 				// a clicked label forwards to. The native getter reads that control, since a page may give a label a
 				// `control` of its own.
+				const nativeControl = (label: unknown) =>
+					Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(label) as
+						| PageElement
+						| null
+						| undefined;
 				const control =
 					standIn.label < 0 && standIn.leftClick && owner instanceof page.HTMLLabelElement
-						? (Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(owner) as
-								| PageElement
-								| null
-								| undefined)
+						? nativeControl(owner)
 						: null;
 				const other =
 					standIn.label >= 0
@@ -955,9 +957,22 @@ export async function clickElement(
 				const onEvent = (event: InputEvent) => {
 					const path = event.composedPath();
 					const at = other ? path.indexOf(other) : -1;
-					// A label's events count only from the element its point was checked on: content shown there since
-					// (a link, a closed shadow root's host) took the click in the control's place instead.
-					const forwarded = at >= 0 && (standIn.label < 0 || path[0] === aimedHit);
+					// A label's events count only from the element its point was checked on, while that label still forwards
+					// it to the target: content shown there since (a link, a closed shadow root's host), a link or editor
+					// made of that element, or a label pointed at another control took the click in the target's place.
+					const forwarded =
+						at >= 0 &&
+						(standIn.label < 0 ||
+							(path[0] === aimedHit &&
+								nativeControl(other) === owner &&
+								path.slice(0, at).every(node => {
+									const inner = node as { matches?(selector: string): boolean; isContentEditable?: boolean };
+									return (
+										!inner.matches?.(interactiveContent) &&
+										!inner.matches?.(":any-link") &&
+										!inner.isContentEditable
+									);
+								})));
 					if (path.includes(el) || forwarded) record(event);
 				};
 				const types = ["pointerdown", "mousedown", "click"];
@@ -983,19 +998,22 @@ export async function clickElement(
 				};
 				return state;
 			},
-			{ overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(), standIn },
+			{ overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(), standIn, interactiveContent: LABEL_INTERACTIVE_CONTENT },
 			point.hit,
 		),
 	).finally(() => void point.hit?.dispose().catch(() => undefined));
 	const frame = handle.frame;
 	// A click aimed through a label is read while the press is down, before a navigation can take the page's record.
-	let reachedWhileDown = false;
+	let deliveredWhileDown = false;
 	const readWhileDown =
 		point.label === undefined
 			? undefined
 			: async () => {
-					reachedWhileDown = await untilAborted(signal, () => watch.evaluate(state => state.reached)).catch(
-						() => false,
+					deliveredWhileDown = await untilAborted(signal, () => watch.evaluate(state => state.delivered())).catch(
+						(error: unknown) => {
+							if (signal?.aborted) throw error;
+							return false;
+						},
 					);
 				};
 	// The main frame outlives any press; a child frame's record is read once while the first press is down, since
@@ -1043,12 +1061,14 @@ export async function clickElement(
 		}),
 	).catch((error: unknown) => {
 		if (signal?.aborted) throw error;
-		return point.label === undefined || reachedWhileDown;
+		return point.label === undefined || deliveredWhileDown;
 	});
 	await watch.dispose().catch(() => undefined);
 	if (!delivered) {
 		throw new ToolError(
-			`${label}: could not confirm the click reached the element (no listener saw it and the page did not change; it may be disabled or inert); check the page before clicking again`,
+			point.label === undefined
+				? `${label}: could not confirm the click reached the element (no listener saw it and the page did not change; it may be disabled or inert); check the page before clicking again`
+				: `${label}: could not confirm the click reached the element through its label (something else at the label's point took it); check the page before clicking again`,
 		);
 	}
 }
