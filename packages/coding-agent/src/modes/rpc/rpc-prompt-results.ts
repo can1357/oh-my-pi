@@ -14,7 +14,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import type { CostCapRefusal, RequestCapRefusal } from "../../session/cost-gate";
+import type { RequestCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
@@ -69,7 +69,6 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.requestCapRefusal the latest request the session refused due to a cap.
-	 * @param hooks.costCapRefusal the latest cost-cap refusal, used if `requestCapRefusal` is not provided.
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused or aborted before
 	 *   dispatch): no `agent_end` follows, so the host re-checks session settlement here.
 	 */
@@ -79,14 +78,13 @@ export class RpcPromptResults {
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			requestCapRefusal?: () => RequestCapRefusal | undefined;
-			costCapRefusal?: () => CostCapRefusal | undefined;
 			settledWithoutRun?: () => void;
 		},
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
-		this.#requestCapRefusal = hooks?.requestCapRefusal ?? hooks?.costCapRefusal;
+		this.#requestCapRefusal = hooks?.requestCapRefusal;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
 

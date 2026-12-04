@@ -16,7 +16,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
-import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
@@ -39,7 +39,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { cfgSessionMaxCost, cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const claude = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -450,6 +450,32 @@ it("(e) resets on new, committed switch, and clear, but not on reload or rollbac
 	await continueAfter("Cleared context", 4);
 });
 
+it("(e4) keeps the call spent by a prompt in the successful switch reconciler", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	await session.sessionManager.ensureOnDisk();
+	const target = await saveOtherSession(session, session.sessionFile!);
+	const reconcile = vi.fn(async () => {
+		expect(session.sessionFile).toBe(target);
+		const frame = await harness.prompt("reconciled");
+		expect(frame.status).toBe("error");
+		expect(frame.error?.message).toContain("overloaded_error");
+	});
+	session.setSessionSwitchReconciler(reconcile);
+
+	expect(await session.switchSession(target)).toBe(true);
+	expect(reconcile).toHaveBeenCalledTimes(1);
+	await reconcile.mock.results[0]!.value;
+	expect(provider.calls).toHaveLength(1);
+
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
 it.each(["fork", "entry fork", "branch", "/btw branch"] as const)(
 	"(e) keeps the spent call across %s and gives the next prompt a fresh count",
 	async boundary => {
@@ -558,6 +584,50 @@ it("(e1) keeps the spent call on a switch rejected after a nested clear", async 
 	expect(await session.retry()).toBe(true);
 	await session.waitForIdle();
 	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e3) keeps the retry spent during a switch rolled back after a nested clear", async () => {
+	const runtime = new ExtensionRuntime();
+	const loaded = await loadExtensionFromFactory(
+		pi =>
+			pi.on("session_before_switch", async () => {
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			}),
+		import.meta.dir,
+		new EventBus(),
+		runtime,
+	);
+	await using harness = createSession([transient, transient, answer], makeSettings(2, { "retry.enabled": false }), {
+		persistent: true,
+		extension: { loaded, runtime },
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	expect(provider.calls).toHaveLength(1);
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+
+	using targetCwd = TempDir.createSync("@omp-model-call-switch-");
+	const other = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await other.ensureOnDisk();
+	const target = other.getSessionFile()!;
+	await other.close();
+	expect(
+		await session.switchSession(target, {
+			onCwdChange: async () => {
+				expect(provider.calls).toHaveLength(2);
+				expect(await session.resetSessionContext()).toBeDefined();
+				return false;
+			},
+		}),
+	).toBe(false);
+	expect(session.sessionFile).toBe(source);
+
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(2);
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
@@ -1137,32 +1207,40 @@ it("rejects invalid configured and CLI limits with a usage error", async () => {
 });
 
 it("uses the CLI model call limit instead of the configured setting", async () => {
-	using temp = TempDir.createSync("@omp-model-call-flag-");
 	const auth = createInMemoryAuthStorage();
+	auth.keys.setRuntime(claude.provider, "test-key");
 	const settings = makeSettings(3, { "marketplace.autoUpdate": "off" });
-	const argv = ["--max-model-calls", "1", "--print", "hello"];
-	const parsed = parseArgs(argv);
-	parsed.noExtensions = true;
-	parsed.noSkills = true;
-	parsed.noRules = true;
-	parsed.noTools = true;
-	parsed.noLsp = true;
-	parsed.sessionDir = temp.path();
-	const stop = new Error("captured settings");
+	const provider = createMockModel({ id: claude.id, provider: claude.provider, responses: [pause, answer] });
+	const argv = [
+		"--max-model-calls",
+		"1",
+		"--model",
+		`${claude.provider}/${claude.id}`,
+		"--offline",
+		"--no-session",
+		"--no-tools",
+		"--no-skills",
+		"--no-rules",
+		"--no-lsp",
+		"--no-judge",
+		"--no-spotlight",
+		"--print",
+		"Work on the task",
+	];
+	vi.spyOn(ai, "streamSimple").mockImplementation(provider.stream);
+	const quit = vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
+	const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	let stderrText: string;
 	try {
-		await expect(
-			runRootCommand(parsed, argv, {
-				discoverAuthStorage: async () => auth,
-				settings,
-				createAgentSession: async options => {
-					expect(options?.settings && cfgSessionMaxModelCalls.get(options.settings)).toBe(1);
-					throw stop;
-				},
-			}),
-		).rejects.toBe(stop);
+		await runRootCommand(parseArgs(argv), argv, { discoverAuthStorage: async () => auth, settings });
+		stderrText = stderr.mock.calls.map(([chunk]) => String(chunk)).join("");
 	} finally {
+		stderr.mockRestore();
 		auth.close();
 	}
+	expect(provider.calls).toHaveLength(1);
+	expect(quit).toHaveBeenCalledWith(4);
+	expect(stderrText).toMatch(/^Model call limit reached:/m);
 });
 
 for (const mode of ["text", "json"] as const) {
@@ -1186,7 +1264,7 @@ for (const mode of ["text", "json"] as const) {
 			stderr.mockRestore();
 		}
 		expect(harness.provider.calls).toHaveLength(1);
-		expect(status).toBe(PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE);
+		expect(status).toBe(4);
 		if (mode === "text") {
 			expect(stderrText).toMatch(/^Model call limit reached:/m);
 			expect(stderrText.match(/Model call limit reached/g)).toHaveLength(1);

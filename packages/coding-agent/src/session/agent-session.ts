@@ -1148,6 +1148,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	#requestCapRefusal: RequestCapRefusal | undefined;
 	#modelCallsUsed = 0;
+	readonly #switchModelCallPeaks = new Set<{ peak: number }>();
 	#modelCallCapRefusalInRun: ModelCallCapRefusal | undefined;
 	#detachModelCallCapGate: (() => void) | undefined;
 	/** Identity of the connected voice call that delegated work here, cleared synchronously on disconnect. */
@@ -4335,6 +4336,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#resetModelCallCount(): void {
+		for (const count of this.#switchModelCallPeaks) {
+			count.peak = Math.max(count.peak, this.#modelCallsUsed);
+		}
 		this.#modelCallsUsed = 0;
 	}
 
@@ -15486,11 +15490,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
-		const previousModelCallsUsed = this.#modelCallsUsed;
+		const modelCallCount = { peak: this.#modelCallsUsed };
+		this.#switchModelCallPeaks.add(modelCallCount);
 		let committed = false;
 		using _modelCallCountOnAbort = {
 			[Symbol.dispose]: () => {
-				if (!committed) this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
+				this.#switchModelCallPeaks.delete(modelCallCount);
+				if (!committed) this.#modelCallsUsed = Math.max(this.#modelCallsUsed, modelCallCount.peak);
 			},
 		};
 		const switchingToDifferentSession = previousSessionFile
@@ -15750,6 +15756,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (switchingToDifferentSession) {
 				await this.#memory.resetContextForNewTranscript();
+				this.#resetModelCallCount();
 			}
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
@@ -15805,7 +15812,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) {
 				this.#recordActivation();
 				this.#releasePersistedBrowserTabs();
-				this.#resetModelCallCount();
 			}
 			committed = true;
 			return true;
@@ -15819,7 +15825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
-			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
+			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, modelCallCount.peak);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),
 				this.#releaseHeldQueuedMessages(previousFollowUpMessages),

@@ -5,6 +5,7 @@ import { cfgSessionMaxCost, cfgSessionWarnCost } from "./settings";
 
 /** `notice` source of cost-gate warnings and refusals. */
 export const COST_GATE_NOTICE_SOURCE = "cost-gate";
+/** `notice` source of per-prompt model call cap refusals. */
 export const MODEL_CALL_CAP_NOTICE_SOURCE = "model-call-cap";
 
 /** A model request the cost gate refused to send. */
@@ -17,11 +18,13 @@ export interface CostCapRefusal {
 	readonly message: string;
 }
 
+/** A main-loop model call the per-prompt cap refused to send. */
 export interface ModelCallCapRefusal {
 	readonly code: "model_call_cap";
 	readonly message: string;
 }
 
+/** A model request the cost cap or per-prompt model call cap refused to send. */
 export type RequestCapRefusal = CostCapRefusal | ModelCallCapRefusal;
 
 /** Rejects a model request the cost gate refused (the caller sends nothing). */

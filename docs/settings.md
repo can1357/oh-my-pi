@@ -1238,7 +1238,7 @@ Set `session.maxModelCalls` to a positive integer to limit how many times one pr
 
 Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run.
 
-`/new`, `/clear`, and a successful switch to another saved session reset the count. A cancelled or rolled-back switch keeps the higher of its starting and rollback counts, so calls spent during the switch stay spent and nothing nested in it gives the restored prompt more calls. A reload of the same file leaves the count unchanged. A fork, a branch, and a `/btw` branch continue the same conversation and keep the count, just as they keep the cost cap's budget. The next prompt starts a new count.
+`/new`, `/clear`, and a successful switch to another saved session reset the count. A cancelled or rolled-back switch keeps the highest count the session held during the switch, so calls spent during it stay spent and nothing nested in it gives the restored prompt more calls. A reload of the same file leaves the count unchanged. A fork, a branch, and a `/btw` branch continue the same conversation and keep the count, just as they keep the cost cap's budget. The next prompt starts a new count.
 
 A provider adapter's retry within one model call is part of that call. Compaction and the automatic thinking-level judge do not spend the prompt's limit. Subagent calls do not spend it either: each subagent session applies the setting to its own prompts.
 

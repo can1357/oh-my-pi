@@ -9,10 +9,11 @@
 - Browser `select()` now returns the selected option as `{value, label, index}`, `null` when none is selected, or an array of option objects for a multi-select, instead of an array of values.
 - RPC `switch_session` now takes `sessionId` instead of `sessionPath`, using the same ID lookup as `--resume <id>`.
 - Rust SDK: `PromptError.code` is now `Option<PromptErrorCode>` (`CostCap`, `ModelCallCap`) in place of `Option<LitCostCap>`.
+- RPC hosts that set `session.maxModelCalls` must upgrade the Go, Python, and Rust RPC SDKs with the server. Earlier SDKs reject the new `model_call_cap` value in `PromptError.code`.
 
 ### Added
 
-- Added `--max-model-calls` and `session.maxModelCalls` to limit main-loop model calls per prompt, including retries, recoveries, and queue drains.
+- Added `--max-model-calls` and `session.maxModelCalls` to limit main-loop model calls per prompt, including retries, recoveries, and queue drains ([#21610](https://github.com/can1357/oh-my-pi/pull/21610) by [@sjawhar](https://github.com/sjawhar)).
 - Windows release executables and native addons now carry timestamped Authenticode signatures. GitHub release binaries can be verified against an attested checksum manifest with a detached signature (`SHA256SUMS.txt.p7s`).
 - Eligible text changes made through Bash and eval now appear as Edit or Write cards and are preselected by `/commit` and `commit.draft()` in the destination Git worktree, including sibling worktrees and Git-backed ovnfs checkouts. This covers new files and writes by any program on Linux, and by Python, Node or Bun elsewhere. Ignored files, sensitive paths, binaries and files over 4 MiB are skipped. `ovnfs apply`, `land` and `pull` also record net text changes with a compatible ovnfs daemon.
 - Use `/model` or `/switch` to change the session model, or `--model` to choose it at startup. All three accept service-tier suffixes such as `opus:fast` alongside thinking levels. The TUI commands share a picker with tier and thinking controls and still complete role aliases. `@model` and `^model` mentions can set a subagent's tier, including `:std` to override `/fast`; unsupported tiers are rejected for startup and left as plain text in mentions.
