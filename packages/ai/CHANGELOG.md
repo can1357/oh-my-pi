@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `StreamOptions.toolFreeTurn`: with a `none` tool choice, the caller declines any tool call the reply makes itself, so the Anthropic Messages adapter sends no `tool_choice` unless the request as sent, after `onPayload`, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool (a server tool or a typed client tool); an endpoint that cannot honour `none` still has its tools taken off
+
+### Fixed
+
+- An Anthropic request that forces a tool on a model that takes no forced tool use (such as Claude Fable and Mythos 5, Opus and Sonnet 5.5, and MiniMax), and a compaction request, now send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

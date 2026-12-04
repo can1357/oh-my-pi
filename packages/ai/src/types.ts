@@ -864,6 +864,15 @@ export interface StreamOptions {
 	 * so callers gate it on `isPromptCachePrewarmSupported`.
 	 */
 	prewarm?: boolean;
+	/**
+	 * With a `none` tool choice: the caller declines any tool call the reply makes itself, so the Anthropic Messages
+	 * adapter sends no `tool_choice` (the one the cached messages are keyed on) unless the request as sent, after
+	 * `onPayload`, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool
+	 * (a server tool or a typed client tool), for which it keeps `tool_choice: none`. An endpoint that
+	 * cannot honour `none` (`compat.supportsNoneToolChoice: false`) still has its tools taken off. Other adapters
+	 * ignore this flag.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**

@@ -12,10 +12,14 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -462,4 +466,272 @@ it("the side-turn cap check reads the thinking settings the main loop sends", as
 		},
 	);
 	expect(capPreservesRequest).toBe(true);
+}, 60_000);
+
+/** A streamed reply calling `name` with `input`, the endpoint's `turn`th. */
+function toolCallAnswer(turn: number, name: string, input: Record<string, unknown>): Response {
+	return streamedAnswer(
+		turn,
+		{ type: "tool_use", id: `toolu_${turn}`, name, input: {} },
+		[{ type: "input_json_delta", partial_json: JSON.stringify(input) }],
+		"tool_use",
+	);
+}
+
+/** The endpoint's replies: a call of `read` to requests 2 to `lastRead`, a text answer to every other one. */
+function readsUpTo(lastRead: number): (turn: number) => Response {
+	return turn => (turn >= 2 && turn <= lastRead ? toolCallAnswer(turn, "read", { path: "README.md" }) : answer(turn));
+}
+
+/** The hidden reminder's own words: the request asks for no tool call in its messages. */
+const NO_TOOL_REMINDER = "Tools disabled for this reply";
+
+/** Runs `run` on a session on the gateway's `modelId` at thinking level `high` with `toolNames`; returns its requests. */
+async function forcedChoiceRequests(
+	modelId: string,
+	reply: (turn: number) => Response,
+	run: (session: AgentSession) => Promise<void>,
+	toolNames = ["read", "write"],
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prompt-cache-forced-choice-");
+	const requests = mockMessagesFetch(reply);
+	await runProcess(dir, undefined, run, { modelId, thinkingLevel: ThinkingLevel.High, toolNames });
+	return requests;
+}
+
+// The user forces `read` for the next turn, as `/force:read` does, on claude-opus-5-5, which takes no forced choice and
+// gets none: its forced request goes out as `auto`, and the model may or may not call the tool. That request must send
+// `auto` as no `tool_choice`, as the requests before it do, not as an explicit `auto` of its own.
+it("a forced tool choice on a model that does not take it sends no tool_choice rather than an explicit auto", async () => {
+	const requests = await forcedChoiceRequests("claude-opus-5-5", readsUpTo(2), async session => {
+		await session.prompt("task");
+		session.setForcedToolChoice("read");
+		await session.prompt("read the README");
+	});
+
+	const [before, forced] = requests;
+	if (!before || !forced) throw new Error("Expected the forced request");
+	expect(forced.tool_choice).toBeUndefined();
+	expectEachContinuesWithSettings([before, forced]);
+}, 60_000);
+
+// `/force:read` forces `read` for one turn and takes no tool call in the turn after it, which went out with
+// `tool_choice: none`. That turn holds the forced turn's reply: it must send no `tool_choice`, as the requests before
+// it, ask for no tool call in its messages instead, and run no tool call its reply makes anyway: its reply stops for
+// that call, so the run ends there.
+it("the turn after a forced turn sends no tool_choice", async () => {
+	let last: unknown;
+	const requests = await forcedChoiceRequests("claude-opus-5-5", readsUpTo(3), async session => {
+		await session.prompt("task");
+		session.setForcedToolChoice("read");
+		await session.prompt("read the README");
+		last = session.messages.at(-1);
+	});
+
+	expectEachContinuesWithSettings(requests);
+	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	// The forced turn's `read` ran; the next turn's did not, and no request followed it.
+	expect(requests).toHaveLength(3);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+// The turn after a `/force:read` turn takes no tool call, and its reply makes a complete `read` call but stops at its
+// output limit. The loop pairs the call with a skipped result and asks for the rest of the reply: that continuation is
+// still the turn that takes no tool call, so the `read` call it makes does not run either.
+it("the continuation of a reply that takes no tool call and stops at its output limit runs no tool call", async () => {
+	let last: unknown;
+	const requests = await forcedChoiceRequests(
+		"claude-opus-5-5",
+		turn =>
+			turn === 3
+				? streamedAnswer(
+						turn,
+						{ type: "tool_use", id: `toolu_${turn}`, name: "read", input: {} },
+						[{ type: "input_json_delta", partial_json: JSON.stringify({ path: "README.md" }) }],
+						"max_tokens",
+					)
+				: readsUpTo(4)(turn),
+		async session => {
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the README");
+			last = session.messages.at(-1);
+		},
+	);
+
+	// Precondition: the turn after the forced one takes no tool call.
+	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	// The continuation's `read` did not run, and no request followed it.
+	expect(requests).toHaveLength(4);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+// A prompt that takes no tool call (`toolChoice: "none"`), as a subagent's wrap-up after its request budget is spent
+// sends it, holds the earlier replies of the session: the same rule holds for it.
+it("a prompt that takes no tool call sends no tool_choice", async () => {
+	let last: unknown;
+	const requests = await forcedChoiceRequests("claude-opus-5-5", readsUpTo(2), async session => {
+		await session.prompt("task");
+		await session.prompt("wrap up", { toolChoice: "none" });
+		last = session.messages.at(-1);
+	});
+
+	expectEachContinuesWithSettings(requests);
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	expect(requests).toHaveLength(2);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+// The same on a session's first prompt, before any reply: with no tool attached that keeps `none` (the gateway's own
+// `web_search` while its header is on, an MCP server, or any typed tool, a server tool or a typed client tool), the
+// request sends no `tool_choice` and asks for no tool call in its messages.
+it("a session's first prompt that takes no tool call sends no tool_choice", async () => {
+	const requests = await forcedChoiceRequests("claude-opus-5-5", answer, async session => {
+		await session.prompt("wrap up", { toolChoice: "none" });
+	});
+
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.tool_choice).toBeUndefined();
+	expect(textOf(requests[0]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+}, 60_000);
+
+// The user forces `read` on claude-opus-5, which takes a forced choice, while the session thinks and holds an earlier
+// reply. The caller's directive comes first: the forced request must send the named `tool_choice` (writing its
+// messages to the cache once), the tool must run, and the request after it must continue the forced request's prompt.
+it("a forced tool choice on a thinking model that takes it goes out as given after an earlier reply, and its tool runs", async () => {
+	const requests = await forcedChoiceRequests(
+		"claude-opus-5",
+		turn => (turn === 2 ? toolCallAnswer(turn, "read", { path: "models.yml" }) : answer(turn)),
+		async session => {
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the models file");
+		},
+	);
+
+	expect(requests).toHaveLength(3);
+	const [before, forced, after] = requests;
+	// Precondition: the request before the forced one thinks and forces nothing.
+	expect(before?.tool_choice).toBeUndefined();
+	expect(before?.thinking).toBeDefined();
+	expectContinues(before, forced);
+	expect(forced?.tool_choice).toEqual({ type: "tool", name: "read" });
+	expectContinues(forced, after);
+	// The forced `read` ran: the request after it carries the file's text as its result.
+	expect(textOf(after?.messages)).toContain("baseUrl: http://gateway.test.local:4000");
+}, 60_000);
+
+/** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */
+function heldAfterBlock(reply: Response, gate: Promise<void>): Response {
+	const body = reply.text();
+	const encoder = new TextEncoder();
+	const stream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const text = await body;
+			const end = text.indexOf("event: message_delta");
+			controller.enqueue(encoder.encode(text.slice(0, end)));
+			await gate;
+			controller.enqueue(encoder.encode(text.slice(end)));
+			controller.close();
+		},
+	});
+	return new Response(stream, { status: reply.status, headers: reply.headers });
+}
+
+// A prompt that takes no tool call goes out here with no `tool_choice` (its `read` and `task` are untyped client tools,
+// and it declares no MCP server), so the model can still stream a tool call, which never runs. A batch `task` call it
+// streams must start no speculative work while it streams: no launch session reads its items, and no subagent starts.
+it("a prompt that takes no tool call starts no speculative tool work or subagent from a tool call it streams", async () => {
+	const batch = { context: "Shared context.", tasks: [{ name: "Alpha", agent: "task", task: "Do A." }] };
+	const fed = vi.spyOn(TaskLaunchSession.prototype, "update");
+	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+		agents: [
+			{
+				name: "task",
+				description: "General-purpose task agent",
+				systemPrompt: "You are a task agent.",
+				source: "bundled",
+			},
+		],
+		projectAgentsDir: null,
+	});
+	const subagents = vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("No subagent may start"));
+	// The loop has handled the end of the streamed call.
+	const streamed = Promise.withResolvers<void>();
+	let last: unknown;
+	const requests = await forcedChoiceRequests(
+		"claude-opus-5-5",
+		turn => (turn === 2 ? heldAfterBlock(toolCallAnswer(turn, "task", batch), streamed.promise) : answer(turn)),
+		async session => {
+			session.subscribe(event => {
+				if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+					streamed.resolve();
+				}
+			});
+			await session.prompt("task");
+			await session.prompt("wrap up", { toolChoice: "none" });
+			last = session.messages.at(-1);
+		},
+		["read", "task"],
+	);
+
+	// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run.
+	expect(requests).toHaveLength(2);
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
+	expect({ fed: fed.mock.calls.length, started: subagents.mock.calls.length }).toEqual({ fed: 0, started: 0 });
+}, 60_000);
+
+// The same for an `edit` call the reply streams, whose patch does not apply: its arguments must reach no preview while
+// they stream, so no failed preview stops the turn and schedules a recovery run for an edit that was never to run. The
+// reply stays open after the call until the call has streamed and any preview it opened has reported, as when the
+// preview's report lands mid-stream.
+it("a prompt that takes no tool call opens no preview of an edit call it streams", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-no-tool-edit-");
+	await Bun.write(dir.join("sample.txt"), "alpha\n");
+	const previews = vi.spyOn(EditTool.prototype, "openArgStream");
+	const settled = Promise.withResolvers<void>();
+	const call = { path: "sample.txt", edits: [{ diff: "@@\n-missing\n+replacement\n" }] };
+	const requests = mockMessagesFetch(turn =>
+		turn === 2 ? heldAfterBlock(toolCallAnswer(turn, "edit", call), settled.promise) : answer(turn),
+	);
+	let last: unknown;
+	// What the streaming edit guard reads to stop the turn and schedule its recovery run.
+	let previewUpdates = 0;
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			session.subscribe(event => {
+				if (event.type === "tool_stream_update") {
+					previewUpdates++;
+					const { update } = event;
+					if (typeof update === "object" && update !== null && "streaming" in update && !update.streaming) {
+						settled.resolve();
+					}
+				} else if (
+					event.type === "message_update" &&
+					event.assistantMessageEvent.type === "toolcall_end" &&
+					previews.mock.calls.length === 0
+				) {
+					settled.resolve();
+				}
+			});
+			await session.prompt("task");
+			await session.prompt("wrap up", { toolChoice: "none" });
+			await session.waitForIdle();
+			last = session.messages.at(-1);
+		},
+		{ toolNames: ["read", "edit"], settings: { "edit.mode": "patch", "edit.streamingAbort": true } },
+	);
+
+	// Precondition: the turn takes no tool call.
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	// No preview opened or reported, and no recovery request followed the declined call.
+	expect({ previews: previews.mock.calls.length, previewUpdates, requests: requests.length }).toEqual({
+		previews: 0,
+		previewUpdates: 0,
+		requests: 2,
+	});
+	expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
 }, 60_000);

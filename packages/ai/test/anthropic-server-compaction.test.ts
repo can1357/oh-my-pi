@@ -206,9 +206,9 @@ describe("Anthropic on-demand compaction requests", () => {
 		});
 		expect(compacting.payload).toMatchObject({
 			compaction: { type: "summarize", instructions: "Record the findings." },
-			tool_choice: { type: "auto" },
 			output_config: { task_budget: { type: "tokens", total: 4096 } },
 		});
+		expect(compacting.payload.tool_choice).toBeUndefined();
 		expect(compacting.payload.context_management).toBeUndefined();
 		expect(compacting.payload.stop_sequences).toBeUndefined();
 		expect(JSON.stringify(compacting.payload.output_config)).not.toContain("remaining");
@@ -234,7 +234,8 @@ describe("Anthropic on-demand compaction requests", () => {
 				},
 			}),
 		});
-		expect(payload).toMatchObject({ compaction: SUMMARIZE, tool_choice: { type: "auto" } });
+		expect(payload).toMatchObject({ compaction: SUMMARIZE });
+		expect(payload.tool_choice).toBeUndefined();
 		expect(payload.output_config).toEqual({ task_budget: { type: "tokens", total: 4096 } });
 		expect(payload.context_management).toBeUndefined();
 		expect(payload.stop_sequences).toBeUndefined();
