@@ -464,7 +464,7 @@ describe("OpenCode provider discovery", () => {
 			expect.objectContaining({
 				name: "Jev 1.13",
 				api: "typesafe",
-				baseUrl: ZEN,
+				baseUrl: `${ZEN}/systemone`,
 				kind: "judge",
 				cost: expect.objectContaining({ input: 0.042, output: 0 }),
 			}),
@@ -478,7 +478,11 @@ describe("OpenCode provider discovery", () => {
 		);
 		const jevRows = proxied.specs.map(spec => buildModel(spec)).filter(model => model.id === "jev-1.13");
 		expect(jevRows).toHaveLength(1);
-		expect(jevRows[0]).toMatchObject({ api: "typesafe", kind: "judge", baseUrl: "https://proxy.example/zen" });
+		expect(jevRows[0]).toMatchObject({
+			api: "typesafe",
+			kind: "judge",
+			baseUrl: "https://proxy.example/zen/systemone",
+		});
 	});
 
 	test("routes Go's free Jev judge to the Console System One endpoint, not the Go gateway", async () => {
@@ -502,7 +506,7 @@ describe("OpenCode provider discovery", () => {
 			{ id: "decision-next", name: "Decision Next", type: "decision" },
 		]);
 		const models = specs.map(spec => buildModel(spec));
-		const judge = { api: "typesafe", baseUrl: ZEN, kind: "judge" };
+		const judge = { api: "typesafe", baseUrl: `${ZEN}/systemone`, kind: "judge" };
 		expect(models.filter(model => model.id === "jev-1.14")).toEqual([
 			expect.objectContaining({ ...judge, cost: expect.objectContaining({ input: 0.042 }) }),
 		]);

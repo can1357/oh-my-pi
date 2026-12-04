@@ -206,10 +206,10 @@ behavior {
 		exact="workers-ai/@cf/zai-org/glm-5.3-flash"
 	// Xiaomi retired MiMo-V2.5 and MiMo-V2.5-Pro on 2026-10-21; their ids no
 	// longer answer (mimo.mi.com/docs/updates/deprecate).
-	exclude-models provider="xiaomi" prefix="mimo-v2.5"
-	exclude-models provider="xiaomi-token-plan-ams" prefix="mimo-v2.5"
-	exclude-models provider="xiaomi-token-plan-cn" prefix="mimo-v2.5"
-	exclude-models provider="xiaomi-token-plan-sgp" prefix="mimo-v2.5"
+	exclude-models provider="xiaomi" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-ams" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-cn" exact="mimo-v2.5" exact="mimo-v2.5-pro"
+	exclude-models provider="xiaomi-token-plan-sgp" exact="mimo-v2.5" exact="mimo-v2.5-pro"
 	// Control-plane resource ids are not accepted by the inference API.
 	exclude-models provider="fireworks" prefix="accounts/fireworks/"
 	exclude-models provider="firepass" prefix="accounts/fireworks/"

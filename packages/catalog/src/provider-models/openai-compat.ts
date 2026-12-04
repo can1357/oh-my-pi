@@ -2088,6 +2088,11 @@ export function mistralModelManagerOptions(config?: ProviderConfig): ModelManage
 const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/inference";
 const OPENCODE_ZEN_GOOGLE_BASE_URL = "https://opencode.ai/inference/google/v1beta";
 
+/** Console's System One endpoint under an OpenCode base path (`/inference` → `/inference/systemone`). */
+function openCodeSystemOneBaseUrl(basePath: string): string {
+	return `${basePath}/systemone`;
+}
+
 function withoutV1Suffix(url: string): string {
 	return url.endsWith("/v1") ? url.slice(0, -3) : url;
 }
@@ -2190,7 +2195,7 @@ function openCodeModelManagerOptions(
 								...defaults,
 								name,
 								api: "typesafe",
-								baseUrl: basePath,
+								baseUrl: openCodeSystemOneBaseUrl(basePath),
 								kind: "judge",
 								reasoning: false,
 								supportsTools: false,
@@ -2227,8 +2232,9 @@ function openCodeModelManagerOptions(
 				});
 				if (!discovered) return null;
 				// Seeds follow a configured base URL; Go's Jev row keeps its System One endpoint.
+				const defaultSystemOne = openCodeSystemOneBaseUrl(defaultBasePath);
 				const seeds = seedModels(providerId).map(seed =>
-					seed.baseUrl === defaultBasePath ? { ...seed, baseUrl: basePath } : seed,
+					seed.baseUrl === defaultSystemOne ? { ...seed, baseUrl: openCodeSystemOneBaseUrl(basePath) } : seed,
 				);
 				const seedIds = new Set(seeds.map(seed => seed.id));
 				return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];

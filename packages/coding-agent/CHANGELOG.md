@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `--help` lists OpenCode Zen and Umans AI Coding Plan under their new names, OpenCode Console and Umans AI
+
 ### Added
 
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
