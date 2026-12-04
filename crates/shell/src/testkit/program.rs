@@ -4,9 +4,10 @@
 //! process holds a file open for writing, every child that another thread
 //! forks gets a copy of the descriptor and keeps it until the child execs or
 //! exits, and the kernel refuses to run a file that someone holds open for
-//! writing (`ETXTBSY`, "Text file busy"). So [`write`] never opens the program
-//! in this process: a child `sh` writes it and exits before `write` returns,
-//! and no fork of this process can inherit a descriptor that was never here.
+//! writing (`ETXTBSY`, "Text file busy"). So [`write()`] never opens the
+//! program in this process: a child `sh` writes it and exits before `write`
+//! returns, and no fork of this process can inherit a descriptor that was
+//! never here.
 //!
 //! The shell under test runs in this process too, so a test script that
 //! writes a program with the shell's own `>` has the same problem; such a
