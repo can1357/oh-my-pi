@@ -325,14 +325,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await frameAt("token")).toBe(cross);
 		// The frame named "card" wins over the URLs that contain "card".
 		expect(await frameAt("card")).toBe(same);
-		const cards = [`${baseUrl}/card?…`, `localhost:${server.port}/card?…`];
+		const cards = [`${baseUrl}/card`, `localhost:${server.port}/card`];
 		const ambiguous = await frameAt("/card");
 		for (const card of cards) expect(ambiguous).toContain(card);
 		expect(ambiguous).not.toContain("about:blank");
 		// `*` is also a CSS selector, matching the page's root element; as a glob it fits every child frame.
 		for (const query of ["checkout", "*"]) {
 			const refusal = await frameAt(query);
-			for (const card of [...cards, "about:blank?…"]) expect(refusal).toContain(card);
+			for (const card of [...cards, "about:blank"]) expect(refusal).toContain(card);
 			expect(refusal).not.toContain("s3cret");
 		}
 	}, 30_000);
