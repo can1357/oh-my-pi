@@ -805,14 +805,17 @@ export async function clickElement(
 				else state.reached = true;
 			};
 			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
-			// the window's sees an event a page handler stops before it reaches the target.
+			// the window's sees an event a page handler stops before it reaches the target. A label's control lying
+			// over it takes its click, even one that leaves the control's state as it was, so it is listened on too.
+			const listened = box && box !== owner ? [target, box as unknown as typeof target] : [target];
 			const onPage = (event: InputEvent) => {
-				if (event.composedPath().includes(el)) record(event);
+				const path = event.composedPath();
+				if (listened.some(node => path.includes(node))) record(event);
 			};
 			const types = ["pointerdown", "mousedown", "click"];
 			const pageChanges = ["submit", "beforeunload", "pagehide"];
 			for (const type of types) {
-				target.addEventListener(type, record, true);
+				for (const node of listened) node.addEventListener(type, record, true);
 				page.addEventListener(type, onPage, true);
 			}
 			for (const type of pageChanges) page.addEventListener(type, onChange, true);
@@ -825,7 +828,7 @@ export async function clickElement(
 			state.stop = () => {
 				observer.disconnect();
 				for (const type of types) {
-					target.removeEventListener(type, record, true);
+					for (const node of listened) node.removeEventListener(type, record, true);
 					page.removeEventListener(type, onPage, true);
 				}
 				for (const type of pageChanges) page.removeEventListener(type, onChange, true);

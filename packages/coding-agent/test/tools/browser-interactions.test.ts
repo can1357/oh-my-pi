@@ -1692,9 +1692,11 @@ return await tab.evaluate(refusals => ({
 
 	test("confirms a click a label or its own checkbox takes in the other's place", async () => {
 		await withPage(async page => {
-			// #managed's label cancels its click and sets the box itself, so no click reaches the input.
+			// #managed's label cancels its click and sets the box itself, so no click reaches the input. #picked, already
+			// checked, lies over its label and takes its click without changing state.
 			await page.setContent(`<input type="checkbox" id="managed" style="pointer-events:none">
-<label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>`);
+<label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>
+<div style="position:relative"><input type="radio" checked id="picked" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label for="picked" style="display:inline-block;padding:8px 40px">Picked</label></div>`);
 			// In closed shadow roots, where the window's event path names only the host: a label its own checkbox lies
 			// over, and a hidden checkbox whose root stops every pointer event before it reaches the label or the box.
 			const [label, stopped] = await Promise.all(
@@ -1716,16 +1718,18 @@ return await tab.evaluate(refusals => ({
 				),
 			);
 			const managed = await page.$("#managed");
-			if (!label || !stopped || !managed) throw new Error("fixture missing");
+			const picked = await page.$('label[for="picked"]');
+			if (!label || !stopped || !managed || !picked) throw new Error("fixture missing");
 			await clickElement(label as ElementHandle, "label");
 			await clickElement(stopped as ElementHandle, "stopped");
 			await clickElement(managed, "managed");
+			await clickElement(picked, "picked");
 			expect(await page.evaluate("[...window.boxes.map(box => box.checked), managed.checked]")).toEqual([
 				true,
 				true,
 				true,
 			]);
-			await Promise.all([label.dispose(), stopped.dispose(), managed.dispose()]);
+			await Promise.all([label.dispose(), stopped.dispose(), managed.dispose(), picked.dispose()]);
 		});
 	}, 30_000);
 
