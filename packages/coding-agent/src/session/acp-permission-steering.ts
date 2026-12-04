@@ -94,7 +94,10 @@ export async function requestPermissionWithSteering(
 		finishSteer();
 	};
 	if (steeringSignal.aborted) {
-		onLoopSteer();
+		// A sibling may have been held in preflight until after this batch's user steer.
+		// In that case the new snapshot is too late; only still-queued user arrivals count.
+		if (context?.primarySessionToolCall && (host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer();
+		else onLoopSteer();
 	} else {
 		steeringSignal.addEventListener("abort", onLoopSteer);
 	}

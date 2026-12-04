@@ -11800,10 +11800,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pruneSteeringArrivals();
 	}
 
-	/** Each live waiter sees all user arrivals in its own window, in admission order. */
+	/** A window sees its arrivals; without a window, return only user messages still queued. */
 	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
-		const inWindow = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > (since ?? 0));
-		return inWindow.length > 0 ? inWindow.flatMap(entry => entry.group) : undefined;
+		const queued = since === undefined ? new Set(this.agent.peekSteeringQueue()) : undefined;
+		const messages = this.#steeringArrivalPendingGroups
+			.filter(entry => entry.seq > (since ?? 0))
+			.flatMap(entry => entry.group)
+			.filter(message => !queued || queued.has(message));
+		return messages.length > 0 ? messages : undefined;
 	}
 
 	/** Promote one shared admission-ordered prefix for all permission waiters in the batch. */

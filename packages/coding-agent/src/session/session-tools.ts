@@ -150,22 +150,12 @@ export interface SessionToolsHost {
 	/** Promote admitted user steers once in admission order for all permission waiters. */
 	steeringArrivalPromote(): void;
 	/**
-	 * The user-message groups admitted by the steering arrivals after `since`
-	 * (a snapshot from {@link steeringArrivalSeq}), flattened in admission
-	 * order — first post-park arrival first — or `undefined` when none. The
-	 * permission gate promotes exactly these messages: an agent-authored
-	 * steer enqueued in the same window never fired the signal and must not
-	 * ride the promotion ahead of the user's superseding message, and an
-	 * earlier pre-dialog steer must not be re-promoted by a later dialog.
+	 * User arrivals after `since`, flattened in admission order, or undefined when none.
+	 * Without a snapshot, only still-queued user messages are returned, for a late
+	 * waiter on an already-aborted batch. Agent-authored steers never fire this signal.
 	 */
 	steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined;
-	/**
-	 * Release a park snapshot taken by {@link steeringArrivalSeq} once its
-	 * dialog ends without superseding (the read in
-	 * {@link steeringArrivalAdmitted} releases it on the supersede path).
-	 * Without this, sessions that steer often but rarely supersede a dialog
-	 * would pin every arrival group since that stale snapshot forever.
-	 */
+	/** Release a snapshot from {@link steeringArrivalSeq} when its dialog finishes. */
 	steeringArrivalRelease(seq: number): void;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;

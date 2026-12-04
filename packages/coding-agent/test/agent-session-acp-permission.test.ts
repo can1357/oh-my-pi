@@ -37,6 +37,7 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
@@ -1934,6 +1935,108 @@ it.each([{ closesFirst: false }, { closesFirst: true }])(
 		}
 	},
 );
+
+it.each([true, false])("handles a late parallel preflight after an aborted batch signal (user: %s)", async user => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondOpened = Promise.withResolvers<void>();
+	const secondPreflight = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const firstDone = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const answers = new Map<string, PromiseWithResolvers<ClientBridgePermissionOutcome>>();
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		isToolCallPublished: () => true,
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			answers.set(call.toolCallId, answer);
+			if (call.toolCallId === "read-one") firstOpened.resolve();
+			else secondOpened.resolve();
+			if (steer?.aborted) answer.resolve({ outcome: "cancelled" });
+			else steer?.addEventListener("abort", () => answer.resolve({ outcome: "cancelled" }), { once: true });
+			return answer.promise;
+		},
+	};
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async (_name, args) => {
+		if (typeof args === "object" && args !== null && "path" in args && args.path === "two.txt") {
+			secondPreflight.resolve();
+			await releasePreflight.promise;
+		}
+		return { block: false };
+	});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const unsubscribe = session!.subscribe(event => {
+		if (event.type === "tool_execution_end" && event.toolCallId === "read-one") firstDone.resolve();
+	});
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondPreflight.promise, 3000, "second preflight did not start");
+		if (user) await userSteer("stop reading")();
+		else agentSteer("agent aside");
+		loopSteering.abort();
+		if (user) await withTimeout(firstDone.promise, 3000, "first permission did not close");
+		releasePreflight.resolve();
+		if (!user) {
+			await withTimeout(secondOpened.promise, 3000, "non-user steer closed second permission");
+			answers.get("read-one")!.resolve(selected("allow_once"));
+			answers.get("read-two")!.resolve(selected("allow_once"));
+		}
+		await withTimeout(prompt, 3000, "steer did not reach the model");
+		if (user) {
+			expect(requests).toEqual(["read-one"]);
+			expect(tool.executeCalls).toBe(0);
+			expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+		} else {
+			expect(requests).toEqual(["read-one", "read-two"]);
+			expect(tool.executeCalls).toBe(2);
+			expect(messageIndex("user", "agent aside")).toBeGreaterThanOrEqual(0);
+		}
+	} finally {
+		releasePreflight.resolve();
+		for (const answer of answers.values()) answer.resolve({ outcome: "cancelled" });
+		await session!.abort();
+		unsubscribe();
+		interceptor.mockRestore();
+	}
+});
 
 it("steers a parallel broker approval while its journal flush is blocked", async () => {
 	const firstOpened = Promise.withResolvers<void>();
