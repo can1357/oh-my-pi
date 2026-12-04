@@ -153,9 +153,11 @@ interface ComputerPreludeDetails extends Partial<
 	value?: unknown;
 }
 
-/** The full secure-input note the session's last run with known, unlocked state carried; unset while it was off. */
+/** Secure-input state as the session's last unlocked run with capabilities reported it. */
 interface SecureInputShown {
-	note: string | undefined;
+	held: boolean;
+	/** The holder macOS named then. */
+	app: string | undefined;
 }
 
 /** Creates the session-scoped controller used by the computer prelude. */
@@ -200,7 +202,7 @@ export function createComputerPrelude(
 		new ComputerSupervisor(currentSession, undefined, undefined, callSessionTool),
 ): HostEvalPreludeDefinition {
 	const controller = createController(session);
-	const secureInputShown: SecureInputShown = { note: undefined };
+	const secureInputShown: SecureInputShown = { held: false, app: undefined };
 	const unregisterOwner = registerComputerController(session.getEvalKernelOwnerId?.() ?? undefined, controller);
 	// Eval-first-use boundary: source/declaration assets stay unloaded until a
 	// JavaScript or Python kernel actually asks for its enabled preludes.
@@ -433,20 +435,20 @@ async function runComputer(
 }
 
 /**
- * The secure-input text for a run: the full note when secure input turned on or changed holder since the last
- * run, else one line that stands on its own, so a model whose context lost the note (compaction, pruning, `/clear`,
- * a resumed session) still reads what holds. A run without capabilities, or one that ended locked (the lock note
- * already says keys fail), leaves the record as it was.
+ * The secure-input text for a run: the full note when secure input turned on or its reported holder changed since
+ * the last unlocked run with capabilities, else one line that stands on its own, so a model whose context lost the
+ * note (compaction, pruning, `/clear`, a resumed session) still reads what holds. A run without capabilities, or one
+ * that ended locked (the lock note already says keys fail), leaves the record as it was.
  */
 function secureInputNoteForRun(
 	shown: SecureInputShown,
 	capabilities: DesktopCapabilities | undefined,
 ): string | undefined {
 	if (!capabilities || capabilities.screenLocked) return undefined;
-	const note = secureInputNotice(capabilities);
-	if (note !== undefined && note === shown.note) return secureInputReminder(capabilities);
-	shown.note = note;
-	return note;
+	const repeat = capabilities.secureInput && shown.held && capabilities.secureInputApp === shown.app;
+	shown.held = capabilities.secureInput;
+	shown.app = capabilities.secureInputApp;
+	return repeat ? secureInputReminder(capabilities) : secureInputNotice(capabilities);
 }
 
 function stringifyReturnValue(value: unknown): string {
