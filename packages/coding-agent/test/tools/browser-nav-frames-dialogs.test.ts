@@ -52,7 +52,7 @@ const server = Bun.serve({
 		if (pathname === "/frames-by-url") {
 			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
 			return new Response(
-				`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
+				`<token></token><iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
 				{
 					headers,
 				},
@@ -321,6 +321,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		`);
 		expect(await frameAt("localhost")).toBe(cross);
 		expect(await frameAt("*localhost*/card*")).toBe(cross);
+		// `token` is also a CSS selector, finding an element that holds no frame.
+		expect(await frameAt("token")).toBe(cross);
 		// The frame named "card" wins over the URLs that contain "card".
 		expect(await frameAt("card")).toBe(same);
 		const cards = [`${baseUrl}/card?…`, `localhost:${server.port}/card?…`];

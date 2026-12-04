@@ -728,8 +728,9 @@ const listFrames = (win, prefix, out) => {
 			name: owner ? owner.getAttribute("name") : null,
 			id: owner ? owner.getAttribute("id") : null,
 			src,
-			// The reflected src property resolves an empty attribute to this document's URL, which the frame never loads.
-			resolvedSrc: src ? owner.src : null,
+			// The reflected src property resolves an empty attribute to this document's URL, and srcdoc overrides src:
+			// the frame loads neither.
+			resolvedSrc: src && !owner.hasAttribute("srcdoc") ? owner.src : null,
 			url: sameOrigin ? url : null,
 			sameOrigin,
 		});
