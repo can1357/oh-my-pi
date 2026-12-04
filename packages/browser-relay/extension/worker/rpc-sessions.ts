@@ -24,7 +24,7 @@ interface Live {
 	/** Partial oversized lines by chunk id. */
 	chunks: Map<number, string[]>;
 	/** Periodic `ping` to the native host; cleared when the session ends. */
-	heartbeat?: ReturnType<typeof setInterval>;
+	heartbeat?: NodeJS.Timeout;
 }
 
 /** Every rpc session this browser run started, with a native port for each one still running. */
