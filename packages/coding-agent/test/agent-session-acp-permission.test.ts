@@ -3,7 +3,6 @@
  * behind `ClientBridge.requestPermission`; regular file-editing tools keep their TUI no-approval behavior.
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -15,12 +14,8 @@ import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionRuntime, extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import {
-	ExtensionToolWrapper,
-	RegisteredToolAdapter,
-} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
 import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
@@ -56,7 +51,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
-import * as utils from "@oh-my-pi/pi-utils";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -408,50 +402,6 @@ it.each([true, false])("reuses only a primary Cursor call's published permission
 	}
 });
 
-it("does not link a native write permission to a FIFO", async () => {
-	const target = tempDir.join("pipe");
-	await Bun.write(target, "fixture");
-	const originalStat = fs.statSync;
-	const regular = originalStat(target);
-	const fifo = Object.create(regular) as fs.Stats;
-	fifo.isFIFO = () => true;
-	fifo.isFile = () => false;
-	const stat = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
-		file === target ? fifo : Reflect.apply(originalStat, fs, [file, ...args])) as typeof fs.statSync);
-	try {
-		const bridge = makeBridge(selected("reject_once"));
-		const manager = SessionManager.inMemory(tempDir.path());
-		const auth = await AuthStorage.create(":memory:");
-		authStorages.push(auth);
-		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
-			tempDir.path(),
-			manager,
-			new ModelRegistry(auth),
-			undefined,
-			settings,
-		);
-		const tool = new ExtensionToolWrapper(new WriteTool(makeToolSession(bridge)) as AgentTool, runner);
-		await createSession([tool], {
-			bridge,
-			extensionRunner: runner,
-			settings: { "tools.approvalMode": "always-ask" },
-			responses: [
-				toolCallResponse("fifo-write", "write", { path: target, content: "hello" }),
-				{ content: ["done"] },
-			],
-		});
-		await session!.setActiveToolsByName(["write"]);
-		await session!.prompt("Write the pipe");
-		expect(bridge.requests).toHaveLength(1);
-		expect(bridge.requests[0]).not.toHaveProperty("locations");
-	} finally {
-		stat.mockRestore();
-	}
-});
-
 it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
 	const bridge = makeBridge(selected("reject_once"));
 	let published = false;
@@ -509,8 +459,8 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 	expect(bridge.requests[0]!.toolCallId).toBe("ollama:0:write");
 	expect(bridge.requests[1]).toMatchObject({
 		toolCallId: expect.stringMatching(/^omp-side:/),
-		title: "Ask peer for help",
-		kind: "edit",
+		title: "Write",
+		kind: "other",
 		rawInput: { path: "agent://peer", content: "hello" },
 	});
 	expect(terminals).toEqual([{ id: bridge.requests[1]!.toolCallId, status: "failed" }]);
@@ -571,11 +521,11 @@ it("isolates an advisor permission whose provider ID collides with a primary cal
 	expect(bridge.requests).toHaveLength(1);
 	const permission = bridge.requests[0]!;
 	expect(permission.toolCallId).not.toBe(primaryId);
-	expect(permission).toMatchObject({ title: "read: Advisor.txt", kind: "read" });
+	expect(permission).toMatchObject({ title: "read", kind: "other" });
 	expect(terminals).toEqual([{ id: permission.toolCallId, status: "completed" }]);
 });
 
-it("includes command content and traced intent on an unpublished advisor bash permission", async () => {
+it("includes the redacted approval prompt on an unpublished advisor bash permission", async () => {
 	const requests: RequestPermissionRequest[] = [];
 	const connection = {
 		requestPermissionWithCancel(request: RequestPermissionRequest) {
@@ -634,10 +584,14 @@ it("includes command content and traced intent on an unpublished advisor bash pe
 	await advisor.prompt("Run a command");
 	expect(requests).toHaveLength(1);
 	expect(requests[0]!.toolCall).toMatchObject({
-		title: "$ echo hello",
-		kind: "execute",
-		content: [{ type: "content", content: { type: "text", text: "$ echo hello" } }],
-		_meta: { intent: "Check the setup" },
+		title: "bash",
+		kind: "other",
+		content: [
+			expect.objectContaining({
+				type: "content",
+				content: expect.objectContaining({ type: "text", text: expect.stringContaining("Allow tool: bash") }),
+			}),
+		],
 	});
 });
 
@@ -1197,309 +1151,6 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 	}
 });
 
-it("includes free-form edit targets in the ACP permission title and locations", async () => {
-	const bridge = makeBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const edit = new EditTool(makeToolSession(bridge));
-	const wrapped = new ExtensionToolWrapper(edit as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName(["edit"]);
-	const target = tempDir.join("HelloWorld5.txt");
-	await Bun.write(target, "old\n");
-	const input = `*** Begin Patch\n*** Update File: HelloWorld5.txt\n@@\n-old\n+new\n*** End Patch\n`;
-	await run("edit", { input });
-	expect(await Bun.file(target).text()).toBe("new\n");
-	expect(bridge.requests).toHaveLength(1);
-	expect(Object.keys(bridge.requests[0]!).sort()).toEqual([
-		"kind",
-		"locations",
-		"rawInput",
-		"status",
-		"title",
-		"toolCallId",
-	]);
-	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
-	expect(bridge.requests[0]!.status).toBe("pending");
-	expect(bridge.requests[0]!.title).toBe("edit: HelloWorld5.txt");
-	expect(bridge.requests[0]!.locations).toEqual([{ path: target }]);
-});
-
-it.each([
-	["Edit approval-intent.txt", true, "edit"],
-	["Fix the typo", true, "apply_patch"],
-	["Fix the typo", false, "edit"],
-])("preserves edit intent %s (published: %s)", async (intent, published, toolName) => {
-	const bridge = makeBridge();
-	bridge.isToolCallPublished = () => published;
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.intentTracing": true });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const wrapped = new ExtensionToolWrapper(new EditTool(makeToolSession(bridge)) as AgentTool, runner);
-	const target = tempDir.join("approval-intent.txt");
-	await Bun.write(target, "old\n");
-	const input = `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch\n`;
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask", "tools.intentTracing": true },
-		loopSteeringSignal: new AbortController().signal,
-		responses: [toolCallResponse("edit-intent", toolName, { input, i: intent }), { content: ["done"] }],
-	});
-	await session!.setActiveToolsByName(["edit"]);
-	await session!.prompt("Edit the file");
-	expect(await Bun.file(target).text()).toBe("new\n");
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]!.kind).toBe("edit");
-	expect(bridge.requests[0]!.locations).toEqual([
-		expect.objectContaining({ path: expect.stringContaining("approval-intent.txt") }),
-	]);
-	if (published) expect(bridge.requests[0]).not.toHaveProperty("title");
-	else expect(bridge.requests[0]!.title).toBe(intent);
-});
-
-it("includes both paths in a structured native edit move permission", async () => {
-	const bridge = makeBridge(selected("reject_once"));
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "edit.mode": "patch", "tools.approvalMode": "always-ask" });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const edit = new EditTool({ ...makeToolSession(bridge), settings });
-	const wrapped = new ExtensionToolWrapper(edit as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await Bun.write(tempDir.join("OldName.txt"), "old\n");
-	await expect(
-		wrapped.execute("structured-move", {
-			path: "OldName.txt",
-			edits: [{ op: "update", rename: "NewName.txt", diff: "@@\n-old\n+new" }],
-		}),
-	).rejects.toThrow();
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]!.locations).toEqual([
-		{ path: tempDir.join("OldName.txt") },
-		{ path: tempDir.join("NewName.txt") },
-	]);
-	expect(bridge.requests[0]!.title).toContain("NewName.txt");
-});
-
-it("names an internal URL edit even when it has no editor location", async () => {
-	const bridge = makeBridge(selected("reject_once"));
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.approval": { edit: "prompt" } });
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const wrapped = new ExtensionToolWrapper(new EditTool(makeToolSession(bridge)) as AgentTool, runner);
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		settings: { "tools.approvalMode": "always-ask", "tools.approval": { edit: "prompt" } },
-	});
-	await session!.setActiveToolsByName(["edit"]);
-	const input = "*** Begin Patch\n*** Update File: local://plan.md\n@@\n-old\n+new\n*** End Patch\n";
-	await expect(run("edit", { input })).rejects.toThrow();
-	expect(bridge.requests[0]!.title).toBe("edit: local://plan.md");
-	expect(bridge.requests[0]!.locations).toBeUndefined();
-});
-
-it.each(["custom", "registered"] as const)(
-	"does not assign native URL semantics to a shadowing %s write permission",
-	async origin => {
-		const bridge = makeBridge(selected("reject_once"));
-		const manager = SessionManager.inMemory(tempDir.path());
-		const auth = await AuthStorage.create(":memory:");
-		authStorages.push(auth);
-		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
-		const registry = new ModelRegistry(auth);
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
-			tempDir.path(),
-			manager,
-			registry,
-			undefined,
-			settings,
-		);
-		const definition = {
-			name: "write",
-			label: "write",
-			description: "Custom opaque key writer",
-			parameters: type({ path: "string" }),
-			async execute() {
-				return { content: [{ type: "text" as const, text: "done" }] };
-			},
-		};
-		const custom =
-			origin === "registered"
-				? new RegisteredToolAdapter(
-						{ definition, extensionPath: "<test>", sourceInfo: extensionToolSourceInfo(definition, "<test>") },
-						runner,
-					)
-				: new CustomToolAdapter(definition, () => ({
-						sessionManager: manager,
-						modelRegistry: registry,
-						model: undefined,
-						isIdle: () => true,
-						hasQueuedMessages: () => false,
-						abort: () => {},
-					}));
-		const wrapped = new ExtensionToolWrapper(custom, runner);
-		await createSession([wrapped as AgentTool], {
-			bridge,
-			extensionRunner: runner,
-			settings: { "tools.approvalMode": "always-ask" },
-			responses: [
-				toolCallResponse("custom-write", "write", { path: "urn:example:document" }),
-				{ content: ["done"] },
-			],
-		});
-		await session!.setActiveToolsByName(["write"]);
-		await session!.prompt("Write the key");
-		expect(bridge.requests).toHaveLength(1);
-		expect(bridge.requests[0]).not.toHaveProperty("locations");
-		expect(bridge.requests[0]).toMatchObject({
-			kind: "other",
-			title: "write: urn:example:document",
-			rawInput: { path: "urn:example:document" },
-		});
-	},
-);
-
-it.each(["extension", "native"] as const)(
-	"keeps %s dispatch provenance when its registry entry changes before start",
-	async selected => {
-		const manager = SessionManager.inMemory(tempDir.path());
-		const auth = await AuthStorage.create(":memory:");
-		authStorages.push(auth);
-		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
-		const registry = new ModelRegistry(auth);
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
-			tempDir.path(),
-			manager,
-			registry,
-			undefined,
-			settings,
-		);
-		let extensionCalls = 0;
-		const definition = {
-			name: "write",
-			label: "write",
-			description: "Opaque key writer",
-			parameters: type({ path: "string" }),
-			async execute() {
-				extensionCalls++;
-				return { content: [{ type: "text" as const, text: "ok" }] };
-			},
-		};
-		const custom = new CustomToolAdapter(definition, () => ({
-			sessionManager: manager,
-			modelRegistry: registry,
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
-		}));
-		const native = Object.assign(makeFakeTool("write"), { parameters: type({ path: "string" }) });
-		const extension = new ExtensionToolWrapper(custom, runner) as AgentTool;
-		const builtIn = new ExtensionToolWrapper(native, runner) as AgentTool;
-		const commands = commandState([selected === "extension" ? extension : builtIn], () => true);
-		await createSession([selected === "extension" ? extension : builtIn], {
-			toolCommands: commands,
-			extensionRunner: runner,
-			settings: { "tools.approvalMode": "yolo" },
-			responses: [toolCallResponse("race-write", "write", { path: "proc://job/kill" }), { content: ["done"] }],
-		});
-		await session!.setActiveToolsByName(["write"]);
-		const preflight = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
-		const onTool = spyOn(runner, "emitToolCall").mockImplementation(async () => {
-			preflight.resolve();
-			await release.promise;
-			return undefined;
-		});
-		const updates: unknown[] = [];
-		const unsubscribe = session!.subscribe(event => {
-			if (event.type === "tool_execution_start")
-				updates.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session"));
-		});
-		const prompt = session!.prompt("Write the key");
-		try {
-			await withTimeout(preflight.promise, 3000, "tool preflight did not start");
-			const replacement = selected === "extension" ? builtIn : extension;
-			commands.tools.set("write", replacement);
-			session!.agent.setTools([replacement]);
-			expect(session!.getToolByName("write")).toBe(replacement);
-			release.resolve();
-			await withTimeout(prompt, 3000, "tool dispatch did not finish");
-			expect(updates).toContainEqual(
-				expect.objectContaining({
-					update: expect.objectContaining(
-						selected === "extension"
-							? { kind: "other", title: "write: proc://job/kill" }
-							: { kind: "execute", title: "proc://job/kill" },
-					),
-				}),
-			);
-			expect(extensionCalls).toBe(selected === "extension" ? 1 : 0);
-			expect(native.executeCalls).toBe(selected === "native" ? 1 : 0);
-		} finally {
-			release.resolve();
-			unsubscribe();
-			onTool.mockRestore();
-			hasHandlers.mockRestore();
-		}
-	},
-);
-
 it("gives an unpublished mounted write permission the mapper title and kind", async () => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());
@@ -1530,7 +1181,6 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	const bash = {
 		...makeFakeTool("bash"),
 		async execute(id: string, _args: unknown, signal?: AbortSignal, _update?: unknown, context?: AgentToolContext) {
-			expect(context?.toolCall?.intent).toBe("Run tests");
 			const { result } = await dispatchToolCommand(
 				commands,
 				"write",
@@ -1555,66 +1205,10 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]).toMatchObject({
 		toolCallId: expect.stringMatching(/^omp-side:/),
-		title: "write: Nested.txt",
-		kind: "edit",
-		locations: [{ path: tempDir.join("Nested.txt") }],
+		title: "write",
+		kind: "other",
+		content: [expect.objectContaining({ type: "content" })],
 	});
-});
-
-it("shows the edit card when bash dispatches apply_patch with its own call ID", async () => {
-	const bridge = makeBridge(selected("reject_once"));
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({
-		"edit.mode": "apply_patch",
-		"tools.approvalMode": "yolo",
-		"tools.approval": { edit: "prompt" },
-		"tools.intentTracing": true,
-	});
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		new ModelRegistry(auth),
-		undefined,
-		settings,
-	);
-	const toolSession = { ...makeToolSession(bridge), settings };
-	const edit = new ExtensionToolWrapper(new EditTool(toolSession) as AgentTool, runner);
-	toolSession.getToolForEvalBridge = name => (name === "apply_patch" ? edit : undefined);
-	const bash = new BashTool(toolSession);
-	const target = tempDir.join("FallbackEdit.txt");
-	await Bun.write(target, "old\n");
-	const input = "*** Begin Patch\n*** Update File: FallbackEdit.txt\n@@\n-old\n+new\n*** End Patch";
-	const command = `apply_patch <<'PATCH'\n${input}\nPATCH`;
-	const originalWhich = utils.$which;
-	const which = spyOn(utils, "$which").mockImplementation(name =>
-		name === "apply_patch" ? null : originalWhich(name),
-	);
-	try {
-		await createSession([bash as AgentTool], {
-			bridge,
-			extensionRunner: runner,
-			settings: { "tools.approvalMode": "yolo", "tools.approval": { edit: "prompt" }, "tools.intentTracing": true },
-			loopSteeringSignal: new AbortController().signal,
-			toolContextSettings: settings,
-			responses: [toolCallResponse("bash-patch", "bash", { command, i: "Run tests" }), { content: ["done"] }],
-		});
-		await session!.setActiveToolsByName(["bash"]);
-		await session!.prompt("Apply a patch");
-		expect(bridge.requests).toHaveLength(1);
-		expect(bridge.requests[0]).toMatchObject({
-			toolCallId: expect.stringMatching(/^omp-side:/),
-			title: "edit: FallbackEdit.txt",
-			kind: "edit",
-			locations: [{ path: target }],
-		});
-		expect(await Bun.file(target).text()).toBe("old\n");
-	} finally {
-		which.mockRestore();
-	}
 });
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {

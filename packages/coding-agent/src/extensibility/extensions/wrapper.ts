@@ -26,12 +26,9 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { EditTool } from "../../edit";
 import { CustomToolAdapter } from "../custom-tools/wrapper";
-import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
-import { isAgentCall } from "../../tools/output-meta";
 import { ToolAbortError } from "../../tools/tool-errors";
-import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import { PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
 import type { ClientBridge } from "../../session/client-bridge";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
@@ -574,7 +571,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				usePermission && bridge?.requestPermission
 					? {
 							select: async () => undefined,
-							approve: async (_prompt, dialogOptions) => {
+							approve: async (prompt, dialogOptions) => {
 								const dialogSignal = dialogOptions?.signal;
 								const combinedSignal =
 									signal && dialogSignal ? AbortSignal.any([signal, dialogSignal]) : (signal ?? dialogSignal);
@@ -588,18 +585,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										? { ...option, name: "Always allow in this session" }
 										: option,
 								);
-								const editTargets =
-									this.tool instanceof EditTool ? this.tool.approvalTargets(observableArgs) : undefined;
-								const editLocations = editTargets?.length
-									? extractPermissionLocations(observableArgs, this.runner.cwd, [...editTargets])
-									: [];
-								const call = context?.toolCall;
-								const isLoopCall =
-									context &&
-									isAgentCall(this.tool, toolCallId, context) &&
-									call?.toolCalls[call.index]?.id === toolCallId;
-								const intent =
-									isLoopCall && call?.intent ? (secrets?.sanitizeText(call.intent) ?? call.intent) : undefined;
 								const primaryCall = context?.primarySessionToolCall === true;
 								const published =
 									primaryCall &&
@@ -611,40 +596,19 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										false);
 								// An unpublished call may reuse an ID from an earlier, completed card.
 								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
-								const fallback = published
-									? undefined
-									: buildToolCallStartUpdate({
-											toolCallId: wireToolCallId,
-											toolName: this.tool.name,
-											args: observableArgs,
-											intent,
-											isNative: !(
-												this.tool instanceof RegisteredToolAdapter || this.tool instanceof CustomToolAdapter
-											),
-											cwd: this.runner.cwd,
-										});
-								const fallbackMetadata =
-									fallback?.sessionUpdate === "tool_call"
-										? {
-												title: fallback.title,
-												kind: fallback.kind,
-												...(fallback.content ? { content: fallback.content } : {}),
-												...(fallback._meta ? { _meta: fallback._meta } : {}),
-												...(fallback.locations?.length ? { locations: fallback.locations } : {}),
-											}
-										: {};
-								const editTitle =
-									editTargets?.length && !intent?.trim() ? `edit: ${editTargets.join(", ")}` : undefined;
 								const request = (steeringSignal: AbortSignal | undefined) => {
 									return bridge.requestPermission!(
 										{
 											toolCallId: wireToolCallId,
 											status: "pending",
 											rawInput: observableArgs,
-											...fallbackMetadata,
-											...(this.tool instanceof EditTool ? { kind: "edit" } : {}),
-											...(editLocations.length ? { locations: editLocations } : {}),
-											...(editTitle !== undefined ? { title: editTitle } : {}),
+											...(!published
+												? {
+														title: this.tool.label || this.tool.name,
+														kind: "other",
+														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
+													}
+												: {}),
 										},
 										options,
 										combinedSignal,
