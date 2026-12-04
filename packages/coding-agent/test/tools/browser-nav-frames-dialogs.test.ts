@@ -51,9 +51,12 @@ const server = Bun.serve({
 		}
 		if (pathname === "/frames-by-url") {
 			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
-			return new Response(`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe>`, {
-				headers,
-			});
+			return new Response(
+				`<iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
+				{
+					headers,
+				},
+			);
 		}
 		if (pathname === "/observe-shadow-frame") {
 			const card = `http://localhost:${new URL(request.url).port}/card`;
@@ -320,7 +323,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(await frameAt("*localhost*/card*")).toBe(cross);
 		// The frame named "card" wins over the URLs that contain "card".
 		expect(await frameAt("card")).toBe(same);
-		for (const query of ["/card", "checkout"]) {
+		// `*` is also a CSS selector, matching the page's root element, which holds no frame.
+		for (const query of ["/card", "checkout", "*"]) {
 			const refusal = await frameAt(query);
 			expect(refusal).toContain(`${baseUrl}/card`);
 			expect(refusal).toContain(`localhost:${server.port}/card`);

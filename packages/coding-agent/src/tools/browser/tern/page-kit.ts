@@ -724,7 +724,7 @@ const listFrames = (win, prefix, out) => {
 			path,
 			name: owner ? owner.getAttribute("name") : null,
 			id: owner ? owner.getAttribute("id") : null,
-			src: owner ? owner.getAttribute("src") : null,
+			src: owner && owner.hasAttribute("src") ? owner.src : null,
 			url: sameOrigin ? url : null,
 			sameOrigin,
 		});

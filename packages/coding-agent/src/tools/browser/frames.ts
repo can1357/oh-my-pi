@@ -154,9 +154,10 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** The most frames, and the longest URL, a `tab.frame()` refusal lists; `tab.frames()` returns them all in full. */
+/** The most frames, and the longest URL and name, a `tab.frame()` refusal lists; `tab.frames()` returns them in full. */
 const LISTED_FRAMES = 10;
 const LISTED_URL_CHARS = 200;
+const LISTED_NAME_CHARS = 80;
 
 /**
  * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
@@ -184,13 +185,17 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 	let shortened = frames.length > LISTED_FRAMES;
 	const lines = frames.slice(0, LISTED_FRAMES).map(frame => {
 		const parsed = URL.parse(frame.url);
+		const cut = parsed?.search || parsed?.hash ? "?…" : "";
 		let label: string;
 		if (parsed?.protocol === "http:" || parsed?.protocol === "https:") {
-			label = `${parsed.origin}${parsed.pathname}${parsed.search || parsed.hash ? "?…" : ""}`;
-		} else if (parsed?.protocol === "about:") label = frame.url;
+			label = `${parsed.origin}${parsed.pathname}${cut}`;
+		} else if (parsed?.protocol === "about:") label = `about:${parsed.pathname}${cut}`;
 		else label = parsed ? `${parsed.protocol}…` : "";
-		if (label !== frame.url || label.length > LISTED_URL_CHARS) shortened = true;
-		return `- ${frame.name ? `name ${JSON.stringify(frame.name)}, ` : ""}${truncate(label, LISTED_URL_CHARS)}`;
+		if (label !== frame.url || label.length > LISTED_URL_CHARS || frame.name.length > LISTED_NAME_CHARS) {
+			shortened = true;
+		}
+		const name = frame.name ? `name ${JSON.stringify(truncate(frame.name, LISTED_NAME_CHARS))}, ` : "";
+		return `- ${name}${truncate(label, LISTED_URL_CHARS)}`;
 	});
 	if (frames.length > LISTED_FRAMES) lines.push(`- and ${frames.length - LISTED_FRAMES} more`);
 	if (shortened) lines.push("tab.frames() lists every frame with its full URL.");
@@ -204,15 +209,15 @@ export async function resolveFrame(
 	normalizeSelector: (selector: string) => string,
 	signal?: AbortSignal,
 ): Promise<Frame> {
-	const quoted = JSON.stringify(selectorOrNameOrUrl);
 	let element: ElementHandle | null = null;
 	try {
 		const selector = normalizeSelector(selectorOrNameOrUrl);
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			if (!frame) throw new ToolError(`tab.frame(${quoted}) matched an element without a frame`);
-			return frame;
+			// The root element reports the main frame as its own, and other elements none: `*` is CSS as well as a URL
+			// glob, so either leaves the string to the lookups below.
+			if (frame && frame !== page.mainFrame()) return frame;
 		}
 	} catch (error) {
 		throwIfAborted(signal);
