@@ -27,7 +27,14 @@ import {
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
-import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	findColumnCapped,
+	OutputSink,
+	type OutputSummary,
+	TailBuffer,
+	truncateTail,
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -835,28 +842,22 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 	};
 }
 
+const LOG_BLOCK_HEADER = "log():";
+const LOG_BLOCK_OMITTED = "… earlier log() lines not shown; print() to read them";
+
 /**
- * The newest of the cell's `log()` lines that fit `budgetBytes`, so the model reads what the user's status display
- * shows without the result outgrowing the inline output budget. Lines the bounded status log
- * ({@link recordStatusEvent}) or the budget left out are counted, with `print()` as the way to read them. Printed
- * text that leaves no room for that count leaves the lines on the user's display only, as for any cell on `main`.
+ * The cell's `log()` lines, so the model reads what the user's status display shows, held to `budgetBytes`. When the
+ * budget or the bounded status log ({@link recordStatusEvent}) left lines out, the block keeps the newest that fit
+ * and says so. Printed text that leaves no room for that line leaves the lines on the user's display only, as on
+ * `main`.
  */
 function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
-	const header = "log():";
-	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
-	// Each line's bytes with the newline before it; `tail` sums the newest `kept` of them.
-	const sizes = lines.map(line => Buffer.byteLength(line, "utf-8") + 1);
-	let tail = sizes.reduce((sum, size) => sum + size, 0);
-	// The most lines whose block fits, the count row sized for the count it writes.
-	for (let kept = lines.length; kept >= 0; kept--) {
-		const omitted = logged - kept;
-		const row =
-			omitted > 0 ? [`… ${omitted} log() line${omitted === 1 ? "" : "s"} not shown; print() to read them`] : [];
-		const rowBytes = row.length > 0 ? Buffer.byteLength(row[0]!, "utf-8") + 1 : 0;
-		if (header.length + rowBytes + tail <= budgetBytes) {
-			return [header, ...row, ...lines.slice(lines.length - kept)].join("\n");
-		}
-		if (kept > 0) tail -= sizes[lines.length - kept]!;
-	}
-	return "";
+	const messages = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+	const body = messages.join("\n");
+	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
+	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;
+	const room = budgetBytes - Buffer.byteLength(`${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}\n`, "utf-8");
+	if (room < 0) return "";
+	const { content } = truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER });
+	return [LOG_BLOCK_HEADER, LOG_BLOCK_OMITTED, content].filter(Boolean).join("\n");
 }
