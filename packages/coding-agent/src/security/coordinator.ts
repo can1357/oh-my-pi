@@ -13,6 +13,8 @@ import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" 
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { loadSecrets, type NamedSecretEntry } from "../secrets";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
@@ -87,6 +89,8 @@ export interface SecurityCoordinatorHost {
 	rootSessionId: string | undefined;
 	agentId?: string;
 	asyncJobManager?: AsyncJobManagerApi;
+	inheritedNamedSecrets?: readonly NamedSecretEntry[];
+	inheritedSecretKeyDir?: string;
 }
 
 export interface SecurityPreflightInput {
@@ -251,6 +255,10 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		"security-reviewer": "off",
 	});
 	const providerSessionId = `security:${input.scanId}`;
+	const inheritedSecretEntries =
+		input.executionRoot !== input.host.cwd && isSecretsScannerEnabled(cfgSecretsEnabled.get(scanSettings))
+			? await loadSecrets(input.host.cwd, scanSettings.getAgentDir())
+			: undefined;
 	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
@@ -258,6 +266,9 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		modelRegistry: input.host.modelRegistry,
 		settings: scanSettings,
 		model: input.model,
+		inheritedNamedSecrets: input.host.inheritedNamedSecrets,
+		inheritedSecretKeyDir: input.host.inheritedSecretKeyDir,
+		inheritedSecretEntries,
 		getApiKey: createSecurityAuthResolver({
 			authStorage: input.host.authStorage,
 			auth: input.plan.account,

@@ -2,6 +2,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { ModelUsageLedger } from "../session/model-usage-journal";
 import { runSharpshooterConsolidation, sharpshooterNextConsolidationAt } from "./consolidate";
 import { readSharpshooterState, sharpshooterBankDir } from "./paths";
@@ -27,6 +28,7 @@ export function startSharpshooterScheduler(options: {
 	getSessionProvider?: () => string | undefined;
 	/** Session journal scheduled passes bill; like `sessionId`, the first session to start the bank's scheduler. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	getObfuscator?: () => SecretObfuscator | undefined;
 }): () => void {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	const existing = schedulers.get(bankDir);

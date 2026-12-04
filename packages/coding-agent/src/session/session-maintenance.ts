@@ -66,10 +66,10 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -86,6 +86,9 @@ import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibili
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { obfuscateProviderError } from "../secrets/provider-stream";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
@@ -599,6 +602,7 @@ export interface SessionMaintenanceHost {
 	): Promise<Context>;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
+	obfuscator?(): SecretObfuscator | undefined;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
 	closeCodexProviderSessionsForHistoryRewrite(): void;
@@ -1795,8 +1799,13 @@ export class SessionMaintenance {
 						compactionSignal,
 						{
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-							extraContext: compactionPrep.hookContext,
-							loadExtraContext: compactionPrep.loadMemoryContext,
+							extraContext: compactionPrep.hookContext?.map(
+								text => this.#host.obfuscateTextForProvider(text) ?? text,
+							),
+							loadExtraContext: async () => {
+								const loaded = await compactionPrep.loadMemoryContext();
+								return loaded?.map(text => this.#host.obfuscateTextForProvider(text) ?? text);
+							},
 							// The prompt the live turn actually sent — a per-turn
 							// `before_agent_start` override included — so a provider-native
 							// compaction shares the live request's cached prefix.
@@ -2827,8 +2836,11 @@ export class SessionMaintenance {
 				signal,
 				{
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-					extraContext: compactionPrep.hookContext,
-					loadExtraContext: compactionPrep.loadMemoryContext,
+					extraContext: compactionPrep.hookContext?.map(text => this.#host.obfuscateTextForProvider(text) ?? text),
+					loadExtraContext: async () => {
+						const loaded = await compactionPrep.loadMemoryContext();
+						return loaded?.map(text => this.#host.obfuscateTextForProvider(text) ?? text);
+					},
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 					// Isolate from the live turn: remote compaction transports key
@@ -4207,45 +4219,57 @@ export class SessionMaintenance {
 
 			try {
 				const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, signal);
-				return await compact(
-					this.#host.obfuscatePreparationForProvider(preparation),
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-					this.#host.obfuscateTextForProvider(customInstructions),
-					signal,
-					{
-						...options,
-						...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
-						onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
-							? (payload, model, signal) =>
-									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
-							: undefined,
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
-							// One call per provider attempt, so a retried or failed one is billed too.
-							journal?.(message);
-							return message;
-						},
-						onRemoteUsage: journal,
-					},
+				return await withCredentialRedaction(
+					isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#host.settings)),
+					() =>
+						compact(
+							this.#host.obfuscatePreparationForProvider(preparation),
+							candidate,
+							this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+							this.#host.obfuscateTextForProvider(customInstructions),
+							signal,
+							{
+								...options,
+								...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+								onPayload: this.#host.extensionRunner?.hasHandlers("before_provider_request")
+									? (payload, model, signal) =>
+											this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
+									: undefined,
+								// Route every summarization HTTP request through the
+								// session's side-stream transport so the provider
+								// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
+								// brackets compaction the same way it brackets the live
+								// agent turn — without this, multiple ollama-cloud
+								// subagents auto/manually compacting issued uncapped
+								// summary requests in parallel (chatgpt-codex review on
+								// #3751).
+								completeImpl: async (requestModel, requestContext, requestOptions) => {
+									const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+									const message = await stream.result();
+									// One call per provider attempt, so a retried or failed one is billed too.
+									journal?.(message);
+									return message;
+								},
+								onRemoteUsage: journal,
+							},
+						),
 				);
 			} catch (error) {
-				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
+				const obfuscator = this.#host.obfuscator?.();
+				const safeError =
+					error instanceof NativeCompactionError
+						? new NativeCompactionError(obfuscateProviderError(obfuscator, error.cause))
+						: obfuscateProviderError(obfuscator, error);
+				const id = AIError.classify(
+					safeError instanceof NativeCompactionError ? safeError.cause : safeError,
+					candidate.api,
+				);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
-				if (error instanceof NativeCompactionError) {
-					nativeCompactionFailure ??= { error, provider: candidate.provider };
+				if (safeError instanceof NativeCompactionError) {
+					nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 					continue;
 				}
-				throw error;
+				throw safeError;
 			}
 		}
 
@@ -6482,32 +6506,46 @@ export class SessionMaintenance {
 								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
-							compactResult = await compact(
-								this.#host.obfuscatePreparationForProvider(preparation),
-								candidate,
-								this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
-								undefined,
-								autoCompactionSignal,
-								{
-									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: compactionPrep.hookContext,
-									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
-									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
-									initiatorOverride: "agent",
-									codexCompaction,
-									// On the final soft fallback, split summaries recover independently: a failed
-									// prefix does not repeat a successful history request. Other fallbacks and
-									// errors deferred by the inner policy remain owned by this outer loop.
-									oneshotRetry: summaryRetry,
-									// The default transport, wrapped so every provider attempt is journaled.
-									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
-										journal?.(message);
-										return message;
-									},
-									onRemoteUsage: journal,
-								},
+							const obfuscatedPreparation = this.#host.obfuscatePreparationForProvider(preparation);
+							compactResult = await withCredentialRedaction(
+								isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#host.settings)),
+								() =>
+									compact(
+										obfuscatedPreparation,
+										candidate,
+										this.#host.modelRegistry.resolver(candidate, this.#host.sessionId()),
+										undefined,
+										autoCompactionSignal,
+										{
+											promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
+											extraContext: compactionPrep.hookContext?.map(
+												text => this.#host.obfuscateTextForProvider(text) ?? text,
+											),
+											loadExtraContext: async () => {
+												const loaded = await compactionPrep.loadMemoryContext();
+												return loaded?.map(text => this.#host.obfuscateTextForProvider(text) ?? text);
+											},
+											remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+											...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
+											initiatorOverride: "agent",
+											codexCompaction,
+											// On the final soft fallback, split summaries recover independently: a failed
+											// prefix does not repeat a successful history request. Other fallbacks and
+											// errors deferred by the inner policy remain owned by this outer loop.
+											oneshotRetry: summaryRetry,
+											completeImpl: async (requestModel, requestContext, requestOptions) => {
+												const stream = await this.#host.sideStreamFn(
+													requestModel,
+													requestContext,
+													requestOptions,
+												);
+												const message = await stream.result();
+												journal?.(message);
+												return message;
+											},
+											onRemoteUsage: journal,
+										},
+									),
 							);
 							break;
 						} catch (error) {
@@ -6515,9 +6553,14 @@ export class SessionMaintenance {
 								throw error;
 							}
 
-							const message = error instanceof Error ? error.message : String(error);
+							const obfuscator = this.#host.obfuscator?.();
+							const safeError =
+								error instanceof NativeCompactionError
+									? new NativeCompactionError(obfuscateProviderError(obfuscator, error.cause))
+									: obfuscateProviderError(obfuscator, error);
+							const message = safeError instanceof Error ? safeError.message : String(safeError);
 							const id = AIError.classify(
-								error instanceof NativeCompactionError ? error.cause : error,
+								safeError instanceof NativeCompactionError ? safeError.cause : safeError,
 								candidate.api,
 							);
 							if (AIError.is(id, AIError.Flag.AuthFailed)) {
@@ -6525,7 +6568,7 @@ export class SessionMaintenance {
 								break;
 							}
 							if (AIError.is(id, AIError.Flag.Timeout)) {
-								const nativeFailure = error instanceof NativeCompactionError;
+								const nativeFailure = safeError instanceof NativeCompactionError;
 								logger.warn(
 									nativeFailure
 										? "Provider-native auto-compaction timed out, preserving native failure"
@@ -6538,10 +6581,10 @@ export class SessionMaintenance {
 									},
 								);
 								if (nativeFailure) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
+									nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 									lastError = nativeCompactionFailure.error;
 								} else {
-									lastError = error;
+									lastError = safeError;
 								}
 								break;
 							}
@@ -6562,11 +6605,11 @@ export class SessionMaintenance {
 									AIError.is(id, AIError.Flag.Transient) ||
 									AIError.is(id, AIError.Flag.UsageLimit));
 							if (!shouldRetry) {
-								if (error instanceof NativeCompactionError) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
+								if (safeError instanceof NativeCompactionError) {
+									nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 									lastError = nativeCompactionFailure.error;
 								} else {
-									lastError = error;
+									lastError = safeError;
 								}
 								break;
 							}
@@ -6594,8 +6637,8 @@ export class SessionMaintenance {
 									? retrySettings.maxDelayMs
 									: Number.POSITIVE_INFINITY;
 							if (delayMs > maxAcceptableDelayMs) {
-								if (error instanceof NativeCompactionError) {
-									nativeCompactionFailure ??= { error, provider: candidate.provider };
+								if (safeError instanceof NativeCompactionError) {
+									nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 									lastError = nativeCompactionFailure.error;
 									break;
 								}
@@ -6605,7 +6648,7 @@ export class SessionMaintenance {
 									error: message,
 									model: `${candidate.provider}/${candidate.id}`,
 								});
-								lastError = error;
+								lastError = safeError;
 								break; // Exit retry loop; try the next candidate or preferred method.
 							}
 

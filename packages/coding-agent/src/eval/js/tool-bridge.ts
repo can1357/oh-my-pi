@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
+import { isNonDeobfuscatedWritePath, NON_DEOBFUSCATED_TOOLS } from "../../sdk";
 import { committedTodoPhases } from "../../tools/todo";
 import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
@@ -320,9 +321,11 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 				summarizePreludeResult(options.session),
 			);
 		} catch (error) {
+			const rawError = error instanceof Error ? error.message : String(error);
+			const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 			options.emitStatus?.({
 				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
+				error: sanitize ? sanitize(rawError) : rawError,
 			});
 			throw error;
 		}
@@ -417,16 +420,33 @@ async function runSessionTool(
 			"payload",
 		);
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: sanitize ? sanitize(rawError) : rawError,
 		});
 		throw error;
 	}
+	const context = options.session.getToolContext?.();
+	const secrets = context?.toolSecrets;
+	let effectiveArgs = validatedArgs;
+	if (secrets && isRecord(validatedArgs)) {
+		if (NON_DEOBFUSCATED_TOOLS.has(name) || (name === "write" && isNonDeobfuscatedWritePath(validatedArgs.path))) {
+			effectiveArgs = secrets.sanitizeArguments(validatedArgs, name);
+		} else if (name === "bash" && typeof validatedArgs.name === "string") {
+			const sanitized = secrets.sanitizeArguments(validatedArgs, "bash");
+			if (JSON.stringify(sanitized) !== JSON.stringify(validatedArgs)) {
+				throw new ToolError(
+					"Secret placeholders cannot be substituted in a persistent shell service. Use a foreground or session job.",
+				);
+			}
+		}
+	}
 	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
 	const reply =
-		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
-			? validatedArgs.content
+		isReplyWrite(name, effectiveArgs) === true && isRecord(effectiveArgs) && typeof effectiveArgs.content === "string"
+			? effectiveArgs.content
 			: undefined;
 	if (reply !== undefined && !options.onReply) {
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
@@ -450,10 +470,9 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
 				return await tool.execute(
 					toolCallId,
-					validatedArgs,
+					effectiveArgs,
 					options.signal,
 					onUpdate,
 					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
@@ -472,13 +491,14 @@ async function runSessionTool(
 		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
 		if (replies.length > 0) {
 			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
+			for (const text of replies) options.onReply(secrets?.sanitizeText(text) ?? text);
 		}
-		return { name, args: validatedArgs, result };
+		return { name, args: effectiveArgs, result };
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: secrets ? secrets.sanitizeText(rawError) : rawError,
 		});
 		throw error;
 	}

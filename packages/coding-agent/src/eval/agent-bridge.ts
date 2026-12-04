@@ -20,6 +20,7 @@ import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "
 import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -194,11 +195,14 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		? createEvalCustomTools(options.session, await describeEvalTools(options.session, parsed.tools, options.signal))
 		: undefined;
 
+	const obfuscator = options.session.getObfuscator?.();
+	const safePrompt = obfuscateTextWithBoundary(obfuscator, parsed.prompt);
+	const safeLabel = parsed.label === undefined ? undefined : obfuscateTextWithBoundary(obfuscator, parsed.label);
 	try {
 		const policy = await resolveEffectiveSubagentPolicy({
 			session: options.session,
 			invocationKind: "eval",
-			assignment: parsed.prompt,
+			assignment: safePrompt,
 			...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 			...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
@@ -210,7 +214,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (!manager) {
 			throw new ToolError("agent() needs the session's async job manager; unavailable here");
 		}
-		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
+		const id = await reserveStructuredSubagentId(options.session, { label: safeLabel });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		manager.register(
 			"task",
@@ -222,12 +226,12 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					const execution = await runStructuredSubagent({
 						session: options.session,
 						invocationKind: "eval",
-						assignment: parsed.prompt,
+						assignment: safePrompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
-						identity: { id, label: parsed.label },
+						identity: { id, label: safeLabel },
 						...(isolation ? { isolation } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
@@ -239,11 +243,12 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						},
 					});
 					const result = await buildEvalAgentResult(execution);
-					await reportProgress(result.text, {
+					const safeResultText = obfuscateTextWithBoundary(obfuscator, result.text);
+					await reportProgress(safeResultText, {
 						progress: latestProgress ? [latestProgress] : [],
-						evalResult: result,
+						evalResult: { ...result, text: safeResultText },
 					});
-					return result.text;
+					return safeResultText;
 				} catch (error) {
 					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 					throw error;

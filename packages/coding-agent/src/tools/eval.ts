@@ -430,7 +430,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			emitUpdate: EmitUpdate | undefined,
 			foreground: () => boolean,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, foreground, ctx);
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
@@ -457,6 +457,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let backgrounded = startBackgrounded;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
 
+		const sanitize = ctx?.toolSecrets?.sanitizeText ?? ((t: string) => t);
 		const jobId = autoBgManager.register(
 			"eval",
 			label,
@@ -470,32 +471,34 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const result = await run(
 						runSignal,
 						(text, details) => {
-							latestText = text;
+							const safeText = sanitize(text);
+							latestText = safeText;
 							latestDetails = details;
-							void reportProgress(text, { async: asyncState("running") });
-							if (backgrounded) showJobFrame(text, details, "running");
-							else emitToolUpdate?.(text, details);
+							void reportProgress(safeText, { async: asyncState("running") });
+							if (backgrounded) showJobFrame(safeText, details, "running");
+							else emitToolUpdate?.(safeText, details);
 						},
 						() => !backgrounded,
 					);
 					const finalText =
 						(result.content.find(block => block.type === "text")?.text ?? "") +
 						formatOutputNotice(result.details?.meta);
-					latestText = finalText;
+					const safeFinalText = sanitize(finalText);
+					latestText = safeFinalText;
 					latestDetails = result.details;
 					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
 					// An errored cell re-enters the failure path so the job manager records it as failed.
-					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
-					showJobFrame(finalText, result.details, "completed");
-					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
-					return finalText;
+					if (result.isError === true) throw new ToolError(safeFinalText || "Eval cell failed");
+					showJobFrame(safeFinalText, result.details, "completed");
+					await reportProgress(safeFinalText, { ...result.details, async: asyncState("completed") });
+					return safeFinalText;
 				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					latestText = message;
+					const safeMessage = sanitize(error instanceof Error ? error.message : String(error));
+					latestText = safeMessage;
 					completion.resolve({ kind: "failed", error });
-					showJobFrame(message, latestDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...latestDetails, async: asyncState("failed") });
+					showJobFrame(safeMessage, latestDetails, runSignal.aborted ? "cancelled" : "failed");
+					await reportProgress(safeMessage, { ...latestDetails, async: asyncState("failed") });
 					throw error;
 				}
 			},
@@ -547,6 +550,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		emitUpdate: EmitUpdate | undefined,
 		/** Whether the call still waits on the cell; `out://` replies are drawn only then. */
 		foreground: () => boolean,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const { backend, notice, excludeWebP } = cell;
 		if (signal?.aborted) throw new ToolAbortError();
@@ -607,6 +611,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			headBytes: resolveOutputSinkHeadBytes(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),
+			sanitizeOutput: ctx?.toolSecrets?.sanitizeText,
 			onChunk: chunk => {
 				tailBuffer.append(chunk);
 				if (liveChars !== undefined) liveChars += chunk.length;

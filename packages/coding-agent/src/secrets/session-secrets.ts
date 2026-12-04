@@ -4,11 +4,75 @@ import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
-import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
+import { buildSecretObfuscator, getSecretPlaceholderKey, type SecretEntry } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
+
+/** Collect user-authorized secret IDs referenced in a session branch. */
+export function collectBranchSecretIds(branch: readonly SessionEntry[]): Set<string> {
+	const ids = new Set<string>();
+	for (const entry of branch) {
+		if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
+			for (const id of collectSecretIdsFromRichText(entry.message.richText)) ids.add(id);
+		} else if (
+			entry.type === "custom_message" &&
+			entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+			entry.attribution === "user"
+		) {
+			const details = readSkillPromptDetails(entry.details);
+			if (!details) continue;
+			for (const rich of [details.richText, details.argsRichText]) {
+				if (!rich) continue;
+				for (const id of collectSecretIdsFromRichText(rich)) ids.add(id);
+			}
+		}
+	}
+	return ids;
+}
+
+/**
+ * Build a branch-aware obfuscator for offline/headless callers (CLI share,
+ * report bundles, HTML export) using the branch's authorized `@s:<id>` secrets.
+ */
+export async function buildBranchSecretObfuscator(options: {
+	branch: readonly SessionEntry[];
+	cwd: string;
+	agentDir: string;
+	keyDir?: string;
+	settings: Settings;
+	inherited?: readonly NamedSecretEntry[];
+}): Promise<SecretObfuscator | undefined> {
+	const mode = cfgSecretsEnabled.get(options.settings);
+	if (!isSecretsPasteEnabled(mode)) return undefined;
+	const named = new Map((options.inherited ?? []).map(entry => [entry.id, entry]));
+	const ids = new Set<string>();
+	for (const id of collectBranchSecretIds(options.branch)) {
+		if (!named.has(id)) ids.add(id);
+	}
+	if (ids.size > 0) {
+		let store: UserSecretStore | undefined;
+		try {
+			store = await UserSecretStore.open(options.agentDir);
+			for (const id of ids) {
+				const value = store.get(id);
+				if (value !== undefined) named.set(id, { id, value, ephemeral: false });
+			}
+		} catch {
+			logger.warn("Saved secrets could not be opened for this session");
+		} finally {
+			store?.close();
+		}
+	}
+	return buildSecretObfuscator({
+		cwd: options.cwd,
+		agentDir: options.agentDir,
+		keyDir: options.keyDir,
+		includeScanner: isSecretsScannerEnabled(mode),
+		namedSecrets: [...named.values()],
+	});
+}
 
 /** A session's authorized values, independent of all other sessions using the same store. */
 export class SessionSecrets {
@@ -24,6 +88,7 @@ export class SessionSecrets {
 		readonly cwd: () => string,
 		readonly keyDir?: string,
 		initial?: SecretObfuscator,
+		readonly extraEntries?: readonly SecretEntry[],
 	) {
 		this.#obfuscator = initial;
 	}
@@ -51,21 +116,8 @@ export class SessionSecrets {
 				return;
 			}
 			const ids = new Set<string>();
-			for (const entry of branch) {
-				if (entry.type === "message" && entry.message.role === "user" && entry.message.richText) {
-					for (const id of collectSecretIdsFromRichText(entry.message.richText)) if (!named.has(id)) ids.add(id);
-				} else if (
-					entry.type === "custom_message" &&
-					entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
-					entry.attribution === "user"
-				) {
-					const details = readSkillPromptDetails(entry.details);
-					if (!details) continue;
-					for (const rich of [details.richText, details.argsRichText]) {
-						if (!rich) continue;
-						for (const id of collectSecretIdsFromRichText(rich)) if (!named.has(id)) ids.add(id);
-					}
-				}
+			for (const id of collectBranchSecretIds(branch)) {
+				if (!named.has(id)) ids.add(id);
 			}
 			if (ids.size > 0) {
 				try {
@@ -180,6 +232,7 @@ export class SessionSecrets {
 			keyDir: this.keyDir,
 			includeScanner: isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)),
 			namedSecrets,
+			extraEntries: this.extraEntries,
 		});
 	}
 

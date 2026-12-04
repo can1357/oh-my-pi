@@ -1375,9 +1375,12 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
+					const secrets = ctx?.toolSecrets;
+					const privateArgs = secrets && isRecord(args) ? secrets.prepareArguments(args, target.name) : args;
+					const observableArgs = secrets && isRecord(args) ? secrets.sanitizeArguments(args, target.name) : args;
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
-					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
+					let cacheable = restrictedFolderReason(target, privateArgs, restrictions) === undefined;
 					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
 					const { approvalMode, userPolicies } = resolveApprovalFromContext({
 						autoApprove: this.#autoApprove,
@@ -1386,7 +1389,7 @@ export class SessionTools {
 					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
 					const acpResolved = resolveApproval(
 						target,
-						isRecord(args) ? { ...args } : args,
+						isRecord(privateArgs) ? { ...privateArgs } : privateArgs,
 						mode,
 						userPolicies,
 						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
@@ -1402,17 +1405,18 @@ export class SessionTools {
 						// remains per-call, even after the client selects Always allow.
 						cacheable = !acpResolved.override;
 					}
-					const permissionIntent = getPermissionIntent(target.name, args);
+					const permissionIntent = getPermissionIntent(target.name, privateArgs);
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
 					// Preserve the exact arguments authorized by a selected or
 					// persisted ACP grant; inner handlers may mutate `args` in place.
 					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
-					const command =
-						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
-							? stringProperty(args, "command")
+					const rawCommand =
+						target.name === "bash" && isRecord(observableArgs)
+							? stringProperty(observableArgs, "command")
 							: undefined;
+					const command = rawCommand === undefined ? undefined : (secrets?.sanitizeText(rawCommand) ?? rawCommand);
 					const commandContent = command
 						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
 						: undefined;
@@ -1429,7 +1433,7 @@ export class SessionTools {
 							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
 						);
 						const interception = await untilAborted(signal, () =>
-							checkToolInterception(target.name, args, {
+							checkToolInterception(target.name, privateArgs, {
 								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
 								toolAliases: aliases,
 								policy: persisted === "allow_always" ? "allow" : "prompt",
@@ -1437,6 +1441,8 @@ export class SessionTools {
 								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
 								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
 								warnScope: this.#host.settings,
+								judgmentArgs: observableArgs,
+								sanitizeText: secrets?.sanitizeText,
 								signal,
 							}),
 						);
@@ -1568,13 +1574,13 @@ export class SessionTools {
 									{
 										toolCallId,
 										toolName: target.name,
-										title: permissionIntent.title,
+										title: secrets?.sanitizeText(permissionIntent.title) ?? permissionIntent.title,
 										...(target.name === "bash" ? { kind: "execute" } : {}),
 										status: "pending",
-										rawInput: args,
+										rawInput: observableArgs,
 										...(commandContent ? { content: commandContent } : {}),
 										locations: extractPermissionLocations(
-											args,
+											observableArgs,
 											this.#host.sessionManager.getCwd(),
 											permissionIntent.paths,
 										),
@@ -1692,19 +1698,22 @@ export class SessionTools {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
 			});
 		};
+		const safeTitle = secrets?.sanitizeText(title) ?? title;
 		report({
 			type: "tool_approval_requested",
 			sessionId,
 			approvalId,
 			toolCallId,
 			toolName,
-			...(reason ? { reason } : {}),
+			...(requestedReason ? { reason: requestedReason } : {}),
 			approvalMode,
-			prompt: { full: title, compact: title },
+			prompt: { full: safeTitle, compact: safeTitle },
 			safetyChecks: false,
 			answerable: false,
 		});
 		return async (approved, resolvedReason) => {
+			const journalReason =
+				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
 			report({
 				type: "tool_approval_resolved",
 				sessionId,
@@ -1712,7 +1721,7 @@ export class SessionTools {
 				toolCallId,
 				toolName,
 				approved,
-				...(resolvedReason ? { reason: resolvedReason } : {}),
+				...(journalReason ? { reason: journalReason } : {}),
 				by: "local",
 			});
 			await recordResolved(approved, resolvedReason);

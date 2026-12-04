@@ -161,6 +161,13 @@ export {
 export { type NamedSecretEntry, type SecretEntry, SecretObfuscator, type SecretPlaceholderInfo } from "./obfuscator";
 export * from "./patterns";
 export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from "./placeholder";
+export { buildBranchSecretObfuscator, collectBranchSecretIds } from "./session-secrets";
+export {
+	completeWithSecretBoundary,
+	obfuscateTextWithBoundary,
+	obfuscateValueWithBoundary,
+	type SideCompletionBoundaryOptions,
+} from "./side-completion";
 export * from "./store";
 
 /**
@@ -253,6 +260,7 @@ export interface BuildSecretObfuscatorOptions {
 	includeScanner: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
+	extraEntries?: readonly SecretEntry[];
 }
 
 /**
@@ -266,9 +274,13 @@ export async function buildSecretObfuscator({
 	keyDir,
 	includeScanner,
 	namedSecrets,
+	extraEntries,
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
 	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+	if (includeScanner) {
+		entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+		if (extraEntries?.length) entries.push(...extraEntries);
+	}
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)

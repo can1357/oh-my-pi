@@ -71,17 +71,21 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let truncated = false;
 	const names = toolCommandNames(session);
 	const toolContext = session.getToolContext?.();
+	const secrets = toolContext?.toolSecrets;
+	const execCommand = secrets ? String(secrets.prepareArguments({ command }, "bash").command) : command;
+	const safeCommand = secrets?.sanitizeText(execCommand) ?? execCommand;
 	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
 	const interception = bashInterception(
 		session.settings,
-		command,
-		extractLeadingCdTarget(command)?.rest ?? command,
+		execCommand,
+		extractLeadingCdTarget(execCommand)?.rest ?? execCommand,
 		undefined,
 		toolContext?.toolNames ?? [],
 		new Set(names),
 	);
 	if (interception) {
-		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });
+		const safeInterception = secrets?.sanitizeText(interception) ?? interception;
+		options.emitStatus?.({ op: "run", cmd: safeCommand, code: 1, output: safeInterception, hasError: true });
 		return { output: interception, exitCode: 1 };
 	}
 	const commands =
@@ -104,7 +108,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 						},
 					}),
 				};
-	const result = await executeBash(command, {
+	const result = await executeBash(execCommand, {
 		cwd: session.cwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
@@ -147,10 +151,11 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const output = chunks.join("");
 	if (result.timedOut) {
+		const preview = output.slice(0, 500);
 		options.emitStatus?.({
 			op: "run",
-			cmd: command,
-			output: output.slice(0, 500),
+			cmd: safeCommand,
+			output: secrets?.sanitizeText(preview) ?? preview,
 			hasError: true,
 			error: "timed out",
 		});
@@ -161,6 +166,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() command was cancelled");
 	}
 	if (result.exitCode === undefined) throw new ToolError("sh() command failed: missing exit status");
-	options.emitStatus?.({ op: "run", cmd: command, code: result.exitCode, output: output.slice(0, 500) });
+	const preview = output.slice(0, 500);
+	options.emitStatus?.({
+		op: "run",
+		cmd: safeCommand,
+		code: result.exitCode,
+		output: secrets?.sanitizeText(preview) ?? preview,
+	});
 	return { output, exitCode: result.exitCode };
 }

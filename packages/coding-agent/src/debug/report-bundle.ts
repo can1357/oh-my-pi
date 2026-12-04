@@ -21,6 +21,8 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -66,6 +68,8 @@ export interface ReportBundleOptions {
 	workProfile?: WorkProfile;
 	/** Raw provider SSE diagnostics captured by the session buffer */
 	rawSseText?: string;
+	/** Optional session secret obfuscator to redact bundle text members. */
+	obfuscator?: SecretObfuscator;
 }
 
 export interface ReportBundleResult {
@@ -189,6 +193,33 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		}
 	}
 
+	const obfuscator = options.obfuscator;
+	if (obfuscator?.hasSecrets()) {
+		const textKeys = Object.keys(data).filter(
+			key =>
+				(key === "config.json" ||
+					key === "env.json" ||
+					key === "raw-sse.txt" ||
+					key === "session.jsonl" ||
+					key === "logs.txt" ||
+					key === "session-logs.txt" ||
+					key.startsWith("artifacts/")) &&
+				typeof data[key] === "string",
+		);
+		obfuscator.withOutputRedaction(() => {
+			obfuscator.batch(() => {
+				const sharedRegexValues = new SecretValueSet();
+				for (const key of textKeys) {
+					for (const val of obfuscator.collectRegexSecretValuesForObfuscation(data[key] as string)) {
+						sharedRegexValues.add(val);
+					}
+				}
+				for (const key of textKeys) {
+					data[key] = obfuscator.obfuscate(data[key] as string, sharedRegexValues);
+				}
+			});
+		});
+	}
 	// Write archive
 	await writeArchive(outputPath, "tar.gz", Object.entries(data));
 
@@ -218,7 +249,16 @@ async function addDirectoryToArchive(
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
+			const bytes = await Bun.file(entryPath).bytes();
+			if (!bytes.includes(0)) {
+				try {
+					data[archivePath] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+				} catch {
+					data[archivePath] = bytes;
+				}
+			} else {
+				data[archivePath] = bytes;
+			}
 			files.push(archivePath);
 		} catch {
 			// Skip files we can't read

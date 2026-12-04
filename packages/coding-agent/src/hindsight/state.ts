@@ -2,6 +2,8 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { shortenPath } from "../utils/render-utils";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
+import { redactMemorySecrets } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
@@ -371,7 +373,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/** Queues a tool-initiated retain; `scope: "global"` retains it untagged (see {@link assertGlobalRetainAvailable}). */
 	async enqueueRetain(toolCallId: string, items: RetainInput[]): Promise<void> {
-		await this.retainQueue.enqueue(toolCallId, items);
+		const obfuscator = this.session.obfuscator;
+		const safeItems = items.map(item => ({
+			...item,
+			content: redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, item.content)),
+			...(item.context !== undefined
+				? { context: redactMemorySecrets(obfuscateTextWithBoundary(obfuscator, item.context)) }
+				: {}),
+		}));
+		await this.retainQueue.enqueue(toolCallId, safeItems);
 	}
 
 	async flushRetainQueue(): Promise<void> {
@@ -381,7 +391,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
 		try {
-			const response = await this.client.recall(this.bankId, query, {
+			const safeQuery = redactMemorySecrets(obfuscateTextWithBoundary(this.session.obfuscator, query));
+			const response = await this.client.recall(this.bankId, safeQuery, {
 				budget: this.config.recallBudget,
 				maxTokens: this.config.recallMaxTokens,
 				types: this.config.recallTypes.length > 0 ? this.config.recallTypes : undefined,
@@ -454,7 +465,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			const newMessages = messages.slice(hashedThrough);
 			const { transcript: newPart } = prepareRetentionTranscript(newMessages, true, { includeTimestamps: true });
 			if (!newPart) return;
-			nextCachedTranscript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${newPart}` : newPart;
+			const safePart = redactMemorySecrets(obfuscateTextWithBoundary(this.session.obfuscator, newPart));
+			nextCachedTranscript = this.#cachedTranscript ? `${this.#cachedTranscript}\n\n${safePart}` : safePart;
 			transcript = nextCachedTranscript;
 		} else {
 			const windowTurns = options.windowTurns ?? this.config.retainEveryNTurns + this.config.retainOverlapTurns;
@@ -465,7 +477,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.#lastRetainedPrefixKey = "";
 			const { transcript: windowTranscript } = prepareRetentionTranscript(target, true, { includeTimestamps: true });
 			if (!windowTranscript) return;
-			transcript = windowTranscript;
+			transcript = redactMemorySecrets(obfuscateTextWithBoundary(this.session.obfuscator, windowTranscript));
 		}
 
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);

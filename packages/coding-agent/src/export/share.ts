@@ -221,6 +221,11 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				add(entry.previousTitle);
 				add(entry.trigger);
 				return;
+			case "model_usage":
+				add(entry.errorMessage);
+				add(entry.completion?.prompt);
+				add(entry.completion?.reply);
+				return;
 			default:
 				return;
 		}
@@ -259,8 +264,8 @@ function redactShareHeader(
 	};
 }
 
-function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+export function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
+	return o.withOutputRedaction(() => o.batch(() => redactSessionDataBatch(o, data)));
 }
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
@@ -353,6 +358,25 @@ function redactShareEntry(
 						? undefined
 						: o.obfuscate(entry.previousTitle, sharedRegexSecretValues),
 				trigger: entry.trigger === undefined ? undefined : o.obfuscate(entry.trigger, sharedRegexSecretValues),
+			};
+		case "model_usage":
+			return {
+				...entry,
+				errorMessage:
+					entry.errorMessage === undefined ? undefined : o.obfuscate(entry.errorMessage, sharedRegexSecretValues),
+				completion: entry.completion
+					? {
+							...entry.completion,
+							prompt:
+								entry.completion.prompt === undefined
+									? undefined
+									: o.obfuscate(entry.completion.prompt, sharedRegexSecretValues),
+							reply:
+								entry.completion.reply === undefined
+									? undefined
+									: o.obfuscate(entry.completion.reply, sharedRegexSecretValues),
+						}
+					: entry.completion,
 			};
 		default:
 			return entry;

@@ -2,6 +2,7 @@ import { scheduler } from "node:timers/promises";
 import {
 	Agent,
 	type AgentMessage,
+	type AgentOptions,
 	type AgentTool,
 	type AgentToolContext,
 	AppendOnlyContextManager,
@@ -14,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompaction,
+	type CompactionPreparation,
 	type CompactionResult,
 	compact,
 	compactionContextTokens,
@@ -38,7 +40,8 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -100,6 +103,8 @@ import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { maskAssistantMessage, obfuscateProviderError } from "../secrets/provider-stream";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import {
 	AUTO_THINKING,
@@ -549,6 +554,12 @@ export interface SessionAdvisorsHost {
 	modelRegistry: ModelRegistry;
 	yieldQueue: YieldQueue;
 	obfuscator(): SecretObfuscator | undefined;
+	sideStreamFn?: StreamFn;
+	obfuscatePreparationForProvider?(preparation: CompactionPreparation): CompactionPreparation;
+	transformToolCallArguments?: AgentOptions["transformToolCallArguments"];
+	prepareToolExecutionArguments?: AgentOptions["prepareToolExecutionArguments"];
+	transformToolResult?: AgentOptions["transformToolResult"];
+	sanitizeToolText?: AgentOptions["sanitizeToolText"];
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -1583,8 +1594,17 @@ export class SessionAdvisors {
 				// Built per advisor: the transform keeps per-conversation state (the
 				// date/cwd reminder), and each advisor is a conversation of its own.
 				transformProviderContext: this.#createTransformProviderContext?.(),
+				transformToolCallArguments: this.#host.transformToolCallArguments,
+				prepareToolExecutionArguments: this.#host.prepareToolExecutionArguments,
+				transformToolResult: this.#host.transformToolResult,
+				sanitizeToolText: this.#host.sanitizeToolText,
 				intentTracing: false,
 				transformAssistantMessage: message => {
+					const obfuscator = this.#host.obfuscator();
+					if (obfuscator?.obfuscates()) {
+						const safe = maskAssistantMessage(obfuscator, message);
+						if (safe !== message) Object.assign(message, safe);
+					}
 					quarantinedAdvisorOutput = quarantineAdvisorUnsafeOutput(
 						message,
 						buildAdvisorQuarantineSourceText(currentAdvisorInput, advisorAgent.state.messages),
@@ -2882,47 +2902,65 @@ export class SessionAdvisors {
 				? buildSessionMetadata(advisorProviderSessionId, candidate.provider, this.#host.modelRegistry.authStorage)
 				: undefined;
 			try {
-				compactResult = await compact(
-					candidatePreparation,
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
-					undefined,
-					signal,
-					{
-						thinkingLevel: advisorCompactionThinkingLevel,
-						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages, candidate),
-						isUserAuthored: isUserAuthoredMessage,
-						telemetry,
-						tools: agent.state.tools,
-						// The advisor's own live prompt, so a provider-native compaction
-						// re-issues the advisor's request shape and reads its cached prefix.
-						remoteSystemPrompt: agent.state.systemPrompt,
-						sessionId: advisorProviderSessionId,
-						promptCacheKey: advisorProviderSessionId,
-						metadata: advisorMetadata,
-						providerSessionState: this.#host.providerSessionState,
-						preferWebsockets: this.#host.preferWebsockets(candidate),
-						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
-						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
-							journal?.(message);
-							return message;
-						},
-						onRemoteUsage: journal,
-					},
+				const obfuscatedPreparation =
+					this.#host.obfuscatePreparationForProvider?.(candidatePreparation) ?? candidatePreparation;
+				const streamFn = this.#advisorStreamFn ?? this.#host.sideStreamFn;
+				compactResult = await withCredentialRedaction(
+					isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#host.settings)),
+					() =>
+						compact(
+							obfuscatedPreparation,
+							candidate,
+							this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
+							undefined,
+							signal,
+							{
+								thinkingLevel: advisorCompactionThinkingLevel,
+								convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages, candidate),
+								isUserAuthored: isUserAuthoredMessage,
+								telemetry,
+								tools: agent.state.tools,
+								// The advisor's own live prompt, so a provider-native compaction
+								// re-issues the advisor's request shape and reads its cached prefix.
+								remoteSystemPrompt: agent.state.systemPrompt,
+								sessionId: advisorProviderSessionId,
+								promptCacheKey: advisorProviderSessionId,
+								metadata: advisorMetadata,
+								providerSessionState: this.#host.providerSessionState,
+								preferWebsockets: this.#host.preferWebsockets(candidate),
+								codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
+								codexCompaction,
+								completeImpl: async (requestModel, requestContext, requestOptions) => {
+									if (streamFn) {
+										const stream = await streamFn(requestModel, requestContext, requestOptions);
+										const message = await stream.result();
+										journal?.(message);
+										return message;
+									}
+									throw new Error("Advisor compaction requires a session stream function");
+								},
+								onRemoteUsage: journal,
+							},
+						),
 				);
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
-				const id = AIError.classify(error, candidate.api);
-				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
-					nativeCompactionFailure ??= { error, provider: candidate.provider };
+				const obfuscator = this.#host.obfuscator();
+				const safeError =
+					error instanceof NativeCompactionError
+						? new NativeCompactionError(obfuscateProviderError(obfuscator, error.cause))
+						: obfuscateProviderError(obfuscator, error);
+				const id = AIError.classify(
+					safeError instanceof NativeCompactionError ? safeError.cause : safeError,
+					candidate.api,
+				);
+				if (safeError instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
+					nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 					lastError = nativeCompactionFailure.error;
 					continue;
 				}
-				lastError = error;
+				lastError = safeError;
 			}
 		}
 

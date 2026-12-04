@@ -250,6 +250,7 @@ export class DebugTools {
 					rawSseText: this.#rawSseText(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
+					obfuscator: this.#host.session.obfuscator,
 				});
 			});
 			this.#present(reportLines("Performance report saved", result));
@@ -281,6 +282,7 @@ export class DebugTools {
 					sessionFile: this.#host.sessionManager.getSessionFile(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
+					obfuscator: this.#host.session.obfuscator,
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -299,6 +301,7 @@ export class DebugTools {
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 					memoryStats,
+					obfuscator: this.#host.session.obfuscator,
 				});
 			});
 			this.#present([

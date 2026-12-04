@@ -105,6 +105,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -479,6 +480,7 @@ export interface ExecutorOptions {
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
+	obfuscator?: SecretObfuscator;
 	/** Additional workspace directories to seed on the subagent session (multi-root). */
 	additionalDirectories?: string[];
 	/** Exact provider credential resolver inherited from the parent session. */
@@ -1509,6 +1511,7 @@ interface RunMonitorArgs {
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
 	journalTaskLabel?: CompletionJournal;
+	obfuscator?: SecretObfuscator;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
@@ -2096,6 +2099,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			args.parentActiveModelPattern,
 			args.parentActiveProvider,
 			args.journalTaskLabel,
+			args.obfuscator,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
@@ -5288,6 +5292,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
+		obfuscator: options.obfuscator,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,
@@ -5647,6 +5652,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								signal: abortSignal,
 								onUsage: usage => judgmentUsage.push(usage),
 								telemetry: subagentTelemetry,
+								obfuscator: options.obfuscator,
 							}),
 						));
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };

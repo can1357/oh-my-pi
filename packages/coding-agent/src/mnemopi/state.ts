@@ -31,6 +31,7 @@ import {
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
 import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
+import { obfuscateTextWithBoundary, obfuscateValueWithBoundary } from "../secrets/side-completion";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -547,7 +548,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				if (op === "update") {
 					// `update` writes replacement content straight to the row, bypassing
 					// `rememberInScope`, so it needs the same redaction.
-					const content = options.content === undefined ? null : redactMemorySecrets(options.content);
+					const content =
+						options.content === undefined
+							? null
+							: redactMemorySecrets(obfuscateTextWithBoundary(this.session.obfuscator, options.content));
 					if (target.memory.update(id, content, options.importance ?? null)) {
 						return { status: "updated", ...resultContext };
 					}
@@ -593,18 +597,19 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * another thread recalls without the deadline).
 	 */
 	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
+		const safeQuery = obfuscateTextWithBoundary(this.session.obfuscator, query);
 		const parent = this.#remoteParent();
-		if (parent) return await parent.collectScopedRecallResults(query);
+		if (parent) return await parent.collectScopedRecallResults(safeQuery);
 		const scoped = this.#local();
 		const merged: RecallResult[] = [];
 		const byId = new Map<string, number>();
 		const byContent = new Map<string, number>();
 		const failures: Array<{ bank: string; error: Error }> = [];
 		let successfulTargets = 0;
-		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(query, scoped.retain.bank, scoped.global?.bank);
+		const sharedFallbackQuery = deriveSharedRecallFallbackQuery(safeQuery, scoped.retain.bank, scoped.global?.bank);
 		for (const target of scoped.recall) {
 			const queries =
-				target.bank === scoped.global?.bank && sharedFallbackQuery ? [query, sharedFallbackQuery] : [query];
+				target.bank === scoped.global?.bank && sharedFallbackQuery ? [safeQuery, sharedFallbackQuery] : [safeQuery];
 			let targetSucceeded = false;
 			try {
 				for (const recallQuery of queries) {
@@ -694,7 +699,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (parent) return parent.rememberScoped(memory, options, target);
 		return withLoopPhase("mnemopi.retain", () => {
 			const store = this.#resolveTarget(target).memory;
-			const [scrubbed, scrubbedOptions] = redactRememberWrite(memory, options);
+			const obfuscator = this.session.obfuscator;
+			const [scrubbed, scrubbedOptions] = redactRememberWrite(
+				obfuscateValueWithBoundary(obfuscator, memory),
+				obfuscateValueWithBoundary(obfuscator, options),
+			);
 			return store.remember(scrubbed, scrubbedOptions);
 		});
 	}
@@ -757,6 +766,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					onUsage: journalJudgmentUsage(this.session.sessionManager),
 					telemetry: this.session.agent.telemetry,
 					cache: sharedJudgmentCache(),
+					obfuscator: () => this.session.obfuscator,
 				});
 			return await filterRelevantMemories(query, candidates, judge, {
 				signal,
@@ -898,7 +908,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
 			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
 		});
-		const recall = await this.#recallBlock(truncated, signal, budget);
+		const recall = await this.#recallBlock(
+			obfuscateTextWithBoundary(this.session.obfuscator, truncated),
+			signal,
+			budget,
+		);
 		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
 		// attempt per session, so the system prompt never changes mid-session. Nothing is persisted, so a
 		// resume recalls afresh.
@@ -1069,7 +1083,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			});
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
-				const recall = await this.#recallBlock(truncated, undefined, budget);
+				const recall = await this.#recallBlock(
+					obfuscateTextWithBoundary(this.session.obfuscator, truncated),
+					undefined,
+					budget,
+				);
 				record = recall && this.#deliveredRecall(recall, budget, truncated);
 				context = recall?.text;
 			} catch (error) {

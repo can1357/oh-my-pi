@@ -38,12 +38,16 @@ export async function runEvalWrite(
 	const { path: file, content } = args;
 	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
 	const { session, onFileChange, touchLog } = options;
+	const secrets = session.getToolContext?.()?.toolSecrets;
+	const preparedContent = secrets
+		? String(secrets.prepareArguments({ path: file, content }, "write").content)
+		: content;
 	const snapshot = touchLog
 		? await touchLog.beforeWrite(file)
 		: session.recordFileChange || onFileChange
 			? await TouchSession.snapshot(file, getFileChangePrivacy({ session }))
 			: undefined;
-	await Bun.write(file, content);
+	await Bun.write(file, preparedContent);
 	if (snapshot) {
 		for (const change of await snapshot.close()) recordEvalChange(change, session, onFileChange);
 	}

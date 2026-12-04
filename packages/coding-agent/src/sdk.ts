@@ -177,7 +177,7 @@ import {
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
+import { InternalUrlRouter, LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
 import { holdSharedMcp } from "./mcp/host/access";
@@ -223,6 +223,7 @@ import {
 	obfuscateProviderContext,
 	obfuscateToolResult,
 	obfuscateToolArguments,
+	type SecretEntry,
 	type SecretObfuscator,
 } from "./secrets";
 import {
@@ -347,6 +348,8 @@ import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
+import { recoverConflictUriPrefix } from "./tools/conflict-detect";
+import { unwrapHashlineHeaderPath } from "./tools/hashline-header-path";
 import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
 import { defaultLoadModeForToolName } from "./tools/essential-tools";
@@ -508,7 +511,30 @@ import {
 } from "./session/context-settings";
 import { cfgTaskBatch, cfgTaskCrossInstance, cfgTaskDisabledAgents, cfgTaskEager, ovnfsCommand } from "./task/settings";
 
-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
+export const NON_DEOBFUSCATED_TOOLS = new Set([
+	"task",
+	"ask",
+	"report_issue",
+	"retain",
+	"memory_edit",
+	"recall",
+	"reflect",
+	"web_search",
+	"generate_image",
+	"tts",
+	"vibe_spawn",
+	"vibe_send",
+]);
+
+export function isNonDeobfuscatedWritePath(rawPath: unknown): boolean {
+	if (typeof rawPath !== "string") return false;
+	const router = InternalUrlRouter.instance();
+	const normalized = recoverConflictUriPrefix(
+		router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"),
+	).path;
+	const target = router.writeTarget(normalized);
+	return target?.url.protocol === "out:" || target?.url.protocol === "agent:";
+}
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -670,6 +696,7 @@ export interface CreateAgentSessionOptions {
 	inheritedNamedSecrets?: readonly NamedSecretEntry[];
 	/** Child key scope for reconstructing the same keyed tokens as the parent. */
 	inheritedSecretKeyDir?: string;
+	inheritedSecretEntries?: readonly SecretEntry[];
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
@@ -2337,7 +2364,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
-	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	const secrets = new SessionSecrets(
+		settings,
+		agentDir,
+		() => sessionManager.getCwd(),
+		secretKeyDir,
+		undefined,
+		options.inheritedSecretEntries,
+	);
 	startupCleanup.defer(() => secrets.dispose());
 
 	// An abnormal process exit after a non-terminal message tail is durable
@@ -2788,6 +2822,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
 			obfuscate: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			getObfuscator: () => secrets.obfuscator,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -2878,7 +2913,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 			getSessionSpawns: () => options.spawns ?? "*",
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
-			getNamedSecrets: () => (secrets.enabled ? (secrets.obfuscator?.getNamedSecrets() ?? []) : []),
+			getNamedSecrets: () =>
+				secrets.enabled
+					? [
+							...(secrets.obfuscator?.getNamedSecrets() ?? []),
+							...(secrets.obfuscator?.exportDynamicMappings() ?? []),
+						]
+					: [],
 			secretKeyDir,
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
 			advertisedPerCallModel: () => session?.getAdvertisedPerCallModel(),
@@ -2936,9 +2977,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
-				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				const ctx = buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				const obfuscator = secrets.obfuscator;
+				if (!obfuscator?.obfuscates()) return ctx;
+				return obfuscator.batch(() => ({
+					task: obfuscator.obfuscate(ctx.task),
+					said: obfuscator.obfuscate(ctx.said),
+					intent: obfuscator.obfuscate(ctx.intent),
+					commands: ctx.commands.map(cmd => obfuscator.obfuscate(cmd)),
+					source: obfuscator.obfuscate(ctx.source),
+				}));
 			},
-			getContextMessages: () => convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator),
+			getContextMessages: () => {
+				const converted = convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator);
+				return secrets.obfuscator?.obfuscates() ? obfuscateMessages(secrets.obfuscator, converted) : converted;
+			},
 			noteEvalPreludeCall: name => session?.noteEvalPreludeCall(name),
 			setWorkPoolYieldItems: items => session.setWorkPoolYieldItems(items),
 			getCheckpointState: () => session.getCheckpointState(),
@@ -4126,7 +4179,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (
 				!obfuscator?.obfuscates() ||
 				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
-				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
+				(toolName === "write" && isNonDeobfuscatedWritePath(args.path))
 			)
 				return args;
 			const prepared = deobfuscateToolArguments(obfuscator, args);
@@ -5855,6 +5908,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
+			transformToolCallArguments,
+			prepareToolExecutionArguments,
+			transformToolResult,
+			sanitizeToolText,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
@@ -6330,6 +6387,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setProjectScopeRefresher(async () => {
 				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
 				await queueProjectScopeReconcile();
+				await secrets.reconfigure();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.
 				session.setPendingMCPDiscovery(

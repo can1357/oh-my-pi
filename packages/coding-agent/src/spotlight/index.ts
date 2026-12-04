@@ -25,6 +25,7 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
+import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
 import { SpotlightExperiment } from "./session";
@@ -154,38 +155,61 @@ export async function shapeToolBlocks(
 	const experiment = shapingExperiment(session);
 	if (!experiment?.shapesTool(call.tool)) return { texts };
 	experiment.claimCall(toolCallId);
+	const obfuscator = session.getObfuscator?.();
+	const safeCall: ShapeCall = obfuscator?.obfuscates()
+		? obfuscator.withOutputRedaction(() =>
+				obfuscator.batch(() => ({
+					tool: call.tool,
+					source: obfuscator.obfuscate(call.source),
+					...(call.command !== undefined ? { command: obfuscator.obfuscate(call.command) } : {}),
+				})),
+			)
+		: call;
+	const safeBlocks: readonly ShapeBlockRequest[] = obfuscator?.obfuscates()
+		? obfuscator.withOutputRedaction(() =>
+				obfuscator.batch(() =>
+					blocks.map(block => ({
+						...block,
+						text: obfuscator.obfuscate(block.text),
+						...(block.plain !== undefined ? { plain: obfuscator.obfuscate(block.plain) } : {}),
+						...(block.path !== undefined ? { path: obfuscator.obfuscate(block.path) } : {}),
+					})),
+				),
+			)
+		: blocks;
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();
 	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
 	const state = experiment.shapeState;
 	const started = performance.now();
-	const single = blocks.length === 1;
-	const plains = blocks.map(block => block.plain ?? block.text);
-	const plainTokens = blocks.map((block, i) => (plains[i] !== block.text ? countTokens(plains[i]) : undefined));
-	const inputs: ShapeInput[] = blocks.map(({ plain: _plain, plainWidthCut: _widthCut, ...block }) => ({
+	const single = safeBlocks.length === 1;
+	const plains = safeBlocks.map(block => block.plain ?? block.text);
+	const plainTokens = safeBlocks.map((block, i) => (plains[i] !== block.text ? countTokens(plains[i]) : undefined));
+	const inputs: ShapeInput[] = safeBlocks.map(({ plain: _plain, plainWidthCut: _widthCut, ...block }) => ({
 		...block,
-		tool: call.tool,
-		...(call.command !== undefined ? { command: call.command } : {}),
+		tool: safeCall.tool,
+		...(safeCall.command !== undefined ? { command: safeCall.command } : {}),
 		cwd: session.cwd,
 		toolCallId,
 	}));
-	const outcomes: (ShapeOutcome | undefined)[] = blocks.map(() => undefined);
+	const outcomes: (ShapeOutcome | undefined)[] = safeBlocks.map(() => undefined);
 	const errors: string[] = [];
 	const failed = (caught: unknown) => {
-		const error = caught instanceof Error ? caught.message : String(caught);
+		const rawError = caught instanceof Error ? caught.message : String(caught);
+		const error = obfuscateTextWithBoundary(obfuscator, rawError);
 		errors.push(error);
-		logger.warn("spotlight: shaping failed; keeping the unshaped result", { tool: call.tool, error });
+		logger.warn("spotlight: shaping failed; keeping the unshaped result", { tool: safeCall.tool, error });
 	};
 	try {
 		const ctx =
-			session.getCallContext?.(toolCallId, call.source) ??
-			buildCallContext([], toolCallId, call.source, session.getToolCallIntent?.(toolCallId));
+			session.getCallContext?.(toolCallId, safeCall.source) ??
+			buildCallContext([], toolCallId, safeCall.source, session.getToolCallIntent?.(toolCallId));
 		// What counts as seen is what is in the model's context now, whatever left it since the last result.
 		const context = session.getContextMessages?.();
 		if (context) syncSeen(state, context);
-		noteCall(state, ctx, call.tool, call.command ?? "", toolCallId);
+		noteCall(state, ctx, safeCall.tool, safeCall.command ?? "", toolCallId);
 		const shapedBlocks: ShapedBlock[] = [];
-		for (const [i, block] of blocks.entries()) {
+		for (const [i, block] of safeBlocks.entries()) {
 			const tokens = plainTokens[i];
 			try {
 				const shaped = await shapeBlock(
@@ -210,15 +234,15 @@ export async function shapeToolBlocks(
 	}
 	const join = (parts: readonly string[]) =>
 		layout.map(piece => (typeof piece === "number" ? parts[piece] : piece)).join("");
-	const shapedTexts = blocks.map((block, i) => outcomes[i]?.text ?? block.text);
+	const shapedTexts = safeBlocks.map((block, i) => outcomes[i]?.text ?? block.text);
 	const capped = outcomes.map(outcome => outcome?.capped === true);
-	const cutAt = blocks.map((block, i) => shapedTexts[i] !== block.text && !capped[i]);
+	const cutAt = safeBlocks.map((block, i) => shapedTexts[i] !== block.text && !capped[i]);
 	const cut = cutAt.includes(true);
 	const holdout = coins.holdout && cut;
-	const inText = join(blocks.map(block => block.text));
+	const inText = join(safeBlocks.map(block => block.text));
 	const plainText = join(plains);
 	// What the model gets, or would get when held out: each cut block's cut beside the other blocks' plain text.
-	const cutText = join(blocks.map((_, i) => (cutAt[i] ? shapedTexts[i] : plains[i])));
+	const cutText = join(safeBlocks.map((_, i) => (cutAt[i] ? shapedTexts[i] : plains[i])));
 	const first = single ? outcomes[0] : undefined;
 	const inTokens = first?.inTokens ?? countTokens(inText);
 	const plainTokensOrIn = single

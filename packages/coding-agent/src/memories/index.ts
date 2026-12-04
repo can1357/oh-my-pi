@@ -28,6 +28,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
 import consolidationTemplate from "../prompts/memories/consolidation.md" with { type: "text" };
 import consolidationSystemTemplate from "../prompts/memories/consolidation_system.md" with { type: "text" };
@@ -998,9 +999,13 @@ async function runStage1Job(options: {
 			return { kind: "failed", reason: "stage1 JSON schema validation failure" };
 		}
 
-		const rawMemory = redactSecrets(schemaOutput.raw_memory).trim();
-		const rolloutSummary = redactSecrets(schemaOutput.rollout_summary).trim();
-		const rolloutSlug = schemaOutput.rollout_slug === null ? null : redactSecrets(schemaOutput.rollout_slug).trim();
+		const obfuscator = options.session.obfuscator;
+		const rawMemory = redactSecrets(obfuscateTextWithBoundary(obfuscator, schemaOutput.raw_memory)).trim();
+		const rolloutSummary = redactSecrets(obfuscateTextWithBoundary(obfuscator, schemaOutput.rollout_summary)).trim();
+		const rolloutSlug =
+			schemaOutput.rollout_slug === null
+				? null
+				: redactSecrets(obfuscateTextWithBoundary(obfuscator, schemaOutput.rollout_slug)).trim();
 		if (!rawMemory || !rolloutSummary) {
 			return { kind: "no_output" };
 		}
@@ -1120,19 +1125,22 @@ async function runConsolidationModel(options: {
 	if (!parsed) throw new Error("phase2 JSON parse failure");
 	const schemaOutput = parseConsolidationOutputSchema(parsed);
 	if (!schemaOutput) throw new Error("phase2 JSON schema validation failure");
-	const memoryMd = redactSecrets(schemaOutput.memory_md).trim();
-	const memorySummary = redactSecrets(schemaOutput.memory_summary).trim();
+	const obfuscator = options.session.obfuscator;
+	const sanitizeFiles = (items: ConsolidationSkillFileSchema[] | undefined) =>
+		items?.map(file => ({ ...file, content: redactSecrets(obfuscateTextWithBoundary(obfuscator, file.content)) }));
+	const memoryMd = redactSecrets(obfuscateTextWithBoundary(obfuscator, schemaOutput.memory_md)).trim();
+	const memorySummary = redactSecrets(obfuscateTextWithBoundary(obfuscator, schemaOutput.memory_summary)).trim();
 	const skills = schemaOutput.skills
 		.map(item => {
 			const name = sanitizeSkillName(item.name.trim());
-			const content = redactSecrets(item.content ?? "").trim();
+			const content = redactSecrets(obfuscateTextWithBoundary(obfuscator, item.content ?? "")).trim();
 			if (!name || !content) return null;
 			return {
 				name,
 				content,
-				scripts: sanitizeConsolidationSkillFiles(item.scripts, "scripts"),
-				templates: sanitizeConsolidationSkillFiles(item.templates, "templates"),
-				examples: sanitizeConsolidationSkillFiles(item.examples, "examples"),
+				scripts: sanitizeConsolidationSkillFiles(sanitizeFiles(item.scripts), "scripts"),
+				templates: sanitizeConsolidationSkillFiles(sanitizeFiles(item.templates), "templates"),
+				examples: sanitizeConsolidationSkillFiles(sanitizeFiles(item.examples), "examples"),
 			};
 		})
 		.filter(
@@ -1266,34 +1274,41 @@ async function completeMemoryPrompt(
 ): Promise<AssistantMessage> {
 	const { model, session, apiKey } = options;
 	const journal = journalCompletion(session.sessionManager, { purpose: request.purpose });
+	let safeInput = request.input;
 	return retryTransientCompletion(
 		() => {
 			if (cfgOffline.get(session.settings) && session.model?.provider !== model.provider) {
 				throw new Error("Memory model provider differs from the active session provider");
 			}
-			return completeSimple(
-				model,
+			return completeWithSecretBoundary(
 				{
 					systemPrompt: [request.systemPrompt],
 					messages: [{ role: "user", content: [{ type: "text", text: request.input }], timestamp: Date.now() }],
 				},
-				{
-					apiKey,
-					sessionId: options.sessionId,
-					metadata: options.metadata,
-					maxTokens: request.maxTokens,
-					reasoning: clampThinkingLevelForModel(model, request.effort),
-					cacheRetention: MEMORY_CACHE_RETENTION,
-					// OpenAI chat-completions owns its transient retries in the HTTP
-					// transport; never restart that budget at the provider/oneshot layers.
-					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+				{ obfuscator: session.obfuscator, settings: session.settings, obfuscateSystemPrompt: true },
+				safeContext => {
+					const firstBlock = safeContext.messages[0]?.content;
+					if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
+						safeInput = firstBlock[0].text;
+					}
+					return completeSimple(model, safeContext, {
+						apiKey,
+						sessionId: options.sessionId,
+						metadata: options.metadata,
+						maxTokens: request.maxTokens,
+						reasoning: clampThinkingLevelForModel(model, request.effort),
+						cacheRetention: MEMORY_CACHE_RETENTION,
+						// OpenAI chat-completions owns its transient retries in the HTTP
+						// transport; never restart that budget at the provider/oneshot layers.
+						maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+					});
 				},
 			);
 		},
 		{
 			provider: model.provider,
 			maxAttempts: model.api === "openai-completions" ? 1 : undefined,
-			onAttempt: message => journal?.(message, request.input),
+			onAttempt: message => journal?.(message, safeInput),
 		},
 	);
 }

@@ -2,7 +2,7 @@
 // Speech backends are catalog models selected through the speech role chain.
 
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { DEFAULT_XAI_VOICE_ID, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -157,10 +157,11 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
+			const sanitize = (ctx as AgentToolContext).toolSecrets?.sanitizeText;
 			const result = await synthesizeSpeech(
 				model,
 				{
-					text: params.text,
+					text: sanitize ? sanitize(params.text) : params.text,
 					format: modelCodec,
 					...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
 					...(params.language !== undefined ? { language: params.language } : {}),
