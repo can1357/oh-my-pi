@@ -17,6 +17,8 @@ async function execute(
 	return new EvalTool(toolSession("/tmp/eval-test")).execute("display", { language: "js", code: "print(value)" });
 }
 
+const OMITTED = "… earlier log() lines not shown; print() to read them";
+
 const RED_1X1_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -133,13 +135,13 @@ describe("EvalTool printed views", () => {
 		expect(cancelled).toMatch(/rows: 7\ndone$/);
 	});
 
-	it("counts the log() lines the cell's bounded status log dropped", async () => {
+	it("marks the log() lines the cell's bounded status log dropped", async () => {
 		const logged: EvalDisplayOutput[] = Array.from({ length: MAX_STATUS_EVENTS + 3 }, (_, i) => ({
 			type: "status",
 			event: { op: "log", message: `line ${i}` },
 		}));
 		const lines = resultText(await execute("", logged)).split("\n");
-		expect(lines).toContain("… 3 log() lines not shown; print() to read them");
+		expect(lines[1]).toBe(OMITTED);
 		expect(lines).not.toContain("line 2");
 		expect(lines.at(-1)).toBe(`line ${MAX_STATUS_EVENTS + 2}`);
 	});
@@ -152,7 +154,8 @@ describe("EvalTool printed views", () => {
 		];
 		const text = resultText(await execute(printed, logged));
 		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-		expect(text).toMatch(/log\(\):\n… 1 log\(\) line not shown; print\(\) to read them\nnewest$/);
+		expect(text).toContain(`\nlog():\n${OMITTED}\nx`);
+		expect(text.endsWith("x\nnewest")).toBe(true);
 
 		// Printed whitespace the result trims away leaves the whole budget to the log lines.
 		const blank = `${" ".repeat(DEFAULT_MAX_BYTES - 16)}\n`;
@@ -160,22 +163,13 @@ describe("EvalTool printed views", () => {
 			"log():\ndone",
 		);
 
-		// A sole line that fills the budget exactly is shown whole, with no count row reserved.
+		// A sole line that fills the budget exactly is shown whole.
 		const exact = "x".repeat(DEFAULT_MAX_BYTES - "log():\n".length);
 		expect(resultText(await execute("", [{ type: "status", event: { op: "log", message: exact } }]))).toBe(
 			`log():\n${exact}`,
 		);
 
-		// The count row is sized for the count it writes, not the number of lines logged.
-		const row = "… 1 log() line not shown; print() to read them";
-		const fill = "f".repeat(DEFAULT_MAX_BYTES - "log():\n".length - Buffer.byteLength(row) - 1 - 1 - 8 * 2);
-		const boundary: EvalDisplayOutput[] = ["x".repeat(DEFAULT_MAX_BYTES), fill, ..."abcdefgh"].map(message => ({
-			type: "status",
-			event: { op: "log", message },
-		}));
-		expect(resultText(await execute("", boundary))).toBe(["log():", row, fill, ..."abcdefgh"].join("\n"));
-
-		// Printed text and an exit notice that leave no room for the count leave the log lines out.
+		// Printed text and an exit notice that leave no room for the omission line leave the log lines out.
 		const full = `${"p".repeat(DEFAULT_MAX_BYTES - 40)}\n`;
 		const failed = resultText(await execute(full, logged, { exitCode: 1 }));
 		expect(Buffer.byteLength(failed)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
