@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Surface host-specific `glab auth login --hostname <host>` guidance when `mr://` or the `gitlab` tool fails with OAuth `invalid_grant` or expired-token errors ([#21798](https://github.com/can1357/oh-my-pi/pull/21798) by [@asuffield](https://github.com/asuffield))
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 
 ## [19.4.4] - 2026-12-04
