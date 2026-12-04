@@ -141,30 +141,48 @@ interface FileRenamePair {
  * and produces a parallel pair anchored at the new directory root.
  */
 async function enumerateRenamePairs(
-	source: string,
-	dest: string,
+	rename: { source: string; dest: string },
+	resolved: { source: string; dest: string },
 	directory: boolean,
-): Promise<{ pairs: FileRenamePair[]; exceeded: boolean }> {
-	const pairFor = (oldPath: string, newPath: string): FileRenamePair => ({
-		oldUri: fileToUri(oldPath),
-		newUri: fileToUri(newPath),
-	});
+	cwd: string,
+): Promise<{ pairs: FileRenamePair[]; workspaceProbes: string[]; exceeded: boolean }> {
+	// URIs use the spelling open documents use (`workspaceDocumentPath` of the path as
+	// supplied), so `openFiles` lookups and the server's documents match. The final entry
+	// is never followed.
+	const [documentSource, documentDest] = await Promise.all(
+		[rename.source, rename.dest].map(async filePath =>
+			path.join(await workspaceDocumentPath(cwd, path.dirname(filePath)), path.basename(filePath)),
+		),
+	);
+	const { source, dest } = resolved;
+	// Resolved files for workspace-folder discovery, one per directory.
+	const probes = new Map<string, string>();
+	const probe = (filePath: string) => {
+		if (!probes.has(path.dirname(filePath))) probes.set(path.dirname(filePath), filePath);
+	};
+	const pairs: FileRenamePair[] = [];
+	const add = (rel: string) => {
+		probe(path.join(source, rel));
+		probe(path.join(dest, rel));
+		pairs.push({
+			oldUri: fileToUri(path.join(documentSource, rel)),
+			newUri: fileToUri(path.join(documentDest, rel)),
+		});
+	};
 	if (!directory) {
-		return { pairs: [pairFor(source, dest)], exceeded: false };
+		add("");
+		return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 	}
 	const entries = await fs.promises.readdir(source, { recursive: true, withFileTypes: true });
-	const pairs: FileRenamePair[] = [];
 	for (const entry of entries) {
 		if (!entry.isFile()) continue;
 		if (pairs.length >= MAX_RENAME_PAIRS) {
-			return { pairs, exceeded: true };
+			return { pairs, workspaceProbes: [...probes.values()], exceeded: true };
 		}
 		const parent = entry.parentPath ?? source;
-		const absOld = path.join(parent, entry.name);
-		const rel = path.relative(source, absOld);
-		pairs.push(pairFor(absOld, path.join(dest, rel)));
+		add(path.relative(source, path.join(parent, entry.name)));
 	}
-	return { pairs, exceeded: false };
+	return { pairs, workspaceProbes: [...probes.values()], exceeded: false };
 }
 
 function formatRenameStatPath(filePath: string, cwd: string): string {
@@ -824,7 +842,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (renameSource === null || renameDest === null) {
 				throw new ToolError("Cannot resolve the parent directory of the rename source or destination");
 			}
-			const enumerated = await enumerateRenamePairs(renameSource, renameDest, sourceStat.isDirectory());
+			const enumerated = await enumerateRenamePairs(
+				{ source, dest },
+				{ source: renameSource, dest: renameDest },
+				sourceStat.isDirectory(),
+				this.session.cwd,
+			);
 			if (enumerated.exceeded) {
 				return {
 					content: [
@@ -836,7 +859,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					details: { action, success: false, request: params },
 				};
 			}
-			const { pairs } = enumerated;
+			const { pairs, workspaceProbes } = enumerated;
 			if (pairs.length === 0) {
 				return {
 					content: [{ type: "text", text: "Error: no files to rename" }],
@@ -886,14 +909,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					client = await getOrCreateClient(serverConfig, this.session.cwd, undefined, signal);
 					// Per renamed file, both sides, not per directory: a rename can span checkouts.
 					// One file per directory is enough, and one notification adds them all.
-					const byDir = new Map<string, string>();
-					for (const { oldUri, newUri } of pairs) {
-						for (const filePath of [uriToFile(oldUri), uriToFile(newUri)]) {
-							if (!byDir.has(path.dirname(filePath))) byDir.set(path.dirname(filePath), filePath);
-						}
-					}
 					try {
-						await ensureWorkspaceFolders(client, [...byDir.values()], signal, { canonical: true });
+						await ensureWorkspaceFolders(client, workspaceProbes, signal, { canonical: true });
 					} catch (err) {
 						if (err instanceof ToolAbortError || signal?.aborted) throw err;
 						folderError = err;
