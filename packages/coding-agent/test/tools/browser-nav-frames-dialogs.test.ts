@@ -1,3 +1,7 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -334,6 +338,27 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 			const refusal = await frameAt(query);
 			for (const card of [...cards, "about:blank"]) expect(refusal).toContain(card);
 			expect(refusal).not.toContain("s3cret");
+		}
+	}, 30_000);
+
+	test("lists a file: frame by its home-relative path, unescaped", async () => {
+		// A space the file URL escapes as %20, in a directory under the home directory the row shortens to ~.
+		const dir = await fs.mkdtemp(path.join(os.homedir(), ".omp frame test "));
+		try {
+			for (const name of ["one", "two"]) await Bun.write(path.join(dir, `child-${name}.html`), `<p>${name}</p>`);
+			await Bun.write(
+				path.join(dir, "top.html"),
+				`<iframe src="child-one.html"></iframe><iframe src="child-two.html"></iframe>`,
+			);
+			const tab = host.tab("file-home");
+			await tab.open(pathToFileURL(path.join(dir, "top.html")).href);
+			const refusal = await tab.run<string>(
+				`try { await tab.frame("child"); } catch (error) { return error.message; }`,
+			);
+			expect(refusal).toContain(`~/${path.basename(dir)}/child-one.html`);
+			expect(refusal).not.toContain(os.homedir());
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
 		}
 	}, 30_000);
 

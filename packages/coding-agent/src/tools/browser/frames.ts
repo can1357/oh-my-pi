@@ -4,6 +4,7 @@ import { markHandled } from "../run-scope";
 import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { truncateToWidth } from "../../utils/text-width";
+import { uriToFile } from "../../lsp/uri";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
@@ -183,7 +184,7 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
 	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
 		const redacted = redactUrlForLog(frame.url, "omit");
-		const label = redacted.startsWith("file:") ? shortenPath(URL.parse(redacted)?.pathname ?? redacted) : redacted;
+		const label = redacted.startsWith("file:") ? shortenPath(uriToFile(redacted)) : redacted;
 		// A page sets the name: cap its code units first, since zero-width characters take no display width.
 		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
 		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
