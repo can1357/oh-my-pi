@@ -12,6 +12,7 @@
 - Resuming a session after a reply that stopped at its output limit and was retried no longer makes the provider write the cached conversation again: the retry's hidden reminder is now saved with the session
 - On a model without per-message effort control (Claude 4.x and other budget-thinking models), thinking level `auto` no longer classifies each prompt again and changes the effort, which made the provider write the whole cached conversation again; the level is classified again after a compaction or a deliberate level or model change, and an `ultrathink` prompt still raises it for that prompt only
 - At thinking level `auto`, a prompt whose classification fails after an `ultrathink` prompt no longer keeps the `ultrathink` effort: it falls back to the level the last ordinary prompt resolved
+- A side turn (`/btw`, `/omfg`, `runEphemeralTurn`) and a compaction request now send the main loop's thinking level, and every side request outside the agent loop (side turns, the handoff, a manual compaction) sends its `thinkingBudgets.*` budgets and Kimi Code API format, so they read the main conversation's cached prompt instead of writing it again
 
 ## [19.4.5] - 2026-12-05
 
