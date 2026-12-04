@@ -16,6 +16,7 @@ import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 const SPEC_TOKEN = "dummy-token-replace-me";
 const SPEC_TIME = 1_795_543_200;
+const BUN_LAUNCHER = ["/usr/local/bin/bun", "/usr/local/lib/omp/dist/cli.js"];
 
 function parseOsc7577(seq: string, token: string): Record<string, string> {
 	expect(seq.startsWith("\x1b]7577;")).toBe(true);
@@ -84,7 +85,7 @@ describe("OSC 7577 program resume reporting", () => {
 		initProgramResume({
 			sessionFile: () => state.sessionFile,
 			cwd: () => state.cwd,
-			baseCmd: () => ["/usr/local/bin/omp"],
+			baseCmd: () => BUN_LAUNCHER,
 			launchArgs: () => launchArgs,
 			nowSeconds: () => state.now,
 		});
@@ -104,24 +105,24 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(process.env[OSC_7577_TOKEN_ENV]).toBeUndefined();
 		expect(getProgramResumeToken()).toBe(SPEC_TOKEN);
 		const first = latest(1);
-		expect(decodeArgv(first.argv)).toEqual(["/usr/local/bin/omp", "--model", "opus"]);
+		expect(decodeArgv(first.argv)).toEqual([...BUN_LAUNCHER, "--model", "opus"]);
 		expect(Buffer.from(first.cwd, "base64").toString("utf8")).toBe("/tmp/work-a");
 
 		// Calling again with unchanged state emits nothing.
 		reportProgramResume();
 		expect(writes).toHaveLength(1);
 
-		// Once materialized on disk, reports with --restore <sessionFile>.
+		// Once saved, the session selector must be part of the trust rule's command prefix.
 		state.sessionFile = "/tmp/sessions/abc.jsonl";
 		state.now += 5;
 		reportProgramResume();
 		const second = latest(2);
 		expect(decodeArgv(second.argv)).toEqual([
-			"/usr/local/bin/omp",
-			"--model",
-			"opus",
+			...BUN_LAUNCHER,
 			"--restore",
 			"/tmp/sessions/abc.jsonl",
+			"--model",
+			"opus",
 		]);
 
 		// Moving cwd re-reports with the updated cwd.
@@ -195,10 +196,10 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(1);
 		expect(decodeArgv(parseOsc7577(writes[0], SPEC_TOKEN).argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
 			"--cwd",
 			path.resolve("/tmp/orig/subdir"),
 		]);
@@ -208,10 +209,10 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(2);
 		expect(decodeArgv(parseOsc7577(writes[1], SPEC_TOKEN).argv)).toEqual([
 			"/usr/local/bin/omp",
-			"--model",
-			"opus",
 			"--restore",
 			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--model",
+			"opus",
 			"--cwd",
 			path.resolve("/tmp/relocated"),
 		]);

@@ -322,7 +322,8 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 /**
  * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
  * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
- * positionals (already in the transcript), then reopens `restoreSessionSource` with `--restore`.
+ * positionals (already in the transcript). Puts `--restore <session-file>` first so terminal trust
+ * rules can match the launcher and session selector before the launch flags.
  * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.
  */
 export function restartArgv(
@@ -331,7 +332,7 @@ export function restartArgv(
 	drop?: Readonly<Record<string, true>>,
 	droppedValues?: Map<string, string>,
 ): string[] {
-	const kept: string[] = [];
+	const kept = restoreSessionSource === undefined ? [] : ["--restore", restoreSessionSource];
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--") break; // end-of-options: the rest is literal prompt text
@@ -350,6 +351,5 @@ export function restartArgv(
 		kept.push(arg);
 		if (consumesNext) kept.push(argv[++i]);
 	}
-	if (restoreSessionSource !== undefined) kept.push("--restore", restoreSessionSource);
 	return kept;
 }

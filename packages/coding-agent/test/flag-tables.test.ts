@@ -134,12 +134,12 @@ describe("restartArgv", () => {
 		["drops everything after --", ["--print-thoughts", "--", "--model", "opus"], ["--print-thoughts"]],
 		["replaces a stale --restore", ["--restore", "/s/a.jsonl", "--model", "x"], ["--model", "x"]],
 	])("%s", (_name, input, expected) => {
-		expect(restartArgv(input, "sid")).toEqual([...expected, ...restored]);
+		expect(restartArgv(input, "sid")).toEqual([...restored, ...expected]);
 	});
 
 	it("drops fresh-session goals so restart passes goal and restore validation", () => {
 		const relaunch = restartArgv(["--goal", "ship the release", "--model", "gpt-5"], "sid");
-		expect(relaunch).toEqual(["--model", "gpt-5", ...restored]);
+		expect(relaunch).toEqual([...restored, "--model", "gpt-5"]);
 		const parsed = parseArgs(relaunch);
 		validateGoalLaunch(parsed, true);
 		validateRestoreLaunch(parsed, true);
@@ -155,15 +155,15 @@ describe("restartArgv", () => {
 
 	it("keeps bare --plan as a boolean and preserves a value-like --plan model", () => {
 		const booleanPlan = restartArgv(["--plan", "--continue", "fix the bug"], "sid");
-		expect(booleanPlan).toEqual(["--plan", ...restored]);
+		expect(booleanPlan).toEqual([...restored, "--plan"]);
 		const args = parseArgs(booleanPlan);
 		expect(args).toMatchObject({ restore: true, resume: "sid", messages: [] });
 		expect(args.plan).toBeUndefined();
 		validateRestoreLaunch(args, true);
 		expect(restartArgv(["--plan", "opus", "--continue", "fix the bug"], "sid")).toEqual([
+			...restored,
 			"--plan",
 			"opus",
-			...restored,
 		]);
 	});
 

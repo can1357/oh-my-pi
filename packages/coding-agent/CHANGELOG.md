@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Fixed Rex session restore for omp sessions started with launch flags by putting `--restore <file>` before those flags in the OSC 7577 report ([#21769](https://github.com/can1357/oh-my-pi/issues/21769))
 - Fixed `bun run dev` on Windows failing with `ENOENT … Could not change directory to "packages/coding-agent"`
 - Fixed the `computer` tool guide not saying that `windows()` record ids are strings, so agents compared them with numbers (`w.id === 39452`) and never matched ([#21677](https://github.com/can1357/oh-my-pi/pull/21677) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed fuzzy replace-all hanging on empty files or trailing blank lines ([#21620](https://github.com/can1357/oh-my-pi/pull/21620) by [@dogac-fal](https://github.com/dogac-fal))
