@@ -10,7 +10,6 @@ import {
 	untilAborted,
 	type WhichOptions,
 } from "@oh-my-pi/pi-utils";
-import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import { truncateTailBytes } from "../tools/streaming-output";
@@ -620,12 +619,12 @@ export function hasLspConfigProvider(): boolean {
 }
 
 async function readProviderStdout(
-	stream: ReadableStream<Uint8Array>,
+	proc: ptree.ChildProcess,
 	onOverflow: () => void,
 	signal?: AbortSignal,
 	stopSignal?: AbortSignal,
 ): Promise<string> {
-	const body = await readBoundedBody(new Response(stream), MAX_PROVIDER_STDOUT_BYTES, { signal, stopSignal });
+	const body = await proc.stdoutBounded(MAX_PROVIDER_STDOUT_BYTES, { signal, stopSignal });
 	if (!body) return "";
 	if (body.truncated) {
 		onOverflow();
@@ -665,7 +664,7 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 		signal?.addEventListener("abort", onAbort, { once: true });
 		let killReason: ptree.Exception | undefined;
 		try {
-			const stdout = readProviderStdout(proc.stdout, onOverflow, signal, drain.signal).catch(error => {
+			const stdout = readProviderStdout(proc, onOverflow, signal, drain.signal).catch(error => {
 				if (signal?.aborted) return "";
 				throw error;
 			});
@@ -1024,26 +1023,11 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		projectDir = markerDir;
 	}
 
-	const activeProviderTs =
-		nested.providerOwned?.has("typescript-language-server") && !outOfScope.has("typescript-language-server")
-			? (config.servers["typescript-language-server"] ?? nested.servers["typescript-language-server"])
-			: undefined;
-
 	const resolvedInScope: string[] = [];
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		// Provider TypeScript servers joined `config.servers` above when they claim this file.
 		if (nested.providerOwned?.has(name) && (name === "typescript-language-server" || name === "typescript-native"))
 			continue;
-		// Leave the default native server pending when a provider TypeScript server handles this file.
-		if (
-			name === "typescript-native" &&
-			activeProviderTs &&
-			serverHandlesFile(activeProviderTs, filePath) &&
-			!nested.skipDefaultTypescriptSelection &&
-			!nested.providerOwned?.has(name)
-		) {
-			continue;
-		}
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
@@ -1065,12 +1049,11 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			const selection: Record<string, ServerConfig> = { ...activated };
 			for (const name of ["typescript-language-server", "typescript-native"] as const) {
 				const active = config.servers[name];
-				if (selection[name] || !active || nested.providerOwned?.has(name)) continue;
+				if (selection[name] || !active) continue;
 				if (nested.typescriptServerRoots?.get(name) === projectDir) selection[name] = active;
 			}
 			selectTypescriptServer(selection, projectDir, nested.providerOwned);
-			for (const name of resolvedInScope) {
-				if (activated[name] === undefined) continue;
+			for (const name of Object.keys(activated)) {
 				if (selection[name] === undefined) delete activated[name];
 				else activated[name] = selection[name];
 			}

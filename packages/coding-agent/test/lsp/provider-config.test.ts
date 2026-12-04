@@ -313,6 +313,25 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		});
 	});
 
+	test("keeps the alias fallback for a nested fingerprint-only provider legacy server", async () => {
+		const app = path.join(cwd, "app");
+		const old = path.join(app, "node_modules", "@typescript", "old");
+		await localBin(app, ["typescript-language-server"]);
+		await Bun.write(path.join(app, "node_modules", "typescript", "package.json"), "{}");
+		await Bun.write(path.join(old, "package.json"), "{}");
+		await writeExecutable(path.join(old, "bin", "tsc"), "#!/bin/sh\nexit 0\n");
+		await Bun.write(path.join(old, "lib", "tsserver.js"), "");
+		await fs.promises.symlink("../@typescript/old/bin/tsc", path.join(app, "node_modules", ".bin", "tsc"));
+		await provide({ servers: { "typescript-language-server": { fingerprint: "provider-ts" } } });
+
+		const config = await loadConfigAsync(cwd);
+		const servers = new Map(getServersForFile(config, path.join(app, "main.ts")));
+		expect([...servers.keys()]).toEqual(["typescript-language-server"]);
+		expect(servers.get("typescript-language-server")?.initOptions?.tsserver).toEqual({
+			fallbackPath: path.join(await fs.promises.realpath(app), "node_modules/@typescript/old/lib/tsserver.js"),
+		});
+	});
+
 	test("does not retain the native default for TypeScript 6 when the provider legacy server is nested-only", async () => {
 		await localBin(cwd, ["tsc"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
@@ -707,6 +726,16 @@ await Bun.write("started.tmp", JSON.stringify({ provider: process.pid, descendan
 await fs.promises.rename("started.tmp", "started");`);
 	}
 
+	async function provideWithStdoutOnlyDescendant(): Promise<void> {
+		await providerScript(`
+import * as fs from "node:fs";
+const child = Bun.spawn(["sh", "-c", "trap '' TERM; sleep 30"], { stdout: "inherit", stderr: "ignore" });
+child.unref();
+console.log('{"disabled":true}');
+await Bun.write("started.tmp", JSON.stringify({ provider: process.pid, descendant: child.pid }));
+await fs.promises.rename("started.tmp", "started");`);
+	}
+
 	test.each(["abort", "timeout"] as const)(
 		"returns promptly on %s, sends SIGTERM before SIGKILL, and reaps descendants",
 		async kind => {
@@ -776,6 +805,26 @@ await fs.promises.rename("started.tmp", "started");`);
 		const { provider, descendant } = await Bun.file(path.join(cwd, "started")).json();
 		try {
 			// The wrapper exits after writing `started`; only its descendant keeps the pipes open.
+			await waitForExit(provider);
+			controller.abort();
+			await expect(load).rejects.toBeInstanceOf(ToolAbortError);
+			await waitForExit(descendant);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			try {
+				process.kill(descendant, "SIGKILL");
+			} catch {}
+		}
+	});
+
+	test("kills a stdout-only descendant after the provider exits when discovery is aborted", async () => {
+		await provideWithStdoutOnlyDescendant();
+		const ready = waitForFile("started");
+		const controller = new AbortController();
+		const load = loadConfigAsync(cwd, controller.signal);
+		await ready;
+		const { provider, descendant } = await Bun.file(path.join(cwd, "started")).json();
+		try {
 			await waitForExit(provider);
 			controller.abort();
 			await expect(load).rejects.toBeInstanceOf(ToolAbortError);
