@@ -59,8 +59,8 @@ export async function requestPermissionWithSteering(
 	// guards finishes normally.
 	const userSteering = new AbortController();
 	let superseded = false;
-	const finishSteer = (): void => {
-		host.steeringArrivalPromote();
+	const finishSteer = (since = arrivalParkSeq): void => {
+		host.steeringArrivalPromote(since);
 		userSteering.abort();
 		resolveSteer({ kind: "steered" });
 		superseded = true;
@@ -93,11 +93,12 @@ export async function requestPermissionWithSteering(
 		if (arrived.length === 0) return;
 		finishSteer();
 	};
+	// Side loops observe the session queue directly; primary calls must also satisfy
+	// the loop's interrupt policy, signalled by its batch steering signal.
+	const canInterrupt = !context?.primarySessionToolCall || steeringSignal.aborted;
+	if (canInterrupt && (host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer(0);
 	if (steeringSignal.aborted) {
-		// A sibling may have been held in preflight until after this batch's user steer.
-		// In that case the new snapshot is too late; only still-queued user arrivals count.
-		if (context?.primarySessionToolCall && (host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer();
-		else onLoopSteer();
+		onLoopSteer();
 	} else {
 		steeringSignal.addEventListener("abort", onLoopSteer);
 	}

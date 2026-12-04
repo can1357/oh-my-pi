@@ -3081,7 +3081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
 			steeringArrivalSeq: () => this.#steeringArrivalSeq(),
 			steeringArrivalAdmitted: since => this.#steeringArrivalAdmitted(since),
-			steeringArrivalPromote: () => this.#steeringArrivalPromote(),
+			steeringArrivalPromote: since => this.#steeringArrivalPromote(since),
 			steeringArrivalRelease: seq => this.#steeringArrivalRelease(seq),
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
@@ -11784,10 +11784,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let oldest = Infinity;
 		for (const snapshot of this.#steeringArrivalParkSnapshots.keys()) oldest = Math.min(oldest, snapshot);
 		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => {
-			if (this.#steeringArrivalPromoted.has(entry.seq)) {
-				if (entry.group.some(message => queued.has(message))) return true;
-				this.#steeringArrivalPromoted.delete(entry.seq);
-			}
+			if (entry.group.some(message => queued.has(message))) return true;
+			this.#steeringArrivalPromoted.delete(entry.seq);
 			return entry.seq > oldest;
 		});
 	}
@@ -11811,10 +11809,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Promote one shared admission-ordered prefix for all permission waiters in the batch. */
-	#steeringArrivalPromote(): void {
+	#steeringArrivalPromote(since: number): void {
 		const queued = new Set(this.agent.peekSteeringQueue());
 		const promotable: AgentMessage[] = [];
 		for (const entry of this.#steeringArrivalPendingGroups) {
+			if (entry.seq <= since && !this.#steeringArrivalPromoted.has(entry.seq)) continue;
 			const pending = entry.group.filter(message => queued.has(message));
 			if (pending.length === 0) continue;
 			this.#steeringArrivalPromoted.add(entry.seq);

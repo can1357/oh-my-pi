@@ -147,8 +147,8 @@ export interface SessionToolsHost {
 	 * own wait window — never a group that fired before the dialog opened.
 	 */
 	steeringArrivalSeq(): number;
-	/** Promote admitted user steers once in admission order for all permission waiters. */
-	steeringArrivalPromote(): void;
+	/** Promote user steers after the snapshot, retaining the already-promoted prefix. */
+	steeringArrivalPromote(since: number): void;
 	/**
 	 * User arrivals after `since`, flattened in admission order, or undefined when none.
 	 * Without a snapshot, only still-queued user messages are returned, for a late

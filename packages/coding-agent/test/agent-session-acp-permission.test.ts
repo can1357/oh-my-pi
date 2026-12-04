@@ -621,6 +621,107 @@ it("cancels an advisor permission when the primary session receives a user steer
 	}
 });
 
+it("supersedes an advisor permission when a user steers during preflight", async () => {
+	const preflight = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		preflight.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const readExecute = spyOn(read, "execute");
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const held = heldResponse({ content: ["primary done"] });
+	const primaryMock = createMockModel({
+		provider: "anthropic",
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		}),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	const primary = session.prompt("Primary task");
+	await withTimeout(held.started, 3000, "primary did not start");
+	const advising = advisor.prompt("Read the file");
+	try {
+		await withTimeout(preflight.promise, 3000, "advisor preflight did not start");
+		expect(await session.joinActiveTurn("stop reading")).toBe(true);
+		releasePreflight.resolve();
+		await withTimeout(advising, 3000, "advisor preflight did not cancel");
+		expect(frames.filter(frame => "method" in frame && frame.method === "session/request_permission")).toHaveLength(
+			0,
+		);
+		expect(readExecute).not.toHaveBeenCalled();
+		held.release();
+		await withTimeout(primary, 3000, "primary did not finish");
+	} finally {
+		releasePreflight.resolve();
+		interceptor.mockRestore();
+		held.release();
+		await session.abort();
+		await inbound.writable.close();
+	}
+});
+
 it("does not finalize an unpublished card when an extension answers before the wire request opens", async () => {
 	const checking = Promise.withResolvers<void>();
 	const releaseCheck = Promise.withResolvers<void>();
@@ -2034,6 +2135,77 @@ it.each([true, false])("handles a late parallel preflight after an aborted batch
 		for (const answer of answers.values()) answer.resolve({ outcome: "cancelled" });
 		await session!.abort();
 		unsubscribe();
+		interceptor.mockRestore();
+	}
+});
+
+it("keeps queued user steers in admission order while both tools await preflight", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["reply one"] },
+			{ content: ["reply two"] },
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		await userSteer("first user steer")();
+		agentSteer("agent aside");
+		await userSteer("second user steer")();
+		loopSteering.abort();
+		releasePreflight.resolve();
+		await withTimeout(prompt, 3000, "steers did not reach the model");
+		expect(bridge.requests).toHaveLength(0);
+		expect(tool.executeCalls).toBe(0);
+		const first = messageIndex("user", "first user steer");
+		const second = messageIndex("user", "second user steer");
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(second).toBeGreaterThan(first);
+	} finally {
+		releasePreflight.resolve();
+		await session!.abort();
 		interceptor.mockRestore();
 	}
 });
