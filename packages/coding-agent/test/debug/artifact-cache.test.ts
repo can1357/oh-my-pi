@@ -540,4 +540,116 @@ describe("artifact cache", () => {
 		}
 		expect(result).toEqual({ removed: 1 });
 	});
+
+	/**
+	 * On Windows, two copies of a transcript whose `<session>/local` paths reach 180 characters share one
+	 * `omp-local/<session id>` root. A recent copy keeps that root's spills, and the stats count them once.
+	 */
+	it("keeps a temporary local root that a recent copy of the session shares", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const stale = path.join(root, "-project-a", `copy-${"x".repeat(140)}`);
+		const recent = path.join(root, "-project-b", `copy-${"x".repeat(140)}`);
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const sharedFiles = Object.entries({ "1.log": "a", "2.log": "bb", "PLAN.md": "Session plan\n" });
+		const legacySpill = path.join(stale, "3.bash.log");
+
+		for (const dir of [stale, recent]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(`${dir}.jsonl`, header);
+		}
+		for (const [name, content] of sharedFiles) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await Bun.write(legacySpill, "cccc");
+		await fs.mkdir(recent);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[path.join(shared, "PLAN.md"), 60],
+			[legacySpill, 60],
+			[`${stale}.jsonl`, 60],
+			[`${recent}.jsonl`, 0],
+			[shared, 60],
+			[stale, 60],
+			[recent, 60],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({
+			count: 3,
+			totalSize: 7,
+			oldestDate: new Date(now - 60 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 1 });
+		expect(await exists(legacySpill)).toBe(false);
+		for (const [name, content] of sharedFiles) {
+			const file = path.join(shared, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+	});
+
+	/**
+	 * Both copies that share a temporary root are stale, and the newest use of either is a subagent
+	 * transcript in the second copy's folder. The stats date the root's spills by that use and count
+	 * them once, and the clear removes them once.
+	 */
+	it("clears a shared temporary local root only under the newest use of the sessions that share it", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const first = path.join(root, "-project-a", `copy-${"x".repeat(140)}`);
+		const second = path.join(root, "-project-b", `copy-${"x".repeat(140)}`);
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const spills = Object.entries({ "1.log": "a", "2.log": "bb" });
+		const plan = path.join(shared, "PLAN.md");
+		const subagentTranscript = path.join(second, "Explore.jsonl");
+
+		for (const dir of [first, second]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(`${dir}.jsonl`, header);
+		}
+		for (const [name, content] of spills) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await Bun.write(plan, "Session plan\n");
+		await Bun.write(subagentTranscript, '{"id":"Explore"}\n');
+		await fs.mkdir(first);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[plan, 60],
+			[subagentTranscript, 40],
+			[`${first}.jsonl`, 60],
+			[`${second}.jsonl`, 60],
+			[shared, 60],
+			[first, 60],
+			[second, 60],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({
+			count: 2,
+			totalSize: 3,
+			oldestDate: new Date(now - 40 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 2 });
+		for (const [name] of spills) {
+			expect(await exists(path.join(shared, name)), name).toBe(false);
+		}
+		expect(await Bun.file(plan).text()).toBe("Session plan\n");
+		expect(await exists(shared)).toBe(true);
+	});
 });
