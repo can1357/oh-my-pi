@@ -405,6 +405,91 @@ mod platform {
 				assert_eq!(children, 0, "errno {errno}: the walk gives no children");
 			}
 		}
+
+		/// With `group: true`, `terminate_tree` reads the root's group, then
+		/// walks the root's tree and pins the group's other members before any
+		/// signal. A root that exits in between no longer shows that the group
+		/// id still names its group, so the group gets no signal by its id, but
+		/// the members pinned in the group are still signalled one by one and
+		/// waited for. Otherwise a member that left the root's tree and ignores
+		/// TERM gets no signal, and `terminate` resolves `true` while it runs.
+		/// The root is killed and reaped right after the walk lists its
+		/// children, before the members are pinned.
+		#[tokio::test]
+		async fn terminate_tree_kills_group_members_if_the_root_exits_during_the_capture() {
+			use std::{
+				os::unix::process::CommandExt as _,
+				time::{Duration, Instant},
+			};
+
+			use crate::{cancel::CancelToken, proctree::Process as Tree};
+
+			// 0 keeps `pidfd_open` working: the pins and signals use the pidfd.
+			for errno in [libc::ENOSYS, 0] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				// The root leads a group of its own. The daemon ignores TERM and
+				// stays in that group after its parent, a subshell, exits.
+				let daemon_script = "trap '' TERM; echo ready; exec sleep 30";
+				let script = format!("(({daemon_script}) & echo daemon $!); exec sleep 30");
+				let mut root = Command::new("sh")
+					.args(["-c", script.as_str()])
+					.process_group(0)
+					.stdout(Stdio::piped())
+					.spawn()
+					.expect("spawn sh");
+				let mut out = BufReader::new(root.stdout.take().unwrap());
+				let mut daemon_pid = None;
+				let mut ready = false;
+				for _ in 0..2 {
+					let mut line = String::new();
+					out.read_line(&mut line).unwrap();
+					let line = line.trim();
+					if let Some(pid) = line.strip_prefix("daemon ") {
+						daemon_pid = pid.parse::<i32>().ok();
+					} else {
+						ready |= line == "ready";
+					}
+				}
+				assert!(ready, "errno {errno}: the daemon ignores TERM");
+				let root_pid = i32::try_from(root.id()).unwrap();
+				let pinned = Tree::from_pid(root_pid).expect("pin the root");
+				let daemon = daemon_pid.and_then(Tree::from_pid).expect("pin daemon");
+				let in_tree = |pid| pinned.live_descendants().iter().any(|d| d.pid() == pid);
+				let deadline = Instant::now() + Duration::from_secs(5);
+				while in_tree(daemon.pid()) && Instant::now() < deadline {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				assert!(!in_tree(daemon.pid()), "errno {errno}: the daemon left the root's tree");
+				assert_eq!(
+					daemon.group_id(),
+					Some(root_pid),
+					"errno {errno}: the daemon stayed in the root's group"
+				);
+				AFTER_LISTING.set(Some(Box::new(move || {
+					let _ = root.kill();
+					let _ = root.wait();
+				})));
+				let exited = pinned
+					.terminate_tree(true, 100, 5_000, CancelToken::default())
+					.await
+					.expect("terminate the tree");
+				// Still set when the walk stopped before the listing.
+				let unwalked = AFTER_LISTING.take();
+				let walked = unwalked.is_none();
+				if let Some(reap) = unwalked {
+					reap();
+				}
+				let daemon_status = daemon.status();
+				let _ = daemon.signal(libc::SIGKILL);
+				assert!(walked, "errno {errno}: the root exited during the capture");
+				assert!(exited, "errno {errno}: the tree exited");
+				assert_eq!(
+					daemon_status,
+					ProcessStatus::Exited,
+					"errno {errno}: the pinned group member died"
+				);
+			}
+		}
 	}
 }
 
@@ -1065,13 +1150,13 @@ impl Process {
 		let mut descendants = self.signalable_descendants(&protected);
 		if let Some(pgid) = process_group {
 			let mut seen: HashSet<i32> = descendants.iter().map(Self::pid).collect();
-			let members = capture_group_members(pgid, self.pid(), &protected, &mut seen);
-			// The group scan went by pgid number: drop it if `self` already left
-			// `pgid` before any signal went out, since the pgid could have been
-			// reused during the scan.
-			if self.group_id() == Some(pgid) {
-				descendants.extend(members);
-			} else {
+			descendants.extend(capture_group_members(pgid, self.pid(), &protected, &mut seen));
+			// The group is signalled by its id, which another group can take once
+			// this one is empty: only while `self` is still in it after the scan.
+			// Each member was pinned, then seen in `pgid`, so a root that exited
+			// or left the group during the scan drops only the signal by id; the
+			// members still get their own signals and are waited for.
+			if self.group_id() != Some(pgid) {
 				process_group = None;
 			}
 		}
