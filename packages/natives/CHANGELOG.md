@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory when `PATH` is unset (`env -u PATH timeout 5 getconf PATH`): they now search the platform's standard path (`_CS_PATH`, `/bin:/usr/bin` on Linux) like `execvp` without setting `PATH` in the child, while an explicitly empty `PATH=` still searches the current directory ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed

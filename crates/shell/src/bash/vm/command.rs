@@ -2065,14 +2065,22 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
+					let default_path =
+						vp.scopes.is_empty() && vp.runs.front().is_some_and(|run| run.default_path);
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
 					} else {
-						state::lookup(&k.root, cx.store, vp, b"PATH")
+						match state::lookup(&k.root, cx.store, vp, b"PATH")
 							.ok()
 							.flatten()
 							.and_then(|v| v.as_scalar().map(BString::from))
-							.unwrap_or_default()
+						{
+							Some(value) => value,
+							None if default_path => {
+								BString::from(probe::standard_path(k.engine.config().platform))
+							},
+							None => BString::default(),
+						}
 					};
 					// `checkhash`: the hashed path first, if it is still an
 					// executable file.

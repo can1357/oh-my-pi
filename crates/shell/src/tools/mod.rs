@@ -693,6 +693,9 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
+		// External wrappers (`timeout`, `nohup`, `time`) search `_CS_PATH` via
+		// `execvp` when `PATH` is absent rather than the current directory.
+		script.default_path = true;
 		self.status = None;
 		let lineage = Lineage { label: self.label, detached };
 		// `nohup` (the detached tool) execs its operand: its subshell stands

@@ -250,6 +250,12 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// When `PATH` is unset, top-level command lookup in this run searches
+	/// [`probe::standard_path`] (`_CS_PATH`), as glibc's `execvp` does,
+	/// instead of the current directory. An explicitly empty `PATH=` still
+	/// searches the current directory, and `PATH` stays unset in the child's
+	/// environment.
+	pub default_path:    bool,
 }
 
 impl Script {
@@ -267,6 +273,7 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
+			default_path:    false,
 		}
 	}
 }
@@ -1847,6 +1854,7 @@ impl Shell {
 			env: Vec::new(),
 			started: false,
 			exit_trap_started: false,
+			default_path: script.default_path,
 		};
 		let stdio = match script.vproc {
 			VprocSel::Root => {

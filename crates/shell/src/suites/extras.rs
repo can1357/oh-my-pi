@@ -753,3 +753,75 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// When `PATH` is absent (`unset PATH` or `env -u PATH`), `timeout` and
+/// `nohup` search the platform default path (`_CS_PATH`, `/bin:/usr/bin` on
+/// Linux) as glibc's `execvp` does, without adding `PATH` to the child's
+/// environment and without running a same-named file in the working
+/// directory. An explicitly empty `PATH=` still searches the working
+/// directory, and a shell function invoked under a wrapper keeps the shell's
+/// own unset-`PATH` lookup inside its body.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_use_default_path_when_path_is_absent() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let cwd_cmd = dir.path().join("mycmd");
+	std::fs::write(&cwd_cmd, "#!/bin/sh\necho CWD\n").unwrap();
+	std::fs::set_permissions(&cwd_cmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	for wrapper in ["timeout 5", "nohup"] {
+		let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+
+		// Absent PATH: finds /usr/bin/getconf via _CS_PATH.
+		let ran = run(&mut s, &format!("env -u PATH {wrapper} getconf PATH")).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(0, "/bin:/usr/bin\n"),
+			"{wrapper} env -u PATH getconf PATH: stderr={:?}",
+			ran.stderr
+		);
+
+		// Absent PATH: does not execute a same-named file in cwd.
+		let ran = run(&mut s, &format!("env -u PATH {wrapper} mycmd")).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(127, ""),
+			"{wrapper} env -u PATH mycmd: stderr={:?}",
+			ran.stderr
+		);
+
+		// Explicitly empty PATH=: searches cwd and runs ./mycmd.
+		let ran = run(&mut s, &format!("env PATH= {wrapper} mycmd")).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(0, "CWD\n"),
+			"{wrapper} env PATH= mycmd: stderr={:?}",
+			ran.stderr
+		);
+
+		// Absent PATH: finds real /usr/bin/printenv via _CS_PATH, and PATH
+		// stays unset in the child process's environment.
+		let mut s_ext =
+			session_in(dir.path(), &[("LC_ALL", "C"), ("PI_DISABLE_UUTILS_BUILTINS", "1")]);
+		let ran = run(&mut s_ext, &format!("unset PATH; {wrapper} printenv PATH")).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(1, ""),
+			"{wrapper} unset PATH printenv PATH: stderr={:?}",
+			ran.stderr
+		);
+	}
+
+	// Inside a shell function invoked under `timeout`, bash's own unset-PATH
+	// lookup applies rather than `execvp`'s default.
+	let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+	let ran = run(&mut s, "unset PATH; f() { mycmd; }; timeout 5 f").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str()),
+		(0, "CWD\n"),
+		"unset PATH function under timeout: stderr={:?}",
+		ran.stderr
+	);
+}

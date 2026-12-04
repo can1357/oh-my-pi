@@ -840,6 +840,8 @@ pub struct Run {
 	pub env:               Vec<(BString, BString)>,
 	pub started:           bool,
 	pub exit_trap_started: bool,
+	/// [`Script::default_path`](super::Script::default_path).
+	pub default_path:      bool,
 }
 
 /// What kind of activation a frame is.
