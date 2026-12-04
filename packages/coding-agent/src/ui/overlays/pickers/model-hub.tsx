@@ -37,6 +37,7 @@ import "../../styles/pickers/model-hub";
 import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
+	capStripReach,
 	compactionConfirmPending,
 	MODEL_KIND_LABELS,
 	MODEL_KIND_TABS,
@@ -338,9 +339,11 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 					{ s: "muted", t: " to" },
 				];
 	} else if (strip.kind === "cap") {
+		const reach = capStripReach(strip.alsoCaps);
 		label = [
 			{ s: "muted", t: "Effort cap for " },
 			{ s: "mono", t: strip.key },
+			...(reach ? [{ s: "warning", t: ` (${reach})` }] : []),
 		];
 	} else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");

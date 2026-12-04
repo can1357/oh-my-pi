@@ -49,7 +49,7 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, parseEffort } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -88,7 +88,7 @@ export interface TaskModelInfo {
 	readonly isDefault: boolean;
 	/** Chat roles whose values grant it; empty means a per-call pick is refused. Globs aren't resolved. */
 	readonly grantedBy: readonly string[];
-	/** The task effort ceiling on this model; `own` when `task.maxEffortByModel` has this exact key. */
+	/** The task effort ceiling on this model; `own` when `task.maxEffortByModel` has its {@link taskCapKey}. */
 	readonly cap: { readonly effort: string; readonly own: boolean } | undefined;
 }
 
@@ -141,13 +141,15 @@ export type StripState =
 	  }
 	| {
 			kind: "cap";
-			/** The `task.maxEffortByModel` key the strip writes. */
+			/** The `task.maxEffortByModel` key the strip writes: the model's {@link taskCapKey}. */
 			key: string;
 			item: ModelBrowserItem;
 			chips: StripChip[];
 			index: number;
 			/** The cap already set under `key`. */
 			initial: Effort | undefined;
+			/** Other catalog models' `provider/id`s whose ceiling `key` sets too (keys match as substrings). */
+			alsoCaps: readonly string[];
 	  }
 	| {
 			kind: "name";
@@ -628,7 +630,7 @@ export class ModelHubState {
 			// The granting roles leave `default` out, but its configured value grants too.
 			if (configured("default")) grantedBy.unshift("default");
 		}
-		const own = taskModels?.maxEffortByModel[entry];
+		const own = model ? taskModels?.maxEffortByModel[taskCapKey(model)] : undefined;
 		const ceiling = model && taskModels ? taskModels.effortCeiling(model) : undefined;
 		const cap =
 			own !== undefined
@@ -1631,7 +1633,8 @@ export class ModelHubState {
 		if (!model) return;
 		const efforts = getSupportedEfforts(model);
 		if (efforts.length === 0) return;
-		const raw = this.source.taskModels?.maxEffortByModel[entry];
+		const key = taskCapKey(model);
+		const raw = this.source.taskModels?.maxEffortByModel[key];
 		const initial = THINKING_EFFORTS.find(effort => effort === raw);
 		const chips: StripChip[] = [
 			{ label: "no cap", action: "cap" },
@@ -1642,7 +1645,31 @@ export class ModelHubState {
 			})),
 		];
 		const index = chips.findIndex(chip => chip.effort === initial);
-		this.#strip = { kind: "cap", key: entry, item: itemOf(model), chips, index: Math.max(0, index), initial };
+		this.#strip = {
+			kind: "cap",
+			key,
+			item: itemOf(model),
+			chips,
+			index: Math.max(0, index),
+			initial,
+			alsoCaps: this.#alsoCapped(key),
+		};
+	}
+
+	/** Catalog chat models besides `key`'s own whose ceiling `key` sets: it occurs in their `provider/id` and no longer key does. */
+	#alsoCapped(key: string): string[] {
+		const needle = key.toLowerCase();
+		const ceilings = this.source.taskModels?.maxEffortByModel ?? {};
+		const longer = Object.keys(ceilings)
+			.filter(other => other.length > key.length && parseEffort(ceilings[other]) !== undefined)
+			.map(other => other.toLowerCase());
+		const ids: string[] = [];
+		for (const model of this.registry.getAll("chat")) {
+			const id = `${model.provider}/${model.id}`;
+			const lower = id.toLowerCase();
+			if (lower !== needle && lower.includes(needle) && !longer.some(other => lower.includes(other))) ids.push(id);
+		}
+		return ids.sort();
 	}
 
 	#cancelAssign(): void {
@@ -2352,6 +2379,18 @@ function nameError(name: string, taken: readonly string[]): string | undefined {
 /** A browser row for `model`. */
 function itemOf(model: Model): ModelBrowserItem {
 	return { provider: model.provider, id: model.id, model, selector: `${model.provider}/${model.id}` };
+}
+
+/** The `task.maxEffortByModel` key `t` writes for `model`: its `provider/id`, the string a spawn's ceiling is matched against. */
+function taskCapKey(model: Model): string {
+	return `${model.provider}/${model.id}`;
+}
+
+/** A cap strip's note on the other catalog models its key also caps; empty when it caps only its own model. */
+export function capStripReach(alsoCaps: readonly string[]): string {
+	if (alsoCaps.length === 0) return "";
+	const named = alsoCaps.slice(0, 2).join(", ");
+	return alsoCaps.length > 2 ? `also applies to ${named} +${alsoCaps.length - 2} more` : `also applies to ${named}`;
 }
 
 /** Thinking strip chips for `options`. */

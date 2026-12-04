@@ -18,9 +18,10 @@ import {
 	cfgTaskMaxEffortByModel,
 	cfgTaskPerCallModel,
 	cfgTaskPerCallModelAllow,
+	taskEffortCeiling,
 } from "@oh-my-pi/pi-coding-agent/task/settings";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { AUTO_THINKING, effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
@@ -113,6 +114,7 @@ const PROV_A = makeModel("prov-a", "model-a");
 const PROV_B = makeModel("prov-b", "model-b");
 const GPT_55 = bundled("openai", "gpt-5.5");
 const GPT_56 = bundled("openai", "gpt-5.6");
+const GPT_55_PRO = bundled("openai", "gpt-5.5-pro");
 
 interface RegistryOverrides {
 	refreshIfStale?: () => Promise<boolean>;
@@ -1228,6 +1230,40 @@ describe("ModelHub", () => {
 			press(hub, "t", LEFT, LEFT, ENTER);
 			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", undefined);
 			expect(rowWith(hub, "via smol")).not.toContain("cap");
+		});
+
+		test("t caps a routed entry under its model's provider/id, the key a spawn's ceiling matches", () => {
+			const settings = Settings.isolated({
+				task: { perCallModel: "on", perCallModelAllow: ["openai/gpt-5.6@azure"] },
+			});
+			const { hub, onTaskEffortCeilingChange } = taskHub(settings);
+			press(hub, "t");
+			expect(footer(hub)).toContain("openai/gpt-5.6 effort cap →");
+			press(hub, RIGHT, ENTER);
+			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", "low");
+			expect(effortCeilingFor(taskEffortCeiling(settings), GPT_56)).toBe(Effort.Low);
+			expect(rowWith(hub, "gpt-5.6@azure")).toContain("cap low");
+			press(hub, "t");
+			expectText(footer(hub), ["[ low ]"]);
+		});
+
+		test("t names the other catalog models its substring key also caps", () => {
+			const settings = Settings.isolated({ task: { perCallModel: "on", perCallModelAllow: ["openai/gpt-5.5"] } });
+			const onTaskEffortCeilingChange = vi.fn((key: string, effort: Effort | undefined) =>
+				cfgTaskMaxEffortByModel.setEntry(settings, key, effort),
+			);
+			const { hub } = createHub([GPT_55, GPT_55_PRO, GPT_56, MODEL_A], {
+				scoped: true,
+				settings,
+				callbacks: { onTaskEffortCeilingChange },
+			});
+			press(hub, UP, UP, ENTER, "t");
+			expect(footer(hub)).toContain("openai/gpt-5.5 effort cap (also applies to openai/gpt-5.5-pro) →");
+			press(hub, ESC);
+			// A longer key of its own keeps gpt-5.5-pro out of gpt-5.5's reach.
+			cfgTaskMaxEffortByModel.setEntry(settings, "openai/gpt-5.5-pro", "high");
+			press(hub, "t");
+			expect(footer(hub)).toContain("openai/gpt-5.5 effort cap →");
 		});
 
 		test("x drops the entry from the allowlist and keeps its fallback chain", () => {
