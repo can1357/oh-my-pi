@@ -384,8 +384,8 @@ describe("mr:// list and single-MR views", () => {
 			stderr: 'oauth2: "invalid_grant" "The provided authorization grant is invalid, expired, revoked"',
 		});
 
-		await expect(InternalUrlRouter.instance().resolve("mr://git.cfdata.org/acme/api/7/diff")).rejects.toThrow(
-			"GitLab CLI is not authenticated for git.cfdata.org. Run `glab auth login --hostname git.cfdata.org`.",
+		await expect(InternalUrlRouter.instance().resolve("mr://gitlab.example.com/acme/api/7/diff")).rejects.toThrow(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
 		);
 	});
 
@@ -399,8 +399,8 @@ describe("mr:// list and single-MR views", () => {
 			stderr: 'oauth2: "invalid_grant"',
 		});
 
-		await expect(InternalUrlRouter.instance().resolve("mr://git.cfdata.org/acme/api/7/diff")).rejects.toThrow(
-			"GitLab CLI is not authenticated for git.cfdata.org. Run `glab auth login --hostname git.cfdata.org`.",
+		await expect(InternalUrlRouter.instance().resolve("mr://gitlab.example.com/acme/api/7/diff")).rejects.toThrow(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
 		);
 	});
 
@@ -410,9 +410,11 @@ describe("mr:// list and single-MR views", () => {
 			formatGlabFailure(
 				["repo", "view", "-F", "json"],
 				"",
-				'Post "https://git.cfdata.org/oauth/token": oauth2: "invalid_grant"',
+				'Post "https://gitlab.example.com/oauth/token": oauth2: "invalid_grant"',
 			),
-		).toBe("GitLab CLI is not authenticated for git.cfdata.org. Run `glab auth login --hostname git.cfdata.org`.");
+		).toBe(
+			"GitLab CLI is not authenticated for gitlab.example.com. Run `glab auth login --hostname gitlab.example.com`.",
+		);
 
 		expect(formatGlabFailure(["repo", "view", "-F", "json"], "", 'oauth2: "invalid_grant"')).toBe(
 			"GitLab CLI is not authenticated. Run `glab auth login`.",

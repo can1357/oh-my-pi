@@ -17,43 +17,57 @@ const GLAB_SPEC: ForgeCliSpec = {
 };
 
 const GLAB_AUTH_FAILURE_PATTERN =
-	/glab auth login|401 Unauthorized|has not been authenticated|\binvalid_grant\b|\binvalid_token\b|oauth2:\s*"?(?:invalid_grant|invalid_token|unauthorized_client)"?|token is expired/i;
-const GLAB_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
+	/glab auth login|401 Unauthorized|has not been authenticated|oauth2:\s*"?(?:invalid_grant|invalid_token|unauthorized_client)"?|"(?:error|code)"\s*:\s*"?(?:invalid_grant|invalid_token|unauthorized_client)"?|token is expired/i;
+/** A GitLab host with optional port; rejects userinfo, paths, and control characters. */
+export const GITLAB_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
 const MESSAGE_URL_HOST_PATTERN = /https?:\/\/([A-Za-z0-9.-]+(?::\d+)?)(?:\/|["'\s]|$)/i;
-const GLAB_HOST_ENV_KEYS = ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"] as const;
+/** Env vars checked in order when resolving a default GitLab host. */
+export const GITLAB_HOST_ENV_VARS = ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"] as const;
 
-function normalizeHost(raw: string | undefined): string | undefined {
+/** Whether the first segment of a `[host/]group/project` ref names a host (dotted, ported, or `localhost`). */
+export function isGitlabHostSegment(segment: string): boolean {
+	return segment.includes(".") || segment.includes(":") || segment === "localhost";
+}
+
+/** Parse a bare host or URL into a normalized lowercase host[:port], rejecting userinfo and malformed hosts. */
+export function parseGitlabHostValue(raw: string | undefined): string | undefined {
 	const trimmed = raw?.trim();
 	if (!trimmed) return undefined;
-	let candidate = trimmed;
-	if (trimmed.includes("://")) {
-		try {
-			candidate = new URL(trimmed).host;
-		} catch {
-			return undefined;
-		}
+	try {
+		const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+		if (parsed.username || parsed.password) return undefined;
+		return GITLAB_HOST_PATTERN.test(parsed.host) ? parsed.host.toLowerCase() : undefined;
+	} catch {
+		return undefined;
 	}
-	const lower = candidate.toLowerCase();
-	return GLAB_HOST_PATTERN.test(lower) ? lower : undefined;
+}
+
+/** Resolve the configured GitLab host from `GITLAB_HOST` / `GITLAB_URI` / `GITLAB_URL` / `GL_HOST`. */
+export function gitlabHostFromEnv(): string | undefined {
+	for (const key of GITLAB_HOST_ENV_VARS) {
+		const host = parseGitlabHostValue(process.env[key]);
+		if (host) return host;
+	}
+	return undefined;
 }
 
 function extractHostFromRepoArg(value: string): string | undefined {
-	if (value.includes("://")) return normalizeHost(value);
+	if (value.includes("://")) return parseGitlabHostValue(value);
 	const first = value.split("/")[0];
-	if (!first || (!first.includes(".") && !first.includes(":") && first.toLowerCase() !== "localhost")) {
+	if (!first || !isGitlabHostSegment(first.toLowerCase())) {
 		return undefined;
 	}
-	return normalizeHost(first);
+	return parseGitlabHostValue(first);
 }
 
 function extractGlabHost(args: readonly string[], message: string): string | undefined {
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
 		if (arg === "--hostname" && i + 1 < args.length) {
-			const host = normalizeHost(args[i + 1]);
+			const host = parseGitlabHostValue(args[i + 1]);
 			if (host) return host;
 		} else if (arg.startsWith("--hostname=")) {
-			const host = normalizeHost(arg.slice("--hostname=".length));
+			const host = parseGitlabHostValue(arg.slice("--hostname=".length));
 			if (host) return host;
 		}
 	}
@@ -74,16 +88,11 @@ function extractGlabHost(args: readonly string[], message: string): string | und
 
 	const urlMatch = MESSAGE_URL_HOST_PATTERN.exec(message);
 	if (urlMatch) {
-		const host = normalizeHost(urlMatch[1]);
+		const host = parseGitlabHostValue(urlMatch[1]);
 		if (host) return host;
 	}
 
-	for (const key of GLAB_HOST_ENV_KEYS) {
-		const host = normalizeHost(process.env[key]);
-		if (host) return host;
-	}
-
-	return undefined;
+	return gitlabHostFromEnv();
 }
 
 export function formatGlabFailure(args: readonly string[], stdout: string, stderr: string): string {
