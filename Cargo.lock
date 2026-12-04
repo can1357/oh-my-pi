@@ -6024,7 +6024,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "windows-sys 0.61.2",
- "winreg",
  "xutf",
  "xxhash-rust",
 ]
@@ -6057,6 +6056,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
+ "winreg",
  "xattr",
 ]
 
