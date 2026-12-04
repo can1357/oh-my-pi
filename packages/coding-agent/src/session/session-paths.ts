@@ -8,6 +8,7 @@ import {
 	getTerminalSessionsDir,
 	getWorktreesDir,
 	hashPath,
+	normalizePathForComparison,
 	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
 } from "@oh-my-pi/pi-utils/dirs";
@@ -663,4 +664,64 @@ export async function readTerminalBreadcrumbEntry(): Promise<TerminalBreadcrumb 
 		// Breadcrumb doesn't exist or is corrupt — fall through
 	}
 	return null;
+}
+
+/** Small registry/breadcrumb marker files; a missing file reads as empty. */
+export async function readTextIfPresent(file: string): Promise<string> {
+	try {
+		return await Bun.file(file).text();
+	} catch (error) {
+		if (isEnoent(error)) return "";
+		throw error;
+	}
+}
+
+/**
+ * Paths recorded in the persistent registry (`<agentDir>/custom-session-files/*`).
+ * A first save may leave only its staging temp, so the target need not exist
+ * when reclaiming crash leftovers.
+ */
+export async function collectRegisteredSessionPaths(registryDir: string): Promise<string[]> {
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(registryDir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const files = new Map<string, string>();
+	for (const entry of entries) {
+		const recorded = (await readTextIfPresent(path.join(registryDir, entry))).trim();
+		if (!recorded) continue;
+		const sessionFile = path.resolve(recorded);
+		files.set(normalizePathForComparison(sessionFile), sessionFile);
+	}
+	return [...files.values()];
+}
+
+/**
+ * Exact session files recorded in terminal breadcrumbs. Supplements
+ * {@link collectRegisteredSessionPaths}: a breadcrumb holds only that
+ * terminal's last session, but catches the current transcript even if its
+ * persistent marker write failed.
+ */
+export async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<string[]> {
+	let entries: string[];
+	try {
+		entries = await fs.promises.readdir(breadcrumbDir);
+	} catch (error) {
+		if (isEnoent(error)) return [];
+		throw error;
+	}
+	const files = new Map<string, string>();
+	for (const entry of entries) {
+		const text = await readTextIfPresent(path.join(breadcrumbDir, entry));
+		const lines = text.split("\n");
+		const breadcrumbCwd = lines[0]?.trim();
+		const recordedSessionFile = lines[1]?.trim();
+		if (!breadcrumbCwd || !recordedSessionFile) continue;
+		const sessionFile = path.resolve(breadcrumbCwd, recordedSessionFile);
+		files.set(normalizePathForComparison(sessionFile), sessionFile);
+	}
+	return [...files.values()];
 }

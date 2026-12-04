@@ -699,4 +699,163 @@ describe("artifact cache", () => {
 		expect(await Bun.file(plan).text()).toBe("Session plan\n");
 		expect(await exists(shared)).toBe(true);
 	});
+
+	/**
+	 * A copy of the transcript opened with `--session` outside the sessions folder shares the temporary root of
+	 * the copy inside it, and the custom-session-files registry records it. While that copy is recent, the root's
+	 * spills stay; once it is stale too, the clear removes them and leaves the outside copy's own files alone.
+	 */
+	it("keeps a shared temporary local root that a recent custom session file uses", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const outsideRoot = await tempDir("omp-artifact-cache-outside-");
+		const customSessionFilesDir = await tempDir("omp-artifact-cache-registry-");
+		const terminalSessionsDir = await tempDir("omp-artifact-cache-terminal-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const managed = path.join(root, "-project", `copy-${"x".repeat(140)}`);
+		const outside = path.join(outsideRoot, `copy-${"x".repeat(140)}`);
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const spills = Object.entries({ "1.log": "a", "2.log": "bb" });
+		const legacySpill = path.join(outside, "4.bash.log");
+
+		for (const dir of [managed, outside]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(`${dir}.jsonl`, header);
+		}
+		for (const [name, content] of spills) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await Bun.write(legacySpill, "dddd");
+		await Bun.write(path.join(customSessionFilesDir, "marker"), `${outside}.jsonl`);
+		await fs.mkdir(managed);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[legacySpill, 60],
+			[`${managed}.jsonl`, 60],
+			[managed, 60],
+			[shared, 60],
+			[outside, 60],
+			[`${outside}.jsonl`, 0],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir, customSessionFilesDir, terminalSessionsDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({ count: 2, totalSize: 3, oldestDate: new Date(now) });
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 0 });
+		for (const target of [`${outside}.jsonl`, outside]) {
+			const when = new Date(now - 60 * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+		expect(await getArtifactCacheStats(root, options)).toEqual({
+			count: 2,
+			totalSize: 3,
+			oldestDate: new Date(now - 60 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 2 });
+		for (const [name] of spills) {
+			expect(await exists(path.join(shared, name)), name).toBe(false);
+		}
+		expect(await Bun.file(legacySpill).text()).toBe("dddd");
+	});
+
+	/**
+	 * A terminal breadcrumb records the outside copy by its cwd and a path relative to it. A recent write to
+	 * that copy keeps the temporary root it shares with the copy in the sessions folder.
+	 */
+	it("keeps a shared temporary local root that a terminal breadcrumb's recent session uses", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const outsideRoot = await tempDir("omp-artifact-cache-outside-");
+		const customSessionFilesDir = await tempDir("omp-artifact-cache-registry-");
+		const terminalSessionsDir = await tempDir("omp-artifact-cache-terminal-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const managed = path.join(root, "-project", `copy-${"x".repeat(140)}`);
+		const outside = path.join(outsideRoot, `copy-${"x".repeat(140)}`);
+		const header = '{"type":"session","id":"shared-copy"}\n';
+		const shared = path.join(tmpDir, "omp-local", "shared-copy");
+		const spills = Object.entries({ "1.log": "a", "2.log": "bb" });
+		const legacySpill = path.join(outside, "4.bash.log");
+
+		for (const dir of [managed, outside]) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(`${dir}.jsonl`, header);
+		}
+		for (const [name, content] of spills) {
+			await Bun.write(path.join(shared, name), content);
+		}
+		await Bun.write(legacySpill, "dddd");
+		await Bun.write(path.join(terminalSessionsDir, "tty-1"), `${outsideRoot}\n${path.basename(outside)}.jsonl\n`);
+		await fs.mkdir(managed);
+		const ages: [string, number][] = [
+			[path.join(shared, "1.log"), 60],
+			[path.join(shared, "2.log"), 60],
+			[legacySpill, 60],
+			[`${managed}.jsonl`, 60],
+			[managed, 60],
+			[shared, 60],
+			[outside, 60],
+			[`${outside}.jsonl`, 0],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir, customSessionFilesDir, terminalSessionsDir } as const;
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 0 });
+		for (const [name, content] of spills) {
+			const file = path.join(shared, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+	});
+
+	/**
+	 * The custom-session-files registry is a file, so no outside copy can be ruled out. The stats still count every
+	 * spill, and the clear keeps the temporary root's spills but removes the stale spill in the session's own folder.
+	 */
+	it("keeps every shared temporary local root when it cannot read a session folder", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const customSessionFilesDir = path.join(await tempDir("omp-artifact-cache-registry-"), "custom-session-files");
+		const terminalSessionsDir = await tempDir("omp-artifact-cache-terminal-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const stale = path.join(root, "-project", `copy-${"x".repeat(140)}`);
+		const shared = path.join(tmpDir, "omp-local", "lone-copy");
+		const ownSpill = path.join(stale, "3.bash.log");
+		const sharedSpill = path.join(shared, "1.log");
+
+		expect(path.resolve(stale, "local").length).toBeGreaterThanOrEqual(180);
+		await Bun.write(`${stale}.jsonl`, '{"type":"session","id":"lone-copy"}\n');
+		await Bun.write(ownSpill, "ccc");
+		await Bun.write(sharedSpill, "a");
+		await Bun.write(customSessionFilesDir, "not a folder");
+		const ages: [string, number][] = [
+			[ownSpill, 60],
+			[sharedSpill, 60],
+			[`${stale}.jsonl`, 60],
+			[stale, 60],
+			[shared, 60],
+		];
+		for (const [target, days] of ages) {
+			const when = new Date(now - days * DAY_MS);
+			await fs.utimes(target, when, when);
+		}
+
+		const options = { platform: "win32", tmpDir, customSessionFilesDir, terminalSessionsDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({
+			count: 2,
+			totalSize: 4,
+			oldestDate: new Date(now - 60 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 1 });
+		expect(await exists(ownSpill)).toBe(false);
+		expect(await exists(sharedSpill)).toBe(true);
+		expect(await Bun.file(sharedSpill).text()).toBe("a");
+	});
 });
