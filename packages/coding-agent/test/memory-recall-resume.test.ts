@@ -233,6 +233,9 @@ describe("Mnemopi recall across a resume", () => {
 		const resumed = await resume(dir, sessionFile, { overrides: { "mnemopi.injectionTokenLimit": 150 } });
 		expect(resumed.budgetRecallBlock(block ?? "")).not.toBe(block);
 		expect((await firstTurn(resumed)).block).toBe(block);
+		// Mid-session base-prompt rebuilds must preserve the exact resumed recall bytes instead
+		// of re-cutting them under the smaller current injection budget.
+		expect(mnemopiBackend.buildRecallPromptBlock?.(resumed.session.settings, resumed.session)).toBe(block);
 	});
 
 	it("tracks a memory by its own bullet, not an earlier match of its text", async () => {
