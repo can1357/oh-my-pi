@@ -7,7 +7,11 @@
 //! expansion is `${VARNAME}`, `--env0-from` takes the place of uutils' `-f`,
 //! and the environment prints shell-quoted. The command runs through the
 //! shell's own dispatch ([`Host::run_command`]), so builtins run in-process;
-//! its environment changes live only in the worker subshell that runs it.
+//! its environment changes live only in the worker subshell that runs it. A
+//! command it cannot run is env's to report, as GNU `env` reports one
+//! `execvp` refused (`env: 'NAME': ERROR`, 127 for `ENOENT`, else 126), also
+//! when only the program's `exec` tells
+//! ([`ShellCommand::refusal_as_error`]).
 //!
 //! Signal options cannot change the host process's dispositions or mask,
 //! which every other command shares. A command starts with an empty signal
@@ -538,6 +542,10 @@ impl Run<'_> {
 		if let Ok(stdin) = self.host.stdin.file().to_fd() {
 			command = command.stdin(stdin);
 		}
+		// A program whose `exec` the system refuses is env's to report, as
+		// coreutils' `env` reports a command `execvp` refused (126; 127 for
+		// `ENOENT`), instead of the shell's diagnostic.
+		command = command.refusal_as_error();
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
 			Err(error) => {

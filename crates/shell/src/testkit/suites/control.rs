@@ -1,6 +1,11 @@
 //! Control, restore and store-failure behaviour of the shell.
 
 use std::sync::Arc;
+#[cfg(unix)]
+use std::{
+	io,
+	sync::atomic::{AtomicUsize, Ordering},
+};
 
 use bstr::{BStr, BString};
 
@@ -241,4 +246,163 @@ fn restore_drop_frames_abandons_the_running_script_with_255() {
 		shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default()),
 		Step::Done { run, status: 255 } if run == id
 	));
+}
+
+#[cfg(unix)]
+#[test]
+fn refusal_handoff_survives_frame_restore() {
+	fn suspend_and_restore(
+		engine: &Arc<Engine>,
+		mut shell: Shell,
+		host: &mut FakeHost,
+		store: &mut MemStore,
+	) -> Shell {
+		shell.control().request_suspend();
+		let step = shell.step(&mut Cx { host, store }, Budget::default());
+		assert!(matches!(step, Step::SuspendReady), "expected SuspendReady, got {step:?}");
+		shell.externalize(&mut Cx { host, store }).unwrap();
+		drop(shell);
+		let (shell, _) =
+			Shell::restore(engine, &mut Cx { host, store }, RestoreOpts::default()).unwrap();
+		shell
+	}
+
+	let wrap: Arc<dyn Fn(&mut ShellApi<'_, '_>, &[BString]) -> CallOutcome + Send + Sync> =
+		Arc::new(|_, _| unreachable!("the test driver answers the callout"));
+
+	// 1. Suspended after a callout submits its child, before the child runs.
+	{
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new()
+			.with_spawner(Box::new(|_| Err(io::Error::from_raw_os_error(libc::ENOENT))));
+		host.fs.add_file("/mi", b"#!/nonexistent/interp\n", 0o755);
+		host.tool("wrap", Arc::clone(&wrap));
+		let mut store = MemStore::new();
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		let root = shell.submit(Script::command(&b"wrap"[..]));
+		let Step::Call { id, .. } =
+			shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default())
+		else {
+			panic!("root must reach the wrap callout");
+		};
+		let mut script = Script::command(&b"\\builtin exec -- /mi"[..]);
+		script.refusal_to_host = true;
+		let child = shell
+			.api(&mut Cx { host: &mut host, store: &mut store }, id)
+			.expect("call is outstanding")
+			.run_subshell(script);
+		shell = suspend_and_restore(&engine, shell, &mut host, &mut store);
+		let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default());
+		assert!(
+			matches!(step, Step::Done { run, status: 127 } if run == child),
+			"expected Done(127) for child, got {step:?}, stderr={:?}",
+			String::from_utf8_lossy(&host.stderr.bytes())
+		);
+		assert_eq!(shell.exec_refusal(child), Some(libc::ENOENT));
+		assert!(host.stderr.bytes().is_empty(), "{}", String::from_utf8_lossy(&host.stderr.bytes()));
+		shell.complete(id, CallOutcome::Exit(127));
+		assert_eq!(
+			advance(&mut shell, &mut host, &mut store, root, Budget::default()),
+			Stop::Done(127)
+		);
+	}
+
+	// 2. Suspended while an async spawn future is pending.
+	{
+		let engine = Engine::new(EngineConfig::default());
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let count = Arc::clone(&attempts);
+		let mut host = FakeHost::new().with_spawn_future(Box::new(move |_| {
+			if count.fetch_add(1, Ordering::SeqCst) == 0 {
+				Box::pin(std::future::pending())
+			} else {
+				Box::pin(std::future::ready(Err(io::Error::from_raw_os_error(libc::ENOENT))))
+			}
+		}));
+		host.fs.add_file("/mi", b"#!/nonexistent/interp\n", 0o755);
+		host.tool("wrap", Arc::clone(&wrap));
+		let mut store = MemStore::new();
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		let root = shell.submit(Script::command(&b"wrap"[..]));
+		let Step::Call { id, .. } =
+			shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default())
+		else {
+			panic!("root must reach the wrap callout");
+		};
+		let mut script = Script::command(&b"\\builtin exec -- /mi"[..]);
+		script.refusal_to_host = true;
+		let child = shell
+			.api(&mut Cx { host: &mut host, store: &mut store }, id)
+			.expect("call is outstanding")
+			.run_subshell(script);
+		let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default());
+		assert!(matches!(step, Step::Blocked), "expected Blocked on pending spawn, got {step:?}");
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+		shell = suspend_and_restore(&engine, shell, &mut host, &mut store);
+		let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default());
+		assert!(
+			matches!(step, Step::Done { run, status: 127 } if run == child),
+			"expected Done(127) after re-issued spawn, got {step:?}, stderr={:?}",
+			String::from_utf8_lossy(&host.stderr.bytes())
+		);
+		assert_eq!(attempts.load(Ordering::SeqCst), 2);
+		assert_eq!(shell.exec_refusal(child), Some(libc::ENOENT));
+		assert!(host.stderr.bytes().is_empty(), "{}", String::from_utf8_lossy(&host.stderr.bytes()));
+		shell.complete(id, CallOutcome::Exit(127));
+		assert_eq!(
+			advance(&mut shell, &mut host, &mut store, root, Budget::default()),
+			Stop::Done(127)
+		);
+	}
+
+	// 3. Suspended after `exec` already recorded the refusal in
+	// `Kernel::exec_refusals`, before the child run reports `Step::Done`.
+	{
+		let engine = Engine::new(EngineConfig::default());
+		let mut host = FakeHost::new()
+			.with_spawner(Box::new(|_| Err(io::Error::from_raw_os_error(libc::ENOENT))));
+		host.fs.add_file("/mi", b"#!/nonexistent/interp\n", 0o755);
+		host.tool("wrap", Arc::clone(&wrap));
+		host.tool("pause", Arc::clone(&wrap));
+		let mut store = MemStore::new();
+		let mut shell =
+			Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, skeleton_init(&[]))
+				.unwrap();
+		let root = shell.submit(Script::command(&b"wrap"[..]));
+		let Step::Call { id: wrap_id, .. } =
+			shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default())
+		else {
+			panic!("root must reach the wrap callout");
+		};
+		let mut script = Script::command(&b"trap 'pause' EXIT; \\builtin exec -- /mi"[..]);
+		script.refusal_to_host = true;
+		let child = shell
+			.api(&mut Cx { host: &mut host, store: &mut store }, wrap_id)
+			.expect("call is outstanding")
+			.run_subshell(script);
+		let Step::Call { id: pause_id, .. } =
+			shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default())
+		else {
+			panic!("child EXIT trap must reach the pause callout");
+		};
+		shell = suspend_and_restore(&engine, shell, &mut host, &mut store);
+		shell.complete(pause_id, CallOutcome::Exit(0));
+		let step = shell.step(&mut Cx { host: &mut host, store: &mut store }, Budget::default());
+		assert!(
+			matches!(step, Step::Done { run, status: 127 } if run == child),
+			"expected Done(127) after EXIT trap, got {step:?}, stderr={:?}",
+			String::from_utf8_lossy(&host.stderr.bytes())
+		);
+		assert_eq!(shell.exec_refusal(child), Some(libc::ENOENT));
+		assert!(host.stderr.bytes().is_empty(), "{}", String::from_utf8_lossy(&host.stderr.bytes()));
+		shell.complete(wrap_id, CallOutcome::Exit(127));
+		assert_eq!(
+			advance(&mut shell, &mut host, &mut store, root, Budget::default()),
+			Stop::Done(127)
+		);
+	}
 }

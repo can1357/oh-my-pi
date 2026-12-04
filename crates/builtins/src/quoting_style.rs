@@ -1,10 +1,16 @@
 //! GNU quoting-style names (`QUOTING_STYLE`), for the utilities that honor
-//! them when printing names: `du` and `env`.
+//! them when printing names: `du` and `env`; and GNU's shell-word quoting of a
+//! name in a message, for the embedding shell's `nohup`.
 //!
 //! `ls` keeps its own table: it renders `locale`/`clocale` with typographic
 //! quotes, which uucore's styles cannot express.
 
-use uucore::quoting_style::{QuotingStyle, Quotes};
+use std::borrow::Cow;
+
+use uucore::{
+	i18n::UEncoding,
+	quoting_style::{QuotingStyle, Quotes, escape_name},
+};
 
 /// GNU's quoting-style names and the nearest uucore style. uucore has no
 /// `c-maybe`, `locale`, or `clocale`; they map to its C-style quoting.
@@ -31,4 +37,31 @@ pub(crate) fn quoting_style_by_name(name: &str) -> Option<QuotingStyle> {
 	let mut matches = STYLES.iter().filter(|(known, _)| known.starts_with(name));
 	let (_, first) = *matches.next()?;
 	matches.all(|&(_, style)| style == first).then_some(first)
+}
+
+/// `name` quoted as GNU's `quoteaf` quotes a name in a message (gnulib
+/// quotearg's `shell-escape-always` style), as GNU `nohup` names a command it
+/// could not run: a shell word that reads back as `name`, such as `'a b'`,
+/// `"it's"`, `'a'$'\n''b'` or `'x'$'\377''y'`. `ctype` is the locale of the
+/// utility's `LC_CTYPE`: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that is
+/// set and not empty. In a UTF-8 locale the system can load, a printable
+/// character that is not ASCII stays as itself (`'été'`); in any other, each
+/// of its bytes is an octal escape (`''$'\303\251''t'$'\303\251'`).
+pub fn quote_shell_word(ctype: Option<&str>, name: &[u8]) -> String {
+	let utf8 = ctype.is_some_and(|locale| {
+		#[cfg(unix)]
+		if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+			return false;
+		}
+		crate::locale::codeset_is_utf8(locale)
+	});
+	let encoding = if utf8 { UEncoding::Utf8 } else { UEncoding::Ascii };
+	// Lossy only where the platform's strings cannot hold `name` (Windows).
+	let name = uucore::os_str_from_bytes(name)
+		.unwrap_or_else(|_| Cow::Owned(String::from_utf8_lossy(name).into_owned().into()));
+	// The escapes leave only UTF-8: printable characters as themselves, the
+	// rest as octal.
+	escape_name(&name, QuotingStyle::SHELL_ESCAPE_QUOTE, encoding)
+		.into_string()
+		.unwrap_or_else(|quoted| quoted.to_string_lossy().into_owned())
 }

@@ -637,8 +637,7 @@ impl crate::bash::Host for PiHost {
 		if crate::sys::shebang::is_self_shell(name) {
 			return loopback::needs_program(argv, self.launcher.streams.on_terminal());
 		}
-		crate::extras::defers_to_path(name, argv)
-			|| (!cfg!(windows) && crate::tools::lacks_option(name, argv))
+		crate::tools::defers_to_path(name, argv)
 	}
 
 	/// [`crate::extras::prefers_background_program`]. `nohup` stays the tool:

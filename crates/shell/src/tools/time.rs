@@ -298,7 +298,8 @@ impl Time {
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
 	) -> bool {
-		if !self.child.on_done(run, status) {
+		// Its subshell runs `"$@"`, which hands no `exec` failure to the host.
+		if !self.child.on_done(run, status, None) {
 			return false;
 		}
 		self.signal = signal;

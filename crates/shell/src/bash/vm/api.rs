@@ -88,6 +88,24 @@ impl ShellApi<'_, '_> {
 		}
 	}
 
+	/// Whether `argv` resolves to an external program (as opposed to a shell
+	/// function, builtin, or in-process host command that does not defer to
+	/// `PATH`) for a child of the calling vproc; `detached` is `true` when
+	/// the child will run in a detached lineage (so [`Resolved::SelfShell`]
+	/// resolves to `PATH` too). A store failure reads as `false` and abandons
+	/// the running scripts at the next step.
+	pub fn runs_as_program(&mut self, argv: &[BString], detached: bool) -> bool {
+		let k = &mut self.shell.k;
+		match super::command::runs_as_program(k, self.cx, &self.shell.procs[self.vp], argv, detached)
+		{
+			Ok(program) => program,
+			Err(err) => {
+				k.fail(err);
+				false
+			},
+		}
+	}
+
 	/// Set a variable in the calling vproc's scope.
 	///
 	/// # Errors

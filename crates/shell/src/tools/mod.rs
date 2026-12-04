@@ -41,12 +41,9 @@ mod time;
 mod timeout;
 mod urlmap;
 
-use std::{collections::VecDeque, sync::Arc, task::Waker, time::Duration};
 #[cfg(unix)]
-use std::{
-	io,
-	task::{Context, Poll},
-};
+use std::task::{Context, Poll};
+use std::{collections::VecDeque, io, sync::Arc, task::Waker, time::Duration};
 
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
@@ -56,7 +53,7 @@ use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
 		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
-		RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
+		RunId, Script, Shell, ShellApi, ToolCall, ToolRef, diag::strerror,
 	},
 	commands::CommandSlot,
 	extras::{ExtrasGate, ReportedError, Speech},
@@ -108,6 +105,12 @@ pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 /// ([`crate::bash::Host::defers_to_path`]): `time -o file`.
 pub fn lacks_option(name: &BStr, argv: &[BString]) -> bool {
 	name == "time" && time::lacks_option(argv)
+}
+
+/// Whether an extra or tool defers `argv` to `PATH`'s program of that name
+/// ([`crate::bash::Host::defers_to_path`]).
+pub(crate) fn defers_to_path(name: &BStr, argv: &[BString]) -> bool {
+	crate::extras::defers_to_path(name, argv) || (!cfg!(windows) && lacks_option(name, argv))
 }
 
 /// Every name [`ToolConfig::lookup`] or [`ToolConfig::native_extra`] can
@@ -611,13 +614,16 @@ impl Tool {
 	}
 
 	/// `run` (one of the tool's subshells) ended, having used `usage`;
-	/// `false` when it is not the tool's.
+	/// `false` when it is not the tool's. `refusal` is the error of its
+	/// `exec` that failed, for a subshell that asked to hear of it
+	/// ([`Shell::exec_refusal`]).
 	fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<i32>,
 	) -> bool {
 		let child = match self {
 			Self::Time(t) => return t.on_done(run, status, signal, usage),
@@ -625,9 +631,9 @@ impl Tool {
 			Self::Nohup(t) => &mut t.child,
 			Self::Git(t) => &mut t.child,
 			Self::Urlmap(t) => &mut t.child,
-			Self::Extra(t) => return t.on_done(run, status, signal),
+			Self::Extra(t) => return t.on_done(run, status, signal, refusal),
 		};
-		child.on_done(run, status)
+		child.on_done(run, status, refusal)
 	}
 
 	const fn child(&self) -> &Child {
@@ -666,12 +672,32 @@ struct Child {
 	status:   Option<i32>,
 	/// Its externals are spawned for measurement (`time`).
 	measured: bool,
+	/// A command that resolves to an external program
+	/// ([`ShellApi::runs_as_program`]) starts without `xtrace` or shell traps
+	/// ([`Script::as_program`]) and, on Unix, runs through the subshell's
+	/// `exec`, whose failure the tool reports itself ([`Child::cannot_run`]):
+	/// `timeout`, `nohup`.
+	reports:  bool,
+	/// The error of that `exec`, once the subshell ended.
+	refusal:  Option<i32>,
 }
 
 impl Child {
 	/// Run `argv` (`"$@"`, so functions, builtins and externals run as
 	/// anywhere) in a subshell of the caller under a fresh label;
 	/// `redirect` is appended to the command (`>&2`).
+	///
+	/// With [`Child::reports`], a command that [`ShellApi::runs_as_program`]
+	/// classifies as an external program (including a host command that defers
+	/// to `PATH` for `argv`, and a self-shell in a detached lineage) runs in a
+	/// subshell that stands for the program ([`Script::as_program`]): neither
+	/// `set -x` nor the caller's DEBUG, ERR or RETURN trap sees it. On Unix,
+	/// that subshell `exec`s the program: the shell's `exec` finds it as it
+	/// finds any command (its hash table, `PATH`; a name with a separator as
+	/// written), and an `exec` that fails ends the subshell with
+	/// [`Child::refusal`] instead of the shell's diagnostic
+	/// ([`Script::refusal_to_host`]). On non-Unix targets it keeps `"$@"` so
+	/// the existing not-found wording stays.
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
@@ -685,7 +711,22 @@ impl Child {
 		if self.measured {
 			turn.log.measure(self.label);
 		}
-		let mut script = Script::command(format!("\"$@\"{redirect}").into_bytes());
+		// A function, builtin, or non-deferred host command runs as `"$@"`;
+		// any other command is a program (including a detached self-shell).
+		let program = self.reports && api.runs_as_program(&argv, detached);
+		// Only Unix hands a failed `exec` back to the host as an `errno`; on
+		// other platforms the child keeps `"$@"` so the existing not-found
+		// wording stays, while `as_program` still drops `xtrace` and shell
+		// traps for external programs.
+		let exec = cfg!(unix) && program;
+		let source = if exec {
+			// Quoted, so no alias applies; `builtin`, so no function named
+			// `exec` runs.
+			format!("\\builtin exec -- \"$@\"{redirect}")
+		} else {
+			format!("\"$@\"{redirect}")
+		};
+		let mut script = Script::command(source.into_bytes());
 		script.args = Some(argv);
 		// The command's environment, per-command assignments included.
 		script.env = call
@@ -693,7 +734,10 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
+		script.refusal_to_host = exec;
+		script.as_program = program;
 		self.status = None;
+		self.refusal = None;
 		let lineage = Lineage { label: self.label, detached };
 		// `nohup` (the detached tool) execs its operand: its subshell stands
 		// for the command, so `$!` of `nohup cmd &` is the program's pid.
@@ -704,17 +748,29 @@ impl Child {
 		});
 	}
 
-	fn on_done(&mut self, run: RunId, status: i32) -> bool {
+	fn on_done(&mut self, run: RunId, status: i32, refusal: Option<i32>) -> bool {
 		if self.run != Some(run) || self.status.is_some() {
 			return false;
 		}
 		self.status = Some(status);
+		self.refusal = refusal;
 		true
 	}
 
 	/// The run, while its `Done` is still to come.
 	fn pending(&self) -> Option<RunId> {
 		self.run.filter(|_| self.status.is_none())
+	}
+
+	/// Once the subshell ended: GNU's `"{tool}: failed to run command
+	/// {name}: {error}\n"` line for the program it could not run, `quoted`
+	/// giving the name as that tool's GNU version quotes it; `None` after the
+	/// first call. The run's status is then `execvp`'s: 127 for `ENOENT`, else
+	/// 126.
+	fn cannot_run(&mut self, tool: &str, quoted: impl FnOnce() -> String) -> Option<String> {
+		let errno = self.refusal.take()?;
+		let text = strerror(&io::Error::from_raw_os_error(errno));
+		Some(format!("{tool}: failed to run command {}: {text}\n", quoted()))
 	}
 }
 
@@ -790,18 +846,21 @@ impl ToolCalls {
 	/// A run that is not the session's own ended; `true` when it belonged
 	/// to a tool (the driver ignores it then). `signal` is the actual
 	/// signal death of a command replacing the run, not an exit code;
-	/// `usage` what its externals used ([`Shell::run_usage`]).
+	/// `usage` what its externals used ([`Shell::run_usage`]); `refusal` the
+	/// error of an `exec` that failed, for a run that asked to hear of it
+	/// ([`Shell::exec_refusal`]).
 	pub fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<i32>,
 	) -> bool {
 		if self
 			.active
 			.iter_mut()
-			.any(|(_, tool)| tool.on_done(run, status, signal, usage))
+			.any(|(_, tool)| tool.on_done(run, status, signal, usage, refusal))
 		{
 			return true;
 		}

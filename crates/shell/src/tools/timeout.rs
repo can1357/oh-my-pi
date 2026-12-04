@@ -2,7 +2,8 @@
 //! DURATION COMMAND [ARG]...`, as GNU and pi's builtin run it.
 //!
 //! The command runs in a labeled subshell of the caller (functions and
-//! builtins too, as pi's builtin re-entered the interpreter). At the
+//! builtins too, as pi's builtin re-entered the interpreter; a program
+//! through the subshell's `exec`, [`super::Child::start`]). At the
 //! deadline the tree gets the signal as a process group would
 //! ([`SigTarget::Label`]); `timeout` then waits for the tree and for the
 //! externals it started (an external the tree abandoned, say a `sh` that
@@ -14,7 +15,9 @@
 //! groups out of the deadline's signal. Exit status: the command's when it
 //! finishes in time; 124 after the deadline; 137 once `KILL` was sent;
 //! the command's own under `--preserve-status`; 125 for timeout's own
-//! errors (bad usage, interval or signal).
+//! errors (bad usage, interval or signal); 127 for a command it cannot
+//! find and 126 for one it cannot run, with GNU's `timeout: failed to run
+//! command 'NAME': ERROR`.
 
 use std::time::Duration;
 
@@ -284,7 +287,9 @@ impl Timeout {
 				Phase::Exit(EXIT_FAILURE)
 			},
 		};
-		Self { child: Child::default(), call, out, phase }
+		// A program it cannot run is reported as GNU's `timeout` reports it.
+		let child = Child { reports: true, ..Child::default() };
+		Self { child, call, out, phase }
 	}
 
 	pub(super) fn deadline(&self) -> Option<u64> {
@@ -338,6 +343,11 @@ impl Timeout {
 			Phase::Running { opts, deadline } => match self.child.status {
 				Some(status) => {
 					finish(turn, &opts);
+					// GNU's quotes for a plain name in the C locale.
+					let quoted = || format!("'{}'", opts.command[0].to_str_lossy());
+					if let Some(msg) = self.child.cannot_run("timeout", quoted) {
+						self.out.push(2, msg);
+					}
 					Phase::Exit(status)
 				},
 				None if deadline.is_some_and(|at| now >= at) => {

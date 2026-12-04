@@ -6,12 +6,16 @@
 //! end its externals at teardown. A signal aimed at the `nohup` itself
 //! (`kill $!` of `nohup cmd &`, `kill %1`) still reaches the command, as it
 //! reaches the program a real `nohup` `exec`s. Unlike coreutils, `SIGHUP` is
-//! not masked and output is not redirected to `nohup.out`.
+//! not masked and output is not redirected to `nohup.out`. A command it
+//! cannot run is reported as coreutils' `nohup` reports it: `nohup: failed
+//! to run command NAME: ERROR`, the name quoted as a shell word (`'NAME'`,
+//! `"it's"`, `'a'$'\n''b'`), status 127 when nothing is found and 126
+//! otherwise.
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use super::{Child, Out, Turn};
-use crate::bash::{CallOutcome, ShellApi, ToolCall};
+use crate::bash::{CallOutcome, EnvView, ShellApi, ToolCall};
 
 /// coreutils' exit status for `nohup`'s own failures.
 const EXIT_FAILURE: i32 = 125;
@@ -59,6 +63,8 @@ pub(super) struct Nohup {
 	out:              Out,
 	/// The command, until it starts.
 	command:          Option<Vec<BString>>,
+	/// The command's name, once it started.
+	name:             BString,
 	/// The answer without running anything.
 	exit:             Option<i32>,
 }
@@ -81,7 +87,9 @@ impl Nohup {
 				(None, Some(EXIT_FAILURE))
 			},
 		};
-		Self { child: Child::default(), call, out, command, exit }
+		// A program it cannot run is reported as GNU's `nohup` reports it.
+		let child = Child { reports: true, ..Child::default() };
+		Self { child, call, out, command, name: BString::default(), exit }
 	}
 
 	pub(super) fn advance(
@@ -90,11 +98,25 @@ impl Nohup {
 		turn: &mut Turn<'_>,
 	) -> Option<CallOutcome> {
 		if let Some(command) = self.command.take() {
+			self.name = command.first().cloned().unwrap_or_default();
 			self.child.start(api, turn, &self.call, command, true, "");
 		}
 		let code = self.exit.or(self.child.status)?;
+		let quoted = || omp_builtins::quote_shell_word(ctype(&self.call.env), &self.name);
+		if let Some(msg) = self.child.cannot_run("nohup", quoted) {
+			self.out.push(2, msg);
+		}
 		self.out.flush(api).then_some(CallOutcome::Exit(code))
 	}
+}
+
+/// The locale of the `LC_CTYPE` a command with environment `env` runs in: the
+/// first of `LC_ALL`, `LC_CTYPE` and `LANG` that is set and not empty.
+fn ctype(env: &EnvView) -> Option<&str> {
+	["LC_ALL", "LC_CTYPE", "LANG"]
+		.into_iter()
+		.find_map(|var| env.get(var.as_bytes()).filter(|value| !value.is_empty()))
+		.and_then(|value| value.to_str().ok())
 }
 
 #[cfg(test)]

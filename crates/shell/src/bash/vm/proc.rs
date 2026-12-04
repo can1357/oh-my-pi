@@ -840,6 +840,8 @@ pub struct Run {
 	pub env:               Vec<(BString, BString)>,
 	pub started:           bool,
 	pub exit_trap_started: bool,
+	/// [`Script::refusal_to_host`](super::Script::refusal_to_host).
+	pub refusal_to_host:   bool,
 }
 
 /// What kind of activation a frame is.
@@ -1732,6 +1734,26 @@ pub struct PathSearch {
 	/// The first regular file that is not executable: bash's
 	/// `FS_EXEC_PREFERRED` finds it when no candidate is executable.
 	pub nonexec:       Option<usize>,
+	/// A candidate existed but could not be executed (a directory or other
+	/// non-regular file, or an entry whose search or `execve` failed with
+	/// `EACCES`): `execvp` reports `EACCES` (126) when nothing else matches.
+	pub denied:        bool,
+	/// The search stands for `execvp`'s, for a host that reports the
+	/// refusal ([`Run::refusal_to_host`]): it skips the hash table, ends at
+	/// a candidate whose search fails with an error other than a missing
+	/// file or `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on, and
+	/// is kept for the spawn, which resumes it past a candidate whose
+	/// `execve` fails with an error `execvp` passes over.
+	pub execvp:        bool,
+	/// For an `execvp` search, the error of the last candidate it passed
+	/// over, by `stat` or `execve` (`ENOTDIR` for a `PATH` entry that is a
+	/// file, `ENOENT` for a missing file or `#!` interpreter): what the host
+	/// reports when no candidate runs, unless one was
+	/// [`denied`](Self::denied). Non-zero, so it fits beside the flags.
+	pub last_error:    Option<std::num::NonZeroI32>,
+	/// A candidate was found and its `execve` failed: no stand-in runs for
+	/// the name, as `PATH` holds it.
+	pub exec_failed:   bool,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.
