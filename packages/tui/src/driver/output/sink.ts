@@ -467,6 +467,7 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 			let unsentBytes = 0;
 			for (const part of parts) unsentBytes += part.byteLength;
 			// A short tail with nothing in flight is cheap to finish; a stale backlog is not worth the wait.
+			if (inFlightBytes > 0) needsSyncReset = true;
 			if (queued === "flush" || (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES)) {
 				if (unsentBytes > 0) {
 					try {

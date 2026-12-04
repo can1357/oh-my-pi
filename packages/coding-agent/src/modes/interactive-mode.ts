@@ -6458,8 +6458,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options?.clearResume) clearProgramResume();
 		else disposeProgramResume();
 		popTerminalTitle();
+		if (this.#ownsStartedUi) {
+			this.#ownsStartedUi = false;
+			await this.shell.stop();
+		}
 		this.stop();
-		await this.shell.stop();
 	}
 
 	requestShutdown(): void {

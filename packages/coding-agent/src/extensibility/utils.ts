@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { activeTerminalDriver, type ProcessTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
@@ -87,6 +88,7 @@ let hostGuardOriginalReallyExit: typeof process.reallyExit | null = null;
 let hostGuardStdinListeners: Record<StdinGuardEvent, StdinGuardListener[]> | null = null;
 let hostGuardStdinWasPaused = false;
 let hostGuardStdinWasRaw = false;
+let hostGuardTerminalDriver: ProcessTerminalDriver | null = null;
 
 /**
  * Run `fn` with host-owned process state fenced off from third-party module
@@ -141,6 +143,7 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 			snapshot[event] = stdin.rawListeners(event) as StdinGuardListener[];
 		}
 		hostGuardStdinListeners = snapshot;
+		hostGuardTerminalDriver = activeTerminalDriver();
 	}
 	hostGuardDepth++;
 	try {
@@ -156,7 +159,7 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				process.reallyExit = hostGuardOriginalReallyExit;
 				hostGuardOriginalReallyExit = null;
 			}
-			if (hostGuardStdinListeners) {
+			if (hostGuardStdinListeners && activeTerminalDriver() === hostGuardTerminalDriver) {
 				const stdin = process.stdin;
 				for (const event of HOST_GUARD_STDIN_EVENTS) {
 					const before = hostGuardStdinListeners[event];
@@ -187,8 +190,9 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				} else if (!hostGuardStdinWasPaused && stdin.isPaused()) {
 					stdin.resume();
 				}
-				hostGuardStdinListeners = null;
 			}
+			hostGuardStdinListeners = null;
+			hostGuardTerminalDriver = null;
 		}
 	}
 }
