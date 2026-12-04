@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The model hub (Alt+M) shows the price vs intelligence chart of the listed models atop its side column when the terminal is wide enough
+
+### Changed
+
+- Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+
 ### Fixed
 
 - Fixed the `computer` tool guide not saying that `windows()` record ids are strings, so agents compared them with numbers (`w.id === 39452`) and never matched ([#21677](https://github.com/can1357/oh-my-pi/pull/21677) by [@will-bogusz](https://github.com/will-bogusz))
