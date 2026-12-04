@@ -4979,15 +4979,18 @@ export class SessionMaintenance {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
-		// The live summary carries the archive's frames until the next model call
-		// swaps in the text a reader of the archive's text is sent: measure that
-		// request as the pre-prompt check does.
+		const usedTokens = compactionContextTokens(
+			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
+			this.#estimateStoredContextTokens(),
+		);
+		// Both counts price the just-committed summary's frames: the local one
+		// counts the live messages, and usage has no provider anchor past the new
+		// compaction, so it counts them too (an in-flight request rebased onto
+		// them). A reader of the archive's text is sent the text in their place
+		// once the next model call swaps it in.
 		const residualTokens = this.#readsArchiveText()
-			? this.#estimatePrePromptContextTokens([], contextWindow)
-			: compactionContextTokens(
-					this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
-					this.#estimateStoredContextTokens(),
-				);
+			? Math.max(0, usedTokens + (this.#unswappedArchiveTokens() ?? 0))
+			: usedTokens;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 		// Residual at/below the band is authoritative headroom: the band sits
