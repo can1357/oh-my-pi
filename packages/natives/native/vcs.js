@@ -184,11 +184,16 @@ export async function resolveHooksDir(worktreeRoot) {
 	try {
 		const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).env(envWithoutGitLocation()).quiet().nothrow();
 		if (result.exitCode !== 0) return null;
-		const dir = result.text().trim();
+		const dir = gitPathLine(result.text());
 		return dir ? path.resolve(worktreeRoot, dir) : null;
 	} catch {
 		return null;
 	}
+}
+
+/** A path git printed on its own line, without the newline that ends it; spaces around it belong to the path. */
+function gitPathLine(text) {
+	return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
 /** The executable `post-checkout` hook in `hooksDir` (on Windows also `post-checkout.exe`), or null. */
@@ -254,8 +259,8 @@ async function gitPredatesHookRun() {
 async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDir, tailBytes) {
 	let hooksDir = givenHooksDir;
 	if (!hooksDir) {
-		const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
-		const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+		const configured = gitPathLine(await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text());
+		const commonDir = gitPathLine(await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text());
 		hooksDir = configured || path.join(commonDir || ".git", "hooks");
 	}
 	const file = await findPostCheckoutHook(path.resolve(worktreeRoot, hooksDir));
@@ -289,7 +294,7 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
  */
 async function gitExecPath() {
 	if (process.env.GIT_EXEC_PATH) return process.env.GIT_EXEC_PATH;
-	const builtIn = (await $`git --exec-path`.quiet().nothrow().text()).trim();
+	const builtIn = gitPathLine(await $`git --exec-path`.quiet().nothrow().text());
 	return builtIn && !builtIn.includes("\uFFFD") ? builtIn : undefined;
 }
 

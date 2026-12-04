@@ -386,7 +386,7 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		return { path: await fs.realpath(wt), head: await git(wt, "rev-parse", "HEAD") };
 	}
 
-	test("resolveHooksDir answers as git does, a relative core.hooksPath against the worktree, null for a missing path", async () => {
+	test("resolveHooksDir answers as git does, a relative core.hooksPath against the worktree, spaces around it kept, null for a missing path", async () => {
 		const root = await repository();
 		const wt = await worktree(root, "relative");
 		const absolute = path.join(await fs.realpath(root), "elsewhere");
@@ -394,6 +394,8 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		expect(await vcs.resolveHooksDir(wt.path)).toBe(absolute);
 		await git(root, "config", "core.hooksPath", ".husky/_");
 		expect(await vcs.resolveHooksDir(wt.path)).toBe(path.join(wt.path, ".husky", "_"));
+		await git(root, "config", "core.hooksPath", " spaced ");
+		expect(await vcs.resolveHooksDir(wt.path)).toBe(path.join(wt.path, " spaced "));
 		expect(await vcs.resolveHooksDir(path.join(root, "removed"))).toBeNull();
 	});
 
