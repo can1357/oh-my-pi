@@ -893,12 +893,13 @@ export function loadNative() {
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			// Only the launched binary prunes: after a rebuild, a worker of a
 			// still-running session re-enters the older build's loader, whose
-			// "other builds" include the binary now on disk.
-			if (embeddedFile && Bun.isMainThread) {
-				pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
+			// "other builds" include the binary now on disk. Workers would also
+			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
+			if (Bun.isMainThread) {
+				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}
 			startupMarker("native:loadNative:done");
 			return bindings;
