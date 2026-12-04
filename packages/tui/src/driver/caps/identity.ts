@@ -157,6 +157,7 @@ const PROGRAM_IDS: Readonly<Record<string, TerminalId>> = {
 	tern: "tern",
 	monstar: "monstar",
 	rex: "rex",
+	zed: "alacritty",
 	"xterm-kitty": "kitty",
 	"xterm-ghostty": "ghostty",
 	"xterm-rex": "rex",
@@ -169,20 +170,27 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 }
 
 /**
- * Detect the emulator from `env`. Emulator-specific markers win, then
- * `TERM_PROGRAM`, the iTerm2 marker forwarded over SSH (`LC_TERMINAL`), the
- * attached tmux client (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and
- * finally the `COLORTERM` true-color fallback.
+ * Detect the emulator from `env`. Kitty and Alacritty set no `TERM_PROGRAM` of
+ * their own, so one started from another emulator's shell still carries that
+ * emulator's: Kitty's marker wins, and so does Alacritty's when its own `TERM`
+ * (`alacritty`, which an emulator started from Alacritty overwrites) is set
+ * beside it. Then a known `TERM_PROGRAM`, set by the emulator
+ * that owns the PTY, outranks the other emulator markers, which leak into apps
+ * launched from that emulator's shell. Then those markers, the iTerm2 marker
+ * forwarded over SSH (`LC_TERMINAL`), the attached tmux client
+ * (`tmuxClientNames`, see `mux/tmux.ts`), `TERM`, and finally the `COLORTERM`
+ * true-color fallback.
  */
 export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = []): TerminalId {
 	if (env.KITTY_WINDOW_ID) return "kitty";
+	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
+	const program = terminalIdFromProgram(env.TERM_PROGRAM);
+	if (program) return program;
 	if (env.GHOSTTY_RESOURCES_DIR) return "ghostty";
 	if (env.WEZTERM_PANE) return "wezterm";
 	if (env.ITERM_SESSION_ID) return "iterm2";
 	if (env.VSCODE_PID) return "vscode";
 	if (env.ALACRITTY_WINDOW_ID) return "alacritty";
-	const program = terminalIdFromProgram(env.TERM_PROGRAM);
-	if (program) return program;
 	if (isWindowsTerminal(env)) return "windowsTerminal";
 	// iTerm2 forwards LC_TERMINAL over SSH; inside a multiplexer its OSC 1337 has no passthrough.
 	if (env.LC_TERMINAL?.toLowerCase() === "iterm2" && !insideMultiplexer(env)) return "iterm2";

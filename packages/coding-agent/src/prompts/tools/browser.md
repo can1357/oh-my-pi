@@ -18,7 +18,7 @@ await browser.close({name, all, kill, timeout})
 
 BrowserTab, every helper awaited:
 navigation: url title goto back forward reload pushState
-inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract(format?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
+inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract("markdown"|"text"?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
 capture: screenshot({selector?, fullPage?, silent?, annotate?, format?, quality?, ifChanged?, threshold?}) diffScreenshot(baselinePath, {threshold?, output?}) pdf({path?, format?, landscape?, scale?, printBackground?, margin?, pageRanges?})
 interaction: click(selector, {button?, count?, waitUnobscured?}) dblclick(selector, {waitUnobscured?}) hover focus check uncheck type(selector, text) fill(selector, text) press(key, {selector?}) keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?}) wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView select(selector, …values) uploadFile(selector, …paths)
 waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText
@@ -200,7 +200,7 @@ Tern and WebKit tab limits:
 Lifetime:
 - Closing releases the managed tab and closes pages omp opened, never borrowed pages or adopted Tern blocks.
 - `browser.close({ all: true })` releases the tabs you opened, not other agents'.
-- `kill: true` terminates only applications spawned by this process, never reused browser processes.
+- `kill: true` terminates only applications spawned by this process, never reused browser processes. Without it, a spawned app stays running for reattach until your session ends.
 - Idle tabs auto-freeze at turn settle, unfreeze on next use, and close past the idle-close timeout.
   - `persist: true` on `open` keeps one live across turns (e.g. multi-step login).
 - Relay tabs are never frozen or idle-closed.

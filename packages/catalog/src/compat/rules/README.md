@@ -391,7 +391,7 @@ auth "anthropic" {
         state "hex"                              // hex | uuid | none
         authorize-params { code "true" }         // standard=#false drops client_id/response_type/redirect_uri/scope/PKCE/state
         instructions "Complete login in your browser…"
-        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true manual-only=#false native-scheme=#false
+        callback port=54545 path="/callback" hostname="localhost" redirect-uri="…" redirect-uri-env="VAR" port-fallback=#true fallback-port=54546 manual-only=#false native-scheme=#false   // fallback-port: a second registered port tried when `port` is busy
         token url="https://api.anthropic.com/v1/oauth/token" body="json" { params { state "{state}" } headers { X "y" } }
         credential {
             access "access_token"                // dot path; `claim="a|b"` reads JWT claims; `literal="…"` pins a value
@@ -428,7 +428,7 @@ auth "anthropic" {
     available #false
     show-in-login-list #false
     listed-from "2026-12-02T18:00:00Z"           // login pickers leave it out until this ISO UTC instant
-    disabled "Why it is paused, shown to users"  // turns the provider off: no login, no credential reaches it
+    disabled "Why it is paused, shown to users" from="2026-12-18T00:00:00Z" // turns the provider off: no login, no credential reaches it; from= optional
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
     logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
     connected-name "Acme Pro plan"               // what linked-account surfaces call the provider; `name` stays the `/login` label
@@ -443,7 +443,7 @@ auth "anthropic" {
 
 `login-subscription #true` marks login-sourced API keys as subscription billing, leaving pasted and environment keys metered; absent or `#false` keeps all API keys metered.
 
-`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
+`disabled "<reason>"` turns a provider off without removing its code or anyone's stored credentials: it leaves the built-in login roster, `login` and token refresh refuse it, usage probes skip it, and no key source (runtime, `models.yml`, stored, broker, env) resolves for it, so nothing calls the provider; a request names the reason. An optional `from="<instant>"` (same ISO UTC form as `listed-from`) schedules the pause: the provider works as usual until that instant, then turns off in running sessions too — loaded credential pools refilter on their next read. Use it for announced shutdowns. An extension that registers its own OAuth login under the paused id takes the id back, since that is the end user's choice, as does listing the id in the coding agent's `auth.unpausedProviders` setting (`setUnpausedProviders` in `@oh-my-pi/pi-ai/oauth`). Delete the line to turn it back on for everyone — stored logins come back as they were.
 
 `login-warning "<text>"` keeps a provider usable but makes every new login accept a risk first: the login list marks it "(at your own risk)", and `login` shows the text and starts the flow only after the user types `yes`; any other answer or a cancel stores nothing. Stored logins, token refresh and requests are not asked again. An extension that registers its own OAuth login under the id owns that prompt instead.
 
@@ -507,6 +507,23 @@ provider "muse-code" {
     }
 }
 ```
+
+`endpoint-type "engine"` or `endpoint-type "gateway"` at a provider root makes the id a models.yml endpoint `type`: a custom provider naming it gets `providerType: "<id>"`, so this file's rules apply under the custom provider's name. Wire-compat-only files may declare it (`providers/sglang.kdl`); it compiles into `endpointTypes` in `rules.json`, read through `endpointTypes()`. Adding an engine is one file: the marker plus its `on-api "openai-completions"` dialect. An `alias "<name>" …` child under the marker names other engines that serve the same wire (e.g. `aphrodite` under `vllm`); a models.yml `type` naming one resolves to the marked id. Aliases compile into `endpointTypeAliases` (`endpointTypeAliases()`); an alias may not repeat or name another endpoint type.
+
+`detect` children under the marker fingerprint the type for custom providers that declare no `type`. Detection makes only GETs, never inference: `{base}/models` plus every path a `detect` names, under the server root (the base URL minus a trailing `/v1`; `endpointProbePlan` / `endpointRootUrl` in `src/compat/endpoint-detection.ts`). One `detect` is one sufficient signal; its properties must all hold, and a type matches when any of its `detect` nodes does:
+
+```kdl
+endpoint-type "engine" {
+    detect owned-by="vllm"                                       // every /models entry's owned_by
+    detect owned-by="organization_owner" entry-keys="id object owned_by"  // entry-keys: exact keyset; entry-has: required keys
+    detect server="llama.cpp"                                    // some probed response's Server header starts with this
+    detect header-prefix="x-litellm-"                            // some probed response has a header name with this prefix (lowercase)
+    detect get="/live" json-key="message" json-equals="Service is live"  // root-relative GET, 2xx, dotted JSON key (equals / present)
+    detect get="/" text-prefix="Ollama is running"               // …or a text-prefix body; `get` alone needs a 2xx JSON body
+}
+```
+
+Entry properties read every entry of a successful, non-empty listing. `detectEndpointType` keeps only the strongest matching level — server identity (`server`, `header-prefix`, `get`) over card owner (`owned-by`) over card shape (`entry-keys`, `entry-has`) — and yields no type when two types match there. So a gateway's headers or a frontend's own route beat the card of an engine behind it; encode a weak signal (a generic owner literal, a stock `Server` header, a bare keyset) only together with the signal that makes it specific. Rules compile into `endpointTypeDetection`; the compiler rejects unknown or empty properties, positional values, body checks without `get`, `json-equals` without `json-key`, a `get` path not starting with `/`, a `detect` outside `endpoint-type`, and one rule declared for two types. Probe outcomes are cached per provider and base URL (`readEndpointTypeDetection` / `writeEndpointTypeDetection`): a detected type for 7 days, no match for 1 day, transport failures not at all.
 
 Only `discovery` enrolls a provider in `generate-models.ts`; providers without it are never fetched at generation time (see the `charm-hyper` entry for why a live gateway deliberately omits it).
 

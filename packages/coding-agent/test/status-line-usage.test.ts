@@ -189,6 +189,18 @@ describe("usage status-line segment", () => {
 			has: ["pro", "5h", "21%", "7d", "5%"],
 		},
 		{
+			name: "labels Claude windows with the subscription plan carried only in metadata",
+			reports: [
+				{
+					provider: "anthropic",
+					metadata: { subscriptionPlan: "Max 20x" },
+					limits: [lim("5h", 0.32, { provider: "anthropic" }), lim("7d", 0.68, { provider: "anthropic" })],
+				},
+			],
+			options: { provider: "anthropic" },
+			has: ["Max 20x", "5h", "32%", "7d", "68%"],
+		},
+		{
 			name: "keeps windows within the preferred untiered scope",
 			reports: [
 				{ limits: [lim("5h", 0.5, { tier: "stale" }), lim("5h", 0.24), lim("7d", 0.08, { tier: "prolite" })] },
