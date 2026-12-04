@@ -595,7 +595,7 @@ export const cfgTodoReminders = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Todo Reminders",
-		description: "Remind the agent to complete todos before stopping",
+		description: "Remind the agent about open todos before stopping and mid-run; off also disables mid-run nudges",
 	},
 });
 
@@ -626,7 +626,8 @@ export const cfgTodoMidRunNudges = register({
 		tab: "tools",
 		group: "Todos",
 		label: "Mid-Run Todo Nudges",
-		description: "How often a long turn is reminded to update its todo list while it keeps changing things",
+		description:
+			"Requires Todo Reminders. How often a long turn is reminded to update its todo list while it keeps changing things",
 		options: [
 			{ value: "off", label: "Off", description: "Never nudge mid-run" },
 			{
