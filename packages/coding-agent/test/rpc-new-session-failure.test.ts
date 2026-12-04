@@ -74,6 +74,28 @@ describe("RPC new_session whose memory context reset fails", () => {
 		expect(state).toMatchObject({ isStreaming: false, isSettled: true });
 	}, 30_000);
 
+	test("an error escaping after commit and before the ordinary reconnect still reports the error and keeps answering", async () => {
+		const rpc = await start();
+		await rpc.promptAndWait("first");
+		const sessionBefore = (await rpc.getState()).sessionId;
+		// PromptScheduler.reload() runs after sessionTransitioned = true and before the ordinary reconnect, so a
+		// throwing listener escapes newSession() and relies on the finally recovery reconnect.
+		await rpc.promptAndWait("/newsessiontest-fail-scheduled-reload");
+		const change = await rpc.newSession().then(
+			value => ({ value }),
+			(error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
+		);
+		expect(change).toEqual({ error: "newsessiontest: scheduled prompts reload failed" });
+		const state = await rpc.getState();
+		expect(state.sessionId).not.toBe(sessionBefore);
+		expect(state).toMatchObject({ isStreaming: false, isSettled: true });
+		const second = await promptAndRecord(rpc, "second");
+		expect(second.statuses).toEqual(["completed"]);
+		expect(second.types).toEqual(expect.arrayContaining(["agent_start", "agent_end"]));
+		expect(second.replied).toBe(true);
+		expect((await rpc.getBranchMessages()).map(message => message.text)).toEqual(["second"]);
+	}, 30_000);
+
 	test("control: with no failure, new_session starts a new session that answers", async () => {
 		const rpc = await start();
 		const { sessionBefore, change } = await newSessionAfterAPrompt(rpc, false);
