@@ -13,8 +13,6 @@
 
 ### Added
 
-- Tool execution contexts include the traced intent when intent tracing is enabled ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-)).
-
 - Tools can declare a `read`, `write`, or `exec` effect through `AgentTool.effect`. Use `resolveToolEffect(tool, args)` to resolve the effect from that declaration or the approval tier for the supplied arguments. If neither provides an effect, it defaults to `exec`; if the approval check throws, it uses `write`. The `earlierSettled` predicate receives `EarlierToolCall` records with `id`, `name`, and `effect`, so tools can wait only for calls they depend on.
 
 ### Fixed
