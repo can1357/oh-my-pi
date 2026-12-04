@@ -11,6 +11,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
@@ -182,7 +183,7 @@ async function restoreInterruptedChild(
 		if (options.pause) {
 			await paused.promise;
 			const child = AgentRegistry.global().get(AGENT_ID)?.session;
-			if (!child) throw new Error("Expected the revived subagent to be live");
+			if (!child || !isLocalAgentSession(child)) throw new Error("Expected the revived subagent to be live here");
 			await child.waitForIdle();
 			if (options.pause === "user-prompt") {
 				await child.prompt(OPERATOR_PROMPT);
