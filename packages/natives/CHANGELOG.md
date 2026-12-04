@@ -6,6 +6,9 @@
 
 - Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal no longer describes the text ([#21671](https://github.com/can1357/oh-my-pi/pull/21671) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+- Mermaid flowchart and state diagram edges at a horizontal or vertical padding of 1 no longer vanish when routed beside the boxes or draw the start arrowhead of a two-way edge with no room for a stem inside the box, and at a padding of 0 both heads of a two-way edge show ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
+- Mermaid flowchart and state diagram subgraph frames no longer run over a box outside them or over the frame beside them at small paddings, a frame below another keeps its title rows, and a subgraph title no longer covers an arrowhead: it moves to an empty part of its row outside any box, cut short when no part fits it ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
+- Mermaid flowchart and state diagram edge labels no longer hide arrowheads or route crossings, cover a subgraph wall only where growing the chart within a few redraws does not make room, and charts with labels are often narrower: a label is sized by its widest line and kept off other routes where it can be ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
 
 ## [19.4.3] - 2026-12-04
 

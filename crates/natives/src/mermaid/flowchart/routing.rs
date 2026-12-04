@@ -1,14 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+	cmp::Reverse,
+	collections::{HashMap, HashSet},
+};
 
 use super::{
 	AsciiEdge, AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
+	draw::edge_drawing_path,
 	grid::get_node_subgraph,
 	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
-use crate::mermaid::text::display_width;
+use crate::mermaid::{
+	canvas::DrawingCoord,
+	text::{display_width, split_lines},
+};
 
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
-const RANK_PITCH: i32 = 4;
+pub(super) const RANK_PITCH: i32 = 4;
 
 /// Determine the cardinal or diagonal direction from one coordinate to another.
 pub const fn determine_direction(from: GridCoord, to: GridCoord) -> Dir {
@@ -319,84 +326,119 @@ fn route_rank(path: &[GridCoord], cells: &HashSet<GridCoord>) -> (bool, usize, u
 	(shared == total, shared, path.len())
 }
 
-fn calculate_line_width(graph: &AsciiGraph, line: [GridCoord; 2]) -> i32 {
-	let start_x = line[0].x.min(line[1].x);
-	let end_x = line[0].x.max(line[1].x);
-	(start_x..=end_x)
-		.map(|x| graph.column_width.get(&x).copied().unwrap_or(0))
-		.sum()
+pub(super) fn edge_label_size(text: &str) -> (i32, i32) {
+	split_lines(text)
+		.map(display_width)
+		.fold((0, 0), |(width, rows), line| {
+			(width.max(i32::try_from(line).unwrap_or(i32::MAX)), rows.saturating_add(1))
+		})
 }
 
-/// Choose an edge segment for its label and widen the midpoint column to fit
-/// it.
-pub fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId) {
+/// Cells a label gets on a segment between its drawn ends. A wide column
+/// alone is not enough: a short vertical stem may hold only the arrowhead.
+fn label_room(
+	graph: &AsciiGraph,
+	line: [GridCoord; 2],
+	[from, to]: [DrawingCoord; 2],
+	rows: i32,
+	head: bool,
+) -> i32 {
+	let inner = |a: i32, b: i32| (a - b).abs() - 1 - i32::from(head);
+	if from.y == to.y {
+		inner(from.x, to.x).max(0)
+	} else if from.x == to.x && inner(from.y, to.y) >= rows {
+		graph.column_width.get(&line[0].x).copied().unwrap_or(0)
+	} else {
+		0
+	}
+}
+
+/// Choose an edge segment for its label and widen a column of it to fit the
+/// label.
+pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers: &HashSet<i32>) {
 	let Some(edge_data) = graph.edges.get(edge) else {
 		return;
 	};
 	if edge_data.text.is_empty() || edge_data.path.len() < 2 {
 		return;
 	}
-	let label_width = i32::try_from(display_width(&edge_data.text)).unwrap_or(i32::MAX);
-	let mut segments = Vec::with_capacity(edge_data.path.len() - 1);
-	for index in 1..edge_data.path.len() {
-		let line = [edge_data.path[index - 1], edge_data.path[index]];
-		segments.push((line, calculate_line_width(graph, line), index));
+	let (label_width, rows) = edge_label_size(&edge_data.text);
+	// The span a label asks of its run: the label plus a cell each side. An
+	// endpoint column may need more cells than this to give it.
+	let span = label_width.saturating_add(2);
+	// Measured where the drawing puts the segments, so a short stem in a
+	// column widened for another label holds no label over its arrowhead.
+	let drawn = edge_drawing_path(graph, edge_data);
+	let parallel = edge_data.from != edge_data.to
+		&& graph.edges.iter().enumerate().any(|(id, other)| {
+			id != edge && !other.path.is_empty() && edge_data.joins_same_pair(other)
+		});
+	let taken = parallel.then(|| all_route_cells(graph, edge));
+	// Prefer a visible (unshared) run, then one with a widenable column. Among
+	// those, the last fit wins; a run that needs a node's center column widened
+	// does not fit. Otherwise prefer a gap, more room, then the first run.
+	#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+	enum Fit {
+		Grow(bool, i32, Reverse<usize>),
+		Fits(usize),
 	}
-	// A parallel edge's label goes on a segment of its own: skip segments that
-	// another route fully covers. `.all` rather than `.any`, so a segment that
-	// only meets another route at a corner stays eligible. Edges without a
-	// parallel twin keep their original segment choice.
-	if !parallel_route_cells(graph, edge).is_empty() {
-		let taken = all_route_cells(graph, edge);
-		let shared = |line: &[GridCoord; 2]| path_cells(line).all(|cell| taken.contains(&cell));
-		if segments.iter().any(|(line, ..)| !shared(line)) {
-			segments.retain(|(line, ..)| !shared(line));
-		}
-	}
-
-	let largest_line = segments
-		.iter()
-		.rev()
-		.find(|(_, width, index)| *width >= label_width && *index > 1)
-		.or_else(|| {
-			segments
-				.iter()
-				.rev()
-				.find(|(_, width, _)| *width >= label_width)
-		})
-		.or_else(|| {
-			let mut widest = segments.first();
-			for segment in segments.iter().skip(1) {
-				if widest.is_none_or(|candidate| segment.1 > candidate.1) {
-					widest = Some(segment);
+	// The best run demoted for needing a node's center widened.
+	let mut demoted = None;
+	let best = edge_data
+		.path
+		.array_windows()
+		.zip(drawn.array_windows())
+		.enumerate()
+		.map(|(i, (&line, &points))| {
+			let [a, b] = line;
+			let (lo, hi) = (a.x.min(b.x), a.x.max(b.x));
+			let column = label_column(centers, lo, hi);
+			let visible = taken
+				.as_ref()
+				.is_none_or(|cells| path_cells(&line).any(|p| !cells.contains(&p)));
+			let head = edge_data.has_arrow_end && i + 2 == drawn.len();
+			let room = label_room(graph, line, points, rows, head);
+			let grows_center = column.is_some_and(|x| {
+				centers.contains(&x)
+					&& required_column_width(graph, lo, hi, x, span)
+						> graph.column_width.get(&x).copied().unwrap_or(0)
+			});
+			// A run already wide enough keeps its node's center as it is.
+			let roomy = room >= span;
+			let rank = |fit| (visible, column.is_some(), fit);
+			let fit = if room >= label_width && (roomy || !grows_center) {
+				Fit::Fits(i)
+			} else {
+				if room >= label_width {
+					demoted = demoted.max(Some((rank(Fit::Fits(i)), i)));
 				}
-			}
-			widest
+				Fit::Grow(column.is_some_and(|x| !centers.contains(&x)), room, Reverse(i))
+			};
+			let skipped = roomy && grows_center;
+			(rank(fit), i, column.filter(|_| !skipped), skipped)
 		})
-		.map(|(line, ..)| *line);
-	let Some(largest_line) = largest_line else {
+		.max_by_key(|&(rank, ..)| rank);
+	let Some((rank, index, column, skipped)) = best else {
 		return;
 	};
-
-	let min_x = largest_line[0].x.min(largest_line[1].x);
-	let max_x = largest_line[0].x.max(largest_line[1].x);
-	let column = label_column(graph, min_x, max_x);
-	let required_width =
-		required_column_width(graph, min_x, max_x, column, label_width.saturating_add(2));
-	graph
-		.column_width
-		.entry(column)
-		.and_modify(|width| *width = (*width).max(required_width))
-		.or_insert(required_width);
-	if let Some(edge) = graph.edges.get_mut(edge) {
-		edge.label_line = largest_line.to_vec();
+	let [a, b] = [edge_data.path[index], edge_data.path[index + 1]];
+	let edge_data = &mut graph.edges[edge];
+	edge_data.label_segment = Some(index);
+	edge_data.label_fallback =
+		demoted.and_then(|(prior, run)| (prior > rank && run != index).then_some(run));
+	if let Some(col) = column {
+		let required = required_column_width(graph, a.x.min(b.x), a.x.max(b.x), col, span);
+		let width = graph.column_width.entry(col).or_default();
+		*width = (*width).max(required);
+	} else if skipped {
+		// At padding_y 0 the run's row may have no cells; the route along it and
+		// its label need one. Only a horizontal run can skip its center growth.
+		let height = graph.row_height.entry(a.y).or_default();
+		*height = (*height).max(1);
 	}
 }
 
-/// When the label's column is one of the segment's endpoint columns (`min_x`
-/// or `max_x`), only half of that column lies inside
-/// `[center(min_x), center(max_x)]`; size the endpoint column so its interior
-/// half still covers `target_span`.
+/// Only the inner half of an endpoint column contributes to a horizontal run.
 fn required_column_width(
 	graph: &AsciiGraph,
 	min_x: i32,
@@ -405,17 +447,10 @@ fn required_column_width(
 	target_span: i32,
 ) -> i32 {
 	if min_x < max_x && (column == min_x || column == max_x) {
+		let width = |x| graph.column_width.get(&x).copied().unwrap_or(0);
 		let other_end = if column == min_x { max_x } else { min_x };
-		let other_end_half = graph
-			.column_width
-			.get(&other_end)
-			.copied()
-			.unwrap_or(0)
-			.div_euclid(2);
-		let interior: i32 = ((min_x + 1)..max_x)
-			.filter(|&x| x != column)
-			.map(|x| graph.column_width.get(&x).copied().unwrap_or(0))
-			.sum();
+		let other_end_half = width(other_end) / 2;
+		let interior: i32 = (min_x + 1..max_x).map(width).sum();
 		let needed_half = (target_span - other_end_half - interior).max(0);
 		needed_half.saturating_mul(2).max(target_span)
 	} else {
@@ -423,24 +458,13 @@ fn required_column_width(
 	}
 }
 
-/// Column in `min_x..=max_x` a label widens: the middle one, else the nearest
-/// that is not a node border column (ties go to gap columns, which do not
-/// resize any box). [`super::draw::draw_node`] sizes a box from its left and
-/// center columns only, so a wider border column would push edges attached to
-/// that border off the drawn box. Falls back to the middle column when every
-/// candidate is a border.
-fn label_column(graph: &AsciiGraph, min_x: i32, max_x: i32) -> i32 {
-	let middle = min_x + (max_x - min_x).div_euclid(2);
-	let lefts: Vec<i32> = graph
-		.nodes
-		.iter()
-		.filter_map(|node| node.grid_coord)
-		.map(|gc| gc.x)
-		.collect();
-	(min_x..=max_x)
-		.filter(|&x| !lefts.iter().any(|&left| x == left || x == left + 2))
-		.min_by_key(|&x| ((x - middle).abs(), lefts.iter().any(|&left| x == left + 1)))
-		.unwrap_or(middle)
+/// Border columns anchor the box drawing and must never grow. On ties, a gap
+/// is cheaper than resizing every box in the center column.
+fn label_column(centers: &HashSet<i32>, lo: i32, hi: i32) -> Option<i32> {
+	let middle = lo + (hi - lo) / 2;
+	(lo..=hi)
+		.filter(|x| !centers.contains(&(x - 1)) && !centers.contains(&(x + 1)))
+		.min_by_key(|&x| ((x - middle).abs(), centers.contains(&x)))
 }
 
 #[cfg(test)]
