@@ -1369,6 +1369,28 @@ describe("ModelHub", () => {
 			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(["test/model-a"]);
 		});
 
+		test("a project-supplied list is neither shown for editing nor promoted to the global layer", async () => {
+			await using root = await TempDir.create("@omp-model-hub-");
+			await Bun.write(
+				root.join("agent", "config.yml"),
+				"task:\n  perCallModel: on\n  perCallModelAllow:\n    - openai/gpt-5.6\n",
+			);
+			await Bun.write(
+				root.join("project", ".omp", "config.yml"),
+				"task:\n  perCallModelAllow:\n    - test/model-a\n    - openai/gpt-5.6\n",
+			);
+			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
+			const { hub, onTaskModelChange } = taskHub(settings);
+			withTaskState(settings, [GPT_55, GPT_56, MODEL_A], state => {
+				expect(state.rolesRows.filter(row => row.kind === "taskModel")).toEqual([
+					{ kind: "taskModel", entry: "openai/gpt-5.6" },
+				]);
+			});
+			press(hub, "n", ..."gpt-5.5", ENTER);
+			expect(onTaskModelChange).toHaveBeenCalledWith("openai/gpt-5.5", true);
+			expect(cfgTaskPerCallModelAllow.get(settings.grantAuthority())).toEqual(["openai/gpt-5.6", "openai/gpt-5.5"]);
+		});
+
 		test("a project default role never credits a grant: only operator-owned roles grant per-call picks", () => {
 			const settings = globalSettings();
 			cfgModelRoleStorage.set(settings, "project");

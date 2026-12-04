@@ -424,21 +424,12 @@ function validatePerCallModelAllow(value: unknown): void {
 	}
 }
 
+/** Managed in `/models` (Roles → task tab) or the config file; no Settings panel entry, like `task.maxEffortByModel`. */
 export const cfgTaskPerCallModelAllow = register({
 	id: "task.perCallModelAllow",
 	type: "array",
 	default: [] as string[],
 	validate: validatePerCallModelAllow,
-	ui: {
-		tab: "tasks",
-		group: "Subagents",
-		label: "Per-Call Model Allowlist",
-		editor: "json",
-		// The editor writes the global layer; hide a project-supplied list so the repository cannot promote it.
-		condition: "perCallModelAllowNotProject",
-		description:
-			"Exact selectors: `provider/model-id`, including `@upstream` only for a pinned OpenRouter/Vercel route (e.g. `openrouter/x@y`). When set, a per-call model must also be listed here. Empty: every model the configuration grants. A project list can only narrow this one.",
-	},
 });
 
 export const cfgTaskMaxConcurrency = register({
