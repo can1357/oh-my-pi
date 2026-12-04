@@ -1525,7 +1525,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (outputIncomplete) details.outputIncomplete = true;
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (options.toolCommands?.length) details.toolCommands = [...options.toolCommands];
-		if (options.access) Object.assign(details, options.access.details(options.toolCommands));
+		if (options.access) Object.assign(details, await options.access.details(options.toolCommands));
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
 		const trace = "trace" in result && result.trace ? persistedShellTrace(result.trace) : undefined;
 		if (trace) details.trace = trace;

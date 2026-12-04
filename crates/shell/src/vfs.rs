@@ -83,6 +83,7 @@
 //! provider serves.
 
 use std::{
+	borrow::Cow,
 	future::Future,
 	hash::{DefaultHasher, Hash, Hasher},
 	io,
@@ -174,13 +175,13 @@ impl VfsFs {
 	/// Whether `path` is a plain host object of the current filesystem
 	/// ([`omp_vfs::Fs::is_native_local`]): never a URL or a descriptor overlay.
 	pub fn is_native_local(&self, path: &BStr) -> bool {
-		host_path(path).is_ok_and(|host| self.fs.read().is_native_local(host))
+		host_path(path).is_ok_and(|host| self.fs.read().is_native_local(&host))
 	}
 
 	/// [`omp_vfs::Fs::changing`] for a native-local `path` the engine is about
 	/// to change through [`StdFs`], which the filesystem never sees.
 	fn changing(&self, path: &BStr) -> Option<omp_vfs::ChangeGuard> {
-		self.fs.read().changing(host_path(path).ok()?)
+		self.fs.read().changing(&host_path(path).ok()?)
 	}
 
 	/// [`omp_vfs::Fs::note_access`] for a native-local `path` the engine is
@@ -188,7 +189,7 @@ impl VfsFs {
 	/// sees.
 	fn note(&self, access: omp_vfs::FileAccess, path: &BStr) {
 		if let Ok(host) = host_path(path) {
-			self.fs.read().note_access(access, Some(host));
+			self.fs.read().note_access(access, Some(&host));
 		}
 	}
 
@@ -209,13 +210,13 @@ impl VfsFs {
 			Err(err) => return FsPoll::Ready(Err(err)),
 		};
 		let current = self.fs.read();
-		if current.is_native_local(host) {
+		if current.is_native_local(&host) {
 			drop(current);
 			return native();
 		}
 		let fs = omp_vfs::Fs::clone(&current);
 		drop(current);
-		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(provider(fs, host.to_path_buf())))))
+		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(provider(fs, host.into_owned())))))
 	}
 }
 
@@ -658,21 +659,18 @@ struct DescriptorLimit {
 	limit: u64,
 }
 
-/// Engine path → host path, byte for byte on Unix.
-#[cfg(unix)]
-#[allow(clippy::unnecessary_wraps, reason = "only Windows rejects a path")]
-fn host_path(path: &BStr) -> io::Result<&Path> {
-	use std::os::unix::ffi::OsStrExt;
-	Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
-}
-
-/// Engine path → host path (UTF-8 required).
-#[cfg(not(unix))]
-fn host_path(path: &BStr) -> io::Result<&Path> {
-	use bstr::ByteSlice;
-	path
-		.to_path()
-		.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+/// Engine path → host path: a URL path as spelled (providers route it), any
+/// other path as the native filesystem names it
+/// ([`crate::sys::fs::host_path`]).
+fn host_path(path: &BStr) -> io::Result<Cow<'_, Path>> {
+	if crate::bash::fs::url_root_len(path).is_some() {
+		use bstr::ByteSlice;
+		return path
+			.to_path()
+			.map(Cow::Borrowed)
+			.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+	}
+	crate::sys::host_path(path)
 }
 
 /// Host path or name → engine bytes.

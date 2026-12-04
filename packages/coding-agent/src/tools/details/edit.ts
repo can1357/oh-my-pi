@@ -61,8 +61,10 @@ export interface EditToolPerFileResult {
 
 /** Diff, diagnostics, and snapshots returned by an edit. */
 export interface EditToolDetails {
-	/** Unified diff of the changes made; empty when the edit failed */
+	/** Unified diff of the changes made, if available. */
 	diff: string;
+	/** The file changed, but its diff would exceed the transcript preview budget. */
+	diffOmitted?: boolean;
 	/** Why the edit failed, as the engine classed it (`unseen_lines`, `stale_tag`, `parse`, …) */
 	errorKind?: string;
 	/** Line number of the first change in the new file (for editor navigation) */
