@@ -695,10 +695,13 @@ export function dropsForeignThinking(
  * The model that wrote a turn with no `fallback` block. A router may serve
  * another model under the requested id; the turn then names the server in
  * `upstreamModel` (Anthropic and OpenRouter read it from the signed thinking),
- * and that model wrote the thinking. A served id of the requested model (a
- * dated id, a namespaced one) is the same model. A router reading its own
- * turns keeps judging them as its own: it filters them by the model it picks
- * after this transform (Devin's `keepAssignedModelThinking`).
+ * and that model wrote the thinking. A served id of the requested model is the
+ * same model: a dated or namespaced id of it, or a concrete revision of a
+ * revisionless alias of its family (`claude-opus-latest` served as
+ * `claude-opus-5`). An id the catalog cannot class names no model to compare.
+ * A router reading its own turns keeps judging them as its own: it filters
+ * them by the model it picks after this transform (Devin's
+ * `keepAssignedModelThinking`).
  */
 function noBoundaryAuthor(
 	turn: Pick<AssistantMessage, "provider" | "api" | "model" | "upstreamModel">,
@@ -710,9 +713,10 @@ function noBoundaryAuthor(
 	const requested = classifyModel(turn.provider, turn.model, { lenient: true });
 	const serving = classifyModel(turn.provider, served, { lenient: true });
 	if (
+		requested.class !== "unknown" &&
 		requested.class === serving.class &&
 		requested.family === serving.family &&
-		requested.revision === serving.revision
+		(requested.revision === serving.revision || (requested.revision === undefined && requested.family !== undefined))
 	) {
 		return turn;
 	}

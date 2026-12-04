@@ -40,9 +40,9 @@ const SSE = new TextEncoder().encode(
 		.join(""),
 );
 
-function claude(baseUrl: string): Model<"anthropic-messages"> {
+function claude(baseUrl: string, id = "claude-opus-4-8"): Model<"anthropic-messages"> {
 	return buildModel({
-		id: "claude-opus-4-8",
+		id,
 		name: "Claude Opus 4.8",
 		api: "anthropic-messages",
 		provider: "anthropic",
@@ -80,7 +80,7 @@ function assistant(
 	};
 }
 
-async function send(messages: Context["messages"], options: AnthropicOptions = {}): Promise<string> {
+async function send(messages: Context["messages"], options: AnthropicOptions = {}, reader?: string): Promise<string> {
 	let requestBody: unknown;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -91,7 +91,8 @@ async function send(messages: Context["messages"], options: AnthropicOptions = {
 		},
 	});
 	try {
-		await streamAnthropic(claude(server.url.toString()), { messages }, { apiKey: "sk-test", ...options }).result();
+		const model = claude(server.url.toString(), reader);
+		await streamAnthropic(model, { messages }, { apiKey: "sk-test", ...options }).result();
 		if (requestBody === undefined) throw new Error("the Anthropic stub received no request");
 		return JSON.stringify(requestBody);
 	} finally {
@@ -192,10 +193,18 @@ describe("Claude history on the Anthropic wire", () => {
 		expect(body).toContain("sig_own");
 	});
 
-	it("judges a turn by the Claude model that served it, as its signed thinking names it", async () => {
-		// A router served the requested Opus 4.8 turn: the turn keeps the requested id, `upstreamModel` the server.
-		const servedBy = async (upstreamModel: string) =>
-			send([
+	// A router served the turn: `model` keeps the id the reader was asked for, `upstreamModel` names the server.
+	it.each([
+		["another Claude family", "claude-opus-4-8", "claude-sonnet-4-6", false],
+		["another revision of the family", "claude-opus-4-8", "claude-opus-4-6", false],
+		["a dated id of the same model", "claude-opus-4-8", "claude-opus-4-8-20260101", true],
+		["a concrete revision of a -latest alias", "~anthropic/claude-opus-latest", "claude-opus-5", true],
+		["another family than a -latest alias", "~anthropic/claude-opus-latest", "claude-sonnet-5", false],
+		["the same model under a dotted namespaced id", "anthropic/claude-opus-4.6", "claude-opus-4-6", true],
+		["another family than a namespaced id", "anthropic/claude-opus-4.6", "claude-sonnet-4-6", false],
+	] as const)("judges a turn by the model that served it: %s", async (_label, reader, served, keeps) => {
+		const body = await send(
+			[
 				{ role: "user", content: "Fix the parser.", timestamp: 0 },
 				{
 					...assistant(
@@ -205,9 +214,9 @@ describe("Claude history on the Anthropic wire", () => {
 						],
 						"anthropic-messages",
 						"anthropic",
-						"claude-opus-4-8",
+						reader,
 					),
-					upstreamModel,
+					upstreamModel: served,
 				},
 				{
 					role: "toolResult",
@@ -217,13 +226,43 @@ describe("Claude history on the Anthropic wire", () => {
 					isError: false,
 					timestamp: 2,
 				},
-			]);
+			],
+			{},
+			reader,
+		);
 
-		const bySonnet = await servedBy("claude-sonnet-4-6");
-		expect(bySonnet).not.toContain(FOREIGN_THINKING);
-		expect(bySonnet).toContain('"type":"tool_use"');
-		// A dated id of the requested model names the same model: its thinking stays.
-		expect(await servedBy("claude-opus-4-8-20260101")).toContain(FOREIGN_THINKING);
+		expect(body).toContain('"type":"tool_use"');
+		if (keeps) expect(body).toContain(FOREIGN_THINKING);
+		else expect(body).not.toContain(FOREIGN_THINKING);
+	});
+
+	it("drops the thinking of a turn requested and served as ids the catalog does not know", async () => {
+		const body = await send([
+			{ role: "user", content: "Fix the parser.", timestamp: 0 },
+			{
+				...assistant(
+					[
+						{ type: "thinking", thinking: FOREIGN_THINKING, thinkingSignature: "sig_unknown" },
+						{ type: "toolCall", id: "toolu_unknown", name: "read", arguments: { path: "config.ts" } },
+					],
+					"anthropic-messages",
+					"anthropic",
+					"mystery-model-a",
+				),
+				upstreamModel: "mystery-model-b",
+			},
+			{
+				role: "toolResult",
+				toolCallId: "toolu_unknown",
+				toolName: "read",
+				content: [{ type: "text", text: "export const config = {};" }],
+				isError: false,
+				timestamp: 2,
+			},
+		]);
+
+		expect(body).not.toContain(FOREIGN_THINKING);
+		expect(body).toContain('"type":"tool_use"');
 	});
 
 	it("sends a mid-tool-loop switch from another Claude model as it sends any other model's loop", async () => {
