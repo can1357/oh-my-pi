@@ -302,6 +302,8 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
 	readonly tone?: TspTone;
+	/** A draft `advisor.syncEnd` replaced: drawn folded (see `AssistantMessageModel.replacedDraft`). */
+	readonly replacedDraft?: boolean;
 }
 
 /** A tool call about to get its transcript block. */

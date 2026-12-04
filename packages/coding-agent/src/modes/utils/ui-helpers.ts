@@ -15,7 +15,7 @@ import type { QueueSnapshot } from "../../session/agent-session-types";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
-import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
+import type { ReplacedDraftMarker, SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
 import { listSessionRecaps } from "../../session/session-index";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import {
@@ -571,6 +571,14 @@ export class UiHelpers {
 			if (i > 0) yield;
 			const message = messages[i]!;
 			if (message.role !== "toolResult") flushPendingUsage();
+			if (message.role === "assistant" && (message as AgentMessage & ReplacedDraftMarker).replacedDraft) {
+				// A draft `advisor.syncEnd` replaced: folded, the advisor note and the rewrite follow it.
+				ctx.presentAssistant(message, {
+					linkTargets: assistantMessageLinkTargets(message, linkTargets),
+					replacedDraft: true,
+				}).finalized.set(true);
+				continue;
+			}
 			if (message.role === "assistant") {
 				const timeline = splitAssistantMessageToolTimeline(message);
 				const assistant = ctx.presentAssistant(timeline.beforeTools, {

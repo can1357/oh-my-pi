@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `advisor.syncEnd` (and per-advisor `syncEnd` in `WATCHDOG.yml`) holds the final reply until advisors review it; a note at or above `advisor.continueSeverity` gets one rewrite before you see the reply, and the draft folds to "Draft replaced after review"
+- `advisor.syncTimeoutMs` (and per-advisor `syncTimeoutMs`) sets how long capped advisor syncs wait, previously a fixed 30 seconds
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links

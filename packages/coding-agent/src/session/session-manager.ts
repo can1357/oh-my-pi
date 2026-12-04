@@ -2,6 +2,7 @@ import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
+	AssistantMessage,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -80,6 +81,7 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	parseSessionOrigin,
+	type ReplacedDraftEntry,
 	type ResetBoundaryEntry,
 	type SamplingChangeEntry,
 	type SamplingOverrides,
@@ -456,6 +458,7 @@ function taskUsageFrom(details: unknown): Usage | undefined {
 
 function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type === "model_usage") return entry.usage;
+	if (entry.type === "replaced_draft") return entry.message.usage;
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
@@ -467,7 +470,9 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	let repaired = 0;
 	for (const entry of entries) {
-		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
+		const message =
+			entry.type === "message" ? entry.message : entry.type === "replaced_draft" ? entry.message : undefined;
+		if (message?.role === "assistant" && normalizeAssistantUsage(message)) {
 			repaired++;
 		}
 	}
@@ -746,7 +751,9 @@ export class SessionEntryIndex {
 				? entry
 				: entry.type === "message" && entry.message.role === "assistant"
 					? entry.message
-					: undefined;
+					: entry.type === "replaced_draft"
+						? entry.message
+						: undefined;
 		const aiu = call ? callAiu(call) : undefined;
 		if (aiu === "unknown") this.#usage.aiuUnknownCalls++;
 		else if (aiu !== undefined) this.#usage.aiuNano += aiu;
@@ -4013,6 +4020,13 @@ export class SessionManager {
 			| FileMentionMessage,
 	): string {
 		const entry: SessionMessageEntry = { type: "message", ...this.#freshEntryFields(), message };
+		this.#recordEntry(entry);
+		return entry.id;
+	}
+
+	/** Record a final reply `advisor.syncEnd` replaced before the user saw it (see {@link ReplacedDraftEntry}). */
+	appendReplacedDraft(message: AssistantMessage): string {
+		const entry: ReplacedDraftEntry = { type: "replaced_draft", ...this.#freshEntryFields(), message };
 		this.#recordEntry(entry);
 		return entry.id;
 	}
