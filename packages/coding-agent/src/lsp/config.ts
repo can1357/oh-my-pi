@@ -1372,6 +1372,12 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 			matches.delete(ownsLegacy ? "typescript-native" : "typescript-language-server");
 		}
 	}
+	// A file-sourced narrowed native server keeps the wrapper for extensions it drops;
+	// on files it claims, the native server still wins.
+	if (nested && !nested.skipDefaultTypescriptSelection && !ownsLegacy && !ownsNative) {
+		const nativeTs = matches.get("typescript-native");
+		if (nativeTs && serverHandlesFile(nativeTs, filePath)) matches.delete("typescript-language-server");
+	}
 
 	// Sort: primary servers (non-linters) first, then linters
 	return [...matches].sort((a, b) => {
