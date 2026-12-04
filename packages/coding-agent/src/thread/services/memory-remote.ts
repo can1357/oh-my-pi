@@ -31,6 +31,8 @@ export class RemoteHindsightClient
 		getMentalModel: "call",
 		createMentalModel: "call",
 		refreshMentalModel: "call",
+		getOperationStatus: "call",
+		waitForOperation: "call",
 		deleteMentalModel: "call",
 		getMentalModelHistory: "call",
 	})

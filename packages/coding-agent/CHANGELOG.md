@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Hindsight mental-model refresh status to `/memory mm list` and `/memory mm show`, with startup-safe load warnings for paused automatic refreshes and stale models without an automatic trigger ([#16475](https://github.com/can1357/oh-my-pi/pull/16475) by [@shgew](https://github.com/shgew))
+
+### Fixed
+
+- Fixed Hindsight startup warnings disappearing when collaboration auto-starts or idle maintenance subscribes before the local UI is ready ([#16475](https://github.com/can1357/oh-my-pi/pull/16475) by [@shgew](https://github.com/shgew))
+- Fixed `/memory mm refresh <id>` reloading cached guidance before the refresh completes; failed, cancelled, and timed-out refreshes preserve the cache, failed reloads warn that previous guidance remains, and Escape cancels the wait ([#16475](https://github.com/can1357/oh-my-pi/pull/16475) by [@shgew](https://github.com/shgew))
+- Fixed bank-wide `/memory mm refresh` skipping cron-managed mental models while continuing to leave manual-only models untouched, with at most four refreshes in progress at once ([#16475](https://github.com/can1357/oh-my-pi/pull/16475) by [@shgew](https://github.com/shgew))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
