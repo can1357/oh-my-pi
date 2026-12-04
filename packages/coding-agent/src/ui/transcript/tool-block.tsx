@@ -273,8 +273,8 @@ export class ToolCall {
 			computed<{ trace: ShellTrace | undefined; frame: ShellVizPresentation | undefined }>(previous => {
 				const frame = this.#shellFrame();
 				const trace = this.#shellTrace();
-				// While a replay seek or view toggle renders, keep the same run's last frame.
-				if (frame === null && previous && previous.trace === trace) return previous;
+				// While the next frame renders (a replay seek, a view toggle, a job's fresh trace snapshot), keep the last one.
+				if (frame === null && previous?.frame) return previous;
 				return { trace, frame: frame ?? undefined };
 			}),
 		);

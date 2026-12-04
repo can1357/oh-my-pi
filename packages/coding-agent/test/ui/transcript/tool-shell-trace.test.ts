@@ -132,4 +132,24 @@ describe("a bash call's shell presentation", () => {
 		expect(replay.output).toBe("done\n");
 		rebuilt.dispose();
 	});
+
+	it("keeps the last frame while a fresh snapshot of the same run renders", async () => {
+		const command = "printf 'first\\n'";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		if (!run.trace) throw new Error("Expected a run trace");
+		const snapshot = () => {
+			const trace: unknown = JSON.parse(JSON.stringify(persistedShellTrace(run.trace!)));
+			if (!isShellTrace(trace)) throw new Error("Expected a persisted trace");
+			return trace;
+		};
+		const call = new ToolCall({ id: "job", name: "bash", args: { command } });
+		call.setArgsComplete();
+		call.updateResult({ content: [{ type: "text", text: "first\n" }], details: { trace: snapshot() } }, false);
+		await nextPresentation(call, frame => frame.timeline.length > 0);
+
+		// A backgrounded job's frames each carry a new trace object; the card must not fall back to the plain command.
+		call.updateResult({ content: [{ type: "text", text: "first\n" }], details: { trace: snapshot() } }, false);
+		expect(presentationOf(call)?.timeline.length).toBeGreaterThan(0);
+		call.dispose();
+	});
 });
