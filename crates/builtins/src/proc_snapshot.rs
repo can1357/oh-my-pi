@@ -97,7 +97,7 @@ pub(crate) async fn process_test_output(argv: &[&str]) -> String {
 	let (mut stdout, out) = io::pipe().expect("stdout pipe");
 	let (mut stderr, err) = io::pipe().expect("stderr pipe");
 	let mut invocation = Invocation::new(
-		argv.iter().map(ToString::to_string).collect(),
+		argv.iter().map(std::ffi::OsString::from).collect(),
 		std::env::current_dir().expect("current dir"),
 		omp_vfs::Fs::native(),
 	);

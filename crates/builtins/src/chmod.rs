@@ -747,6 +747,8 @@ mod tests {
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn defers_macos_acl_operations_but_not_unix_modes_or_filenames() {
+		use std::ffi::OsString;
+
 		use crate::extras::lacks_option;
 
 		for args in [
@@ -764,7 +766,7 @@ mod tests {
 			&["-fI", "f"],
 			&["--", "-a", "everyone deny delete", "f"],
 		] {
-			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(str::to_owned).collect();
+			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(OsString::from).collect();
 			assert!(lacks_option("chmod", argv), "{args:?}");
 		}
 
@@ -776,7 +778,7 @@ mod tests {
 			&["--reference", "+a", "f"],
 			&["--reference=f", "+a"],
 		] {
-			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(str::to_owned).collect();
+			let argv = std::iter::once("chmod").chain(args.iter().copied()).map(OsString::from).collect();
 			assert!(!lacks_option("chmod", argv), "{args:?}");
 		}
 	}

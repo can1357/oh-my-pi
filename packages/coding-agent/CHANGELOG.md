@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The shell's builtin utilities (`touch`, `mkdir`, `cp`, `rm`, `cat`, `ls`, …) use non-UTF-8 filename operands as given instead of replacing their bytes with U+FFFD ([#21785](https://github.com/can1357/oh-my-pi/issues/21785))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

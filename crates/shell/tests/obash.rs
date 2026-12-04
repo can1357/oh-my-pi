@@ -306,6 +306,36 @@ fn extras_come_before_path_unless_no_extras() {
 	assert_eq!(run(&["--no-extras"]), "file\npath-awk\ny\n141 0\n");
 }
 
+/// pi's extras get their operands as the shell's bytes: a filename that is
+/// not UTF-8 is created (`touch`, `mkdir`, `cp`), read (`cat`) and removed
+/// (`rm`) under that name, not under U+FFFD.
+#[cfg(unix)]
+#[test]
+fn extras_keep_non_utf8_operands() {
+	use std::os::unix::ffi::OsStrExt;
+
+	let dir = tempfile::tempdir().unwrap();
+	let script = r#"f=$(printf 'f\377'); d=$(printf 'd\376')
+touch "$f.t"; mkdir "$d"; printf hi > "$f"; cp "$f" "$d/"; cat "$d/$f"; rm "$f""#;
+	let out = output(
+		command(obash_support::obash_path())
+			.current_dir(dir.path())
+			.args(["-c", script]),
+	);
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	assert_eq!(out.stdout, b"hi");
+	let names = |path: &std::path::Path| {
+		let mut names: Vec<_> = fs::read_dir(path)
+			.unwrap()
+			.map(|e| e.unwrap().file_name().as_bytes().to_vec())
+			.collect();
+		names.sort_unstable();
+		names
+	};
+	assert_eq!(names(dir.path()), [b"d\xfe".to_vec(), b"f\xff.t".to_vec()]);
+	assert_eq!(names(&dir.path().join(std::ffi::OsStr::from_bytes(b"d\xfe"))), [b"f\xff".to_vec()]);
+}
+
 /// A stale lock that cannot be unlinked must report its error, not retry
 /// forever.
 #[cfg(unix)]
