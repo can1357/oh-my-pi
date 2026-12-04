@@ -3660,6 +3660,30 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * Claim a caller-chosen id, checked with {@link assertSessionIdAvailable}, for the session {@link newSession} will
+	 * start with `options`, before the caller tears down the current session: when another process claimed the id since
+	 * the check, this throws and the current session, its claim and its file stay as they are. `newSession` joins this
+	 * claim when it claims the id; dispose the result after that, or when the caller stops before it.
+	 * @throws SessionIdError when another live process holds the id.
+	 */
+	claimSessionIdForNewSession(sessionId: string, options?: NewSessionOptions): Disposable {
+		if (!this.#persist || !this.#storage.claimSession) return { [Symbol.dispose]: () => {} };
+		const dir = options?.sessionDir ? path.resolve(options.sessionDir) : this.#sessionDir;
+		const workspace = normalizeSessionWorkspace({
+			cwd: this.#cwd,
+			directories: options?.additionalDirectories ?? [],
+		});
+		// The claim `#resetToNewSession` takes, draft marker included; the file it names is not written yet.
+		const release = this.#storage.claimSession(
+			sessionId,
+			path.join(dir, `${fileSafeTimestamp(nowIso())}_${sessionId}.jsonl`),
+			{ draftCwd: this.#cwd, draftDirectories: additionalWorkspaceDirectories(workspace) },
+		);
+		if (!release) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		return { [Symbol.dispose]: release };
+	}
+
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
 	}

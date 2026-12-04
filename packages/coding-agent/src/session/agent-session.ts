@@ -13759,23 +13759,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
 	}
 
+	/** The id that a claim from {@link claimSessionIdForNewSession} holds, until that claim is disposed. */
+	#claimedNewSessionId: string | undefined;
+
+	/**
+	 * Check a caller-chosen id for {@link newSession} and claim it, before the caller changes anything: when another
+	 * process claimed the id since the check, this throws and nothing has changed. While the result is held,
+	 * `newSession` with that id uses this claim instead of checking again, which would count this claim as the id in
+	 * use, and the new session joins it. Dispose the result after `newSession` returns, or when the caller stops before.
+	 * @throws SessionIdError when the id is not a lowercase UUID, another session carries it, or another process holds
+	 *   it.
+	 */
+	async claimSessionIdForNewSession(sessionId: string, sessionDir?: string): Promise<Disposable> {
+		await this.sessionManager.assertSessionIdAvailable(sessionId, sessionDir);
+		const claim = this.sessionManager.claimSessionIdForNewSession(sessionId, {
+			sessionDir,
+			additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+		});
+		this.#claimedNewSessionId = sessionId;
+		return {
+			[Symbol.dispose]: () => {
+				if (this.#claimedNewSessionId === sessionId) this.#claimedNewSessionId = undefined;
+				claim[Symbol.dispose]();
+			},
+		};
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
-	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
-	 *   current session stays.
+	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID, another session carries it, or another
+	 *   process claims it first; the current session stays.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
-		if (options?.sessionId !== undefined) {
-			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
-		}
+		// Claimed before anything below tears the current session down; a caller that claimed the id holds it already.
+		using _sessionIdClaim =
+			options?.sessionId === undefined || options.sessionId === this.#claimedNewSessionId
+				? undefined
+				: await this.claimSessionIdForNewSession(options.sessionId, options.sessionDir);
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)

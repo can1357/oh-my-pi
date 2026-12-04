@@ -2484,10 +2484,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session"
 						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
 						: command;
-				if (command.type === "new_session" && command.sessionId !== undefined) {
-					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
-				}
-				// Validation first: a refused change must not cancel the running side question.
+				// Validation first: a refused change must not cancel the running side question. A caller-chosen id is
+				// claimed here and held across the change, so a process that claims it after the check is refused before
+				// anything changes; `newSession` uses this claim.
+				using _sessionIdClaim =
+					command.type === "new_session" && command.sessionId !== undefined
+						? await session.claimSessionIdForNewSession(command.sessionId)
+						: undefined;
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
@@ -2583,6 +2586,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const requestedModel = await resolveRequestedRpcModel(session, command);
 				// Validation first, as for the other session changes.
 				const target = await findRpcOpenSessionTarget(session, command);
+				// A new caller-chosen id is claimed here and held across the open, as `new_session` holds its id.
+				using _sessionIdClaim =
+					target.fresh?.sessionId === undefined
+						? undefined
+						: await session.claimSessionIdForNewSession(target.fresh.sessionId, target.fresh.sessionDir);
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
 				await btw.close();
