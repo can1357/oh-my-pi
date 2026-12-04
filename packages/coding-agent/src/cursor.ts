@@ -305,7 +305,6 @@ function runBridgedTool(
 	toolArgs: Record<string, unknown>,
 	onUpdate: AgentToolUpdateCallback<unknown> | undefined,
 	context: AgentToolContext | undefined,
-	signal?: AbortSignal,
 ): BridgedToolResult | Promise<BridgedToolResult> {
 	try {
 		const validatedArgs = validateAgentToolArguments(tool, {
@@ -314,8 +313,7 @@ function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
-		signal?.throwIfAborted();
-		return Promise.resolve(tool.execute(toolCallId, validatedArgs, signal, onUpdate, context)).then(
+		return Promise.resolve(tool.execute(toolCallId, validatedArgs, undefined, onUpdate, context)).then(
 			result => ({ result, isError: result.isError === true }),
 			bridgedToolFailure,
 		);
