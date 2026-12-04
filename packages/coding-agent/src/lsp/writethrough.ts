@@ -37,7 +37,7 @@ import {
 import { type FileDiagnosticsResult, FileFormatResult } from "../tools/details/lsp";
 import { notifyFileSaved, splitServers, syncFileContent } from "./servers";
 import { FileChangeType, type LspClient, type ServerConfig } from "./types";
-import { summarizeDiagnosticMessages } from "./utils";
+import { readTextFromDisk, summarizeDiagnosticMessages } from "./utils";
 
 const TSSERVER_REQUEST_COMMAND = "typescript.tsserverRequest";
 const WRITETHROUGH_BUDGET_MS = 5_000;
@@ -537,11 +537,13 @@ async function runLspWritethrough(
 		};
 	};
 	let minVersions: ServerVersionMap | undefined;
+	/** Exact bytes the inline path already synced to LSP servers. */
+	let syncedContent: string | undefined;
 	/** Sync/save/version work the normal path does before a deferred diagnostics read. */
 	const prepareDeferredDiagnostics = async (
 		diagnosticsServers: Array<[string, ServerConfig]>,
 		prepareSignal: AbortSignal,
-	): Promise<{ minVersions: ServerVersionMap; expectedDocumentVersions: ServerVersionMap } | undefined> => {
+	): Promise<{ minVersions?: ServerVersionMap; expectedDocumentVersions?: ServerVersionMap } | undefined> => {
 		// The created-file barrier must precede didOpen, as in the normal path.
 		if (changeType === FileChangeType.Created) {
 			await reloadTypeScriptProjectsAfterCreate(cwd, diagnosticsServers, prepareSignal);
@@ -549,10 +551,16 @@ async function runLspWritethrough(
 		// Other overlays may hold dependencies changed on disk by another tool.
 		await reconcileOpenOverlays(cwd, diagnosticsServers, prepareSignal);
 		// A later write may replace or remove the target; never replay older bytes.
-		const currentContent = await Bun.file(dst).text();
-		// Reports already published before the resync must not satisfy the late read.
-		const minVersions = await captureDiagnosticVersions(cwd, diagnosticsServers, undefined, prepareSignal);
-		await syncFileContent(documentPath, currentContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
+		const currentContent = await readTextFromDisk(dst);
+		const alreadySynced = syncedContent === currentContent;
+		// Reports published before a resync must not satisfy the late read; an
+		// already-synced document keeps the fresh report its didChange produced.
+		const prepareMinVersions = alreadySynced
+			? undefined
+			: await captureDiagnosticVersions(cwd, diagnosticsServers, undefined, prepareSignal);
+		if (!alreadySynced) {
+			await syncFileContent(documentPath, currentContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
+		}
 		const expectedDocumentVersions = await captureOpenFileVersions(
 			documentPath,
 			cwd,
@@ -560,7 +568,7 @@ async function runLspWritethrough(
 			prepareSignal,
 		);
 		await notifyFileSaved(documentPath, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
-		return { minVersions, expectedDocumentVersions };
+		return { minVersions: prepareMinVersions, expectedDocumentVersions };
 	};
 	const commitWithoutLsp = async (servers?: Array<[string, ServerConfig]>) => {
 		await commitFinalWrite();
@@ -667,6 +675,7 @@ async function runLspWritethrough(
 					});
 				}
 				await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal, enableDiagnostics);
+				syncedContent = finalContent;
 			} else {
 				// Created paths must exist before their first `didOpen`. tsserver also
 				// needs an acknowledged project reload: on delayed filesystem watchers
@@ -680,6 +689,7 @@ async function runLspWritethrough(
 
 				// 1. Sync original content to LSP servers
 				await syncFileContent(documentPath, content, cwd, lspServers, operationSignal);
+				syncedContent = content;
 
 				// 2. Format in-memory via LSP
 				if (enableFormat) {
@@ -698,6 +708,7 @@ async function runLspWritethrough(
 				// 3. If formatted, sync formatted content to LSP servers
 				if (finalContent !== content) {
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal);
+					syncedContent = finalContent;
 				}
 
 				operationSignal.throwIfAborted();

@@ -7,6 +7,7 @@ import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import * as lspDiagnostics from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
+import * as lspUtils from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import {
 	formatContent,
 	getDiagnosticsForFile,
@@ -819,6 +820,49 @@ describe("LSP diagnostics freshness", () => {
 		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
 		const lateResult = await awaitDeferred(late, realTimeout);
 		expect(hasMessage(lateResult.messages, "warm baseline error")).toBe(true);
+	});
+
+	it("rejects a FIFO target during deferred preparation", async () => {
+		const filePath = file("deferred-fifo.ts");
+		const realSleep = Bun.sleep.bind(Bun);
+		installVirtualTime();
+		const client = mockLspServer(cwd, () => {});
+		const sync = lspClient.syncContent as Mock<typeof lspClient.syncContent>;
+		const gate = Promise.withResolvers<void>();
+		const read = vi.spyOn(lspUtils, "readTextFromDisk");
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockImplementation(() => gate.promise.then(() => 0));
+		expireBudgetDuringCapture();
+		const { start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await fs.promises.rm(filePath);
+		Bun.spawnSync(["mkfifo", filePath]);
+		gate.resolve();
+		await realSleep(50);
+		expect(read).toHaveBeenCalledWith(filePath);
+		expect(sync.mock.calls.some(([, file]) => file === filePath)).toBe(false);
+	});
+
+	it("keeps a fresh report when the timeout path retries an already-synced document", async () => {
+		const filePath = file("already-synced.ts");
+		await Bun.write(filePath, "export const value = 1;\n");
+		installVirtualTime();
+		const client = mockLspServer(cwd, () => {}, true);
+		const sync = lspClient.syncContent as Mock<typeof lspClient.syncContent>;
+		const budgetTimeout = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
+			ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
+		vi.spyOn(lspDiagnostics, "formatContent").mockImplementation(async () => {
+			publishDiagnostics(client, fileToUri(filePath), [createDiagnostic("kept report error")], null);
+			budgetTimeout.abort();
+			throw new Error("budget");
+		});
+		const { late, start } = deferred();
+		await writethroughOf(true, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		const lateResult = await awaitDeferred(late, realTimeout);
+		expect(hasMessage(lateResult.messages, "kept report error")).toBe(true);
+		expect(sync.mock.calls.filter(([, file]) => file === filePath)).toHaveLength(1);
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
