@@ -68,7 +68,7 @@ import { normalizeAllowedDomains, urlMatcher } from "../network";
 import { clickOpTimeout, resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS } from "../op-timeouts";
 import { PAGE_DIALOGS_EXPRESSION, type PageDialog } from "../page-dialogs";
 import { DEFAULT_STYLE_PROPERTIES } from "../queries";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "../readable";
+import { extractReadableFromHtml, type ReadableFormat } from "../readable";
 import {
 	enableReact,
 	REACT_HOOK_INIT_SOURCE,
@@ -146,6 +146,8 @@ import {
 	writeStorageInPage,
 } from "../storage-state";
 import {
+	type ExtractOptions,
+	extractArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
@@ -3085,8 +3087,8 @@ export class TernTab implements InProcessRunTab {
 	}
 
 	/** Readable text/markdown of the page. */
-	async extract(formatArg?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string> {
-		const format = formatArg ?? "markdown";
+	async extract(formatArg?: ReadableFormat | ExtractOptions | null, optsArg?: ExtractOptions): Promise<string> {
+		const { format, opts } = extractArgs(formatArg, optsArg);
 		return await this.#quickRead("tab.extract()", async () => {
 			const html = await this.pageContent();
 			const readable = await extractReadableFromHtml(html, this.#url, format, opts);
