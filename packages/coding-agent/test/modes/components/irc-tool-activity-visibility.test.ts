@@ -205,4 +205,66 @@ describe("IRC tool activity visibility", () => {
 			controller.dispose();
 		}
 	});
+
+	const jobNotices: readonly [string, CustomMessage][] = [
+		[
+			"async-notify",
+			{
+				role: "custom",
+				customType: "async-notify",
+				content: "job1 matched ERR",
+				display: true,
+				timestamp: 2,
+				details: {
+					reports: [{ id: "job1", type: "job", pattern: "ERR", lines: ["ERR boom"], omitted: 0, running: true }],
+				},
+			},
+		],
+		[
+			"async-result",
+			{
+				role: "custom",
+				customType: "async-result",
+				content: "job1 done",
+				display: true,
+				timestamp: 2,
+				details: {
+					jobs: [
+						{
+							jobId: "job1",
+							type: "bash",
+							label: "sleep 1",
+							status: "completed",
+							durationMs: 10,
+							resultText: "ok",
+						},
+					],
+				},
+			},
+		],
+	];
+	for (const [kind, notice] of jobNotices) {
+		it(`keeps work on both sides of a background-job notice (${kind}) in one Tern work run`, async () => {
+			const { ctx } = context();
+			const controller = new EventController(ctx);
+			await using ui = await nativeShell(ctx.shell);
+			try {
+				await toolStep(controller, "read-a", 1);
+				await controller.handleEvent({ type: "message_start", message: notice });
+				await controller.handleEvent({ type: "message_end", message: notice });
+				await toolStep(controller, "read-b", 3);
+
+				const main = ui.surface().main;
+				const block = main.find(node => node.p.role === "omp.activity");
+				if (!block) throw new Error(`the ${kind} notice is missing from main`);
+				expect(block.p.chatPart).toBe("note");
+				const runs = workRuns(main);
+				expect(runs).toEqual([main.slice(main.findIndex(node => node.k === "tool"))]);
+				expect(runs[0]!.filter(node => node.k === "tool")).toHaveLength(2);
+				expect(runs[0]).toContain(block);
+			} finally {
+				controller.dispose();
+			}
+		});
+	}
 });
