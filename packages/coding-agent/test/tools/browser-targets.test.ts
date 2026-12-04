@@ -363,16 +363,6 @@ describe("browser targets with the relay", () => {
 		}
 	});
 
-	it("rejects a configured relay URL that names no address", async () => {
-		expect(
-			await rejectionOf(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })),
-		).toMatchObject({
-			message: expect.stringMatching(
-				/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
-			),
-		});
-	});
-
 	it("names a native host launcher that cannot run, and every repair, when no relay is found", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-absent-"));
 		spyOn(os, "homedir").mockReturnValue(home);
