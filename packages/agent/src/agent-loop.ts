@@ -1437,6 +1437,13 @@ async function runLoopBody(
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
+			// The same step boundary as after any tool batch: fold the asides the
+			// replay queued (step notices, guides, context files its tools touched)
+			// into the continuation, after the steering parked above.
+			if (!signal?.aborted) {
+				const asides = resolveAsides(await config.getAsideMessages?.("work"));
+				if (asides.length > 0) pendingMessages = [...pendingMessages, ...asides];
+			}
 		}
 
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop

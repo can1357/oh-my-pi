@@ -9,6 +9,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 type ToolCall = { name: string; arguments: Record<string, unknown> };
 
@@ -217,6 +218,36 @@ describe("Nested context files", () => {
 		const session = await open();
 		await drive(session, [[read("pkg/missing.ts")]]);
 		expect(delivered(session)).toHaveLength(0);
+	});
+
+	it("loads a replayed read's files before the continuation /retry resumes", async () => {
+		const session = await open();
+		const interrupted = {
+			type: "toolCall" as const,
+			id: "call_1",
+			name: "read",
+			arguments: { path: "pkg/src/a.ts" },
+		};
+		session.agent.replaceMessages([
+			{ role: "user", content: "go", timestamp: Date.now() },
+			{ ...createAssistantMessage(""), content: [interrupted], stopReason: "toolUse" },
+			{
+				role: "toolResult",
+				toolCallId: "call_1",
+				toolName: "read",
+				content: [{ type: "text", text: "Execution interrupted" }],
+				isError: true,
+				timestamp: Date.now(),
+			},
+			{ ...createAssistantMessage(""), stopReason: "aborted", errorMessage: "Interrupted by user" },
+		]);
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		session.agent.streamFn = mock.stream;
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(text(mock.calls[0]!.context)).toContain("PKG-RULES");
+		expect(delivered(session)).toHaveLength(1);
 	});
 
 	it.each([

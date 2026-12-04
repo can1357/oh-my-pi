@@ -2974,6 +2974,35 @@ describe("agentLoop passive additionalContext", () => {
 		expect(mock.calls[0].context.messages).toContainEqual(developer as Message);
 	});
 
+	it("delivers work asides queued while replaying an unpaired tool tail", async () => {
+		const executed: string[] = [];
+		const tail = createAssistantMessage([call("echo", { value: "replay me" }, "tail-1")], "toolUse");
+		const mock = createMockModel({ responses: [DONE] });
+		let delivered = false;
+		const stream = agentLoopContinue(
+			{ systemPrompt: [""], messages: [createUserMessage("start over"), tail], tools: [echoTool(executed)] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				getAsideMessages: async boundary => {
+					if (boundary !== "work" || delivered || executed.length === 0) return [];
+					delivered = true;
+					return [createUserMessage("replay aside")];
+				},
+			},
+			undefined,
+			mock.stream,
+		);
+		await stream.result();
+
+		expect(executed).toEqual(["replay me"]);
+		const sent = mock.calls[0].context.messages;
+		expect(sent.map(textOf)).toContain("replay aside");
+		expect(sent.findIndex(message => message.role === "toolResult")).toBeLessThan(
+			sent.findIndex(message => textOf(message) === "replay aside"),
+		);
+	});
+
 	it("does not inject beforeToolCall context from blocked calls", async () => {
 		const { mock } = await runLoop({
 			tools: [echoTool()],

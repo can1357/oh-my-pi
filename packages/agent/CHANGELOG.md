@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed asides queued by a replayed tool-call tail (`/retry`, an interrupted turn resumed) waiting for a later turn: they now reach the continuation model call ([#21294](https://github.com/can1357/oh-my-pi/pull/21294) by [@ryan-bert](https://github.com/ryan-bert))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
