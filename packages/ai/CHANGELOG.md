@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- Cursor tool-call markup (`<|open|>toolscall`) that cursor-agent returns as text now ends the turn with an error saying the call did not run, instead of being stored as assistant text ([#8495](https://github.com/can1357/oh-my-pi/issues/8495), [#20421](https://github.com/can1357/oh-my-pi/pull/20421) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Claude Code-mode requests to a custom Anthropic `baseUrl` no longer send the top-level `diagnostics` field that strict gateways reject with 400 "Extra inputs are not permitted" ([#21756](https://github.com/can1357/oh-my-pi/issues/21756))
+- Cursor tool-call markup (`<|open|>toolscall`) that cursor-agent returns as text now ends the turn with an error saying the call did not run, instead of being stored as assistant text ([#8495](https://github.com/can1357/oh-my-pi/issues/8495), [#20421](https://github.com/can1357/oh-my-pi/pull/20421) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.3] - 2026-12-04
 
