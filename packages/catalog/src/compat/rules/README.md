@@ -72,6 +72,16 @@ family "lite" glob="*flash-lite*" priority=10
 
 The glob is anchored, ASCII-case-insensitive, and matched against the lowercased bare name. Matching families rank by `(priority, non-wildcard byte count in the glob)`. When equal-ranked family globs tie, a leading `class.` or `class:` namespace matching one of the selected class's tokens is removed and family matching is retried; a remaining tie is an ambiguity error. No match produces no family. Repeating rules for the same family ID is allowed, as in the checked-in `o-series` taxonomy.
 
+### Tiers
+
+A tier rule has the same shape as a family rule (one name, a required `glob`, an optional `priority`) and is written inside a class block:
+
+```kdl
+tier "luna" glob="*-luna"
+```
+
+Tiers match the same bare name as families and rank the same way, but they are a separate axis: a tier never changes the family, so family-keyed rules keep applying. The tier of a model is the `tier` field on its identity, and no tier is produced when no tier glob matches. A tie between equal-ranked tier globs is an ambiguity error, or no tier when classification is lenient. The checked-in `openai` class declares the GPT tiers (`luna`, `sol`, `astra`, `terra`, `cyber`) with globs on the token after a `-` or `.`; because the glob is matched against the bare name, a routing prefix such as `team-sol/` cannot select a tier.
+
 ### Revision extraction
 
 A class may contain both forms:

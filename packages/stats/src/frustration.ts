@@ -125,8 +125,8 @@ export function getFrustrationJobStatus(): FrustrationJobStatus {
 }
 
 /**
- * Merge per-(model, provider) rows into catalog identities (`class/family/revision`)
- * so provider and spelling variants share a row. Classified rows sort by class,
+ * Merge per-(model, provider) rows into catalog identities (`class/family/revision`,
+ * plus `/tier` when the identity carries one) so provider and spelling variants share a row. Classified rows sort by class,
  * then revision ascending, then family; unclassified rows follow by first use.
  */
 export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): FrustrationModelStats[] {
@@ -135,7 +135,10 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 		const identity = classifyModel(row.provider ?? "", row.model, { lenient: true });
 		const classified = identity.class !== "unknown" && identity.revision !== undefined;
 		const family = identity.family ?? null;
-		const key = classified ? `${identity.class}/${family ?? ""}/${identity.revision}` : row.model;
+		const tier = identity.tier;
+		const key = classified
+			? `${identity.class}/${family ?? ""}/${identity.revision}${tier ? `/${tier}` : ""}`
+			: row.model;
 		const existing = merged.get(key);
 		if (existing) {
 			existing.messages += row.messages;
@@ -152,7 +155,7 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 		const shortRevision = revision?.replace(/(?:\.0)+$/, "");
 		merged.set(key, {
 			key,
-			label: shortRevision ? [family, shortRevision].filter(Boolean).join(" ") : row.model,
+			label: shortRevision ? [family, tier, shortRevision].filter(Boolean).join(" ") : row.model,
 			modelClass: identity.class,
 			family,
 			revision,

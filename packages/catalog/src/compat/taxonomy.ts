@@ -13,7 +13,7 @@ import type { Effort } from "../effort";
 import { globMatch } from "./cascade";
 import { formatRevision, parseRevisionPrefix } from "./revision";
 import rules from "./rules.json";
-import type { CompiledClass, CompiledIdentityOverride, CompiledMatcher, ModelIdentity } from "./types";
+import type { CompiledClass, CompiledFamily, CompiledIdentityOverride, CompiledMatcher, ModelIdentity } from "./types";
 
 /** Two classes, families, or reviewed override patterns tie for one model id. */
 export class AmbiguousIdentityError extends Error {
@@ -21,7 +21,7 @@ export class AmbiguousIdentityError extends Error {
 		readonly model: string,
 		readonly first: string,
 		readonly second: string,
-		kind: "class" | "family" | "override",
+		kind: "class" | "family" | "tier" | "override",
 	) {
 		super(`ambiguous ${kind} for \`${model}\`: \`${first}\` and \`${second}\` tie`);
 		this.name = "AmbiguousIdentityError";
@@ -102,16 +102,16 @@ interface FamilyRanking {
 	tied?: readonly [string, string];
 }
 
-function rankFamilies(cls: CompiledClass, subject: string): FamilyRanking {
+function rankGlobs(rules: readonly CompiledFamily[], subject: string): FamilyRanking {
 	let winner: { rank: readonly [number, number]; id: string } | undefined;
 	let tied: readonly [string, string] | undefined;
-	for (const family of cls.families) {
-		if (!globMatch(family.glob, subject)) continue;
-		const rank = [family.priority, nonWildcardBytes(family.glob)] as const;
-		if (winner && winner.rank[0] === rank[0] && winner.rank[1] === rank[1] && winner.id !== family.id) {
-			tied = [winner.id, family.id];
+	for (const rule of rules) {
+		if (!globMatch(rule.glob, subject)) continue;
+		const rank = [rule.priority, nonWildcardBytes(rule.glob)] as const;
+		if (winner && winner.rank[0] === rank[0] && winner.rank[1] === rank[1] && winner.id !== rule.id) {
+			tied = [winner.id, rule.id];
 		} else if (!winner || winner.rank[0] < rank[0] || (winner.rank[0] === rank[0] && winner.rank[1] < rank[1])) {
-			winner = { rank, id: family.id };
+			winner = { rank, id: rule.id };
 			tied = undefined;
 		}
 	}
@@ -127,7 +127,7 @@ function stripClassNamespace(cls: CompiledClass, bare: string): string | undefin
 }
 
 function classifyFamily(cls: CompiledClass, bare: string, model: string, lenient: boolean): string | undefined {
-	const initial = rankFamilies(cls, bare);
+	const initial = rankGlobs(cls.families, bare);
 	const tied = initial.tied;
 	if (!tied) return initial.winner?.id;
 
@@ -135,11 +135,19 @@ function classifyFamily(cls: CompiledClass, bare: string, model: string, lenient
 	// namespace. Rescore only ambiguities so existing classifications stay put.
 	const scoped = stripClassNamespace(cls, bare);
 	if (scoped !== undefined) {
-		const rescored = rankFamilies(cls, scoped);
+		const rescored = rankGlobs(cls.families, scoped);
 		if (rescored.winner && !rescored.tied) return rescored.winner.id;
 	}
 	if (lenient) return undefined;
 	throw new AmbiguousIdentityError(model, tied[0], tied[1], "family");
+}
+
+/** The class's tier rule for a bare id (`gpt-5.6-luna` gives `luna`); the routing prefix is already stripped. */
+function classifyTier(cls: CompiledClass, bare: string, model: string, lenient: boolean): string | undefined {
+	const ranking = rankGlobs(cls.tiers, bare);
+	if (!ranking.tied) return ranking.winner?.id;
+	if (lenient) return undefined;
+	throw new AmbiguousIdentityError(model, ranking.tied[0], ranking.tied[1], "tier");
 }
 
 function extractRevision(cls: CompiledClass, bare: string): string | undefined {
@@ -164,6 +172,7 @@ function extractRevision(cls: CompiledClass, bare: string): string | undefined {
 interface ClassRanks {
 	class: string;
 	family?: string;
+	tier?: string;
 	revision?: string;
 }
 
@@ -191,6 +200,8 @@ function classifyRanks(model: string, lenient: boolean): ClassRanks {
 	const ranks: ClassRanks = { class: winner.cls.id };
 	const family = classifyFamily(winner.cls, bare, lower, lenient);
 	if (family !== undefined) ranks.family = family;
+	const tier = classifyTier(winner.cls, bare, lower, lenient);
+	if (tier !== undefined) ranks.tier = tier;
 	const revision = extractRevision(winner.cls, bare);
 	if (revision !== undefined) ranks.revision = revision;
 	return ranks;
@@ -204,6 +215,8 @@ function ranksInClass(classId: string, model: string, lenient: boolean): Omit<Cl
 	const out: Omit<ClassRanks, "class"> = {};
 	const family = classifyFamily(cls, bare, lower, lenient);
 	if (family !== undefined) out.family = family;
+	const tier = classifyTier(cls, bare, lower, lenient);
+	if (tier !== undefined) out.tier = tier;
 	const revision = extractRevision(cls, bare);
 	if (revision !== undefined) out.revision = revision;
 	return out;
@@ -471,6 +484,7 @@ function classifyModelUncached(provider: string, modelId: string, opts?: Classif
 		const identity: ModelIdentity = { class: cls };
 		const family = override.family ?? inferred.family;
 		if (family !== undefined) identity.family = family;
+		if (inferred.tier !== undefined) identity.tier = inferred.tier;
 		const revision = override.revision ?? inferred.revision;
 		if (revision !== undefined) identity.revision = revision;
 		if (override.effort !== undefined) identity.effort = override.effort;
@@ -485,6 +499,7 @@ function classifyModelUncached(provider: string, modelId: string, opts?: Classif
 	const ranks = classifyRanks(collapsed.logicalId, lenient);
 	const identity: ModelIdentity = { class: ranks.class };
 	if (ranks.family !== undefined) identity.family = ranks.family;
+	if (ranks.tier !== undefined) identity.tier = ranks.tier;
 	if (ranks.revision !== undefined) identity.revision = ranks.revision;
 	if (collapsed.effort !== undefined) identity.effort = collapsed.effort;
 	if (collapsed.thinkingVariant) identity.thinkingVariant = true;
