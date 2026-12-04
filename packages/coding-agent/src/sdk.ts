@@ -6536,14 +6536,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							signal: lspWarmupAbort.signal,
 						});
 						if (lspWarmupAbort.signal.aborted) return;
-						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
-						for (const server of startupLspServers) {
-							const next = serversByName.get(server.name);
-							if (!next) continue;
-							server.status = next.status;
-							server.fileTypes = next.fileTypes;
-							server.error = next.error;
-						}
+						// A provider can add or drop servers after provider-less startup discovery,
+						// so reconcile the shared list's membership, not just shared names' statuses.
+						startupLspServers.splice(0, startupLspServers.length, ...result.servers);
 						const event: LspStartupEvent = {
 							type: "completed",
 							servers: result.servers,

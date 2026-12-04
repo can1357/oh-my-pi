@@ -13,6 +13,7 @@ import {
 import { readBoundedBody } from "@oh-my-pi/pi-utils/bounded-json";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
+import { truncateTailBytes } from "../tools/streaming-output";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
 	type ConfigFileAdapter,
@@ -609,15 +610,6 @@ async function readProviderStdout(
 	return new TextDecoder().decode(body.bytes);
 }
 
-function trimUtf8Tail(text: string, maxBytes: number): string {
-	const bytes = Buffer.from(text, "utf8");
-	if (bytes.byteLength <= maxBytes) return text;
-	let start = bytes.byteLength - maxBytes;
-	// Advance past UTF-8 continuation bytes so we start on a valid code point boundary.
-	while (start < bytes.byteLength && (bytes[start] & 0xc0) === 0x80) start++;
-	return bytes.subarray(start).toString("utf8");
-}
-
 async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Promise<NormalizedConfig | null> {
 	const command = process.env.PI_LSP_CONFIG_COMMAND?.trim();
 	if (!command) return null;
@@ -679,7 +671,7 @@ async function readProviderLspConfigAsync(cwd: string, signal?: AbortSignal): Pr
 					cwd,
 					exitCode,
 					signalCode: proc.proc.signalCode,
-					stderr: trimUtf8Tail(proc.peekStderr(), MAX_PROVIDER_STDERR_BYTES).trim(),
+					stderr: truncateTailBytes(proc.peekStderr(), MAX_PROVIDER_STDERR_BYTES).text.trim(),
 				});
 				return null;
 			}
@@ -1005,6 +997,7 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			? (config.servers["typescript-language-server"] ?? nested.servers["typescript-language-server"])
 			: undefined;
 
+	const resolvedInScope: string[] = [];
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		// Provider TypeScript servers joined `config.servers` above when they claim this file.
 		if (nested.providerOwned?.has(name) && (name === "typescript-language-server" || name === "typescript-native"))
@@ -1022,14 +1015,23 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
-		delete nested.servers[name];
 		const server = resolveNestedServer(config, name, serverConfig, nested.cwd, markerDir);
-		if (!server) continue;
+		if (!server) {
+			// Recorded in `config.unresolved`; do not look it up again for every file.
+			delete nested.servers[name];
+			continue;
+		}
 		activated[name] = server;
+		resolvedInScope.push(name);
 		projectDir ??= markerDir;
 	}
 	if (projectDir !== undefined) {
 		if (!nested.skipDefaultTypescriptSelection) selectTypescriptServer(activated, projectDir, nested.providerOwned);
+		// A server this scope pruned (a provider-native server covers it here) stays pending
+		// for the sibling scopes it still serves.
+		for (const name of resolvedInScope) {
+			if (activated[name] !== undefined) delete nested.servers[name];
+		}
 		Object.assign(config.servers, activated);
 	}
 	return outOfScope;

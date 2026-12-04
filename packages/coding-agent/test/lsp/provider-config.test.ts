@@ -838,6 +838,27 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(rootAgain.has("typescript-language-server")).toBe(false);
 	});
 
+	test("keeps the default legacy server pending outside a provider-native scope", async () => {
+		const app = path.join(cwd, "app");
+		const legacy = path.join(cwd, "legacy");
+		await localBin(app, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await localBin(legacy, ["typescript-language-server"]);
+		await Bun.write(path.join(legacy, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(legacy, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		await provide({
+			servers: { "typescript-native": { fingerprint: "nested-native", rootMarkers: ["custom-ts.json"] } },
+		});
+
+		const config = await loadConfigAsync(cwd);
+		// Opening the provider package first must not consume the wrapper the sibling still needs.
+		expect(getServersForFile(config, path.join(app, "main.ts")).map(([name]) => name)).toEqual(["typescript-native"]);
+		const sibling = new Map(getServersForFile(config, path.join(legacy, "main.ts")));
+		expect(sibling.get("typescript-language-server")?.resolvedCommand).toBe(
+			path.join(legacy, "node_modules", ".bin", "typescript-language-server"),
+		);
+	});
+
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {
 		await provideWithInheritedPipes("terminate");
 		await Bun.write(path.join(cwd, "taplo.toml"), "");
