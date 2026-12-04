@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
