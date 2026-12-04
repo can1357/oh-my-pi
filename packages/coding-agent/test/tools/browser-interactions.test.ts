@@ -12,6 +12,7 @@ import {
 	clickQueryHandlerText,
 	ElementDetachedError,
 	fillViaHandle,
+	isClickActionable,
 	resolveActionableQueryHandlerClickTarget,
 	setElementChecked,
 	TypingInterruptedError,
@@ -1580,6 +1581,108 @@ return await tab.evaluate(() => ({
 }));`;
 		// One trusted change per click: each one really reached its input.
 		expect(await runInTab(radiosHtml, code)).toEqual({ leave: "paternity", agree: true, changes: 3 });
+	}, 30_000);
+
+	test("names the exact label of a checkbox or radio hidden from the pointer when its click times out", async () => {
+		// Design-system inputs the page keeps from the pointer, whose labels draw the control. #zero's and #decoy's labels
+		// share #pe's text. #terms's first label is a link, #nap's is inert, #veil's is covered, #shade's is under its
+		// wrapper's ::after and #mapped's holds an image map, so each hint names the second; #agreed's label id would
+		// read as Playwright syntax (`:visible`), so its hint falls back to `for`; React's `:r0:`/`:r1:` ids go in quoted.
+		// The frame's #pe would resolve to the top one by a bare selector, so it gets no hint.
+		const hiddenHtml = `<!doctype html><style>
+.pe { pointer-events: none }
+.off { position: absolute; left: -999em }
+.zero { width: 0; height: 0; margin: 0; border: 0; appearance: none }
+.shade { position: relative; display: inline-block }
+.shade::after { content: ""; position: absolute; inset: 0 }
+</style>
+<div><input type="checkbox" class="pe" id="pe"><label for="pe">Accept</label></div>
+<div><label><input type="radio" class="off" id="off">Off screen</label></div>
+<div><label><input type="checkbox" class="zero" id="zero">Accept</label></div>
+<div><label><input type="radio" class="off" name="contact" value="post">Post</label></div>
+<div><label><input type="checkbox" id="decoy">Accept</label></div>
+<div><input type="checkbox" class="pe" id="terms"><label id="terms-link" for="terms"><a href="#terms-page">Terms</a></label> <label id="agree" for="terms">I agree</label></div>
+<div><input type="checkbox" class="pe" id="nap"><div inert><label id="nap-inert" for="nap">Nap</label></div><label id="nap-live" for="nap">Nap now</label></div>
+<div><input type="checkbox" class="pe" id="veil"><span style="position: relative; display: inline-block"><label id="veil-under" for="veil">Veil</label><span style="position: absolute; inset: 0"></span></span> <label id="veil-open" for="veil">Veil open</label></div>
+<div><input type="checkbox" class="pe" id="agreed"><label id="form:visible" for="agreed">Agreed</label></div>
+<div><input type="checkbox" class="pe" id=":r0:"><label for=":r0:">React for</label></div>
+<div><label><input type="checkbox" class="zero" id=":r1:">React wrap</label></div>
+<div><input type="checkbox" class="pe" id="shade"><span class="shade"><label id="shade-under" for="shade">Shade</label></span> <label id="shade-open" for="shade">Shade open</label></div>
+<div><input type="checkbox" class="pe" id="mapped"><label id="mapped-map" for="mapped"><img usemap="#spots" width="60" height="20" alt="Map"></label> <label id="mapped-open" for="mapped">Mapped</label></div>
+<map name="spots"><area href="#spot" shape="default" alt="Spot"></map>
+<iframe id="frame" srcdoc='<input type="checkbox" id="pe" style="pointer-events:none"><label for="pe">Framed</label>'></iframe>
+<script>
+window.changes = {};
+document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) changes[target.id || target.value] = (changes[target.id || target.value] ?? 0) + 1; });
+</script>`;
+		const hint = `error => error.message.match(/click its label instead: (.+?)(?:; selector|\\)$)/)?.[1] ?? (error.message.includes("never became clickable") ? "none" : error.message)`;
+		await withTab(hiddenHtml, async tab => {
+			// A 4 s cell gives each click a 3 s deadline; they run out together.
+			const named = await tab.run<string[]>(
+				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed", "#shade", "#mapped", '[id=":r0:"]', '[id=":r1:"]'].map(selector =>
+	tab.click(selector).then(() => "clicked", ${hint}),
+));`,
+				4,
+			);
+			expect(named).toEqual([
+				'label[for="pe"]',
+				'label:has([id="off"])',
+				'label:has([id="zero"])',
+				'label:has(input[name="contact"][value="post"])',
+				'label[id="agree"]',
+				'label[id="nap-live"]',
+				'label[id="veil-open"]',
+				'label[for="agreed"]',
+				'label[id="shade-open"]',
+				'label[id="mapped-open"]',
+				'label[for=":r0:"]',
+				'label:has([id=":r1:"])',
+			]);
+			const framed = await tab.run(
+				`const frame = await tab.frame("#frame");
+return await frame.click("#pe").then(() => "clicked", ${hint});`,
+				4,
+			);
+			expect(framed).toBe("none");
+			const changes = await tab.run(`for (const selector of ${JSON.stringify(named)}) await tab.click(selector);
+return await tab.evaluate(() => window.changes);`);
+			expect(changes).toEqual({
+				pe: 1,
+				off: 1,
+				zero: 1,
+				post: 1,
+				terms: 1,
+				nap: 1,
+				veil: 1,
+				agreed: 1,
+				shade: 1,
+				mapped: 1,
+				":r0:": 1,
+				":r1:": 1,
+			});
+		});
+	}, 40_000);
+
+	test("leaves a hidden checkbox's refusal as it was when the page breaks the label lookup", async () => {
+		await withPage(async page => {
+			await page.setContent(
+				`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Box</label>`,
+			);
+			const box = await page.$("#box");
+			if (!box) throw new Error("#box missing");
+			// In the realm the click's own reads run in, where a page script that replaced it would be seen.
+			await box.evaluate(
+				`void Object.defineProperty(HTMLInputElement.prototype, "labels", { get() { throw new Error("the page broke labels"); } })`,
+			);
+			const hidden = await isClickActionable(box, undefined, { labelHint: true });
+			await page.evaluate(`document.getElementById("box").style.pointerEvents = "auto"`);
+			const shown = await isClickActionable(box, undefined, { labelHint: true });
+			await box.dispose();
+			expect({ hidden, shown: shown.ok }).toEqual({
+				hidden: { ok: false, reason: "pointer-events:none" },
+				shown: true,
+			});
+		});
 	}, 30_000);
 
 	test("scrolls below-the-fold text matches into view and clicks shadow-DOM buttons", async () => {
