@@ -53,7 +53,7 @@ fn strip_unified_hunk_range(range: &str) -> Option<&str> {
 }
 
 /// Whether a bare row looks like an operation or a tagged file header.
-pub(crate) fn is_header_shaped(line: &str) -> bool {
+fn is_header_shaped(line: &str) -> bool {
 	let line = line.trim_start();
 	if let Some(body) = line.strip_prefix('[') {
 		return body
@@ -200,6 +200,16 @@ impl Executor {
 		}
 	}
 
+	/// End the open hunk where an authored section ended: at a file header, or
+	/// where a merged same-path section began.
+	fn close_section(&mut self) -> Result<(), ParseFailure> {
+		if self.terminated {
+			return Ok(());
+		}
+		self.consume_comments()?;
+		self.flush_pending()
+	}
+
 	fn consume_comments(&mut self) -> Result<(), ParseFailure> {
 		let comments = std::mem::take(&mut self.skippable_comments);
 		for (line_num, text) in comments {
@@ -223,10 +233,7 @@ impl Executor {
 				self.terminated = true;
 				Ok(())
 			},
-			Token::Header { .. } => {
-				self.consume_comments()?;
-				self.flush_pending()
-			},
+			Token::Header { .. } => self.close_section(),
 			Token::Blank { line_num } => {
 				self.consume_comments()?;
 				self.handle_blank("", line_num);
@@ -892,22 +899,44 @@ fn literal_value(text: &str) -> bool {
 
 /// Parse a complete hashline section body.
 pub fn parse_patch(diff: &str) -> Result<Parsed, ParseFailure> {
-	parse_impl(diff, false)
+	parse_section_body(diff, &[], false)
 }
 /// Parse a partial body while dropping the trailing incomplete operation.
 pub fn parse_patch_streaming(diff: &str) -> Result<Parsed, ParseFailure> {
-	parse_impl(diff, true)
+	parse_section_body(diff, &[], true)
 }
-fn parse_impl(diff: &str, streaming: bool) -> Result<Parsed, ParseFailure> {
+/// Parse a section body; each ascending 1-indexed row in `boundaries` began
+/// its own authored section, so no hunk continues across it.
+pub fn parse_section_body(
+	diff: &str,
+	boundaries: &[u32],
+	streaming: bool,
+) -> Result<Parsed, ParseFailure> {
 	let mut tokenizer = Tokenizer::new();
 	let mut executor = Executor::new();
-	for token in tokenizer
+	let mut tokens = tokenizer
 		.feed(diff)
-		.map_err(|error| ParseFailure::Other(error.to_string()))?
-	{
-		executor.feed(token)?;
+		.map_err(|error| ParseFailure::Other(error.to_string()))?;
+	tokens.extend(tokenizer.end());
+	// While streaming, a merged section with no op header yet is still
+	// arriving: drop it as `preview_patch` drops a trailing incomplete section.
+	if streaming && let Some(&last) = boundaries.last() {
+		let start = tokens.partition_point(|token| token.line_num() < last);
+		if !tokens[start..]
+			.iter()
+			.any(|token| matches!(token, Token::OpBlock { .. }))
+		{
+			tokens.truncate(start);
+		}
 	}
-	for token in tokenizer.end() {
+	let mut boundaries = boundaries.iter().peekable();
+	for token in tokens {
+		if boundaries
+			.next_if(|&&line| line <= token.line_num())
+			.is_some()
+		{
+			executor.close_section()?;
+		}
 		executor.feed(token)?;
 	}
 	executor.finish(streaming)

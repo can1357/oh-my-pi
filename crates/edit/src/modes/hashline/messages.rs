@@ -229,15 +229,14 @@ pub const BARE_BODY_AUTO_PIPED_WARNING: &str =
 /// the row sits in a hunk's body, where it could be meant as file content.
 pub fn malformed_header_row_message(text: &str, in_hunk: bool) -> String {
 	let literal = if in_hunk {
-		" If the row is literal file content, prefix it with `+`."
+		" If it is file content, prefix the row with `+`."
 	} else {
 		""
 	};
 	format!(
-		"{} looks like a hunk or file header but does not parse as one, so it was neither run nor \
-		 written. Ops: `PUT N.=M:`, `PUT N*:`, `PUT <N:`, `PUT >N:`, `CUT N.=M`, `CUT N*`, `REM`, \
-		 `MV DEST`; a file header is `{HL_FILE_PREFIX}PATH{HL_FILE_HASH_SEP}TAG{HL_FILE_SUFFIX}` \
-		 alone at the start of a line.{literal}",
+		"{} is not a valid op or file header; nothing was applied. Ops: `PUT N.=M:`, `PUT N*:`, \
+		 `PUT <N:`, `PUT >N:`, `CUT N.=M`, `CUT N*`, `REM`, `MV DEST`. File header: \
+		 `{HL_FILE_PREFIX}PATH{HL_FILE_HASH_SEP}TAG{HL_FILE_SUFFIX}` on its own line.{literal}",
 		json_quote(text)
 	)
 }
@@ -990,15 +989,18 @@ pub struct UnseenLinesReveal {
 /// file content at those lines and merged them into the snapshot's seen-line
 /// set, so the message points the model at a straight retry with the same
 /// `[path#tag]` header; when the reveal is empty or truncated, the message
-/// falls back to instructing a range re-read.
+/// falls back to instructing a range re-read, `:raw` when `raw` says a display
+/// cap cut one of the lines.
 pub fn unseen_lines_message(
 	section_path: &str,
 	unseen_lines: &[u32],
 	tag: &str,
 	reveal: &UnseenLinesReveal,
+	raw: bool,
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
 	let selector = ranges.replace(", ", ",");
+	let raw = if raw { ":raw" } else { "" };
 	let header = format!(
 		"This edit anchors to lines {ranges} of {section_path} that \
 		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed (it \
@@ -1006,9 +1008,8 @@ pub fn unseen_lines_message(
 	);
 	if reveal.lines.is_empty() {
 		return format!(
-			"{header} Read the exact range you will anchor with a ranged read, at least \
-			 `{section_path}:{selector}` (`:raw` if truncation cut a line), then re-issue the edit; \
-			 a plain re-read re-folds them."
+			"{header} Read `{section_path}:{selector}{raw}` first, then re-issue the edit. A plain \
+			 re-read folds them again."
 		);
 	}
 	let preview = reveal
@@ -1020,9 +1021,8 @@ pub fn unseen_lines_message(
 	if reveal.truncated {
 		return format!(
 			"{header} Preview of the actual file content at the first {} unseen \
-			 line(s):\n{preview}\nThe range exceeds the inline preview cap: read the exact range you \
-			 will anchor with a ranged read, at least `{section_path}:{selector}` (`:raw` if \
-			 truncation cut a line), then re-issue the edit.",
+			 line(s):\n{preview}\nThe preview is capped: read `{section_path}:{selector}{raw}` \
+			 first, then re-issue the edit.",
 			reveal.lines.len()
 		);
 	}
@@ -1059,8 +1059,8 @@ pub fn stale_unseen_lines_message(
 		"This edit anchors to lines {ranges} of {section_path} that \
 		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed in \
 		 full. The file has changed since that tag: those lines are now lines {live_ranges}, under \
-		 {live_header}. Read the exact range you will anchor at its current line numbers, at least \
-		 `{section_path}:{selector}{raw}`, then re-issue the edit under {live_header}."
+		 {live_header}. Read `{section_path}:{selector}{raw}` first, then re-issue the edit under \
+		 {live_header} with current line numbers."
 	)
 }
 
@@ -1199,14 +1199,18 @@ mod tests {
 	#[test]
 	fn test_unseen_lines_message() {
 		// Empty reveal
-		let msg_empty =
-			unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &UnseenLinesReveal::default());
+		let msg_empty = unseen_lines_message(
+			"src/foo.ts",
+			&[5, 6, 7, 10],
+			"AB12",
+			&UnseenLinesReveal::default(),
+			false,
+		);
 		assert_eq!(
 			msg_empty,
 			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). Read the exact range \
-			 you will anchor with a ranged read, at least `src/foo.ts:5-7,10` (`:raw` if truncation \
-			 cut a line), then re-issue the edit; a plain re-read re-folds them."
+			 (it showed a partial range, a search hit, or a folded summary). Read \
+			 `src/foo.ts:5-7,10` first, then re-issue the edit. A plain re-read folds them again."
 		);
 
 		// Non-empty reveal, not truncated
@@ -1214,7 +1218,7 @@ mod tests {
 			lines:     vec![RevealedLine { line: 5, text: "let x = 1;".to_string() }],
 			truncated: false,
 		};
-		let msg_reveal = unseen_lines_message("src/foo.ts", &[5], "AB12", &reveal);
+		let msg_reveal = unseen_lines_message("src/foo.ts", &[5], "AB12", &reveal, false);
 		assert_eq!(
 			msg_reveal,
 			"This edit anchors to lines 5 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
@@ -1229,14 +1233,13 @@ mod tests {
 			lines:     vec![RevealedLine { line: 5, text: "let x = 1;".to_string() }],
 			truncated: true,
 		};
-		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal_trunc);
+		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal_trunc, false);
 		assert_eq!(
 			msg_trunc,
 			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
 			 showed a partial range, a search hit, or a folded summary). Preview of the actual file \
-			 content at the first 1 unseen line(s):\n  5:let x = 1;\nThe range exceeds the inline \
-			 preview cap: read the exact range you will anchor with a ranged read, at least \
-			 `src/foo.ts:5-6` (`:raw` if truncation cut a line), then re-issue the edit."
+			 content at the first 1 unseen line(s):\n  5:let x = 1;\nThe preview is capped: read \
+			 `src/foo.ts:5-6` first, then re-issue the edit."
 		);
 	}
 
