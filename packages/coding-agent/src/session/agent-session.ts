@@ -7393,6 +7393,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#reconnectToAgent(): void {
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
+		// The disconnected window dropped the aborted loop's `turn_end`/`agent_end`: per-loop
+		// `/ttsr once` claim state from it must not claim for the next, unrelated loop.
+		this.#turnOpen = false;
+		this.#ttsrClaimOnTurnStart = false;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
 		this.#scheduleRunCheck();

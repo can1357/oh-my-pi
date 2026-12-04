@@ -177,4 +177,53 @@ describe("AgentSession.resume", () => {
 		await session.waitForIdle();
 		expect(probeState()).toBeUndefined();
 	});
+
+	it("keeps /ttsr once armed when a gate refuses the first prompt after a new session replaced an open turn", async () => {
+		const { session, mock } = createTtsrSession();
+		const started = Promise.withResolvers<void>();
+		mock.push(() => {
+			started.resolve();
+			return { content: ["too late"], delayMs: 60_000 };
+		});
+		const pending = session.prompt("do the thing");
+		await started.promise;
+		expect(await session.newSession()).toBe(true);
+		await pending;
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.agent.setBeforeModelCall(() => ({ stop: true, reason: "test refusal" }));
+		session.ttsr.suspendNextRun(["probe-check"]);
+
+		await session.prompt("next thing");
+		await session.waitForIdle();
+
+		expect(probeState()).toBe("next-run");
+	});
+
+	it("keeps /ttsr once armed for an agent-started turn after a new session cut off a bare resume", async () => {
+		const { session, mock } = createTtsrSession();
+		await interrupt(session, mock, () => session.prompt("do the thing"));
+		const parked = Promise.withResolvers<void>();
+		session.agent.setBeforeModelCall(async (_context, signal) => {
+			parked.resolve();
+			const released = Promise.withResolvers<void>();
+			signal?.addEventListener("abort", () => released.resolve(), { once: true });
+			await released.promise;
+		});
+		await session.resume();
+		await parked.promise;
+		expect(await session.newSession()).toBe(true);
+		const probeState = () => session.ttsr.ruleStates()?.find(state => state.rule.name === "probe-check")?.suspended;
+		session.agent.setBeforeModelCall(undefined);
+		session.ttsr.suspendNextRun(["probe-check"]);
+
+		mock.push({ content: ["noted"] });
+		await session.sendCustomMessage(
+			{ customType: "wake", content: "job done", display: true },
+			{ triggerTurn: true },
+		);
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(probeState()).toBe("next-run");
+	});
 });
