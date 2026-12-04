@@ -3206,6 +3206,9 @@ pub struct BashResult {
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
+	/// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
+	#[serde(rename = "outputIncomplete", default, skip_serializing_if = "Option::is_none")]
+	pub output_incomplete: Option<bool>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
 	pub artifact_id: Option<String>,
 	#[serde(rename = "artifactElidedBytes", default, skip_serializing_if = "Option::is_none")]
@@ -3386,6 +3389,8 @@ pub struct PromoteQueuedMessageResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestoredQueuedMessage {
 	pub text: String,
+	#[serde(rename = "richText", default, skip_serializing_if = "Option::is_none")]
+	pub rich_text: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }
@@ -4558,6 +4563,9 @@ pub struct BtwDeltaEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BtwRecordEvent {
 	pub record: BtwHistoryRecord,
+	/// Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<String>,
 }
 
 /// Output of a builtin slash command.
@@ -5931,6 +5939,9 @@ pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -7695,6 +7706,9 @@ pub struct BtwCommand {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<bool>,
 }
 
 impl Command for BtwCommand {
