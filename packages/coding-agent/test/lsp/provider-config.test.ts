@@ -822,6 +822,21 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(config.servers["typescript-language-server"]).toBeUndefined();
 	});
 
+	test("keeps the legacy wrapper for extensions a narrowed provider-native server drops", async () => {
+		await localBin(cwd, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await provide({
+			servers: { "typescript-native": { fingerprint: "provider-native", fileTypes: [".ts"] } },
+		});
+
+		const config = await loadConfigAsync(cwd);
+		expect(getServersForFile(config, path.join(cwd, "main.ts")).map(([name]) => name)).toEqual(["typescript-native"]);
+		const js = new Map(getServersForFile(config, path.join(cwd, "index.js")));
+		expect(js.get("typescript-language-server")?.resolvedCommand).toBe(
+			path.join(cwd, "node_modules", ".bin", "typescript-language-server"),
+		);
+	});
+
 	test("a nested-only provider-native TypeScript server stays out of the root scope", async () => {
 		await localBin(cwd, ["typescript-language-server"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
@@ -873,6 +888,29 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		const rootAgain = new Map(getServersForFile(config, rootFile));
 		expect(rootAgain.get("typescript-native")?.resolvedCommand).toBe(path.join(cwd, "node_modules", ".bin", "tsc"));
 		expect(rootAgain.has("typescript-language-server")).toBe(false);
+	});
+
+	test("does not serve external files from a provider wrapper activated in a nested project", async () => {
+		const app = path.join(cwd, "app");
+		const external = dir.join("external");
+		const command = "omp-test-custom-ts";
+		await localBin(cwd, ["tsc"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await localBin(app, [command]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await Bun.write(path.join(external, "main.ts"), "");
+		await provide({ servers: { "typescript-language-server": { command, rootMarkers: ["custom-ts.json"] } } });
+
+		const config = await loadConfigAsync(cwd);
+		expect(getServersForFile(config, path.join(app, "main.ts")).map(([name]) => name)).toEqual([
+			"typescript-language-server",
+		]);
+
+		const externalServers = new Map(getServersForFile(config, path.join(external, "main.ts")));
+		expect(externalServers.get("typescript-native")?.resolvedCommand).toBe(
+			path.join(cwd, "node_modules", ".bin", "tsc"),
+		);
+		expect(externalServers.has("typescript-language-server")).toBe(false);
 	});
 
 	test("keeps the default legacy server pending outside a provider-native scope", async () => {

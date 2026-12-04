@@ -549,8 +549,9 @@ function selectTypescriptServer(
 		// No provider server in this project scope: fall back to the built-in choice below.
 	}
 	if (providerNative) {
-		// Keep the provider-owned native server and drop only the built-in legacy wrapper.
-		if (isDefaultLegacyTypescriptServer(servers["typescript-language-server"])) {
+		// Keep the built-in legacy wrapper for extensions the provider-native server does not claim.
+		const legacy = servers["typescript-language-server"];
+		if (legacy && isDefaultLegacyTypescriptServer(legacy) && serverCoversServer(native, legacy)) {
 			delete servers["typescript-language-server"];
 		}
 		return;
@@ -980,7 +981,15 @@ export function getReloadNestedServers(config: LspConfig): Array<[string, Server
 function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet<string> {
 	const nested = config.nested;
 	const outOfScope = new Set<string>();
-	if (!nested || !isInside(filePath, nested.cwd)) return outOfScope;
+	if (!nested) return outOfScope;
+	if (!isInside(filePath, nested.cwd)) {
+		// External files resolve provider servers from their own project, never from the
+		// cached copy a workspace subproject activated.
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (nested.providerOwned?.has(name) && nested.servers[name]) outOfScope.add(name);
+		}
+		return outOfScope;
+	}
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
 	// Each provider TypeScript definition keeps its own marker scope; the other one must
