@@ -4,6 +4,7 @@ import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { AgentRegistry } from "../../registry/agent-registry";
+import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
@@ -626,9 +627,11 @@ function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSes
 }
 
 /**
- * The calling agent as `acquireTab` records and checks it: its owner ids and the live agents it descends from. Each
- * link is the spawner's session key recorded at spawn (`parentSessionKey`), followed only while the agent holding the
- * parent's registry id is that session: ids are reused after an agent ends, and separate registries each hold a `Main`.
+ * The calling agent as `acquireTab` records and checks it: its owner ids and the live agents it descends from, by
+ * their current session keys. A registry id alone proves nothing (ids are reused after an agent ends, and separate
+ * registries each hold a `Main`), so the agent under the parent's id counts only when it is the session that spawned
+ * the child (`parentSessionKey`) or, for a revived or restored pair whose keys no longer match, when the child's
+ * transcript sits in that agent's session tree.
  */
 function tabOpener(session: ToolSession): TabOpener {
 	const ownerAgentId = session.getAgentId?.() ?? undefined;
@@ -636,11 +639,19 @@ function tabOpener(session: ToolSession): TabOpener {
 	const registry = session.agentRegistry ?? AgentRegistry.global();
 	const ancestorAgentKeys: string[] = [];
 	let ref = ownerAgentId === undefined ? undefined : registry.get(ownerAgentId);
-	let key = ownerAgentKey;
-	while (ref?.session?.instanceKey === key && ref?.parentSessionKey !== undefined && ref.parentId !== undefined) {
-		key = ref.parentSessionKey;
+	if (ref?.session?.instanceKey !== ownerAgentKey) ref = undefined;
+	while (ref?.parentId !== undefined) {
+		const parent = registry.get(ref.parentId);
+		const key = parent?.session?.instanceKey;
+		const spawned =
+			key !== undefined &&
+			(ref.parentSessionKey === key ||
+				(!!ref.sessionFile &&
+					!!parent?.sessionFile &&
+					sessionFileBelongsToRoot(ref.sessionFile, parent.sessionFile)));
+		if (!spawned || ancestorAgentKeys.includes(key)) break;
 		ancestorAgentKeys.push(key);
-		ref = registry.get(ref.parentId);
+		ref = parent;
 	}
 	return { ownerSessionId: tabOwnerId(session), ownerAgentId, ownerAgentKey, ancestorAgentKeys };
 }
