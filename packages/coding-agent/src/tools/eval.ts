@@ -724,22 +724,24 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
-			// The log block shares the printed text's inline budget, so the composed result stays within one.
+			const aborted = failed && (result.cancelled || exitCode === undefined);
+			// The text the result opens with: a cancelled cell falls back to the raw output, then to "[aborted]".
+			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
+			// The log block shares that text's inline budget, so the composed result stays within one.
 			const logText =
 				loggedLines > 0
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES - Buffer.byteLength(cellOutput || result.output, "utf-8"),
+							DEFAULT_MAX_BYTES - Buffer.byteLength(leading, "utf-8"),
 						)
 					: "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
-				outputText =
-					result.cancelled || exitCode === undefined
-						? [cellOutput || result.output || "[aborted]", logText].filter(Boolean).join("\n\n")
-						: [cellOutput, logText, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
+				outputText = [leading, logText, aborted || exitCode === undefined ? "" : formatExitCodeNotice(exitCode)]
+					.filter(Boolean)
+					.join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";

@@ -153,6 +153,12 @@ describe("EvalTool printed views", () => {
 		const text = resultText(await execute(printed, logged));
 		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
 		expect(text).toMatch(/log\(\):\n… 1 log\(\) line not shown; print\(\) to read them\nnewest$/);
+
+		// Printed whitespace the result trims away leaves the whole budget to the log lines.
+		const blank = `${" ".repeat(DEFAULT_MAX_BYTES - 16)}\n`;
+		expect(resultText(await execute(blank, [{ type: "status", event: { op: "log", message: "done" } }]))).toBe(
+			"log():\ndone",
+		);
 	});
 
 	it("still answers (no output) for a cell whose only events are not log() lines", async () => {
