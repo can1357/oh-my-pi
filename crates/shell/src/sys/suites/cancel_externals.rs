@@ -24,9 +24,13 @@
 //! ([`NativeSpawner::escalations`]): when its KILL step was due and when it
 //! ran, against the drop, by the spawner's own clock; which processes (pid
 //! and start) were still alive then; whether KILL went to the scope; how
-//! many processes the sweep after it killed. Not on how long a process took
-//! to go, which a loaded host stretches past any fixed bound. Each wait
-//! still has a deadline ([`LONG`]), one that only catches a hang.
+//! many processes the sweep after it killed. A group that honours TERM is
+//! also seen gone, by the test, before its KILL step was due: the
+//! escalation reads the scope only when it wakes, which a loaded host can
+//! delay past the deadline. Apart from that deadline, which is the contract
+//! the case is named for, no case asserts how long a process took to go,
+//! which a loaded host stretches past any fixed bound. Each wait still has
+//! a deadline ([`LONG`]), one that only catches a hang.
 //!
 //! Run: `cango test -p omp-shell --lib sys::suites::cancel_externals --
 //! --nocapture --test-threads 1`. Each test prints what the escalation took.
@@ -193,12 +197,22 @@ fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	let sid = case.leader();
 	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
+	// Seen gone by this thread, not by the escalation, whose late wake-up
+	// on a loaded host would read the session only after a slow exit.
+	until("the group terminated", || live_session(sid).is_empty());
+	let gone = Instant::now();
 	// TERM left nothing for KILL: no live process of the session remained
 	// when KILL was due and the sweep found nothing. Whether `killed` fired
 	// is not asserted: on a loaded host the waiter may record the leader's
 	// exit after the grace deadline.
 	let e = case.cleanup.spawner.settled_escalation(LONG);
 	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(&[]), None, Some(0));
+	let due = e.fired.as_ref().expect("the KILL step ran").due;
+	assert!(
+		gone < due,
+		"the group outlived the grace: gone {:?} after the drop",
+		gone - e.abandoned
+	);
 	eprintln!("detach, TERM honoured: cancel→Done {done:?}, KILL step {after:?} after the drop");
 	case.assert_clean(sid);
 }

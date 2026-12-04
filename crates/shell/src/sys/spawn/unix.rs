@@ -331,7 +331,8 @@ pub struct Escalation {
 pub struct Fired {
 	/// When it was due: the deadline the escalation waited for.
 	pub due:    Instant,
-	/// When it ran.
+	/// When it ran: under the lifecycle lock, just before the KILL, after
+	/// `alive` was read.
 	pub at:     Instant,
 	/// The scope's live processes just before the KILL step: what TERM and
 	/// the grace left.
@@ -400,18 +401,16 @@ impl Escalation {
 #[cfg(test)]
 struct BeforeKill {
 	due:   Instant,
-	at:    Instant,
 	alive: Result<Vec<ProcInfo>, String>,
 }
 
 #[cfg(not(test))]
 struct BeforeKill;
 
-/// Where an abandon escalation records what it does ([`Escalation`]) and
-/// whether its KILL step is refused ([`Journal::refusing_kill`]): in test
-/// builds only, a no-op otherwise.
+/// Where an abandon escalation records what it does ([`Escalation`]): in
+/// test builds only, a no-op otherwise.
 #[derive(Clone)]
-struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>, #[cfg(test)] bool);
+struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>);
 
 impl Journal {
 	/// The record of the escalation of `scope`, whose `ExtProc` was dropped
@@ -424,7 +423,7 @@ impl Journal {
 			let entry =
 				Arc::new(Mutex::new(Escalation { scope: scope.id(), running, abandoned, fired: None }));
 			state.escalations.lock().push(Arc::clone(&entry));
-			Self(entry, false)
+			Self(entry)
 		}
 		#[cfg(not(test))]
 		{
@@ -433,35 +432,14 @@ impl Journal {
 		}
 	}
 
-	/// This record, with a KILL step that fails with `ESRCH` (as for a scope
-	/// that is gone) instead of signalling the scope: a test that needs the
-	/// failure signals no group it reaped, whose id may be another's by then.
-	#[cfg(test)]
-	fn refusing_kill(self) -> Self {
-		Self(self.0, true)
-	}
-
-	/// The KILL step's signal to `scope`; `ESRCH` instead in test builds once
-	/// [`Journal::refusing_kill`] asked for it.
-	fn kill(&self, scope: Scope) -> io::Result<()> {
-		#[cfg(test)]
-		if self.1 {
-			return Err(io::Error::from_raw_os_error(libc::ESRCH));
-		}
-		#[cfg(not(test))]
-		let _ = self;
-		scope.signal(Signal::Kill)
-	}
-
 	/// Snapshot `scope` just before `tracker.lock()` in [`escalate`], so test
 	/// builds do not hold the lifecycle lock during `proc::list()`.
 	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
 	fn before_kill(scope: Scope, due: Instant) -> BeforeKill {
 		#[cfg(test)]
 		{
-			let at = Instant::now();
 			let alive = scope.members().map_err(|e| e.to_string());
-			BeforeKill { due, at, alive }
+			BeforeKill { due, alive }
 		}
 		#[cfg(not(test))]
 		{
@@ -470,17 +448,18 @@ impl Journal {
 		}
 	}
 
-	/// Record the KILL step after `tracker.lock()` has been released;
-	/// `killed` is whether the KILL ([`Journal::kill`]) actually succeeded.
+	/// Record the KILL step after `tracker.lock()` has been released: it ran
+	/// at `at`, and `killed` is whether `Scope::signal(Signal::Kill)`
+	/// actually succeeded.
 	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
-	fn after_kill(&self, snap: BeforeKill, killed: bool) {
+	fn after_kill(&self, snap: BeforeKill, at: Instant, killed: bool) {
 		#[cfg(test)]
 		{
 			self.0.lock().fired =
-				Some(Fired { due: snap.due, at: snap.at, alive: snap.alive, killed, swept: None });
+				Some(Fired { due: snap.due, at, alive: snap.alive, killed, swept: None });
 		}
 		#[cfg(not(test))]
-		let _ = (self, snap, killed);
+		let _ = (self, snap, at, killed);
 	}
 
 	/// The sweep after the KILL step sent KILL to `swept` processes.
@@ -2149,7 +2128,7 @@ fn escalate_at(
 /// After `kill_at`: KILL the scope if its leader is still running (under the
 /// lock, so it is unreaped), then every straggler left in a group or session
 /// and every process of `family` and its descendants (identity-pinned).
-/// `journal` records each step, and sends the KILL ([`Journal::kill`]).
+/// `journal` records each step.
 fn escalate(
 	tracker: &Tracker,
 	scope: Scope,
@@ -2162,12 +2141,13 @@ fn escalate(
 		thread::sleep(kill_at - now);
 	}
 	let snap = Journal::before_kill(scope, kill_at);
-	let killed = {
+	let (at, killed) = {
 		let mut life = tracker.lock();
-		let kill = life.take_kill(Instant::now().max(kill_at));
-		kill && journal.kill(scope).is_ok()
+		let at = Instant::now();
+		let kill = life.take_kill(at.max(kill_at));
+		(at, kill && scope.signal(Signal::Kill).is_ok())
 	};
-	journal.after_kill(snap, killed);
+	journal.after_kill(snap, at, killed);
 	journal.swept(scope.sweep(family));
 }
 

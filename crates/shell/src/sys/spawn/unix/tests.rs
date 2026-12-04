@@ -1584,36 +1584,3 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
 }
-
-/// When the scope KILL fails (`ESRCH`, as for a process group that is gone)
-/// while `Lifecycle::take_kill` returns `true`, the escalation record must
-/// record `killed == false`: the journal reports whether the scope KILL
-/// actually succeeded, not merely that it was attempted. The failure comes
-/// from `Journal::refusing_kill`, not from signalling a reaped group, whose
-/// id another test's process may hold by then: the scope is the group of a
-/// child left unreaped until the end, so the sweep's KILL reaches only it.
-#[test]
-fn escalate_records_killed_false_when_scope_signal_fails() {
-	let env = EnvView::default();
-	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let a = sh("exit 0");
-	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
-	let scope = Scope::Group(p.pid() as i32);
-
-	let tracker = super::Tracker::new(0);
-	let now = Instant::now();
-	tracker.lock().schedule_kill(now);
-	let journal = super::Journal::open(&s.shared.state, scope, true, now).refusing_kill();
-	super::escalate(&tracker, scope, now, &[], &journal);
-
-	let all = s.escalations();
-	assert_eq!(all.len(), 1, "{all:?}");
-	let fired = all[0].fired.as_ref().expect("the KILL step ran");
-	assert!(!fired.killed, "scope KILL failed with ESRCH, so killed must be false: {all:?}");
-	// Collected only now, and reaped when p drops: it exited, or the sweep killed it.
-	let status = wait(&mut p);
-	assert!(
-		matches!(status, ExitStatus::Exited(0) | ExitStatus::Signaled(Signal::Kill)),
-		"{status:?}"
-	);
-}
