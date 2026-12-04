@@ -2182,6 +2182,13 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test("openai-models-list discovery keeps MiMo's effort remap on a custom gateway", async () => {
+		// The remap is MiMo lineage, not a borrowed host contract: without it a gateway sends `minimal`/`xhigh`,
+		// which MiMo does not serve, whenever probing is off.
+		const [mimo] = await discoverRows([{ id: "XiaomiMiMo/MiMo-V2.5" }]);
+		expect(mimo?.compat).toMatchObject({ reasoningEffortMap: { minimal: "low", xhigh: "high" } });
+	});
+
 	test("openai-models-list discovery marks advertised reasoning ladders reasoning-capable (codex-lb metadata shape)", async () => {
 		// codex-lb nests `supported_reasoning_levels`, `default_reasoning_level`, identity and window under `metadata`;
 		// `acme-think-1` has no bundled reference, so only the advertised levels make it reasoning-capable.
