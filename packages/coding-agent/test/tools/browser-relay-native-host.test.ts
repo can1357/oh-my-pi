@@ -227,6 +227,18 @@ describe("native host", () => {
 		expect(host.received.some(message => message.t === "exit")).toBe(true);
 	}, 20_000);
 
+	it("keeps the child of a worker that never pings", async () => {
+		// Extension workers from before the heartbeat send no pings; the watchdog must not end their sessions.
+		const host = await startHost(0, 200);
+		startChat(host);
+		await host.waitFor("ready");
+		// Real time, like the ping test above: the watchdog races a spawned child's real I/O. Five timeouts' worth.
+		await Bun.sleep(1_000);
+		expect(host.received.some(message => message.t === "exit")).toBe(false);
+		host.disconnect();
+		await host.done;
+	}, 20_000);
+
 	it("refuses a missing directory without spawning", async () => {
 		const host = await startHost();
 		const missing = path.join(os.tmpdir(), `omp-missing-${Date.now()}`);

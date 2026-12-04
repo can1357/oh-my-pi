@@ -327,29 +327,34 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	});
 
 	// Heartbeat watchdog: the extension pings this port; a service worker killed without a clean disconnect leaves the
-	// port (and thus stdin) open, and without this the child would outlive its session forever.
+	// port (and thus stdin) open, and without this the child would outlive its session forever. The first ping arms
+	// it, so a worker from before pings existed keeps its session. Silence counts ticks, not wall time: after a
+	// suspend the tick and the worker's overdue ping fire in either order, and one tick of slack lets the ping win.
 	const heartbeatTimeoutMs = io.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
-	let lastSeen = Date.now();
+	const watchdogTickMs = Math.min(WATCHDOG_TICK_MS, heartbeatTimeoutMs);
+	const silentTickLimit = Math.ceil(heartbeatTimeoutMs / watchdogTickMs);
+	let pinging = false;
+	let silentTicks = 0;
 	const watchdog =
 		heartbeatTimeoutMs > 0
 			? setInterval(
 					() => {
-						if (exited || Date.now() - lastSeen <= heartbeatTimeoutMs) return;
+						if (exited || !pinging || ++silentTicks <= silentTickLimit) return;
 						io.log(`extension silent for ${Math.round(heartbeatTimeoutMs / 1000)}s; stopping the rpc child`);
 						child.kill("SIGTERM");
 						setTimeout(() => {
 							if (!exited) child.kill("SIGKILL");
 						}, KILL_GRACE_MS);
 					},
-					Math.min(WATCHDOG_TICK_MS, heartbeatTimeoutMs),
+					watchdogTickMs,
 				)
 			: undefined;
 
 	const inbound = (async () => {
 		for (let message = await next(); message !== null; message = await next()) {
-			lastSeen = Date.now();
-			if (exited) continue;
-			if (message.t === "ping") continue;
+			silentTicks = 0;
+			if (message.t === "ping") pinging = true;
+			if (exited || message.t === "ping") continue;
 			if (message.t === "relay") relay.bridge.extMessage(socket, message.line);
 			else if (message.t !== "rpc") io.log("ignoring a second open");
 			else {
