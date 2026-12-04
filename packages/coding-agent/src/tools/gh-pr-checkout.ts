@@ -497,9 +497,10 @@ const HOOK_MARKER = "omp-post-checkout-hook";
  */
 const unsettledHooks = new Map<string, PromiseWithResolvers<void>>();
 
-function settleHook(worktreePath: string): void {
-	unsettledHooks.get(worktreePath)?.resolve();
-	unsettledHooks.delete(worktreePath);
+/** Ends `phase` for its waiters, and forgets it unless a newer checkout registered that path since. */
+function settleHook(worktreePath: string, phase: PromiseWithResolvers<void> | undefined): void {
+	phase?.resolve();
+	if (unsettledHooks.get(worktreePath) === phase) unsettledHooks.delete(worktreePath);
 }
 
 /**
@@ -599,6 +600,10 @@ async function runHookWithMarker(
 	isCrossRepository: boolean,
 	signal: AbortSignal | undefined,
 ): Promise<string[]> {
+	// An abort ends the phase at once, even while an await below has not returned.
+	const phase = unsettledHooks.get(worktreePath);
+	const settle = () => settleHook(worktreePath, phase);
+	signal?.addEventListener("abort", settle, { once: true });
 	try {
 		signal?.throwIfAborted();
 		const hooksDir = await vcs.resolveHooksDir(worktreePath);
@@ -631,7 +636,8 @@ async function runHookWithMarker(
 		await setHookMarker(worktreePath, { state: "failed", reason: failure });
 		return [failure];
 	} finally {
-		settleHook(worktreePath);
+		signal?.removeEventListener("abort", settle);
+		settle();
 	}
 }
 

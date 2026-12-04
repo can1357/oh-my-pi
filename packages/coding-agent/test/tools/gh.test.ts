@@ -1280,6 +1280,30 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(again)).not.toContain("Warning:");
 		}, 30_000);
 
+		it("warns a retry at once when the call that added the worktree is aborted while finding the hooks directory", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const stuck = Promise.withResolvers<string | null>();
+			const entered = Promise.withResolvers<void>();
+			vi.spyOn(vcs, "resolveHooksDir").mockImplementation(() => {
+				entered.resolve();
+				return stuck.promise;
+			});
+			const abort = new AbortController();
+			const first = checkout(320, undefined, abort.signal).catch((error: unknown) => error);
+			try {
+				await entered.promise;
+				abort.abort();
+				expect(await first).toMatchObject({ name: "AbortError" });
+				const retry = await checkout(320);
+				expect(reusedOf(retry)).toBe(true);
+				expect(textOf(retry)).toContain("Warning: post-checkout hook did not finish");
+			} finally {
+				vi.restoreAllMocks();
+				stuck.resolve(null);
+			}
+			expect(await readHookLines()).toEqual([]);
+		}, 30_000);
+
 		it("leaves the unfinished marker when the call is aborted after git registered the worktree", async () => {
 			await installGitDirHook(`echo ran >> "${hookLog}"`);
 			const abort = new AbortController();
