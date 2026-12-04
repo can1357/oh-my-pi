@@ -4,7 +4,7 @@
  * an in-place `execReplace` of the daemon.
  */
 import { FdStream, Process, reapChild, spawnRaw } from "@oh-my-pi/pi-natives";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isPidAlive, logger } from "@oh-my-pi/pi-utils";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "./module";
 
 /** How long a reaped child's pipes get to deliver output written right before its exit. */
@@ -57,7 +57,7 @@ export type PinnedProcess =
 export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedProcess {
 	if (pid === undefined) return { state: "gone" };
 	const target = Process.fromPid(pid);
-	if (!target) return pidInUse(pid) ? { state: "unverified", reason: "it cannot be pinned" } : { state: "gone" };
+	if (!target) return isPidAlive(pid) ? { state: "unverified", reason: "it cannot be pinned" } : { state: "gone" };
 	if (target.status() !== "running") return { state: "gone" };
 	if (pin.startMark === null) {
 		// Its start time would match whatever took the pid within the tolerance, so only a mark pins it.
@@ -77,16 +77,6 @@ export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedP
 			: { state: "gone" };
 	}
 	return mark === pin.startMark ? { state: "same", process: target } : { state: "gone" };
-}
-
-/** Whether some process holds `pid`: signal 0 reaches it, or only a permission keeps it out. */
-function pidInUse(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ESRCH";
-	}
 }
 
 /** Output delivered to a sink, buffered until the sink is attached. */
