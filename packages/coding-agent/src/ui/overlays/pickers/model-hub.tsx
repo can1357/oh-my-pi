@@ -639,14 +639,16 @@ function hubProps(hub: ModelHubState): TspPickerProps {
  */
 const CHART_MIN_COLUMNS = 120;
 
-/** The side preview for the current view; a wide pane leads a model list's with the frontier chart. */
+/** The side preview for the current view; on All models a wide pane leads it with the frontier chart. */
 function hubPreview(hub: ModelHubState, columns: number): JSXNode[] {
 	hub.version();
 	if (hub.rolesView()) return rolePreview(hub, hub.rolesRows[hub.roleIndex]);
 	if (hub.lockedView()) return lockedPreview(hub);
 	const selected = hub.browser.selected();
 	const facts = selected ? modelPreview(hub.browser, selected, "full", hub.currentSelector) : [];
-	return columns >= CHART_MIN_COLUMNS ? [...frontierPreview(hub, selected), ...facts] : facts;
+	return hub.activeEntry().kind === "all" && columns >= CHART_MIN_COLUMNS
+		? [...frontierPreview(hub, selected), ...facts]
+		: facts;
 }
 
 /** The scope's models' price vs Int, role holders tagged with their roles, the selected model ringed. */

@@ -304,10 +304,16 @@ describe("ModelHub", () => {
 		};
 		const pair = (provider: string) => [scored(provider, "smart-one", 60, 3), scored(provider, "cheap-one", 30, 0.2)];
 
-		test("a wide terminal leads the preview with the chart, the role holder in the Assigned group", async () => {
+		test("a wide terminal leads All models' preview with the chart, the role holder in the Assigned group", async () => {
 			await using ui = await open(pair("prov"), 160);
 			const points = ui.node("chart").p.points as { id: string; group?: string }[];
 			expect(points.find(point => point.id === "prov/smart-one")?.group).toBe("Assigned");
+			// Another scope (a provider) shows the model facts alone.
+			const picker = ui.node("picker");
+			const provider = (picker.p as TspPickerProps).scopes!.find(scope => scope.id === "provider:prov")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: provider.id });
+			expect((ui.node("picker").p as TspPickerProps).scope).toBe("provider:prov");
+			expect(() => ui.node("chart")).toThrow("No chart");
 		});
 
 		test("a narrow terminal leaves the chart out", async () => {

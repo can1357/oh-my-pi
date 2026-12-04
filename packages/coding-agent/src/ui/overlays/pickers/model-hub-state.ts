@@ -475,11 +475,8 @@ export class ModelHubState {
 	selectFrontierPoint(pointId: string): void {
 		batch(() => {
 			if (this.#assignmentPending || this.#strip || !this.isBrowserView(this.activeEntry())) return;
-			for (const [route, id] of this.frontierChart().pointIds) {
-				if (id !== pointId || !this.browser.routePickerItem(route, false)) continue;
-				this.#focus = "list";
-				break;
-			}
+			const routes = this.frontierChart().routes.get(pointId) ?? [];
+			if (routes.some(route => this.browser.routePickerItem(route, false))) this.#focus = "list";
 			this.#bump();
 		});
 	}

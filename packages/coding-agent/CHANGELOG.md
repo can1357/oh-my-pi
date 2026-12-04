@@ -4,7 +4,7 @@
 
 ### Added
 
-- The model hub (Alt+M) shows the price vs intelligence chart of the listed models atop its side column when the terminal is wide enough
+- The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
 
 ### Changed
 
