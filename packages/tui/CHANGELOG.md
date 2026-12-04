@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Copying selected Markdown from the fullscreen transcript no longer inserts visual line breaks or decorative indentation ([#7879](https://github.com/can1357/oh-my-pi/issues/7879)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Fixed

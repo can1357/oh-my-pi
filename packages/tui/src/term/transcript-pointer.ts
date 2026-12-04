@@ -213,20 +213,24 @@ export class TranscriptPointer {
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
-		const lines: string[] = [];
+		const parts: string[] = [];
 		for (let row = bounds.first; row <= bounds.last; row++) {
 			const raw = doc.line(row);
-			if (row !== bounds.first && row !== bounds.last) {
-				lines.push(plainTranscriptText(raw).trimEnd());
-				continue;
+			const info = doc.copyRow(row);
+			const start = Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0);
+			const end = row === bounds.last ? bounds.end : Number.POSITIVE_INFINITY;
+			if (row !== bounds.first) parts.push(info?.join ?? "\n");
+			if (start >= end) continue;
+			if (start === 0 && end === Number.POSITIVE_INFINITY) {
+				parts.push(plainTranscriptText(raw).trimEnd());
+			} else {
+				const { text, cells } = transcriptLine(raw);
+				const left = cells.find(cell => cell.col + cell.width > start)?.start ?? text.length;
+				const right = cells.findLast(cell => cell.col < end)?.end ?? 0;
+				parts.push(text.slice(left, right).trimEnd());
 			}
-			const { text, cells } = transcriptLine(raw);
-			const left =
-				row === bounds.first ? (cells.find(cell => cell.col + cell.width > bounds.start)?.start ?? text.length) : 0;
-			const right = row === bounds.last ? (cells.findLast(cell => cell.col < bounds.end)?.end ?? 0) : text.length;
-			lines.push(text.slice(left, right).trimEnd());
 		}
-		const text = lines.join("\n");
+		const text = parts.join("");
 		if (!text) return false;
 		this.host.copy(text);
 		return true;

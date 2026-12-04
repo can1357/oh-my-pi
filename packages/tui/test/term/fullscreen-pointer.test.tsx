@@ -63,6 +63,27 @@ describe("fullscreen transcript pointer", () => {
 		expect(copied.at(-1)).toBe("👩‍💻Z\n中é");
 	});
 
+	it("copies a Markdown selection across word wraps and split tokens without copying quote gutters", () => {
+		copied = [];
+		term = createTestTerminal(
+			() => ({
+				main: (
+					<col>
+						<md text={"> Alpha bravo charlie delta\n>\n> `abcdefghijklmnopqrstuvwxyz0123456789`"} />
+					</col>
+				),
+				dock: <rows lines={["draft"]} />,
+			}),
+			{ columns: 20, rows: 8, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+		);
+		mouse("press", 0, 8);
+		mouse("drag", 5, 19);
+		mouse("release", 5, 19, "none");
+		expect(copied).toEqual(["bravo charlie delta\n\nabcdefghijklmnopqrstuvwxyz0123456789"]);
+		expect(term.backend.copySelection()).toBe(true);
+		expect(copied.at(-1)).toBe(copied[0]);
+	});
+
 	it("treats repeated clicks on a path as word then row, and a timed-out single click as no selection", () => {
 		mount(["see src/a-b.ts now"]);
 		click(0, 6);
