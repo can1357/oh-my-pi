@@ -32,7 +32,7 @@ export async function requestPermissionWithSteering(
 	// signal keeps the primary gate on the loop's own policy. Advisor,
 	// detached and direct calls use the owning session's arrival signal:
 	// their own loop signals do not observe the primary steering queue.
-	const primarySteeringSignal = context?.toolCall?.steeringSignal ?? context?.permissionSteeringSignal;
+	const primarySteeringSignal = context?.toolCall?.steeringSignal;
 	const steeringSignal = context?.primarySessionToolCall
 		? (primarySteeringSignal ?? host.steeringArrivalSignal())
 		: host.steeringArrivalSignal();

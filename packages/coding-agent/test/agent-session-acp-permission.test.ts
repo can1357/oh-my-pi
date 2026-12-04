@@ -1116,7 +1116,7 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 	}
 });
 
-it("gives an unpublished mounted write permission the mapper title and kind", async () => {
+it("gives an unpublished mounted write permission fallback metadata", async () => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
