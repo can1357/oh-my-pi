@@ -12,6 +12,7 @@ import * as tty from "node:tty";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
+import { TSP_APC_ID } from "@oh-my-pi/pi-wire";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
 import { isWsl } from "./caps/env";
@@ -34,6 +35,7 @@ import { type Signal, signal } from "../reactive";
 
 /** How long a hangup raised on a lost terminal may take to reach its handler before the process quits itself. */
 const HANGUP_GRACE_MS = 1000;
+const TSP_CLOSE_PREFIX = `\x1b_${TSP_APC_ID};x;`;
 
 /** Configuration of {@link createTerminalDriver}. */
 export interface TerminalDriverOptions extends ProcessInputOptions {
@@ -462,6 +464,7 @@ export function createTerminalDriver(
 			running = true;
 			released = false;
 			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
+			dead = false;
 			restoredNow = false;
 			pendingNativeClose = "";
 			sessionEpoch++;
@@ -542,7 +545,13 @@ export function createTerminalDriver(
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
 			if (!running) return;
-			if (data.startsWith("\x1b_tsp;x;")) pendingNativeClose += data;
+			if (stream && data.startsWith(TSP_CLOSE_PREFIX)) {
+				pendingNativeClose += data;
+				const tracked = pendingNativeClose;
+				stream.onDrain(() => {
+					if (pendingNativeClose === tracked) pendingNativeClose = "";
+				});
+			}
 			writer.writeRaw(data);
 			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
 			if (stream) sampleStall(stream.pending());
