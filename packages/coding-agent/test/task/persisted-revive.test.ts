@@ -742,7 +742,7 @@ describe("persisted subagent revival", () => {
 			scopedModels: () => models,
 		});
 		mentions.syncFromBranch();
-		mentions.expandMentions("^mock/mentioned");
+		mentions.register("mock/mentioned");
 		return mentions.sessionAgents();
 	}
 

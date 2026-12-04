@@ -89,8 +89,19 @@ export class LeftoverProcessTracker {
 		if (killed > 0) logger.debug("Leftover processes: reaped at session end", { killed });
 	}
 
-	/** Leftover roots; undefined when the service registry cannot be read (nothing is safe to act on). */
+	/** Leftover roots; undefined when they cannot be listed (nothing is safe to act on). */
 	async #list(): Promise<LeftoverProcess[] | undefined> {
+		try {
+			return await this.#listRoots();
+		} catch (error) {
+			// Both callers run at run or session end: a throw would skip `session_stop` and the passes after it.
+			logger.warn("Leftover processes: process listing failed; leaving processes alone", { error: String(error) });
+			return undefined;
+		}
+	}
+
+	/** Leftover roots; undefined when the service registry cannot be read. */
+	async #listRoots(): Promise<LeftoverProcess[] | undefined> {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const excluded: number[] = [];
 		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {
