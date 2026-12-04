@@ -171,7 +171,7 @@ export class TtsrCoordinator {
 		return this.#resumePromise;
 	}
 
-	/** A user's prompt, steer or follow-up reaches the agent: the run answering it claims what `/ttsr once` armed. */
+	/** A model turn answers the user's prompt, steer, follow-up or bare `.`/`c` resume: its run claims what `/ttsr once` armed. */
 	onUserPrompt(): void {
 		const armed = this.#nextRunSuspension;
 		if (!armed) return;
@@ -1000,17 +1000,10 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					// A continuation that never runs ends the interrupted run: skipping means it
-					// was never started, and an error either means the same or follows an
-					// agent_end that already closed the run, so clearing twice is harmless.
-					onSkip: () => {
-						this.onRunEnd();
-						this.resolveResume();
-					},
-					onError: () => {
-						this.onRunEnd();
-						this.resolveResume();
-					},
+					// A skipped or failed continuation does not close the run: a background job can still
+					// wake it, so its `/ttsr once` lapses only when the session closes or abandons the run.
+					onSkip: () => this.resolveResume(),
+					onError: () => this.resolveResume(),
 				});
 			},
 			{ delayMs: 50 },

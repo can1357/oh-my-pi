@@ -36,13 +36,22 @@ function setup() {
 		manager.markInjected(matches);
 		return matches.map(match => match.name);
 	};
-	return { coordinator, fires, newSession: () => generation++ };
+	return { coordinator, fires, manager, newSession: () => generation++ };
 }
 
 interface CapturedContinue {
 	source: string;
 	onSkip?: (reason: string) => void;
 	onError?: () => void;
+}
+
+function commandRuntime(coordinator: TtsrCoordinator, output: string[]): SlashCommandRuntime {
+	return {
+		session: { ttsr: coordinator },
+		output: async (text: string) => {
+			output.push(text);
+		},
+	} as unknown as SlashCommandRuntime;
 }
 
 /** A coordinator over a minimal session host whose rules interrupt on match, plus stream drivers. */
@@ -187,6 +196,55 @@ describe("/ttsr suspensions", () => {
 		expect(output).toEqual(["Stream rules (2)\nprobe-check\npush-check"]);
 	});
 
+	it("rejects a separator-only selection instead of suspending every rule", async () => {
+		const { coordinator, fires } = setup();
+		const output: string[] = [];
+
+		await handleTtsrCommand("suspend ,", commandRuntime(coordinator, output));
+
+		expect(output).toHaveLength(1);
+		expect(output[0]).toStartWith("Usage: /ttsr");
+		expect(fires("probe")).toEqual(["probe-check"]);
+		expect(fires("push")).toEqual(["push-check"]);
+	});
+
+	it("selects quoted rule names losslessly and prints copyable single-line labels", async () => {
+		const { coordinator, manager } = setup();
+		manager.addRule(rule("no TODO", "todo"));
+		manager.addRule(rule("line\nbreak", "line"));
+		manager.addRule(rule("bell\u0007", "bell"));
+		const output: string[] = [];
+
+		await handleTtsrCommand('suspend "no TODO" "line\\nbreak" bell\\u0007', commandRuntime(coordinator, output));
+
+		expect(coordinator.isSuspended("no TODO")).toBe(true);
+		expect(coordinator.isSuspended("line\nbreak")).toBe(true);
+		expect(coordinator.isSuspended("bell\u0007")).toBe(true);
+		expect(output).toEqual(['Suspended "no TODO", "line\\nbreak", bell\\u0007 for this session.']);
+	});
+
+	it("escapes line breaks in listed rule labels without changing lookup names", async () => {
+		const { coordinator, manager } = setup();
+		manager.addRule(rule("line\nbreak", "line"));
+		const output: string[] = [];
+		const runtime = commandRuntime(coordinator, output);
+
+		await handleTtsrCommand("list", runtime);
+
+		expect(output).toEqual(['Stream rules (3)\nprobe-check\npush-check\n"line\\nbreak"']);
+	});
+
+	it("reports mixed known and unknown selections in one outcome", async () => {
+		const { coordinator } = setup();
+		const output: string[] = [];
+
+		await handleTtsrCommand("suspend probe-check typo", commandRuntime(coordinator, output));
+
+		expect(output).toHaveLength(1);
+		expect(output[0]).toContain("Suspended probe-check for this session");
+		expect(output[0]).toContain("no active stream rule named typo");
+	});
+
 	it("ends a once-suspension when the rewind is dropped before its continuation", async () => {
 		const { coordinator, postPromptTasks, stream } = interruptHarness();
 		coordinator.suspendNextRun(["probe-check"]);
@@ -208,7 +266,7 @@ describe("/ttsr suspensions", () => {
 		expect(coordinator.isSuspended("probe-check")).toBe(false);
 	});
 
-	it("ends a once-suspension when the rewind continuation is skipped", async () => {
+	it("keeps a once-suspension when its rewind continuation is skipped until the run closes", async () => {
 		const { coordinator, postPromptTasks, continues, stream } = interruptHarness();
 		coordinator.suspendNextRun(["probe-check"]);
 		coordinator.onUserPrompt();
@@ -219,7 +277,10 @@ describe("/ttsr suspensions", () => {
 		// While the continuation can still start, the interrupted run remains covered.
 		expect(coordinator.isSuspended("probe-check")).toBe(true);
 
+		// A skipped continuation never started: the session run can still be resumed by a wake source.
 		continues[0].onSkip?.("stale-generation");
+		expect(coordinator.isSuspended("probe-check")).toBe(true);
+		coordinator.onRunEnd();
 		expect(coordinator.isSuspended("probe-check")).toBe(false);
 	});
 
@@ -254,10 +315,12 @@ describe("/ttsr suspensions", () => {
 		await postPromptTasks[0](new AbortController().signal);
 		expect(coordinator.isSuspended("probe-check")).toBe(true);
 
-		// The newer retry's continuation never runs: only that ends the suspension.
+		// The newer retry's continuation never ran, but that outcome alone does not close the run.
 		await postPromptTasks[1](new AbortController().signal);
 		expect(continues).toHaveLength(1);
 		continues[0].onError?.();
+		expect(coordinator.isSuspended("probe-check")).toBe(true);
+		coordinator.onRunEnd();
 		expect(coordinator.isSuspended("probe-check")).toBe(false);
 	});
 });

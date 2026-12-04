@@ -948,6 +948,8 @@ type ScheduledAgentContinueOptions = {
 	shouldContinue?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
+	/** Runs when the continuation actually starts the agent, not when it is queued, coalesced or skipped. */
+	onStart?: () => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 };
@@ -1265,6 +1267,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Settles when the open run ends or is abandoned; see {@link waitForRunEnd}. */
 	#runEnded: PromiseWithResolvers<void> | undefined;
 	#runCheckScheduled = false;
+	/** A model turn is open: from its `turn_start` until its `turn_end` or the loop's `agent_end`. */
+	#turnOpen = false;
+	/** A bare `.`/`c` continuation started: its first model turn claims an armed `/ttsr once`. */
+	#ttsrClaimOnTurnStart = false;
 	/** In-flight settle-callback flushes; the stranded-message drain after each may still start a loop. */
 	#settleCallbackFlushes = 0;
 	#commandMetadataChangedListeners: CommandMetadataChangedListener[] = [];
@@ -4909,14 +4915,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isUserAuthoredMessage(message) &&
 				!(message.role === "user" && (message.synthetic || message.attribution === "agent"));
 			if (userAuthored) resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
-			// The run delivering one, or the user's `.`/`c` continue directive, answers the user and claims an
-			// armed `/ttsr once`; a message recorded without a turn leaves it armed.
-			if (
-				(userAuthored || (message.role === "developer" && message.userInitiated === true)) &&
-				this.agent.state.isStreaming
-			) {
+			// The turn delivering one, or the user's `.`/`c` continue directive, answers the user and claims an
+			// armed `/ttsr once`; a message recorded without a turn (a pre-model gate stop) leaves it armed.
+			if ((userAuthored || (message.role === "developer" && message.userInitiated === true)) && this.#turnOpen) {
 				this.#ttsr.onUserPrompt();
 			}
+		} else if (event.type === "turn_start") {
+			this.#turnOpen = true;
+			// A bare manual continuation reuses the saved prompt and emits no new message: its turn claims.
+			if (this.#ttsrClaimOnTurnStart) {
+				this.#ttsrClaimOnTurnStart = false;
+				this.#ttsr.onUserPrompt();
+			}
+		} else if (event.type === "turn_end" || event.type === "agent_end") {
+			this.#turnOpen = false;
+			if (event.type === "agent_end") this.#ttsrClaimOnTurnStart = false;
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6367,11 +6380,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					releasePending(false);
 					const coalescedSources = new Set([options.source]);
 					let observation: TurnObservation | undefined;
-					const onStart = this.#ircWakeTurnObserver
-						? () => {
-								observation = this.#startTurnObservation(options.turnRecords ?? []);
-							}
-						: undefined;
+					const onStart = (): void => {
+						options.onStart?.();
+						if (this.#ircWakeTurnObserver) observation = this.#startTurnObservation(options.turnRecords ?? []);
+					};
 					const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart);
 					const attempt: ActiveAgentContinue = {
 						schedulerToken: request.schedulerToken,
@@ -9801,7 +9813,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#noteUserTurn();
 		this.#todo.resetCycle();
 		this.#resetPromptMaintenanceState();
-		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+		this.#scheduleAgentContinue({
+			source: "manual-continue",
+			turnRecords: [prompt],
+			onStart: () => {
+				this.#ttsrClaimOnTurnStart = true;
+			},
+		});
 	}
 
 	/**
@@ -14029,6 +14047,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
+			// Stream-rule suspensions belong to the source transcript, not the fork.
+			this.#ttsr.resumeRules();
 			// The list is the same, but under a new session id: no list write tells the backend.
 			this.#mirrorTodoPhases();
 			this.#scheduledPrompts.reload();
@@ -16244,6 +16264,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
+			// Stream-rule suspensions belong to the source transcript, not the branch.
+			this.#ttsr.resumeRules();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
 
@@ -16380,6 +16402,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#freshProviderSessionId = undefined;
 			this.#adoptInheritedProviderPromptCacheKey();
 			this.#syncAgentSessionId();
+			// Stream-rule suspensions belong to the source transcript, not the promoted branch.
+			this.#ttsr.resumeRules();
 			this.#memory.rekeyForCurrentSessionId();
 			await this.#memory.resetContextForNewTranscript();
 
