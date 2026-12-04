@@ -98,10 +98,10 @@ import {
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
 import {
-	CONSERVATIVE_SHELL_LEX_VARIANTS,
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
+	tokenizeConservativeShellSegments,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -302,14 +302,10 @@ function stripAllowedLeadingEnvAssignments(command: string, allowedEnvNames: rea
 // a compound line (`cd x && rm -rf /`, `sleep 1 & rm -rf /`) is still caught,
 // including when prefixed by leading `NAME=value` environment assignments.
 //
-// This is the fallback for commands the shell parser could not analyze completely.
-//
-// The tokenizer is not a full parser, and shells disagree on `$'...'` quoting and on
-// where `#` starts a comment. A deny or prompt rule therefore collects the segments of
-// every dialect reading, and of every line on its own when a here-doc may be present,
-// whose bodies the tokenizer cannot see: a quote inside one would otherwise swallow the
-// commands after it. Extra readings only add matches, so a hidden command costs at most
-// a prompt. `allow` never uses this: it needs the whole command free of shell control.
+// This is the fallback for commands the shell parser could not analyze completely; it reads the
+// command every way `tokenizeConservativeShellSegments` does, so a dialect or a here-doc body
+// cannot hide a command from a deny or prompt rule. `allow` never uses this: it needs the whole
+// command free of shell control.
 function addSegmentCandidates(words: string[], candidates: Set<string>): void {
 	if (words.length === 0) return;
 	candidates.add(words.join(" "));
@@ -323,13 +319,8 @@ function addSegmentCandidates(words: string[], candidates: Set<string>): void {
 }
 
 function fallbackBashRestrictionSegments(command: string): string[] {
-	const texts = command.includes("<<") ? [command, ...command.split("\n")] : [command];
 	const candidates = new Set<string>();
-	for (const text of texts) {
-		for (const variant of CONSERVATIVE_SHELL_LEX_VARIANTS) {
-			for (const words of tokenizeShellSegments(text, variant)) addSegmentCandidates(words, candidates);
-		}
-	}
+	for (const words of tokenizeConservativeShellSegments(command)) addSegmentCandidates(words, candidates);
 	return [...candidates];
 }
 
