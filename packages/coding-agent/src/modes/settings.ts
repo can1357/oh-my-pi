@@ -1199,6 +1199,20 @@ export const cfgTuiVimYankToClipboard = register({
 	},
 });
 
+export const cfgTuiVimDeleteToClipboard = register({
+	id: "tui.vimDeleteToClipboard",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Vim Deletes Copy to Clipboard",
+		description:
+			'Every unnamed Vim delete, change or Visual put also copies to the system clipboard. Off: only "+ and "* do',
+		condition: "vimModeEnabled",
+	},
+});
+
 export const cfgTuiVimStartMode = register({
 	id: "tui.vimStartMode",
 	type: "enum",

@@ -96,8 +96,8 @@ export class VimComposer {
 		this.composer.submit();
 	}
 
-	set onYank(handler: (text: string, register: string | undefined) => void) {
-		this.composer.onYank = handler;
+	set onYank(handler: (text: string, register: string | undefined, kind: "yank" | "delete") => void) {
+		this.composer.onYank = (text, register, _payload, kind) => handler(text, register, kind);
 	}
 
 	set readClipboard(read: () => Promise<string>) {

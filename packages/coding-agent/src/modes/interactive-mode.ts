@@ -376,6 +376,7 @@ import {
 	cfgTuiVimModeDisplay,
 	cfgTuiVimShowCommand,
 	cfgTuiVimStartMode,
+	cfgTuiVimDeleteToClipboard,
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
 	type ToolActivityMode,
@@ -449,7 +450,7 @@ import { onTranscriptPresentersChanged } from "../session/transcript/transcript-
 import { followsViewportOnly } from "../session/transcript/tool-execution";
 import type { TurnAct } from "../session/transcript/transcript-actions";
 import type { Composer } from "../ui/composer";
-import type { DialogVim } from "../ui/composer/vim-editor";
+import { type DialogVim, shouldCopyVimWrite } from "../ui/composer/vim-editor";
 import { enabledMagicKeywords } from "../ui/composer/magic-keywords";
 import { deferredMaxRows, subagentEntries, Tape, TODO_COMPACT_ROWS, type WorkingSpec } from "../ui/dock";
 import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
@@ -4920,8 +4921,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vim = this.dialogVim();
 		composer.onYank =
 			vim &&
-			((text, register, payload) => {
-				if (register !== "+" && register !== "*" && !cfgTuiVimYankToClipboard.get(settings)) return;
+			((text, register, payload, kind) => {
+				if (
+					!shouldCopyVimWrite(kind, register, {
+						yankToClipboard: cfgTuiVimYankToClipboard.get(settings),
+						deleteToClipboard: cfgTuiVimDeleteToClipboard.get(settings),
+					})
+				)
+					return;
 				void this.#inputController.copyRichText(payload?.richText ?? text, payload?.images).catch(error => {
 					logger.debug("Vim yank clipboard copy failed", { error: errorMessage(error) });
 				});
@@ -4947,9 +4954,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!cfgTuiVimMode.get(settings)) return undefined;
 		return {
 			startMode: () => cfgTuiVimStartMode.get(settings),
-			onYank: (text, register) => {
-				if (register === "+" || register === "*" || cfgTuiVimYankToClipboard.get(settings))
-					void this.#copyYankToClipboard(text);
+			onYank: (text, register, _payload, kind) => {
+				const copies = shouldCopyVimWrite(kind, register, {
+					yankToClipboard: cfgTuiVimYankToClipboard.get(settings),
+					deleteToClipboard: cfgTuiVimDeleteToClipboard.get(settings),
+				});
+				if (copies) void this.#copyYankToClipboard(text);
 			},
 			readClipboard: readTextFromClipboard,
 		};
