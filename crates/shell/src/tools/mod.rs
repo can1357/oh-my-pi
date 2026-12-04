@@ -763,13 +763,14 @@ impl Child {
 	}
 
 	/// Once the subshell ended: GNU's `"{tool}: failed to run command
-	/// '{name}': {error}\n"` line for the program it could not run; `None`
-	/// after the first call. The run's status is then `execvp`'s: 127 for
-	/// `ENOENT`, else 126.
-	fn cannot_run(&mut self, tool: &str, name: &[u8]) -> Option<String> {
+	/// {name}: {error}\n"` line for the program it could not run, `quoted`
+	/// giving the name as that tool's GNU version quotes it; `None` after the
+	/// first call. The run's status is then `execvp`'s: 127 for `ENOENT`, else
+	/// 126.
+	fn cannot_run(&mut self, tool: &str, quoted: impl FnOnce() -> String) -> Option<String> {
 		let errno = self.refusal.take()?;
 		let text = strerror(&io::Error::from_raw_os_error(errno));
-		Some(format!("{tool}: failed to run command '{}': {text}\n", name.to_str_lossy()))
+		Some(format!("{tool}: failed to run command {}: {text}\n", quoted()))
 	}
 }
 

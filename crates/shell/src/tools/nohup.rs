@@ -8,13 +8,14 @@
 //! reaches the program a real `nohup` `exec`s. Unlike coreutils, `SIGHUP` is
 //! not masked and output is not redirected to `nohup.out`. A command it
 //! cannot run is reported as coreutils' `nohup` reports it: `nohup: failed
-//! to run command 'NAME': ERROR`, status 127 when nothing is found and 126
+//! to run command NAME: ERROR`, the name quoted as a shell word (`'NAME'`,
+//! `"it's"`, `'a'$'\n''b'`), status 127 when nothing is found and 126
 //! otherwise.
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use super::{Child, Out, Turn};
-use crate::bash::{CallOutcome, ShellApi, ToolCall};
+use crate::bash::{CallOutcome, EnvView, ShellApi, ToolCall};
 
 /// coreutils' exit status for `nohup`'s own failures.
 const EXIT_FAILURE: i32 = 125;
@@ -101,11 +102,21 @@ impl Nohup {
 			self.child.start(api, turn, &self.call, command, true, "");
 		}
 		let code = self.exit.or(self.child.status)?;
-		if let Some(msg) = self.child.cannot_run("nohup", &self.name) {
+		let quoted = || omp_builtins::quote_shell_word(ctype(&self.call.env), &self.name);
+		if let Some(msg) = self.child.cannot_run("nohup", quoted) {
 			self.out.push(2, msg);
 		}
 		self.out.flush(api).then_some(CallOutcome::Exit(code))
 	}
+}
+
+/// The locale of the `LC_CTYPE` a command with environment `env` runs in: the
+/// first of `LC_ALL`, `LC_CTYPE` and `LANG` that is set and not empty.
+fn ctype(env: &EnvView) -> Option<&str> {
+	["LC_ALL", "LC_CTYPE", "LANG"]
+		.into_iter()
+		.find_map(|var| env.get(var.as_bytes()).filter(|value| !value.is_empty()))
+		.and_then(|value| value.to_str().ok())
 }
 
 #[cfg(test)]

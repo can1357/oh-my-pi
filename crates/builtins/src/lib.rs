@@ -310,3 +310,8 @@ pub use proc_snapshot::{ProcInfo, ProcessStatus};
 	any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use proc_snapshot::sys as proc_sys;
+/// A name quoted as a shell word, as GNU's `quoteaf` quotes one in a message.
+/// Public so the embedding shell's `nohup` names a command it could not run
+/// as GNU's `nohup` does.
+#[cfg(any(feature = "util.du", feature = "util.env"))]
+pub use quoting_style::quote_shell_word;

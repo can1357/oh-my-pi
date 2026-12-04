@@ -343,7 +343,9 @@ impl Timeout {
 			Phase::Running { opts, deadline } => match self.child.status {
 				Some(status) => {
 					finish(turn, &opts);
-					if let Some(msg) = self.child.cannot_run("timeout", &opts.command[0]) {
+					// GNU's quotes for a plain name in the C locale.
+					let quoted = || format!("'{}'", opts.command[0].to_str_lossy());
+					if let Some(msg) = self.child.cannot_run("timeout", quoted) {
 						self.out.push(2, msg);
 					}
 					Phase::Exit(status)

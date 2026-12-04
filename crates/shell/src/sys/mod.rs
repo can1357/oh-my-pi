@@ -87,6 +87,7 @@ pub(crate) fn execvp_fatal(err: &std::io::Error) -> Option<i32> {
 
 /// No search stands for `execvp`'s off Unix.
 #[cfg(not(unix))]
+#[allow(dead_code, reason = "stub for target-independent callers; unused without one")]
 pub(crate) const fn execvp_fatal(_err: &std::io::Error) -> Option<i32> {
 	None
 }
