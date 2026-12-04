@@ -6,7 +6,10 @@ import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
 } from "../../../../src/modes/view-model/overlays/ask-dialog";
+import { parseHtmlForm } from "../../../../src/tools/html-form/parse";
+import { HtmlFormDialog, HtmlFormModel, SwipeDeckDialog, SwipeDeckModel } from "../../../../src/ui/forms/html-form";
 import { AskDialog, AskDialogModel, type AskDialogOptions } from "../../../../src/ui/overlays/panels/ask-dialog";
+import "../../../../src/ui/styles/panels/ask-dialog";
 import { type Driver, panelSuite } from "./harness";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
@@ -144,6 +147,55 @@ test.each([
 	term.dispose();
 });
 
+const HTML_FORM = `<form><p>Which approach?</p><fieldset><legend>Approach</legend><label><input type="radio" name="approach" value="a" checked> Rewrite</label><label><input type="radio" name="approach" value="b"> Patch</label></fieldset><button type="submit">Send</button></form>`;
+const SWIPE_DECK = `<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one"><p>N+1 queries in /orders</p></card>
+    <card name="stale_badge"><p>Badge count lags after logout</p></card>
+  </booldeck>
+</form>`;
+
+test("an HTML-form ask in a two-row dock keeps the composer on the last row", () => {
+	const model = new HtmlFormModel(parseHtmlForm(HTML_FORM), { onSubmit() {}, onCancel() {} });
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<HtmlFormDialog key="ask" model={model} terminalRows={() => 2} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("a swipe-deck ask in a two-row dock keeps the composer on the last row", () => {
+	const model = new SwipeDeckModel(parseHtmlForm(SWIPE_DECK), { onSubmit() {}, onCancel() {} });
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<SwipeDeckDialog key="ask" model={model} terminalRows={() => 2} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
 test("a dialog above other dock rows keeps its title on the screen", () => {
 	const model = new AskDialogModel(
 		questions(),
@@ -161,6 +213,88 @@ test("a dialog above other dock rows keeps its title on the screen", () => {
 		const visible = term.screen().slice(-24);
 		expect(visible.some(row => row.includes("Ask · 0 of 3 answered"))).toBe(true);
 		expect(visible.some(row => row.includes("widget 10"))).toBe(true);
+	} finally {
+		term.dispose();
+	}
+});
+
+test.each([1, 2])("an ask in a dock of %i rows leaves the composer under it on the screen", rows => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => rows },
+	);
+	// The composer is the dock's one row below the ask; the ask gets the rows the rest of the dock leaves it.
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(rows);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("an ask in a dock of 2 rows shows its title above the composer when one row is free", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 2 },
+	);
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("an ask in a dock of 3 rows shows its title above the composer", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 3 },
+	);
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows: 3 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(3);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("a two-row dock already full of a widget and a composer shows no ask title", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 2 },
+	);
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<AskDialog key="ask" model={model} />,
+				<text key="widget" spans={[{ t: "widget" }]} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().some(row => row.includes("Ask"))).toBe(false);
+		expect(term.screen().at(-1)).toBe(">");
 	} finally {
 		term.dispose();
 	}
