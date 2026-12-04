@@ -166,12 +166,19 @@ export async function extractReadableFromHtml(
 			if (result) return result;
 		} else {
 			// Readability consumes the document it parses and, finding no article, leaves its body empty.
-			// The chain reads a fresh parse instead, without the elements Readability drops as hidden or never rendered.
+			// The chain reads a fresh parse instead, without what the browser does not render: hidden or raw-text
+			// elements and the body of a closed `<details>` past its summary, as the Markdown renderer drops them.
 			page = parseHTML(html).document;
 			const { body, documentElement } = page;
 			if (!body || !documentElement || isHidden(body) || isHidden(documentElement)) return null;
 			for (const el of Array.from(body.querySelectorAll("*"))) {
-				if (SKIP_TAGS.has(el.tagName.toUpperCase()) || isHidden(el)) el.remove();
+				const tag = el.tagName.toUpperCase();
+				if (SKIP_TAGS.has(tag) || isHidden(el)) {
+					el.remove();
+				} else if (tag === "DETAILS" && !el.hasAttribute("open")) {
+					const summary = Array.from(el.children).find(child => child.tagName.toUpperCase() === "SUMMARY");
+					for (const child of Array.from(el.childNodes)) if (child !== summary) child.remove();
+				}
 			}
 		}
 	}
