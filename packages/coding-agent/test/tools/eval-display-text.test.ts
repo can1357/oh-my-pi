@@ -169,6 +169,11 @@ describe("EvalTool printed views", () => {
 			`log():\n${exact}`,
 		);
 
+		// Room for exactly the omission line keeps it, with no line after it.
+		const marked = `log():\n${OMITTED}`;
+		const tight = "p".repeat(DEFAULT_MAX_BYTES - 2 - Buffer.byteLength(marked));
+		expect(resultText(await execute(`${tight}\n`, logged.slice(0, 1)))).toBe(`${tight}\n\n${marked}`);
+
 		// Printed text and an exit notice that leave no room for the omission line leave the log lines out.
 		const full = `${"p".repeat(DEFAULT_MAX_BYTES - 40)}\n`;
 		const failed = resultText(await execute(full, logged, { exitCode: 1 }));
