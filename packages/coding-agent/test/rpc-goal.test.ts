@@ -259,10 +259,14 @@ describe("RPC goal command", () => {
 			},
 		},
 		{
-			// The command's error goes to the extension error channel, not to the prompt.
+			// The command's error goes to the extension error channel, not to the prompt; the fixture also writes it
+			// to a file, so the test sees that the extension reached ctx.newSession() and was refused.
 			label: "an extension's new session",
 			refuse: async (rpc: RpcClient) => {
 				await rpc.promptAndWait("/goaltest-new-session");
+				const refusal = Bun.file(path.join(directory!, "goaltest-new-session-error.txt"));
+				expect(await refusal.exists()).toBe(true);
+				expect(await refusal.text()).toContain("vibe mode is active");
 			},
 		},
 	])(
@@ -315,6 +319,25 @@ describe("RPC goal command", () => {
 		// Counting the stopped turn as still pending would take this turn for it and stop the loop instead.
 		await untilSettled(rpc, "Unprompted turn", () => rpc.promptAndWait("/goaltest-wake"));
 		expect(await continuationCount(rpc)).toBe(3);
+	}, 30_000);
+
+	test("a late-failing switch_session stops counting the stopped turn even when its hook starts another", async () => {
+		const rpc = await start({ continuation: true, script: "slow-idle", persist: true, memory: "mnemopi" });
+		const sessionBefore = await stallContinuationTurn(rpc);
+		// The switch's session_switch hook starts a turn of its own (a triggerTurn message), after the switch closed
+		// the stopped turn's run and before its prompt rebuild fails. That turn's model call stalls through the rollback.
+		await rpc.promptAndWait("/goaltest-hook-turn");
+		const target = path.join(directory!, "goaltest-prompt-fails.jsonl");
+		const header = { type: "session", version: 3, id: crypto.randomUUID(), timestamp: new Date().toISOString() };
+		await Bun.write(target, `${JSON.stringify({ ...header, cwd: await fs.realpath(directory!) })}\n`);
+		expect(await rejectionOf(rpc.switchSession({ sessionPath: target }))).toMatchObject({
+			message: expect.stringContaining("goaltest: the system prompt rebuild failed"),
+		});
+		expect(await rpc.getState()).toMatchObject({ sessionId: sessionBefore, isStreaming: true });
+		await untilSettled(rpc, "Hook turn", () => rpc.promptAndWait("/goaltest-release-hook"));
+		// The hook's turn is not a goal turn, so the goal goes on after it with one more continuation turn. Counting
+		// the stopped turn as still pending would take the hook's turn for it and stop the loop instead.
+		expect(await continuationCount(rpc)).toBe(2);
 	}, 30_000);
 
 	test("control: a switch_session whose load fails before it closes the stopped turn's run counts that turn off once", async () => {
