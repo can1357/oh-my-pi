@@ -209,11 +209,8 @@ describe("ACP event mapper", () => {
 		expect(update).toMatchObject({ kind: "other", title: "write: proc://job/kill" });
 		const args = { path: "agent://peer", content: "opaque key" };
 		const events = [start("write", args), progress("write", args, { content: [] }), end("write", { content: [] })];
-		expect(
-			events
-				.flatMap(event => map(event, { ...opts, getToolArgs: () => args }))
-				.map(item => item.update.sessionUpdate),
-		).toEqual(["tool_call", "tool_call_update", "tool_call_update"]);
+		// Coordination suppression remains name-based; provenance can address it separately.
+		expect(events.flatMap(event => map(event, { ...opts, getToolArgs: () => args }))).toEqual([]);
 	});
 
 	it("keeps background job-wait results visible over ACP", () => {
