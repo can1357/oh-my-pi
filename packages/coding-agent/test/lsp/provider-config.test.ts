@@ -1158,6 +1158,25 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(forFile(path.join(cwd, "index.js"))).toEqual(["typescript-language-server"]);
 	});
 
+	test("keeps a root TypeScript 6 wrapper ahead of a nested native server on root files", async () => {
+		await localBin(cwd, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		const sub = path.join(cwd, "sub");
+		await localBin(sub, ["tsc"]);
+		await Bun.write(path.join(sub, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await Bun.write(path.join(sub, "native-ts.json"), "{}");
+		await Bun.write(
+			path.join(cwd, "lsp.json"),
+			JSON.stringify({ servers: { "typescript-native": { rootMarkers: ["native-ts.json"] } } }),
+		);
+
+		const config = await loadConfigAsync(cwd);
+		const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+		expect(forFile(path.join(sub, "main.ts"))[0]).toBe("typescript-native");
+		expect(forFile(path.join(cwd, "main.ts"))[0]).toBe("typescript-language-server");
+	});
+
 	test("keeps disjoint TypeScript file-type overrides in a nested scope", async () => {
 		const app = path.join(cwd, "app");
 		await localBin(app, ["tsc", "typescript-language-server"]);

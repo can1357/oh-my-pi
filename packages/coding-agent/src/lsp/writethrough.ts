@@ -544,6 +544,14 @@ async function runLspWritethrough(
 					if (changeType === FileChangeType.Created) {
 						await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, signal);
 					}
+					// Other overlays may hold dependencies changed on disk by another tool;
+					// reconcile them before the saved document is synced and read.
+					await Promise.all(
+						lspServers.map(async ([, serverConfig]) => {
+							const client = await getActiveOrPendingClient(serverConfig, cwd, signal);
+							if (client) await reconcileOpenFilesFromDisk(client, signal);
+						}),
+					);
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, signal, enableDiagnostics);
 					const versions = await captureOpenFileVersions(documentPath, cwd, lspServers, signal);
 					await notifyFileSaved(documentPath, cwd, lspServers, signal, enableDiagnostics);

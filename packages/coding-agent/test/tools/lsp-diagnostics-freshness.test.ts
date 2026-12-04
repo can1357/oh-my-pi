@@ -713,6 +713,22 @@ describe("LSP diagnostics freshness", () => {
 		expect(create.mock.calls.some(([config]) => config === linter)).toBe(false);
 	});
 
+	it("reconciles other open documents before deferred early-exit diagnostics", async () => {
+		const filePath = file("early-exit-reconcile.ts");
+		const clock = installVirtualTime();
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("reconciled error")], null));
+		});
+		openFile(client, fileToUri(file("dep.ts")));
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
+		const reconcile = vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockResolvedValue(0);
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await awaitDeferred(late, realTimeout);
+		expect(reconcile).toHaveBeenCalledWith(client, expect.anything());
+	});
+
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
 	function lateDiagnosticsSession(setting: "lsp.diagnosticsOnWrite" | "lsp.diagnosticsOnEdit") {
 		const clock = installVirtualTime();
