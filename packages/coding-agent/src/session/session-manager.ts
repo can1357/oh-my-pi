@@ -2769,11 +2769,6 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		// A switch gives up the previous file. Opening claims nothing: the first
-		// write does, so inspecting a session never counts as owning it.
-		this.#sessionClaim?.release?.();
-		this.#sessionClaim = undefined;
-
 		const resolvedSessionFile = path.resolve(sessionFile);
 		let loaded = loadedSession;
 		if (!loaded) {
@@ -2784,6 +2779,13 @@ export class SessionManager {
 				throw err;
 			}
 		}
+		// A switch gives up the previous file. Opening claims nothing: the first
+		// write does, so inspecting a session never counts as owning it. A target
+		// that is gone fails above with the previous session still owned, as a
+		// failed switch keeps that session.
+		this.#sessionClaim?.release?.();
+		this.#sessionClaim = undefined;
+
 		const sourceSize =
 			loaded.sourceSize !== undefined
 				? loaded.sourceSize

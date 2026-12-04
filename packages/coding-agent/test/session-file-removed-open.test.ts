@@ -14,6 +14,7 @@ import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type OpenOutcome,
@@ -197,6 +198,48 @@ describe("RPC switch_session", () => {
 			sessionFile: current,
 			sessionFiles: [],
 			modelRequests: 0,
+		});
+	});
+});
+
+describe("switchSession to a removed file", () => {
+	const live = useLiveSessions();
+	let temp: TempDir;
+	let cwd: string;
+	let sessionDir: string;
+
+	beforeEach(() => {
+		temp = TempDir.createSync("@omp-switch-removed-lease-");
+		cwd = temp.path();
+		sessionDir = path.join(cwd, "sessions");
+	});
+	afterEach(() => temp.removeSync());
+
+	it("keeps this process's ownership of the current session", async () => {
+		const stored = await storeSession(cwd, sessionDir);
+		const session = live.create(cwd);
+		// The current session is written, so this process owns it.
+		session.sessionManager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		await session.sessionManager.rewriteEntries();
+		const currentId = session.sessionId;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+		const { removed, outcome } = await openWithFileRemoved(stored.file, "setSessionFile", () =>
+			session.switchSession(stored.file),
+		);
+		// Another omp process could take a session whose lease is free, and this process's next write would then
+		// move the session it kept to a sibling.
+		expect({
+			removed,
+			outcome,
+			sessionId: session.sessionId,
+			ownedBefore,
+			ownedAfter: isSessionLeaseHeld(currentId),
+		}).toEqual({
+			removed: [path.basename(stored.file)],
+			outcome: notFound(stored.file),
+			sessionId: currentId,
+			ownedBefore: true,
+			ownedAfter: true,
 		});
 	});
 });
