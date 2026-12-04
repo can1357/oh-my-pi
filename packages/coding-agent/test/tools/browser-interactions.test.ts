@@ -907,12 +907,16 @@ const tern = await tab.evaluate(selectors => selectors.map(selector => {
 	const sel = { engine: "text", query: selector.slice(5) };
 	return [globalThis.__ompTernKit.read(sel, "attr", "id"), globalThis.__ompTernKit.count(sel)];
 }), [...${JSON.stringify(selectors)}, "text/ Sign"]);
-// A hidden wait reads the same match: the case variant keeps it waiting once the exact label is gone.
-await tab.evaluate(() => document.getElementById("exact").remove());
-const variantShown = await tab.waitForSelector("text/Next step", { state: "hidden", timeout: 1000 }).then(() => "hidden", () => "waiting");
+// A hidden wait reads the same match: once the exact label is gone it returns the hidden case variant, not null.
+await tab.evaluate(() => {
+	document.getElementById("exact").remove();
+	document.getElementById("cased").style.display = "none";
+});
+const hiddenVariant = await tab.waitForSelector("text/Next step", { state: "hidden" });
+const waitedOn = hiddenVariant === null ? null : await hiddenVariant.evaluate(element => element.id);
 await tab.evaluate(() => document.getElementById("cased").remove());
-await tab.waitForSelector("text/Next step", { state: "hidden" });
-return { clicked: await tab.evaluate(() => window.clicked), counts, tern, variantShown };`;
+const gone = await tab.waitForSelector("text/Next step", { state: "hidden" });
+return { clicked: await tab.evaluate(() => window.clicked), counts, tern, waitedOn, gone };`;
 		expect(await runInTab(html, code)).toEqual({
 			clicked: ["nbsp", "upper", "exact"],
 			counts: [1, 1, 1, 0],
@@ -922,7 +926,8 @@ return { clicked: await tab.evaluate(() => window.clicked), counts, tern, varian
 				["exact", 1],
 				[null, 0],
 			],
-			variantShown: "waiting",
+			waitedOn: "cased",
+			gone: null,
 		});
 	}, 30_000);
 
