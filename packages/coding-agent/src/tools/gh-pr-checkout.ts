@@ -546,15 +546,25 @@ async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: s
 
 /**
  * Warns when the hook of a reused worktree failed or never finished when the worktree was created.
- * How to clear the marker is its own warning, worded to fit the display cap at any repository depth.
+ * A marker left where no hook would run (a fork PR, a hooks directory inside the worktree, no
+ * `post-checkout` file) owes nothing and is removed. How to clear the marker is its own warning,
+ * worded to fit the display cap at any repository depth.
  */
-async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
+async function earlierHookWarnings(worktreePath: string, isCrossRepository: boolean): Promise<string[]> {
 	let text: string;
 	try {
 		text = await Bun.file(hookMarkerPath(worktreePath)).text();
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		return [`post-checkout hook state could not be read: ${error instanceof Error ? error.message : String(error)}`];
+	}
+	const hooksDir = await vcs.resolveHooksDir(worktreePath);
+	if (
+		hooksDir &&
+		(isCrossRepository || pathIsWithin(worktreePath, hooksDir) || !(await vcs.findPostCheckoutHook(hooksDir)))
+	) {
+		await setHookMarker(worktreePath, undefined);
+		return [];
 	}
 	const clear = `run the hook, then rm "$(git rev-parse --git-dir)/${HOOK_MARKER}" in the worktree`;
 	let marker: unknown;
@@ -594,7 +604,7 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
  * ends the phase for concurrent checkouts waiting on it ({@link settleHook}).
  */
 async function runHookWithMarker(
-	repository: VcsGitRepo,
+	repoRoot: string,
 	localBranch: string,
 	worktreePath: string,
 	isCrossRepository: boolean,
@@ -606,6 +616,7 @@ async function runHookWithMarker(
 	signal?.addEventListener("abort", settle, { once: true });
 	try {
 		signal?.throwIfAborted();
+		const repository = vcs.requireGit(repoRoot);
 		const hooksDir = await vcs.resolveHooksDir(worktreePath);
 		if (!hooksDir || isCrossRepository || pathIsWithin(worktreePath, hooksDir)) {
 			await setHookMarker(worktreePath, undefined);
@@ -766,12 +777,12 @@ export async function checkoutPullRequest(
 	if (outcome.reused) {
 		// A checkout in this process that added the worktree may still be running its hook.
 		await untilAborted(signal, unsettledHooks.get(outcome.worktreePath)?.promise ?? Promise.resolve());
-		outcome.warnings.push(...(await earlierHookWarnings(outcome.worktreePath)));
+		outcome.warnings.push(...(await earlierHookWarnings(outcome.worktreePath, Boolean(data.isCrossRepository))));
 		return outcome;
 	}
 	outcome.warnings.push(
 		...(await runHookWithMarker(
-			vcs.requireGit(repoRoot),
+			repoRoot,
 			localBranch,
 			outcome.worktreePath,
 			Boolean(data.isCrossRepository),

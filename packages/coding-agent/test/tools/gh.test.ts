@@ -1284,24 +1284,27 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			await installGitDirHook(`echo ran >> "${hookLog}"`);
 			const stuck = Promise.withResolvers<string | null>();
 			const entered = Promise.withResolvers<void>();
-			vi.spyOn(vcs, "resolveHooksDir").mockImplementation(() => {
+			vi.spyOn(vcs, "resolveHooksDir").mockImplementationOnce(() => {
 				entered.resolve();
 				return stuck.promise;
 			});
 			const abort = new AbortController();
 			const first = checkout(320, undefined, abort.signal).catch((error: unknown) => error);
+			let worktree = "";
 			try {
 				await entered.promise;
 				abort.abort();
 				expect(await first).toMatchObject({ name: "AbortError" });
 				const retry = await checkout(320);
+				worktree = worktreeOf(retry);
 				expect(reusedOf(retry)).toBe(true);
 				expect(textOf(retry)).toContain("Warning: post-checkout hook did not finish");
 			} finally {
 				vi.restoreAllMocks();
 				stuck.resolve(null);
 			}
-			expect(await readHookLines()).toEqual([]);
+			// The abandoned call resumes on the skip path; it finishes once it has removed the marker.
+			await waitUntil(async () => !(await pathExists(hookMarkerOf(worktree))), "the abandoned call to finish");
 		}, 30_000);
 
 		it("leaves the unfinished marker when the call is aborted after git registered the worktree", async () => {
@@ -1321,6 +1324,28 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			const again = await checkout(310);
 			expect(reusedOf(again)).toBe(true);
 			expect(textOf(again)).toContain("Warning: post-checkout hook did not finish");
+		}, 30_000);
+
+		it("drops the marker of an aborted add without warning on reuse when no hook would run", async () => {
+			// An empty hooks directory, whatever the host's own git config says about `core.hooksPath`.
+			const hooksDir = path.join(fixture.baseDir, "no-hooks");
+			await fs.mkdir(hooksDir, { recursive: true });
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", hooksDir]);
+			const abort = new AbortController();
+			const original = VcsGitRepo.prototype.worktreeAdd;
+			vi.spyOn(VcsGitRepo.prototype, "worktreeAdd").mockImplementation(async function (this: VcsGitRepo, ...args) {
+				const added = await original.apply(this, args);
+				abort.abort();
+				abort.signal.throwIfAborted();
+				return added;
+			});
+			await expect(checkout(321, undefined, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+			vi.restoreAllMocks();
+
+			const again = await checkout(321);
+			expect(reusedOf(again)).toBe(true);
+			expect(textOf(again)).not.toContain("Warning:");
+			expect(await pathExists(hookMarkerOf(worktreeOf(again)))).toBe(false);
 		}, 30_000);
 
 		it("reports the worktree with a warning when the hook phase throws", async () => {
