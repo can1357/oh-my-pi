@@ -1,5 +1,4 @@
 import type { Model } from "@oh-my-pi/pi-ai";
-import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
@@ -58,20 +57,12 @@ export function unusableModelReason(
 	return ceilingMiss(model, ceiling);
 }
 
-/** A cold revive's model, and the notice its session records where that model runs above the effort ceiling. */
-export interface ColdReviveModelChoice {
-	model: ExplicitBuildModel;
-	/** Set where neither the stored model nor the parent's can run at or below the ceiling: the text of the notice. */
-	ceilingNotice?: string;
-}
-
 /**
- * The model a cold revive starts on: the stored model where {@link unusableModelReason} finds none. Else the live
- * parent's model (`fallback`), with one warning that names the cause and both models. A spawn that held its named
- * model (`mayUseParent` false) is refused, and so is a revive whose `guard` (offline mode's) refuses the parent's
- * model too or finds none to hold. A parent model that cannot run at or below the ceiling either still revives the
- * subagent, which stays resumable: at that model's lowest effort, which no later level replaces (`levelHeld`), with a
- * `ceilingNotice` that names both models and the ceiling.
+ * The model a cold revive of a record that is not a per-call worker's starts on: the stored model where
+ * {@link unusableModelReason} finds none. Else the live parent's model (`fallback`), with one warning that names the
+ * cause and both models. A spawn that held its named model (`mayUseParent` false) is refused, and so is a revive whose
+ * `guard` (offline mode's) refuses the parent's model too or finds none to hold. As on `main`, such a revive holds the
+ * subagent to no effort ceiling.
  */
 export async function chooseColdReviveModel(args: {
 	id: string;
@@ -79,16 +70,15 @@ export async function chooseColdReviveModel(args: {
 	level: ConfiguredThinkingLevel | undefined;
 	models: RevivedModels;
 	modelRegistry: ModelRegistry;
-	ceiling: ThinkingLevelCeiling | undefined;
 	fallback: Model | undefined;
 	mayUseParent: boolean;
 	guard: DispatchGuard | undefined;
-}): Promise<ColdReviveModelChoice> {
-	const { id, identity, fallback, ceiling, guard } = args;
-	if (identity === null) return { model: { kind: "model", model: undefined, thinkingLevel: args.level } };
+}): Promise<ExplicitBuildModel> {
+	const { id, identity, fallback, guard } = args;
+	if (identity === null) return { kind: "model", model: undefined, thinkingLevel: args.level };
 	const known = await args.models.resolve(identity);
-	const reason = unusableModelReason(args.models, args.modelRegistry, identity, known, ceiling, guard);
-	if (reason === undefined) return { model: { kind: "model", model: known, thinkingLevel: args.level } };
+	const reason = unusableModelReason(args.models, args.modelRegistry, identity, known, undefined, guard);
+	if (reason === undefined) return { kind: "model", model: known, thinkingLevel: args.level };
 	if (!args.mayUseParent) {
 		throw new Error(
 			`Cannot revive subagent "${id}": ${reason}, and its spawn holds it to that model. The agent was not revived.`,
@@ -103,15 +93,8 @@ export async function chooseColdReviveModel(args: {
 			throw new Error(`Cannot revive subagent "${id}": ${reason}, and ${refusal}. The agent was not revived.`);
 		}
 	}
-	const fallbackMiss = fallback && ceilingMiss(fallback, ceiling);
-	if (fallback && fallbackMiss) {
-		const lowest = minimumSupportedEffort(fallback);
-		const ceilingNotice = `${reason}, and ${fallbackMiss}: subagent "${id}" runs on ${modelName} at its lowest effort, ${lowest}, above that ceiling.`;
-		logger.warn(ceilingNotice, { subagent: id, model: modelName });
-		return { model: { kind: "model", model: fallback, thinkingLevel: lowest, levelHeld: true }, ceilingNotice };
-	}
 	logger.warn(reason, { subagent: id, model: modelName });
-	return { model: { kind: "model", model: fallback, thinkingLevel: args.level } };
+	return { kind: "model", model: fallback, thinkingLevel: args.level };
 }
 
 /**

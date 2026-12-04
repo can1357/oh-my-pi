@@ -4807,7 +4807,8 @@ export interface SubagentLiveInputs extends Pick<CreateAgentSessionOptions, Suba
 	assertDispatchModel?: (model: Model) => void;
 	/**
 	 * The effort ceiling the session runs under; absent where the spawn set none. At the spawn and a warm revive it
-	 * is the spawn's {@link taskEffortCeiling}, which `main`'s revive in memory keeps; at a cold revive, the live one.
+	 * is the spawn's {@link taskEffortCeiling}, which `main`'s revive in memory keeps; at a cold revive, as on `main`, a
+	 * per-call worker's live one, and none for any other subagent.
 	 */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Settings a revive restores the subagent's overlay over, and whose live values a build reads. */
@@ -4844,11 +4845,6 @@ export interface ExplicitBuildModel {
 	kind: "model";
 	model: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
-	/**
-	 * The level is the lowest effort of a model that cannot run at or below the effort ceiling: a thinking level the
-	 * transcript records (an effort set under an earlier, higher ceiling) never replaces it.
-	 */
-	levelHeld?: boolean;
 }
 
 /** The patterns of a spawn that left the model to the session's own resolution: the spawn's first build only. */
@@ -5694,8 +5690,7 @@ export function revivedThinkingLevel(
  * prewalk handoff) owns the model and effort: the revive starts on the switched model where the registry
  * serves it, its provider has a credential, the build's dispatch guard passes it (offline mode's provider) and it
  * fits the effort ceiling, else on the held one with a warning that names the cause, and the transcript restores
- * the effort. Without a switch, the level is {@link revivedThinkingLevel}'s, but for a held level
- * (`levelHeld`: the lowest effort of a model above the ceiling), which stays. The spawn's prewalk stays
+ * the effort. Without a switch, the level is {@link revivedThinkingLevel}'s. The spawn's prewalk stays
  * configured; the coordinator sees it was spent. A per-call worker never switches models and keeps its stored
  * effort. `discoveryRan`: an earlier step of the same revive already ran the registry's discovery.
  */
@@ -5708,9 +5703,7 @@ export async function switchedOrHeldModel(
 	if (spec.perCallModel) return held;
 	const switched = sessionManager.getSessionLocalModelChange()?.model;
 	if (switched === undefined) {
-		return held.levelHeld
-			? held
-			: { ...held, thinkingLevel: revivedThinkingLevel(sessionManager, held.thinkingLevel) };
+		return { ...held, thinkingLevel: revivedThinkingLevel(sessionManager, held.thinkingLevel) };
 	}
 	const models = new RevivedModels(live.modelRegistry, live.settingsParent, discoveryRan);
 	const model = await models.resolve(switched);
@@ -6375,9 +6368,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					thinkingLevel: effectiveThinkingLevel,
-					// The spec holds a JSON level, never the resolver: the `task.maxEffort` the spawn ran under. A revive
-					// from the stored session reads only whether it is there, and takes the live ceiling (`main`'s).
-					thinkingLevelCeiling: effortCeilingFor(spawnEffortCeiling, undefined),
 				},
 				prompt: {
 					id,

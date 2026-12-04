@@ -8,7 +8,7 @@
  * Its value imports are leaf modules only, so the executor, eval tools, and
  * thread services can import it without changing module evaluation order.
  */
-import type { Effort, JsonValue } from "@oh-my-pi/pi-ai";
+import type { JsonValue } from "@oh-my-pi/pi-ai";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { isServiceTierInheritSettingValue } from "../config/service-tier";
@@ -16,7 +16,7 @@ import type { EvalToolDescriptor } from "../eval/types";
 import type { CreateAgentSessionOptions } from "../sdk";
 import { CACHE_WARMING_MODES } from "../session/cache-warmer";
 import type { PersistedSessionInit } from "../session/session-entries";
-import { parseConfiguredThinkingLevel, parseEffort } from "../thinking/levels";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isProviderToolName } from "../tools/tool-name-rule";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type {
@@ -177,12 +177,6 @@ export interface SubagentSpawnSpec {
 	model: string | null;
 	/** Configured thinking level the spawn passed; null where it passed none. */
 	thinkingLevel: ConfiguredThinkingLevel | null;
-	/**
-	 * The `task.maxEffort` the spawn's effort ceiling ran under; absent when it set none. A level, never the per-model
-	 * resolver. A revive from the stored session reads only whether it is there: it takes `main`'s live ceiling,
-	 * never capped at this level.
-	 */
-	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
 	perCallModel: boolean;
 	/** Absent when the spawn armed no prewalk. */
@@ -213,8 +207,8 @@ type SpawnSpecOptionKeys =
  * `mountedToolNames` as they are once `createAgentSession` returned.
  */
 export interface SpawnSpecInputs {
-	/** The session options the spawn built, with its effort ceiling as the level the spec stores. */
-	options: Pick<CreateAgentSessionOptions, SpawnSpecOptionKeys> & { thinkingLevelCeiling?: Effort };
+	/** The session options the spawn built. */
+	options: Pick<CreateAgentSessionOptions, SpawnSpecOptionKeys>;
 	prompt: Omit<SubagentPromptInputs, UnstoredPromptKeys>;
 	wake: IrcWakeTurnMonitorOptions;
 	/** Identity (`formatModelStringWithRouting`) of the model the session started on; null when none. */
@@ -274,7 +268,6 @@ export function spawnSpecFromSpawn(spawn: SpawnSpecInputs): SubagentSpawnSpec {
 		v: SPAWN_SPEC_VERSION,
 		model: spawn.model,
 		thinkingLevel: options.thinkingLevel ?? null,
-		thinkingLevelCeiling: options.thinkingLevelCeiling,
 		perCallModel: spawn.perCallModel,
 		prewalk: prewalk ? definedMembers({ ...prewalk }) : undefined,
 		settings: spawnSpecSettings(spawn.settings),
@@ -365,7 +358,7 @@ export interface SpawnSpecParts {
 	/** The record holds a spec of {@link SPAWN_SPEC_VERSION}; a spec of another version reads as none. */
 	stored: boolean;
 	model?: { model: string | null; perCallModel: boolean };
-	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null; thinkingLevelCeiling?: Effort };
+	thinking?: { thinkingLevel: ConfiguredThinkingLevel | null };
 	/** Absent where the spawn armed no prewalk, as where the part is malformed. */
 	prewalk?: SpawnSpecPrewalk;
 	settings?: SpawnSpecSettings;
@@ -385,7 +378,6 @@ const isNumber = (value: unknown): value is number => typeof value === "number" 
 const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(isString);
 const isThinkingLevel = (value: unknown): value is ConfiguredThinkingLevel =>
 	typeof value === "string" && parseConfiguredThinkingLevel(value) === value;
-const isEffort = (value: unknown): value is Effort => typeof value === "string" && parseEffort(value) === value;
 const isSchemaMode: Check = value => value === "permissive" || value === "strict";
 const isCacheWarmingMode: Check = value => (CACHE_WARMING_MODES as readonly unknown[]).includes(value);
 const isSchemaSource: Check = value =>
@@ -595,16 +587,13 @@ function isLiveInputName(name: string): name is SpawnLiveInputName {
 export function readSpawnSpec(init: { spawnSpec?: unknown }): SpawnSpecParts {
 	const spec: unknown = init.spawnSpec;
 	if (!isRecord(spec) || spec.v !== SPAWN_SPEC_VERSION) return { stored: false };
-	const { model, perCallModel, thinkingLevel, thinkingLevelCeiling, prewalk, prompt, wake, liveInputs } = spec;
+	// A `thinkingLevelCeiling` an earlier build wrote is ignored: no build reads it.
+	const { model, perCallModel, thinkingLevel, prewalk, prompt, wake, liveInputs } = spec;
 	const agentSystemPrompt = isRecord(prompt) ? prompt.agentSystemPrompt : undefined;
 	return {
 		stored: true,
 		model: (model === null || isString(model)) && isBoolean(perCallModel) ? { model, perCallModel } : undefined,
-		thinking:
-			(thinkingLevel === null || isThinkingLevel(thinkingLevel)) &&
-			(thinkingLevelCeiling === undefined || isEffort(thinkingLevelCeiling))
-				? definedMembers({ thinkingLevel, thinkingLevelCeiling })
-				: undefined,
+		thinking: thinkingLevel === null || isThinkingLevel(thinkingLevel) ? { thinkingLevel } : undefined,
 		prewalk: isPrewalk(prewalk) ? prewalk : undefined,
 		settings: isSettings(spec.settings) ? spec.settings : undefined,
 		tools: isTools(spec.tools) ? spec.tools : undefined,

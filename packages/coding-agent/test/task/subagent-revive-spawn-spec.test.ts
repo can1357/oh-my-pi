@@ -137,7 +137,7 @@ it("revives a subagent whose stored model is gone on the parent's model, unless 
 	});
 });
 
-it("revives on the parent's model at its lowest effort, with a visible notice, where that model is over the ceiling", async () => {
+it("revives an effort-hint record whose stored model is gone on the parent's model, with no effort ceiling, as on main", async () => {
 	const opened = await openReviveEnv({ "task.maxEffort": "low" });
 	env = opened;
 	opened.addModel("mock-thinking", { thinking: true });
@@ -145,7 +145,6 @@ it("revives on the parent's model at its lowest effort, with a visible notice, w
 	const parentModel = opened.addModel("mock-high", { thinking: true, efforts: [Effort.Medium, Effort.High] });
 	const root = opened.createLiveParent({}, parentModel);
 	opened.installColdReviver(root);
-	// An effort hint stores the live `task.maxEffort` as the spawn's ceiling.
 	const spawned = await opened.spawn(
 		opened.taskSpawn(root, "CeilingMiss", { model: "mock/mock-thinking", effort: "lo" }),
 	);
@@ -156,17 +155,11 @@ it("revives on the parent's model at its lowest effort, with a visible notice, w
 	const cold = await opened.revive(spawned.id);
 
 	expect(cold.session.model ? formatModelStringWithRouting(cold.session.model) : undefined).toBe("mock/mock-high");
-	expect(cold.session.thinkingLevel).toBe(Effort.Medium);
-	const notices = cold.session.sessionManager
-		.getEntries()
-		.filter(entry => entry.type === "custom_message" && entry.customType === "effort-ceiling-not-honoured");
-	expect(notices).toHaveLength(1);
-	const [notice] = notices;
-	if (notice?.type !== "custom_message") throw new Error("Expected the ceiling notice");
-	expect(notice.display).toBe(true);
-	for (const named of ['"mock/mock-thinking"', "mock/mock-high", "task.maxEffort=low", "lowest effort, medium"]) {
-		expect(String(notice.content)).toContain(named);
-	}
+	// `main` holds an effort-hint record revived from its stored session to no ceiling: `high` holds.
+	expect(cold.build.options.thinkingLevelCeiling).toBeUndefined();
+	cold.session.setThinkingLevel(Effort.High);
+	expect(cold.session.thinkingLevel).toBe(Effort.High);
+	expect((await opened.wake(cold.session, spawned.id)).reasoning).toBe(Effort.High);
 });
 
 it("keeps an effort set on the live subagent through both revives", async () => {
@@ -311,15 +304,13 @@ it.each([
 	},
 );
 
-it("keeps the parent's lowest effort past an effort the subagent set before the ceiling was lowered", async () => {
+it("restores the effort an effort-hint subagent set live, with no ceiling, after task.maxEffort is lowered, as on main", async () => {
 	const opened = await openReviveEnv({ "task.maxEffort": "high" });
 	env = opened;
 	opened.addModel("mock-thinking", { thinking: true });
-	// The parent's model has no effort at or below the ceiling the revive will read.
 	const parentModel = opened.addModel("mock-high", { thinking: true, efforts: [Effort.Medium, Effort.High] });
 	const root = opened.createLiveParent({}, parentModel);
 	opened.installColdReviver(root);
-	// An effort hint stores the live `task.maxEffort`, high, as the spawn's ceiling.
 	const spawned = await opened.spawn(
 		opened.taskSpawn(root, "SavedHigh", { model: "mock/mock-thinking", effort: "lo" }),
 	);
@@ -332,12 +323,14 @@ it("keeps the parent's lowest effort past an effort the subagent set before the 
 
 	const cold = await opened.revive(spawned.id);
 
+	// As on `main`, the lowered `task.maxEffort` does not hold an effort-hint record revived from its stored session.
 	expect(modelOf(cold.session)).toBe("mock/mock-high");
-	expect(cold.session.thinkingLevel).toBe(Effort.Medium);
-	expect((await opened.wake(cold.session, spawned.id)).reasoning).toBe(Effort.Medium);
+	expect(cold.build.options.thinkingLevelCeiling).toBeUndefined();
+	expect(cold.session.thinkingLevel).toBe(Effort.High);
+	expect((await opened.wake(cold.session, spawned.id)).reasoning).toBe(Effort.High);
 });
 
-it("holds a per-call record that lacks its stored ceiling to the live task.maxEffort", async () => {
+it("holds a per-call record to the live task.maxEffort, ignoring a level an earlier build stored", async () => {
 	const opened = await openReviveEnv({
 		"task.perCallModel": "on",
 		"task.maxEffort": "high",
@@ -353,7 +346,7 @@ it("holds a per-call record that lacks its stored ceiling to the live task.maxEf
 	await opened.park(spawned.id);
 	expect(
 		await editStoredSpawnSpecs(spawned.sessionFile, spec => {
-			delete spec.thinkingLevelCeiling;
+			spec.thinkingLevelCeiling = Effort.High;
 		}),
 	).toBeGreaterThan(0);
 	cfgTaskMaxEffort.override(opened.settings, Effort.Low);
@@ -366,7 +359,7 @@ it("holds a per-call record that lacks its stored ceiling to the live task.maxEf
 });
 
 it.each(["at its spawn", "after a revive in memory", "after a revive from the stored session"] as const)(
-	"holds a subagent to its model's task.maxEffortByModel ceiling %s",
+	"holds a subagent to main's task.maxEffortByModel ceiling %s",
 	async stage => {
 		// The entry caps the subagent's model, mock/mock-thinking, at low; every other model keeps task.maxEffort.
 		const opened = await openReviveEnv({ "task.maxEffortByModel": { "mock-thinking": "low" } });
@@ -386,23 +379,27 @@ it.each(["at its spawn", "after a revive in memory", "after a revive from the st
 			if (stage === "after a revive from the stored session") opened.dropWarmReviver(spawned.id);
 			({ session, build } = await opened.revive(spawned.id));
 		}
-		// What `agent://<id>/effort` writes on the live session: held to the ceiling of the session's model.
 		session.setThinkingLevel(Effort.High);
 		if (stage !== "at its spawn") reasoning = (await opened.wake(session, spawned.id)).reasoning;
 
 		expect(modelOf(session)).toBe("mock/mock-thinking");
-		expect(session.thinkingLevel).toBe(Effort.Low);
-		expect(reasoning).toBe(Effort.Low);
-		// The session keeps the ceiling per model: a fallback onto another model gets task.maxEffort.
-		expect(effortCeilingFor(build?.options.thinkingLevelCeiling, capped)).toBe(Effort.Low);
-		expect(effortCeilingFor(build?.options.thinkingLevelCeiling, opened.spawnModel)).toBe(
-			cfgTaskMaxEffort.get(opened.settings),
-		);
-		// The spawn spec stores a level, the task.maxEffort the spawn ran under, never the per-model resolver.
+		if (stage === "after a revive from the stored session") {
+			// As on `main`: an effort-hint record revived from its stored session has no ceiling.
+			expect(build?.options.thinkingLevelCeiling).toBeUndefined();
+			expect(session.thinkingLevel).toBe(Effort.High);
+			expect(reasoning).toBe(Effort.High);
+		} else {
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(reasoning).toBe(Effort.Low);
+			// The session keeps the ceiling per model: a fallback onto another model gets task.maxEffort.
+			expect(effortCeilingFor(build?.options.thinkingLevelCeiling, capped)).toBe(Effort.Low);
+			expect(effortCeilingFor(build?.options.thinkingLevelCeiling, opened.spawnModel)).toBe(
+				cfgTaskMaxEffort.get(opened.settings),
+			);
+		}
+		// The spawn spec stores no ceiling: no revive reads one.
 		const [record] = await sessionInitRecords(spawned.sessionFile);
-		expect((record?.spawnSpec as Record<string, unknown> | undefined)?.thinkingLevelCeiling).toBe(
-			cfgTaskMaxEffort.get(opened.settings),
-		);
+		expect((record?.spawnSpec as Record<string, unknown> | undefined)?.thinkingLevelCeiling).toBeUndefined();
 	},
 );
 
@@ -423,13 +420,13 @@ const LOW_CEILING_SPAWNS = {
 } as const;
 
 it.each([
-	{ kind: "an effort hint", stage: "in memory", ceiling: Effort.Low },
-	{ kind: "an effort hint", stage: "from the stored session", ceiling: Effort.High },
-	{ kind: "a per-call model", stage: "in memory", ceiling: Effort.Low },
-	{ kind: "a per-call model", stage: "from the stored session", ceiling: Effort.High },
+	{ kind: "an effort hint", stage: "in memory", ceiling: Effort.Low, level: Effort.Low },
+	{ kind: "an effort hint", stage: "from the stored session", ceiling: undefined, level: Effort.High },
+	{ kind: "a per-call model", stage: "in memory", ceiling: Effort.Low, level: Effort.Low },
+	{ kind: "a per-call model", stage: "from the stored session", ceiling: Effort.High, level: Effort.High },
 ] as const)(
 	"holds a subagent spawned with $kind to main's ceiling after task.maxEffort is raised, on a revive $stage",
-	async ({ kind, stage, ceiling }) => {
+	async ({ kind, stage, ceiling, level }) => {
 		const opened = await openReviveEnv(LOW_CEILING_SPAWNS[kind].settings);
 		env = opened;
 		opened.addModel("mock-thinking", { thinking: true });
@@ -446,12 +443,12 @@ it.each([
 		session.setThinkingLevel(Effort.High);
 		const { reasoning } = await opened.wake(session, spawned.id);
 
-		// As on `main`: the revive in memory keeps the spawn's ceiling, low; the one from the stored session takes the
-		// live one, high, never capped at the level its spawn spec stores.
+		// As on `main`: the revive in memory keeps the spawn's ceiling, low; from the stored session a per-call worker
+		// takes the live one, high, and an effort-hint record gets none.
 		expect(modelOf(session)).toBe("mock/mock-thinking");
 		expect(build.options.thinkingLevelCeiling).toBe(ceiling);
-		expect(session.thinkingLevel).toBe(ceiling);
-		expect(reasoning).toBe(ceiling);
+		expect(session.thinkingLevel).toBe(level);
+		expect(reasoning).toBe(level);
 	},
 );
 

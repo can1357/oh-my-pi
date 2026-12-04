@@ -51,20 +51,16 @@ function modelInputs(available: Model | undefined, credentialed = true): ModelIn
 	return { models, modelRegistry };
 }
 
-const coldChoice = (inputs: ModelInputs, mayUseParent: boolean, ceiling?: Effort, fallback: Model = parent) =>
+const cold = (inputs: ModelInputs, mayUseParent: boolean, fallback: Model = parent) =>
 	chooseColdReviveModel({
 		id: "cold",
 		identity: "mock/saved",
 		level: undefined,
 		...inputs,
-		ceiling,
 		fallback,
 		mayUseParent,
 		guard: undefined,
 	});
-
-const cold = async (inputs: ModelInputs, mayUseParent: boolean, ceiling?: Effort, fallback: Model = parent) =>
-	(await coldChoice(inputs, mayUseParent, ceiling, fallback)).model;
 
 const perCall = (
 	inputs: ModelInputs,
@@ -147,41 +143,18 @@ describe("stored subagent model fallback", () => {
 		).rejects.toBe(denied);
 	});
 
-	it("names the cause in the fallback warning: no credential, or over the effort ceiling", async () => {
+	it("names the cause in the fallback warning: no credential, or a per-call worker over the effort ceiling", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		await cold(modelInputs(saved, false), true);
 		expect(warn).toHaveBeenLastCalledWith('Model "mock/saved" has no credential', {
 			subagent: "cold",
 			model: "mock/parent",
 		});
-		await cold(modelInputs(thinkingModel("saved", [Effort.High])), true, Effort.Low);
+		await perCall(modelInputs(thinkingModel("saved", [Effort.High])), true, () => {}, Effort.Low);
 		expect(warn).toHaveBeenLastCalledWith(
 			"mock/saved has no supported thinking effort at or below task.maxEffort=low",
-			{ subagent: "cold", model: "mock/parent" },
+			{ subagent: "per-call", model: "mock/parent" },
 		);
-	});
-
-	it("revives on the parent's model at its lowest effort, with a notice, where that model is over the ceiling too", async () => {
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const highOnly = thinkingModel("saved", [Effort.High]);
-		const highParent = thinkingModel("parent", [Effort.Medium, Effort.High]);
-		expect(await coldChoice(modelInputs(highOnly), true, Effort.Low)).toEqual({
-			model: { kind: "model", model: parent, thinkingLevel: undefined },
-		});
-		const choice = await coldChoice(modelInputs(highOnly), true, Effort.Low, highParent);
-		// The lowest effort holds: no level the transcript records replaces it.
-		expect(choice.model).toEqual({ kind: "model", model: highParent, thinkingLevel: Effort.Medium, levelHeld: true });
-		expect(choice.ceilingNotice).toBe(
-			'mock/saved has no supported thinking effort at or below task.maxEffort=low, and mock/parent has no supported thinking effort at or below task.maxEffort=low: subagent "cold" runs on mock/parent at its lowest effort, medium, above that ceiling.',
-		);
-		// The lowest in canonical order, also for a ladder a model lists out of that order.
-		const unordered = thinkingModel("parent", [Effort.High, Effort.Medium]);
-		expect((await coldChoice(modelInputs(highOnly), true, Effort.Low, unordered)).model).toEqual({
-			kind: "model",
-			model: unordered,
-			thinkingLevel: Effort.Medium,
-			levelHeld: true,
-		});
 	});
 
 	it("falls back from a per-call worker's model over the ceiling, never to a parent model over it", async () => {

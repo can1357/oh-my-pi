@@ -22,7 +22,7 @@ import {
 } from "./revive-harness";
 
 /**
- * The accepted differences between a warm and a cold revive. Only the first is an option of a build that these
+ * The accepted differences between a warm and a cold revive. Only the first and the ninth are options of a build that these
  * routes compare as different; the others name state the builds do not compare, or values that differ only where
  * live state changed since the spawn, which no route here changes.
  */
@@ -33,8 +33,9 @@ const ACCEPTED_DIFFERENCES = [
 	"4. On a later build, the IRC roster: the warm revive can keep the roster that the live prompt showed; the cold revive collects it again.",
 	"5. A live input of a parent that is not live: the cold revive takes the root's.",
 	"6. A custom tool that the cold revive cannot build again: both revives keep it in the tool list; on the cold revive a call to it answers that it is unavailable.",
-	"7. Values the cold revive holds to the live process where they changed since the spawn: the cwd (the live root's, so after the root moves the cold revive builds in its new directory and the warm revive in the spawn's), the wake limits (the tighter of stored and live), the task depth (never shallower than the live parent chain), the credential source and workspace roots (the live parent's), the LSP, IRC and MCP policy (narrowed to the root's), disabled providers, the effort ceiling (the live `task.maxEffort` and `task.maxEffortByModel`, as `main` takes them for a per-call worker; the warm revive keeps the spawn's), and a stored model that cannot start the revive (the live parent's model).",
+	"7. Values the cold revive holds to the live process where they changed since the spawn: the cwd (the live root's, so after the root moves the cold revive builds in its new directory and the warm revive in the spawn's), the wake limits (the tighter of stored and live), the task depth (never shallower than the live parent chain), the credential source and workspace roots (the live parent's), the LSP, IRC and MCP policy (narrowed to the root's), disabled providers, and a stored model that cannot start the revive (the live parent's model).",
 	"8. The extension roots of a spawner that passed none (a vibe worker): the warm revive passes none; the cold revive passes the live parent's with an empty explicit list.",
+	"9. The effort ceiling (thinkingLevelCeiling): the warm revive keeps the spawn's; the cold revive gives an effort-hint subagent none and a per-call worker the live `task.maxEffort` and `task.maxEffortByModel`, as `main`'s revive from the stored session does.",
 ] as const;
 
 /**
@@ -69,7 +70,7 @@ const OPTION_COMPARES = {
 	credentialSourceSessionId: "data",
 	model: "model",
 	thinkingLevel: "data",
-	thinkingLevelCeiling: "data",
+	thinkingLevelCeiling: "accepted",
 	cacheWarming: "data",
 	toolNames: "data",
 	outputSchema: "data",
