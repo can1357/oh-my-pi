@@ -7,11 +7,14 @@
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withOfficialAnthropicEndpoint } from "../helpers/anthropic-endpoint";
@@ -138,6 +141,26 @@ function expectContinues(earlier: MessagesRequest | undefined, later: MessagesRe
 	expect(firstPromptDifference(earlier, later)).toBeUndefined();
 }
 
+/** The request fields besides the prompt that Anthropic keys the cached messages on. */
+function messagesCacheSettings(request: MessagesRequest | undefined) {
+	return { tool_choice: request?.tool_choice, thinking: request?.thinking, output_config: request?.output_config };
+}
+
+/**
+ * Each request after the first continues the one before it and sends its tool choice and thinking settings; a failure
+ * names the request, the first byte where its prompt stops, and the settings it sent.
+ */
+function expectEachContinuesWithSettings(requests: MessagesRequest[]): void {
+	for (const [index, earlier] of requests.slice(0, -1).entries()) {
+		const later = requests[index + 1]!;
+		expect({
+			request: index + 2,
+			difference: firstPromptDifference(earlier, later),
+			settings: messagesCacheSettings(later),
+		}).toEqual({ request: index + 2, difference: undefined, settings: messagesCacheSettings(earlier) });
+	}
+}
+
 interface ProcessOptions extends Omit<Partial<CreateAgentSessionOptions>, "settings"> {
 	/** The gateway's model the session runs on; claude-opus-5-5 unless given. */
 	modelId?: string;
@@ -222,4 +245,150 @@ it("a relaunch after a length-stopped reply and its retry keeps the request pref
 
 	expect(requests).toHaveLength(3);
 	expectContinues(retryRequest, requests[2]);
+}, 60_000);
+
+// `ultrathink` raises the automatic level to the top effort for the prompt that names it, and only for that prompt. On
+// claude-sonnet-4-5, which takes no per-message effort, the ordinary prompt after it must go back to the level the
+// classifier gave the first prompt, even though that changes the request's thinking settings again.
+it("the automatic thinking level goes back to its ordinary effort after an ultrathink prompt", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-ultrathink-");
+	vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+	const requests = mockMessagesFetch();
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("Task 1");
+			await session.prompt("ultrathink Task 2");
+			await session.prompt("Task 3");
+		},
+		{ modelId: "claude-sonnet-4-5", thinkingLevel: AUTO_THINKING },
+	);
+
+	expect(requests).toHaveLength(3);
+	const [ordinary, ultrathink, next] = requests;
+	// Precondition: the `ultrathink` prompt's request thinks on another budget than the first one.
+	expect(ultrathink?.thinking).not.toEqual(ordinary?.thinking);
+	expect(next?.thinking).toEqual(ordinary?.thinking);
+}, 60_000);
+
+// On claude-opus-5-5, which takes per-message effort, each ordinary prompt is classified again. After an `ultrathink`
+// prompt the next ordinary prompt's classification fails: its run must fall back to the level the last ordinary prompt
+// resolved, not to the top effort `ultrathink` asked for that prompt alone.
+it("a failed classification after an ultrathink prompt falls back to the ordinary effort", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-ultrathink-failed-");
+	const classify = vi
+		.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockRejectedValueOnce(new Error("classifier unavailable"));
+	mockMessagesFetch();
+	const levels: (string | undefined)[] = [];
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			for (const text of ["Task 1", "ultrathink Task 2", "Task 3"]) {
+				await session.prompt(text);
+				levels.push(session.agent.state.thinkingLevel);
+			}
+		},
+		{ thinkingLevel: AUTO_THINKING },
+	);
+
+	// Precondition: the classifier ran for the ordinary prompts only, and failed on the second of them.
+	expect(classify).toHaveBeenCalledTimes(2);
+	expect(levels).toEqual([Effort.Low, Effort.Max, Effort.Low]);
+}, 60_000);
+
+/** A session file in `dir` saved on a model no process can restore, so a switch to it falls back to the current one. */
+async function sessionOnUnavailableModel(dir: TempDir): Promise<string> {
+	const file = dir.join("unavailable-model.jsonl");
+	const timestamp = new Date().toISOString();
+	const entries = [
+		{ type: "session", version: 3, id: "unavailable-model", timestamp, cwd: dir.path() },
+		{
+			type: "model_change",
+			id: "entry-1",
+			parentId: null,
+			timestamp,
+			model: "missing/missing-model",
+			role: "default",
+		},
+		{
+			type: "message",
+			id: "entry-2",
+			parentId: "entry-1",
+			timestamp,
+			message: { role: "user", content: "Earlier task", timestamp: Date.parse(timestamp) },
+		},
+	];
+	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return file;
+}
+
+/** A switch to `target` whose host fails on the model fallback warning, so the switch rolls back. */
+async function failedSwitch(session: AgentSession, target: string): Promise<void> {
+	await expect(
+		session.switchSession(target, {
+			onModelFallback: () => {
+				throw new Error("The host could not show the warning");
+			},
+		}),
+	).rejects.toThrow("The host could not show the warning");
+}
+
+// On claude-opus-5-5 at thinking level `auto`, the classifier rates the first prompt `low`. A switch to another session
+// then fails and rolls back, and the next prompt's classification fails: its run must fall back to `low`, the level the
+// last ordinary prompt resolved, as it does without the failed switch.
+it("a failed classification after a session switch that rolled back falls back to the ordinary effort", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-failed-switch-");
+	const classify = vi
+		.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockRejectedValueOnce(new Error("classifier unavailable"));
+	mockMessagesFetch();
+	const levels: (string | undefined)[] = [];
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("Task 1");
+			levels.push(session.agent.state.thinkingLevel);
+			await failedSwitch(session, await sessionOnUnavailableModel(dir));
+			await session.prompt("Task 2");
+			levels.push(session.agent.state.thinkingLevel);
+		},
+		{ thinkingLevel: AUTO_THINKING, hasUI: true },
+	);
+
+	// Precondition: the classifier ran for both prompts, and failed on the second.
+	expect(classify).toHaveBeenCalledTimes(2);
+	expect(levels).toEqual([Effort.Low, Effort.Low]);
+}, 60_000);
+
+// At thinking level `auto` the classifier rates the first prompt `low` and the second `high`. claude-sonnet-4-5 takes no
+// per-message effort: its level goes out as the request's thinking budget, ahead of every cached message, so the
+// second request must keep the first's thinking settings.
+it("the automatic thinking level keeps its effort on a model with no per-message effort control", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-thinking-");
+	vi.spyOn(autoThinkingClassifier, "classifyDifficulty")
+		.mockResolvedValueOnce(Effort.Low)
+		.mockResolvedValueOnce(Effort.High);
+	const requests = mockMessagesFetch();
+	const resolved: (string | undefined)[] = [];
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("Task 1");
+			resolved.push(session.autoResolvedThinkingLevel());
+			await session.prompt("Task 2");
+		},
+		{ modelId: "claude-sonnet-4-5", thinkingLevel: AUTO_THINKING },
+	);
+
+	// Precondition: the classifier's level reached the first request.
+	expect(resolved).toEqual([Effort.Low]);
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
 }, 60_000);
