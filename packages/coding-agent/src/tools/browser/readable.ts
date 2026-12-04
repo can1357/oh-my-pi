@@ -38,8 +38,28 @@ const BLOCK_TAG_NAMES =
 const BLOCK_TAGS = new Set(BLOCK_TAG_NAMES.split(" "));
 /** Never rendered as text; skipped below the extraction root. */
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
-/** Inline styles that hide an element, as Readability reads them. */
-const HIDING_STYLE = /display\s*:\s*none|visibility\s*:\s*hidden/i;
+
+/**
+ * Whether `el` is hidden by its `hidden` or `aria-hidden` attribute or an inline `display: none` or
+ * `visibility: hidden` declaration, the rule `is_hidden` in `crates/web` applies to rendered pages.
+ */
+function isHidden(el: DomNs.Element): boolean {
+	if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") return true;
+	for (const declaration of (el.getAttribute("style") ?? "").split(";")) {
+		const colon = declaration.indexOf(":");
+		if (colon < 0) continue;
+		const property = declaration.slice(0, colon).trim().toLowerCase();
+		const value = declaration
+			.slice(colon + 1)
+			.split("!", 1)[0]!
+			.trim()
+			.toLowerCase();
+		if ((property === "display" && value === "none") || (property === "visibility" && value === "hidden"))
+			return true;
+	}
+	return false;
+}
+
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 
@@ -148,15 +168,10 @@ export async function extractReadableFromHtml(
 			// Readability consumes the document it parses and, finding no article, leaves its body empty.
 			// The chain reads a fresh parse instead, without the elements Readability drops as hidden or never rendered.
 			page = parseHTML(html).document;
-			for (const el of Array.from(page.body?.querySelectorAll("*") ?? [])) {
-				if (
-					SKIP_TAGS.has(el.tagName.toUpperCase()) ||
-					el.hasAttribute("hidden") ||
-					el.getAttribute("aria-hidden") === "true" ||
-					HIDING_STYLE.test(el.getAttribute("style") ?? "")
-				) {
-					el.remove();
-				}
+			const { body, documentElement } = page;
+			if (!body || !documentElement || isHidden(body) || isHidden(documentElement)) return null;
+			for (const el of Array.from(body.querySelectorAll("*"))) {
+				if (SKIP_TAGS.has(el.tagName.toUpperCase()) || isHidden(el)) el.remove();
 			}
 		}
 	}
