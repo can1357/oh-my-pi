@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Auth rules can declare a second registered OAuth callback port with `fallback-port` on `callback`, tried when `port` is in use; `openai-codex` sets 1457 ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
@@ -37,7 +41,6 @@
 - Added serving-engine rules for TensorRT-LLM (`tensorrt-llm`), NVIDIA Dynamo (`dynamo`), LMDeploy (`lmdeploy`), MLX LM (`mlx-lm`), mistral.rs (`mistral.rs`), TabbyAPI (`tabbyapi`), KoboldCpp (`koboldcpp`), LocalAI (`localai`) and Xinference (`xinference`). Each sends thinking on/off and effort the way that engine reads them: template kwargs for Dynamo, LMDeploy, MLX LM, TabbyAPI and LocalAI; a top-level `reasoning_effort` (`none` to turn thinking off) for TensorRT-LLM, mistral.rs and KoboldCpp; and a top-level `enable_thinking` switch for Xinference. MLX LM requests omit `tool_choice`, which its server ignores, and mistral.rs requests do not ask for streamed usage.
 - Added `@oh-my-pi/pi-catalog/compat/endpoint-detection`, which identifies the serving engine or gateway behind a provider endpoint from GET requests only (`/models` plus a few engine-specific routes; no inference requests). It uses the `detect` rules in each provider's rules file and caches the result per provider and base URL: 7 days when an engine was detected, 1 day otherwise.
 - Added `endpointTypes()` to `@oh-my-pi/pi-catalog/compat/providers`: the engine and gateway ids a custom provider can name as its endpoint type, declared by `endpoint-type` in each provider's rules file, and `endpointTypeAliases()` for other engine names that serve the same wire (`aphrodite` → `vllm`).
-- Auth rules can declare a second registered OAuth callback port with `fallback-port` on `callback`, tried when `port` is in use; `openai-codex` sets 1457 ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
 - Added GitHub Copilot’s long-context (`-1m`) models with published per-token pricing. The corresponding base models now use Copilot’s default-tier prompt limits ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - Added GigaAM Multilingual v2 (`local/gigaam-multilingual-v2`), a local dictation model that supports 21 languages ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH)).
 
