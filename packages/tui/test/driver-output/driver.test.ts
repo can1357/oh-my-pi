@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { KeyboardScreenModes, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
-import { ALT_LEAVE, CURSOR_SHOW } from "@oh-my-pi/pi-tui/driver/output/ansi";
-import type { StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
+import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
 
 import { terminalCapabilities } from "../helpers/Utui1";
@@ -40,6 +43,8 @@ class FakeInput implements TerminalInput {
 		this.log.push("stop");
 		this.#port.write("<restore>");
 	}
+	drainInput?: (flush: () => Promise<void>) => Promise<void>;
+	restoreSequence?: () => string;
 
 	onInput(listener: (event: InputEvent) => void): () => void {
 		this.#input = listener;

@@ -241,6 +241,8 @@ export function createTerminalDriver(
 	};
 	// Frames skipped while the terminal is not draining wait for its drain, then repaint.
 	let deferred = false;
+	let restoredNow = false;
+	let pendingNativeClose = "";
 	const backlogged = (): boolean => {
 		if (!stream) return false;
 		const pending = stream.pending();
@@ -317,6 +319,7 @@ export function createTerminalDriver(
 
 	let running = false;
 	let handingBack = false;
+	let released = false;
 	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
 	const stopWriter = (emergency = false): void => {
@@ -325,6 +328,8 @@ export function createTerminalDriver(
 		writer.stop(emergency);
 	};
 	const release = (): void => {
+		if (released) return;
+		released = true;
 		try {
 			terminal.stop();
 		} finally {
@@ -343,8 +348,90 @@ export function createTerminalDriver(
 		} finally {
 			try {
 				if (terminal.drainInput) {
+					let flushed = false;
+					let flushPromise: Promise<void> | undefined;
+					const flush = (): Promise<void> => {
+						const pending = sink.flush();
+						flushPromise = pending;
+						void pending.then(
+							() => {
+								flushed = true;
+								pendingNativeClose = "";
+								writer.clearPendingRestore();
+							},
+							() => {},
+						);
+						return pending;
+					};
 					try {
-						await terminal.drainInput(() => sink.flush());
+						await terminal.drainInput(flush);
+						if (!flushed && !restoredNow) {
+							if (stream?.pending) {
+								let lastPending = stream.pending();
+								let lastProgressAt = performance.now();
+								while (!flushed && !restoredNow) {
+									const slice = Promise.withResolvers<void>();
+									const timer = setTimeout(slice.resolve, 200);
+									timer.unref?.();
+									try {
+										await (flushPromise ? Promise.race([flushPromise, slice.promise]) : slice.promise);
+									} finally {
+										clearTimeout(timer);
+									}
+									if (flushed || restoredNow) break;
+									const currentPending = stream.pending();
+									if (currentPending < lastPending) {
+										lastPending = currentPending;
+										lastProgressAt = performance.now();
+									} else if (performance.now() - lastProgressAt >= 3000) {
+										break;
+									}
+								}
+							} else if (flushPromise) {
+								const slice = Promise.withResolvers<void>();
+								const timer = setTimeout(slice.resolve, 1000);
+								timer.unref?.();
+								try {
+									await Promise.race([flushPromise, slice.promise]);
+								} finally {
+									clearTimeout(timer);
+								}
+							}
+							if (!flushed && !restoredNow) {
+								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
+								if (outcome === "dropped") {
+									if (pendingNativeClose) {
+										sink.write(pendingNativeClose);
+										pendingNativeClose = "";
+									}
+									writer.reemitRestore();
+									const idemp = terminal.idempotentRestoreSequence?.() ?? "";
+									if (idemp) sink.write(idemp);
+									const pops =
+										terminal.popRestoreSequence?.() ??
+										(terminal.idempotentRestoreSequence ? "" : (terminal.restoreSequence?.() ?? ""));
+									if (pops) sink.write(pops);
+								} else if (outcome === "in-flight") {
+									writer.reemitIdempotentRestore();
+									const idemp = terminal.idempotentRestoreSequence?.() ?? "";
+									if (idemp) sink.write(idemp);
+								}
+								if (outcome !== undefined && outcome !== "flushed" && stream?.dropQueued) {
+									const slice = Promise.withResolvers<void>();
+									const timer = setTimeout(slice.resolve, 250);
+									timer.unref?.();
+									try {
+										await Promise.race([sink.flush(), slice.promise]);
+									} finally {
+										clearTimeout(timer);
+									}
+								}
+							}
+						}
+						if (flushed) {
+							writer.clearPendingRestore();
+							pendingNativeClose = "";
+						}
 					} finally {
 						release();
 					}
@@ -393,8 +480,10 @@ export function createTerminalDriver(
 			if (stopping) await stopping;
 			stopping = undefined;
 			running = true;
-			claimTerminal(driver, restoreOwner);
-			dead = false;
+			released = false;
+			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
+			restoredNow = false;
+			pendingNativeClose = "";
 			sessionEpoch++;
 			stream?.asyncWrites?.();
 			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
@@ -440,14 +529,31 @@ export function createTerminalDriver(
 			if (!running && !handingBack) return;
 			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
 			// again: it goes out. A running session drops its stale frames and tears down afresh.
-			const queued = handingBack ? "flush" : "drop";
+			restoredNow = true;
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
 				try {
-					stream?.syncWrites?.(queued);
-					stopWriter(true);
+					if (handingBack) {
+						const outcome = stream?.syncWrites?.("flush");
+						if (outcome === "in-flight") {
+							writer.reemitIdempotentRestore();
+							const idemp = terminal.idempotentRestoreSequence?.() ?? "";
+							if (idemp) sink.write(idemp);
+						}
+						stopWriter(true);
+					} else {
+						const outcome = stream?.syncWrites?.("drop");
+						if (outcome === "dropped") {
+							if (pendingNativeClose) {
+								sink.write(pendingNativeClose);
+								pendingNativeClose = "";
+							}
+							writer.reemitLeaveAlt();
+						}
+						stopWriter(true);
+					}
 				} finally {
 					release();
 				}
@@ -463,6 +569,7 @@ export function createTerminalDriver(
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
 			if (!running) return;
+			if (data.startsWith("\x1b_tsp;x;")) pendingNativeClose += data;
 			writer.writeRaw(data);
 			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
 			if (stream) sampleStall(stream.pending());
