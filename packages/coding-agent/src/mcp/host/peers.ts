@@ -951,7 +951,9 @@ async function probeStdio(
  * Ask a fresh process `server/discover` as its first request, within `boundMs`
  * (scaled from how long the first process took to answer `initialize`).
  * Undefined when the server exits, refuses, stays silent, or does not list
- * 2026-07-28: the handshake-era verdict stands. Only `signal` aborting throws.
+ * 2026-07-28, or when the probe's own time bound runs out meanwhile: the
+ * handshake-era verdict the first process earned stands. Only a cancellation
+ * of `signal` throws.
  */
 async function discoverFirst(
 	spec: McpStdioSpec,
@@ -965,7 +967,8 @@ async function discoverFirst(
 		await upstream.connect(deps.spawn, bounded);
 		return discoverResultOf(await upstream.request("server/discover", { _meta: requestMeta() }, { signal: bounded }));
 	} catch (error) {
-		if (signal.aborted) throw error;
+		const expired = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
+		if (signal.aborted && !expired) throw error;
 		return undefined;
 	} finally {
 		await upstream.close();

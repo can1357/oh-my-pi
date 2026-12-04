@@ -13,8 +13,7 @@
  * session bounds its requests and, on a 401/403, re-resolves its headers and
  * attaches to the unit those headers identify.
  */
-import { setTimeout as delay } from "node:timers/promises";
-import { isRecord, logger, postmortem, readSseEvents, readSseJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, postmortem, readSseEvents, readSseJson, sleepLong } from "@oh-my-pi/pi-utils";
 import {
 	createMCPJsonRpcError,
 	type MCPFailureStage,
@@ -350,12 +349,14 @@ export class HttpUpstream implements MCPTransport {
 		while (this.#connected && !signal.aborted) {
 			try {
 				for await (const event of readSseEvents(body, signal)) {
+					// An event with an id or data shows the stream is live, a polling server's priming
+					// `id:` with empty data included; a bare `retry:` does not.
+					if (event.id !== undefined || event.data !== "") idleReconnects = 0;
 					if (event.id !== undefined) resume.lastEventId = event.id || null;
 					if (event.retry !== undefined) resume.retryMs = event.retry;
 					if (event.data === "") continue;
 					if (!this.#connected) return;
 					for (const message of sseJsonRpcMessages(event.data)) {
-						idleReconnects = 0;
 						this.#dispatchSSEMessage(message);
 					}
 				}
@@ -389,12 +390,11 @@ export class HttpUpstream implements MCPTransport {
 
 	async #reopenSSEListener(resume: SSEResumeState, signal: AbortSignal): Promise<ReadableStream<Uint8Array> | null> {
 		const retryMs = Math.max(MIN_LISTENER_RETRY_MS, Math.min(MAX_LISTENER_RETRY_MS, resume.retryMs));
-		await delay(retryMs, undefined, { signal });
+		await sleepLong(retryMs, signal);
+		// A spec timeout of 0 leaves the reopen unbounded, as it does the first GET.
+		const connectMs = sseConnectTimeoutMs(this.#spec.timeoutMs);
 		const expiry = new AbortController();
-		const timeout = setTimeout(
-			() => expiry.abort(),
-			sseConnectTimeoutMs(this.#spec.timeoutMs) || SSE_CONNECT_TIMEOUT_MS,
-		);
+		const timeout = connectMs > 0 ? setTimeout(() => expiry.abort(), connectMs) : undefined;
 		try {
 			const generated: Record<string, string> = { Accept: "text/event-stream" };
 			if (resume.lastEventId !== null) generated["Last-Event-ID"] = resume.lastEventId;
@@ -424,7 +424,7 @@ export class HttpUpstream implements MCPTransport {
 		if (resume.lastEventId === null) {
 			throw resumeError("SSE stream ended without a resumable event ID");
 		}
-		await delay(resume.retryMs, undefined, { signal });
+		await sleepLong(resume.retryMs, signal);
 		const generated: Record<string, string> = {
 			Accept: "text/event-stream",
 			"Last-Event-ID": resume.lastEventId,

@@ -1326,6 +1326,21 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET"]);
 	});
 
+	it("keeps polling a server that primes each listener with an event id and closes it", async () => {
+		const sixth = Promise.withResolvers<void>();
+		let id = 0;
+		const { url, seen } = serve(() => {
+			if (seen.length === 6) sixth.resolve();
+			return new Response(`id: ${++id}\nretry: 10\ndata:\n\n`, SSE);
+		});
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+
+		await upstream.startSSEListener();
+
+		await withTimeout(sixth.promise, SETTLE_MS, "the listener stopped polling a live server");
+		await upstream.close();
+	});
+
 	it.each<[string, () => Response]>([
 		// Not spec-compliant (a server without a listener should answer 405), but other clients tolerate it.
 		["answers 200 with a JSON body", () => Response.json({ name: "asp", status: "ok" })],
