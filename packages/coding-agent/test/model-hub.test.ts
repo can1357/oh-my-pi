@@ -1391,6 +1391,62 @@ describe("ModelHub", () => {
 			expect(cfgTaskPerCallModelAllow.get(settings.grantAuthority())).toEqual(["openai/gpt-5.6", "openai/gpt-5.5"]);
 		});
 
+		/** Settings whose Global allowlist is `global` and whose project list is `project`, loaded from files. */
+		async function withProjectList(global: string[], project: string[]) {
+			const root = await TempDir.create("@omp-model-hub-");
+			const list = (entries: string[]) => entries.map(entry => `    - ${entry}\n`).join("");
+			await Bun.write(
+				root.join("agent", "config.yml"),
+				`task:\n  perCallModel: on\n${global.length > 0 ? `  perCallModelAllow:\n${list(global)}` : ""}`,
+			);
+			await Bun.write(root.join("project", ".omp", "config.yml"), `task:\n  perCallModelAllow:\n${list(project)}`);
+			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
+			return { root, settings };
+		}
+
+		test("an empty Global list says the project list still narrows per-call picks", async () => {
+			const { root, settings } = await withProjectList([], ["openai/gpt-5.6"]);
+			await using _ = root;
+			withTaskState(settings, [GPT_55, GPT_56], state => {
+				expect(state.taskFootnote()).toContain("project");
+				expect(state.taskFootnote()).not.toContain("any model");
+			});
+		});
+
+		test("removing the last Global entry under a project list reports the project restriction", async () => {
+			await using ui = await nativeShell();
+			const { root, settings } = await withProjectList(["openai/gpt-5.5"], ["openai/gpt-5.6"]);
+			await using _ = root;
+			const statuses: string[] = [];
+			const ctx = {
+				shell: ui.shell,
+				session: {
+					model: GPT_55,
+					modelRegistry: makeRegistry(() => [GPT_55, GPT_56]),
+					scopedModels: [{ model: GPT_55 }],
+					effectiveServiceTier: () => undefined,
+					refreshScopedModels: async () => {},
+				},
+				settings,
+				showStatus: (message: string) => statuses.push(message),
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showModelSelector();
+			const picker = ui.node("picker");
+			const shown = (): TspPickerProps => ui.node("picker").p;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "roles" });
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tab", value: "task" });
+			const item = shown().items!.find(candidate => candidate.label === "openai/gpt-5.5")!;
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: item.id });
+			const remove = shown().actions!.find(action => action.label === "Remove")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: remove.id });
+			expect(cfgTaskPerCallModelAllow.get(settings.grantAuthority())).toEqual([]);
+			expect(statuses.at(-1)).toContain("project");
+			expect(statuses.at(-1)).not.toContain("any granted model");
+		});
+
 		test("a project default role never credits a grant: only operator-owned roles grant per-call picks", () => {
 			const settings = globalSettings();
 			cfgModelRoleStorage.set(settings, "project");

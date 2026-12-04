@@ -714,10 +714,15 @@ export class ModelHubState {
 		return this.source.taskModels !== undefined && this.source.taskModels.allowShadowedBy === undefined;
 	}
 
-	/** The Task models view's bottom line: what an empty list means, else how a listed model gets picked. */
+	/**
+	 * The Task models view's bottom line: what an empty list means, else how a listed model gets picked.
+	 * An empty operator list still leaves the live (project) list narrowing dispatch.
+	 */
 	taskFootnote(): string {
-		return (this.source.taskModels?.allow.length ?? 0) > 0
-			? "A per-call pick needs a listed model that a chat role grants"
+		const taskModels = this.source.taskModels;
+		if ((taskModels?.allow.length ?? 0) > 0) return "A per-call pick needs a listed model that a chat role grants";
+		return (taskModels?.liveAllow.length ?? 0) > 0
+			? "Empty list here, but the project's task.perCallModelAllow still limits per-call picks to the models it lists"
 			: "Empty list: a per-call pick may use any model a chat role grants; add models to narrow it";
 	}
 
