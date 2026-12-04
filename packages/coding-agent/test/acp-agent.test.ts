@@ -940,6 +940,31 @@ describe("ACP agent", () => {
 		expect(modeIds(harness, before)).not.toContain("default");
 	});
 
+	it("keeps running when the client is gone before the bootstrap updates go out", async () => {
+		// A client that disconnects right after `session/new` fails every later write.
+		let disconnected = false;
+		const refused = Promise.withResolvers<void>();
+		const { harness, sessionId } = await openWithFakeTimers(
+			{
+				sessionUpdateHook: () => {
+					if (!disconnected) return;
+					refused.resolve();
+					throw new TypeError("Cannot write to a WritableStream that is closing or closed");
+				},
+			},
+			false,
+		);
+		disconnected = true;
+		await advanceBootstrapGuard();
+		vi.useRealTimers();
+		// Building the command list reads skills and commands from disk: the first write lands later.
+		// An unhandled rejection from that write fails this test.
+		await refused.promise;
+		await Bun.sleep(1);
+		// The session survives the failed delivery.
+		expect(harness.findSession(sessionId)).toBeDefined();
+	});
+
 	it("buffers compaction notifications until the client knows the session", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
 		session.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
