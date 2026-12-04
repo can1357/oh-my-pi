@@ -1,7 +1,7 @@
 import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
 import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
-import { queryByLooseText, roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
+import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
 import type { SelectOptionChoice, SelectResult } from "../select-options";
 import type { Observation } from "../tab-protocol";
 import type { TernSelector } from "./selectors";
@@ -210,9 +210,9 @@ const SEMANTIC_SOURCE = Object.entries(SEMANTIC_QUERY_HANDLERS)
 	.join(",\n");
 
 // Page-side kit body. Plain JS (no eval/new Function/string timers: runs under page CSP) in the
-// scope set up by TERN_KIT_SOURCE, where `loadAria` (fresh ARIA bundle instance), `semantic`, `looseText`,
-// `roleRules`, `INTERACTIVE_ROLES` and `DEFAULT_STYLES` are bound. No backticks or `${` in here: this is a
-// String.raw template.
+// scope set up by TERN_KIT_SOURCE, where `loadAria` (fresh ARIA bundle instance), `semantic`, `roleRules`,
+// `INTERACTIVE_ROLES` and `DEFAULT_STYLES` are bound. No backticks or `${` in here: this is a String.raw
+// template.
 const KIT_BODY = String.raw`
 const STATE_ROLES_CHECKED = new Set(["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"]);
 const SKIP_TAGS = new Set(["script", "style", "template", "noscript", "head", "meta", "link", "title"]);
@@ -334,17 +334,18 @@ const textContentFull = (root, cache) => {
 	cache.set(root, value);
 	return value;
 };
-const textQueryAll = (root, query, cache, out) => {
+// The deepest elements below root whose text satisfies matches.
+const textQueryAll = (root, matches, cache, out) => {
 	let yielded = false;
 	for (const node of Array.from(root.childNodes)) {
 		if (node.nodeType === Node.ELEMENT_NODE && textSuitable(node)) {
 			const before = out.length;
-			textQueryAll(node.shadowRoot || node, query, cache, out);
+			textQueryAll(node.shadowRoot || node, matches, cache, out);
 			if (out.length > before) yielded = true;
 		}
 	}
 	if (yielded) return;
-	if (root.nodeType === Node.ELEMENT_NODE && textSuitable(root) && textContentFull(root, cache).includes(query)) {
+	if (root.nodeType === Node.ELEMENT_NODE && textSuitable(root) && matches(textContentFull(root, cache))) {
 		out.push(root);
 	}
 };
@@ -372,8 +373,15 @@ const resolveAll = sel => {
 			return pierceAll(sel.query);
 		case "text": {
 			const out = [];
-			textQueryAll(document, sel.query, new Map(), out);
-			return out.length > 0 ? out : looseText(document, sel.query);
+			const cache = new Map();
+			textQueryAll(document, text => text.includes(sel.query), cache, out);
+			if (out.length > 0 || !sel.query.trim()) return out;
+			// No exact match: ignore case and read each whitespace run, no-break spaces included, as one space, as the
+			// Chromium handler does (queryByLooseText). Upper case folds each character alone, unlike a final sigma.
+			const fold = text => text.replace(/\s+/g, " ").toUpperCase();
+			const wanted = fold(sel.query);
+			textQueryAll(document, text => fold(text).includes(wanted), cache, out);
+			return out;
 		}
 		case "xpath": {
 			const result = document.evaluate(sel.query, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
@@ -1187,7 +1195,6 @@ export const TERN_KIT_SOURCE = [
 	"};",
 	`const semantic = {\n${SEMANTIC_SOURCE}\n};`,
 	`const roleRules = ${roleRules.toString()};`,
-	`const looseText = ${queryByLooseText.toString()};`,
 	`const INTERACTIVE_ROLES = new Set(${JSON.stringify(INTERACTIVE_ROLES)});`,
 	`const DEFAULT_STYLES = ${JSON.stringify(DEFAULT_STYLE_PROPERTIES)};`,
 	KIT_BODY,

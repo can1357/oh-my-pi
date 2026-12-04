@@ -892,27 +892,37 @@ return {
 <button id="nbsp" onclick="clicked.push(this.id)">Save&nbsp;and&nbsp;Continue</button>
 <button id="upper" style="text-transform:uppercase" onclick="clicked.push(this.id)">Verify Now</button>
 <button id="cased" onclick="clicked.push(this.id)">NEXT STEP</button>
-<span id="exact" onclick="clicked.push(this.id)">Next step</span>`;
+<span id="exact" onclick="clicked.push(this.id)">Next step</span>
+<button id="resign">Resign</button>`;
 		const selectors = ["text/Save and Continue", "text/VERIFY NOW", "text/Next step"];
 		const code = `const counts = [];
 for (const selector of ${JSON.stringify(selectors)}) {
 	counts.push(await tab.count(selector));
 	await tab.click(selector);
 }
+// A space the caller put at the edge of the query stays in the loose match.
+counts.push(await tab.count("text/ Sign"));
 ${INSTALL_TERN_KIT}
 const tern = await tab.evaluate(selectors => selectors.map(selector => {
 	const sel = { engine: "text", query: selector.slice(5) };
 	return [globalThis.__ompTernKit.read(sel, "attr", "id"), globalThis.__ompTernKit.count(sel)];
-}), ${JSON.stringify(selectors)});
-return { clicked: await tab.evaluate(() => window.clicked), counts, tern };`;
+}), [...${JSON.stringify(selectors)}, "text/ Sign"]);
+// A hidden wait reads the same match: the case variant keeps it waiting once the exact label is gone.
+await tab.evaluate(() => document.getElementById("exact").remove());
+const variantShown = await tab.waitForSelector("text/Next step", { state: "hidden", timeout: 1000 }).then(() => "hidden", () => "waiting");
+await tab.evaluate(() => document.getElementById("cased").remove());
+await tab.waitForSelector("text/Next step", { state: "hidden" });
+return { clicked: await tab.evaluate(() => window.clicked), counts, tern, variantShown };`;
 		expect(await runInTab(html, code)).toEqual({
 			clicked: ["nbsp", "upper", "exact"],
-			counts: [1, 1, 1],
+			counts: [1, 1, 1, 0],
 			tern: [
 				["nbsp", 1],
 				["upper", 1],
 				["exact", 1],
+				[null, 0],
 			],
+			variantShown: "waiting",
 		});
 	}, 30_000);
 

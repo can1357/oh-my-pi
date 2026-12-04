@@ -103,83 +103,83 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 }
 
 /**
- * The `text/` match taken when the exact text matches nothing: the deepest elements whose text contains the query once
- * both ignore case and read each run of whitespace, no-break spaces included, as one space. Elements and their text
- * are read as Puppeteer's text engine reads them (form controls by value, open shadow roots included).
+ * The Chromium `text/` match taken when Puppeteer's text engine matches nothing: the deepest elements whose text
+ * contains the query once both ignore case and read each run of whitespace, no-break spaces included, as one space.
+ * The walk and the text are Puppeteer's (`textQuerySelectorAll`, `createTextContent`): light children, then the open
+ * shadow root; form controls by value; script, style and head content skipped.
  */
-export function queryByLooseText(node: QueryNode, selector: string): Element[] {
+export function queryByLooseText(node: QueryNode, selector: string): QueryNode[] {
 	// Upper case maps each character alone (lower case reads a sigma's neighbours), so text folds the same in any span.
-	const fold = (text: string): string => text.replace(/\s+/g, " ").trim().toUpperCase();
+	// Whitespace the caller put at either end stays: `text/ Sign` must not find "Resign".
+	const fold = (text: string): string => text.replace(/\s+/g, " ").toUpperCase();
 	const wanted = fold(selector);
-	const result: Element[] = [];
-	if (!wanted) return result;
-	// A document, element, text node or shadow root of this page; the tool's TypeScript config has no DOM library.
-	type TextNode = {
-		nodeType: number;
-		nodeName: string;
-		nodeValue: string | null;
-		firstChild: TextNode | null;
-		nextSibling: TextNode | null;
-		shadowRoot?: TextNode | null;
-		ownerDocument?: { head: { contains(node: TextNode): boolean } | null } | null;
-		value?: string;
-		type?: string;
-	};
-	const suitable = (element: TextNode): boolean =>
+	const result: QueryNode[] = [];
+	if (!wanted.trim()) return result;
+	const suitable = (element: Element): boolean =>
 		element.nodeName !== "SCRIPT" && element.nodeName !== "STYLE" && !element.ownerDocument?.head?.contains(element);
-	const controlValue = (root: TextNode): string | undefined => {
-		const tag = root.nodeName;
+	// `localName` is lower case in XHTML documents too, where `nodeName` keeps the source's case.
+	const controlValue = (root: QueryNode): string | undefined => {
+		if (root.nodeType !== 1) return undefined;
+		// An element; select, textarea and input carry `value`, input also `type`.
+		const control = root as Element & { value?: string; type?: string };
+		const tag = control.localName;
 		const valued =
-			tag === "SELECT" ||
-			tag === "TEXTAREA" ||
-			(tag === "INPUT" && !["checkbox", "image", "radio"].includes(root.type ?? ""));
-		return valued ? (root.value ?? "") : undefined;
+			tag === "select" ||
+			tag === "textarea" ||
+			(tag === "input" && !["checkbox", "image", "radio"].includes(control.type ?? ""));
+		return valued ? (control.value ?? "") : undefined;
 	};
+	// An element's open shadow root; Puppeteer's node types do not name the field.
+	const shadowOf = (root: QueryNode): QueryNode | null =>
+		root.nodeType === 1 ? ((root as Element & { shadowRoot?: QueryNode | null }).shadowRoot ?? null) : null;
 	// The page's text in one pass: an element's text lies inside it unless the element is a select's option, so with
 	// no select a page whose text lacks the query has no match and the per-element walk below is skipped.
 	const pieces: string[] = [];
 	let hasSelect = false;
-	const gather = (root: TextNode): void => {
+	const gather = (root: QueryNode): void => {
 		const value = controlValue(root);
 		if (value !== undefined) {
 			pieces.push(value);
-			if (root.nodeName === "SELECT") hasSelect = true;
+			if ((root as Element).localName === "select") hasSelect = true;
 			return;
 		}
 		for (let child = root.firstChild; child; child = child.nextSibling) {
 			if (child.nodeType === 3) pieces.push(child.nodeValue ?? "");
-			else if (child.nodeType === 1 && suitable(child)) gather(child);
+			else if (child.nodeType === 1 && suitable(child as Element)) gather(child);
 		}
-		if (root.shadowRoot) gather(root.shadowRoot);
+		const shadow = shadowOf(root);
+		if (shadow) gather(shadow);
 	};
-	gather(node as unknown as TextNode);
+	gather(node);
 	if (!hasSelect && !fold(pieces.join("")).includes(wanted)) return result;
-	const texts = new Map<TextNode, string>();
-	const textOf = (root: TextNode): string => {
+	const texts = new Map<QueryNode, string>();
+	const textOf = (root: QueryNode): string => {
 		let text = texts.get(root) ?? controlValue(root);
 		if (text !== undefined) return text;
 		text = "";
 		for (let child = root.firstChild; child; child = child.nextSibling) {
 			if (child.nodeType === 3) text += child.nodeValue ?? "";
-			else if (child.nodeType === 1 && suitable(child)) text += textOf(child);
+			else if (child.nodeType === 1 && suitable(child as Element)) text += textOf(child);
 		}
-		if (root.shadowRoot) text += textOf(root.shadowRoot);
+		const shadow = shadowOf(root);
+		if (shadow) text += textOf(shadow);
 		texts.set(root, text);
 		return text;
 	};
 	// Like Puppeteer's engine, an element matches only when none of its descendants does.
-	const visit = (root: TextNode): boolean => {
+	const visit = (root: QueryNode): boolean => {
 		let found = false;
 		for (let child = root.firstChild; child; child = child.nextSibling) {
-			if (child.nodeType === 1 && visit(child)) found = true;
+			if (child.nodeType === 1 && suitable(child as Element) && visit(child)) found = true;
 		}
-		if (root.shadowRoot && visit(root.shadowRoot)) found = true;
+		const shadow = shadowOf(root);
+		if (shadow && visit(shadow)) found = true;
 		if (found) return true;
-		if (root.nodeType !== 1 || !suitable(root) || !fold(textOf(root)).includes(wanted)) return false;
-		result.push(root as unknown as Element);
+		if (root.nodeType !== 1 || !suitable(root as Element) || !fold(textOf(root)).includes(wanted)) return false;
+		result.push(root);
 		return true;
 	};
-	visit(node as unknown as TextNode);
+	visit(node);
 	return result;
 }
 
@@ -982,11 +982,11 @@ interface QueryHandlerRegistry {
 
 /** What the page-side `PuppeteerUtil` (`@internal` upstream) gives the `text/` handler's statics. */
 interface PageTextQueries {
-	textQuerySelectorAll(node: unknown, selector: string): Iterable<Element>;
+	textQuerySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode>;
 	customQuerySelectors: {
 		get(name: "text"): {
-			querySelectorAll(node: unknown, selector: string): Element[];
-			querySelector(node: unknown, selector: string): Element | null;
+			querySelectorAll(node: QueryNode, selector: string): QueryNode[];
+			querySelector(node: QueryNode, selector: string): QueryNode | null;
 		};
 	};
 }
@@ -1010,7 +1010,7 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 		// match only when that yields nothing.
 		Puppeteer.registerCustomQueryHandler("text", { queryAll: queryByLooseText });
 		Object.assign(registry.get("text")!, {
-			querySelectorAll: function* (node: unknown, selector: string, util: PageTextQueries): Iterable<Element> {
+			querySelectorAll: function* (node: QueryNode, selector: string, util: PageTextQueries): Iterable<QueryNode> {
 				let found = false;
 				for (const element of util.textQuerySelectorAll(node, selector)) {
 					found = true;
@@ -1018,7 +1018,7 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 				}
 				if (!found) yield* util.customQuerySelectors.get("text").querySelectorAll(node, selector);
 			},
-			querySelector: (node: unknown, selector: string, util: PageTextQueries): Element | null => {
+			querySelector: (node: QueryNode, selector: string, util: PageTextQueries): QueryNode | null => {
 				for (const element of util.textQuerySelectorAll(node, selector)) return element;
 				return util.customQuerySelectors.get("text").querySelector(node, selector);
 			},
