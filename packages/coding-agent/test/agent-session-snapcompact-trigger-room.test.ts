@@ -65,10 +65,15 @@ function expectOnlySummarized(session: AgentSession): void {
 	expect(latestArchive(session)).toBeUndefined();
 }
 
-/** A session whose discarded history needs `turns × ~2.6k` chars of archive; `live` loads it into the agent. */
-function createSession(model: Model, overrides: Record<string, unknown>, turns = 64, live = false) {
+/** A session whose discarded history needs `turns × ~2.6k` chars of archive (of `filler`); `live` loads it into the agent. */
+function createSession(
+	model: Model,
+	overrides: Record<string, unknown>,
+	turns = 64,
+	live = false,
+	filler = FILLER.repeat(64),
+) {
 	const sessionManager = SessionManager.inMemory();
-	const filler = FILLER.repeat(64);
 	for (let i = 0; i < turns; i++) {
 		const timestamp = Date.now() - (turns - i) * 1000;
 		sessionManager.appendMessage({
@@ -388,25 +393,33 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expectInTargetBand(session);
 	});
 
-	it("cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots", async () => {
-		const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500);
-		const compact = snapcompact.compact;
-		const calls: number[] = [];
-		vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
-			calls.push(options?.maxFrames ?? -1);
-			return compact(preparation, calls.length === 1 ? { ...options, maxFrames: 30 } : options);
-		});
+	it.each([
+		{ name: "English", filler: undefined },
+		// CJK tokenizes at several times the chars-per-token estimate, so the cut-back measures the text per frame:
+		// priced at ~4 chars a token the overshoot would cut a 30-frame render to one.
+		{ name: "CJK", filler: "请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(40) },
+	])(
+		"cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots: $name",
+		async ({ filler }) => {
+			const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500, false, filler);
+			const compact = snapcompact.compact;
+			const calls: number[] = [];
+			vi.spyOn(snapcompact, "compact").mockImplementation((preparation, options) => {
+				calls.push(options?.maxFrames ?? -1);
+				return compact(preparation, calls.length === 1 ? { ...options, maxFrames: 30 } : options);
+			});
 
-		await session.compact(undefined, { mode: "snapcompact" });
+			await session.compact(undefined, { mode: "snapcompact" });
 
-		// Measured as the text it reads, the overshoot is cut back under the target...
-		expect(calls.length).toBeGreaterThanOrEqual(2);
-		expect(compactions(session).at(-1)?.tokensAfter).toBeLessThanOrEqual(TARGET * 100_000);
-		// ...at the text each frame holds, so it keeps the frames the plan fit, not one.
-		const [planned = 0] = calls;
-		expect(planned).toBeGreaterThan(1);
-		expect(latestArchive(session)?.frames.length).toBeGreaterThanOrEqual(planned);
-	});
+			// Measured as the text it reads, the overshoot is cut back under the target...
+			expect(calls.length).toBeGreaterThanOrEqual(2);
+			expect(compactions(session).at(-1)?.tokensAfter).toBeLessThanOrEqual(TARGET * 100_000);
+			// ...at the text each frame holds, so it keeps the frames the plan fit, not one.
+			const [planned = 0] = calls;
+			expect(planned).toBeGreaterThan(1);
+			expect(latestArchive(session)?.frames.length).toBeGreaterThanOrEqual(planned);
+		},
+	);
 
 	it("lands a real archive under the target, priced as the trigger counts it", async () => {
 		const { session } = createSession(OPUS, { "compaction.thresholdTokens": 100_000 }, 500);

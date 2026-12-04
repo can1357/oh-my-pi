@@ -4610,7 +4610,8 @@ export class SessionMaintenance {
 	 *   `pendingTokens` (a pre-prompt pass's prompt, not yet in the session):
 	 *   the cap reserves text from an estimate that can run short, so the fit
 	 *   drops the measured excess at the archive's mean frame price (for a
-	 *   reader of text in place of frames, the text a frame holds).
+	 *   reader of text in place of frames, the measured text a frame holds:
+	 *   {@link #textFramesThatFit}).
 	 * A single frame cannot shrink further, so 60% is a sizing target, not a
 	 * guarantee. A payload still over budget is logged and rejected (`undefined`), and
 	 * passes that need the recovery band reject a context above it
@@ -4643,10 +4644,11 @@ export class SessionMaintenance {
 				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
 				pendingTokens;
 			if (projected > targetTokens && frames > 1) {
-				const perFrame = readsFrames
-					? this.#snapcompactArchiveFrameTokens(archive) / frames
-					: archiveTextTokens(archive.frames.reduce((sum, frame) => sum + frame.chars, 0) / frames);
-				maxFrames = Math.min(maxFrames, Math.max(1, frames - Math.ceil((projected - targetTokens) / perFrame)));
+				const fit = readsFrames
+					? frames -
+						Math.ceil((projected - targetTokens) / (this.#snapcompactArchiveFrameTokens(archive) / frames))
+					: this.#textFramesThatFit(archive, projected, targetTokens);
+				maxFrames = Math.min(maxFrames, Math.max(1, fit));
 			}
 			if (maxFrames < 1 || maxFrames >= frames) break;
 			logger.debug("Snapcompact re-rendering the archive at fewer frames", {
@@ -4686,6 +4688,30 @@ export class SessionMaintenance {
 			return undefined;
 		}
 		return result;
+	}
+
+	/**
+	 * Frames of `archive` a reader of its text keeps within `targetTokens` of a
+	 * context measured at `projectedTokens`, at the text each imaged frame holds
+	 * as the tokenizer counts it (dense text such as CJK costs several times the
+	 * chars-per-token estimate). `readBudget` is the reader's text budget when
+	 * the measure read the archive through it (it may cut the archive short of
+	 * its source, so the room is estimated from that budget); the caller's next
+	 * render measures it again.
+	 */
+	#textFramesThatFit(
+		archive: snapcompact.Archive,
+		projectedTokens: number,
+		targetTokens: number,
+		readBudget?: number,
+	): number {
+		const text = archive.text ?? "";
+		const imaged = text.slice(archive.textHead?.length ?? 0, text.length - (archive.textTail?.length ?? 0));
+		const sourceTokens = this.#tokenizer.countTokens(text);
+		const imagedTokens = this.#tokenizer.countTokens(imaged);
+		const readTokens = Math.min(sourceTokens, readBudget ?? sourceTokens);
+		const room = targetTokens - (projectedTokens - readTokens) - (sourceTokens - imagedTokens);
+		return Math.floor((room * archive.frames.length) / imagedTokens);
 	}
 
 	/**
@@ -5438,18 +5464,13 @@ export class SessionMaintenance {
 			});
 			// A reader of the archive's text reads more per frame than the frame's planned price when the middle
 			// foveates into the denser companion shape or the text tokenizes densely (CJK): render again (at most
-			// twice) with the frames the room under the band holds at the measured text per frame. The reader's
-			// text budget may cut the archive short of its source, so the room is estimated from that budget and
-			// the next render measures it again.
+			// twice) with the frames the room under the band holds at the measured text per frame.
 			const frames = rebuilt.frames.length;
 			if (render === 2 || !readsText || band === undefined || tokensAfter <= band || frames <= 1) break;
-			const text = rebuilt.text ?? "";
-			const imaged = text.slice(rebuilt.textHead?.length ?? 0, text.length - (rebuilt.textTail?.length ?? 0));
-			const sourceTokens = this.#tokenizer.countTokens(text);
-			const imagedTokens = this.#tokenizer.countTokens(imaged);
-			const readTokens = Math.min(sourceTokens, this.#archiveTextBudget(model) ?? sourceTokens);
-			const room = band - (tokensAfter - readTokens) - (sourceTokens - imagedTokens);
-			maxFrames = Math.min(frames - 1, Math.floor((room * frames) / imagedTokens));
+			maxFrames = Math.min(
+				frames - 1,
+				this.#textFramesThatFit(rebuilt, tokensAfter, band, this.#archiveTextBudget(model)),
+			);
 			if (maxFrames < 1) break;
 		}
 		if (!result || !rebuilt) return undefined;
