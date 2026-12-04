@@ -34,7 +34,7 @@ import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
-import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import { installLegacyPiSpecifierShim, loadLegacyPiModuleWithSourceSnapshot } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
@@ -49,6 +49,8 @@ import type {
 	ExtensionFactory,
 	ExtensionRuntime as IExtensionRuntime,
 	LoadExtensionsResult,
+	LoadedSourceProvenance,
+	LoadedSourceProvenanceSnapshot,
 	MessageRenderer,
 	PreparedExtension,
 	ProviderConfig,
@@ -203,6 +205,58 @@ export class ExtensionRuntime implements IExtensionRuntime {
  * Registration methods write to the extension object.
  * Action methods delegate to the shared runtime.
  */
+const MAX_LOADED_SOURCE_PROVENANCE_IDS = 16;
+
+/** Validate one requested id: entry-relative, forward-slash, no absolute path or traversal. */
+function normalizeRequestedSourceModuleId(moduleId: unknown): string {
+	if (typeof moduleId !== "string" || moduleId.length === 0) {
+		throw new TypeError("getLoadedSourceProvenance: module ids must be non-empty strings");
+	}
+	if (
+		moduleId.startsWith("/") ||
+		moduleId.startsWith("\\") ||
+		/^[A-Za-z]:/.test(moduleId) ||
+		path.isAbsolute(moduleId)
+	) {
+		throw new TypeError(`getLoadedSourceProvenance: module id must be relative: ${moduleId}`);
+	}
+	const segments = moduleId.split(/[\\/]/);
+	if (segments.includes("..")) {
+		throw new TypeError(`getLoadedSourceProvenance: module id must not traverse: ${moduleId}`);
+	}
+	return moduleId.replaceAll("\\", "/");
+}
+
+/**
+ * Answer fingerprints for the requested ids from this binding's immutable
+ * snapshot. The API never consults the live registry, so a later reload cannot
+ * relabel the sources a prepared factory was imported from.
+ */
+function buildLoadedSourceProvenance(
+	snapshot: LoadedSourceProvenanceSnapshot | undefined,
+	moduleIds: readonly string[],
+): LoadedSourceProvenance {
+	if (!Array.isArray(moduleIds)) {
+		throw new TypeError("getLoadedSourceProvenance: moduleIds must be an array");
+	}
+	if (moduleIds.length > MAX_LOADED_SOURCE_PROVENANCE_IDS) {
+		throw new RangeError(
+			`getLoadedSourceProvenance: at most ${MAX_LOADED_SOURCE_PROVENANCE_IDS} module ids per call`,
+		);
+	}
+	return {
+		schemaVersion: 1,
+		generation: snapshot?.generation ?? "unbound",
+		algorithm: "sha256",
+		coverage: "requested-modules",
+		modules: moduleIds.map(moduleId => {
+			const id = normalizeRequestedSourceModuleId(moduleId);
+			const sha256 = snapshot?.modules.get(id);
+			return sha256 === undefined ? { id, status: "unknown" as const } : { id, status: "loaded" as const, sha256 };
+		}),
+	};
+}
+
 class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	readonly logger = logger;
 	readonly typebox = TypeBox;
@@ -222,8 +276,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	constructor(
 		private readonly extension: Extension,
 		private readonly runtime: IExtensionRuntime,
-		private readonly cwd: string,
+	private readonly cwd: string,
 		public readonly events: EventBus,
+		private readonly sourceSnapshot?: LoadedSourceProvenanceSnapshot,
 	) {
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
@@ -241,6 +296,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		const list = this.extension.handlers.get(event) ?? [];
 		list.push(handler);
 		this.extension.handlers.set(event, list);
+	}
+
+	getLoadedSourceProvenance(moduleIds: readonly string[]): LoadedSourceProvenance {
+		return buildLoadedSourceProvenance(this.sourceSnapshot, moduleIds);
 	}
 
 	registerTool<TParams extends TSchema = TSchema, TDetails = unknown>(tool: ToolDefinition<TParams, TDetails>): void {
@@ -497,10 +556,11 @@ async function runExtensionFactory(
 export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const module = (await withHostGuard(
-			() => loadLegacyPiModule(resolvedPath),
+		const loaded = await withHostGuard(
+			() => loadLegacyPiModuleWithSourceSnapshot(resolvedPath),
 			resolvedPath,
-		)) as LoadedExtensionModule;
+		);
+		const module = loaded.module as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
 		if (typeof factory !== "function") {
@@ -512,7 +572,13 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return {
+			path: extensionPath,
+			factory,
+			resolvedPath,
+			error: null,
+			sourceSnapshot: loaded.sourceSnapshot,
+		};
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
@@ -532,7 +598,7 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, imported.sourceSnapshot);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime), imported.resolvedPath);
 
 		return { extension, error: null };

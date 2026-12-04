@@ -17,6 +17,7 @@ import {
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
+import type { LoadedSourceProvenanceSnapshot } from "../extensions/types";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
 
@@ -59,6 +60,8 @@ interface ExtensionSpecifierReference {
 	readonly specifier: string;
 	readonly start: number;
 	readonly end: number;
+	/** Set for `import(...)`: the edge is lazy and does not evaluate the target eagerly. */
+	readonly dynamic?: boolean;
 }
 
 function parseExtensionSource(source: string, importerPath: string): ParseResult {
@@ -467,7 +470,7 @@ function collectExtensionSpecifierReferences(
 	ast: ParseResult = parseExtensionSource(source, importerPath),
 ): ExtensionSpecifierReference[] {
 	const references: ExtensionSpecifierReference[] = [];
-	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown): void => {
+	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown, dynamic = false): void => {
 		const node = asAstNode(literal);
 		if (
 			node?.type === "StringLiteral" &&
@@ -475,7 +478,7 @@ function collectExtensionSpecifierReferences(
 			typeof node.start === "number" &&
 			typeof node.end === "number"
 		) {
-			references.push({ kind, specifier: node.value, start: node.start, end: node.end });
+			references.push({ kind, specifier: node.value, start: node.start, end: node.end, dynamic });
 		}
 	};
 	const createRequireBindings = new Set<string>();
@@ -508,7 +511,7 @@ function collectExtensionSpecifierReferences(
 		) {
 			record("import", node.source);
 		} else if (node.type === "ImportExpression") {
-			record("import", node.source);
+			record("import", node.source, true);
 		} else if (node.type === "TSImportEqualsDeclaration") {
 			const moduleReference = asAstNode(node.moduleReference);
 			if (moduleReference?.type === "TSExternalModuleReference") {
@@ -517,7 +520,7 @@ function collectExtensionSpecifierReferences(
 		} else if (node.type === "CallExpression") {
 			const callee = asAstNode(node.callee);
 			if (callee?.type === "Import") {
-				record("import", nodeArgument(node, 0));
+				record("import", nodeArgument(node, 0), true);
 			} else if (isIdentifier(callee, "require") && !scopeHasBinding(scope, REQUIRE_BINDING)) {
 				record("require", nodeArgument(node, 0));
 			} else if (isCreateRequireInvocation(callee, createRequireBindings, moduleNamespaceBindings)) {
@@ -1628,6 +1631,11 @@ class ExtensionGraphSources {
 		return source;
 	}
 
+	/** Raw source promises for every module read during this walk, in read order. */
+	entries(): IterableIterator<[string, Promise<string>]> {
+		return this.#sources.entries();
+	}
+
 	analyze(modulePath: string): Promise<ExtensionSourceAnalysis> {
 		let analysis = this.#analyses.get(modulePath);
 		if (!analysis) {
@@ -2228,6 +2236,10 @@ interface ExtensionModuleGraph {
 	readonly cacheBustResolvedImportModules: Set<string>;
 	readonly commonJsPaths: Set<string>;
 	readonly synchronousSourcePaths: Set<string>;
+	/** Raw bytes read for each graph module; hooks may not fire for pre-resolved paths. */
+	readonly rawSources: Map<string, string>;
+	/** Modules an eager import reaches; dynamic-import-only modules stay out. */
+	readonly evaluatedModules: Set<string>;
 }
 
 /**
@@ -2248,6 +2260,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
 	const sources = new ExtensionGraphSources();
+	const eagerEdges = new Map<string, string[]>();
 	const queue: Array<{
 		file: string;
 		cacheBustResolvedImports: boolean;
@@ -2412,6 +2425,11 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					const queuedCacheBust = queuedCacheBustResolvedImports.get(resolved) ?? false;
 					const mergedCacheBust = queuedCacheBust || nextCacheBustResolvedImports;
 					queuedCacheBustResolvedImports.set(resolved, mergedCacheBust);
+					if (reference.kind === "require" || reference.dynamic !== true) {
+						const eager = eagerEdges.get(file) ?? [];
+						if (!eager.includes(resolved)) eager.push(resolved);
+						eagerEdges.set(file, eager);
+					}
 					const queuedModuleKind = queuedModuleKinds.get(resolved);
 					const mergedEsmBranch = queuedEsmBranchPaths.has(resolved) || resolvedEsmBranch;
 					const mergedModuleKind =
@@ -2444,6 +2462,16 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 		}
 	}
+	const evaluatedModules = new Set<string>();
+	const reachable = [entryRealPath];
+	while (reachable.length > 0) {
+		const file = reachable.pop();
+		if (file === undefined || evaluatedModules.has(file)) continue;
+		evaluatedModules.add(file);
+		for (const dependency of eagerEdges.get(file) ?? []) {
+			if (modules.has(dependency) && !evaluatedModules.has(dependency)) reachable.push(dependency);
+		}
+	}
 	for (const [modulePath, source] of modules) {
 		if (commonJsPaths.has(modulePath)) {
 			modules.set(
@@ -2457,10 +2485,16 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			modules.set(modulePath, await rewriteLegacyExtensionSource(source, modulePath));
 		}
 	}
+	const rawSources = new Map<string, string>();
+	for (const [modulePath, source] of sources.entries()) {
+		rawSources.set(modulePath, await source);
+	}
 	return {
 		modules,
 		commonJsPaths,
 		synchronousSourcePaths,
+		rawSources,
+		evaluatedModules,
 		cacheBustResolvedImportModules: new Set(
 			[...queuedCacheBustResolvedImports]
 				.filter(([modulePath, enabled]) => enabled && modules.has(modulePath))
@@ -2526,6 +2560,71 @@ async function prepareGraphCommonJsModule(modulePath: string, source: string): P
  * loaders stay synchronous because Bun rejects `require()` targets backed by
  * async `onLoad` callbacks.
  */
+
+/** Latest capture per entry real path, replaced only by a generation that delivered modules. */
+const extensionSourceSnapshots = new Map<string, LoadedSourceProvenanceSnapshot>();
+/** In-flight captures keyed by entry real path; hooks record what the import actually consumes. */
+const activeExtensionSourceCaptures = new Map<
+	string,
+	{ readonly generation: string; readonly modules: Map<string, string> }
+>();
+
+function sha256Hex(source: string): string {
+	return new Bun.CryptoHasher("sha256").update(source).digest("hex");
+}
+
+/** Entry-relative forward-slash id, or `null` for the entry's own directory or an outside module. */
+function extensionSourceModuleId(entryRealPath: string, modulePath: string): string | null {
+	const relative = path.relative(path.dirname(entryRealPath), modulePath);
+	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+		return null;
+	}
+	return relative.split(path.sep).join("/");
+}
+
+/**
+ * Record source exactly as a load hook delivers it. Hooks run only for modules
+ * the import actually evaluates, so a discovered-but-lazy module never enters
+ * the capture; hashing here avoids a second disk read.
+ */
+function recordExtensionSourceFingerprint(entryRealPath: string, modulePath: string, source: string): void {
+	const capture = activeExtensionSourceCaptures.get(entryRealPath);
+	if (!capture) return;
+	const moduleId = extensionSourceModuleId(entryRealPath, modulePath);
+	if (!moduleId) return;
+	capture.modules.set(moduleId, sha256Hex(source));
+}
+
+/**
+ * Keep the snapshot for this import, or, when the module cache served every
+ * module without a hook (shared `reload: false` identity), keep the original
+ * generation instead of relabeling cached sources as a new load. Modules the
+ * walk read but no hook delivered are fingerprinted from the walk's raw bytes
+ * only when an eager import reached them; a dynamic-import-only module stays
+ * unknown until its own import evaluates it.
+ */
+function finishExtensionSourceCapture(
+	entryRealPath: string,
+	capture: { readonly generation: string; readonly modules: Map<string, string> },
+	rawSources: ReadonlyMap<string, string>,
+	evaluatedModules: ReadonlySet<string>,
+): LoadedSourceProvenanceSnapshot {
+	if (capture.modules.size === 0) {
+		// No hook delivered anything: Bun served the whole graph from its module
+		// cache, so this is the same identity, not a new generation.
+		return extensionSourceSnapshots.get(entryRealPath) ?? { generation: capture.generation, modules: capture.modules };
+	}
+	for (const [modulePath, source] of rawSources) {
+		const moduleId = extensionSourceModuleId(entryRealPath, modulePath);
+		if (!moduleId || capture.modules.has(moduleId)) continue;
+		if (!evaluatedModules.has(modulePath)) continue;
+		capture.modules.set(moduleId, sha256Hex(source));
+	}
+	const snapshot: LoadedSourceProvenanceSnapshot = { generation: capture.generation, modules: capture.modules };
+	extensionSourceSnapshots.set(entryRealPath, snapshot);
+	return snapshot;
+}
+
 async function installExtensionGraphHook(
 	entryRealPath: string,
 	modules: Map<string, string>,
@@ -2559,6 +2658,7 @@ async function installExtensionGraphHook(
 					// `ensureExtensionGraphHook` refreshes it on every (re)load.
 					const synchronousSource = synchronousModuleSources.get(sourcePath);
 					if (synchronousSource !== undefined) {
+						recordExtensionSourceFingerprint(entryRealPath, sourcePath, synchronousSource);
 						return { contents: synchronousSource, loader: getLoader(sourcePath) };
 					}
 					const cached = asyncModules.get(sourcePath);
@@ -2572,8 +2672,10 @@ async function installExtensionGraphHook(
 						} else {
 							raw = await Bun.file(sourcePath).text();
 						}
+						recordExtensionSourceFingerprint(entryRealPath, sourcePath, raw);
+						const rewritten = await rewriteLegacyExtensionSource(raw, sourcePath, mtimeTag, resolvedImportMtimeTag);
 						return {
-							contents: await rewriteLegacyExtensionSource(raw, sourcePath, mtimeTag, resolvedImportMtimeTag),
+							contents: rewritten,
 							loader: getLoader(sourcePath),
 						};
 					})();
@@ -2593,6 +2695,10 @@ async function installExtensionGraphHook(
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
 					const moduleExports = evaluateGraphCommonJs(sourcePath);
+					const deliveredSource = commonJsModuleDefinitions.get(sourcePath)?.source;
+					if (deliveredSource !== undefined) {
+						recordExtensionSourceFingerprint(entryRealPath, sourcePath, deliveredSource);
+					}
 					const moduleNamespace: Record<string, unknown> = Object.create(null);
 					moduleNamespace.default = moduleExports;
 					if (
@@ -2625,6 +2731,7 @@ async function installExtensionGraphHook(
 					if (source === undefined) {
 						throw new Error(`Missing pre-rewritten synchronous extension source: ${sourcePath}`);
 					}
+					recordExtensionSourceFingerprint(entryRealPath, sourcePath, source);
 					return { contents: source, loader: getLoader(sourcePath) };
 				});
 			},
@@ -2641,12 +2748,16 @@ async function installExtensionGraphHook(
  * Returns a clearable handle to drop cached sources that weren't consumed
  * during the initial load; `undefined` when no new modules were discovered.
  */
-async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(): void } | undefined> {
+async function ensureExtensionGraphHook(
+	entryRealPath: string,
+): Promise<{ clear(): void; rawSources: ReadonlyMap<string, string>; evaluatedModules: ReadonlySet<string> }> {
 	const {
 		modules: currentModules,
 		commonJsPaths,
 		cacheBustResolvedImportModules: discoveredCacheBustModules,
 		synchronousSourcePaths,
+		rawSources,
+		evaluatedModules,
 	} = await collectExtensionModules(entryRealPath);
 	let cacheBustResolvedImportModules = extensionGraphCacheBustResolvedImportModules.get(entryRealPath);
 	if (!cacheBustResolvedImportModules) {
@@ -2691,7 +2802,7 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
 		}
 	}
 	if (pendingModules.size === 0 && commonJsPaths.size === 0) {
-		return undefined;
+		return { clear() {}, rawSources, evaluatedModules };
 	}
 
 	let asyncModules = new Map<string, string>();
@@ -2715,6 +2826,8 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
 				commonJsModuleCache.delete(modulePath);
 			}
 		},
+		rawSources,
+		evaluatedModules,
 	};
 }
 
@@ -2732,15 +2845,23 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
  * imports keep their plain paths, so Bun evaluates them once per process and
  * every importer shares them, as a native `import()` would.
  */
-export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+export async function loadLegacyPiModuleWithSourceSnapshot(
+	resolvedPath: string,
+	options: { reload?: boolean } = {},
+): Promise<{ module: unknown; sourceSnapshot: LoadedSourceProvenanceSnapshot }> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
 	// `import.meta.url`. Resolve symlinks here too (macOS `/var`→`/private/var`,
 	// `bun link`/pnpm installs) so the rewrite filter matches the path Bun
 	// actually hands the hook.
 	const entryRealPath = await realpathOrSelf(path.resolve(resolvedPath));
 	await ensureLegacyPiOverridesReady();
-	const pendingSources = await ensureExtensionGraphHook(entryRealPath);
+	const capture = { generation: crypto.randomUUID(), modules: new Map<string, string>() };
+	activeExtensionSourceCaptures.set(entryRealPath, capture);
+	let pendingSources:
+		| { clear(): void; rawSources: ReadonlyMap<string, string>; evaluatedModules: ReadonlySet<string> }
+		| undefined;
 	try {
+		pendingSources = await ensureExtensionGraphHook(entryRealPath);
 		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
 		// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
 		// the module identity (on Windows too); Bun ignores query strings on
@@ -2748,14 +2869,30 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
 			? toImportSpecifier(entryRealPath)
 			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		if (options.reload === false) return await import(entrySpecifier);
-		return await import(`${entrySpecifier}?mtime=${nextLegacyPiLoadTag()}`);
+		const moduleCacheQuery = options.reload === false ? null : `?mtime=${nextLegacyPiLoadTag()}`;
+		const module =
+			moduleCacheQuery === null ? await import(entrySpecifier) : await import(`${entrySpecifier}${moduleCacheQuery}`);
+		return {
+			module,
+				sourceSnapshot: finishExtensionSourceCapture(
+					entryRealPath,
+					capture,
+					pendingSources?.rawSources ?? new Map<string, string>(),
+					pendingSources?.evaluatedModules ?? new Set<string>(),
+				),
+		};
 	} finally {
+		activeExtensionSourceCaptures.delete(entryRealPath);
 		// Drop whatever the initial import didn't consume: graph modules only
 		// reached by lazy dynamic imports must be read from disk at their actual
 		// import time, not served from this load-time snapshot.
 		pendingSources?.clear();
 	}
+}
+
+/** Import one legacy Pi module, discarding the provenance snapshot. */
+export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
+	return (await loadLegacyPiModuleWithSourceSnapshot(resolvedPath, options)).module;
 }
 
 function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {

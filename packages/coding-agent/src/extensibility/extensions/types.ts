@@ -1858,6 +1858,38 @@ export type ShortcutConflict =
  *
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
+// ============================================================================
+// Loaded Source Provenance
+// ============================================================================
+
+/** One module in a provenance answer: its digest when the import evaluated it, else `unknown`. */
+export type LoadedSourceModuleProvenance =
+	| { readonly id: string; readonly status: "loaded"; readonly sha256: string }
+	| { readonly id: string; readonly status: "unknown" };
+
+/**
+ * Fingerprints of extension module sources, without paths or source text.
+ * `generation` is opaque and changes only when a real re-import evaluated the
+ * graph again; ids are forward-slash paths relative to the entry directory.
+ */
+export interface LoadedSourceProvenance {
+	readonly schemaVersion: 1;
+	readonly generation: string;
+	readonly algorithm: "sha256";
+	readonly coverage: "requested-modules";
+	readonly modules: readonly LoadedSourceModuleProvenance[];
+}
+
+/**
+ * Immutable capture of the module sources one import actually delivered, keyed
+ * by entry-relative id. A prepared extension keeps its own snapshot so binding
+ * after another reload still reports the generation that produced its factory.
+ */
+export interface LoadedSourceProvenanceSnapshot {
+	readonly generation: string;
+	readonly modules: ReadonlyMap<string, string>;
+}
+
 export interface ExtensionAPI {
 	// =========================================================================
 	// Module Access
@@ -1877,6 +1909,15 @@ export interface ExtensionAPI {
 
 	/** Injected pi-coding-agent exports for accessing SDK utilities */
 	pi: typeof PiCodingAgent;
+	/**
+	 * Fingerprint the sources this extension's import actually evaluated.
+	 *
+	 * Ids are forward-slash paths relative to the entry module's directory; the
+	 * answer carries only SHA-256 digests, never paths or source text. A module
+	 * the load graph discovered but never evaluated (a lazy dynamic import) is
+	 * `unknown`. At most 16 ids per call; absolute ids and `..` segments throw.
+	 */
+	getLoadedSourceProvenance(moduleIds: readonly string[]): LoadedSourceProvenance;
 
 	// =========================================================================
 	// Event Subscription
@@ -2537,6 +2578,8 @@ export interface PreparedExtension {
 	path: string;
 	resolvedPath: string;
 	factory: ExtensionFactory | null;
+	/** Immutable fingerprints of the sources this import evaluated; absent for inline factories. */
+	sourceSnapshot?: LoadedSourceProvenanceSnapshot;
 	error: string | null;
 }
 
