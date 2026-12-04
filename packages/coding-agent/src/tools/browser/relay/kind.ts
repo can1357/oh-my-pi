@@ -8,7 +8,6 @@
  */
 import { discoverRelayEndpoints } from "./discovery";
 import { parseFlag } from "@oh-my-pi/pi-utils";
-import { ToolError } from "../../tool-errors";
 
 /** Browser kind selecting the omp browser relay. */
 export interface RelayKind {
@@ -60,14 +59,7 @@ export function selectRelayKind(
 
 /** Resolve a selected relay's endpoint when it is needed for a browser operation. */
 export async function resolveRelayEndpoint(kind: RelayKind): Promise<RelayKind> {
-	const configured = kind.cdpUrl.replace(/\/+$/, "");
-	if (kind.cdpUrl && !configured) {
-		// Discovery is skipped for a configured URL, so no local relay or native host could explain this one.
-		throw new ToolError(
-			"The configured relay URL (browser.relayUrl or PI_PANEL_RELAY_URL) names no address once its trailing slashes are dropped. Set it to the relay's URL, such as http://127.0.0.1:<port>, or clear it to use a local relay.",
-		);
-	}
-	const url = configured || (await discoverRelayEndpoints())[0] || "";
+	const url = kind.cdpUrl || (await discoverRelayEndpoints())[0] || "";
 	return { ...kind, cdpUrl: url.replace(/\/+$/, "") };
 }
 
