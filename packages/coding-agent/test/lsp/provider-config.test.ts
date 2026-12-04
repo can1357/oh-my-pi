@@ -1165,6 +1165,46 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(forFile(path.join(app, "main.ts"))).toEqual(["typescript-language-server"]);
 	});
 
+	test("activates a wrapper selected in a nested project after another project lacked it", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		await localBin(a, ["tsc"]);
+		await Bun.write(path.join(a, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await localBin(b, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(b, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "lib", "tsserver.js"), "");
+
+		const config = await loadConfigAsync(cwd);
+		const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(b, "main.ts"))).toEqual(["typescript-language-server"]);
+	});
+
+	test("includes an ancestor TypeScript server when a nested marker overrides the wrapper", async () => {
+		const outer = path.join(cwd, "outer");
+		await localBin(outer, ["tsc"]);
+		await Bun.write(path.join(outer, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		const inner = path.join(outer, "inner");
+		const bin = dir.join("path-bin-inner");
+		await writeExecutable(path.join(bin, "typescript-language-server"), "#!/bin/sh\nexit 0\n");
+		await Bun.write(path.join(inner, "custom-ts.json"), "{}");
+		await Bun.write(
+			path.join(cwd, "lsp.json"),
+			JSON.stringify({ servers: { "typescript-language-server": { rootMarkers: ["custom-ts.json"] } } }),
+		);
+		const originalPath = process.env.PATH;
+		process.env.PATH = `${bin}${path.delimiter}${originalPath ?? ""}`;
+		try {
+			const config = await loadConfigAsync(cwd);
+			const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+			expect(forFile(path.join(outer, "main.ts"))).toEqual(["typescript-native"]);
+			expect(forFile(path.join(inner, "main.ts"))).toEqual(["typescript-native"]);
+		} finally {
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+		}
+	});
+
 	test("includes a root TypeScript server when selecting a nested wrapper", async () => {
 		await localBin(cwd, ["tsc"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');

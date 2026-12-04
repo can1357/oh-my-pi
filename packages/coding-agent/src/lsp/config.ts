@@ -1068,7 +1068,8 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 				candidate && !nested.providerOwned?.has(name)
 					? nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers)
 					: null;
-			if (candidate && markerDir === tsScope) {
+			// A containing package's marker scope still supplies the server for a deeper scope.
+			if (candidate && markerDir !== null && isInside(tsScope, markerDir)) {
 				const resolvedCommand = resolveCommand(
 					candidate.command,
 					nested.cwd,
@@ -1081,7 +1082,7 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			}
 			const root = nested.typescriptServerRoots?.get(name);
 			const active = config.servers[name];
-			if (active && (root === undefined || root === tsScope)) selection[name] = active;
+			if (active && (root === undefined || isInside(tsScope, root))) selection[name] = active;
 		}
 		selectTypescriptServer(selection, tsScope, nested.providerOwned);
 		for (const name of Object.keys(activated)) {
@@ -1091,6 +1092,15 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		const chosen = new Set<string>();
 		for (const name of ["typescript-language-server", "typescript-native"] as const) {
 			if (selection[name] && !nested.providerOwned?.has(name)) chosen.add(name);
+		}
+		// A probe can win for a scope whose candidates never activated there; install it
+		// so the scope filter does not leave the scope without its selected server.
+		for (const name of chosen) {
+			const server = selection[name];
+			if (!server || config.servers[name] || activated[name]) continue;
+			config.servers[name] = server;
+			(nested.typescriptServerRoots ??= new Map()).set(name, tsScope);
+			delete nested.servers[name];
 		}
 		if (chosen.size > 0) (nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
 	}
