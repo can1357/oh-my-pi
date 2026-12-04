@@ -9,6 +9,7 @@
 ### Changed
 
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+- Native frontends keep a turn's tool cards together: thinking before the first call draws in that call's card, and the request's usage closes the last card (the read group, when the turn ends on grouped reads) ([#21765](https://github.com/can1357/oh-my-pi/pull/21765) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

@@ -35,27 +35,71 @@ export function readArgsCollapseIntoGroup(args: unknown): boolean {
 }
 
 /**
- * The grouped read calls that can own a turn's usage row. Mixed-tool turns and visible content
- * after a read keep the standalone row so request metrics keep their transcript order.
+ * The grouped read calls that can own a turn's usage row: a turn of grouped reads, or natively the
+ * grouped reads a turn of other calls ends on (their group is its last block). Other mixed-tool turns
+ * and visible content after a read keep the standalone row so request metrics keep their transcript order.
+ * `showImages`: whether a native transcript draws the reply's images (`terminal.showImages`); the
+ * terminal counts every image as shown.
  */
-export function groupedReadUsageCallIds(message: AssistantMessage): string[] | undefined {
+export function groupedReadUsageCallIds(
+	message: AssistantMessage,
+	native: boolean,
+	showImages: boolean,
+): string[] | undefined {
 	const toolCallIds: string[] = [];
 	let sawToolCall = false;
 	for (const content of message.content) {
 		if (content.type === "toolCall") {
-			if (content.name !== "read" || !readArgsCollapseIntoGroup(content.arguments)) return undefined;
+			if (content.name !== "read" || !readArgsCollapseIntoGroup(content.arguments))
+				return native ? trailingGroupedReadCallIds(message, showImages) : undefined;
 			sawToolCall = true;
 			toolCallIds.push(content.id);
 			continue;
 		}
-		if (
-			sawToolCall &&
-			(content.type === "image" ||
-				(content.type === "text" && canonicalizeMessage(content.text)) ||
-				(content.type === "thinking" && canonicalizeMessage(content.thinking)))
-		) {
-			return undefined;
-		}
+		if (sawToolCall && shows(content, !native || showImages)) return undefined;
 	}
 	return toolCallIds.length > 0 ? toolCallIds : undefined;
+}
+
+/**
+ * The grouped reads a turn of other calls ends on, nothing shown after them. A grouped read before
+ * shown content between them disqualifies the turn: a replay keeps it in the same group as the
+ * reads after, above that content, which would draw the usage above the content too.
+ */
+function trailingGroupedReadCallIds(message: AssistantMessage, showImages: boolean): string[] | undefined {
+	if (usageCardToolCallId(message, showImages) === undefined) return undefined;
+	const toolCallIds: string[] = [];
+	let shown = false;
+	for (const content of message.content.toReversed()) {
+		if (content.type !== "toolCall") {
+			shown ||= shows(content, showImages);
+			continue;
+		}
+		if (content.name !== "read" || !readArgsCollapseIntoGroup(content.arguments)) break;
+		if (shown) return undefined;
+		toolCallIds.unshift(content.id);
+	}
+	return toolCallIds.length > 0 ? toolCallIds : undefined;
+}
+
+/**
+ * The message's last tool call when no visible content follows it: its card can draw the request's
+ * usage (natively; after {@link groupedReadUsageCallIds}, `showImages` as there).
+ */
+export function usageCardToolCallId(message: AssistantMessage, showImages: boolean): string | undefined {
+	let toolCallId: string | undefined;
+	for (const content of message.content) {
+		if (content.type === "toolCall") toolCallId = content.id;
+		else if (shows(content, showImages)) toolCallId = undefined;
+	}
+	return toolCallId;
+}
+
+/** Whether the transcript draws anything for a reply block: text or thinking with content, an image it shows. */
+function shows(content: AssistantMessage["content"][number], showImages: boolean): boolean {
+	return (
+		(content.type === "image" && showImages) ||
+		(content.type === "text" && canonicalizeMessage(content.text) !== "") ||
+		(content.type === "thinking" && canonicalizeMessage(content.thinking) !== "")
+	);
 }
