@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
 ### Fixed
 
 - A terminal started from Kitty (Zed, VS Code, iTerm2) is no longer detected as Kitty, and terminals omp does not recognize by name (Hyper, Apple Terminal, Tabby, mintty) no longer take the identity of the terminal they were launched from

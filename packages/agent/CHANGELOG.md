@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
 ### Added
 
 - `AgentLoopConfig.getPruneToolDescriptions` resolves description pruning for each provider call ([#21651](https://github.com/can1357/oh-my-pi/pull/21651) by [@akhosravian](https://github.com/akhosravian))
