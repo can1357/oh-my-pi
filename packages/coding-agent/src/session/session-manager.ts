@@ -81,6 +81,8 @@ import {
 	type NewSessionOptions,
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
+	type SamplingChangeEntry,
+	type SamplingOverrides,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
@@ -102,7 +104,6 @@ import {
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
-	assertSessionIdAvailable,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -113,6 +114,7 @@ import {
 	listSessionsForPicker,
 	movesConversation,
 	type PickerListing,
+	resolveExplicitSessionId,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -137,7 +139,7 @@ import {
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
-import { forgetExternalizedImages, prepareEntryForPersistence } from "./session-persistence";
+import { forgetExternalizedBlobs, prepareEntryForPersistence } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
@@ -1266,6 +1268,7 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
+	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/** Every notice raised so far, replayed to each later subscriber. */
@@ -1348,7 +1351,7 @@ export class SessionManager {
 		if (!this.#diskFailure) this.#diskFailure = error;
 		// A line that failed to land leaves its blob refs unreferenced on disk,
 		// so the next persist must re-check those blobs instead of trusting the memo.
-		forgetExternalizedImages(this.#blobs);
+		forgetExternalizedBlobs(this.#blobs);
 
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
@@ -1640,7 +1643,7 @@ export class SessionManager {
 	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
 		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
 		this.#diskFailure = error;
-		forgetExternalizedImages(this.#blobs);
+		forgetExternalizedBlobs(this.#blobs);
 		if (!this.#diskFailureLogged) {
 			this.#diskFailureLogged = true;
 			logger.error("Session persistence became indeterminate.", {
@@ -2582,6 +2585,16 @@ export class SessionManager {
 		return this.#artifactManager;
 	}
 
+	#notifyLocationListeners(): void {
+		for (const callback of Array.from(this.#locationChangedCallbacks)) {
+			try {
+				callback();
+			} catch (err) {
+				logger.warn("SessionManager: location change hook failed", { error: String(err) });
+			}
+		}
+	}
+
 	#notifySessionNameListeners(): void {
 		for (const callback of Array.from(this.#sessionNameChangedCallbacks)) {
 			try {
@@ -3118,6 +3131,7 @@ export class SessionManager {
 			// The destination is ours or untouched now.
 			destination?.release();
 		}
+		this.#notifyLocationListeners();
 	}
 
 	/**
@@ -3461,6 +3475,7 @@ export class SessionManager {
 		if (this.#sessionFile) {
 			this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
 		}
+		this.#notifyLocationListeners();
 	}
 	adoptRecordedCwd(): void {
 		const recordedCwd = this.#header.cwd;
@@ -3469,6 +3484,7 @@ export class SessionManager {
 		if (this.#sessionFile) this.#sessionDir = path.dirname(this.#sessionFile);
 		this.#fallbackRuntimeOnly = false;
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		this.#notifyLocationListeners();
 	}
 
 	/**
@@ -3632,13 +3648,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * {@link assertSessionIdAvailable} for a session this manager would start: in `sessionDir`, else its own
+	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
-	assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
-		return assertSessionIdAvailable(
+	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		await resolveExplicitSessionId(
 			sessionId,
-			this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
 			this.#storage,
 		);
 	}
@@ -3801,6 +3817,14 @@ export class SessionManager {
 		this.#sessionNameChangedCallbacks.add(cb);
 		return () => {
 			this.#sessionNameChangedCallbacks.delete(cb);
+		};
+	}
+
+	/** Subscribe to changes of the runtime cwd or session file location (`/move`, cwd fallback and its rollback). */
+	onLocationChanged(cb: () => void): () => void {
+		this.#locationChangedCallbacks.add(cb);
+		return () => {
+			this.#locationChangedCallbacks.delete(cb);
 		};
 	}
 
@@ -4072,6 +4096,21 @@ export class SessionManager {
 		const entry: ServiceTierChangeEntry = { type: "service_tier_change", ...this.#freshEntryFields(), serviceTier };
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
+	getSamplingOverrides(): SamplingOverrides | undefined {
+		return this.#latestSamplingChange()?.sampling;
+	}
+
+	#latestSamplingChange(): SamplingChangeEntry | undefined {
+		return this.#entries.findLast(entry => entry.type === "sampling_change");
+	}
+
+	/** Journal session sampling overrides without changing the active conversation branch. */
+	appendSamplingChange(sampling: SamplingOverrides): void {
+		const fields = this.#freshEntryFields();
+		this.#recordEntry({ type: "sampling_change", ...fields, sampling, activeLeafId: fields.parentId });
 	}
 
 	appendModeChange(mode: string, data?: Record<string, unknown>): string {
@@ -4497,12 +4536,15 @@ export class SessionManager {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
-		const canReparentChildren = children.every(child => child.type === "service_tier_change");
+		const canReparentChildren = children.every(
+			child => child.type === "service_tier_change" || child.type === "sampling_change",
+		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {
 			for (const child of children) {
 				child.parentId = leafId;
-				leafId = child.id;
+				if (child.type === "sampling_change") child.activeLeafId = leafId;
+				else leafId = child.id;
 			}
 			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
 			this.#index.rebuild(this.#entries);
@@ -4566,6 +4608,7 @@ export class SessionManager {
 	): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
+		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
@@ -4625,6 +4668,9 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
+		if (samplingChange && !keptIds.has(samplingChange.id)) {
+			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
+		}
 		this.#sessionId = newSessionId;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
@@ -5242,6 +5288,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			outputSchemaMode: entry.outputSchemaMode,
 			restrictToolNames: entry.restrictToolNames,
 			readSummarize: entry.readSummarize,
+			memory: entry.memory,
 			spawns: entry.spawns,
 			advisor: entry.advisor,
 			isolated: entry.isolated,

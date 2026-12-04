@@ -581,7 +581,7 @@ describe("formatUsageBreakdown", () => {
 		);
 		const text = breakdown([report]);
 		expect(text.match(/Claude & GPT \(shared\)/g)).toHaveLength(2);
-		expect(text.match(/Gemini/g)).toHaveLength(2);
+		expect(text.match(/Gemini \(/g)).toHaveLength(2);
 		expect(text).not.toContain("Usage (Anthropic)");
 		expect(text).not.toContain("Usage (OpenAI)");
 	});

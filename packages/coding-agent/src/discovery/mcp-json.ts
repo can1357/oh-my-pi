@@ -12,7 +12,7 @@ import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import { createSourceMeta, expandEnvVarsDeep, parseRequestIdFormat } from "./helpers";
+import { createSourceMeta, expandEnvVarsDeep, parseMcpPlatforms, parseRequestIdFormat } from "./helpers";
 
 const PROVIDER_ID = "mcp-json";
 const DISPLAY_NAME = "MCP Config";
@@ -28,6 +28,7 @@ interface MCPConfigFile {
 			timeout?: number;
 			requestIdFormat?: "string" | "number";
 			instructions?: boolean;
+			platforms?: unknown;
 			command?: string;
 			args?: string[];
 			env?: Record<string, string>;
@@ -101,12 +102,18 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				});
 			}
 
+			const platforms = parseMcpPlatforms(serverConfig.platforms);
+			if (platforms === undefined && serverConfig.platforms !== undefined) {
+				logger.warn("MCP server has invalid 'platforms' value, ignoring", { name, value: serverConfig.platforms });
+			}
+
 			const server: MCPServer = {
 				name,
 				enabled,
 				timeout,
 				requestIdFormat,
 				instructions,
+				platforms,
 				command: serverConfig.command,
 				args: serverConfig.args,
 				env: serverConfig.env,
