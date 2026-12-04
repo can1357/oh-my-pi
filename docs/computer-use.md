@@ -81,7 +81,7 @@ console.log(await computer.displays());
 console.log(await computer.capabilities());
 ```
 
-`computer.windows({ app?, title? })` returns up to 48 matching windows as plain records `{ id, app, title, pid?, x, y, width, height, focused }`: the position and size are flat fields, not a `bounds` object, and the records have no handle methods. In Python each is a dict (`w["x"]`, `w.get("pid")`). Select exactly one target with `computer.window(idOrFilter)`, such as `await computer.window(w.id)` in JavaScript or `await computer.window(w["id"])` in Python; an ambiguous filter throws and lists candidates. `computer.focusedWindow()` returns the current target or `null`.
+`computer.windows({ app?, title? })` returns up to 48 matching windows as plain records `{ id, app, title, pid?, x, y, width, height, focused }`: the position and size are flat fields, not a `bounds` object, the records have no handle methods, and `id` is a string (`"39452"`, not `39452`). In Python each is a dict (`w["x"]`, `w.get("pid")`). Select exactly one target with `computer.window(idOrFilter)`, such as `await computer.window(w.id)` in JavaScript or `await computer.window(w["id"])` in Python; an ambiguous filter throws and lists candidates. `computer.focusedWindow()` returns the current target or `null`.
 
 Both window selectors prefer case-insensitive exact app names: `{ app: "Google Chrome" }` excludes "Google Chrome for Testing" when any listed window belongs to "Google Chrome", even if only the other app matches `title`. Without an exact app-name match, app names keep substring matching; titles always use case-insensitive substring matching.
 
