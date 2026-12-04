@@ -698,7 +698,12 @@ console.log(${JSON.stringify(JSON.stringify({ disabled: true, servers: { taplo: 
 		const target = path.join(cwd, filename);
 		const found = Promise.withResolvers<void>();
 		const watcher = fs.watch(cwd, () => {
-			if (fs.existsSync(target)) found.resolve();
+			void Bun.file(target)
+				.exists()
+				.then(exists => {
+					if (exists) found.resolve();
+				})
+				.catch(error => found.reject(error));
 		});
 		const timer = setTimeout(() => found.reject(new Error(`Provider did not write ${filename}`)), 3_000);
 		try {

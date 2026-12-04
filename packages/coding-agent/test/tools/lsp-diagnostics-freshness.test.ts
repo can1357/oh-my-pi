@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -665,6 +665,52 @@ describe("LSP diagnostics freshness", () => {
 		const lateResult = await awaitDeferred(late, realTimeout);
 		expect(lateResult.errored).toBe(true);
 		expect(hasMessage(lateResult.messages, "completed early-exit error")).toBe(true);
+	});
+
+	it("reloads TypeScript projects before opening a created file on the early exit", async () => {
+		const filePath = file("early-exit-created.ts");
+		const clock = installVirtualTime();
+		const order: string[] = [];
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			order.push("save");
+			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("created file error")], null));
+		});
+		client.serverCapabilities = {
+			executeCommandProvider: { commands: ["typescript.tsserverRequest"] },
+		};
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (_client, method) => {
+			if (method === "workspace/executeCommand") order.push("reload");
+			return { success: true };
+		});
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await awaitDeferred(late, realTimeout);
+		expect(order.slice(0, 2)).toEqual(["reload", "save"]);
+	});
+
+	it("does not start custom linters during deferred early-exit version capture", async () => {
+		const filePath = file("early-exit-linter.ts");
+		const clock = installVirtualTime();
+		mockLspServer(cwd, (client, uri) => {
+			clock.in(10, () => publishDiagnostics(client, uri, [createDiagnostic("linter path error")], null));
+		});
+		const linter: ServerConfig = {
+			command: "test-biome",
+			fileTypes: ["ts"],
+			rootMarkers: [],
+			createClient: () => ({ format: async content => content, lint: async () => [] }),
+		};
+		mockServers([
+			["biome", linter],
+			["test-lsp", TEST_SERVER],
+		]);
+		const create = lspClient.getOrCreateClient as Mock<typeof lspClient.getOrCreateClient>;
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await awaitDeferred(late, realTimeout);
+		expect(create.mock.calls.some(([config]) => config === linter)).toBe(false);
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */

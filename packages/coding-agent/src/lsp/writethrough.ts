@@ -527,6 +527,7 @@ async function runLspWritethrough(
 		// The inline budget can expire while a shared initializer is still finishing.
 		// The bytes are committed, so let the deferred channel verify them once LSP is up.
 		if (deferred && enableDiagnostics && servers?.length && !deferred.signal.aborted) {
+			const { lspServers } = splitServers(servers);
 			void scheduleDeferredDiagnosticsFetch({
 				documentPath,
 				cwd,
@@ -539,9 +540,13 @@ async function runLspWritethrough(
 				// This exit never reached the normal sync/save, so the delayed read needs both,
 				// plus the post-sync versions the cold-publish check keys on.
 				prepare: async signal => {
-					await syncFileContent(documentPath, finalContent, cwd, servers, signal, enableDiagnostics);
-					const versions = await captureOpenFileVersions(documentPath, cwd, servers, signal);
-					await notifyFileSaved(documentPath, cwd, servers, signal, enableDiagnostics);
+					// The created-file barrier must precede didOpen, as in the normal path.
+					if (changeType === FileChangeType.Created) {
+						await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, signal);
+					}
+					await syncFileContent(documentPath, finalContent, cwd, lspServers, signal, enableDiagnostics);
+					const versions = await captureOpenFileVersions(documentPath, cwd, lspServers, signal);
+					await notifyFileSaved(documentPath, cwd, lspServers, signal, enableDiagnostics);
 					return versions;
 				},
 			});
