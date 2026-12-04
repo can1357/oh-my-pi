@@ -1666,7 +1666,7 @@ return await tab.evaluate(refusals => ({
 			// #closed and its label sit in a closed shadow root. #bar's `labels` throws. #dim-label lies under its own
 			// disabled checkbox. #inside sits in a modal dialog under an inert shell, which the dialog escapes; #outside
 			// is outside it, with its label inside; #stacked is in a second modal over the first. #snug is clipped away
-			// inside the slot of an open root's visible wrapper; #typed's label centre is editable.
+			// inside the slot of an open root's visible wrapper; #typed's label centre is editable, #drawn's an SVG link.
 			await page.setContent(`<style>.veil { position: relative; display: inline-block } .veil::after { content: ""; position: absolute; inset: -4px }</style>
 <input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
 <div inert><input type="checkbox" id="asleep" style="pointer-events:none"></div><label for="asleep">Asleep</label>
@@ -1674,6 +1674,7 @@ return await tab.evaluate(refusals => ({
 <div id="tiny" style="width: 0; height: 0; overflow: hidden"></div><div id="nest"></div><div id="sealed"></div>
 <div id="wrap"><input type="checkbox" id="snug" style="clip-path: inset(50%)"></div><label for="snug">Snug</label>
 <input type="checkbox" id="typed" style="pointer-events:none"><label for="typed"><span contenteditable="plaintext-only">Typed</span></label>
+<input type="checkbox" id="drawn" style="pointer-events:none"><label for="drawn"><svg width="80" height="20"><a xlink:href="#terms"><rect width="80" height="20"></rect></a></svg></label>
 <div class="veil"><input type="checkbox" id="veiled"></div><label for="veiled">Veiled</label>
 <div class="veil"><input type="checkbox" id="faint" style="clip-path: inset(0)"></div><label for="faint">Faint</label>
 <div style="display: none"><input type="checkbox" id="gone"></div>
@@ -1723,6 +1724,7 @@ return await tab.evaluate(refusals => ({
 				"dim-label",
 				"snug",
 				"typed",
+				"drawn",
 			];
 			for (const id of ids) {
 				await aim(id);
@@ -1750,6 +1752,7 @@ return await tab.evaluate(refusals => ({
 				"lid-label:right": "covered",
 				snug: "label",
 				typed: "covered",
+				drawn: "covered",
 				gone: "zero-size",
 				bar: "point",
 				live: "label",
@@ -1766,38 +1769,51 @@ return await tab.evaluate(refusals => ({
 			// At the centre of each first label, a plain <span> hosts a closed shadow root with a link: in #twice's label
 			// itself, in #slotted's through a slot of the open root the label sits in. Each has a plain second label.
 			// #icon's only label holds a closed root away from its centre, which the click never reaches. #later's only
-			// label has one over its centre until a few frames in, when it goes away and the label takes the click.
-			await page.setContent(`<input type="checkbox" id="twice" style="pointer-events:none"><label for="twice"><span class="shut"></span></label><label for="twice">Twice</label>
-<x-slot><span class="shut"></span></x-slot>
-<input type="checkbox" id="icon" style="pointer-events:none"><label for="icon">Icon<span class="shut" style="display:none"></span></label>
-<input type="checkbox" id="later" style="pointer-events:none"><label for="later" style="position: relative">Later<span class="shut" id="fleeting" style="position: absolute; inset: 0"></span></label>`);
-			const slotted = (
-				await page.evaluateHandle(`(() => {
-	window.linkClicks = 0;
-	for (const span of document.querySelectorAll(".shut")) {
-		span.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault(); window.linkClicks++">the terms and conditions</a>';
+			// label has one over its centre for a few frames, then the label takes the click. #sealed is clipped away
+			// inside its wrapping label in a closed root, which takes the click at the host as on `main`.
+			await page.setContent(`<input type="checkbox" id="later" style="pointer-events:none"><label for="later" style="position: relative">Later<span class="shut" id="fleeting" style="position: absolute; inset: 0"></span></label>
+<input type="checkbox" id="twice" style="pointer-events:none"><label for="twice"><span class="shut"></span></label><label for="twice">Twice</label>
+<x-slot><span class="shut"></span></x-slot><div id="sealed"></div>
+<input type="checkbox" id="icon" style="pointer-events:none"><label for="icon">Icon<span class="shut" style="display:none"></span></label>`);
+			const [slotted, sealed] = await Promise.all(
+				["slottedBox", "sealedBox"].map(async name =>
+					(
+						await page.evaluateHandle(`(() => {
+	if (!window.slottedBox) {
+		window.linkClicks = 0;
+		for (const span of document.querySelectorAll(".shut")) {
+			span.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault(); window.linkClicks++">the terms and conditions</a>';
+		}
+		const root = document.querySelector("x-slot").attachShadow({ mode: "open" });
+		root.innerHTML = '<input type="checkbox" id="box" style="pointer-events:none"><label for="box"><slot></slot></label><label for="box">Slotted</label>';
+		window.slottedBox = root.getElementById("box");
+		const sealed = document.getElementById("sealed").attachShadow({ mode: "closed" });
+		sealed.innerHTML = '<label style="display: inline-block; padding: 12px">Wrapped <input type="checkbox" style="clip-path: inset(50%)"></label>';
+		window.sealedBox = sealed.querySelector("input");
 	}
-	let frames = 0;
-	const tick = () => (++frames === 30 ? document.getElementById("fleeting").remove() : requestAnimationFrame(tick));
-	requestAnimationFrame(tick);
-	const root = document.querySelector("x-slot").attachShadow({ mode: "open" });
-	root.innerHTML = '<input type="checkbox" id="box" style="pointer-events:none"><label for="box"><slot></slot></label><label for="box">Slotted</label>';
-	window.slottedBox = root.getElementById("box");
-	return window.slottedBox;
+	return window.${name};
 })()`)
-			).asElement();
+					).asElement(),
+				),
+			);
 			const [twice, icon, later] = await Promise.all(
 				["#twice", "#icon", "#later"].map(selector => page.$(selector)),
 			);
-			if (!slotted || !twice || !icon || !later) throw new Error("fixture missing");
+			if (!slotted || !sealed || !twice || !icon || !later) throw new Error("fixture missing");
+			await page.evaluate(`let frames = 0;
+const tick = () => (++frames === 30 ? document.getElementById("fleeting").remove() : requestAnimationFrame(tick));
+requestAnimationFrame(tick);`);
+			await clickElement(later, "later");
 			await clickElement(twice, "twice");
 			await clickElement(slotted as ElementHandle, "slotted");
 			await clickElement(icon, "icon");
-			await clickElement(later, "later");
+			await clickElement(sealed as ElementHandle, "sealed");
 			expect(
-				await page.evaluate("[twice.checked, slottedBox.checked, icon.checked, later.checked, linkClicks]"),
-			).toEqual([true, true, true, true, 0]);
-			await Promise.all([slotted, twice, icon, later].map(handle => handle.dispose()));
+				await page.evaluate(
+					"[later.checked, twice.checked, slottedBox.checked, icon.checked, sealedBox.checked, linkClicks]",
+				),
+			).toEqual([true, true, true, true, true, 0]);
+			await Promise.all([slotted, sealed, twice, icon, later].map(handle => handle?.dispose()));
 		});
 	}, 30_000);
 
@@ -1862,13 +1878,18 @@ foreign.textContent = "Foreign";`);
 
 	test("never confirms a click its label or a clicked label's control did not take", async () => {
 		await withPage(async page => {
-			// Hovering the pointer brings up, without touching the DOM, a link over the centre of #veiled's label, and a
-			// button that is the label `#tip`'s own control over that label: the click goes to each, and neither counts.
+			// Hovering the pointer brings up, without touching the DOM, a link over the centre of #veiled's label, a closed
+			// shadow root's host with a link inside over #shy's, and a button that is the label `#tip`'s own control over
+			// that label: the click goes to each, and none counts.
 			await page.setContent(`<style>.hover { position: relative; display: inline-block } .hover > .pop { display: none; position: absolute; inset: 0 } .hover:hover > .pop { display: block }</style>
 <input type="checkbox" id="veiled" style="pointer-events:none"><label for="veiled" class="hover">Veiled label<a class="pop" href="#terms" onclick="event.preventDefault()">terms</a></label>
+<input type="checkbox" id="shy" style="pointer-events:none"><label for="shy" class="hover">Shy label<span class="pop" id="shut"></span></label>
 <span class="hover"><label id="tip" for="pop">Tip label</label><button id="pop" class="pop">Pop</button></span>`);
-			const [veiled, tip] = await Promise.all(["#veiled", "#tip"].map(selector => page.$(selector)));
-			if (!veiled || !tip) throw new Error("fixture missing");
+			await page.evaluate(
+				`shut.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault()">the terms</a>'`,
+			);
+			const [veiled, shy, tip] = await Promise.all(["#veiled", "#shy", "#tip"].map(selector => page.$(selector)));
+			if (!veiled || !shy || !tip) throw new Error("fixture missing");
 			const outcome = async (handle: ElementHandle, name: string) =>
 				await clickElement(handle, name).then(
 					() => "clicked",
@@ -1876,10 +1897,11 @@ foreign.textContent = "Foreign";`);
 				);
 			expect({
 				veiled: await outcome(veiled, "veiled"),
+				shy: await outcome(shy, "shy"),
 				tip: await outcome(tip, "tip"),
-				checked: await page.evaluate("veiled.checked"),
-			}).toEqual({ veiled: "unconfirmed", tip: "unconfirmed", checked: false });
-			await Promise.all([veiled.dispose(), tip.dispose()]);
+				checked: await page.evaluate("[veiled.checked, shy.checked]"),
+			}).toEqual({ veiled: "unconfirmed", shy: "unconfirmed", tip: "unconfirmed", checked: [false, false] });
+			await Promise.all([veiled, shy, tip].map(handle => handle.dispose()));
 		});
 	}, 30_000);
 

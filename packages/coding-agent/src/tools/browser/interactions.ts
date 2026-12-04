@@ -94,6 +94,8 @@ interface ClickPoint {
 	y: number;
 	/** Index of the element's label the point is on, aimed at in its place. */
 	label?: number;
+	/** The element at that point on the label, the only one whose events count for it; the clicker disposes it. */
+	hit?: JSHandle;
 }
 
 type ActionabilityResult =
@@ -146,6 +148,7 @@ interface PageElement {
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
+	readonly isContentEditable: boolean;
 	matches(selector: string): boolean;
 	closest(selector: string): PageElement | null;
 	readonly innerText: string;
@@ -335,20 +338,15 @@ interface ClickFlags {
 	asLabel?: boolean;
 }
 
-/** What a label forwards no click from: other interactive content inside it. */
-const LABEL_INTERACTIVE_CONTENT =
-	'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
-
 /**
  * One element's hit test for {@link checkClickTarget}; `contains` is {@link composedContains}, bound in by
- * `clickActionableInPage` with `interactiveContent`, {@link LABEL_INTERACTIVE_CONTENT}.
+ * `clickActionableInPage` with `opaque`, the closed shadow root hosts a label's point may not land on.
  */
 function checkClickActionable(
 	el: unknown,
 	{ viaLabel, throughLabel, asLabel }: ClickFlags,
 	contains: typeof composedContains,
 	describe: typeof describeCover,
-	interactiveContent: string,
 	opaque: readonly unknown[],
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
@@ -403,14 +401,18 @@ function checkClickActionable(
 		topElement = nested;
 	}
 	if (!topElement) return { ok: false as const, reason: "elementFromPoint-null" };
-	// A label forwards a click to its control unless the hit is other interactive content inside it.
+	// A label forwards a click to its control unless the hit is other interactive content inside it; in a control's
+	// place, any link or editable content too.
+	const interactiveContent =
+		'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
 	const hit: PageElement = topElement;
 	// A label whose point lands on the host of a closed shadow root ({@link labelPointHit}) cannot be checked there.
 	if (asLabel && opaque.includes(hit)) return { ok: false as const, reason: "label hidden" };
 	const forwardedBy = (owner: PageElement): boolean => {
 		let current: PageElement | null = hit;
 		while (current && current !== owner) {
-			if (current.matches(interactiveContent) || (asLabel && current.isContentEditable)) return false;
+			if (current.matches(interactiveContent)) return false;
+			if (asLabel && (current.isContentEditable || current.matches(":any-link"))) return false;
 			current = current.assignedSlot ?? current.parentElement ?? current.getRootNode().host ?? null;
 		}
 		return current === owner;
@@ -454,9 +456,15 @@ function checkClickActionable(
 	// A labelled checkbox or radio the hit test passes through, so that its point shows only a box around it in its
 	// own tree, is clipped out of sight: a click there would miss it, so its labels take the click
 	// ({@link checkClickTarget}). One still under the point, below a cover the page drew, is not clipped.
+	// A control in a closed shadow root shows the hit test only its host there, as on `main`: never call it clipped.
+	let sealed = false;
+	for (let root = element.getRootNode(); root.host && !sealed; root = root.host.getRootNode()) {
+		sealed = !root.host.shadowRoot;
+	}
 	if (
 		viaLabel &&
 		throughLabel &&
+		!sealed &&
 		topElement !== element &&
 		contains(topElement, element) &&
 		element.matches('input[type="checkbox"], input[type="radio"]') &&
@@ -545,7 +553,7 @@ const clickActionableInPage = new Function(
 	"flags",
 	"...opaque",
 	`const contains = ${composedContains.toString()};
-	const check = (el, flags) => (${checkClickActionable.toString()})(el, flags, contains, ${describeCover.toString()}, ${JSON.stringify(LABEL_INTERACTIVE_CONTENT)}, opaque);
+	const check = (el, flags) => (${checkClickActionable.toString()})(el, flags, contains, ${describeCover.toString()}, opaque);
 	return (${checkClickTarget.toString()})(el, flags, check, contains);`,
 ) as (el: unknown, flags: ClickFlags, ...opaque: unknown[]) => ActionabilityResult;
 
@@ -582,9 +590,10 @@ function sameBox(previous: BoundingBox | null, current: BoundingBox | null): boo
 }
 
 /**
- * What a point on label `index` of the element lands on, at `x`, `y` in the element's box: the host of a closed shadow
- * root, where a page script sees only the host and not what the point hits inside it (it may be a link; the caller
- * disposes it), or `"moved"` when it is no longer on that label. The protocol's pierced read of the hit shows such a root.
+ * The element a point on label `index` of the element lands on, at `x`, `y` in the element's box, which the caller
+ * disposes, or `"moved"` when it is no longer on that label. `closed`: the element hosts a closed shadow root, where a
+ * page script sees only the host and not what the point hits inside it (it may be a link). The protocol's pierced read
+ * of the hit shows such a root.
  */
 async function labelPointHit(
 	handle: ElementHandle,
@@ -592,7 +601,7 @@ async function labelPointHit(
 	x: number,
 	y: number,
 	signal?: AbortSignal,
-): Promise<"clear" | "moved" | JSHandle> {
+): Promise<{ hit: JSHandle; closed: boolean } | "moved"> {
 	const picked = await untilAbortedOrReleased(
 		signal,
 		handle.evaluateHandle(
@@ -621,17 +630,17 @@ async function labelPointHit(
 		),
 		late => late.dispose(),
 	);
-	let closed = false;
+	let kept = false;
 	try {
 		const objectId = picked.asElement() ? picked.remoteObject().objectId : undefined;
 		if (!objectId) return "moved";
 		const { node } = await untilAborted(signal, () =>
 			handle.frame.client.send("DOM.describeNode", { objectId, depth: 0, pierce: true }),
 		);
-		closed = node.shadowRoots?.some(root => root.shadowRootType === "closed") ?? false;
-		return closed ? picked : "clear";
+		kept = true;
+		return { hit: picked, closed: node.shadowRoots?.some(root => root.shadowRootType === "closed") ?? false };
 	} finally {
-		if (!closed) void picked.dispose().catch(() => undefined);
+		if (!kept) void picked.dispose().catch(() => undefined);
 	}
 }
 
@@ -682,10 +691,10 @@ async function actionableClickPoint(
 					Math.abs(aimed.y - point.y) < 0.5);
 			if (stable && settled && point) {
 				if (point.label === undefined || !result.ok) return point;
-				const hit = await labelPointHit(handle, point.label, result.x, result.y, signal);
-				if (hit === "clear") return point;
+				const probe = await labelPointHit(handle, point.label, result.x, result.y, signal);
+				if (probe !== "moved" && !probe.closed) return { ...point, hit: probe.hit };
 				// Aim through another label, or through this one once its point lands elsewhere.
-				if (hit !== "moved") opaque.push(hit);
+				if (probe !== "moved") opaque.push(probe.hit);
 				aimed = undefined;
 				continue;
 			}
@@ -846,7 +855,7 @@ export async function clickElement(
 	const standIn = { label: point.label ?? -1, leftClick: (options.button ?? "left") === "left" };
 	const watch = await untilAborted(signal, () =>
 		handle.evaluateHandle(
-			(el, { overlayHostTag, standIn, interactiveContent }) => {
+			(el, { overlayHostTag, standIn }, aimedHit) => {
 				interface InputEvent {
 					type: string;
 					defaultPrevented: boolean;
@@ -938,14 +947,9 @@ export async function clickElement(
 				const onEvent = (event: InputEvent) => {
 					const path = event.composedPath();
 					const at = other ? path.indexOf(other) : -1;
-					// From a point the label forwards: no interactive or editable content between it and the label.
-					const forwarded =
-						at >= 0 &&
-						(standIn.label < 0 ||
-							path.slice(0, at).every(node => {
-								const inner = node as { matches?(selector: string): boolean; isContentEditable?: boolean };
-								return !inner.matches?.(interactiveContent) && !inner.isContentEditable;
-							}));
+					// A label's events count only from the element its point was checked on: content shown there since
+					// (a link, a closed shadow root's host) took the click in the control's place instead.
+					const forwarded = at >= 0 && (standIn.label < 0 || path[0] === aimedHit);
 					if (path.includes(el) || forwarded) record(event);
 				};
 				const types = ["pointerdown", "mousedown", "click"];
@@ -971,9 +975,10 @@ export async function clickElement(
 				};
 				return state;
 			},
-			{ overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(), standIn, interactiveContent: LABEL_INTERACTIVE_CONTENT },
+			{ overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(), standIn },
+			point.hit,
 		),
-	);
+	).finally(() => void point.hit?.dispose().catch(() => undefined));
 	const frame = handle.frame;
 	// The main frame outlives any press; a child frame's record is read once while the first press is down, since
 	// the browser reports a removed frame only after it acknowledges the press.
