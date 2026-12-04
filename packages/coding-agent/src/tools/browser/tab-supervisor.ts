@@ -14,6 +14,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
+import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
@@ -142,6 +143,8 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	ownerAgentId?: string;
 	/** Live session key (`instanceKey`) of the agent that created the tab; see `claimTabName`. */
 	ownerAgentKey?: string;
+	/** Transcript of the agent that created the tab, when it has one; see `claimTabName`. */
+	ownerSessionFile?: string;
 	/**
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
@@ -268,6 +271,8 @@ export interface AcquireTabOptions {
 	ownerAgentId?: string;
 	/** Session key (`instanceKey`) of the acquiring agent, recorded on a tab it creates. */
 	ownerAgentKey?: string;
+	/** Transcript of the acquiring agent, recorded on a tab it creates. */
+	ownerSessionFile?: string;
 	/** Session keys of the acquiring agent's ancestors, parent first; see `claimTabName`. */
 	ancestorAgentKeys?: readonly string[];
 	/**
@@ -599,7 +604,7 @@ function workerTargetGone(tab: TabSession): boolean {
 /** The agent opening a tab, as `acquireTab` records it on a tab it creates and `claimTabName` checks it. */
 export type TabOpener = Pick<
 	AcquireTabOptions,
-	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
+	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ownerSessionFile" | "ancestorAgentKeys"
 >;
 
 /**
@@ -608,11 +613,21 @@ export type TabOpener = Pick<
  * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
  * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
  * tab would belong to the caller and close the page the ancestor may still be using.
+ *
+ * The tab's creator is an ancestor when the caller's transcript sits in the creator's session tree, which holds
+ * however the agents between them were parked, revived or restored, or, for agents without transcripts, when its
+ * session key is among the live spawners the caller descends from.
  */
 export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
 	if (!tab.ownerSessionId || !opener.ownerSessionId || tab.ownerSessionId === opener.ownerSessionId) return;
 	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
-	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
+	const ancestor =
+		(tab.ownerSessionFile !== undefined &&
+			opener.ownerSessionFile !== undefined &&
+			opener.ownerSessionFile !== tab.ownerSessionFile &&
+			sessionFileBelongsToRoot(opener.ownerSessionFile, tab.ownerSessionFile)) ||
+		(tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey));
+	if (ancestor) {
 		if (use === "reuse") return;
 		throw new ToolError(
 			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
@@ -940,6 +955,7 @@ async function acquireTabImpl(
 		ownerSessionId: opts.ownerSessionId,
 		ownerAgentId: opts.ownerAgentId,
 		ownerAgentKey: opts.ownerAgentKey,
+		ownerSessionFile: opts.ownerSessionFile,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
@@ -1124,6 +1140,7 @@ async function acquireCmuxTab(
 			ownerSessionId: opts.ownerSessionId,
 			ownerAgentId: opts.ownerAgentId,
 			ownerAgentKey: opts.ownerAgentKey,
+			ownerSessionFile: opts.ownerSessionFile,
 			persist: opts.persist ?? false,
 			lastActivityAt: Date.now(),
 			frozen: false,
@@ -1185,6 +1202,7 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 		ownerSessionId: opts.ownerSessionId,
 		ownerAgentId: opts.ownerAgentId,
 		ownerAgentKey: opts.ownerAgentKey,
+		ownerSessionFile: opts.ownerSessionFile,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,

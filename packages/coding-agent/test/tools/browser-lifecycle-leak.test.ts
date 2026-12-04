@@ -178,8 +178,9 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 
 	it.each([
 		["a sibling", "Packer", "open in another agent (Lister); open your own tab under another name"],
+		// Without transcripts: its live spawner's key.
 		["its subagent", "Checker", "reopen it with the app and options it was opened with to reuse it"],
-		// Restored from its transcript, or revived after its parent: no live spawner key, but its transcript is the parent's.
+		// No live spawner key (restored, or its parent parked or revived), but its transcript is in the opener's tree.
 		["a restored subagent", "Restored", "reopen it with the app and options it was opened with to reuse it"],
 		// Holds a registry id whose agent ended; the agent now under that id did not spawn it.
 		[
@@ -191,28 +192,35 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		mockCmuxClient();
 		const registry = new AgentRegistry();
 		const keys = new Map<string, string>();
-		const register = (id: string, parentId: string, parentSessionKey: string | undefined, sessionFile: string) => {
+		const register = (id: string, parentId: string, parentSessionKey: string | undefined) => {
 			const { session } = harness.createTestSession();
 			keys.set(id, session.instanceKey);
-			registry.register({ id, displayName: id, kind: "sub", parentId, parentSessionKey, session, sessionFile });
+			registry.register({ id, displayName: id, kind: "sub", parentId, parentSessionKey, session });
 		};
-		register("Lister", "Main", "key-Main", "/tmp/omp-tabs/Main/Lister.jsonl");
-		register("Packer", "Main", "key-Main", "/tmp/omp-tabs/Main/Packer.jsonl");
-		register("Checker", "Lister", keys.get("Lister"), "/tmp/omp-tabs/Main/Lister/Checker.jsonl");
-		register("Restored", "Lister", undefined, "/tmp/omp-tabs/Main/Lister/Restored.jsonl");
-		register("Orphan", "Lister", "key-earlier-Lister", "/tmp/omp-tabs/Main/Earlier/Orphan.jsonl");
+		register("Lister", "Main", "key-Main");
+		register("Packer", "Main", "key-Main");
+		register("Checker", "Lister", keys.get("Lister"));
+		register("Restored", "Lister", undefined);
+		register("Orphan", "Lister", "key-earlier-Lister");
+		const transcripts: Record<string, string> = {
+			Packer: "/tmp/omp-tabs/Main/Packer.jsonl",
+			Restored: "/tmp/omp-tabs/Main/Lister/Restored.jsonl",
+			Orphan: "/tmp/omp-tabs/Main/Earlier/Orphan.jsonl",
+		};
 		const browser = await acquireBrowser(makeKind("other-kind"), { cwd: "/tmp" });
 		const first = await acquireTab("ssa", browser, {
 			timeoutMs: 1_000,
 			ownerSessionId: "kernel-Lister",
 			ownerAgentId: "Lister",
 			ownerAgentKey: keys.get("Lister"),
+			ownerSessionFile: "/tmp/omp-tabs/Main/Lister.jsonl",
 		});
 		const { invoke } = browserHarness(
 			browserSession(
 				{},
 				{
 					getEvalKernelOwnerId: () => `kernel-${caller}`,
+					getSessionFile: () => transcripts[caller] ?? null,
 					getAgentId: () => caller,
 					getAgentSession: () => registry.get(caller)?.session ?? undefined,
 					agentRegistry: registry,
