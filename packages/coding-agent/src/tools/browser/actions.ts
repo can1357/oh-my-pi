@@ -417,12 +417,15 @@ async function openBrowser(
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<unknown>> {
+	const opener = tabOpener(session);
+	const held = getTab(name);
+	// Another agent's tab under the name is refused before an engine is installed or a browser discovered.
+	if (held) claimTabName(held, opener, "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
 	const autoWebKit = params.app !== "webkit";
 	const existing = getTab(name);
-	const opener = tabOpener(session);
 	// cmux is only ever chosen automatically; a live cmux tab under the name stays there.
 	const autoCmux = resolved.kind === "cmux" && existing?.kindTag !== "cmux";
 	const existingKind = existing?.browser.kind;
@@ -522,7 +525,7 @@ async function openBrowser(
 			// agent may have opened it meanwhile: that tab is not this open's to release.
 			const stale = getTab(name);
 			if (stale?.kindTag === kind.kind) {
-				claimTabName(stale, opener);
+				claimTabName(stale, opener, "replace");
 				await releaseTab(name, { kill: false, timeoutMs }).catch(() => false);
 			}
 			logger.debug("Browser backend unavailable; falling back", {
@@ -612,17 +615,14 @@ function automaticWslRelay(kind: BrowserKind, session: ToolSession): RelayKind |
 function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSession | undefined {
 	const existing = getTab(name);
 	if (!existing) return undefined;
-	const claim = claimTabName(existing, opener);
-	if (browserKey(existing.browser.kind) !== browserKey(kind)) {
-		const remedy =
-			claim === "own"
-				? "Close it first, or reopen it with the app and headed it was opened with."
-				: "Reopen it with the app and headed it was opened with, or open your own tab under another name.";
-		throw new ToolError(
-			`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). ${remedy}`,
-		);
+	if (browserKey(existing.browser.kind) === browserKey(kind)) {
+		claimTabName(existing, opener, "reuse");
+		return existing;
 	}
-	return existing;
+	claimTabName(existing, opener, "replace");
+	throw new ToolError(
+		`Tab ${JSON.stringify(name)} is bound to a different browser (${describeKind(existing.browser.kind)}, not ${describeKind(kind)}). Close it first, or reopen it with the app and headed it was opened with.`,
+	);
 }
 
 /**
@@ -660,11 +660,8 @@ async function openOnKind(
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
-	const bound = getTab(name);
-	// Another agent's tab under the name is refused before anything is launched or discovered.
-	if (bound) claimTabName(bound, opener);
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
-	const boundKind = bound?.browser.kind;
+	const boundKind = getTab(name)?.browser.kind;
 	if (!wslRelay || (boundKind !== undefined && boundKind.kind !== "relay")) matchingTab(name, kind, opener);
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
 	if (params.insecure && kind.kind === "relay") {
@@ -741,13 +738,15 @@ async function openOnKind(
 			// Worker-init options cannot be applied to a live tab: recycle it so the
 			// reopened tab starts with them. The tab is read again here: the one checked
 			// above may have closed since and another agent's taken the name.
-			if (
-				(initScripts.length > 0 ||
-					params.downloads !== undefined ||
-					params.user_agent !== undefined ||
-					params.insecure === true) &&
-				matchingTab(name, kind, opener)
-			) {
+			const recycled =
+				initScripts.length > 0 ||
+				params.downloads !== undefined ||
+				params.user_agent !== undefined ||
+				params.insecure === true
+					? matchingTab(name, kind, opener)
+					: undefined;
+			if (recycled) {
+				claimTabName(recycled, opener, "replace");
 				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
 				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
 				stage = `opening tab ${JSON.stringify(name)}`;
