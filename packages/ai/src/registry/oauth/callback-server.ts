@@ -122,6 +122,14 @@ export interface OAuthCallbackFlowOptions {
 	 * an actionable message before opening the browser.
 	 */
 	allowPortFallback?: boolean;
+	/**
+	 * Second port the authorization server has ALSO registered for this
+	 * client's redirect URI. Tried when {@link preferredPort} is occupied,
+	 * ahead of both the strict-{@link redirectUri} failure and the
+	 * {@link allowPortFallback} random-port policy: the advertised redirect URI
+	 * moves to this port, which the provider still accepts.
+	 */
+	fallbackPort?: number;
 	/** Skip the local callback server entirely; the user pastes the code or redirect URL back. */
 	manualInputOnly?: boolean;
 	/** Receive a custom-scheme redirect through the native OS handler when supported. */
@@ -176,6 +184,7 @@ export abstract class OAuthCallbackFlow {
 	redirectUri?: string;
 	allowPortFallback: boolean;
 	timeoutMs: number;
+	fallbackPort?: number;
 	#manualInputOnly: boolean;
 	#nativeScheme: boolean;
 	#callbackResolve?: (result: CallbackResult) => void;
@@ -212,6 +221,7 @@ export abstract class OAuthCallbackFlow {
 		this.redirectUri = preferredPortOrOptions.redirectUri;
 		this.allowPortFallback = preferredPortOrOptions.allowPortFallback ?? true;
 		this.timeoutMs = preferredPortOrOptions.timeoutMs ?? DEFAULT_TIMEOUT;
+		this.fallbackPort = preferredPortOrOptions.fallbackPort;
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
 	}
@@ -400,15 +410,21 @@ export abstract class OAuthCallbackFlow {
 			const redirectUri = `http://${this.callbackHostname}:${actualPort}${this.callbackPath}`;
 			return { server, redirectUri, launchUrl };
 		} catch (cause) {
+			const registered = this.#startOnRegisteredFallbackPort(expectedState);
+			if (typeof registered === "object") return registered;
+			const inUse =
+				registered === undefined
+					? `port ${this.preferredPort} is`
+					: `ports ${this.preferredPort} and ${registered} are`;
 			if (this.redirectUri) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
+					`OAuth callback ${inUse} in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
 					{ cause },
 				);
 			}
 			if (!this.allowPortFallback) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
+					`OAuth callback ${inUse} in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
 					{ cause },
 				);
 			}
@@ -435,6 +451,51 @@ export abstract class OAuthCallbackFlow {
 			);
 		}
 		return port;
+	}
+
+	/**
+	 * Bind {@link fallbackPort}, a second port the authorization server has
+	 * also registered for this client, after the preferred port turned out to
+	 * be occupied. Returns `undefined` when no such port is configured, or the
+	 * port number when it cannot be bound either, so the caller falls through
+	 * to its regular in-use policy and names every port it tried.
+	 */
+	#startOnRegisteredFallbackPort(
+		expectedState: string,
+	): { server: CallbackServer; redirectUri: string; launchUrl: string | undefined } | number | undefined {
+		const port = this.fallbackPort;
+		if (port === undefined || port === this.preferredPort) return undefined;
+		const redirectUri = this.#redirectUriForPort(port);
+		if (redirectUri === undefined) return undefined;
+		let server: CallbackServer;
+		try {
+			server = this.#createServer(port, expectedState);
+		} catch {
+			return port;
+		}
+		const actualPort = this.#resolveServerPort(server);
+		this.ctrl.onProgress?.(`Preferred port ${this.preferredPort} unavailable, using registered port ${actualPort}`);
+		return { server, redirectUri, launchUrl: this.#launchUrlIfSafe(actualPort) };
+	}
+
+	/**
+	 * Redirect URI to advertise when the flow binds `port` instead of
+	 * {@link preferredPort}: the configured URI with its port swapped, or the
+	 * derived loopback URI when no exact URI was configured. `undefined` for a
+	 * configured URI that is not a parseable `http:` URL: its port cannot be
+	 * moved, so no registered fallback is possible.
+	 */
+	#redirectUriForPort(port: number): string | undefined {
+		if (!this.redirectUri) return `http://${this.callbackHostname}:${port}${this.callbackPath}`;
+		let parsed: URL;
+		try {
+			parsed = new URL(this.redirectUri);
+		} catch {
+			return undefined;
+		}
+		if (parsed.protocol !== "http:") return undefined;
+		parsed.port = String(port);
+		return parsed.toString();
 	}
 
 	/**

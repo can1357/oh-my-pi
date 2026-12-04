@@ -492,6 +492,8 @@ export interface CompiledCallback {
 	hostname: string;
 	redirectUri?: CompiledAuthValue;
 	portFallback: boolean;
+	/** Second port the provider has also registered for this redirect URI. */
+	fallbackPort?: number;
 	manualOnly: boolean;
 	/** Temporarily receive a custom-scheme redirect through the native OS handler. */
 	nativeScheme: boolean;
