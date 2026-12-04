@@ -105,4 +105,43 @@ describe("windows native addon staging", () => {
 			["README.txt", freshVersion, packageJson.version, futureVersion, "not-a-version"].sort(),
 		);
 	});
+
+	it.skipIf(process.platform === "win32")("keeps an older addon until the process mapping it exits", async () => {
+		const nativesDir = tempDir("omp-natives-cache-");
+		const versionDir = path.join(nativesDir, "19.4.1");
+		const addon = path.join(versionDir, "embedded-a", `pi_natives.${process.platform}-${process.arch}.node`);
+		await Bun.write(addon, "native addon");
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`import { openSync } from "node:fs";
+				const file = process.argv[1];
+				const mapping = Bun.mmap(file, { shared: false });
+				// Darwin's lsof can see open descriptors even for a non-image mmap.
+				if (process.platform === "darwin") openSync(file);
+				console.log("mapped:", mapping[0]);
+				await Bun.stdin.text();
+				console.log(mapping[0]);`,
+				addon,
+			],
+			{ stdin: "pipe", stdout: "pipe" },
+		);
+		const output = holder.stdout.getReader();
+		const input = { nativesDir, currentVersion: "19.4.2" };
+		try {
+			expect(new TextDecoder().decode((await output.read()).value)).toContain("mapped: 110");
+			await fs.utimes(versionDir, 0, 0);
+			expect(cleanupStaleNativeVersions(input)).toEqual([]);
+			expect(await Bun.file(addon).text()).toBe("native addon");
+		} finally {
+			holder.kill();
+			await holder.exited;
+			output.releaseLock();
+		}
+
+		await fs.utimes(versionDir, 0, 0);
+		expect(cleanupStaleNativeVersions(input)).toEqual([versionDir]);
+		expect(await Bun.file(addon).exists()).toBe(false);
+	});
 });

@@ -75,6 +75,7 @@ export interface CleanupStaleNativeVersionsInput {
 	currentVersion: string;
 }
 
+/** Reclaims idle older releases' cache directories; returns the directories removed. */
 export function cleanupStaleNativeVersions(input: CleanupStaleNativeVersionsInput): string[];
 
 export function prepareNativeVersionDir(versionedDir: string): void;
@@ -99,7 +100,7 @@ export interface PruneStaleEmbeddedAddonsInput {
 	keepHash: string;
 }
 
-/** Best-effort removal of other builds' `embedded-<hash>` directories untouched for the cleanup grace period; returns the directories removed. */
+/** Reclaims idle sibling builds' `embedded-<hash>` directories; returns the directories removed. */
 export function pruneStaleEmbeddedAddons(input: PruneStaleEmbeddedAddonsInput): string[];
 
 export interface ResolveRuntimeCandidatesInput {
