@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
 ### Added
 
 - Added `chatPart` to every node's common props: the part a block of `main` plays in a transcript (`note`, `notice`, `reply` and the rest of Tern's chat parts) ([#21508](https://github.com/can1357/oh-my-pi/pull/21508) by [@Xytronix](https://github.com/Xytronix))

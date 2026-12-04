@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.4] - 2026-12-04
+
 ### Fixed
 
 - Recognize `EPROTO`, TLS handshake failures, and standard POSIX transport errnos (`ECONNRESET`, `ETIMEDOUT`, etc.) in `isRetryableError` so `fetchWithRetry` retries transient socket and TLS drops ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
