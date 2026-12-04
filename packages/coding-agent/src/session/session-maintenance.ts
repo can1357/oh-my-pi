@@ -65,6 +65,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -150,7 +151,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import { cfgProvidersKimiApiFormat, cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgThinkingBudgets } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -750,6 +751,21 @@ export class SessionMaintenance {
 
 	get #model(): Model | undefined {
 		return this.#host.model();
+	}
+
+	/**
+	 * `options` with the per-request provider options the main loop's stream adds (the SDK's primary stream): the
+	 * `thinkingBudgets.*` budgets and the Kimi Code API format. An automatic compaction's summary request sends the main
+	 * request's prefix, so it reads that prefix's cache only with the same thinking budget and API format. A manual
+	 * compaction goes through the session's side stream, which adds them itself.
+	 */
+	#withMainLoopRequestOptions(options: SimpleStreamOptions): SimpleStreamOptions {
+		const kimiApiFormat = cfgProvidersKimiApiFormat.get(this.#host.settings);
+		return {
+			...options,
+			thinkingBudgets: options.thinkingBudgets ?? cfgThinkingBudgets.get(this.#host.settings),
+			kimiApiFormat: options.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
+		};
 	}
 
 	/**
@@ -6504,9 +6520,14 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
-									// The default transport, wrapped so every provider attempt is journaled.
+									// The default transport, wrapped so every provider attempt is journaled, with the main
+									// loop's thinking budgets and Kimi Code API format.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
+										const message = await completeSimple(
+											requestModel,
+											requestContext,
+											this.#withMainLoopRequestOptions(requestOptions),
+										);
 										journal?.(message);
 										return message;
 									},
