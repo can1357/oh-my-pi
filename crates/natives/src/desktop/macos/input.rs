@@ -3975,19 +3975,16 @@ fn type_keys(
 }
 
 /// Refuses background `keys` into Screen Sharing when any of them needs Shift
-/// or Option. The refusal counts those characters and never quotes them: the
-/// text may be a password.
+/// or Option. The refusal says nothing about the text, neither which characters
+/// nor how many: it may be a password.
 fn require_unmodified(window: &DesktopWindow, keys: &[TypedKey<'_>]) -> CoreResult<()> {
-	let modified = keys
+	if keys
 		.iter()
-		.filter(|key| matches!(key, TypedKey::Layout(stroke, _) if stroke.shift || stroke.option))
-		.count();
-	let action = match modified {
-		0 => return Ok(()),
-		1 => "type the 1 character of this text that needs Shift or Option".to_owned(),
-		count => format!("type the {count} characters of this text that need Shift or Option"),
-	};
-	Err(keyboard_modifiers_refusal(window, &action))
+		.any(|key| matches!(key, TypedKey::Layout(stroke, _) if stroke.shift || stroke.option))
+	{
+		return Err(keyboard_modifiers_refusal(window, "type text that needs Shift or Option"));
+	}
+	Ok(())
 }
 
 /// Key transitions `(keycode, down)` that press `keys` like a hardware
@@ -6218,7 +6215,7 @@ mod tests {
 	}
 
 	#[test]
-	fn remote_takeover_presses_modifier_keys_and_background_counts_what_needs_them() {
+	fn remote_takeover_presses_modifier_keys_and_background_refuses_without_quoting() {
 		let keys = us_keys("BC€a").unwrap();
 		// Shift is held across B and C, Option joins it for €, and both are
 		// released before the plain a.
@@ -6238,14 +6235,13 @@ mod tests {
 		]);
 		assert!(require_unmodified(&screen_sharing(), &us_keys("ab").unwrap()).is_ok());
 		// Option alone also needs a modifier the remote reads from the keyboard.
-		let option = require_unmodified(&screen_sharing(), &us_keys("aå").unwrap()).unwrap_err();
-		assert!(option.message.contains(" 1 character "), "{}", option.message);
-		// The text may be a password: the refusal counts what needs a modifier
-		// and quotes none of it.
+		assert!(require_unmodified(&screen_sharing(), &us_keys("aå").unwrap()).is_err());
+		// The text may be a password: the refusal reads the same whatever it is,
+		// so it gives away neither the characters nor how many need a modifier.
 		let refused = require_unmodified(&screen_sharing(), &us_keys("ab!€a!").unwrap()).unwrap_err();
 		assert_eq!(refused.code, ErrorCode::BackgroundUnavailable);
-		assert!(refused.message.contains(" 3 characters "), "{}", refused.message);
-		assert!(!refused.message.contains(['!', '€']), "{}", refused.message);
+		let single = require_unmodified(&screen_sharing(), &us_keys("C").unwrap()).unwrap_err();
+		assert_eq!(refused.message, single.message);
 	}
 	#[test]
 	fn cancelling_chord_releases_modifier_without_pressing_next_key() {
