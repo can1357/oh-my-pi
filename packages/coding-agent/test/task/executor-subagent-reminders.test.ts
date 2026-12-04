@@ -566,10 +566,20 @@ describe("runSubprocess", () => {
 		expect(result).toMatchObject({ aborted: true, abortReason: "blocked by permissions" });
 	});
 
-	it("marks pre-aborted subprocess with a concrete reason", async () => {
-		const { result } = await run(undefined, { signal: AbortSignal.abort("caller cancelled task") });
+	it("marks pre-aborted subprocess with a concrete reason and keeps its model provenance", async () => {
+		const { result } = await run(undefined, {
+			signal: AbortSignal.abort("caller cancelled task"),
+			modelRole: "task",
+			modelSelectionTier: "agent-frontmatter",
+		});
 		const reason = "Cancelled before start";
-		expect(result).toMatchObject({ aborted: true, abortReason: reason, stderr: reason });
+		expect(result).toMatchObject({
+			aborted: true,
+			abortReason: reason,
+			stderr: reason,
+			modelRole: "task",
+			modelSelectionTier: "agent-frontmatter",
+		});
 	});
 
 	it.each([

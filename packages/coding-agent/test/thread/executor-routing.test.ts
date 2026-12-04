@@ -441,7 +441,7 @@ describe("subagent runs routed into pooled workers", () => {
 	});
 
 	it("fails a first run whose worker dies mid-run instead of hanging, naming the worker", async () => {
-		const running = runSubprocess(runOptions("Lost", HANG_TASK));
+		const running = runSubprocess(runOptions("Lost", HANG_TASK, { modelSelectionTier: "agent-frontmatter" }));
 		await server.hung();
 		const [worker] = pool.workers();
 		if (!worker) throw new Error("no pooled worker");
@@ -449,6 +449,7 @@ describe("subagent runs routed into pooled workers", () => {
 		const result = await running;
 		expect(result.exitCode).toBe(1);
 		expect(result.error).toBe(`Subagent worker ${worker.threadId} exited mid-run: worker crashed: boom`);
+		expect(result.modelSelectionTier).toBe("agent-frontmatter");
 		const ref = AgentRegistry.global().get("Lost");
 		expect(ref?.session).toBeNull();
 		// Its transcript survives: the ref stays revivable through the persisted factory.

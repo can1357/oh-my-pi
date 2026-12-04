@@ -5134,6 +5134,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			requests: 0,
 			modelOverride,
 			modelRole,
+			modelSelectionTier: options.modelSelectionTier,
 			error: "Cancelled before start",
 			aborted: true,
 			abortReason: "Cancelled before start",
