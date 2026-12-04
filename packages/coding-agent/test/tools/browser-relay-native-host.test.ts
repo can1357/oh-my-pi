@@ -80,7 +80,7 @@ interface Harness {
 	spawnedIn: string[];
 }
 
-async function startHost(relayPort = 0): Promise<Harness> {
+async function startHost(relayPort = 0, heartbeatTimeoutMs?: number): Promise<Harness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-native-host-"));
 	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
 	const script = path.join(dir, "fake-rpc.ts");
@@ -115,6 +115,7 @@ async function startHost(relayPort = 0): Promise<Harness> {
 			return spawnRpcChild([process.execPath, script], cwd, relayUrl);
 		},
 		relayPort,
+		...(heartbeatTimeoutMs === undefined ? {} : { heartbeatTimeoutMs }),
 		log: () => {},
 	};
 	const done = serveNativeHost(io);
@@ -210,6 +211,20 @@ describe("native host", () => {
 		host.disconnect();
 		await host.done;
 		expect(host.received.some(message => message.t === "exit")).toBe(false);
+	}, 20_000);
+
+	it("keeps the child alive while the extension pings, and stops it when the pings stop", async () => {
+		const host = await startHost(0, 700);
+		startChat(host);
+		await host.waitFor("ready");
+		// Heartbeats keep the watchdog quiet.
+		for (let i = 0; i < 3; i++) {
+			await new Promise(resolve => setTimeout(resolve, 400));
+			host.send({ t: "ping" });
+		}
+		// Once they stop, the watchdog kills the child without any port disconnect, and the host reports the exit.
+		await host.done;
+		expect(host.received.some(message => message.t === "exit")).toBe(true);
 	}, 20_000);
 
 	it("refuses a missing directory without spawning", async () => {
