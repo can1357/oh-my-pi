@@ -332,10 +332,13 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	waitMs: number;
 	signal: AbortSignal;
 	callback: (diagnostics: FileDiagnosticsResult) => void;
+	/** Work the early-exit path skipped before diagnostics can be read (sync + didSave). */
+	prepare?: (signal: AbortSignal) => Promise<void>;
 }): Promise<void> {
 	try {
 		const deferredTimeout = AbortSignal.timeout(Math.max(25_000, args.waitMs + DIAGNOSTICS_PIPELINE_GRACE_MS));
 		const combined = AbortSignal.any([args.signal, deferredTimeout]);
+		await args.prepare?.(combined);
 		const diagnostics = await getDiagnosticsForFile(args.documentPath, args.cwd, args.servers, {
 			signal: combined,
 			minVersions: args.minVersions,
@@ -517,9 +520,29 @@ async function runLspWritethrough(
 			unreported,
 		};
 	};
+	let minVersions: ServerVersionMap | undefined;
 	const commitWithoutLsp = async (servers?: Array<[string, ServerConfig]>) => {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
+		// The inline budget can expire while a shared initializer is still finishing.
+		// The bytes are committed, so let the deferred channel verify them once LSP is up.
+		if (deferred && enableDiagnostics && servers?.length && !deferred.signal.aborted) {
+			void scheduleDeferredDiagnosticsFetch({
+				documentPath,
+				cwd,
+				servers,
+				minVersions,
+				expectedDocumentVersions: undefined,
+				waitMs: options.deferredWaitMs,
+				signal: deferred.signal,
+				callback: deferred.onDeferredDiagnostics,
+				// This exit never reached the normal sync/save, so the delayed read needs both.
+				prepare: async signal => {
+					await syncFileContent(documentPath, finalContent, cwd, servers, signal, enableDiagnostics);
+					await notifyFileSaved(documentPath, cwd, servers, signal, enableDiagnostics);
+				},
+			});
+		}
 		return { finalContent, diagnostics: skippedDiagnostics(servers) };
 	};
 	if (!enableFormat && !enableDiagnostics) return commitWithoutLsp();
@@ -549,7 +572,6 @@ async function runLspWritethrough(
 	const minVersionsPromise = enableDiagnostics
 		? captureDiagnosticVersions(cwd, servers, remainingMs, budget.signal)
 		: undefined;
-	let minVersions: ServerVersionMap | undefined;
 	if (!useCustomFormatter && minVersionsPromise) {
 		try {
 			// Joining an existing initializer must not cancel its owner or outlive this write.

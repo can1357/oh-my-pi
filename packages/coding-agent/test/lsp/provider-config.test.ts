@@ -1120,6 +1120,42 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
 	});
 
+	test("selects TypeScript for a nested project whose names already activated", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		const c = path.join(cwd, "c");
+		for (const project of [a, b, c]) await localBin(project, ["tsc", "typescript-language-server"]);
+		for (const project of [a, c]) {
+			await Bun.write(path.join(project, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		}
+		await Bun.write(path.join(b, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "lib", "tsserver.js"), "");
+
+		const config = await loadConfigAsync(cwd);
+		const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(b, "main.ts"))).toEqual(["typescript-language-server"]);
+		expect(forFile(path.join(c, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+	});
+
+	test("includes a root TypeScript server when selecting a nested wrapper", async () => {
+		await localBin(cwd, ["tsc"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		const app = path.join(cwd, "app");
+		await localBin(app, ["typescript-language-server"]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await Bun.write(
+			path.join(cwd, "lsp.json"),
+			JSON.stringify({ servers: { "typescript-language-server": { rootMarkers: ["custom-ts.json"] } } }),
+		);
+
+		const config = await loadConfigAsync(cwd);
+		const servers = new Map(getServersForFile(config, path.join(app, "main.ts")));
+		expect([...servers.keys()]).toEqual(["typescript-native"]);
+		expect(servers.get("typescript-native")?.resolvedCommand).toBe(path.join(cwd, "node_modules", ".bin", "tsc"));
+	});
+
 	test("selects the native server in each nested TypeScript 7 project", async () => {
 		const a = path.join(cwd, "a");
 		const b = path.join(cwd, "b");

@@ -5,6 +5,7 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
+import * as lspDiagnostics from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import {
 	formatContent,
 	getDiagnosticsForFile,
@@ -605,6 +606,40 @@ describe("LSP diagnostics freshness", () => {
 		const lateResult = await late;
 		expect(lateResult.errored).toBe(true);
 		expect(hasMessage(lateResult.messages, "deferred error")).toBe(true);
+		expect(await Bun.file(filePath).text()).toBe(TYPE_ERROR);
+	});
+
+	it("hands a budget-expired initializer off to the deferred channel", async () => {
+		const filePath = file("budget-initializer.ts");
+		const clock = installVirtualTime();
+		mockLspServer(
+			cwd,
+			(client, uri) => {
+				clock.in(2_000, () => publishDiagnostics(client, uri, [createDiagnostic("late initializer error")], null));
+			},
+			true,
+		);
+		const budgetTimeout = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
+			ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
+		vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(() => {
+			budgetTimeout.abort();
+			return new Promise(() => {});
+		});
+
+		const { late, start } = deferred();
+		const inline = await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		expect(inline.diagnostics?.unreported).toEqual(["test-lsp"]);
+		const lateResult = await Promise.race([
+			late,
+			new Promise<never>((_, reject) =>
+				realTimeout(1_000).addEventListener("abort", () => reject(new Error("no deferred diagnostics")), {
+					once: true,
+				}),
+			),
+		]);
+		expect(hasMessage(lateResult.messages, "late initializer error")).toBe(true);
 		expect(await Bun.file(filePath).text()).toBe(TYPE_ERROR);
 	});
 

@@ -895,6 +895,15 @@ function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): 
 	return null;
 }
 
+/** The nearest marker directory of the default TypeScript pair above `filePath`. */
+function typescriptScopeDir(nested: NestedServers, filePath: string): string | null {
+	const markers = new Set<string>();
+	for (const name of ["typescript-language-server", "typescript-native"] as const) {
+		for (const marker of nested.candidates[name]?.rootMarkers ?? []) markers.add(marker);
+	}
+	return markers.size === 0 ? null : nestedRootMarkerDir(filePath, nested.cwd, [...markers]);
+}
+
 const knownNestedMarkerDirs = new Map<string, Set<string>>();
 
 function recordNestedMarkerDir(cwd: string, markerDir: string): void {
@@ -1041,48 +1050,49 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		resolvedInScope.push(name);
 		projectDir ??= markerDir;
 	}
-	if (projectDir !== undefined) {
-		if (!nested.skipDefaultTypescriptSelection) {
-			// Both TypeScript candidates decide which one serves a marker scope. A sibling
-			// this scope pruned stays pending for the scopes it still serves, so probe the
-			// other candidate here instead of activating the pending one on its own.
-			const selection: Record<string, ServerConfig> = { ...activated };
-			for (const name of ["typescript-language-server", "typescript-native"] as const) {
-				if (selection[name]) continue;
-				const active = config.servers[name];
-				if (active && nested.typescriptServerRoots?.get(name) === projectDir) {
-					selection[name] = active;
-					continue;
-				}
-				const candidate = nested.candidates[name];
-				if (!candidate || nested.providerOwned?.has(name)) continue;
-				const markerDir = nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers);
-				if (markerDir !== projectDir) continue;
+	const tsScope = nested.skipDefaultTypescriptSelection ? null : typescriptScopeDir(nested, filePath);
+	const activatedTs =
+		activated["typescript-language-server"] !== undefined || activated["typescript-native"] !== undefined;
+	if (tsScope !== null && (activatedTs || !nested.typescriptSelections?.has(tsScope))) {
+		// Both candidates decide which TypeScript server serves a marker scope. Servers
+		// activated there earlier or at the workspace root still take part; a sibling
+		// scope's selection never does. This also covers a scope whose names all
+		// activated elsewhere, so no pending candidate remains for it here.
+		const selection: Record<string, ServerConfig> = { ...activated };
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (selection[name]) continue;
+			const candidate = nested.candidates[name];
+			const markerDir =
+				candidate && !nested.providerOwned?.has(name)
+					? nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers)
+					: null;
+			if (candidate && markerDir === tsScope) {
 				const resolvedCommand = resolveCommand(
 					candidate.command,
 					nested.cwd,
 					localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
 				);
-				if (resolvedCommand) selection[name] = { ...candidate, resolvedCommand };
+				if (resolvedCommand) {
+					selection[name] = { ...candidate, resolvedCommand };
+					continue;
+				}
 			}
-			selectTypescriptServer(selection, projectDir, nested.providerOwned);
-			for (const name of Object.keys(activated)) {
-				if (selection[name] === undefined) delete activated[name];
-				else activated[name] = selection[name];
-			}
-			const chosen = new Set<string>();
-			for (const name of ["typescript-language-server", "typescript-native"] as const) {
-				if (selection[name] && !nested.providerOwned?.has(name)) chosen.add(name);
-			}
-			const hasTsScope = (["typescript-language-server", "typescript-native"] as const).some(name => {
-				const candidate = nested.candidates[name];
-				return (
-					candidate !== undefined &&
-					nestedRootMarkerDir(filePath, nested.cwd, candidate.rootMarkers) === projectDir
-				);
-			});
-			if (hasTsScope && chosen.size > 0) (nested.typescriptSelections ??= new Map()).set(projectDir, chosen);
+			const root = nested.typescriptServerRoots?.get(name);
+			const active = config.servers[name];
+			if (active && (root === undefined || root === tsScope)) selection[name] = active;
 		}
+		selectTypescriptServer(selection, tsScope, nested.providerOwned);
+		for (const name of Object.keys(activated)) {
+			if (selection[name] === undefined) delete activated[name];
+			else activated[name] = selection[name];
+		}
+		const chosen = new Set<string>();
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (selection[name] && !nested.providerOwned?.has(name)) chosen.add(name);
+		}
+		if (chosen.size > 0) (nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
+	}
+	if (projectDir !== undefined) {
 		// A server this scope pruned (a provider-native server covers it here) stays pending
 		// for the sibling scopes it still serves.
 		for (const name of resolvedInScope) {
@@ -1329,10 +1339,7 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 	// A nested TypeScript choice stays in the project that made it: another project's
 	// selection must not leak in and start the wrong wrapper (or native) there.
 	if (nested && isInside(filePath, nested.cwd)) {
-		const markers =
-			nested.candidates["typescript-native"]?.rootMarkers ??
-			nested.candidates["typescript-language-server"]?.rootMarkers;
-		const scope = markers ? nestedRootMarkerDir(filePath, nested.cwd, markers) : null;
+		const scope = typescriptScopeDir(nested, filePath);
 		const chosen = scope === null ? undefined : nested.typescriptSelections?.get(scope);
 		if (chosen) {
 			for (const name of ["typescript-language-server", "typescript-native"] as const) {
