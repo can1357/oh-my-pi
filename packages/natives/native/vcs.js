@@ -185,9 +185,9 @@ export async function resolveHooksDir(worktreeRoot) {
 	try {
 		const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).env(envWithoutGitLocation()).quiet().nothrow();
 		if (result.exitCode !== 0) return null;
-		const dir = gitPathLine(result.text());
-		// Text that is not UTF-8 decodes lossily and would name another directory.
-		return dir && !dir.includes("\uFFFD") ? path.resolve(worktreeRoot, dir) : null;
+		// Text that is not UTF-8 would name another directory; decoding it throws.
+		const dir = gitPathLine(new TextDecoder("utf-8", { fatal: true }).decode(result.stdout));
+		return dir ? path.resolve(worktreeRoot, dir) : null;
 	} catch {
 		return null;
 	}

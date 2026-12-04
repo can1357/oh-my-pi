@@ -85,7 +85,10 @@ export declare function detachGitDir(
 /** Preserve isolation-local Git objects in the source without changing its refs or index. */
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
-/** The absolute directory Git runs hooks from in `worktreeRoot`, as Git resolves it, or null when Git cannot say. */
+/**
+ * The absolute directory Git runs hooks from in `worktreeRoot`, as Git resolves it, or null when Git
+ * cannot say or names a path that is not UTF-8.
+ */
 export declare function resolveHooksDir(worktreeRoot: string): Promise<string | null>;
 
 /** The executable `post-checkout` hook in `hooksDir` (on Windows also `post-checkout.exe`), or null. */

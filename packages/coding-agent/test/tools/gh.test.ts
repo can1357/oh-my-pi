@@ -1254,7 +1254,7 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(await pathExists(hookMarkerOf(worktreeOf(first)))).toBe(false);
 		}, 30_000);
 
-		it("rejects with an abort error mid-hook, then clears the marker when the hook still succeeds", async () => {
+		it("rejects with an abort error mid-hook, warns a retry without waiting, then clears the marker when the hook still succeeds", async () => {
 			const gate = waitForRelease();
 			await installGitDirHook(gate.body);
 			const abort = new AbortController();
@@ -1266,6 +1266,10 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 				expect(await settled).toMatchObject({ name: "AbortError" });
 				worktree = await expectedWorktreePath(fixture, 307);
 				expect(await pathExists(hookMarkerOf(worktree))).toBe(true);
+				// The aborted call no longer owns the hook, so a retry reports it unfinished instead of waiting.
+				const retry = await checkout(307);
+				expect(reusedOf(retry)).toBe(true);
+				expect(textOf(retry)).toContain("Warning: post-checkout hook did not finish");
 			} finally {
 				await Bun.write(gate.release, "");
 			}

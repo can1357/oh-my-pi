@@ -492,8 +492,8 @@ const HOOK_MARKER = "omp-post-checkout-hook";
 /**
  * Hook phases this process has not finished, by the real path of the worktree they run in. Registered
  * under the repository lock as the worktree is added, so a concurrent checkout that reuses it waits for
- * the hook instead of reporting it unfinished. Removed once the hook exits and its marker is written,
- * or when the phase ends without starting the hook.
+ * the hook instead of reporting it unfinished. Removed when the call that added the worktree ends its
+ * hook phase, after the marker is written; if that call is aborted mid-hook, waiters read `running`.
  */
 const unsettledHooks = new Map<string, PromiseWithResolvers<void>>();
 
@@ -589,8 +589,8 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
  *
  * An abort rejects the call at once; the hook process cannot be killed (`vcs.runPostCheckoutHook`
  * takes no signal), so it runs on and its result still settles the marker. A failure of this phase
- * is a warning and is recorded in the marker; it never fails the checkout. The phase ends in
- * {@link settleHook}: when the hook exits and its marker is written, or here when the hook never starts.
+ * is a warning and is recorded in the marker; it never fails the checkout. However the call ends, it
+ * ends the phase for concurrent checkouts waiting on it ({@link settleHook}).
  */
 async function runHookWithMarker(
 	repository: VcsGitRepo,
@@ -599,7 +599,6 @@ async function runHookWithMarker(
 	isCrossRepository: boolean,
 	signal: AbortSignal | undefined,
 ): Promise<string[]> {
-	let hookStarted = false;
 	try {
 		signal?.throwIfAborted();
 		const hooksDir = await vcs.resolveHooksDir(worktreePath);
@@ -622,10 +621,8 @@ async function runHookWithMarker(
 		signal?.throwIfAborted();
 		const settled = runNewWorktreeHook(worktreePath, head, hooksDir).then(async failure => {
 			await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
-			settleHook(worktreePath);
 			return failure;
 		});
-		hookStarted = true;
 		const failure = await untilAborted(signal, settled);
 		return failure ? [failure] : [];
 	} catch (error) {
@@ -634,7 +631,7 @@ async function runHookWithMarker(
 		await setHookMarker(worktreePath, { state: "failed", reason: failure });
 		return [failure];
 	} finally {
-		if (!hookStarted) settleHook(worktreePath);
+		settleHook(worktreePath);
 	}
 }
 
