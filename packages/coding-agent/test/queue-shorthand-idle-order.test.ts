@@ -110,7 +110,10 @@ describe("queue shorthand on an idle session with a transcript (#10802)", () => 
 			optimisticSkillMessagePending: false,
 			renderOptimisticSkillMessage: () => {},
 			clearOptimisticSkillMessage: () => {},
-			restoreDroppedPrompt: (prompt: DroppedPrompt) => dropped.push(prompt),
+			restoreDroppedPrompt: (prompt: DroppedPrompt) => {
+				dropped.push(prompt);
+				return true;
+			},
 		};
 		let pending: SubmittedUserInput | undefined;
 		const ctx = {
