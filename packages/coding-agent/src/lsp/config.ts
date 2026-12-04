@@ -57,7 +57,7 @@ interface NestedServers {
 	providerOwned?: ReadonlySet<string>;
 	/** False when a user/provider TypeScript server pair must not be auto-pruned. */
 	skipDefaultTypescriptSelection?: boolean;
-	/** Marker directory each provider TypeScript definition was activated in. */
+	/** Marker directory each TypeScript definition was activated in. */
 	typescriptServerRoots?: Map<string, string>;
 }
 
@@ -1054,11 +1054,29 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		projectDir ??= markerDir;
 	}
 	if (projectDir !== undefined) {
-		if (!nested.skipDefaultTypescriptSelection) selectTypescriptServer(activated, projectDir, nested.providerOwned);
+		if (!nested.skipDefaultTypescriptSelection) {
+			// A sibling this scope pruned above stays pending for the sibling scopes it still
+			// serves; including the server this scope already activated keeps a later lookup
+			// from activating the pruned one beside it.
+			const selection: Record<string, ServerConfig> = { ...activated };
+			for (const name of ["typescript-language-server", "typescript-native"] as const) {
+				const active = config.servers[name];
+				if (selection[name] || !active || nested.providerOwned?.has(name)) continue;
+				if (nested.typescriptServerRoots?.get(name) === projectDir) selection[name] = active;
+			}
+			selectTypescriptServer(selection, projectDir, nested.providerOwned);
+			for (const name of resolvedInScope) {
+				if (activated[name] !== undefined && selection[name] === undefined) delete activated[name];
+			}
+		}
 		// A server this scope pruned (a provider-native server covers it here) stays pending
 		// for the sibling scopes it still serves.
 		for (const name of resolvedInScope) {
-			if (activated[name] !== undefined) delete nested.servers[name];
+			if (activated[name] === undefined) continue;
+			if (name === "typescript-language-server" || name === "typescript-native") {
+				(nested.typescriptServerRoots ??= new Map()).set(name, projectDir);
+			}
+			delete nested.servers[name];
 		}
 		Object.assign(config.servers, activated);
 	}

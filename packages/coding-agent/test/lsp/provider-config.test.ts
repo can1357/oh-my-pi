@@ -291,7 +291,7 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		const config = await loadConfigAsync(cwd);
 		expect(Object.keys(config.servers)).toEqual(["typescript-language-server"]);
 		expect(config.servers["typescript-language-server"]?.initOptions?.tsserver).toEqual({
-			fallbackPath: path.join(fs.realpathSync(cwd), "node_modules/@typescript/old/lib/tsserver.js"),
+			fallbackPath: path.join(await fs.promises.realpath(cwd), "node_modules/@typescript/old/lib/tsserver.js"),
 		});
 	});
 
@@ -932,6 +932,19 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(sibling.get("typescript-language-server")?.resolvedCommand).toBe(
 			path.join(legacy, "node_modules", ".bin", "typescript-language-server"),
 		);
+	});
+
+	test("does not activate a TypeScript sibling pruned in the same nested scope", async () => {
+		const app = path.join(cwd, "app");
+		await localBin(app, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(app, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+
+		const config = await loadConfigAsync(cwd);
+		const file = path.join(app, "main.ts");
+		// The first lookup selects the TS 7 native server and leaves the wrapper pending for
+		// sibling scopes; a repeat lookup must not resurrect it beside the selected server.
+		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
+		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
 	});
 
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {
