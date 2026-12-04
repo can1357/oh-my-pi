@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A subagent's final `yield` no longer cancels writes or other tools called before it in the same message
+- A subagent's final `yield` no longer cancels writes or other tools called before it in the same message ([#21685](https://github.com/can1357/oh-my-pi/pull/21685) by [@Epiphany-Leave](https://github.com/Epiphany-Leave))
 
 ## [19.4.3] - 2026-12-04
 
