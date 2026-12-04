@@ -30,7 +30,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
-import { mintSessionId, SessionManager } from "../session/session-manager";
+import { mintSessionId, SessionFileNotFoundError, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
@@ -993,15 +993,20 @@ export class CollabGuestLink {
 		this.#clearTransientUi();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
-		// A local session that was never written (/join from a fresh session) has no file to resume: start a new one.
-		if (this.#returnSessionFile && (await Bun.file(this.#returnSessionFile).exists())) {
-			await this.#ctx.handleResumeSession(this.#returnSessionFile);
-			// The TUI resume wrapper returns void even when a hook or settings
-			// flush cancels it. Only the actual local file can release ownership.
-			if (this.#ctx.sessionManager.getSessionFile() !== this.#returnSessionFile) {
-				throw new Error("Local session restoration was cancelled");
+		if (this.#returnSessionFile) {
+			try {
+				await this.#ctx.handleResumeSession(this.#returnSessionFile);
+				// The TUI resume wrapper returns void even when a hook or settings
+				// flush cancels it. Only the actual local file can release ownership.
+				if (this.#ctx.sessionManager.getSessionFile() !== this.#returnSessionFile) {
+					throw new Error("Local session restoration was cancelled");
+				}
+				return;
+			} catch (err) {
+				// A local session that was never written (/join from a fresh session), or whose file was removed
+				// since, has no file to resume: start a new one.
+				if (!(err instanceof SessionFileNotFoundError)) throw err;
 			}
-			return;
 		}
 		if ((await this.#ctx.session.newSession()) === false) {
 			throw new Error("Local session restoration was cancelled");

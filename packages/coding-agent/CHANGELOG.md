@@ -9,7 +9,7 @@
 ### Fixed
 
 - `--continue`, the `/resume` picker, RPC `switch_session` and `open_session`, ACP `session/load`, `session/resume` and `session/fork`, and a reload now fail with a session-not-found error when the saved session's file is removed just before it opens, instead of starting a new session under a random ID in the removed file ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
-- A reload of a fresh, never-saved session now keeps that session, and `/leave` from a collab session joined from one now returns to a new session, instead of writing a session with a different ID under the fresh session's planned file name ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
+- A reload of a fresh, never-saved session now keeps that session, and `/leave` from a collab session joined from one, or from a session whose file was removed since, now returns to a new session, instead of writing a session with a different ID under the missing file's name ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.3] - 2026-12-04
 
