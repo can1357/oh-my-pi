@@ -339,6 +339,19 @@ export const cfgOmitThinking = register({
 	},
 });
 
+export const cfgThinkingProgressUpdates = register({
+	id: "thinkingProgressUpdates",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Progress updates instead of summaries",
+		description:
+			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -1073,6 +1086,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 		label: "Anthropic Server-Side Fallback (Fable 5)",
 		description:
 			"When a Claude Fable 5 / Mythos 5 request is blocked by Anthropic's safety classifier, retry it on Claude Opus 5 server-side (Anthropic `server-side-fallback-2026-06-01` beta). Opt-in — leaving this off preserves the pre-fallback behavior for every request.",
+	},
+});
+
+export const cfgProvidersAnthropicCacheKeepalive = register({
+	id: "providers.anthropic.cacheKeepalive",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Cache Keepalive",
+		description:
+			"Keep a Claude subscription session's 1-hour prompt cache warm while you are active, renewing it every 30 seconds (Anthropic `cache-keepalive-2026-09-03` beta, when your account offers it). While renewed, the cache expires about 5 minutes after the last renewal instead of 1 hour after the last request.",
 	},
 });
 

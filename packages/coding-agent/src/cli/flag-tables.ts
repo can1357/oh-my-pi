@@ -53,6 +53,8 @@ const STRING_FIELDS = {
 	"--system-prompt": "systemPrompt",
 	"--system-prompt-template": "systemPromptTemplate",
 	"--append-system-prompt": "appendSystemPrompt",
+	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
+	"--agent-name": "agentName",
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
@@ -231,6 +233,7 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 		else result.thinking = thinking;
 	},
 	"--skills": assign("skills", commaList),
+	"--only-mcp": assign("onlyMcp", value => commaList(value).filter(Boolean)),
 	"--approval-mode": oneOf("approvalMode", APPROVAL_MODES),
 };
 

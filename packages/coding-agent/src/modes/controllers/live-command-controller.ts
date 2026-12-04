@@ -9,7 +9,8 @@ import type { OverlayHandle } from "../../ui/shell";
 import { createLiveCallModel, type LiveCallModel, LiveVisualizer } from "../../ui/apps/live-visualizer";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { ExtensionLiveSession, ExtensionLiveStartOptions } from "../../extensibility/extensions/types";
-import { resolveLiveVoice } from "../../live/settings";
+import { cfgLiveSleepPrevention, resolveLiveVoice } from "../../live/settings";
+import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
@@ -49,6 +50,8 @@ export class LiveCommandController {
 	#assistantTranscript: AssistantView | undefined;
 	#assistantTranscriptTurn = 0;
 	#assistantTranscriptStartedAt = 0;
+	/** Sleep hold (`live.sleepPrevention`) taken once a call connects and released when it ends. */
+	#powerAssertion: PowerAssertionHandle | undefined;
 
 	constructor(ctx: InteractiveModeContext, createSession?: LiveSessionFactory) {
 		this.#ctx = ctx;
@@ -192,6 +195,8 @@ export class LiveCommandController {
 			}
 			return { error };
 		}
+		// The call may already have ended (e.g. onTerminal during start); only hold for a live one.
+		if (this.#session === session) this.#acquirePowerAssertion();
 		return { session };
 	}
 
@@ -264,6 +269,7 @@ export class LiveCommandController {
 	#finish(session: LiveSessionController, error?: Error): void {
 		if (this.#session !== session) return;
 		this.#session = undefined;
+		this.#releasePowerAssertion();
 		this.#restoreEditor();
 		if (error) this.#ctx.showError(error.message);
 		const settling = session.stop().catch(cause => {
@@ -273,6 +279,25 @@ export class LiveCommandController {
 		void settling.finally(() => {
 			if (this.#settling === settling) this.#settling = undefined;
 		});
+	}
+
+	#acquirePowerAssertion(): void {
+		if (this.#powerAssertion) return;
+		const mode = cfgLiveSleepPrevention.get(this.#ctx.settings);
+		if (mode === "off") return;
+		this.#powerAssertion = startPowerAssertion({
+			reason: "omp live call",
+			idle: true,
+			display: mode === "display",
+			system: false,
+			user: false,
+		});
+	}
+
+	#releasePowerAssertion(): void {
+		const assertion = this.#powerAssertion;
+		this.#powerAssertion = undefined;
+		assertion?.stop();
 	}
 
 	#restoreEditor(): void {

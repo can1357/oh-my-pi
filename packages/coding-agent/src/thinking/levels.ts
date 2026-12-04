@@ -363,6 +363,21 @@ export function resolveTaskEffortLevel(
 }
 
 /**
+ * Per-session effort ceiling: one level for every model, or a resolver giving
+ * each model its own (e.g. `task.maxEffort` lowered by `task.maxEffortByModel`),
+ * so model swaps and retry fallbacks re-clamp to the ceiling of the model they land on.
+ */
+export type ThinkingLevelCeiling = Effort | ((model: Model | undefined) => Effort | undefined);
+
+/** The effort ceiling `ceiling` imposes on `model`. */
+export function effortCeilingFor(
+	ceiling: ThinkingLevelCeiling | undefined,
+	model: Model | undefined,
+): Effort | undefined {
+	return typeof ceiling === "function" ? ceiling(model) : ceiling;
+}
+
+/**
  * Clamps a concrete thinking selector to a per-session effort ceiling (e.g. a
  * task spawn's `task.maxEffort`). Unset/`inherit`/`off` retain their existing
  * meaning, as do levels already at or below the ceiling. Levels above it snap
@@ -411,11 +426,26 @@ export function modelSupportsEffortCeiling(model: Model, ceiling: Effort): boole
 }
 
 /** Throws when `model` has no supported effort at or below `task.maxEffort`, so a capped spawn fails instead of running at its floor. */
-export function assertModelSupportsEffortCeiling(model: Model, maxEffort: Effort): void {
+export function assertModelSupportsEffortCeiling(
+	model: Model,
+	maxEffort: Effort,
+	setting: "task.maxEffort" | "task.maxEffortByModel" = "task.maxEffort",
+): void {
 	if (modelSupportsEffortCeiling(model, maxEffort)) return;
 	throw new RangeError(
-		`${model.provider}/${model.id} has no supported thinking effort at or below task.maxEffort=${maxEffort}`,
+		`${model.provider}/${model.id} has no supported thinking effort at or below ${setting}=${maxEffort}`,
 	);
+}
+
+/**
+ * {@link assertModelSupportsEffortCeiling} for a task ceiling resolved per model; the error names
+ * `task.maxEffortByModel` when a per-model entry, not the global `task.maxEffort`, set the cap.
+ */
+export function assertModelFitsTaskEffortCeiling(model: Model, ceiling: ThinkingLevelCeiling | undefined): void {
+	const maxEffort = effortCeilingFor(ceiling, model);
+	if (!maxEffort) return;
+	const setting = maxEffort === effortCeilingFor(ceiling, undefined) ? "task.maxEffort" : "task.maxEffortByModel";
+	assertModelSupportsEffortCeiling(model, maxEffort, setting);
 }
 
 /**

@@ -1377,6 +1377,23 @@ describe("AgentSession message pipeline", () => {
 		expect(requestOnSseEvent).toHaveBeenCalledWith(event, undefined);
 	});
 
+	it("records raw SSE frames masked while secrets are obfuscated", () => {
+		const secret = "PIPELINE_SSE_SECRET_VALUE";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const requestOnSseEvent = vi.fn();
+		const session = bareSession({ obfuscator, onSseEvent: requestOnSseEvent });
+		const data = JSON.stringify({ type: "text_delta", text: `echo ${secret}` });
+		session.prepareSimpleStreamOptions({}).onSseEvent?.({
+			event: "content_block_delta",
+			data,
+			raw: ["event: content_block_delta", `data: ${data}`],
+		});
+		const captured = session.rawSseDebugBuffer.toRawText();
+		expect(captured).toContain(`echo ${obfuscator.obfuscate(secret)}`);
+		expect(captured).not.toContain(secret);
+		expect(JSON.stringify(requestOnSseEvent.mock.calls)).not.toContain(secret);
+	});
+
 	it("emits message_update to session listeners before slow extension handlers finish", async () => {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const extensionEmit = vi.fn(async (event: { type: string }) => {

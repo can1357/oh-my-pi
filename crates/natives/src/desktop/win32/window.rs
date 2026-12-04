@@ -517,21 +517,33 @@ pub(super) fn uipi_block(hwnd: HWND) -> Option<String> {
 		return Some("the target's owning process is no longer available".to_string());
 	}
 	// SAFETY: the pseudo-handle for the current process needs no cleanup.
-	let Some(own) = integrity_level(unsafe { GetCurrentProcess() }) else {
-		return Some(
-			"cannot establish this process's integrity level; no input was sent".to_string(),
-		);
+	let own = match integrity_level(unsafe { GetCurrentProcess() }) {
+		Ok(own) => own,
+		Err(failure) => {
+			return Some(format!(
+				"cannot establish this process's integrity level ({failure}); no input was sent"
+			));
+		},
 	};
 	// SAFETY: scalar arguments; a null result is handled below.
 	let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
 	if process.is_null() {
-		return Some(format!("cannot inspect process {pid}'s integrity level; no input was sent"));
+		let failure = std::io::Error::last_os_error();
+		return Some(format!(
+			"cannot inspect process {pid}'s integrity level (OpenProcess: {failure}); \
+			 {UNREADABLE_TARGET_HINT}"
+		));
 	}
 	let target = integrity_level(process);
 	// SAFETY: `process` was opened above and is closed exactly once.
 	unsafe { CloseHandle(process) };
-	let Some(target) = target else {
-		return Some(format!("cannot read process {pid}'s integrity token; no input was sent"));
+	let target = match target {
+		Ok(target) => target,
+		Err(failure) => {
+			return Some(format!(
+				"cannot read process {pid}'s integrity token ({failure}); {UNREADABLE_TARGET_HINT}"
+			));
+		},
 	};
 	(target > own).then(|| {
 		format!(
@@ -543,14 +555,22 @@ pub(super) fn uipi_block(hwnd: HWND) -> Option<String> {
 	})
 }
 
-/// Mandatory integrity-level RID of `process`, or `None` when its token is
-/// unreadable.
-fn integrity_level(process: HANDLE) -> Option<u32> {
+/// Explains a refusal whose target integrity is unknown: names the usual
+/// causes and the route that does not depend on synthetic input.
+const UNREADABLE_TARGET_HINT: &str = "the target may run elevated, as another user or service, or \
+                                      as a protected or restricted process, and Windows would \
+                                      silently discard input it cannot deliver, so no input was \
+                                      sent. Run omp at the target's integrity level and user, or \
+                                      use an accessibility action the app exposes instead";
+
+/// Mandatory integrity-level RID of `process`, or the failing Win32 call and
+/// its OS error when the token is unreadable.
+fn integrity_level(process: HANDLE) -> Result<u32, String> {
 	let mut token: HANDLE = null_mut();
 	// SAFETY: `token` is writable; `process` is a live handle owned by the
 	// caller.
 	if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-		return None;
+		return Err(format!("OpenProcessToken: {}", std::io::Error::last_os_error()));
 	}
 	// A mandatory label is a TOKEN_MANDATORY_LABEL followed by a
 	// one-subauthority SID; the u64 array provides the pointer alignment.
@@ -566,10 +586,12 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
 			&mut written,
 		)
 	} != 0;
+	// Capture the error before CloseHandle can overwrite it.
+	let read_failure = (!read).then(std::io::Error::last_os_error);
 	// SAFETY: `token` was opened above and is closed exactly once.
 	unsafe { CloseHandle(token) };
-	if !read {
-		return None;
+	if let Some(failure) = read_failure {
+		return Err(format!("GetTokenInformation: {failure}"));
 	}
 	// SAFETY: GetTokenInformation filled `label` with a TOKEN_MANDATORY_LABEL
 	// whose SID points into the same still-live buffer.
@@ -577,15 +599,22 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
 	// SAFETY: `sid` is a valid SID inside `label`.
 	let count = unsafe { GetSidSubAuthorityCount(sid) };
 	if count.is_null() {
-		return None;
+		return Err("the integrity label has no SID".to_string());
 	}
 	// SAFETY: a non-null count pointer addresses the SID header inside `label`.
 	let count = unsafe { *count };
-	let last = u32::from(count.checked_sub(1)?);
+	let last = u32::from(
+		count
+			.checked_sub(1)
+			.ok_or_else(|| "the integrity label SID has no subauthority".to_string())?,
+	);
 	// SAFETY: `last` indexes an existing subauthority of `sid`.
 	let rid = unsafe { GetSidSubAuthority(sid, last) };
+	if rid.is_null() {
+		return Err("the integrity label SID has no subauthority".to_string());
+	}
 	// SAFETY: a non-null result addresses the subauthority inside `label`.
-	(!rid.is_null()).then(|| unsafe { *rid })
+	Ok(unsafe { *rid })
 }
 
 const fn integrity_name(rid: u32) -> &'static str {

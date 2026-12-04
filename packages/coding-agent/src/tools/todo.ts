@@ -61,7 +61,9 @@ const InitListEntry = type({
 const todoSchema = type({
 	op: TodoOp,
 	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe("verbatim task content; array targets several (not start)"),
+	"task?": type("string | string[]").describe(
+		"exact task text, never an index or ID; array targets several (not start)",
+	),
 	"phase?": type("string"),
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
@@ -262,28 +264,43 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
 	return [];
 }
 
+/** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */
+const NOT_FOUND_LABEL_LIMIT = 5;
+
+/**
+ * One hint per failed lookup batch: says `task` takes exact task text (never an
+ * index or ID) and quotes the first few open labels so the model can retry
+ * without a `view` round trip.
+ */
+function taskNotFoundHint(phases: TodoPhase[], missing: readonly string[]): string {
+	let total = 0;
+	const open: string[] = [];
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			total++;
+			if (task.status === "pending" || task.status === "in_progress") open.push(task.content);
+		}
+	}
+	if (total === 0) return "The todo list is empty — was it replaced or not yet created?";
+	const byIndexOrId = missing.some(content => /^(?:task-)?\d+$/.test(content));
+	const lead = byIndexOrId
+		? "Tasks are referenced by their exact text, not by index or ID (task-1)."
+		: "`task` must be a task's exact text.";
+	if (open.length === 0) return `${lead} No open tasks remain; use view to list all tasks.`;
+	const shown = open
+		.slice(0, NOT_FOUND_LABEL_LIMIT)
+		.map(content => JSON.stringify(content))
+		.join(", ");
+	const more = open.length > NOT_FOUND_LABEL_LIMIT ? ` (+${open.length - NOT_FOUND_LABEL_LIMIT} more; use view)` : "";
+	return `${lead} Open tasks: ${shown}${more}`;
+}
+
 function resolveTaskOrError(
 	phases: TodoPhase[],
 	content: string | undefined,
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase } | undefined {
-	if (!content) {
-		errors.push("Missing task content");
-		return undefined;
-	}
-	const hit = findTaskByContent(phases, content);
-	if (!hit) {
-		if (/^task-\d+$/.test(content)) {
-			errors.push(
-				`Task "${content}" not found. Tasks are referenced by content, not by IDs — pass the task's full text from the previous result.`,
-			);
-		} else {
-			const totalTasks = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
-			const hint = totalTasks === 0 ? " (todo list is empty — was it replaced or not yet created?)" : "";
-			errors.push(`Task "${content}" not found${hint}`);
-		}
-	}
-	return hit;
+	return resolveTasksOrError(phases, content ? [content] : [], errors)[0];
 }
 
 /** Resolve every targeted task, recording one error per missing content. */
@@ -292,11 +309,22 @@ function resolveTasksOrError(
 	contents: string[],
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase }[] {
-	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
-	for (const content of contents) {
-		const hit = resolveTaskOrError(phases, content, errors);
-		if (hit) hits.push(hit);
+	if (contents.length === 0) {
+		errors.push("Missing task content");
+		return [];
 	}
+	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
+	const missing: string[] = [];
+	for (const content of contents) {
+		const hit = findTaskByContent(phases, content);
+		if (hit) {
+			hits.push(hit);
+		} else {
+			missing.push(content);
+			errors.push(`Task "${content}" not found`);
+		}
+	}
+	if (missing.length > 0) errors.push(taskNotFoundHint(phases, missing));
 	return hits;
 }
 

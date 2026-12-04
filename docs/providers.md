@@ -165,6 +165,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `minimax-code`                   | `MINIMAX_CODE_API_KEY`                                                              |
 | `minimax-code-cn`                | `MINIMAX_CODE_CN_API_KEY`                                                           |
 | `minimax`                        | `MINIMAX_API_KEY`                                                                   |
+| `minimax-cn`                     | `MINIMAX_CN_API_KEY`                                                                |
 | `alibaba-coding-plan`            | `ALIBABA_CODING_PLAN_API_KEY`                                                       |
 | `sakana`                         | `SAKANA_API_KEY`, then `FUGU_API_KEY`                                               |
 | `sambanova`                      | `SAMBANOVA_API_KEY`                                                                 |

@@ -101,7 +101,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
-import { RpcOutputWriter } from "./rpc-output";
+import { RpcOutputWriter, streamDeltaOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -1716,8 +1716,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			supportsBashExcludeFromContext: true,
 		}),
 	);
+	const encodeFrames = (frame: object) => frameEncoder.encodeFrames(frame);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		outputWriter.write(frameEncoder.encodeFrames(obj));
+		const delta = streamDeltaOf(obj, encodeFrames);
+		if (delta) outputWriter.writeDelta(delta);
+		else outputWriter.write(frameEncoder.encodeFrames(obj));
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
@@ -3212,7 +3215,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "btw": {
-				const record = await btw.ask(command.question, command.recordId);
+				const record = await btw.ask(command.question, command.recordId, command.inject === true);
 				return success(id, "btw", { record });
 			}
 

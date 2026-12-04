@@ -95,6 +95,12 @@ interface MCPServerConfigBase {
 	 * parse this option; providers for other tools' formats ignore it.
 	 */
 	instructions?: boolean;
+	/**
+	 * `process.platform` values the server runs on (default: every platform). On any
+	 * other platform discovery skips it, unless enabled by name for the session.
+	 * OMP-specific, parsed by the same providers as `instructions`.
+	 */
+	platforms?: NodeJS.Platform[];
 	/** Authentication configuration (optional) */
 	auth?: MCPAuthConfig;
 	/** OAuth configuration for servers requiring explicit client credentials */
