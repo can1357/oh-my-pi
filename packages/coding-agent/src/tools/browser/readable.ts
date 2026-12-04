@@ -143,8 +143,10 @@ export async function extractReadableFromHtml(
 			if (result) return result;
 		} else {
 			// Readability consumes the document it parses and, finding no article, leaves its body empty. The
-			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies.
-			const text = format === "text" ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
+			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies;
+			// a filter or outline renders it in `toReadableResult` instead.
+			const plain = format === "text" && !options.filter && !options.outline;
+			const text = plain ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
 			return await toReadableResult(url, format, text, () => html, { title: document.title }, options);
 		}
 	}
@@ -199,8 +201,8 @@ export function filterMarkdownSections(markdown: string, filter: string): string
 		.trim();
 }
 
-/** An escaped ASCII punctuation character (kept as literal text), a `_` run outside a word, or an emphasis or code marker. */
-const PLAIN_TEXT_MARKUP = /\\([!-/:-@[-`{-~])|(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])|[*`~]/gu;
+/** An escaped character (kept as literal text), a `_` run outside a word, or an emphasis or code marker. */
+const PLAIN_TEXT_MARKUP = /\\([\\`*_[\]~])|(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])|[*`~]/gu;
 
 function markdownToPlainText(markdown: string): string {
 	return markdown
