@@ -1943,9 +1943,11 @@ export function formatSelectorMatchHint(count: number): string {
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
-const INVALID_SELECTOR_RE = /^[\s\S]*?is not a valid selector\.?/;
+const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
 const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
+/** A query-handler selector (`role/…`, `text/…`); its handler, not Chromium's CSS parser, reads the rest. */
+const QUERY_HANDLER_SELECTOR_RE = /^[\w-]+\//;
 
 export interface InflightOp {
 	label: string;
@@ -3060,12 +3062,14 @@ export class WorkerCore {
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
 	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
-	 * refuses a selector the page cannot parse: one probe for a single match, then it disarms.
+	 * refuses CSS the page cannot parse: one probe for a single match, then it disarms.
 	 */
 	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
+		// A handler's query would only repeat the wait's own work, in the top document rather than the wait's frame.
+		if (parseOnly && QUERY_HANDLER_SELECTOR_RE.test(resolved)) return await new Promise<never>(() => {});
 		const deadline = Date.now() + afterMs;
 		while (!signal.aborted) {
 			let count: number | null = null;
