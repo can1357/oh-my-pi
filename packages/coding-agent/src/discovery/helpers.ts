@@ -245,6 +245,7 @@ export interface ParsedAgentFields {
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
+	skills?: string[];
 	readSummarize?: boolean;
 	memory?: boolean;
 	blocking?: boolean;
@@ -339,6 +340,14 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
+	// Only an absent or null field inherits the parent's skills; any other declaration, empty or malformed
+	// included, is an allowlist and never widens to every skill.
+	const skills =
+		frontmatter.skills == null
+			? undefined
+			: (parseArrayOrCSV(frontmatter.skills)
+					?.map(s => s.trim())
+					.filter(Boolean) ?? []);
 	return {
 		name,
 		description,
@@ -350,6 +359,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		blocking,
 		structured,
 		autoloadSkills,
+		skills,
 		readSummarize,
 		memory,
 		prewalk,
