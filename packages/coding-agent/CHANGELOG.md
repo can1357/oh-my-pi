@@ -74,7 +74,7 @@
 
 ### Fixed
 
-- Fixed `computer` results repeating the macOS secure-input note on every run while a password field kept focus; it now comes with the first run after secure input turns on, its holder changes, or a compaction or branch switch, and the first run after it ends says so in one line
+- Fixed `computer` results repeating the macOS secure-input note on every run while a password field kept focus; it now comes with the first run after secure input turns on, its holder changes, or a compaction or branch switch, and the first run after it ends says so in one line ([#21667](https://github.com/can1357/oh-my-pi/pull/21667) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.3] - 2026-12-04
 
