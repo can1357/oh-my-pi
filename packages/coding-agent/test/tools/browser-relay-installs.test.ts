@@ -264,17 +264,16 @@ describe("Chrome native host install", () => {
 	}
 
 	it.skipIf(process.platform === "win32")(
-		"execs a source launcher with quoted arguments and discards Chrome's transport arguments",
+		"execs a source launcher with quoted arguments and discards Chrome's transport arguments, even after losing its execute bit",
 		async () => {
 			const dir = home.join("relay");
 			const source = home.join("omp's launcher.ts");
 			await Bun.write(source, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
-			await writeRelayNativeHost([], {
-				platform: "linux",
-				home: home.path(),
-				dir,
-				command: [process.execPath, source],
-			});
+			const options = { platform: "linux" as const, home: home.path(), dir, command: [process.execPath, source] };
+			await writeRelayNativeHost([], options);
+			// A reinstall repairs a launcher whose text is current but that Chrome can no longer run.
+			await fs.chmod(path.join(dir, "native-host"), 0o600);
+			await writeRelayNativeHost([], options);
 			const launcher = Bun.spawn([path.join(dir, "native-host"), "chrome-extension://unused/"], { stdout: "pipe" });
 			expect(await new Response(launcher.stdout).json()).toEqual(["browser-relay", "native-host"]);
 			expect(await launcher.exited).toBe(0);

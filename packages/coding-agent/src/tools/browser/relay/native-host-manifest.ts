@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
+import { getBrowserRelayInstallRegistryFile, isEnoent, isExecutable } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
@@ -52,13 +52,11 @@ function launcherText(platform: NodeJS.Platform, command: readonly string[]): st
 
 async function writeLauncher(file: string, platform: NodeJS.Platform, command: readonly string[]): Promise<void> {
 	const script = launcherText(platform, command);
+	// Chrome runs the launcher directly: rewrite one that is stale, unreadable or no longer executable.
 	const prior = await Bun.file(file)
 		.text()
-		.catch(error => {
-			if (!isEnoent(error)) throw error;
-			return null;
-		});
-	if (prior !== script) await writeFileAtomically(file, script, 0o700);
+		.catch(() => null);
+	if (prior !== script || !isExecutable(file)) await writeFileAtomically(file, script, 0o700);
 }
 
 function resolveHost(options: RelayNativeHostOptions): {
