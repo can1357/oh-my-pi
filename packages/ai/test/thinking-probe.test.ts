@@ -351,6 +351,39 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.saved()).toBeUndefined();
 	});
 
+	it("learns plain requests when a relay answers thinking fields with 5xx but serves the plain control (#21656)", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const thinkingFields = (body: Record<string, unknown>) =>
+			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
+		const crash = () =>
+			Response.json({ error: { message: "unexpected keyword argument 'reasoning'" } }, { status: 500 });
+		const test = probe(temp, body => (thinkingFields(body) ? crash() : chatSuccess()));
+		expect((await test.run(Effort.High)).stopReason).toBe("stop");
+		expect(thinkingFields(test.sent())).toBe(false);
+		expect(test.saved()?.format).toBe("none");
+	});
+
+	it("does not learn plain requests from an overloaded host that serves the plain control", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const thinkingFields = (body: Record<string, unknown>) =>
+			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
+		const overloaded = () => Response.json({ error: { message: "Service overloaded" } }, { status: 503 });
+		const test = probe(temp, body =>
+			isCapabilityProbe(body) && thinkingFields(body) ? overloaded() : chatSuccess(),
+		);
+		await test.run(Effort.High);
+		expect(test.saved()).toBeUndefined();
+	});
+
+	it("does not learn anything from 5xx answers when the plain control fails too", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const test = probe(temp, body =>
+			isCapabilityProbe(body) ? Response.json({ error: { message: "down" } }, { status: 503 }) : chatSuccess(),
+		);
+		await test.run(Effort.High);
+		expect(test.saved()).toBeUndefined();
+	});
+
 	it("shares one probe across simultaneous turns without letting one caller's abort cancel the other", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
 		const ready = Promise.withResolvers<void>();

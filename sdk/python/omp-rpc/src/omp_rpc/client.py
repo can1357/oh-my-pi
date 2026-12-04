@@ -956,26 +956,23 @@ class RpcClient(WireClient):
             {"type": "extension_ui_response", "id": request_id, "answers": wire_answers}
         )
 
-    def send_ui_data(self, request_id: str, data: Mapping[str, str | int | float | Sequence[str]]) -> None:
+    def send_ui_data(self, request_id: str, data: Mapping[str, str | bool | int | float | Sequence[str]]) -> None:
         """Answer a `form` request with the submitted values by control `name`.
 
-        Raises `TypeError` for a `bool` (forms submit option values, never booleans),
-        a value that is neither a string, a number nor a sequence of strings (`None`,
-        a mapping, a set), or a list member that is not a string, and `ValueError` for
-        a non-finite float, which JSON cannot carry.
+        Use booleans for `<booldeck>` cards and omit skipped cards. Raises
+        `TypeError` for unsupported values or non-string sequence members,
+        and `ValueError` for non-finite floats, which JSON cannot carry.
         """
         wire_data: JsonObject = {}
         for name, value in data.items():
-            if isinstance(value, bool):
-                raise TypeError(f"form field {name!r} must be a string, a number or a list of strings, not a bool")
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(f"form field {name!r} must be a finite number, not {value!r}")
-            if isinstance(value, (str, int, float)):
+            if isinstance(value, (str, bool, int, float)):
                 wire_data[name] = value
                 continue
             if not isinstance(value, Sequence):
                 raise TypeError(
-                    f"form field {name!r} must be a string, a number or a list of strings, not {type(value).__name__}"
+                    f"form field {name!r} must be a string, a boolean, a number or a list of strings, not {type(value).__name__}"
                 )
             # Members are checked too: a NaN inside a list would write invalid JSON the server cannot parse.
             members = list(value)
