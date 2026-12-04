@@ -1,4 +1,3 @@
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
@@ -40,7 +39,6 @@ export interface JsExecutorOptions {
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
-	parentToolContext?: () => AgentToolContext | undefined;
 	/** Logical owner identifier; scopes retained-worker cleanup. */
 	kernelOwnerId?: string;
 	reset?: boolean;
@@ -181,7 +179,6 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				onFileChange: options.onFileChange,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,
-				parentToolContext: options.parentToolContext,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {

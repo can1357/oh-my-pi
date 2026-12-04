@@ -1,4 +1,3 @@
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import {
@@ -95,7 +94,6 @@ export interface KernelExecutorBaseOptions {
 	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
-	parentToolContext?: () => AgentToolContext | undefined;
 	bridgeSessionId?: string;
 	allocateArtifact?: ArtifactAllocator;
 	/** Set by the kernel session registry; true when this cell is the first on a replacement for a dead kernel. */
@@ -625,7 +623,6 @@ export async function executeWithKernelBase<
 			? registerPyToolBridge(options.bridgeSessionId, runId, {
 					toolSession: options.toolSession,
 					parentToolCallId: options.parentToolCallId,
-					parentToolContext: options.parentToolContext,
 					signal: options.signal,
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,

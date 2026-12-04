@@ -1,4 +1,3 @@
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
@@ -13,8 +12,6 @@ export interface ExecutorBackendExecOptions {
 	sessionId: string;
 	/** ID of the eval invocation, not the session or its reusable kernel. */
 	parentToolCallId?: string;
-	/** Owning eval call; retained on the host for nested tool dispatch. */
-	parentToolContext?: () => AgentToolContext | undefined;
 	sessionFile: string | undefined;
 	kernelOwnerId: string | undefined;
 	signal?: AbortSignal;

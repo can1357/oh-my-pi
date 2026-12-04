@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 
 import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -124,7 +123,6 @@ export interface PythonExecutorOptions {
 	 */
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
-	parentToolContext?: () => AgentToolContext | undefined;
 	/** Callback for status events emitted by tool bridge invocations. */
 	emitStatus?: (event: JsStatusEvent) => void;
 	/**

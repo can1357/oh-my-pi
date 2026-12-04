@@ -42,7 +42,6 @@ import * as toolInterceptor from "@oh-my-pi/pi-coding-agent/tools/tool-intercept
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
 	dispatchToolCommand,
@@ -2935,85 +2934,6 @@ it.each([
 		}
 	},
 );
-
-it("keeps a nested eval permission open for a user steer in wait mode", async () => {
-	const { bridge, opened } = dialogBridge();
-	const manager = SessionManager.inMemory(tempDir.path());
-	const auth = await AuthStorage.create(":memory:");
-	authStorages.push(auth);
-	const settings = Settings.isolated({
-		"tools.approvalMode": "always-ask",
-		"eval.autoProvision": false,
-		"async.enabled": false,
-	});
-	const registry = new ModelRegistry(auth);
-	const runner = new ExtensionRunner(
-		[],
-		new ExtensionRuntime(),
-		tempDir.path(),
-		manager,
-		registry,
-		undefined,
-		settings,
-	);
-	const inner = makeFakeTool("write");
-	const wrapped = new ExtensionToolWrapper(inner, runner) as AgentTool;
-	const held = heldResponse({ content: ["done"] });
-	await createSession([wrapped], {
-		bridge,
-		extensionRunner: runner,
-		responses: [held.handler, { content: ["follow-up"] }],
-		settings: { "tools.approvalMode": "always-ask" },
-	});
-	await session!.setActiveToolsByName(["write"]);
-	const soft = new AbortController();
-	const context: AgentToolContext = {
-		sessionManager: manager,
-		modelRegistry: registry,
-		model: session!.model,
-		settings,
-		isIdle: () => !session!.isStreaming,
-		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
-		abort: () => session!.agent.abort(),
-		primarySessionToolCall: true,
-		toolCall: {
-			batchId: "batch",
-			index: 0,
-			total: 1,
-			toolCalls: [{ id: "parent-eval", name: "eval" }],
-			steeringSignal: soft.signal,
-			userSteeringInterruptible: false,
-		},
-	};
-	const toolSession = evalToolSession(bridge);
-	toolSession.settings = settings;
-	toolSession.getToolContext = () => ({ ...context, toolCall: undefined, primarySessionToolCall: undefined });
-	const evalTool = new EvalTool(toolSession);
-	const prompt = session!.prompt("work");
-	await withTimeout(held.started, 3000, "model did not start");
-	const call = evalTool.execute(
-		"parent-eval",
-		{ language: "js", code: "await tool.write({ path: 'test.txt', content: 'hello' })", timeout: 0 },
-		undefined,
-		undefined,
-		context,
-	);
-	try {
-		await withTimeout(opened, 5000, "permission did not open");
-		expect(await session!.joinActiveTurn("after approval")).toBe(true);
-		soft.abort();
-		expect(await settlesWithin(call, 50)).toBe(false);
-		expect(inner.executeCalls).toBe(0);
-		openDialogs.at(-1)!.resolve(selected("allow_once"));
-		await withTimeout(call, 5000, "approval did not finish");
-		expect(inner.executeCalls).toBe(1);
-	} finally {
-		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
-		held.release();
-		await prompt;
-		await disposeAllVmContexts();
-	}
-});
 
 it("keeps a write permission open in wait mode until the user answers", async () => {
 	const { bridge, opened } = dialogBridge();
