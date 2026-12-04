@@ -49,6 +49,9 @@ export const launchHelp = {
 			description: "System prompt template (mutually exclusive with --system-prompt)",
 		}),
 		"append-system-prompt": Flags.string({ description: "Append text or file contents to the system prompt" }),
+		"agent-name": Flags.string({
+			description: 'Agent name matched by rule `agents` scoping (default "main"); changes nothing else',
+		}),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
 		profile: Flags.string({ description: "Use an isolated profile for auth, sessions, settings, and caches" }),
 		alias: Flags.string({ description: "Create a shell shortcut for the selected profile and exit" }),
@@ -133,6 +136,9 @@ export const launchHelp = {
 		skill: Flags.string({
 			description: "Load a skill file or directory outside discovery (repeatable; loads under --no-skills)",
 			multiple: true,
+		}),
+		"only-mcp": Flags.string({
+			description: "Comma-separated MCP server names; load only these, skipping every other discovered server",
 		}),
 		"no-rules": Flags.boolean({ description: "Disable rules discovery and loading" }),
 		"no-context-files": Flags.boolean({ description: "Disable context files (AGENTS.md, CLAUDE.md, ...)" }),

@@ -323,10 +323,15 @@ class "anthropic" {
 	// `supports-output-effort` in providers/google-vertex.kdl), and
 	// `tool_removal`/`tool_addition` blocks with 400 `Input tag 'tool_removal'
 	// ... does not match any of the expected tags` (it accepts `mid_conv_system`).
+	// Progress updates between tool calls, readable under `thinking.display:
+	// "updates"` (beta thinking-display-updates-2026-08-18): Fable 5.x, Mythos
+	// 5.1/5.2, Opus 5.5 and Sonnet 5.5 write them.
+	// https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates
 	on "anthropic" "cloudflare-ai-gateway" {
 		family "fable" {
 			revision ">=5" {
 				supports-mid-conversation-tool-changes #true
+				supports-thinking-display-updates #true
 			}
 			revision ">=5.1" {
 				supports-thinking-binding-controls #true
@@ -339,6 +344,7 @@ class "anthropic" {
 			}
 			revision ">=5.1" {
 				supports-per-message-effort #true
+				supports-thinking-display-updates #true
 			}
 		}
 		family "sonnet" {
@@ -346,6 +352,9 @@ class "anthropic" {
 				supports-mid-conversation-tool-changes #true
 				supports-thinking-binding-controls #true
 				supports-per-message-effort #true
+			}
+			revision ">=5.5 <6" {
+				supports-thinking-display-updates #true
 			}
 		}
 		// Haiku 5.5 mirrors Sonnet 5.5; Vertex stays off until verified.
@@ -368,6 +377,7 @@ class "anthropic" {
 			// Bounded for the same reason as the forced-tool-choice rule above.
 			revision ">=5.5 <6" {
 				supports-thinking-binding-controls #true
+				supports-thinking-display-updates #true
 			}
 		}
 	}
