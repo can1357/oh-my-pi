@@ -500,8 +500,11 @@ export class TermBackend {
 	/** The `main` list the frontier was last checked against. */
 	#frontierChecked: readonly UiNode[] | undefined;
 	#pending: PendingBatch | undefined;
-	/** Written marks stay spent even if a resize or transcript edit replays their rows. */
-	readonly #marked = new WeakSet<object>();
+	/**
+	 * Keys of marks written to terminal history, so a repaint never writes them twice. A replay
+	 * clears that history or appends a new copy of it, so the replayed rows are marked again.
+	 */
+	#marked = new WeakSet<object>();
 	/** The last non-empty main block with rows in history (what the first live block is separated from). */
 	#historyTail: UiNode | undefined;
 	/** Rows of live main nodes already moved into history (streaming heads), not repainted in the viewport. */
@@ -822,6 +825,7 @@ export class TermBackend {
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
+			if (replay) this.#marked = new WeakSet();
 			if (pending.marked) for (const key of pending.marked.keys()) this.#marked.add(key);
 			if (replay) this.#withContent.clear();
 			for (const node of pending.content) this.#withContent.add(node);
@@ -1168,6 +1172,7 @@ export class TermBackend {
 		let ledger: string[] | undefined;
 		let ledgerLast: UiNode | undefined;
 		const ledgerContent: UiNode[] = [];
+		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		if (this.#replay && !this.#pending) {
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
@@ -1177,6 +1182,14 @@ export class TermBackend {
 				const block = this.#paint(node, width);
 				if (block.rows.length === 0) continue;
 				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
+				const mark = block.historyMark;
+				if (mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
+					(ledgerMarks ??= new Map()).set(mark.key, {
+						row: ledger.length + mark.row,
+						before: mark.before,
+						after: mark.after,
+					});
+				}
 				for (const row of block.rows) ledger.push(row);
 				ledgerContent.push(node);
 				ledgerLast = node;
@@ -1279,7 +1292,7 @@ export class TermBackend {
 			const content = ledgerContent;
 			const rows: string[] = ledger ?? [];
 			let last = ledgerLast;
-			let marked: Map<object, HistoryRowMark> | undefined;
+			let marked = ledgerMarks;
 			// Where the rows of a block this batch continues end in it (0: it continues none): its
 			// earlier rows went out with an earlier batch, so an anchored image spanning that seam
 			// has its first rows only where the screen still holds them (dropped below).
@@ -1287,7 +1300,13 @@ export class TermBackend {
 			let originalRows: (string | undefined)[] | undefined;
 			const appendRows = (block: Block, from: number, to: number): void => {
 				const mark = block.historyMark;
-				if (mark && mark.row >= from && mark.row < to && !this.#marked.has(mark.key) && !marked?.has(mark.key)) {
+				if (
+					mark &&
+					mark.row >= from &&
+					mark.row < to &&
+					(ledger !== undefined || !this.#marked.has(mark.key)) &&
+					!marked?.has(mark.key)
+				) {
 					(marked ??= new Map()).set(mark.key, {
 						row: rows.length + mark.row - from,
 						before: mark.before,

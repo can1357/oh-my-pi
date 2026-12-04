@@ -61,7 +61,7 @@ screenSuite("user-message", corpusCase => {
 	};
 });
 
-test("emits complete OSC 133 zones only on first retirement, not during viewport or history redraws", async () => {
+test("emits one OSC 133 zone per prompt in terminal history, and marks it again when history is replayed", async () => {
 	const term = memoryTerminal({ columns: 40, rows: 8 });
 	const driver = createTerminalDriver(term.options);
 	const rebuilt = signal(false);
@@ -82,6 +82,11 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 	}));
 	const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME });
 	const output = () => term.output.join("");
+	// What the terminal holds now: a replay clears history before writing it again.
+	const sinceClear = () => {
+		const all = output();
+		return all.slice(Math.max(0, all.lastIndexOf("\x1b[3J")));
+	};
 	const reset = () => {
 		driver.resetDisplay();
 		backend.renderNow();
@@ -97,18 +102,24 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 		settle(surface.main()[0]!);
 		dock.set(["1", "2", "3", "4", "5", "6", "7"]);
 		backend.renderNow();
-		const zones = () =>
-			Array.from(output().matchAll(/\x1b]133;A\x07\x1b]133;B\x07(.*?)\x1b]133;C\x07\x1b]133;D;0\x07/g), match =>
+		const zones = (text: string) =>
+			Array.from(text.matchAll(/\x1b]133;A\x07\x1b]133;B\x07(.*?)\x1b]133;C\x07\x1b]133;D;0\x07/g), match =>
 				Bun.stripANSI(match[1]!).trim(),
 			);
-		expect(zones()).toEqual(["first prompt"]);
+		expect(zones(output())).toEqual(["first prompt"]);
+		dock.set(["1", "2", "3", "4", "5", "6", "7", "8"]);
+		backend.renderNow(); // A viewport repaint leaves the zone already in history alone.
+		expect(zones(output())).toEqual(["first prompt"]);
 
-		reset(); // Rewrites the partially retired bubble at the head of the viewport.
+		reset(); // Clears history and writes the first bubble again.
+		expect(zones(sinceClear())).toEqual(["first prompt"]);
 		rebuilt.set(true); // A transcript rebuild can also remount the same message.
 		reset();
 		backend.flush();
-		expect(zones()).toEqual(["first prompt", "next prompt"]);
-		expect(output().match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
+		const held = sinceClear();
+		expect(held).toContain("unmarked prompt");
+		expect(zones(held)).toEqual(["first prompt", "next prompt"]);
+		expect(held.match(/\x1b]133;[ABCD]/g)).toHaveLength(8);
 	} finally {
 		backend.stop();
 		await driver.stop();
