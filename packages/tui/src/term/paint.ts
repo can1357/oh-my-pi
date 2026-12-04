@@ -102,7 +102,7 @@ function sameBlock(a: Block, b: Block): boolean {
 		for (let i = 0; i < (a.copyRows?.length ?? 0); i++) {
 			const x = a.copyRows?.[i];
 			const y = b.copyRows?.[i];
-			if (x?.skip !== y?.skip || x?.join !== y?.join) return false;
+			if (x?.skip !== y?.skip || x?.join !== y?.join || x?.omit !== y?.omit) return false;
 		}
 	}
 	if (a.hits !== b.hits) {

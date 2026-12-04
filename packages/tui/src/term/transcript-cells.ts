@@ -67,11 +67,18 @@ export function transcriptLine(row: string): TranscriptLine {
 }
 
 /** Style every grapheme intersecting [start,end), retaining the original control sequences and SGR state. */
-export function styleTranscriptCells(row: string, start: number, end: number, style: (text: string) => string): string {
+export function styleTranscriptCells(
+	row: string,
+	start: number,
+	end: number,
+	style: (text: string) => string,
+	trimEnd = false,
+): string {
 	if (end <= start) return row;
-	const { cells } = transcriptLine(row);
+	const { text, cells } = transcriptLine(row);
+	const limit = trimEnd ? text.trimEnd().length : text.length;
 	const left = cells.find(cell => cell.col + cell.width > start);
-	const right = cells.findLast(cell => cell.col < end);
+	const right = cells.findLast(cell => cell.col < end && cell.start < limit);
 	if (!left || !right || left.start >= right.end) return row;
 	const sgr = new SgrState();
 	let out = "";

@@ -43,6 +43,11 @@ export function offsetBlock(block: Block, rows: number, cols: number): { cursor?
 	return { cursor, hits };
 }
 
+/** Shift selectable cells under a decorative left inset. */
+export function insetCopyRow(info: MarkdownCopyRow | undefined, cols: number): MarkdownCopyRow {
+	return { ...info, skip: (info?.skip ?? 0) + cols };
+}
+
 /**
  * Stack child blocks vertically with `gap` blank rows between non-empty ones.
  * The stack's stable head runs through every leading child that is wholly

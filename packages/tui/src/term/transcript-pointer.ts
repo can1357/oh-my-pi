@@ -156,11 +156,14 @@ export class TranscriptPointer {
 				row++
 			) {
 				const y = row - view.top;
+				const info = view.doc.copyRow(row);
+				if (info?.omit) continue;
 				rows[y] = styleTranscriptCells(
 					rows[y]!,
-					row === bounds.first ? bounds.start : 0,
+					Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0),
 					row === bounds.last ? bounds.end : view.width,
 					inverse,
+					true,
 				);
 			}
 		}
@@ -214,21 +217,31 @@ export class TranscriptPointer {
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
 		const parts: string[] = [];
+		let started = false;
 		for (let row = bounds.first; row <= bounds.last; row++) {
-			const raw = doc.line(row);
 			const info = doc.copyRow(row);
+			if (info?.omit) continue;
+			const raw = doc.line(row);
 			const start = Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0);
-			const end = row === bounds.last ? bounds.end : Number.POSITIVE_INFINITY;
-			if (row !== bounds.first) parts.push(info?.join ?? "\n");
-			if (start >= end) continue;
-			if (start === 0 && end === Number.POSITIVE_INFINITY) {
-				parts.push(plainTranscriptText(raw).trimEnd());
-			} else {
+			const end = row === bounds.last ? bounds.end : Infinity;
+			let selected = "";
+			if (start === 0 && end === Infinity) {
+				selected = plainTranscriptText(raw).trimEnd();
+			} else if (start < end) {
 				const { text, cells } = transcriptLine(raw);
 				const left = cells.find(cell => cell.col + cell.width > start)?.start ?? text.length;
 				const right = cells.findLast(cell => cell.col < end)?.end ?? 0;
-				parts.push(text.slice(left, right).trimEnd());
+				selected = text.slice(left, right).trimEnd();
 			}
+			if (
+				!selected &&
+				((row === bounds.first && doc.copyRow(row + 1)?.join !== undefined) ||
+					(row === bounds.last && info?.join !== undefined))
+			)
+				continue;
+			if (started) parts.push(info?.join ?? "\n");
+			parts.push(selected);
+			started = true;
 		}
 		const text = parts.join("");
 		if (!text) return false;

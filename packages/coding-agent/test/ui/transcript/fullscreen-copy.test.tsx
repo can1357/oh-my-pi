@@ -33,3 +33,36 @@ for (const stream of [false, true]) {
 		}
 	});
 }
+
+test("user bubble selection leaves its fill out and rejoins the prompt across visual wraps", () => {
+	const prompt = "Alpha bravo charlie delta echo";
+	const copied: string[] = [];
+	const term = createTestTerminal(
+		() => ({
+			main: (
+				<card role="omp.user">
+					<md text={prompt} />
+				</card>
+			),
+			dock: <rows lines={["draft"]} />,
+		}),
+		{ columns: 20, rows: 8, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+	);
+	try {
+		term.mouse({ action: "press", row: 0, col: 0, button: "left", mods: [] });
+		term.mouse({ action: "drag", row: 3, col: 19, button: "left", mods: [] });
+		expect(term.rows()[1]).toContain("\x1b[7mAlpha bravo\x1b[27m");
+		term.mouse({ action: "release", row: 3, col: 19, button: "none", mods: [] });
+		expect(copied).toEqual([prompt]);
+		term.mouse({ action: "press", row: 1, col: 1, button: "left", mods: [] });
+		term.mouse({ action: "drag", row: 2, col: 0, button: "left", mods: [] });
+		term.mouse({ action: "release", row: 2, col: 0, button: "none", mods: [] });
+		expect(copied.at(-1)).toBe("Alpha bravo");
+		term.mouse({ action: "press", row: 1, col: 15, button: "left", mods: [] });
+		term.mouse({ action: "drag", row: 3, col: 18, button: "left", mods: [] });
+		term.mouse({ action: "release", row: 3, col: 18, button: "none", mods: [] });
+		expect(copied.at(-1)).toBe("charlie delta echo");
+	} finally {
+		term.dispose();
+	}
+});

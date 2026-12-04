@@ -15,10 +15,11 @@ import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
-import { stripEscapes, tokens as ansiTokens } from "../ansi";
+import { tokens as ansiTokens } from "../ansi";
 import { textSized } from "../osc";
 import { stripControl } from "../sanitize";
 import { pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
+import { wrapJoins } from "../wrap-joins";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	lexInline,
@@ -102,6 +103,8 @@ export interface MarkdownOptions {
 export interface MarkdownCopyRow {
 	readonly skip: number;
 	readonly join?: string;
+	/** Decorative row: does not participate in copy or highlighting. */
+	readonly omit?: boolean;
 }
 
 interface StyledRow extends MarkdownCopyRow {
@@ -116,24 +119,15 @@ type Row = string | StyledRow;
 function wrapRows(text: string, width: number, skip = 0, literal = false): Row[] {
 	const rows = wrap(text, width);
 	if (rows.length === 1 && !skip && !literal) return rows;
-	const source = rows.length > 1 ? stripEscapes(text) : "";
-	let offset = 0;
-	return rows.map((text, index) => {
-		const plain = source ? stripEscapes(text).trimEnd() : "";
-		let join: string | undefined;
-		if (plain) {
-			const start = source.indexOf(plain, offset);
-			if (start >= 0) {
-				const gap = source.slice(offset, start);
-				if (index > 0 && !gap.includes("\n") && !gap.trim()) join = gap;
-				offset = start + plain.length;
-			}
-		} else if (index > 0 && source) {
-			const newline = source.indexOf("\n", offset);
-			if (newline >= 0) offset = newline + 1;
-		}
-		return { text, skip: index === 0 ? skip : 0, join, literal };
-	});
+	const join = rows.length > 1 ? wrapJoins(text, skip) : undefined;
+	const gaps = rows.map(row => join?.(row));
+	return rows.map((text, index) => ({
+		text,
+		skip: index === 0 ? skip : 0,
+		join: gaps[index],
+		literal,
+		...(index === 0 && skip > 0 && gaps[1] !== undefined && visibleWidth(text) <= skip && { omit: true }),
+	}));
 }
 
 function decorateRow(row: Row, prefix: string, skip: number, style?: (text: string) => string): Row {
@@ -732,7 +726,7 @@ function padRows(rows: readonly Row[], width: number, paddingX: number): Row[] {
 		const free = width - visibleWidth(line);
 		const text = free >= 0 ? line + spaces(free) : truncate(line, width, "");
 		const skip = part.skip + (part.literal ? 0 : paddingX);
-		return skip || part.join !== undefined ? { text, skip, join: part.join } : text;
+		return skip || part.join !== undefined || part.omit ? { text, skip, join: part.join, omit: part.omit } : text;
 	});
 }
 
@@ -748,7 +742,7 @@ function markdownFrame(painted: readonly Row[], stable: number): MarkdownFrame {
 	let copyRows: (MarkdownCopyRow | undefined)[] | undefined;
 	const rows = painted.map((row, index) => {
 		if (typeof row === "string") return row;
-		(copyRows ??= [])[index] = { skip: row.skip, join: row.join };
+		(copyRows ??= [])[index] = { skip: row.skip, join: row.join, omit: row.omit };
 		return row.text;
 	});
 	return { rows, stable, ...(copyRows && { copyRows }) };
