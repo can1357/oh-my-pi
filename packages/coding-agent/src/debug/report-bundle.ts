@@ -480,6 +480,12 @@ function isOutsideSessionDir(sessionDir: string, candidate: string): boolean {
 	return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
 }
 
+/** State one session's walk fills: its last use and the temporary `local://` roots that it reaches. */
+interface SessionWalk {
+	lastUsed: Date;
+	temporaryRoots: Set<string>;
+}
+
 /**
  * The session folder and child directories with regular non-advisor sibling transcripts are spill roots.
  * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
@@ -488,6 +494,8 @@ function isOutsideSessionDir(sessionDir: string, candidate: string): boolean {
  * volume, can share the folder with the session's `local://` root.
  * Only roots look for transcripts and descend into children. Each root also checks for a
  * temporary `local://` directory outside the session tree, even if the root itself is missing.
+ * It adds that directory's path to `walk.temporaryRoots` and does not walk it: copies of a transcript
+ * can share it, so the caller walks it once.
  * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
  * including write leftovers for both. Never follow symlinked spill directories.
  */
@@ -495,7 +503,7 @@ async function* sessionSpillDirs(
 	directory: string,
 	pruneBoundary: string,
 	options: Required<ArtifactCacheOptions>,
-	usage: { lastUsed: Date },
+	walk: SessionWalk,
 	transcriptPath: string | undefined,
 	isSpillLocal = false,
 ): AsyncGenerator<SpillDir> {
@@ -513,9 +521,7 @@ async function* sessionSpillDirs(
 				if (isOutsideSessionDir(pruneBoundary, external)) {
 					// Reject a symlink at omp-local, but allow the OS temporary directory itself to be a symlink.
 					const parent = await fs.lstat(path.dirname(external)).catch(() => undefined);
-					if (parent?.isDirectory()) {
-						yield* sessionSpillDirs(external, external, options, usage, undefined, true);
-					}
+					if (parent?.isDirectory()) walk.temporaryRoots.add(external);
 				}
 			}
 		}
@@ -537,7 +543,7 @@ async function* sessionSpillDirs(
 				(transcriptStems ??= new Set()).add(entry.name.slice(0, -JSONL_SUFFIX.length));
 			}
 			const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;
-			if (mtime && mtime > usage.lastUsed) usage.lastUsed = mtime;
+			if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
 		}
 	}
 
@@ -553,7 +559,7 @@ async function* sessionSpillDirs(
 					child,
 					pruneBoundary,
 					options,
-					usage,
+					walk,
 					isRoot ? `${child}.jsonl` : undefined,
 					isLocal,
 				);
@@ -568,14 +574,50 @@ async function* sessionSpillDirs(
 	if (spills) yield { directory, spills, pruneBoundary };
 }
 
-/** Walk one session whole: its spill directories, and its last use with every transcript in its spill roots. */
+/** Spill directories that share one last use: those in one session's folder, or those of one temporary root. */
+interface SpillGroup {
+	spillDirs: SpillDir[];
+	lastUsed: Date;
+}
+
+/**
+ * Walk one session whole: its spill directories in its folder, the temporary `local://` roots that its walk
+ * reaches, and its last use with every transcript in its spill roots.
+ */
 async function walkSession(
 	dir: ArtifactDir,
 	options: Required<ArtifactCacheOptions>,
-): Promise<{ spillDirs: SpillDir[]; lastUsed: Date }> {
-	const usage = { lastUsed: dir.lastUsed };
-	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, options, usage, dir.transcriptPath));
-	return { spillDirs, lastUsed: usage.lastUsed };
+): Promise<SpillGroup & { temporaryRoots: Set<string> }> {
+	const walk: SessionWalk = { lastUsed: dir.lastUsed, temporaryRoots: new Set() };
+	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, options, walk, dir.transcriptPath));
+	return { spillDirs, temporaryRoots: walk.temporaryRoots, lastUsed: walk.lastUsed };
+}
+
+/**
+ * Walk every session, then each temporary `local://` root once. Copies of a transcript share one session id,
+ * so their sessions can reach the same root. Return one group per session, with the spills in its folder and
+ * its last use, and one group per temporary root, with its spills and the newest last use of the sessions
+ * that reach it.
+ */
+async function collectSpillGroups(sessionsDir: string, options: Required<ArtifactCacheOptions>): Promise<SpillGroup[]> {
+	const groups: SpillGroup[] = [];
+	const rootUses = new Map<string, Date>();
+	for (const dir of await listArtifactDirs(sessionsDir)) {
+		const { spillDirs, temporaryRoots, lastUsed } = await walkSession(dir, options);
+		groups.push({ spillDirs, lastUsed });
+		for (const root of temporaryRoots) {
+			const seen = rootUses.get(root);
+			if (!seen || lastUsed > seen) rootUses.set(root, lastUsed);
+		}
+	}
+	for (const [root, lastUsed] of rootUses) {
+		// A temporary root is no spill root, so its walk records nothing in its `SessionWalk`.
+		const spillDirs = await Array.fromAsync(
+			sessionSpillDirs(root, root, options, { lastUsed, temporaryRoots: new Set() }, undefined, true),
+		);
+		groups.push({ spillDirs, lastUsed });
+	}
+	return groups;
 }
 
 /** Prune empty directories up to the session folder in-tree, or only the temporary leaf outside it. */
@@ -592,8 +634,11 @@ async function pruneEmptySpillDirs(directory: string, pruneBoundary: string): Pr
 
 /**
  * Count and size spills of any age, including spills in temporary `local://` roots.
- * The oldest date is the earliest last use among sessions with spills, using each session's newest mtime
- * from its folder, its transcript, or a regular transcript directly in a spill root.
+ * Copies of a transcript can share one `%TEMP%/omp-local/<session id>` folder. The stats and the clear walk
+ * that folder once, and the clear removes its spills only when each of those sessions is unused for 30 days.
+ * The oldest date is the earliest last use among session folders and temporary roots with spills. A session's
+ * last use is its newest mtime from its folder, its transcript, or a regular transcript directly in a spill root.
+ * A temporary root's last use is the newest last use of the sessions that reach it.
  */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
@@ -603,9 +648,8 @@ export async function getArtifactCacheStats(
 	let count = 0;
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
-	for (const dir of await listArtifactDirs(sessionsDir)) {
+	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir, options)) {
 		const previousCount = count;
-		const { spillDirs, lastUsed } = await walkSession(dir, options);
 		for (const { spills } of spillDirs) {
 			for (const spill of spills) {
 				try {
@@ -624,8 +668,11 @@ export async function getArtifactCacheStats(
 }
 
 /**
- * Remove and count spills only when the newest mtime of the session folder, its transcript,
- * and regular transcripts directly in its spill roots is more than `daysOld` days old.
+ * Remove and count spills only when their last use is more than `daysOld` days old. Spills in a session's
+ * folder take the newest mtime of the session folder, its transcript, and regular transcripts directly in
+ * its spill roots. Copies of a transcript can share one `%TEMP%/omp-local/<session id>` folder. The clear
+ * and the stats walk that folder once, and the clear removes its spills only when each of those sessions
+ * is unused for `daysOld` days, so the clear walks the sessions it keeps too.
  * Check in-tree spill directories and temporary `local://` roots, including for transcript-only sessions.
  * Keep other files. Remove only directories the clear leaves empty, and never the parents of a
  * temporary `local://` root.
@@ -639,9 +686,7 @@ export async function clearArtifactCache(
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-	for (const dir of await listArtifactDirs(sessionsDir)) {
-		if (dir.lastUsed >= cutoff) continue;
-		const { spillDirs, lastUsed } = await walkSession(dir, options);
+	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir, options)) {
 		if (lastUsed >= cutoff) continue;
 		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
 		for (const { directory, spills, pruneBoundary } of spillDirs) {
