@@ -517,7 +517,7 @@ describe("generated model policies", () => {
 	it("normalizes Copilot generated fallback limits", () => {
 		const models = [
 			spec("claude-opus-4.6", "anthropic-messages", "github-copilot", { contextWindow: 144_000, maxTokens: 64_000 }),
-			spec("gpt-5.4-mini", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
+			spec("gpt-5.2", "openai-responses", "github-copilot", { contextWindow: 400_000, maxTokens: 128_000 }),
 			spec("grok-code-fast-1", "openai-completions", "github-copilot", {
 				contextWindow: 128_000,
 				maxTokens: 64_000,

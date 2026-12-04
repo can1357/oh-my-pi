@@ -8,7 +8,7 @@ const regions = ["sgp", "ams", "cn"];
 const urls = (route: string) => regions.map(region => `https://token-plan-${region}.xiaomimimo.com/v1/${route}`);
 const validationUrls = urls("chat/completions");
 const discoveryUrls = urls("models");
-const modelsResponse = () => Response.json({ data: [{ id: "mimo-v2.5" }] });
+const modelsResponse = () => Response.json({ data: [{ id: "mimo-v2.6-pro" }] });
 
 function regionalFetch(reply: (index: number, init?: RequestInit) => Response) {
 	const seen: string[] = [];
@@ -40,7 +40,7 @@ it.each([key, `t${key}`])("validates and discovers models with token-plan key %s
 	expect(returned).toBe(apiKey);
 	expect(validation.seen).toEqual(validationUrls.slice(0, 1));
 	const discovery = regionalFetch(modelsResponse);
-	expect(await discover(discovery.fetch, returned)).toEqual([expect.objectContaining({ id: "mimo-v2.5" })]);
+	expect(await discover(discovery.fetch, returned)).toEqual([expect.objectContaining({ id: "mimo-v2.6-pro" })]);
 	expect(discovery.seen).toEqual(discoveryUrls.slice(0, 1));
 });
 
@@ -74,6 +74,6 @@ it.each([
 	const { fetch, seen } = regionalFetch(index =>
 		succeeds && index === 2 ? modelsResponse() : new Response("error", { status: 500 }),
 	);
-	expect(await discover(fetch)).toEqual(succeeds ? [expect.objectContaining({ id: "mimo-v2.5" })] : null);
+	expect(await discover(fetch)).toEqual(succeeds ? [expect.objectContaining({ id: "mimo-v2.6-pro" })] : null);
 	expect(seen).toEqual(discoveryUrls);
 });
