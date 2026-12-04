@@ -52,6 +52,7 @@ const host: SessionToolsHost = {
 	isStreaming: () => false,
 	steeringArrivalSignal: () => new AbortController().signal,
 	steeringArrivalSeq: () => 0,
+	steeringArrivalCursor: () => 0,
 	steeringArrivalAdmitted: () => undefined,
 	steeringArrivalPromote: () => {},
 	steeringArrivalRelease: () => {},

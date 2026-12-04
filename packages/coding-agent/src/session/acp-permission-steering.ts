@@ -20,6 +20,7 @@ export async function requestPermissionWithSteering(
 	context: AgentToolContext | undefined,
 	request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
 	beforeWait?: () => void | Promise<void>,
+	arrivalStartSeq?: number,
 ): Promise<Extract<ClientBridgePermissionOutcome, { outcome: "selected" }>> {
 	if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 	type PermissionRaceResult =
@@ -71,10 +72,15 @@ export async function requestPermissionWithSteering(
 		// Empty window: agent-authored or IRC steering. Keep
 		// waiting — the arrival listener below still catches a
 		// user steer admitted later.
-		if (arrived.length === 0) {
-			return;
+		if (arrived.length > 0) {
+			finishSteer();
+		} else if (
+			arrivalStartSeq !== undefined &&
+			(host.steeringArrivalAdmitted(arrivalStartSeq, true)?.length ?? 0) > 0
+		) {
+			// The user may have steered during preflight, before this waiter parked.
+			finishSteer(arrivalStartSeq);
 		}
-		finishSteer();
 	};
 	// The arrival channel re-arms on every user-steering
 	// admission, so it also covers the case where an

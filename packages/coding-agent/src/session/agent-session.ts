@@ -3079,8 +3079,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
+			steeringArrivalCursor: () => this.#steeringArrivalFireCount,
 			steeringArrivalSeq: () => this.#steeringArrivalSeq(),
-			steeringArrivalAdmitted: since => this.#steeringArrivalAdmitted(since),
+			steeringArrivalAdmitted: (since, queuedOnly) => this.#steeringArrivalAdmitted(since, queuedOnly),
 			steeringArrivalPromote: since => this.#steeringArrivalPromote(since),
 			steeringArrivalRelease: seq => this.#steeringArrivalRelease(seq),
 			queuedMessageCount: () => this.queuedMessageCount,
@@ -3122,8 +3123,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillsReloadable: config.skillsReloadable,
 		});
 		if (this.#extensionRunner) {
-			this.#extensionRunner.requestAcpPermission = (signal, context, request) =>
-				requestPermissionWithSteering(sessionToolsHost, signal, context, request);
+			this.#extensionRunner.acpSteeringArrivalCursor = () => this.#steeringArrivalFireCount;
+			this.#extensionRunner.requestAcpPermission = (signal, context, request, arrivalStartSeq) =>
+				requestPermissionWithSteering(sessionToolsHost, signal, context, request, undefined, arrivalStartSeq);
 		}
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
@@ -11799,8 +11801,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** A window sees its arrivals; without a window, return only user messages still queued. */
-	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
-		const queued = since === undefined ? new Set(this.agent.peekSteeringQueue()) : undefined;
+	#steeringArrivalAdmitted(since?: number, queuedOnly = false): readonly AgentMessage[] | undefined {
+		const queued = since === undefined || queuedOnly ? new Set(this.agent.peekSteeringQueue()) : undefined;
 		const messages = this.#steeringArrivalPendingGroups
 			.filter(entry => entry.seq > (since ?? 0))
 			.flatMap(entry => entry.group)

@@ -2139,6 +2139,88 @@ it.each([true, false])("handles a late parallel preflight after an aborted batch
 	}
 });
 
+it("cancels parked approvals when a preflight steer precedes the batch soft abort", async () => {
+	const bothPreflights = Promise.withResolvers<void>();
+	const releasePreflight = Promise.withResolvers<void>();
+	const bothOpened = Promise.withResolvers<void>();
+	let waiting = 0;
+	const interceptor = spyOn(toolInterceptor, "checkToolInterception").mockImplementation(async () => {
+		if (++waiting === 2) bothPreflights.resolve();
+		await releasePreflight.promise;
+		return { block: false };
+	});
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, _signal, steer) {
+			requests.push(call.toolCallId);
+			if (requests.length === 2) bothOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (steer?.aborted) cancel();
+			else steer?.addEventListener("abort", cancel, { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const config = {
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"toolInterceptor.enabled": true,
+	};
+	const settings = Settings.isolated(config);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: config,
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(bothPreflights.promise, 3000, "tools did not reach preflight");
+		await userSteer("stop reading")();
+		releasePreflight.resolve();
+		await withTimeout(bothOpened.promise, 3000, "approvals did not park");
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "parked approvals blocked the steer");
+		expect(cancelled).toEqual(expect.arrayContaining(requests));
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+	} finally {
+		releasePreflight.resolve();
+		await session!.abort();
+		interceptor.mockRestore();
+	}
+});
+
 it("keeps queued user steers in admission order while both tools await preflight", async () => {
 	const bothPreflights = Promise.withResolvers<void>();
 	const releasePreflight = Promise.withResolvers<void>();

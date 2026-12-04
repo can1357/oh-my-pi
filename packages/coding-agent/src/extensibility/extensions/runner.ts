@@ -641,11 +641,14 @@ export class ExtensionRunner {
 	#sessionApprovals = new Set<string>();
 	/** ACP client capabilities used by tool approval prompts in this session. */
 	clientBridge: ClientBridge | undefined;
+	/** User-steer sequence before an ACP tool call's preflight. */
+	acpSteeringArrivalCursor?: () => number;
 	/** Runs ACP permissions with the owning session steering policy. */
 	requestAcpPermission?: (
 		signal: AbortSignal | undefined,
 		context: AgentToolContext | undefined,
 		request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
+		arrivalStartSeq?: number,
 	) => Promise<ClientBridgePermissionOutcome>;
 	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
 	readonly approvalBroker = new ApprovalBroker({

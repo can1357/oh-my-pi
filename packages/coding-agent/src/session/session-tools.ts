@@ -140,6 +140,8 @@ export interface SessionToolsHost {
 	 * races it against its elicit so a steer supersedes an open dialog.
 	 */
 	steeringArrivalSignal(): AbortSignal;
+	/** User-steer sequence before tool preflight, without registering a waiter. */
+	steeringArrivalCursor(): number;
 	/**
 	 * Monotonic count of steering arrivals fired so far. The permission gate
 	 * snapshots it when it parks, so its read of
@@ -151,10 +153,10 @@ export interface SessionToolsHost {
 	steeringArrivalPromote(since: number): void;
 	/**
 	 * User arrivals after `since`, flattened in admission order, or undefined when none.
-	 * Without a snapshot, only still-queued user messages are returned, for a late
-	 * waiter on an already-aborted batch. Agent-authored steers never fire this signal.
+	 * Without a snapshot, or with `queuedOnly`, only still-queued user messages are
+	 * returned. Agent-authored steers never fire this signal.
 	 */
-	steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined;
+	steeringArrivalAdmitted(since?: number, queuedOnly?: boolean): readonly AgentMessage[] | undefined;
 	/** Release a snapshot from {@link steeringArrivalSeq} when its dialog finishes. */
 	steeringArrivalRelease(seq: number): void;
 	queuedMessageCount(): number;
@@ -1332,6 +1334,7 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
+					const arrivalStartSeq = this.#host.steeringArrivalCursor();
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
@@ -1450,6 +1453,7 @@ export class SessionTools {
 									ctx,
 								);
 							},
+							arrivalStartSeq,
 						);
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 						if (!selectedOption) {
