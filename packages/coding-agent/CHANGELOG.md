@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- In RPC mode, a session change refused while a goal continuation turn runs (for example a new session in vibe mode) keeps that turn counted as a continuation, so a turn without progress still stops the goal loop instead of starting another ([#<RPC_DETACHED>](https://github.com/can1357/oh-my-pi/pull/<RPC_DETACHED>) by [@sjawhar](https://github.com/sjawhar))
+- In RPC mode, a session change refused while a goal continuation turn runs (for example a new session in vibe mode) keeps that turn counted as a continuation, so a turn without progress still stops the goal loop instead of starting another ([#21760](https://github.com/can1357/oh-my-pi/pull/21760) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.3] - 2026-12-04
 
