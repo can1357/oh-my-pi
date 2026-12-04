@@ -409,6 +409,11 @@ export interface PersistedSessionInit {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/**
+	 * True when an `effort` hint held the spawn to `task.maxEffort` / `task.maxEffortByModel`; cold revival holds
+	 * the session to the live ceiling again. Absent on per-call workers (their revival applies it) and on older files.
+	 */
+	taskEffortCeiling?: boolean;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
