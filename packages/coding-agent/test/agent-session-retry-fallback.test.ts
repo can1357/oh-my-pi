@@ -3000,6 +3000,27 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it("names the fallback skipped for context fit when the retry budget ends the saga", async () => {
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxRetries": 1, "retry.baseDelayMs": 1 },
+			respond: model =>
+				sel(model) === SONNET ? { throw: "overloaded_error: provider returned error 503" } : { content: ["ok"] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).not.toContain(MINI);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`Fallback skipped for context fit: ${MINI}.`),
+			}),
+		]);
+	});
+
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
