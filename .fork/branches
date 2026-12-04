@@ -39,3 +39,4 @@ test/js-open-handle-return
 relay/zys-13184-cd57c49075
 fix/startup-assembly-import
 fix/explicit-resume-lookup
+fix/hot-reload-live
