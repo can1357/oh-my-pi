@@ -1,8 +1,15 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { buildAriaSnapshotScript } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { browserHarness, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
+import {
+	acquireBrowser,
+	type BrowserHandle,
+	holdBrowser,
+	releaseBrowser,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { releaseAllTabs, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { rejectionOf } from "../helpers/rejection";
+import { browserHarness, browserSession, browserValue, htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -13,6 +20,58 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () => {
+	describe("judged snapshot identity", () => {
+		let browser: BrowserHandle | undefined;
+		// Give both cases fresh tabs without restarting the disposable Chromium between them.
+		beforeAll(async () => {
+			browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+			holdBrowser(browser);
+		});
+		afterAll(async () => {
+			if (browser) await releaseBrowser(browser, { kill: true });
+		});
+
+		test.each(["another snapshot", "a new document"])(
+			"rejects a judged ref after %s reuses its number",
+			async change => {
+				const session = browserSession();
+				const name = `snapshot-identity-${crypto.randomUUID()}`;
+				const tab = browserHarness(session).tab(name);
+				const snapshot = async (snapshotId: string) => {
+					const yaml = browserValue<string>(await tab.call("ariaSnapshot", { boxes: true, snapshotId }));
+					return yaml.match(/button "[^"]+".*\[ref=(e\d+)\]/)?.[1];
+				};
+				const read = (ref: string, snapshotId: string) =>
+					runInTab(name, {
+						session,
+						timeoutMs: 5_000,
+						callChain: [
+							{ method: "ref", args: [ref, snapshotId] },
+							{ method: "text", args: [] },
+						],
+					});
+				try {
+					await tab.open(htmlUrl("<button>Original</button>"));
+					const originalId = crypto.randomUUID();
+					const ref = (await snapshot(originalId))!;
+					expect((await read(ref, originalId)).returnValue).toBe("Original");
+
+					if (change === "a new document") await tab.call("goto", htmlUrl("<button>Replacement</button>"));
+					else await tab.call("evaluate", 'document.body.innerHTML = "<button>Replacement</button>"');
+
+					const replacementId = crypto.randomUUID();
+					expect(await snapshot(replacementId)).toBe(ref);
+					expect(await rejectionOf(read(ref, originalId))).toMatchObject({
+						message: expect.stringContaining("Stale ARIA ref"),
+					});
+					expect((await read(ref, replacementId)).returnValue).toBe("Replacement");
+				} finally {
+					await releaseTab(name, { kill: true });
+				}
+			},
+		);
+	});
+
 	test("filters snapshots, scopes observations, diffs revisions, and extracts selected sections", async () => {
 		const { invoke, tab: forTab } = browserHarness();
 		const name = `snapshot-plus-${crypto.randomUUID()}`;
