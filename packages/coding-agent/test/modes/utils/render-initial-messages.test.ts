@@ -240,6 +240,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 				onSseEvent: undefined,
 				obfuscator: () => undefined,
 				runToolCallIds: () => new Set(),
+				revisingDraft: () => undefined,
 			});
 			const roles: AgentMessage["role"][] = ["user", "custom", "assistant", "toolResult", "assistant"];
 			const agentContext = boundary.buildDisplaySessionContext().messages;

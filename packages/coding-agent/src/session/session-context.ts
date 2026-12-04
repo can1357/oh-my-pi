@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
+	type AssistantMessage,
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
@@ -272,6 +273,11 @@ export interface BuildSessionContextOptions {
 	 * A compaction that saved {@link RETAINED_PROMPT_BUDGET_KEY} keeps at most that many.
 	 */
 	retainedMessageTokenBudget?: number;
+	/**
+	 * Transcript only: the draft `advisor.syncEnd` replaced and the live session is rewriting
+	 * now. It draws folded before its rewrite reaches the branch (see {@link ReplacedDraftMarker}).
+	 */
+	revisingDraft?: AssistantMessage;
 }
 
 /**
@@ -307,6 +313,11 @@ export interface TranscriptSessionContextOptions extends Pick<
  */
 export interface StrippedToolCallsMarker {
 	strippedToolCalls?: number;
+}
+
+/** Transcript-only marker: this assistant message is a `replaced_draft` entry's draft, drawn folded. */
+export interface ReplacedDraftMarker {
+	replacedDraft?: true;
 }
 
 /**
@@ -697,6 +708,12 @@ export function buildBranchContext(
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
+		} else if (entry.type === "replaced_draft") {
+			pushMessage(
+				options?.transcript
+					? ({ ...entry.message, replacedDraft: true } as AgentMessage & ReplacedDraftMarker)
+					: entry.message,
+			);
 		} else if (options?.transcript && entry.type === "custom") {
 			if (
 				entry.customType === SHAKE_DELTA_TYPE &&
@@ -1096,6 +1113,20 @@ export function buildBranchContext(
 		}
 	}
 
+	// A replaced draft folds once a later reply on this branch replaces it, or while the live
+	// session rewrites it; a branch ending before the rewrite shows it as the reply it was.
+	if (options?.transcript) {
+		let laterReply = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i] as AgentMessage & ReplacedDraftMarker;
+			if (message.role !== "assistant") continue;
+			if (message.replacedDraft && !laterReply && message.timestamp !== options.revisingDraft?.timestamp) {
+				const { replacedDraft: _folded, ...reply } = message;
+				messages[i] = reply;
+			}
+			laterReply = true;
+		}
+	}
 	return {
 		messages:
 			options?.transcript && options.diagnosticTranscript ? messages.map(diagnosticTranscriptMessage) : messages,

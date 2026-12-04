@@ -29,6 +29,7 @@ import {
 	resolveAbortLabel,
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
+import type { SyncEndPhase, SyncEndUpdate } from "../../session/sync-end-gate";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -276,6 +277,13 @@ function workingIntentLabel(intent: unknown): string | undefined {
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
 const ASYNC_WAIT_LISTED_IDS = 3;
+
+/** The working row's label while `advisor.syncEnd` holds a reply: written, reviewed, or rewritten. */
+const SYNC_END_LABELS: Record<SyncEndPhase, string> = {
+	writing: "Writing reply…",
+	reviewing: "Reviewing reply…",
+	revising: "Revising reply…",
+};
 
 function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
 	if (ids.length === 0) return undefined;
@@ -527,6 +535,12 @@ export class EventController {
 	 * last loop's normal yield.
 	 */
 	#stoppedWaiting = false;
+	/**
+	 * The {@link SYNC_END_LABELS} label on the working row, until the phase ends, a tool intent takes the
+	 * row, or the run ends. It outranks the {@link #waitPhase} labels: an `advisor.syncEnd` hold names its
+	 * own review, and a backlog wait parked beside it shows once the phase ends.
+	 */
+	#syncEndLabel: string | undefined;
 	/** Ends the main session's run subscriptions ({@link #trackMainRun}). */
 	#unwatchMainRun: (() => void) | undefined;
 	/** {@link #retryPending} for the main session's run, whatever session the view shows. */
@@ -1208,9 +1222,41 @@ export class EventController {
 
 	#setWorkingToolIntent(toolCallId: string | undefined, intent: string | undefined): void {
 		this.#workingIntentCallId = toolCallId;
-		if (intent === this.#workingIntent) return;
+		// A sync-end label names no call: the call's intent replaces it even when unchanged.
+		if (intent === this.#workingIntent && this.#syncEndLabel === undefined) return;
 		this.#workingIntent = intent;
-		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage(intent);
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) {
+			this.#syncEndLabel = undefined;
+			this.ctx.setWorkingMessage(intent);
+		}
+	}
+
+	/** Put a sync-end label on the working row, or (undefined) give the row its wait or default label back. */
+	#setSyncEndLabel(label: string | undefined): void {
+		if (label === this.#syncEndLabel) return;
+		const labelled = this.#syncEndLabel !== undefined;
+		this.#syncEndLabel = label;
+		if (label !== undefined) this.ctx.setWorkingMessage(label);
+		else if (labelled && this.#waitPhase !== undefined) this.restoreWaitLabel();
+		else if (labelled) this.ctx.setWorkingMessage();
+	}
+
+	/**
+	 * `advisor.syncEnd` changed what the main session holds: the working row names the phase,
+	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it.
+	 */
+	#onSyncEnd(update: SyncEndUpdate): void {
+		// The working row and transcript show the viewed session; the gate is the main session's.
+		if (this.ctx.viewSession !== this.ctx.session) return;
+		this.#setSyncEndLabel(update.phase ? SYNC_END_LABELS[update.phase] : undefined);
+		const draft = update.replacedDraft;
+		if (!draft) return;
+		void this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			// The draft is the reply its request produced: its row takes the place of that request's.
+			this.#dropStalePendingReply();
+			this.ctx.presentAssistant(draft, { replacedDraft: true }).finalized.set(true);
+		}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
 	}
 
 	/**
@@ -1280,9 +1326,12 @@ export class EventController {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.#watchMainRunClose();
 		});
+		// The `advisor.syncEnd` gate is the main session's too; its updates reach no event subscriber.
+		const unsubscribeSyncEnd = session.onSyncEnd(update => this.#onSyncEnd(update));
 		this.#unwatchMainRun = () => {
 			unsubscribeEvents();
 			unsubscribeRunState();
+			unsubscribeSyncEnd();
 		};
 	}
 
@@ -1477,6 +1526,10 @@ export class EventController {
 		this.#heldMainStatus = undefined;
 		this.#viewRunning = viewRunning;
 		this.#viewCompacting = other && target.isCompacting;
+		// The `advisor.syncEnd` label is main's: it leaves with main's view and comes back with it,
+		// read from the gate (its updates were not followed while another session was shown).
+		const phase = other ? undefined : this.ctx.session.syncEndPhase;
+		this.#syncEndLabel = phase ? SYNC_END_LABELS[phase] : undefined;
 		this.#syncTerminalProgress();
 	}
 
@@ -1889,8 +1942,11 @@ export class EventController {
 		this.#syntheticFailureCards.clear();
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
-		// A new loop must not inherit a tool intent or a wait label.
-		if (this.#workingIntent !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
+		// A new loop must not inherit a tool intent or a wait label; an `advisor.syncEnd` rewrite keeps its own.
+		if (this.#workingIntent !== undefined || this.#waitPhase !== undefined) {
+			if (this.#syncEndLabel === undefined) this.ctx.setWorkingMessage();
+			else this.ctx.setWorkingMessage(this.#syncEndLabel);
+		}
 		this.#waitPhase = undefined;
 		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
@@ -3300,13 +3356,17 @@ export class EventController {
 	 * loops) gets no wait label.
 	 */
 	restoreWaitLabel(): void {
-		if (this.#waitPhase === "async") this.showAsyncWait();
+		if (this.#syncEndLabel !== undefined && !this.ctx.session.isAborting) {
+			this.ctx.ensureWorkingRow();
+			this.ctx.setWorkingMessage(this.#syncEndLabel);
+		} else if (this.#waitPhase === "async") this.showAsyncWait();
 		else if (this.#waitPhase === "advisor") this.#showAdvisorWaitLabel();
 	}
 
+	/** The advisor wait's row; an `advisor.syncEnd` phase names its own review instead while it lasts. */
 	#showAdvisorWaitLabel(): void {
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(this.#advisorWaitLabel);
+		this.ctx.setWorkingMessage(this.#syncEndLabel ?? this.#advisorWaitLabel);
 	}
 
 	/** The loop is parked until its advisors catch up: the row names that wait, not the last work. */
@@ -3327,16 +3387,17 @@ export class EventController {
 	 */
 	restoreAdvisorWait(): void {
 		const session = this.ctx.session;
+		if (this.ctx.viewSession !== session) return;
 		const advisors = session.advisorCatchup;
-		if (this.ctx.viewSession !== session || advisors === undefined) return;
-		this.#showAdvisorWait(advisors);
+		if (advisors !== undefined) this.#showAdvisorWait(advisors);
+		else if (this.#syncEndLabel !== undefined && !session.isAborting) this.ctx.setWorkingMessage(this.#syncEndLabel);
 	}
 
 	/** The review wait ended: the row names the last work again, or `Working…` after a final reply. */
 	#handleAdvisorCatchupEnd(): void {
 		if (this.#waitPhase !== "advisor") return;
 		this.#waitPhase = undefined;
-		if (!this.ctx.session.isAborting) this.ctx.setWorkingMessage(this.#workingIntent);
+		if (!this.ctx.session.isAborting) this.ctx.setWorkingMessage(this.#syncEndLabel ?? this.#workingIntent);
 	}
 
 	/**
@@ -3349,7 +3410,8 @@ export class EventController {
 		if (this.#workingIntent === undefined || this.#runningToolIntents.size > 0) return;
 		if (message.content.some(block => block.type === "toolCall")) return;
 		this.#resetToolIntents();
-		if (!this.ctx.session.isAborting && this.#waitPhase === undefined) this.ctx.setWorkingMessage();
+		if (!this.ctx.session.isAborting && this.#waitPhase === undefined && this.#syncEndLabel === undefined)
+			this.ctx.setWorkingMessage();
 	}
 
 	/** The main run is paused waiting only on outside sources, and the interrupt key would end that wait. */
@@ -3400,6 +3462,8 @@ export class EventController {
 		options?: { interrupted?: boolean; focusedWorkerEnd?: boolean },
 	): Promise<void> {
 		this.#waitPhase = undefined;
+		// The run's end ends any sync-end phase; the cleared row takes its default label back.
+		this.#syncEndLabel = undefined;
 		this.#syncTerminalProgress();
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

@@ -6,6 +6,7 @@ import type {
 import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type {
+	AssistantMessage,
 	ImageContent,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -431,6 +432,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
+		replacedDraft: ReplacedDraftEntry;
 		modelPreset: ModelPresetEntry;
 	}
 }
@@ -584,6 +586,16 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	promptPrelude?: boolean;
 }
 
+/**
+ * A final reply `advisor.syncEnd` replaced before the user saw it. It sits on the branch before the advisor note
+ * and the rewrite, and stays in the model context as the assistant turn it was; transcripts fold it to
+ * "Draft replaced after review". Collab guests never receive it.
+ */
+export interface ReplacedDraftEntry extends SessionEntryBase {
+	type: "replaced_draft";
+	message: AssistantMessage;
+}
+
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
 export type SessionEntry =
 	| SessionMessageEntry
@@ -603,7 +615,8 @@ export type SessionEntry =
 	| SessionInitEntry
 	| ModeChangeEntry
 	| CredentialPinEntry
-	| ResetBoundaryEntry;
+	| ResetBoundaryEntry
+	| ReplacedDraftEntry;
 
 /** Leaf selected when replaying one entry; an off-branch entry restores the active leaf captured at append time. */
 export function sessionEntryLeafId(entry: SessionEntry): string | null {
