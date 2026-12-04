@@ -15,7 +15,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathName
 /// `vars`, translating MSYS2-style entries to Windows paths.
 pub fn configure_windows_path<S: std::hash::BuildHasher>(vars: &mut HashMap<String, String, S>) {
 	let GitDiscovery { install_roots, paths: git_paths } =
-		discover_git_with(msys::discover_git_roots());
+		discover_git_with(msys::discovered_git_roots().to_vec());
 	if install_roots.is_empty() && git_paths.is_empty() {
 		return;
 	}
@@ -136,7 +136,7 @@ struct GitDiscovery {
 	paths:         Vec<String>,
 }
 
-/// The Git installations at `roots` ([`msys::discover_git_roots`]) and the
+/// The Git installations at `roots` ([`msys::discovered_git_roots`]) and the
 /// tool directories each contributes to `PATH`, without duplicates.
 fn discover_git_with(roots: Vec<PathBuf>) -> GitDiscovery {
 	let mut paths = Vec::new();
@@ -149,7 +149,7 @@ fn discover_git_with(roots: Vec<PathBuf>) -> GitDiscovery {
 			}
 		}
 	}
-	GitDiscovery { install_roots: roots.into_iter().map(GitRoot::read).collect(), paths }
+	GitDiscovery { install_roots: roots.into_iter().filter_map(GitRoot::read).collect(), paths }
 }
 
 fn git_paths_for_install_root(root: &Path) -> Vec<String> {
@@ -189,7 +189,7 @@ fn has_git_command(dir: &Path) -> bool {
 /// for an entry that is already a Windows path or names no mapped directory.
 fn translate_msys_segment(segment: &str, install_roots: &[GitRoot]) -> Option<PathBuf> {
 	let entry = segment.trim().trim_matches('"').replace('\\', "/");
-	msys::native_in(entry.as_bytes(), &env::temp_dir(), install_roots)
+	msys::native_in(entry.as_bytes(), env::temp_dir, install_roots)
 }
 
 #[cfg(test)]
@@ -257,7 +257,7 @@ mod tests {
 	#[test]
 	fn msys_segments_translate_to_windows_paths() {
 		let root = git_install_fixture();
-		let roots = [GitRoot::read(root.path().to_path_buf())];
+		let roots = [GitRoot::read(root.path().to_path_buf()).expect("an MSYS root")];
 		assert_eq!(
 			translate_msys_segment("/c/Users/foo", &[]),
 			Some(PathBuf::from("C:\\Users\\foo"))
