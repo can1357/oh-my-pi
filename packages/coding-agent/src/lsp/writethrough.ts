@@ -546,7 +546,11 @@ async function runLspWritethrough(
 		}
 		// Other overlays may hold dependencies changed on disk by another tool.
 		await reconcileOpenOverlays(cwd, diagnosticsServers, prepareSignal);
-		await syncFileContent(documentPath, finalContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
+		// A later write may have replaced the target; the overlay must not replay older bytes.
+		const currentContent = await Bun.file(dst)
+			.text()
+			.catch(() => finalContent);
+		await syncFileContent(documentPath, currentContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
 		const versions = await captureOpenFileVersions(documentPath, cwd, diagnosticsServers, prepareSignal);
 		await notifyFileSaved(documentPath, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
 		return versions;

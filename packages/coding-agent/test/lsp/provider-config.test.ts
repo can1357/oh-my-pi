@@ -1097,6 +1097,24 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		);
 	});
 
+	test("does not cache TypeScript routes from a non-TypeScript file", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		for (const project of [a, b]) {
+			await localBin(project, ["tsc", "typescript-language-server"]);
+			await Bun.write(path.join(project, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+			await Bun.write(path.join(project, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		}
+		await Bun.write(path.join(a, "README.md"), "");
+
+		const config = await loadConfigAsync(cwd);
+		expect(getServersForFile(config, path.join(a, "README.md"))).toEqual([]);
+		const servers = new Map(getServersForFile(config, path.join(b, "main.ts")));
+		expect(servers.get("typescript-language-server")?.resolvedCommand).toBe(
+			path.join(b, "node_modules", ".bin", "typescript-language-server"),
+		);
+	});
+
 	test("does not activate a TypeScript sibling pruned in the same nested scope", async () => {
 		const app = path.join(cwd, "app");
 		await localBin(app, ["tsc", "typescript-language-server"]);

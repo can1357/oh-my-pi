@@ -1053,7 +1053,13 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		projectDir ??= markerDir;
 	}
 	const tsScope = nested.skipDefaultTypescriptSelection ? null : typescriptScopeDir(nested, filePath);
-	if (tsScope !== null && !nested.typescriptSelections?.has(tsScope)) {
+	const tsRoute = (["typescript-language-server", "typescript-native"] as const).some(
+		name =>
+			(nested.candidates[name] !== undefined && serverHandlesFile(nested.candidates[name], filePath)) ||
+			(config.servers[name] !== undefined && serverHandlesFile(config.servers[name], filePath)) ||
+			(activated[name] !== undefined && serverHandlesFile(activated[name], filePath)),
+	);
+	if (tsScope !== null && tsRoute && !nested.typescriptSelections?.has(tsScope)) {
 		// Both candidates decide which TypeScript server serves a marker scope. Servers
 		// activated there earlier or at the workspace root still take part; a sibling
 		// scope's selection never does. This also covers a scope whose names all

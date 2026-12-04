@@ -758,6 +758,27 @@ describe("LSP diagnostics freshness", () => {
 		expect(hasMessage(lateResult.messages, "catch error")).toBe(true);
 	});
 
+	it("syncs current disk bytes when the target changed before deferred preparation", async () => {
+		const filePath = file("deferred-changed.ts");
+		const clock = installVirtualTime();
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("changed error")], null));
+		});
+		const sync = lspClient.syncContent as Mock<typeof lspClient.syncContent>;
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockImplementation(() => gate.promise.then(() => 0));
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		const newer = "export const value: number = 1;\n";
+		await Bun.write(filePath, newer);
+		gate.resolve();
+		await awaitDeferred(late, realTimeout);
+		const synced = sync.mock.calls.filter(([, file]) => file === filePath).map(([, , content]) => content);
+		expect(synced).toContain(newer);
+	});
+
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
 	function lateDiagnosticsSession(setting: "lsp.diagnosticsOnWrite" | "lsp.diagnosticsOnEdit") {
 		const clock = installVirtualTime();
