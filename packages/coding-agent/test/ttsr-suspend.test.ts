@@ -323,4 +323,31 @@ describe("/ttsr suspensions", () => {
 		coordinator.onRunEnd();
 		expect(coordinator.isSuspended("probe-check")).toBe(false);
 	});
+
+	it("keeps text streamed while a rule was suspended from matching it after /ttsr resume", async () => {
+		const { coordinator, startMessage, streamDelta, stream } = interruptHarness();
+		coordinator.suspendSession(["probe-check"]);
+		const message = startMessage();
+		expect(await streamDelta(message, "probe the branch ")).toBe(false);
+
+		// Resumed mid-stream: the buffered "probe" was written while suspended and must not fire.
+		expect(coordinator.resumeRules()).toBe(true);
+		expect(await streamDelta(message, "and carry on")).toBe(false);
+
+		// The next message is a new stream, checked from its first character.
+		expect(await stream("probe again")).toBe(true);
+	});
+
+	it("keeps an open run's once-suspension when a second /ttsr once is claimed in it", () => {
+		const { coordinator, fires } = setup();
+		coordinator.suspendNextRun(["probe-check"]);
+		coordinator.onUserPrompt();
+		// A steer in the same open run claims a second `/ttsr once`.
+		coordinator.suspendNextRun(["push-check"]);
+		coordinator.onUserPrompt();
+
+		expect(fires("probe push")).toEqual([]);
+		coordinator.onRunEnd();
+		expect(fires("probe push")).toEqual(["probe-check", "push-check"]);
+	});
 });

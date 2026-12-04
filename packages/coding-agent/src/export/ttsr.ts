@@ -579,6 +579,8 @@ export class TtsrManager {
 	#canMatchThinking = false;
 	#hasJudgedRules = false;
 	#suspended: ((rule: Rule) => boolean) | undefined;
+	/** Rules whose suspension ended during the open stream; see {@link holdUntilStreamEnd}. */
+	readonly #heldUntilStreamEnd = new Set<string>();
 
 	constructor(settings?: TtsrSettingsSource) {
 		if (typeof settings === "function") {
@@ -602,9 +604,17 @@ export class TtsrManager {
 		this.#suspended = suspended;
 	}
 
+	/**
+	 * Keeps rules whose suspension just ended held back until the next stream boundary: the open
+	 * stream's buffered text was produced while they were suspended and must never match them.
+	 */
+	holdUntilStreamEnd(ruleNames: Iterable<string>): void {
+		for (const name of ruleNames) this.#heldUntilStreamEnd.add(name);
+	}
+
 	/** Check if a rule can be triggered: its own `repeatMode` frontmatter wins over the global setting. */
 	#canTrigger(rule: Rule): boolean {
-		if (this.#suspended?.(rule)) return false;
+		if (this.#suspended?.(rule) || this.#heldUntilStreamEnd.has(rule.name)) return false;
 		const record = this.#injectionRecords.get(rule.name);
 		if (!record) {
 			return true;
@@ -1176,6 +1186,7 @@ export class TtsrManager {
 	resetBuffer(): void {
 		this.#buffers.clear();
 		this.#lastAstSnapshots.clear();
+		this.#heldUntilStreamEnd.clear();
 	}
 
 	/** Clear only one tool stream's transient matcher state. */
