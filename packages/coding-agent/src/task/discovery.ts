@@ -111,6 +111,8 @@ async function loadAgentsFromDir(
 			if (agent.tools) agent.tools = normalizeToolNames(agent.tools.map(normalizeClaudeCodeToolName));
 			// `parseAgent` inferred spawns before `Agent` was translated to `task`.
 			if (agent.spawns === undefined && agent.tools?.includes("task")) agent.spawns = "*";
+			// Claude Code's `skills` preloads the skills it names (OMP's `autoloadSkills`) and limits none.
+			agent.skills = undefined;
 		}
 		agents.push(agent);
 	}

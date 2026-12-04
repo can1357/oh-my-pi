@@ -10,6 +10,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { extractSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -195,6 +196,34 @@ it("loads an autoloaded skill the allowlist leaves out, unlisted but still resol
 			listed: [],
 			loaded: ["beta"],
 			registry: [{ name: "beta", hidden: true }],
+		});
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
+// If this regresses, cold revival of a child whose agent declares `skills` rediscovers every skill instead of restoring
+// the narrowed list, or a child whose agent omits the field records one that pins its revival to a fixed list.
+it("records a narrowed skill list in the child's session_init for cold revival", async () => {
+	const parent = await skillParent();
+	try {
+		const recorded = async (agentName: string) => {
+			const id = `Recorded-${agentName}`;
+			await spawnTask(parent, agentName, id);
+			const entries = localSession(AgentRegistry.global().get(id)?.session).sessionManager.getEntries();
+			const init = extractSessionInit(entries);
+			return { skills: init?.skills, hiddenSkills: init?.hiddenSkills };
+		};
+		expect({
+			inherits: await recorded("inherits"),
+			none: await recorded("no-skills"),
+			some: await recorded("some-skills"),
+			autoloads: await recorded("autoloads"),
+		}).toEqual({
+			inherits: { skills: undefined, hiddenSkills: undefined },
+			none: { skills: [], hiddenSkills: undefined },
+			some: { skills: ["alpha", "review-code", "review-docs"], hiddenSkills: undefined },
+			autoloads: { skills: ["beta"], hiddenSkills: ["beta"] },
 		});
 	} finally {
 		await parent.close();
