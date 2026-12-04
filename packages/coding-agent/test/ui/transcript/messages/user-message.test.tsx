@@ -96,7 +96,7 @@ async function zoneSession(init: MemoryTerminalInit) {
 		surface,
 		driver,
 		theme: () => PLAIN_THEME,
-		replayHistoryMarks: () => replaysPromptMarks(driver.identity),
+		replayHistoryMarks: () => replaysPromptMarks(driver.identity, init.env ?? {}),
 	});
 	await driver.start();
 	backend.start();
