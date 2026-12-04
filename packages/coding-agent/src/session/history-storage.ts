@@ -10,6 +10,8 @@ import {
 	openSqliteDatabaseSync,
 	postmortem,
 	readSalvageableRows,
+	type SqliteFileIdentity,
+	sqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
 import { matchingExcerpt, type WordQuery, wordQuery } from "./search-query";
 import { closeSessionIndex, salvageSessionIndex } from "./session-index";
@@ -187,6 +189,8 @@ export class HistoryStorage {
 	readonly #dbPath: string;
 	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
 	#connected = false;
+	/** The file `#db` was opened on; another process's quarantine replaces the file behind `#dbPath`. */
+	#identity: SqliteFileIdentity = undefined;
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
@@ -202,6 +206,7 @@ export class HistoryStorage {
 
 	/** Initializes the schema on the current connection and prepares this store's statements on it. */
 	#attach(): HistoryStatements {
+		this.#identity = sqliteFileIdentity(this.#dbPath);
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
 		const hadFts = this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get();
@@ -345,6 +350,15 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
 	#write(rows: QueuedPrompt[]): void {
 		this.#queued = [];
+		// Another process quarantined the store and recreated it at the same path (POSIX keeps this
+		// handle on the moved-aside file): writing there would lose the batch.
+		if (this.#connected) {
+			const identity = sqliteFileIdentity(this.#dbPath);
+			if (identity !== undefined && this.#identity !== undefined && identity !== this.#identity) {
+				this.#closeConnection();
+				this.#reopenUnrepaired();
+			}
+		}
 		// A store left without a connection by a failed repair is repaired again, like a damaged one.
 		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
 		if (!this.#connected || isSqliteCorruptionError(error))
@@ -388,6 +402,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
 				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				// quick_check passes some full-text index damage (a lost averages record) that fails every
+				// insert; the index is derived from `history`, so rebuild it.
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
+					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
 				this.#db = db;
 				this.#stmts = this.#attach();
 				this.#connected = true;

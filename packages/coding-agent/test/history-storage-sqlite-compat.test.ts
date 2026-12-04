@@ -361,6 +361,32 @@ function zeroFtsRootPage(dbPath: string): void {
 	fs.writeFileSync(dbPath, bytes);
 }
 
+/**
+ * Loses the FTS5 averages record (`history_fts_data` rowid 1) of the store at `dbPath` by renumbering
+ * its cell to rowid 0, which keeps the leaf page ordered: `quick_check` still passes while every insert
+ * fails with SQLITE_CORRUPT_VTAB. SQLite's defensive mode refuses to edit the shadow table through SQL.
+ */
+function hideFtsAveragesRecord(dbPath: string): void {
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	const page = (rootpage - 1) * page_size;
+	// A small index fits one table-leaf page (type 13): cell count at +3, cell pointers from +8.
+	expect(bytes[page]).toBe(13);
+	for (let cell = 0; cell < bytes.readUInt16BE(page + 3); cell++) {
+		let at = page + bytes.readUInt16BE(page + 8 + 2 * cell);
+		while (bytes[at]! & 0x80) at++; // payload length varint
+		at++;
+		if (bytes[at] === 1) bytes[at] = 0; // one-byte rowid varint
+	}
+	fs.writeFileSync(dbPath, bytes);
+}
+
 /** A quarantined store, counted once: its `-wal`/`-shm` copies exist only where SQLite left those files. */
 function isQuarantinedStore(name: string): boolean {
 	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
@@ -386,6 +412,45 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	const backups = fs.readdirSync(tempDir.path()).filter(isQuarantinedStore);
 	expect(backups).toHaveLength(1);
 });
+
+it("rebuilds a full-text index whose damage passes quick_check, so writes resume", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-averages-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+	hideFtsAveragesRecord(dbPath);
+
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	await storage.add("beta prompt after damage", "/project", "session-b");
+
+	expect(failures).toEqual([]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(storage.search("beta", 10)).toMatchObject([{ prompt: "beta prompt after damage" }]);
+});
+
+// Windows cannot move a store aside while a handle holds it, so no handle outlives its file there.
+it.skipIf(process.platform === "win32")(
+	"writes to the store at its path after another process replaced the file",
+	async () => {
+		tempDir = TempDir.createSync("@omp-history-replaced-");
+		const dbPath = tempDir.join("history.db");
+		const storage = HistoryStorage.open(dbPath);
+		await storage.add("before the move", "/project", "session-a");
+		for (const suffix of ["", "-wal", "-shm"]) {
+			if (fs.existsSync(dbPath + suffix)) fs.renameSync(dbPath + suffix, `${dbPath}.moved${suffix}`);
+		}
+
+		await storage.add("after the move", "/project", "session-a");
+
+		const db = new Database(dbPath, { readonly: true });
+		try {
+			expect(db.query("SELECT prompt FROM history").all()).toEqual([{ prompt: "after the move" }]);
+		} finally {
+			db.close();
+		}
+	},
+);
 
 it("keeps recall working when a damaged store cannot be moved aside, and repairs it on a later write", async () => {
 	tempDir = TempDir.createSync("@omp-history-fts-damage-held-");
