@@ -11767,7 +11767,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#pruneSteeringArrivals(): void {
-		const queued = new Set(this.agent.peekSteeringQueue());
+		// Dequeued messages can still be restored after abort, including live steering.
+		const queued = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekUndeliveredQueuedMessages()]);
 		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry =>
 			entry.group.some(message => queued.has(message)),
 		);

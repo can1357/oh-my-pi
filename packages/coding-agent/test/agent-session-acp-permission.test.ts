@@ -2390,6 +2390,113 @@ it("keeps user steer order across preflight and park before soft abort", async (
 	}
 });
 
+it("retains user-steer provenance while delivery is pending and restores it on abort", async () => {
+	const opened = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, signal) {
+			requests.push(call.toolCallId);
+			opened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			if (signal?.aborted) answer.resolve({ outcome: "cancelled" });
+			else signal?.addEventListener("abort", () => answer.resolve({ outcome: "cancelled" }), { once: true });
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const held = heldResponse({ content: ["first reply"] });
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		responses: [held.handler, { content: ["later reply"] }],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const delivering = Promise.withResolvers<void>();
+	const releaseDelivery = Promise.withResolvers<void>();
+	const releaseDrain = Promise.withResolvers<void>();
+	let modelCalls = 0;
+	const removeModelHook = session!.agent.addBeforeModelCallHook(async () => {
+		if (++modelCalls === 2) {
+			delivering.resolve();
+			await releaseDelivery.promise;
+		}
+	});
+	const running = session!.prompt("first task");
+	let removeDrainHook: (() => void) | undefined;
+	try {
+		await withTimeout(held.started, 3000, "first model call did not start");
+		await userSteer("restore this steer")();
+		const original = session!.agent
+			.peekSteeringQueue()
+			.find(message => JSON.stringify(message).includes("restore this steer"));
+		if (!original) throw new Error("Missing queued user steer");
+		held.release();
+		await withTimeout(delivering.promise, 3000, "steer did not enter delivery");
+		expect(session!.agent.peekSteeringQueue()).not.toContain(original);
+		expect(session!.agent.peekUndeliveredQueuedMessages()).toContain(original);
+		const soft = new AbortController();
+		soft.abort();
+		const context: AgentToolContext = {
+			settings,
+			sessionManager: manager,
+			modelRegistry: new ModelRegistry(auth),
+			model: session!.model,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: true,
+			toolCall: {
+				batchId: "batch",
+				index: 0,
+				total: 1,
+				toolCalls: [{ id: "read-probe", name: "read" }],
+				steeringSignal: soft.signal,
+			},
+		};
+		const hard = new AbortController();
+		const pending = run("read", { path: "test.txt" }, { id: "read-probe", ctx: context, signal: hard.signal });
+		await withTimeout(opened.promise, 3000, "pending delivery unexpectedly superseded the card");
+		hard.abort();
+		await expect(pending).rejects.toThrow();
+		removeDrainHook = session!.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			await releaseDrain.promise;
+		});
+		session!.agent.abort();
+		releaseDelivery.resolve();
+		await withTimeout(running, 3000, "aborted delivery did not finish");
+		expect(session!.agent.peekSteeringQueue()).toContain(original);
+		const restored = run("read", { path: "test.txt" }, { id: "read-probe", ctx: context });
+		await expect(withTimeout(restored, 3000, "restored steer did not supersede the card")).rejects.toThrow(
+			"superseded by user steering",
+		);
+		expect(requests).toHaveLength(1);
+		expect(tool.executeCalls).toBe(0);
+	} finally {
+		held.release();
+		releaseDelivery.resolve();
+		releaseDrain.resolve();
+		removeModelHook();
+		removeDrainHook?.();
+		await session!.abort();
+	}
+});
+
 it("keeps queued user steers in admission order while both tools await preflight", async () => {
 	const bothPreflights = Promise.withResolvers<void>();
 	const releasePreflight = Promise.withResolvers<void>();
