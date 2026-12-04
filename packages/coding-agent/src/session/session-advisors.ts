@@ -2952,7 +2952,9 @@ export class SessionAdvisors {
 						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, err))
 						: obfuscateProviderError(obfuscator, err);
 				const safeError =
-					error instanceof NativeCompactionError ? new NativeCompactionError(redactError(error.cause)) : redactError(error);
+					error instanceof NativeCompactionError
+						? new NativeCompactionError(redactError(error.cause))
+						: redactError(error);
 				const id = AIError.classify(
 					safeError instanceof NativeCompactionError ? safeError.cause : safeError,
 					candidate.api,

@@ -189,7 +189,9 @@ export async function shapeToolBlocks(
 		: blocks;
 	const safeLayout: ShapeLayout = obfuscator?.obfuscates()
 		? obfuscator.withOutputRedaction(() =>
-				obfuscator.batch(() => layout.map(entry => (typeof entry === "string" ? obfuscator.obfuscate(entry) : entry))),
+				obfuscator.batch(() =>
+					layout.map(entry => (typeof entry === "string" ? obfuscator.obfuscate(entry) : entry)),
+				),
 			)
 		: layout;
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.

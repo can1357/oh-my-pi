@@ -488,7 +488,10 @@ export function obfuscateToolResult(
 	});
 }
 
-export function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+export function mapToolResultBlock(
+	block: TextContent | ImageContent,
+	transform: (text: string) => string,
+): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
