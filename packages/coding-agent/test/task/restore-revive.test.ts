@@ -125,7 +125,8 @@ async function restoreInterruptedChild(
 							[BACKGROUND_RESULT, "final answer"],
 							[OPERATOR_PROMPT, "status for the operator"],
 						]) {
-							if (seen.includes(cue)) return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
+							if (seen.includes(cue))
+								return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
 						}
 						if (last?.role === "toolResult" && last.toolName === "read") {
 							workspace.manager.register("bash", "background", () => background.promise, {
