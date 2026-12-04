@@ -1,0 +1,143 @@
+import { describe, expect, it, vi } from "bun:test";
+import { buildSpecializationAdvisory, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
+<<<<<<<
+import * as ataskModule from "@oh-my-pi/pi-coding-agent/task/atask";
+import * as ataskRestoreModule from "@oh-my-pi/pi-coding-agent/task/atask-restore";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+
+const ATASK_FIXTURE_ID = "atask-routing-advisory";
+// Contract: the task tool appends an advisory (never a rejection) steering the
+// spawner toward more specific agent types when one call resolves ≥2 items to
+// a generic `task`/`sonic` worker and the spawner still holds spawn capacity
+// (DepthCapacity). It is gated on depth so a leaf at max recursion is never
+// nagged, and a lone generic spawn is never flagged.
+=======
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { mockDiscovery, taskResult, taskSession, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
+>>>>>>>
+
+describe("buildSpecializationAdvisory", () => {
+	it.each([
+		{ agents: ["task", "task"], capacity: false },
+		{ agents: ["task"], capacity: true },
+		{ agents: ["reviewer", "scout"], capacity: true },
+		{ agents: ["task", "scout"], capacity: true },
+	])("stays silent for $agents (spawn capacity: $capacity)", ({ agents, capacity }) => {
+		expect(buildSpecializationAdvisory([...agents], capacity)).toBeUndefined();
+	});
+
+	it("counts sonic as generic alongside task", () => {
+		expect(buildSpecializationAdvisory(["sonic", "task"], true)).toContain("2 generic workers (`sonic`, `task`)");
+	});
+});
+
+describe("task tool spawn advisory", () => {
+	useJobManagers();
+
+<<<<<<<
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	function session(suppress: boolean): ToolSession {
+		return {
+			cwd: "/tmp",
+			hasUI: false,
+			suppressSpawnAdvisory: suppress,
+			settings: Settings.isolated({ "task.isolation.enabled": false, "task.batch": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		} as unknown as ToolSession;
+	}
+
+	function sessionWithScoutDisabled(): ToolSession {
+		return {
+			cwd: "/tmp",
+			hasUI: false,
+			// `task.disabledAgents` is what the task tool reads to drop scout from
+			// the rendered description and the appended specialization advisory.
+			settings: Settings.isolated({
+				"task.isolation.enabled": false,
+				"task.batch": true,
+				"task.disabledAgents": ["scout"],
+			}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		} as unknown as ToolSession;
+	}
+
+	async function spawnTextFor(s: ToolSession): Promise<string> {
+		vi.spyOn(ataskRestoreModule, "recordAtaskTaskRestore").mockResolvedValue(undefined);
+		vi.spyOn(ataskModule, "runAtaskTask").mockImplementation(async (options, body) =>
+			body(
+				options.task,
+				options.cwd,
+				options.taskId ?? ATASK_FIXTURE_ID,
+				options.signal ?? new AbortController().signal,
+			),
+		);
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async (options): Promise<SingleResult> => ({
+			index: options.index ?? 0,
+			id: options.id ?? "X",
+			agent: "task",
+			agentSource: "bundled",
+			task: "t",
+			assignment: "do the thing",
+			exitCode: 0,
+			output: "done",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+			requests: 1,
+		}));
+		const tool = await TaskTool.create(s);
+=======
+	it.each([
+		{ suppress: false, scoutDisabled: false },
+		{ suppress: false, scoutDisabled: true },
+		{ suppress: true, scoutDisabled: false },
+	])("gates advice (suppressed=$suppress, scout disabled=$scoutDisabled)", async ({ suppress, scoutDisabled }) => {
+		mockDiscovery([testAgent()]);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ id }) => taskResult(id));
+		const tool = await TaskTool.create(
+			taskSession(
+				{
+					"task.isolation.enabled": false,
+					"task.batch": true,
+					...(scoutDisabled ? { "task.disabledAgents": ["scout"] } : {}),
+				},
+				{ suppressSpawnAdvisory: suppress },
+			),
+		);
+>>>>>>>
+		const result = await tool.execute("tc", {
+			context: "shared background",
+			tasks: [
+<<<<<<<
+				{ name: "First", task: "Do one thing" },
+				{ name: "Second", task: "Do another thing" },
+=======
+				{ name: "First", task: "do the thing", ataskId: ATASK_FIXTURE_ID },
+				{ name: "Second", task: "do the other thing", ataskId: ATASK_FIXTURE_ID },
+>>>>>>>
+			],
+		});
+		const text = taskText(result);
+		if (suppress || scoutDisabled) expect(text).not.toContain('`agent: "scout"`');
+		else expect(text).toContain('`agent: "scout"`');
+		if (scoutDisabled) expect(text).not.toContain("scout");
+	});
+});
