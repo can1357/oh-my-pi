@@ -1106,7 +1106,7 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			(nested.typescriptServerRoots ??= new Map()).set(name, tsScope);
 			delete nested.servers[name];
 		}
-		if (chosen.size > 0) (nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
+		(nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
 	} else if (tsScope !== null) {
 		// Reuse the cached choice; a pruned candidate that resolved again stays pending
 		// instead of activating until a lookup in a scope that still needs it.

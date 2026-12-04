@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -777,6 +778,25 @@ describe("LSP diagnostics freshness", () => {
 		await awaitDeferred(late, realTimeout);
 		const synced = sync.mock.calls.filter(([, file]) => file === filePath).map(([, , content]) => content);
 		expect(synced).toContain(newer);
+	});
+
+	it("does not reopen a deleted target during deferred preparation", async () => {
+		const filePath = file("deferred-deleted.ts");
+		const clock = installVirtualTime();
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("deleted error")], null));
+		});
+		const sync = lspClient.syncContent as Mock<typeof lspClient.syncContent>;
+		const gate = Promise.withResolvers<void>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockImplementation(() => gate.promise.then(() => 0));
+		expireBudgetDuringCapture();
+		const { start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await fs.promises.rm(filePath);
+		gate.resolve();
+		await new Promise(resolve => setTimeout(resolve, 25));
+		expect(sync.mock.calls.some(([, file]) => file === filePath)).toBe(false);
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */

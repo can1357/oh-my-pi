@@ -1176,6 +1176,31 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(forFile(path.join(cwd, "index.js"))).toEqual(["typescript-language-server"]);
 	});
 
+	test("caches an empty TypeScript choice for a nested scope", async () => {
+		const app = path.join(cwd, "app");
+		await Bun.write(path.join(app, "package.json"), "{}");
+		const bin = dir.join("path-bin-ts6");
+		await writeExecutable(path.join(bin, "tsc"), "#!/bin/sh\nprintf 'Version 5.9.0\\n'\n");
+		const originalPath = process.env.PATH;
+		process.env.PATH = `${bin}${path.delimiter}${originalPath ?? ""}`;
+		const spawn = spyOn(Bun, "spawnSync");
+		try {
+			const config = await loadConfigAsync(cwd);
+			const file = path.join(app, "main.ts");
+			for (let index = 0; index < 3; index++) {
+				expect(getServersForFile(config, file)).toEqual([]);
+			}
+			const versionProbes = spawn.mock.calls.filter(
+				([command]) => Array.isArray(command) && command[1] === "--version",
+			);
+			expect(versionProbes).toHaveLength(1);
+		} finally {
+			spawn.mockRestore();
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+		}
+	});
+
 	test("probes a PATH TypeScript version once per nested scope", async () => {
 		const app = path.join(cwd, "app");
 		await localBin(app, ["typescript-language-server"]);
