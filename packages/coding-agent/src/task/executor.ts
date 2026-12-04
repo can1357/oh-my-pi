@@ -5918,6 +5918,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							perCallThinkingLevel: session.configuredThinkingLevel() ?? null,
 						}
 					: {}),
+				// An `effort` hint's ceiling must survive a cold revive; a per-call worker's revival applies its own.
+				...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
