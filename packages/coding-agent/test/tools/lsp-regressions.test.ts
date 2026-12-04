@@ -1877,10 +1877,7 @@ describe("lsp regressions", () => {
 
 		const output = textResult(await renameFile(source, dest));
 
-		const parent = await fs.promises.realpath(path.dirname(dest));
-		const files = [
-			{ oldUri: fileToUri(path.join(parent, "old.ts")), newUri: fileToUri(path.join(parent, "new.ts")) },
-		];
+		const files = [{ oldUri: fileToUri(source), newUri: fileToUri(dest) }];
 		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([{ files }]);
 		expect(fs.existsSync(source)).toBe(false);
 		expect(fs.existsSync(dest)).toBe(true);
@@ -1957,7 +1954,6 @@ describe("lsp regressions", () => {
 	it("rename_file enumerates every file inside a directory rename", async () => {
 		const srcDir = path.join(cwd, "old");
 		const dstDir = path.join(cwd, "new");
-		const actual = await fs.promises.realpath(cwd);
 		const relative = ["a.ts", path.join("nested", "b.ts")];
 		await writeTree(srcDir, { [relative[0]]: "export const a = 1;\n", [relative[1]]: "export const b = 2;\n" });
 		const server = renameServer({ result: null });
@@ -1969,15 +1965,13 @@ describe("lsp regressions", () => {
 		const { files } = requests[0].params as { files: Array<{ oldUri: string; newUri: string }> };
 		const pair = (oldUri: string, newUri: string) => `${oldUri} → ${newUri}`;
 		expect(files.map(file => pair(file.oldUri, file.newUri)).sort()).toEqual(
-			relative
-				.map(file => pair(fileToUri(path.join(actual, "old", file)), fileToUri(path.join(actual, "new", file))))
-				.sort(),
+			relative.map(file => pair(fileToUri(path.join(srcDir, file)), fileToUri(path.join(dstDir, file)))).sort(),
 		);
 		expect(fs.existsSync(srcDir)).toBe(false);
 		for (const file of relative) expect(fs.existsSync(path.join(dstDir, file))).toBe(true);
 	});
 
-	it("rename_file keeps the final symlink while resolving both URI ancestors", async () => {
+	it("rename_file moves the final symlink itself and names it as the workspace spells it", async () => {
 		const actual = path.join(await fs.promises.realpath(cwd), "actual");
 		const alias = path.join(cwd, "alias");
 		const referent = path.join(cwd, "referent");
@@ -1991,14 +1985,41 @@ describe("lsp regressions", () => {
 
 		expect(textResult(await renameFile(source, dest))).toContain("Renamed");
 
-		const files = [
-			{ oldUri: fileToUri(path.join(actual, "old.ts")), newUri: fileToUri(path.join(actual, "new.ts")) },
-		];
+		const files = [{ oldUri: fileToUri(source), newUri: fileToUri(dest) }];
 		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([{ files }]);
 		expect((await server.waitFor("workspace/didRenameFiles")).params).toEqual({ files });
 		await expect(fs.promises.lstat(source)).rejects.toMatchObject({ code: "ENOENT" });
 		expect((await fs.promises.lstat(dest)).isSymbolicLink()).toBe(true);
+		expect(await fs.promises.readdir(actual)).toEqual(["new.ts"]);
 		expect(await Bun.file(path.join(referent, "untouched.ts")).text()).toBe("export const value = 42;\n");
+	});
+
+	it("rename_file closes the open document when the workspace is reached through a link", async () => {
+		const real = path.join(cwd, "real");
+		const link = path.join(cwd, "link");
+		await fs.promises.mkdir(real);
+		await fs.promises.symlink(real, link, "junction");
+		const source = path.join(link, "old.ts");
+		await Bun.write(source, "export const value = 1;\n");
+		const server = renameServer({ result: null });
+		const client = await lspClient.getOrCreateClient({ ...FAKE_TS, isLinter: true }, link, 1_000);
+		const document = await lspClient.workspaceDocumentPath(link, source);
+		await lspClient.ensureFileOpen(client, document);
+		const openUri = fileToUri(document);
+		expect((await server.waitFor("textDocument/didOpen")).params).toMatchObject({ textDocument: { uri: openUri } });
+
+		const output = await new LspTool(makeLspSession(link)).execute("lsp", {
+			action: "rename_file",
+			file: "old.ts",
+			new_name: "new.ts",
+		});
+
+		expect(textResult(output)).toContain("Renamed");
+		expect(server.messages("workspace/willRenameFiles").map(message => message.params)).toEqual([
+			{ files: [{ oldUri: openUri, newUri: fileToUri(path.join(link, "new.ts")) }] },
+		]);
+		expect((await server.waitFor("textDocument/didClose")).params).toEqual({ textDocument: { uri: openUri } });
+		expect(client.openFiles.has(openUri)).toBe(false);
 	});
 
 	it("rename_file moves a dangling final symlink without opening its referent", async () => {
