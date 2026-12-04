@@ -5013,21 +5013,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeRepoContext,
 			});
 
-			const builtPrompt = memoryRecallBlock
-				? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
-				: defaultPrompt;
 			if (typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(defaultPrompt.inlinedToolInventory !== undefined);
-				return builtPrompt;
+				return memoryRecallBlock
+					? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
+					: defaultPrompt;
 			}
-			const customPrompt = options.systemPrompt(builtPrompt.systemPrompt);
+			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
 			const inventory = defaultPrompt.inlinedToolInventory;
 			setPruneToolDescriptions(inventory !== undefined && promptBlocks.some(block => block.includes(inventory)));
 			return {
-				systemPrompt: promptBlocks,
+				systemPrompt: memoryRecallBlock ? [...promptBlocks, memoryRecallBlock] : promptBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
-				sources: builtPrompt.sources,
+				sources: defaultPrompt.sources,
 			};
 		};
 

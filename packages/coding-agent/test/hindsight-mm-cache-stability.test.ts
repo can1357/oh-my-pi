@@ -316,6 +316,7 @@ describe("Memory recall block cache stability across base-prompt rebuilds", () =
 				rules: [],
 				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 				appendSystemPrompt: "trailing user append marker",
+				systemPrompt: blocks => [...blocks, "sdk callback marker"],
 			});
 			session.agent.streamFn = createOkStreamFn(capturedPrompts);
 
@@ -335,11 +336,12 @@ describe("Memory recall block cache stability across base-prompt rebuilds", () =
 				const promptAfterTurn1 = [...session.systemPrompt];
 				expect(promptAfterTurn1.at(-1)?.startsWith("<memories>")).toBe(true);
 				expect(promptAfterTurn1.at(-1)).toContain("Deploy host is alpha-7.");
-				expect(promptAfterTurn1.at(-2)).toContain("trailing user append marker");
-				expect(promptAfterTurn1.at(-2)).not.toContain("Deploy host is alpha-7.");
+				expect(promptAfterTurn1.at(-2)).toBe("sdk callback marker");
+				expect(promptAfterTurn1.at(-3)).toContain("trailing user append marker");
+				expect(promptAfterTurn1.at(-3)).not.toContain("Deploy host is alpha-7.");
 
-				// Mid-session base-prompt rebuild must preserve the exact block layout instead of
-				// relocating `<memories>` into `<project-context>` before trailing append sections.
+				// Mid-session base-prompt rebuild must preserve the exact block layout (including
+				// ordering after a custom `systemPrompt` callback) instead of relocating `<memories>`.
 				await session.refreshBaseSystemPrompt();
 				expect(session.systemPrompt).toEqual(promptAfterTurn1);
 
