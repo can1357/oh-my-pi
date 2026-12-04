@@ -544,7 +544,7 @@ whose provider has no credential is replaced by the live parent's model, with a 
 the cause and both models. A per-call worker's stored model is replaced too where it cannot run at
 or below the live `task.maxEffort` (lowered on that model by `task.maxEffortByModel`); its fallback
 is held to the same ceiling and the current grants, and that revive is refused where the parent's
-model fails them. As on `main`, only a per-call worker is held to an effort ceiling there. A
+model fails them. Only a per-call worker is held to an effort ceiling there. A
 `session_init` whose `retryFallback.exclusive` is true refuses the
 revive instead of falling back. An effort set on the live subagent since its spawn
 (`agent://<id>/effort`) is restored, but not a level a retry-fallback hop wrote; a per-call worker

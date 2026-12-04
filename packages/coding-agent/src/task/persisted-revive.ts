@@ -325,7 +325,7 @@ export async function prepareColdRevive(
 	const allowedProvider = cfgOffline.get(live.settingsParent) ? (parentModel?.provider ?? null) : undefined;
 	const guard = subagentDispatchAssertion(allowedProvider, undefined);
 	const perCall = isPerCallRecord(parts, init);
-	// As on `main`: the live ceiling holds a per-call worker; a record of any other spawn gets none.
+	// The live ceiling holds a per-call worker; a record of any other spawn gets none.
 	const ceiling = perCall ? taskEffortCeiling(settingsParent) : undefined;
 	let model: ExplicitBuildModel | undefined;
 	let grants: PerCallGrantInputs | undefined;
@@ -535,7 +535,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		rootSessionId: spec.rootSessionId,
 		thinkingLevelCeiling: spawnSpec.perCallModel ? taskEffortCeiling(settingsParent) : undefined,
 		// Offline mode holds every request to the live parent's provider; a per-call model is held to the
-		// operator's grants as they are now, and to the live effort ceiling, as on `main`.
+		// operator's grants as they are now, and to the live effort ceiling.
 		assertDispatchModel: subagentDispatchAssertion(
 			prepared.allowedProvider,
 			approve ? perCallModelAssertion(approve, () => taskEffortCeiling(settingsParent)) : undefined,

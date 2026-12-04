@@ -61,8 +61,8 @@ export function unusableModelReason(
  * The model a cold revive of a record that is not a per-call worker's starts on: the stored model where
  * {@link unusableModelReason} finds none. Else the live parent's model (`fallback`), with one warning that names the
  * cause and both models. A spawn that held its named model (`mayUseParent` false) is refused, and so is a revive whose
- * `guard` (offline mode's) refuses the parent's model too or finds none to hold. As on `main`, such a revive holds the
- * subagent to no effort ceiling.
+ * `guard` (offline mode's) refuses the parent's model too or finds none to hold. Such a revive holds the subagent to no
+ * effort ceiling.
  */
 export async function chooseColdReviveModel(args: {
 	id: string;

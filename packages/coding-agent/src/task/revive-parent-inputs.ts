@@ -231,8 +231,8 @@ const KEPT_LIVE_INPUTS: Partial<Record<SpawnLiveInputName, true>> = {
 
 /**
  * Live inputs a cold revive passes only where its record names them: the named secrets a spawner authorized and their
- * placeholder key scope. A record with no spawn spec, or with no readable list, gets none, as a revive from the stored
- * session gets none on `main`; a vibe worker's spawn never passes them.
+ * placeholder key scope. A record with no spawn spec, or with no readable list, gets none; a vibe worker's spawn never
+ * passes them.
  */
 const NAMED_ONLY_LIVE_INPUTS: readonly SpawnLiveInputName[] = ["inheritedNamedSecrets", "inheritedSecretKeyDir"];
 

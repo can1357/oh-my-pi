@@ -4807,8 +4807,8 @@ export interface SubagentLiveInputs extends Pick<CreateAgentSessionOptions, Suba
 	assertDispatchModel?: (model: Model) => void;
 	/**
 	 * The effort ceiling the session runs under; absent where the spawn set none. At the spawn and a warm revive it
-	 * is the spawn's {@link taskEffortCeiling}, which `main`'s revive in memory keeps; at a cold revive, as on `main`, a
-	 * per-call worker's live one, and none for any other subagent.
+	 * is the spawn's {@link taskEffortCeiling}, which a revive in memory keeps; at a cold revive, a per-call worker's
+	 * live one, and none for any other subagent.
 	 */
 	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Settings a revive restores the subagent's overlay over, and whose live values a build reads. */
@@ -6321,7 +6321,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						: undefined,
 				),
 				subagentEventBus: options.subagentEventBus,
-				// `main`'s ceiling of this spawn: the session's, and a warm revive's, as `main`'s revive in memory keeps it.
+				// The ceiling of this spawn: the session's, and a revive in memory keeps it.
 				thinkingLevelCeiling: spawnEffortCeiling,
 				mcpManager: options.mcpManager,
 				customTools: options.customTools,
