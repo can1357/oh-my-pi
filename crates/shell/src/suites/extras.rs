@@ -634,12 +634,11 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 	}
 }
 
-/// `timeout`, `nohup` and `env` go on past a `PATH` candidate whose `execve`
-/// fails with an error `execvp` passes over, as `execvp` does: a script
-/// whose `#!` interpreter is missing (`ENOENT`) gives way to a runnable file
-/// of its name in a later entry; with none, the search ends with `ENOENT`
-/// (127), or with `EACCES` (126) where a later entry holds a directory of
-/// the name.
+/// `timeout`, `nohup` and `env` go on past a `PATH` candidate that is a
+/// script whose `#!` interpreter is missing (`ENOENT`), as `execvp` does: it
+/// gives way to a runnable file of its name in a later entry; with none, the
+/// search ends with `ENOENT` (127), or with `EACCES` (126) where a later
+/// entry holds a directory of the name.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_nohup_go_on_past_a_script_whose_interpreter_is_missing() {
@@ -784,7 +783,9 @@ async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
 /// already-detached lineage) resolves to `PATH` when runnable, so `nohup`
 /// classifies it as a program: `set -x` does not trace the hidden shell
 /// command a second time, and a refused start reports GNU's message rather
-/// than the shell's. A shell function of the same name still runs as a
+/// than the shell's: a `PATH` entry that is a file is no reason to fall back
+/// to the engine's own shell, as a missing `sh` is, so `nohup` reports its
+/// `ENOTDIR` (126). A shell function of the same name still runs as a
 /// function, and non-detached `timeout 5 sh -c …` still runs in-engine.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -832,6 +833,14 @@ async fn nohup_treats_detached_self_shell_as_program() {
 		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
 		(126, "", "nohup: failed to run command 'sh': Permission denied\n"),
 		"nohup denied PATH entry"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", "/etc/passwd")]);
+	let ran = run(&mut s, "nohup sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(126, "", "nohup: failed to run command 'sh': Not a directory\n"),
+		"nohup PATH entry that is a file"
 	);
 
 	let mut s = session_in(p, &[("LC_ALL", "C")]);

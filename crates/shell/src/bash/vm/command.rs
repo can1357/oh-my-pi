@@ -2203,6 +2203,17 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// process image cannot be a native).
 				let exec = sc.exec.as_mut().expect("exec");
 				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
+				// `execvp` would fail as for a name no `PATH` entry has
+				// (`ENOENT`), not at a candidate it found but could not use.
+				let missing = crate::sys::execvp_end(
+					denied,
+					last_error.map(std::num::NonZeroI32::get),
+					false,
+					|errno| {
+						std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::NotFound
+					},
+					true,
+				);
 				let target = if let Some(original) = fallback {
 					original
 				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
@@ -2213,7 +2224,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
 						.into()
 				} else if (exec.exec_as.is_none()
-					|| (!denied
+					|| (missing
 						&& !exec_failed
 						&& matches!(exec.control, Some(Transfer::Exec))
 						&& vp.runs.front().is_some_and(|run| run.refusal_to_host)))
