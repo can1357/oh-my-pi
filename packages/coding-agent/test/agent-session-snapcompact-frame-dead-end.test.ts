@@ -36,17 +36,22 @@ function maintain(session: AgentSession, resume = true): Promise<void> {
 
 const harness = useSnapcompactSessions();
 
-/** An archive of 40 turns carrying assistant reasoning. */
-function archiveData(frameCount = SEEDED) {
-	const text = Array.from(
+/** An archive of 40 turns carrying assistant reasoning, or of `text`. */
+function archiveData(frameCount = SEEDED, text = defaultArchiveText()) {
+	return { snapcompact: { frames: frames(frameCount), text, totalChars: text.length, truncatedChars: 0 } };
+}
+
+function defaultArchiveText(): string {
+	return Array.from(
 		{ length: 40 },
 		(_, i) => `¶user: turn ${i}\n¶think: private plan ${i}\n\nstill planning ${i}\n¶ai: reply ${i}`,
 	).join("\n");
-	return { snapcompact: { frames: frames(frameCount), text, totalChars: text.length, truncatedChars: 0 } };
 }
 
 interface Setup {
 	frameCount?: number;
+	/** The stale archive's kept source text. */
+	text?: string;
 	model?: Model;
 	/** Seed no archive; a `session_before_compact` hook writes one (post-pass dead-end). */
 	hookArchive?: boolean;
@@ -95,7 +100,7 @@ async function setup(options: Setup = {}) {
 	if (!options.hookArchive) {
 		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
 		sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
-			preserveData: archiveData(options.frameCount),
+			preserveData: archiveData(options.frameCount, options.text),
 		});
 	}
 	if (!kept?.beforeArchive) appendKept();
@@ -225,6 +230,27 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(frames).toBeLessThan(
 			Math.min(snapcompact.providerFrameBudget(model), budget / snapcompact.plannedFrameTokens(shape)),
 		);
+	});
+
+	it("cuts a reader of the archive's text back under the band when its frames hold more text than their price", async () => {
+		// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
+		const text = Array.from(
+			{ length: 300 },
+			(_, i) =>
+				`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
+		).join("\n");
+		const { session } = await setup({
+			model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"),
+			frameCount: 30,
+			text,
+			kept: { text: "kept output line\n".repeat(4_000), beforeArchive: true },
+		});
+		await maintain(session);
+
+		const [, rebuilt, ...rest] = compactions(session);
+		expect(rest).toHaveLength(0);
+		expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
+		expect(rebuilt?.tokensAfter).toBeLessThanOrEqual(60_000 * 0.8);
 	});
 
 	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {

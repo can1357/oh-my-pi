@@ -5347,50 +5347,65 @@ export class SessionMaintenance {
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
-		const maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens);
+		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
-
-		let result: snapcompact.CompactionResult;
-		try {
-			result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames);
-		} catch (error) {
-			logger.warn("Dead-end snapcompact frame rescue failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-			return undefined;
-		}
-		if (signal.aborted) return undefined;
-		const rebuilt = snapcompact.getPreservedArchive(result.preserveData);
-		if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
 		const ctxWindow = model.contextWindow;
-		if (ctxWindow) {
-			// The retained prompts get what the rebuilt archive leaves under the recovery band.
-			const withoutPrompts = this.#projectCompactedContextTokens({
+		const band = ctxWindow ? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) : undefined;
+		const readsText = archiveReader(model).withoutFrames;
+
+		let result: snapcompact.CompactionResult | undefined;
+		let rebuilt: snapcompact.Archive | undefined;
+		let tokensAfter = 0;
+		for (let render = 0; render < 3; render++) {
+			try {
+				result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames);
+			} catch (error) {
+				logger.warn("Dead-end snapcompact frame rescue failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return undefined;
+			}
+			if (signal.aborted) return undefined;
+			rebuilt = snapcompact.getPreservedArchive(result.preserveData);
+			if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
+			if (band !== undefined) {
+				// The retained prompts get what the rebuilt archive leaves under the recovery band.
+				const withoutPrompts = this.#projectCompactedContextTokens({
+					summary: result.summary,
+					shortSummary: result.shortSummary,
+					tokensBefore: result.tokensBefore,
+					firstKeptEntryId: result.firstKeptEntryId,
+					preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+				});
+				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
+			}
+			tokensAfter = this.#projectCompactedContextTokens({
 				summary: result.summary,
 				shortSummary: result.shortSummary,
 				tokensBefore: result.tokensBefore,
 				firstKeptEntryId: result.firstKeptEntryId,
-				preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+				preserveData: result.preserveData,
 			});
-			result = this.#withRetainedPromptBudget(
-				result,
-				branchEntries,
-				Math.floor(resolveThresholdTokens(ctxWindow, settings) * COMPACTION_RECOVERY_BAND) - withoutPrompts,
-			);
+			// A reader of the archive's text reads more per frame than the frame's planned price when the middle
+			// foveates into the denser companion shape or the text tokenizes densely (CJK): render again (at most
+			// twice) with the frames the room under the band holds at the measured text per frame. The reader's
+			// text budget may cut the archive short of its source, so the room is estimated from that budget and
+			// the next render measures it again.
+			const frames = rebuilt.frames.length;
+			if (render === 2 || !readsText || band === undefined || tokensAfter <= band || frames <= 1) break;
+			const text = rebuilt.text ?? "";
+			const imaged = text.slice(rebuilt.textHead?.length ?? 0, text.length - (rebuilt.textTail?.length ?? 0));
+			const sourceTokens = this.#tokenizer.countTokens(text);
+			const imagedTokens = this.#tokenizer.countTokens(imaged);
+			const readTokens = Math.min(sourceTokens, this.#archiveTextBudget(model) ?? sourceTokens);
+			const room = band - (tokensAfter - readTokens) - (sourceTokens - imagedTokens);
+			maxFrames = Math.min(frames - 1, Math.floor((room * frames) / imagedTokens));
+			if (maxFrames < 1) break;
 		}
-		const tokensAfter = this.#projectCompactedContextTokens({
-			summary: result.summary,
-			shortSummary: result.shortSummary,
-			tokensBefore: result.tokensBefore,
-			firstKeptEntryId: result.firstKeptEntryId,
-			preserveData: result.preserveData,
-		});
-		// A text-only rebuild is safe only if the full source fits the recovery target; an unknown window cannot show that.
-		if (
-			rebuilt.frames.length === 0 &&
-			(!ctxWindow || tokensAfter > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings))
-		)
-			return undefined;
+		if (!result || !rebuilt) return undefined;
+		// A text-only rebuild is safe only if the full source fits the recovery target, as is one a reader of the
+		// archive's text reads; an unknown window cannot show that.
+		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
