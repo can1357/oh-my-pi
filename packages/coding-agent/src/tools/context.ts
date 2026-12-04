@@ -20,6 +20,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolCall?: ToolCallContext;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
+		/** Set by a caller that cannot ask (a hidden auto-learn capture): a call that needs approval is refused, unasked. */
+		refusesApproval?: boolean;
 		/**
 		 * Called when a tool waits on a user's verdict that the calling run must return in its own
 		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until

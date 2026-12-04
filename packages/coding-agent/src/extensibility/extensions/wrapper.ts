@@ -517,6 +517,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		if (approvalCheck.required) {
+			// Before the preview wait and the broker, so neither the user nor an extension is asked.
+			if (context?.refusesApproval) {
+				cancelPreflight();
+				throw new Error(`Tool "${this.tool.name}" needs approval, and this call cannot ask for it.`);
+			}
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&

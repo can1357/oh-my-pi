@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `autolearn.captureTools` so the Auto-Learn capture turn can check a lesson with `read`, `grep` or `glob` before saving it; a notice lists the reads it ran ([#21140](https://github.com/can1357/oh-my-pi/issues/21140))
+
+### Changed
+
+- An Auto-Learn capture turn now stops after 6 model turns, and its notice appears once when the capture ends ([#21140](https://github.com/can1357/oh-my-pi/issues/21140))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

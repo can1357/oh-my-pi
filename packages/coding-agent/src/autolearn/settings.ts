@@ -36,3 +36,15 @@ export const cfgAutolearnAutoContinue = register({
 
 // Config-file-only knob (numbers without `options` are hidden from the UI).
 export const cfgAutolearnMinToolCalls = register({ id: "autolearn.minToolCalls", type: "number", default: 5 });
+
+/** Read-only built-ins a capture turn may be given to check a lesson against current files. */
+export const AUTOLEARN_CAPTURE_READ_TOOLS = ["read", "grep", "glob"] as const;
+
+// Config-file-only: the capture turn runs hidden, so a listed `read` sends file, URL, and `mcp://`
+// content to the model without a visible request. Unknown names warn at load and are ignored.
+export const cfgAutolearnCaptureTools = register({
+	id: "autolearn.captureTools",
+	type: "array",
+	default: [] as readonly string[],
+	items: { values: AUTOLEARN_CAPTURE_READ_TOOLS, label: "Auto-Learn capture tool" },
+});

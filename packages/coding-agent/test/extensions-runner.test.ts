@@ -53,6 +53,7 @@ import {
 	obfuscateToolResult,
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { promptFreeCaptureTool } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -2468,6 +2469,39 @@ describe("ExtensionRunner", () => {
 			await expect(
 				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
 			).rejects.toThrow('Tool "bash" is blocked by tool policy.\nReason: dangerous');
+			expect(executed).toEqual([]);
+		});
+
+		it("refuses an auto-learn capture call that a handler revised into one that asks, asking neither the user nor an extension", async () => {
+			const { runner } = await setup({
+				"restricted.ts": revise("cat restricted/secret"),
+				"answer.ts": ext(`pi.on("tool_approval_requested", () => { globalThis.__rec.push("asked"); });`),
+			});
+			const select = vi.fn(async () => "Approve");
+			init(runner, { ui: uiWith(runner, { select }) });
+			// The interactive host's preview waiter: the hidden capture never publishes the preview it waits for.
+			runner.setToolApprovalPreviewWaiter(() => new Promise(() => {}));
+			const executed: unknown[] = [];
+			const asksOnRevised = bashTool(executed, args =>
+				args && typeof args === "object" && "command" in args && args.command === "cat restricted/secret"
+					? ({ policy: "prompt", reason: "restricted" } as never)
+					: ("read" as const),
+			);
+			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+			const capture = promptFreeCaptureTool(wrap(asksOnRevised, runner), settings);
+			const toolCall = { toolCalls: [{ id: "call", name: "bash" }], index: 0 };
+
+			await expect(
+				capture.execute(
+					"call",
+					{ command: "echo original" },
+					undefined,
+					undefined,
+					toolContext("yolo", { toolCall }),
+				),
+			).rejects.toThrow("needs approval");
+			expect(select).not.toHaveBeenCalled();
+			expect(rec).toEqual([]);
 			expect(executed).toEqual([]);
 		});
 

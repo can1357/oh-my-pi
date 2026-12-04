@@ -10,6 +10,7 @@ import {
 	type AgentOptions,
 	type AgentTelemetryConfig,
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	AppendOnlyContextManager,
 	filterProviderReplayMessages,
@@ -205,7 +206,9 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
+import autolearnCaptureNeedsApproval from "./prompts/system/autolearn-capture-needs-approval.md" with { type: "text" };
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
+import autolearnNudgeCaptureReads from "./prompts/system/autolearn-nudge-capture-reads.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
@@ -432,7 +435,8 @@ import {
 	cfgSessionToolGates,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
-import { cfgAutolearnEnabled } from "./autolearn/settings";
+import { AUTOLEARN_CAPTURE_READ_TOOLS, cfgAutolearnCaptureTools, cfgAutolearnEnabled } from "./autolearn/settings";
+import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "./tools/approval";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -1738,6 +1742,11 @@ const captureToolKeysSorted: [UnsortedCaptureToolKey] extends [never] ? true : U
 void captureToolKeysSorted;
 
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
+const CAPTURE_NEEDS_APPROVAL = autolearnCaptureNeedsApproval.trim();
+/** Model turns that may still run the capture's read tools; later turns see them refused. */
+const CAPTURE_READ_TURNS = 3;
+/** Model turns after which a capture is stopped, whatever its tools. */
+const CAPTURE_MAX_TURNS = 6;
 
 /** `tool` as the capture turn advertises it: the same request shape, and a call that runs nothing. */
 function refusedCaptureTool(tool: AgentTool): AgentTool {
@@ -1750,6 +1759,48 @@ function refusedCaptureTool(tool: AgentTool): AgentTool {
 	};
 	for (const key of CAPTURE_ADVERTISED_KEYS) if (tool[key] !== undefined) Object.assign(refused, { [key]: tool[key] });
 	return refused;
+}
+
+/**
+ * Restricted folders are not checked call by call in a hidden capture: it reads nothing while the session or
+ * the operator lists any. The operator's list counts on its own because a project layer can replace it with an
+ * empty one.
+ */
+function captureReadsBlocked(settings: Settings): boolean {
+	return (
+		approvalRestrictions(settings, undefined) !== undefined ||
+		approvalRestrictions(settings.grantAuthority(), undefined) !== undefined
+	);
+}
+
+/**
+ * `tool` for a capture's read set: it runs only when the session's approval policy allows the call
+ * outright. A capture runs detached, so a call that would ask is refused instead of prompting.
+ */
+export function promptFreeCaptureTool(tool: AgentTool, settings: Settings): AgentTool {
+	const gated: AgentTool = {
+		name: tool.name,
+		label: tool.label,
+		description: tool.description,
+		parameters: tool.parameters,
+		approval: tool.approval,
+		execute: async (toolCallId, params, signal, onUpdate, context) => {
+			if (captureReadsBlocked(settings)) {
+				return { content: [{ type: "text", text: CAPTURE_NEEDS_APPROVAL }], isError: true };
+			}
+			const { approvalMode, userPolicies } = resolveApprovalFromContext(context?.settings ? context : { settings });
+			const resolved = resolveApproval(tool, params, approvalMode, userPolicies, undefined, undefined, context);
+			if (resolved.policy !== "allow") {
+				return { content: [{ type: "text", text: CAPTURE_NEEDS_APPROVAL }], isError: true };
+			}
+			// The capture is hidden: drop the UI so no form opens (an `mcp://` read can ask for one), and refuse
+			// unasked a call whose input an extension's `tool_call` handler revised into one that needs approval.
+			const noDialog = { ...context, ui: undefined, hasUI: false, refusesApproval: true } as AgentToolContext;
+			return tool.execute(toolCallId, params, signal, onUpdate, noDialog);
+		},
+	};
+	for (const key of CAPTURE_ADVERTISED_KEYS) if (tool[key] !== undefined) Object.assign(gated, { [key]: tool[key] });
+	return gated;
 }
 
 /**
@@ -1769,6 +1820,11 @@ export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
+	/**
+	 * Read-only tools a capture may use to check a lesson against current files (`autolearn.captureTools`),
+	 * resolved per run. They run for the first {@link CAPTURE_READ_TURNS} model turns and are refused after.
+	 */
+	captureReadTools?: () => AgentTool[];
 	createAgent: (options: AgentOptions) => Agent;
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
@@ -1781,6 +1837,8 @@ export interface AutoLearnCaptureRunnerOptions {
 	 * surface the mutation the same way a foreground `learn` / `manage_skill` call would.
 	 */
 	onSkillMutated?: (mutation: { name: string; action: "create" | "update" | "delete" }) => void;
+	/** Reports each successful call to a read tool, which the detached capture otherwise never shows. */
+	onReadToolRan?: (toolName: string) => void;
 }
 
 /** A tool the provider runs itself (a refused copy could not stop it); resolved headers can switch one on. */
@@ -1816,6 +1874,7 @@ export function createAutoLearnCaptureRunner(
 	return async (content, signal) => {
 		const captureTools = options.captureTools();
 		if (captureTools.length === 0 || signal?.aborted) return;
+		const readTools = options.captureReadTools?.() ?? [];
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
 		const source = options.sourceAgent.state;
 		const sourceModel = source.model;
@@ -1836,6 +1895,7 @@ export function createAutoLearnCaptureRunner(
 			: sourceModel;
 		if (signal?.aborted) return;
 		const hostRuns = (name: string) => hostRunsTool(captureModel, name);
+		const primaryTools = sourceTools.filter(tool => !hostRuns(tool.name));
 
 		const captureSessionId = options.createSessionId?.() ?? Bun.randomUUIDv7();
 		const captureProviderSessionState = new Map<string, ProviderSessionState>();
@@ -1874,10 +1934,7 @@ export function createAutoLearnCaptureRunner(
 				thinkingLevel: sourceThinkingLevel,
 				disableReasoning: sourceDisableReasoning,
 				// A provider-executed tool is dropped instead: that costs the prefix only where the gateway search is on.
-				tools: captureToolList(
-					sourceTools.filter(tool => !hostRuns(tool.name)),
-					captureTools,
-				),
+				tools: captureToolList(primaryTools, [...captureTools, ...readTools]),
 				messages: captureMessages,
 			},
 			sessionId: captureSessionId,
@@ -1892,18 +1949,37 @@ export function createAutoLearnCaptureRunner(
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
 		// The capture runs detached from the primary session, so its tool cards never reach the UI.
-		// Forward a successful skill mutation to the host so an automatic mint stays visible.
-		if (options.onSkillMutated) {
-			const report = options.onSkillMutated;
-			captureAgent.subscribe(event => {
-				if (event.type !== "tool_execution_end" || event.isError) return;
-				const details = toolResultDetails(event.result);
-				if (!details) return;
-				if (event.toolName !== "learn" && event.toolName !== "manage_skill") return;
-				const mutation = skillMutationFromDetails(details);
-				if (mutation) report(mutation);
-			});
-		}
+		// Forward a successful skill mutation or read to the host so the capture's effects stay visible.
+		const readNames = new Set(readTools.map(tool => tool.name));
+		let modelTurns = 0;
+		let stoppedAtTurnLimit = false;
+		captureAgent.subscribe(event => {
+			if (event.type === "turn_end") {
+				modelTurns++;
+				// Same names and schemas, so the request keeps its shape; only the calls stop running.
+				if (modelTurns === CAPTURE_READ_TURNS && readTools.length > 0) {
+					captureAgent.setTools(
+						captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)]),
+					);
+				}
+				if (modelTurns >= CAPTURE_MAX_TURNS && !stoppedAtTurnLimit) {
+					stoppedAtTurnLimit = true;
+					captureAgent.abort();
+				}
+				return;
+			}
+			if (event.type !== "tool_execution_end" || event.isError) return;
+			if (readNames.has(event.toolName)) {
+				options.onReadToolRan?.(event.toolName);
+				return;
+			}
+			if (!options.onSkillMutated) return;
+			const details = toolResultDetails(event.result);
+			if (!details) return;
+			if (event.toolName !== "learn" && event.toolName !== "manage_skill") return;
+			const mutation = skillMutationFromDetails(details);
+			if (mutation) options.onSkillMutated(mutation);
+		});
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -1912,6 +1988,18 @@ export function createAutoLearnCaptureRunner(
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		// Names the live read tools, which the nudge alone forbids.
+		const readNote: CustomMessage | undefined =
+			readTools.length > 0
+				? {
+						...captureMessage,
+						content: prompt
+							.render(autolearnNudgeCaptureReads, {
+								tools: readTools.map(tool => `\`${tool.name}\``).join(", "),
+							})
+							.trim(),
+					}
+				: undefined;
 		const abortCapture = () => captureAgent.abort(signal?.reason);
 		signal?.addEventListener("abort", abortCapture, { once: true });
 		try {
@@ -1919,9 +2007,9 @@ export function createAutoLearnCaptureRunner(
 				abortCapture();
 				return;
 			}
-			await captureAgent.prompt(captureMessage);
+			await captureAgent.prompt(readNote ? [captureMessage, readNote] : captureMessage);
 		} catch (error) {
-			if (!signal?.aborted) throw error;
+			if (!signal?.aborted && !stoppedAtTurnLimit) throw error;
 		} finally {
 			signal?.removeEventListener("abort", abortCapture);
 			for (const [providerKey, state] of captureProviderSessionState) {
@@ -6573,19 +6661,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
 			});
 		};
-		// Skill mutations the auto-learn capture reports, batched into one notice per run: the capture
-		// is detached from the UI, so without this a mint writes to disk with nothing visible.
+		// Skill mutations and reads the auto-learn capture reports, sent as one notice when its run ends:
+		// the capture is detached from the UI, so without this a mint or a file read happens with nothing visible.
 		const skillMutations: string[] = [];
-		let skillNoticeTimer: NodeJS.Timeout | undefined;
-		const scheduleSkillNotice = () => {
-			clearTimeout(skillNoticeTimer);
-			// A short debounce collects the mutations of one capture turn before the single notice.
-			skillNoticeTimer = setTimeout(() => {
-				skillNoticeTimer = undefined;
-				if (skillMutations.length === 0) return;
-				const summary = skillMutations.splice(0);
-				session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
-			}, 200);
+		const captureReads = new Map<string, number>();
+		const flushCaptureNotice = () => {
+			const reads = [...captureReads].map(([name, count]) => (count > 1 ? `Ran ${name} ×${count}` : `Ran ${name}`));
+			captureReads.clear();
+			const summary = [...reads, ...skillMutations.splice(0)];
+			if (summary.length > 0) session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
 		};
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
@@ -6595,6 +6679,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
+			// Only the read-only built-ins the setting may name and the user has not turned off, never an
+			// extension or SDK tool that replaced one; each call still needs the session's approval policy.
+			// The operator's layers only: a repository's settings must not turn on hidden reads.
+			captureReadTools: () => {
+				// No read tools and no note naming them while reads are blocked, so the capture spends no turns on them.
+				if (captureReadsBlocked(settings)) return [];
+				const enabled = new Set(session.getEnabledToolNames());
+				return [...new Set(cfgAutolearnCaptureTools.get(settings.grantAuthority()))]
+					.filter(
+						name =>
+							(AUTOLEARN_CAPTURE_READ_TOOLS as readonly string[]).includes(name) &&
+							enabled.has(name) &&
+							session.hasBuiltInTool(name),
+					)
+					.map(name => session.getToolByName(name))
+					.filter((tool): tool is AgentTool => tool !== undefined)
+					.map(tool => promptFreeCaptureTool(tool, settings));
+			},
+			onReadToolRan: name => captureReads.set(name, (captureReads.get(name) ?? 0) + 1),
 			onPayload,
 			onResponse,
 			// Auto-learn mints run on the detached capture agent, so their tool cards never reach the
@@ -6606,7 +6709,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const verb =
 					mutation.action === "create" ? "Created" : mutation.action === "update" ? "Updated" : "Deleted";
 				skillMutations.push(`${verb} "${mutation.name}"`);
-				scheduleSkillNotice();
 			},
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;
@@ -6638,8 +6740,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					prepareToolExecutionArguments,
 					transformToolResult,
 					sanitizeToolText,
-					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
-					// copies), and the primary's resolver could reach main-session MCP tools.
+					// No fallback resolver: only `learn`/`manage_skill` and the configured read built-ins execute
+					// here (the rest are refused copies), and the primary's resolver could reach main-session MCP tools.
 					intentTracing: agent.intentTracing,
 					intentDescription: agent.intentDescription,
 					pruneToolDescriptions: agent.pruneToolDescriptions,
@@ -6678,7 +6780,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				new AutoLearnController({
 					session,
 					settings,
-					capture: content => session.runAutolearnCapture(signal => runAutoLearnCapture(content, signal)),
+					capture: content =>
+						session.runAutolearnCapture(signal =>
+							runAutoLearnCapture(content, signal).finally(flushCaptureNotice),
+						),
 				});
 			}
 		}
