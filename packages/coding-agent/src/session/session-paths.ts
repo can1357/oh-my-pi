@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { stripWindowsExtendedLengthPathPrefix } from "@oh-my-pi/pi-utils/path";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
 import type { SessionStorage } from "./session-storage";
@@ -131,14 +132,19 @@ interface DefaultSessionDirNames {
 	/** Hashed home-scoped name from before temp-root precedence. */
 	shadowedHomeHashedDirName?: string;
 	resolvedCwd: string;
+	canonicalCwd: string;
+}
+
+function canonicalSessionPath(filePath: string): string {
+	return stripWindowsExtendedLengthPathPrefix(resolveEquivalentPath(filePath));
 }
 
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
-	const resolvedCwd = path.resolve(cwd);
-	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPathPrefix(cwd));
+	const canonicalCwd = canonicalSessionPath(resolvedCwd);
 	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
-	const canonicalHome = resolveEquivalentPath(os.homedir());
-	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());
+	const canonicalHome = canonicalSessionPath(os.homedir());
+	const canonicalTempRoot = canonicalSessionPath(os.tmpdir());
 	const homeRelative = path.relative(canonicalHome, canonicalCwd);
 	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
 	const inHome = isRelativeWithin(homeRelative);
@@ -168,6 +174,7 @@ function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
 		shadowedHomeDirName,
 		shadowedHomeHashedDirName,
 		resolvedCwd,
+		canonicalCwd,
 	};
 }
 
@@ -243,8 +250,8 @@ function* migrateNamedSessionDir(
 
 export function resolveManagedSessionRoot(sessionDir: string, cwd: string): string | undefined {
 	const currentDirName = path.basename(sessionDir);
-	const { encodedDirName } = getDefaultSessionDirName(cwd);
-	if (currentDirName !== encodedDirName && currentDirName !== encodeLegacyAbsoluteSessionDirName(cwd)) {
+	const { encodedDirName, resolvedCwd } = getDefaultSessionDirName(cwd);
+	if (currentDirName !== encodedDirName && currentDirName !== encodeLegacyAbsoluteSessionDirName(resolvedCwd)) {
 		return undefined;
 	}
 	return path.dirname(sessionDir);
@@ -266,7 +273,7 @@ export function sessionDirNamesForCwd(cwd: string): Set<string> {
 	const legacy = new Set([
 		names.encodedDirName,
 		encodeLegacyAbsoluteSessionDirName(names.resolvedCwd),
-		encodeLegacyAbsoluteSessionDirName(resolveEquivalentPath(cwd)),
+		encodeLegacyAbsoluteSessionDirName(names.canonicalCwd),
 		names.hashedDirName,
 	]);
 	if (names.shadowedHomeDirName) legacy.add(names.shadowedHomeDirName);

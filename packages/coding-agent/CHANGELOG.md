@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed ACP session creation on Windows when the workspace path starts with `\\?\`; extended-length and plain paths now use the same session directory ([#21783](https://github.com/can1357/oh-my-pi/issues/21783)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

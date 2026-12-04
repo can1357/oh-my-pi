@@ -152,6 +152,25 @@ describe("legacy session directory migration", () => {
 		expect(computeDefaultSessionDir(tempCwd, storage, sessionsRoot)).toBe(path.join(sessionsRoot, "-tmp-project"));
 	});
 
+	test.skipIf(process.platform !== "win32")(
+		"finds an existing session from an extended-length spelling of its workspace",
+		async () => {
+			const root = fs.realpathSync(makeTempDir("omp-session-namespace-"));
+			const cwd = path.join(root, "project");
+			const sessionsRoot = path.join(root, "sessions");
+			const extendedCwd = path.win32.toNamespacedPath(cwd);
+			fs.mkdirSync(cwd);
+			const storage = new FileSessionStorage();
+			const plainDir = computeDefaultSessionDir(cwd, storage, sessionsRoot);
+			writeFile(path.join(plainDir, "saved.jsonl"), "saved\n");
+
+			// Exercise the lookup even when realpath cannot canonicalize the workspace.
+			fs.rmdirSync(cwd);
+			const extendedDir = await computeDefaultSessionDirAsync(extendedCwd, storage, sessionsRoot);
+			expect(readText(path.join(extendedDir, "saved.jsonl"))).toBe("saved\n");
+		},
+	);
+
 	test("maps a Windows 8.3 temp root alias and its long form to the same bucket", () => {
 		const root = fs.realpathSync(makeTempDir("omp-session-short-temp-"));
 		const home = path.join(root, "home");
