@@ -19,8 +19,8 @@ use crate::cancel::CancelToken;
 mod platform {
 	use std::{
 		collections::HashSet,
-		fs,
-		os::fd::{AsFd, AsRawFd, OwnedFd},
+		fs, io,
+		os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
 	};
@@ -47,6 +47,27 @@ mod platform {
 			return Some(sys::Pidfd::Unavailable);
 		}
 		sys::open_pidfd(pid)
+	}
+
+	/// `pidfd_send_signal(pidfd, 0)` ([`sys::pidfd_send_signal_result`]); in
+	/// tests, fails with the errno set by `tests::fail_pidfd_probes` while its
+	/// guard holds.
+	fn probe_pidfd(pidfd: BorrowedFd<'_>) -> io::Result<()> {
+		#[cfg(test)]
+		if let Some(errno) = tests::pidfd_probe_failure() {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
+		sys::pidfd_send_signal_result(pidfd, 0)
+	}
+
+	/// Whether `pidfd` still names a task (running or unreaped zombie):
+	/// `pidfd_send_signal(0)` returns `ESRCH` only once reaped; `EPERM` proves
+	/// the task still exists.
+	fn pidfd_holds_task(pidfd: BorrowedFd<'_>) -> bool {
+		match probe_pidfd(pidfd) {
+			Ok(()) => true,
+			Err(err) => err.raw_os_error() != Some(libc::ESRCH),
+		}
 	}
 
 	impl Process {
@@ -198,12 +219,25 @@ mod platform {
 				return None;
 			}
 
-			// SAFETY: `self.pid` names the pinned process (its pidfd holds it, or
-			// `status` just matched its start time) unless it exits concurrently.
-			// If it exits, `getpgid` reports failure rather than dereferencing
-			// caller-owned memory.
+			// SAFETY: plain syscall without pointer arguments.
 			let pgid = unsafe { libc::getpgid(self.pid) };
-			if pgid > 0 { Some(pgid) } else { None }
+			#[cfg(test)]
+			tests::after_getpgid();
+			// `getpgid` read by numeric pid, which another process can take once
+			// this one is reaped; recheck that the pid still names this process.
+			(pgid > 0 && self.holds_identity()).then_some(pgid)
+		}
+
+		/// Whether this pinned process still holds process group `pgid` in the
+		/// kernel, running or as an unreaped zombie. While an unreaped zombie
+		/// stays in `pgid`, the kernel cannot recycle that group id.
+		pub fn holds_group(&self, pgid: i32) -> bool {
+			if pgid <= 0 || !self.holds_identity() {
+				return false;
+			}
+			// SAFETY: plain syscall without pointer arguments.
+			let current = unsafe { libc::getpgid(self.pid) };
+			current == pgid && self.holds_identity()
 		}
 
 		pub fn status(&self) -> ProcessStatus {
@@ -288,6 +322,18 @@ mod platform {
 			self.status() == ProcessStatus::Running && self.same_start()
 		}
 
+		/// Whether the pid still names this process, running or unreaped
+		/// zombie: its start time matches, and with a pidfd the kernel still
+		/// resolves the task (`pidfd_send_signal(0)` returns `ESRCH` only once
+		/// reaped; `EPERM` proves it still exists).
+		fn holds_identity(&self) -> bool {
+			self.same_start()
+				&& self
+					.pidfd
+					.as_ref()
+					.is_none_or(|pidfd| pidfd_holds_task(pidfd.as_fd()))
+		}
+
 		/// Whether the pid still names this process, by its start time.
 		fn same_start(&self) -> bool {
 			sys::start_time(self.pid) == Some(self.start_time)
@@ -310,7 +356,7 @@ mod platform {
 	#[cfg(test)]
 	mod tests {
 		use std::{
-			cell::RefCell,
+			cell::{Cell, RefCell},
 			io::{BufRead as _, BufReader},
 			process::{Command, Stdio},
 		};
@@ -321,11 +367,45 @@ mod platform {
 			/// What this thread's next walk runs once it has listed the
 			/// children, before it checks the parent again.
 			static AFTER_LISTING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+			/// What this thread's next `group_id` runs right after `getpgid`,
+			/// before it checks the pin again.
+			static AFTER_GETPGID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+			/// When non-zero, [`super::probe_pidfd`] fails with this errno on
+			/// this thread (e.g. `EPERM` for another user's process where the
+			/// test runs as root).
+			static PIDFD_PROBE_ERRNO: Cell<i32> = const { Cell::new(0) };
+		}
+
+		/// Makes [`super::probe_pidfd`] fail with `errno` on this thread until
+		/// the guard drops (`0` restores normal syscalls).
+		fn fail_pidfd_probes(errno: i32) -> impl Drop {
+			struct Restore(i32);
+			impl Drop for Restore {
+				fn drop(&mut self) {
+					PIDFD_PROBE_ERRNO.set(self.0);
+				}
+			}
+			let prev = PIDFD_PROBE_ERRNO.replace(errno);
+			Restore(prev)
+		}
+
+		/// The errno [`fail_pidfd_probes`] makes this thread's pidfd probe fail
+		/// with, if any.
+		pub(super) fn pidfd_probe_failure() -> Option<i32> {
+			let errno = PIDFD_PROBE_ERRNO.get();
+			(errno != 0).then_some(errno)
 		}
 
 		/// Runs and clears [`AFTER_LISTING`].
 		pub(super) fn after_listing() {
 			if let Some(hook) = AFTER_LISTING.take() {
+				hook();
+			}
+		}
+
+		/// Runs and clears [`AFTER_GETPGID`].
+		pub(super) fn after_getpgid() {
+			if let Some(hook) = AFTER_GETPGID.take() {
 				hook();
 			}
 		}
@@ -490,6 +570,75 @@ mod platform {
 				);
 			}
 		}
+
+		/// `group_id` calls `getpgid` by numeric pid, which another process can
+		/// take once this one is reaped. A process that no longer holds its pin
+		/// after `getpgid` therefore gives `None`. Reaping the process right
+		/// after `getpgid` stands in for pid reuse, which a test cannot force.
+		#[test]
+		fn group_id_is_none_when_the_process_is_reaped_after_getpgid() {
+			// 0 keeps `pidfd_open` working: `getpgid` takes a numeric pid too.
+			for errno in [libc::ENOSYS, 0] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep")
+					.arg("30")
+					.spawn()
+					.expect("spawn sleep");
+				let Some(pinned) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+					let _ = child.kill();
+					let _ = child.wait();
+					panic!("errno {errno}: a running process is pinned");
+				};
+				AFTER_GETPGID.set(Some(Box::new(move || {
+					let _ = child.kill();
+					let _ = child.wait();
+				})));
+				let pgid = pinned.group_id();
+				let unhooked = AFTER_GETPGID.take();
+				let probed = unhooked.is_none();
+				if let Some(reap) = unhooked {
+					reap();
+				}
+				assert!(probed, "errno {errno}: group_id reached getpgid");
+				assert_eq!(pgid, None, "errno {errno}: reaped process gives no group id");
+			}
+		}
+
+		/// `pidfd_send_signal(fd, 0)` returns `EPERM` when the target still
+		/// exists (running or zombie) but the caller lacks permission to signal
+		/// it, and `ESRCH` only once the task is reaped. `holds_identity` (and
+		/// so `group_id` and `holds_group`) must treat `EPERM` as still holding
+		/// and `ESRCH` as gone.
+		#[test]
+		fn pidfd_probe_eperm_still_holds_identity_and_group() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).unwrap();
+			let pinned = Process::from_pid(child_pid).expect("pin running sleep");
+			// SAFETY: plain syscall without pointer arguments.
+			let expected_pgid = unsafe { libc::getpgid(child_pid) };
+			assert!(expected_pgid > 0, "sleep has a process group");
+
+			let (group_on_eperm, holds_on_eperm) = {
+				let _eperm = fail_pidfd_probes(libc::EPERM);
+				(pinned.group_id(), pinned.holds_group(expected_pgid))
+			};
+			let (group_on_esrch, holds_on_esrch) = {
+				let _esrch = fail_pidfd_probes(libc::ESRCH);
+				(pinned.group_id(), pinned.holds_group(expected_pgid))
+			};
+
+			let _ = child.kill();
+			let _ = child.wait();
+
+			assert!(pinned.pidfd.is_some(), "test requires a working pidfd");
+			assert_eq!(group_on_eperm, Some(expected_pgid), "EPERM from pidfd probe keeps group id");
+			assert!(holds_on_eperm, "EPERM from pidfd probe holds the group");
+			assert_eq!(group_on_esrch, None, "ESRCH from pidfd probe drops group id");
+			assert!(!holds_on_esrch, "ESRCH from pidfd probe drops the group");
+		}
 	}
 }
 
@@ -587,6 +736,21 @@ mod platform {
 		pub fn group_id(&self) -> Option<i32> {
 			let info = self.live_bsdinfo()?;
 			i32::try_from(info.pbi_pgid).ok().filter(|pgid| *pgid > 0)
+		}
+
+		/// Whether this pinned process still holds process group `pgid` in the
+		/// kernel, running or as an unreaped zombie. While an unreaped zombie
+		/// stays in `pgid`, XNU keeps the group alive and cannot recycle its id.
+		pub fn holds_group(&self, pgid: i32) -> bool {
+			if pgid <= 0 {
+				return false;
+			}
+			let Some(info) = sys::bsdinfo_including_zombies(self.pid) else {
+				return false;
+			};
+			info.pbi_start_tvsec == self.start_tvsec
+				&& info.pbi_start_tvusec == self.start_tvusec
+				&& i32::try_from(info.pbi_pgid).ok() == Some(pgid)
 		}
 
 		/// Walk the descendant tree in post-order (leaves first), de-duplicating
@@ -1009,6 +1173,18 @@ impl Process {
 		self.inner.group_id()
 	}
 
+	/// Whether this pinned process still holds `pgid` in the kernel, running
+	/// or as an unreaped zombie.
+	#[cfg(not(target_os = "windows"))]
+	fn holds_group(&self, pgid: i32) -> bool {
+		self.inner.holds_group(pgid)
+	}
+
+	#[cfg(target_os = "windows")]
+	const fn holds_group(&self, _pgid: i32) -> bool {
+		false
+	}
+
 	/// Direct children of this process as stable process references.
 	pub fn children(&self) -> Vec<Self> {
 		self
@@ -1152,11 +1328,12 @@ impl Process {
 			let mut seen: HashSet<i32> = descendants.iter().map(Self::pid).collect();
 			descendants.extend(capture_group_members(pgid, self.pid(), &protected, &mut seen));
 			// The group is signalled by its id, which another group can take once
-			// this one is empty: only while `self` is still in it after the scan.
-			// Each member was pinned, then seen in `pgid`, so a root that exited
-			// or left the group during the scan drops only the signal by id; the
-			// members still get their own signals and are waited for.
-			if self.group_id() != Some(pgid) {
+			// this one is empty: only while `self` still holds it (running or as
+			// an unreaped zombie) after the scan. Each member was pinned, then
+			// seen in `pgid`, so a root reaped or moved out of the group during
+			// the scan drops only the signal by id; the members still get their
+			// own signals and are waited for.
+			if !self.holds_group(pgid) {
 				process_group = None;
 			}
 		}
@@ -1190,17 +1367,27 @@ impl Process {
 
 		// Hard wave. A group id is a pid number, which a new group can take once
 		// the last member of this one is reaped: signal the group only while the
-		// root or a pinned member captured before TERM is still in it. Keep the
-		// captured identities: a descendant in its own session that ignored
-		// SIGTERM is outside the group and, once the root exits, no longer under
-		// it, and a reparented member of the initial group is never under the
-		// root. Add anything spawned or re-parented to the root since.
+		// root or a pinned member captured before TERM still holds it (running
+		// or as an unreaped zombie). Pin any newcomer in that still-live group
+		// before KILL so the final wait waits for it too. Keep the captured
+		// identities: a descendant in its own session that ignored SIGTERM is
+		// outside the group and, once the root exits, no longer under it, and a
+		// reparented member of the initial group is never under the root. Add
+		// anything spawned or re-parented to the root since.
 		if let Some(pgid) = process_group
 			&& std::iter::once(self)
 				.chain(&descendants)
-				.any(|member| member.group_id() == Some(pgid))
+				.any(|member| member.holds_group(pgid))
 		{
-			let _ = kill_process_group(pgid, KILL_SIGNAL);
+			let mut seen: HashSet<i32> = descendants.iter().map(Self::pid).collect();
+			let newcomers = capture_group_members(pgid, self.pid(), &protected, &mut seen);
+			if std::iter::once(self)
+				.chain(&descendants)
+				.any(|member| member.holds_group(pgid))
+			{
+				let _ = kill_process_group(pgid, KILL_SIGNAL);
+			}
+			descendants.extend(newcomers);
 		}
 		for fresh in self.signalable_descendants(&protected) {
 			let known = descendants
@@ -1924,12 +2111,13 @@ mod tests {
 	/// A process group id is a pid number, which a new group can take once
 	/// the last member of the group is reaped. So the hard wave of
 	/// `terminate_tree` signals the root's group only while the root or a
-	/// pinned member captured before TERM is still in it. Here the root exits
-	/// on TERM, and its one descendant ignores TERM in a session of its own.
-	/// `stranger` joins `root_pid`'s group only during the grace wait, after
-	/// the initial group members were captured and the root exited, modeling an
-	/// unrelated group taking the id over. The descendant gets the KILL, the
-	/// newcomer does not.
+	/// pinned member captured before TERM still holds it (running or as an
+	/// unreaped zombie). Here the root exits on TERM, its one descendant
+	/// ignores TERM in a session of its own, `stranger` joins `root_pid`'s
+	/// group during the grace wait, and `root` is reaped before the hard wave
+	/// — leaving no pinned process holding `root_pid`, which is what a reused
+	/// group id looks like to the code. The descendant dies; `stranger` does
+	/// not.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn the_hard_wave_signals_the_group_only_while_a_pinned_process_is_in_it() {
@@ -1985,10 +2173,10 @@ mod tests {
 					while pinned.status() == ProcessStatus::Running && Instant::now() < exit_deadline {
 						tokio::time::sleep(Duration::from_millis(10)).await;
 					}
-					// `root` exited on TERM (still unreaped, so Linux allows joining
-					// `root_pid`'s pgid). Joining now models a newcomer reusing the
-					// group id after every pinned member of the original group
-					// exited.
+					// `root` exited on TERM; join `root_pid`'s pgid while Linux
+					// still allows it, then reap `root` before the grace wait ends
+					// so no pinned process (living or zombie) holds `root_pid` at
+					// the hard wave.
 					let mut stranger = Command::new("sh")
 						.args(["-c", "trap '' TERM; echo; exec sleep 30"])
 						.process_group(root_pid)
@@ -1999,6 +2187,7 @@ mod tests {
 					BufReader::new(stranger.stdout.take().unwrap())
 						.read_line(&mut ready)
 						.unwrap();
+					let _ = root.wait();
 					let before_done = !term_done.load(Ordering::Acquire);
 					(stranger, before_done)
 				}
@@ -2009,11 +2198,98 @@ mod tests {
 			let _ = stranger.kill();
 			let _ = stranger.wait();
 			let _ = detached.signal(KILL_SIGNAL);
-			let _ = root.wait();
-			assert!(spawned_before_done, "errno {errno}: newcomer joined during the grace wait");
+			assert!(spawned_before_done, "errno {errno}: root reaped during the grace wait");
 			assert!(exited, "errno {errno}: the tree exited");
 			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
 			assert!(stranger_runs, "errno {errno}: the group's KILL spared the stranger");
+		}
+	}
+
+	/// While the root has exited on TERM but stays unreaped (a zombie), Linux
+	/// keeps its original process group alive, so a process joining `root_pid`
+	/// during the grace wait is an original group member, not a recycled group.
+	/// The hard wave must still kill the group and wait for that member so
+	/// `terminate_tree` does not resolve `true` while it runs.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_hard_wave_kills_a_group_newcomer_while_an_unreaped_root_holds_the_group() {
+		use std::{
+			io::{BufRead as _, BufReader},
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+			sync::atomic::{AtomicBool, Ordering},
+			time::Instant,
+		};
+
+		// 0 keeps `pidfd_open` working: a pidfd reads a zombie as exited too.
+		for errno in [libc::ENOSYS, 0] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			let mut root = Command::new("sh")
+				.args(["-c", "trap '' TERM; setsid sleep 30 & trap - TERM; echo $!; wait"])
+				.process_group(0)
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("spawn sh");
+			let mut line = String::new();
+			BufReader::new(root.stdout.take().unwrap())
+				.read_line(&mut line)
+				.unwrap();
+			let detached_pid: i32 = line.trim().parse().unwrap();
+			let root_pid = i32::try_from(root.id()).unwrap();
+			let deadline = Instant::now() + Duration::from_secs(5);
+			// SAFETY: plain syscall without pointer arguments.
+			while unsafe { libc::getpgid(detached_pid) } == root_pid && Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			let pinned = Process::from_pid(root_pid).expect("pin root");
+			let detached = Process::from_pid(detached_pid).expect("pin detached");
+			let term_done = AtomicBool::new(false);
+			let (term_res, (mut newcomer, newcomer_pinned, joined_before_done)) = tokio::join!(
+				async {
+					let res = pinned
+						.terminate_tree(true, 600, 5_000, CancelToken::default())
+						.await;
+					term_done.store(true, Ordering::Release);
+					res
+				},
+				async {
+					let exit_deadline = Instant::now() + Duration::from_secs(2);
+					while pinned.status() == ProcessStatus::Running && Instant::now() < exit_deadline {
+						tokio::time::sleep(Duration::from_millis(10)).await;
+					}
+					// `root` stays unreaped (a zombie holding `root_pid`'s group)
+					// until after `terminate_tree` finishes.
+					let mut newcomer = Command::new("sh")
+						.args(["-c", "trap '' TERM; echo; exec sleep 30"])
+						.process_group(root_pid)
+						.stdout(Stdio::piped())
+						.spawn()
+						.expect("spawn newcomer");
+					let mut ready = String::new();
+					BufReader::new(newcomer.stdout.take().unwrap())
+						.read_line(&mut ready)
+						.unwrap();
+					let newcomer_pid = i32::try_from(newcomer.id()).unwrap();
+					let newcomer_pinned = Process::from_pid(newcomer_pid).expect("pin newcomer");
+					let before_done = !term_done.load(Ordering::Acquire);
+					(newcomer, newcomer_pinned, before_done)
+				}
+			);
+			let exited = term_res.expect("terminate the tree");
+			let newcomer_status = newcomer_pinned.status();
+			let detached_status = detached.status();
+			let _ = newcomer.kill();
+			let _ = newcomer.wait();
+			let _ = detached.signal(KILL_SIGNAL);
+			let _ = root.wait();
+			assert!(joined_before_done, "errno {errno}: newcomer joined during the grace wait");
+			assert!(exited, "errno {errno}: the tree exited");
+			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
+			assert_eq!(
+				newcomer_status,
+				ProcessStatus::Exited,
+				"errno {errno}: newcomer in unreaped root's group died"
+			);
 		}
 	}
 

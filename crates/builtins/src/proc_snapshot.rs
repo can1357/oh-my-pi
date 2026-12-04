@@ -250,19 +250,29 @@ pub mod sys {
 		}
 	}
 
-	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
-	pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> bool {
+	/// Sends `signal` through `pidfd`, returning the OS error on failure.
+	pub fn pidfd_send_signal_result(pidfd: BorrowedFd<'_>, signal: i32) -> io::Result<()> {
 		// SAFETY: pidfd is open for the call. A null siginfo makes the kernel
 		// fill in what kill(2) would, and zero flags is the default behavior.
-		unsafe {
+		let rc = unsafe {
 			libc::syscall(
 				libc::SYS_pidfd_send_signal,
 				pidfd.as_raw_fd(),
 				signal,
 				std::ptr::null::<libc::siginfo_t>(),
 				0,
-			) == 0
+			)
+		};
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
 		}
+	}
+
+	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
+	pub fn pidfd_send_signal(pidfd: BorrowedFd<'_>, signal: i32) -> bool {
+		pidfd_send_signal_result(pidfd, signal).is_ok()
 	}
 
 	/// The fields of a `/proc/<pid>/stat` line from `state` (field 3) on. The
@@ -672,7 +682,10 @@ mod proc_snapshot {
 
 	#[cfg(test)]
 	mod tests {
-		use std::{os::unix::process::ExitStatusExt as _, process::Command};
+		use std::{
+			os::{fd::AsFd as _, unix::process::ExitStatusExt as _},
+			process::Command,
+		};
 
 		use super::{ProcInfo, sys};
 
@@ -702,6 +715,24 @@ mod proc_snapshot {
 				assert!(signalled, "errno {errno}: the listed process is signalled without a pidfd");
 				assert_eq!(status.signal(), Some(libc::SIGKILL), "errno {errno}: killed by the signal");
 			}
+		}
+
+		/// `pidfd_send_signal_result` succeeds for a live task and returns
+		/// `ESRCH` once it has been reaped.
+		#[test]
+		fn pidfd_send_signal_result_reports_esrch_after_reap() {
+			let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+			let Some(sys::Pidfd::Open(pidfd)) = sys::open_pidfd(child.id() as i32) else {
+				let _ = child.kill();
+				let _ = child.wait();
+				panic!("test requires a working pidfd");
+			};
+			assert!(sys::pidfd_send_signal_result(pidfd.as_fd(), 0).is_ok());
+			let _ = child.kill();
+			let _ = child.wait();
+			let err = sys::pidfd_send_signal_result(pidfd.as_fd(), 0)
+				.expect_err("reaped task returns ESRCH");
+			assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
 		}
 	}
 }
