@@ -204,6 +204,11 @@ interface PendingBatch {
 	 * repaint prepares it again, since a block that shrank or grew changes the pressure.
 	 */
 	readonly blocks: readonly (Block | undefined)[];
+	/**
+	 * For a replay, the blocks of `main` before the frontier that it writes again. A repaint of any
+	 * of them prepares it again, so a prompt mark turned off meanwhile is not written.
+	 */
+	readonly replayed?: readonly Block[];
 	/** Nodes whose own rows the batch writes (not only a separator): see {@link TermBackend.contentInHistory}. */
 	readonly content: readonly UiNode[];
 	/** A streaming node's stable head moved into history: its emitted rows after this batch. */
@@ -1171,7 +1176,10 @@ export class TermBackend {
 				offered.main !== main ||
 				offered.blocks.some(
 					(block, i) => block !== undefined && this.#paint(main[start + i]!, width).rows !== block.rows,
-				))
+				) ||
+				offered.replayed?.some((block, i) => this.#paint(main[i]!, width) !== block) ||
+				(offered.replayed !== undefined &&
+					(offered.remarked ?? false) !== (this.#options.replayHistoryMarks?.() ?? true)))
 		) {
 			this.#pending = undefined;
 		}
@@ -1180,6 +1188,7 @@ export class TermBackend {
 		let ledger: string[] | undefined;
 		let ledgerLast: UiNode | undefined;
 		const ledgerContent: UiNode[] = [];
+		const ledgerBlocks: Block[] = [];
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		let remark = false;
 		if (this.#replay && !this.#pending) {
@@ -1190,6 +1199,7 @@ export class TermBackend {
 			for (let i = 0; i < start; i++) {
 				const node = main[i]!;
 				const block = this.#paint(node, width);
+				ledgerBlocks.push(block);
 				if (block.rows.length === 0) continue;
 				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
 				const mark = block.historyMark;
@@ -1400,6 +1410,7 @@ export class TermBackend {
 				this.#pending = {
 					history,
 					...(remark ? { remarked: true } : {}),
+					...(ledger ? { replayed: ledgerBlocks } : {}),
 					nodes: retired,
 					main,
 					blocks,
