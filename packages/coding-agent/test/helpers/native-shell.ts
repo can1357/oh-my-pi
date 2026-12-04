@@ -35,13 +35,20 @@ export interface NativePage {
 /** How {@link nativeShell} sets up its Tern peer and starts the shell. */
 export interface NativeShellOptions {
 	readonly kinds?: readonly string[];
+	/** Terminal width in columns (default the peer's 80). */
+	readonly cols?: number;
 	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
 	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
 }
 
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
 export async function nativeShell(shell = new Shell(), options?: NativeShellOptions) {
-	const tern = new FakeTern({ features: ["aside", "settle"], autoAck: false, kinds: options?.kinds });
+	const tern = new FakeTern({
+		features: ["aside", "settle"],
+		autoAck: false,
+		kinds: options?.kinds,
+		cols: options?.cols,
+	});
 	const term = memoryTerminal({
 		columns: tern.columns,
 		rows: tern.rows,
