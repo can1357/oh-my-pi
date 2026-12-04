@@ -784,7 +784,7 @@ describe("lsp regressions", () => {
 					await expect(piUtils.untilAborted(AbortSignal.timeout(1_000), result)).rejects.toBeInstanceOf(
 						ToolAbortError,
 					);
-					expect(fs.existsSync(dst)).toBe(false);
+					expect(await Bun.file(dst).exists()).toBe(false);
 				} else {
 					expect(await piUtils.untilAborted(AbortSignal.timeout(6_500), result)).toMatchObject({
 						finalContent: "const value = 1;\n",

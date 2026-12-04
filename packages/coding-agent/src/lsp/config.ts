@@ -56,8 +56,8 @@ interface NestedServers {
 	providerOwned?: ReadonlySet<string>;
 	/** False when a user/provider TypeScript server pair must not be auto-pruned. */
 	skipDefaultTypescriptSelection?: boolean;
-	/** Marker directory of the provider's TypeScript server, once activated. */
-	typescriptServerRoot?: string;
+	/** Marker directory each provider TypeScript definition was activated in. */
+	typescriptServerRoots?: Map<string, string>;
 }
 
 /** The nested servers a project outside the session cwd has a root marker for, split by whether the binary resolves. */
@@ -508,11 +508,12 @@ function selectTypescriptServer(
 	if (providerLegacy && providerNative) return;
 	if (providerLegacy) {
 		const legacy = servers["typescript-language-server"];
-		// No provider server in this project scope: leave the native default.
-		if (!legacy) return;
-		// A provider wrapper that misses extensions keeps the native server for them.
-		if (serverCoversServer(legacy, native)) delete servers["typescript-native"];
-		return;
+		// No provider server in this project scope: fall back to the built-in choice below.
+		if (legacy) {
+			// A provider wrapper that misses extensions keeps the native server for them.
+			if (serverCoversServer(legacy, native)) delete servers["typescript-native"];
+			return;
+		}
 	}
 	if (providerNative) {
 		// Keep the provider-owned native server and drop only the built-in legacy wrapper.
@@ -963,46 +964,51 @@ export function getReloadNestedServers(config: LspConfig): Array<[string, Server
 /**
  * Enable the nested servers that claim `filePath`, a file inside the session cwd, and have a
  * root marker between it and the cwd, resolving their binary from that project first.
- * Returns whether the session's TypeScript server may serve this file.
+ * Returns the provider TypeScript servers whose marker scope excludes this file.
  */
-function activateNestedServers(config: LspConfig, filePath: string): boolean {
+function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet<string> {
 	const nested = config.nested;
-	if (!nested || !isInside(filePath, nested.cwd)) return true;
+	const outOfScope = new Set<string>();
+	if (!nested || !isInside(filePath, nested.cwd)) return outOfScope;
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
-	// Whichever TypeScript server the provider owns keeps its own marker scope; the
-	// other one must still serve files outside it.
-	const typescriptName = nested.providerOwned?.has("typescript-language-server")
-		? "typescript-language-server"
-		: nested.providerOwned?.has("typescript-native")
-			? "typescript-native"
-			: undefined;
-	const scopedTypescript = typescriptName ? nested.servers[typescriptName] : undefined;
-	let inTypescriptRoot = !scopedTypescript;
-	if (scopedTypescript && typescriptName && serverHandlesFile(scopedTypescript, filePath)) {
-		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, scopedTypescript.rootMarkers);
-		if (markerDir) {
-			// A provider server can resolve differently in each marked subproject.
-			if (markerDir === nested.typescriptServerRoot) {
-				inTypescriptRoot = true;
-			} else {
-				const server = resolveNestedServer(config, typescriptName, scopedTypescript, nested.cwd, markerDir);
-				if (server) {
-					activated[typescriptName] = server;
-					nested.typescriptServerRoot = markerDir;
-					inTypescriptRoot = true;
-					projectDir = markerDir;
-				}
-			}
+	// Each provider TypeScript definition keeps its own marker scope; the other one must
+	// still serve files outside it.
+	for (const name of ["typescript-language-server", "typescript-native"] as const) {
+		if (nested.providerOwned?.has(name) !== true) continue;
+		const scoped = nested.servers[name];
+		// Root markers place it in `config.servers`, or an earlier lookup activated it.
+		if (!scoped) continue;
+		if (!serverHandlesFile(scoped, filePath)) {
+			outOfScope.add(name);
+			continue;
 		}
+		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, scoped.rootMarkers);
+		if (!markerDir) {
+			outOfScope.add(name);
+			continue;
+		}
+		// A provider server can resolve differently in each marked subproject.
+		if (markerDir === nested.typescriptServerRoots?.get(name)) continue;
+		const server = resolveNestedServer(config, name, scoped, nested.cwd, markerDir);
+		if (!server) {
+			outOfScope.add(name);
+			continue;
+		}
+		activated[name] = server;
+		(nested.typescriptServerRoots ??= new Map()).set(name, markerDir);
+		projectDir = markerDir;
 	}
 
-	const activeProviderTs = inTypescriptRoot
-		? (scopedTypescript ?? preferredProviderTypescriptServer(config.servers, nested.providerOwned))
-		: undefined;
+	const activeProviderTs =
+		nested.providerOwned?.has("typescript-language-server") && !outOfScope.has("typescript-language-server")
+			? (config.servers["typescript-language-server"] ?? nested.servers["typescript-language-server"])
+			: undefined;
 
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
-		if (name === typescriptName && scopedTypescript) continue;
+		// Provider TypeScript servers joined `config.servers` above when they claim this file.
+		if (nested.providerOwned?.has(name) && (name === "typescript-language-server" || name === "typescript-native"))
+			continue;
 		// Leave the default native server pending when a provider TypeScript server handles this file.
 		if (
 			name === "typescript-native" &&
@@ -1026,7 +1032,7 @@ function activateNestedServers(config: LspConfig, filePath: string): boolean {
 		if (!nested.skipDefaultTypescriptSelection) selectTypescriptServer(activated, projectDir, nested.providerOwned);
 		Object.assign(config.servers, activated);
 	}
-	return inTypescriptRoot;
+	return outOfScope;
 }
 
 /** The servers of the project at `markerDir`, outside the session cwd, resolved from PATH on first use. */
@@ -1244,12 +1250,11 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 	const nested = config.nested;
 	const ownsLegacy = nested?.providerOwned?.has("typescript-language-server") === true;
 	const ownsNative = nested?.providerOwned?.has("typescript-native") === true;
-	const inTypescriptRoot = activateNestedServers(config, filePath);
+	const outOfScopeTs = activateNestedServers(config, filePath);
 	const matches = new Map<string, ServerConfig>();
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
 		// A provider TS server stays inside its marker scope; the other one covers the rest.
-		if (!inTypescriptRoot && name === "typescript-language-server" && ownsLegacy) continue;
-		if (!inTypescriptRoot && name === "typescript-native" && ownsNative) continue;
+		if (outOfScopeTs.has(name)) continue;
 		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
 	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
@@ -1260,7 +1265,7 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 
 	// A provider TypeScript server wins on files it claims; a partially covering one
 	// leaves the other TypeScript server available for the remaining extensions.
-	if (inTypescriptRoot && !nested?.skipDefaultTypescriptSelection && ownsLegacy !== ownsNative) {
+	if (nested && !nested.skipDefaultTypescriptSelection && ownsLegacy !== ownsNative) {
 		const providerName = ownsLegacy ? "typescript-language-server" : "typescript-native";
 		const providerTs = matches.get(providerName);
 		if (providerTs && serverHandlesFile(providerTs, filePath)) {

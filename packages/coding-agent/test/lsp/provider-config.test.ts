@@ -258,6 +258,27 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		expect(root.get("typescript-native")?.resolvedCommand).toBe(rootTsc);
 	});
 
+	test("does not retain the native default for TypeScript 6 when the provider legacy server is nested-only", async () => {
+		await localBin(cwd, ["tsc"]);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "lib", "tsserver.js"), "");
+		const app = path.join(cwd, "app");
+		const command = "omp-test-custom-ts";
+		await localBin(app, [command]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await provide({ servers: { "typescript-language-server": { command, rootMarkers: ["custom-ts.json"] } } });
+
+		const config = await loadConfigAsync(cwd);
+		const rootFile = path.join(cwd, "main.ts");
+		// `tsc` cannot serve LSP here, and the provider scoped its wrapper to `app`.
+		expect(getServersForFile(config, rootFile).map(([name]) => name)).toEqual([]);
+
+		const nested = new Map(getServersForFile(config, path.join(app, "main.ts")));
+		expect(nested.get("typescript-language-server")?.resolvedCommand).toBe(
+			path.join(app, "node_modules", ".bin", command),
+		);
+	});
+
 	test.each(["provider first", "native first", "missing provider"] as const)(
 		"routes nested TypeScript without a workspace root marker (%s)",
 		async order => {
@@ -787,6 +808,34 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 			path.join(cwd, "node_modules", ".bin", "typescript-language-server"),
 		);
 		expect(rootAgain.has("typescript-native")).toBe(false);
+	});
+
+	test("keeps a root provider-native TypeScript server when the provider legacy server is nested-only", async () => {
+		const app = path.join(cwd, "app");
+		const command = "omp-test-custom-ts";
+		await localBin(cwd, ["tsc"]);
+		await localBin(app, [command]);
+		await Bun.write(path.join(app, "custom-ts.json"), "{}");
+		await provide({
+			servers: {
+				"typescript-language-server": { command, rootMarkers: ["custom-ts.json"] },
+				"typescript-native": { fingerprint: "provider-native" },
+			},
+		});
+
+		const config = await loadConfigAsync(cwd);
+		const rootFile = path.join(cwd, "main.ts");
+		expect(getServersForFile(config, rootFile).map(([name]) => name)).toEqual(["typescript-native"]);
+
+		const nested = getServersForFile(config, path.join(app, "main.ts"));
+		expect(nested.map(([name]) => name)).toContain("typescript-language-server");
+		expect(nested.find(([name]) => name === "typescript-language-server")?.[1].resolvedCommand).toBe(
+			path.join(app, "node_modules", ".bin", command),
+		);
+
+		const rootAgain = new Map(getServersForFile(config, rootFile));
+		expect(rootAgain.get("typescript-native")?.resolvedCommand).toBe(path.join(cwd, "node_modules", ".bin", "tsc"));
+		expect(rootAgain.has("typescript-language-server")).toBe(false);
 	});
 
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {
