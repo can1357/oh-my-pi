@@ -15,7 +15,7 @@ import {
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
-import { forcedFinalYieldSessions } from "../task/forced-final-yield";
+import { isLocalAgentSession } from "../session/agent-session-handle";
 import { subprocessToolRegistry } from "../task/subprocess-tool-registry";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { ToolSession } from ".";
@@ -477,7 +477,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		const result = this.#submit(params);
 		const { status, type, complete } = result.details;
 		const owner = this.#session.getAgentSession?.();
-		if (status === "aborted" || !Array.isArray(type) || complete || (owner && forcedFinalYieldSessions.has(owner))) {
+		const forcedFinalYield = owner && isLocalAgentSession(owner) && owner.forcedFinalYield;
+		if (status === "aborted" || !Array.isArray(type) || complete || forcedFinalYield) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
 			if (earlier) {

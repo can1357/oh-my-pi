@@ -6,7 +6,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
-import { forcedFinalYieldSessions } from "../../src/task/forced-final-yield";
 import { useSessionHarness } from "../helpers/agent-session-8";
 
 function call(id: string, name: string, args: ToolCall["arguments"]): ToolCall {
@@ -85,13 +84,13 @@ describe("yield in a tool batch", () => {
 		const controller = new AbortController();
 		const args = { type: ["note"], data: "partial" };
 		try {
-			forcedFinalYieldSessions.add(session);
+			session.forcedFinalYield = true;
 			try {
 				const forced = tool.execute("forced", args, controller.signal, undefined, batch.context);
 				controller.abort(new Error("cancel forced report"));
 				await expect(forced).rejects.toThrow("cancel forced report");
 			} finally {
-				forcedFinalYieldSessions.delete(session);
+				session.forcedFinalYield = false;
 			}
 			const section = await tool.execute("section", args, undefined, undefined, batch.context);
 			expect(section.details).toMatchObject({ status: "success", type: ["note"], data: "partial" });
