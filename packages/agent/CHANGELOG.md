@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `HandoffFromContextOptions.thinkingLevel` is removed: `generateHandoffFromContext` sends the thinking settings of `streamOptions` as given, so pass the live turn's `reasoning` and `disableReasoning` there
+
 ### Fixed
 
 - A `transformContext` hook that switches the model and its thinking level together no longer sends the old model with the new thinking settings: the request keeps the settings of the model it was bound to, and the switch applies to the next request as a whole
 - A turn that takes no tool call (`toolChoice: "none"`, as the turn after a forced one and a subagent's wrap-up send it) now goes out with no `tool_choice` on an Anthropic Messages model that honours `tool_choice: none` unless the request as sent, after the payload hook, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool (a server tool or a typed client tool), in which case it keeps `tool_choice: none` (the loop passes `toolFreeTurn` and the adapter decides on the final request); so it reads the cached conversation. An endpoint that cannot honour `none` (`compat.supportsNoneToolChoice: false`, MiniMax) keeps the one request with neither tools nor `tool_choice` it got before. A hidden reminder asks for no tool call, and a tool call the reply makes anyway, or makes in the continuation after an output limit, neither runs nor opens an argument stream nor starts speculative work
+- `generateHandoffFromContext` and `generateHandoff` send no `tool_choice` to an Anthropic Messages model that honours `tool_choice: none`, as a live turn sends none, unless the request as sent, after the payload hook, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool, a server tool or a typed client tool (they pass `toolFreeTurn`); on such a model a reply that stops for a tool call is asked once more with `tool_choice: none` and the same tools, unless the endpoint refused `none` with the HTTP 400 that accepts only `auto`, where the reply of the `auto` retry is kept as before — and if the `none` retry after a tool call gets that 400, the helper returns the first reply's text. An endpoint that cannot honour `none` (`compat.supportsNoneToolChoice: false`, MiniMax) keeps the one tool-free request it got before
 
 ## [19.4.4] - 2026-12-04
 

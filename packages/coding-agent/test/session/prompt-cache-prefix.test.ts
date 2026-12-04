@@ -735,3 +735,44 @@ it("a prompt that takes no tool call opens no preview of an edit call it streams
 	});
 	expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
 }, 60_000);
+
+/** The guidelines block the extension below appends to the system prompt of each run it prepares. */
+const GUIDE = "Look a symbol up in the code graph before you read the files that may define it.";
+
+// A run whose extension appends a block to the system prompt, then a handoff (`/handoff`, or a handoff-method
+// compaction) right after it: the handoff request must send the run's system prompt (the block included), no
+// `tool_choice` and the run's thinking settings, so it reads the run's cached prompt.
+it("a handoff right after a run reads the run's cached prompt", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-handoff-");
+	const requests = mockMessagesFetch(turn =>
+		turn === 2
+			? streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: "## Goal\nGo on." }],
+					"end_turn",
+				)
+			: answer(turn),
+	);
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("task");
+			await session.compact(undefined, { mode: "handoff" });
+		},
+		{
+			settings: { "compaction.autoContinue": false, "compaction.keepRecentTokens": 1 },
+			extensions: [
+				pi => {
+					pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+				},
+			],
+		},
+	);
+
+	expect(requests).toHaveLength(2);
+	// Precondition: the run sent the extension's block.
+	expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
+	expectEachContinuesWithSettings(requests);
+}, 60_000);
