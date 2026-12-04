@@ -353,9 +353,6 @@ describe("browser targets with the relay", () => {
 				}
 			}
 			expect(methods).toEqual(["GET"]);
-			await expect(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })).rejects.toThrow(
-				/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
-			);
 			mode.mockReturnValue("nat");
 			expect(await rejectionOf(invoke(tool, { action: "targets", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(/^No omp browser relay found/),
@@ -366,7 +363,13 @@ describe("browser targets with the relay", () => {
 		}
 	});
 
-	it("says whether the relay's native host is installed when no relay is found", async () => {
+	it("rejects a configured relay URL that names no address", async () => {
+		await expect(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })).rejects.toThrow(
+			/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
+		);
+	});
+
+	it("says whether the relay's native host launcher can run when no relay is found", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-absent-"));
 		spyOn(os, "homedir").mockReturnValue(home);
 		// Mirrored WSL would look for a Windows relay instead.
@@ -375,12 +378,13 @@ describe("browser targets with the relay", () => {
 			const tool = session();
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
-					/ no native host launcher at ~.* `omp browser-relay install --no-chrome` to register the native host without touching Chrome, .* otherwise `omp browser-relay install` sets the relay up/,
+					/ no runnable native host launcher at ~.* `omp browser-relay install --no-chrome` to write it without touching Chrome, .* otherwise `omp browser-relay install` sets the relay up/,
 				),
 			});
 			const launcher = relayNativeHostLauncher();
 			await fs.mkdir(path.dirname(launcher), { recursive: true });
 			await Bun.write(launcher, "");
+			await fs.chmod(launcher, 0o700);
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
 					/ the native host launcher exists\. .* run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome/,
