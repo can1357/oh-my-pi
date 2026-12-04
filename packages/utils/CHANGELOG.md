@@ -14,6 +14,7 @@
 ### Fixed
 
 - Fixed oversized JSON reads hanging while source cancellation settles ([#21625](https://github.com/can1357/oh-my-pi/pull/21625) by [@dogac-fal](https://github.com/dogac-fal)).
+- A SQLite quarantine that cannot move a damaged store aside (Windows refusing the unlink while another process holds it) no longer leaves its full copy of the store behind ([#21611](https://github.com/can1357/oh-my-pi/pull/21611) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.2] - 2026-12-03
 
