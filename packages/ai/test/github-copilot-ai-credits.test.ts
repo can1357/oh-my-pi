@@ -4,7 +4,7 @@ import { parseCopilotUsageFrame } from "@oh-my-pi/pi-ai/providers/github-copilot
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { Context } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai/types";
 import {
 	rememberCopilotTokenBilling,
 	resetCopilotTokenBillingForTesting,
@@ -183,6 +183,52 @@ describe("Messages: copilot_usage on message_delta", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.usage.totalTokens).toBe(0);
 		expect(result.usage.aiuMissing).toBeUndefined();
+	});
+
+	it("marks a discarded post-block refusal as missing a billing frame before retrying", async () => {
+		const { fetch, requests } = captureFetch((_request, call) =>
+			call === 1
+				? sse([
+						{
+							type: "message_start",
+							message: {
+								id: "msg_refused",
+								type: "message",
+								role: "assistant",
+								content: [],
+								stop_reason: null,
+								usage: { input_tokens: 30, output_tokens: 0 },
+							},
+						},
+						{ type: "content_block_start", index: 0, content_block: { type: "future_block" } },
+						{
+							type: "error",
+							error: {
+								type: "rate_limit_error",
+								message: "Number of request tokens has exceeded your per-minute rate limit",
+							},
+						},
+					])
+				: messagesStream({ ...endTurn, copilot_usage: COPILOT_USAGE }),
+		);
+		const discarded: Array<{ reason: string; message: AssistantMessage }> = [];
+
+		const model = copilotModel({ api: "anthropic-messages", id: "claude-sonnet-5.5" });
+		const result = await streamAnthropic(model, context, {
+			apiKey: "ghu_credits_test_token",
+			fetch,
+			providerRetryWait: async () => {},
+			onDiscardedAttempt: (message, reason) => void discarded.push({ reason, message }),
+		}).result();
+
+		expect(requests).toHaveLength(2);
+		expect(result.stopReason).toBe("stop");
+		expect(result.usage.aiu?.nano).toBe(436_590_000);
+		expect(result.usage.aiuMissing).toBeUndefined();
+		expect(discarded).toHaveLength(1);
+		expect(discarded[0]?.reason).toBe("provider-error");
+		expect(discarded[0]?.message.usage.input).toBe(30);
+		expect(discarded[0]?.message.usage.aiuMissing).toBe(true);
 	});
 });
 

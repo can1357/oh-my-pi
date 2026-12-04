@@ -2759,9 +2759,11 @@ const streamAnthropicOnce = (
 						const attempt: AssistantMessage = {
 							...output,
 							content: [...output.content],
+							usage: { ...output.usage },
 							stopReason: "error",
 							errorMessage: streamFailureMessage,
 						};
+						markMissingCopilotUsageFrame(model, attempt);
 						try {
 							options?.onDiscardedAttempt?.(attempt, "provider-error");
 						} catch {}
