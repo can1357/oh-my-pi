@@ -374,6 +374,19 @@ function initializeDb(db: Database): void {
 			PRIMARY KEY (provider_id, api, endpoint, wire_model_id)
 		)
 	`);
+	db.run(`
+		CREATE TABLE IF NOT EXISTS endpoint_type_detection (
+			provider_id TEXT NOT NULL,
+			base_url TEXT NOT NULL,
+			detection TEXT NOT NULL,
+			PRIMARY KEY (provider_id, base_url)
+		)
+	`);
+	db.run(`CREATE TABLE IF NOT EXISTS local_model_discovery_probe (
+		probe_key TEXT PRIMARY KEY NOT NULL,
+		lease_id TEXT,
+		expires_at INTEGER NOT NULL
+	)`);
 	db.run(`CREATE TABLE IF NOT EXISTS composed_catalog (
 		slot INTEGER PRIMARY KEY CHECK(slot = 1), inputs TEXT NOT NULL, created_at INTEGER NOT NULL,
 		expires_at INTEGER NOT NULL, checksum TEXT NOT NULL, payload BLOB NOT NULL
@@ -686,6 +699,102 @@ export function writeCachedThinkingCapability(
 		});
 	} catch {
 		// Capability persistence is best-effort, like model-cache persistence.
+	}
+}
+
+/**
+ * Reserve an implicit local discovery probe across processes. A live lease
+ * prevents duplicate probes; a completed unreachable probe leaves only its
+ * cooldown. Leases expire even if their owner dies, and an older owner cannot
+ * finish over a newer lease. No database lock is held during the probe.
+ *
+ * The cache is best-effort: undefined means probe without a reservation.
+ */
+export function claimLocalModelDiscoveryProbe(
+	key: string,
+	force: boolean,
+	dbPath?: string,
+): "cooldown" | "running" | ((cooldownMs: number) => void) | undefined {
+	try {
+		return withModelCacheDb(dbPath, db => {
+			const now = Date.now();
+			const active = db.query<{ lease_id: string | null }, [string, number]>(
+				"SELECT lease_id FROM local_model_discovery_probe WHERE probe_key = ? AND expires_at > ?",
+			);
+			if (!force) {
+				const row = active.get(key, now);
+				if (row) return row.lease_id === null ? "cooldown" : "running";
+			}
+
+			const lease = Bun.randomUUIDv7();
+			const claimed = db
+				.query<{ lease_id: string }, [string, string, number, number, number]>(`
+					INSERT INTO local_model_discovery_probe (probe_key, lease_id, expires_at) VALUES (?, ?, ?)
+					ON CONFLICT (probe_key) DO UPDATE SET lease_id = excluded.lease_id, expires_at = excluded.expires_at
+					WHERE ? OR local_model_discovery_probe.expires_at <= ?
+					RETURNING lease_id`)
+				.get(key, lease, now + 5_000, Number(force), now);
+			if (!claimed) return active.get(key, now)?.lease_id === null ? "cooldown" : "running";
+			return (cooldownMs: number) => {
+				try {
+					withModelCacheDb(dbPath, currentDb => {
+						if (cooldownMs > 0) {
+							currentDb.run(
+								"UPDATE local_model_discovery_probe SET lease_id = NULL, expires_at = ? WHERE probe_key = ? AND lease_id = ?",
+								[Date.now() + cooldownMs, key, lease],
+							);
+						} else {
+							currentDb.run("DELETE FROM local_model_discovery_probe WHERE probe_key = ? AND lease_id = ?", [
+								key,
+								lease,
+							]);
+						}
+					});
+				} catch {
+					// The unfinished lease will expire automatically.
+				}
+			};
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+/** Secret-free identity of one probed provider endpoint. */
+export interface EndpointTypeCacheKey {
+	provider: string;
+	baseUrl: string;
+}
+
+/** Read raw endpoint-type detection JSON through the shared, corruption-recovering cache connection. */
+export function readCachedEndpointType(key: EndpointTypeCacheKey, dbPath?: string): string | undefined {
+	try {
+		return withModelCacheDb(
+			dbPath,
+			db =>
+				db
+					.query<{ detection: string }, [string, string]>(
+						"SELECT detection FROM endpoint_type_detection WHERE provider_id = ? AND base_url = ?",
+					)
+					.get(key.provider, key.baseUrl)?.detection,
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/** Persist validated endpoint-type detection JSON; storage failures never interrupt a request. */
+export function writeCachedEndpointType(key: EndpointTypeCacheKey, detection: string, dbPath?: string): void {
+	try {
+		withModelCacheDb(dbPath, db => {
+			db.run("INSERT OR REPLACE INTO endpoint_type_detection (provider_id, base_url, detection) VALUES (?, ?, ?)", [
+				key.provider,
+				key.baseUrl,
+				detection,
+			]);
+		});
+	} catch {
+		// Detection persistence is best-effort, like model-cache persistence.
 	}
 }
 

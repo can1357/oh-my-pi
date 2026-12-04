@@ -4,16 +4,21 @@
  * (`output/`) and the inline image store (`images/`).
  *
  * Every byte goes through one sink in order: the input half's mode toggles
- * and probes, frames, and raw protocol writes.
+ * and probes, frames, and raw protocol writes. On the process's own POSIX
+ * terminal that sink writes a private descriptor of it, and fds 1 and 2 go to
+ * the log while the driver runs (see `terminal-output-guard`).
  */
+import * as tty from "node:tty";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
-import { restoreTerminalStderr, suppressTerminalStderr } from "@oh-my-pi/pi-utils/stderr-guard";
+import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
+import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
+import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
 	FrameWriter,
 	type OutputSink,
@@ -32,11 +37,11 @@ const HANGUP_GRACE_MS = 1000;
 
 /** Configuration of {@link createTerminalDriver}. */
 export interface TerminalDriverOptions extends ProcessInputOptions {
-	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: `process.stdout`. */
+	/** Where bytes go (a {@link StreamSink} also reports its backlog). Default: the process's terminal (stdout). */
 	readonly sink?: OutputSink | StreamSink;
 	/** Retained history after a settled resize. Default: `PI_TUI_RESIZE_SCROLLBACK`, else `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
-	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, or Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize). */
+	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize), or a Herdr desktop (herdr-core) terminal outside multiplexers and native Windows ConPTY (see #21099: the core keeps the history, and an ED3 replay erases it). */
 	readonly inPlaceResize?: boolean;
 	/** Quiet window ending a resize burst, in ms. */
 	readonly resizeSettleMs?: number;
@@ -94,6 +99,12 @@ const STALL_POLL_MS = 250;
 /** Ghostty drops graphics commands sent right after it starts. */
 const GHOSTTY_IMAGE_DELAY_MS = 100;
 
+/**
+ * A tty stream over the terminal's private descriptor. Node's (and Bun's) `_refreshSize` re-reads the
+ * window size and emits `resize` on a change; the runtime calls it on SIGWINCH for `process.stdout` only.
+ */
+type TerminalOutput = tty.WriteStream & { _refreshSize(): void };
+
 function envFlag(value: string | undefined): boolean | undefined {
 	if (value === "1" || value === "true") return true;
 	if (value === "0" || value === "false") return false;
@@ -106,7 +117,7 @@ export function createTerminalDriver(
 	stopRenderer?: () => void,
 ): ProcessTerminalDriver {
 	const env = options.env ?? Bun.env;
-	// The process's own terminal (not an injected one): stderr is kept off its viewport while we run,
+	// The process's own terminal (not an injected one): foreign output is kept off its viewport while we run,
 	// and losing it ends the process. Without a TTY on both ends (tests, pipes) there is no terminal to
 	// lose, so a closed stdin must never take the process down.
 	const ownsProcessTerminal =
@@ -115,6 +126,12 @@ export function createTerminalDriver(
 		!options.stdout &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true;
+	// Our own descriptor of that terminal: fd 1 goes to the log while we run, so frames, geometry and
+	// resizes come from here. Without one (Windows, a descriptor that cannot be reopened) fd 1 stays ours.
+	const outputFd = ownsProcessTerminal ? terminalOutputFd() : null;
+	const terminalOutput = outputFd === null ? undefined : (new tty.WriteStream(outputFd) as TerminalOutput);
+	const output = terminalOutput ?? process.stdout;
+	const refreshSize = (): void => terminalOutput?._refreshSize();
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
 	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
@@ -122,7 +139,7 @@ export function createTerminalDriver(
 		? "pending" in options.sink
 			? (options.sink as StreamSink)
 			: undefined
-		: streamSink(process.stdout, {
+		: streamSink(output, {
 				conpty: () => half.input?.identity.conpty ?? false,
 				logPath: env.PI_TUI_WRITE_LOG || undefined,
 				onError: error => {
@@ -136,7 +153,9 @@ export function createTerminalDriver(
 		flush: () => base.flush(),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
-	const terminal = options.input?.(port) ?? createProcessInput(port, options);
+	const terminal =
+		options.input?.(port) ??
+		createProcessInput(port, terminalOutput ? { ...options, stdout: terminalOutput } : options);
 	half.input = terminal;
 	const capabilities: Signal<TerminalCapabilities> = signal(terminal.capabilities);
 	const replayListeners = new Set<ReplayListener>();
@@ -251,9 +270,18 @@ export function createTerminalDriver(
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
+		// Herdr desktop (herdr-core) keeps each terminal's history server-side; ED3 plus a replay
+		// would erase it, leaving only the screen (#21099). Excluded: a grid-owning mux inside it
+		// (Orca, an outer app, is none, as in TerminalInput's pty-size check) and native Windows
+		// ConPTY, whose conhost re-emits the viewport as for Warp. In WSL the core's own Linux pty,
+		// not conhost, sits in between.
 		inPlaceResize: () =>
 			forcedInPlace ??
-			((warp() && !multiplexed() && !terminal.identity.conpty) || terminal.identity.multiplexer === "herdr"),
+			((warp() && !multiplexed() && !terminal.identity.conpty) ||
+				terminal.identity.multiplexer === "herdr" ||
+				(isHerdrDesktopTerminal(env) &&
+					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
+					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
@@ -302,8 +330,9 @@ export function createTerminalDriver(
 		} finally {
 			releaseTerminal(driver);
 			if (ownsProcessTerminal) {
-				process.stdout.off("error", onStdoutError);
-				restoreTerminalStderr();
+				output.off("error", onStdoutError);
+				process.off("SIGWINCH", refreshSize);
+				releaseTerminalOutput();
 			}
 		}
 	};
@@ -369,10 +398,16 @@ export function createTerminalDriver(
 			dead = false;
 			sessionEpoch++;
 			stream?.asyncWrites?.();
-			// Keep native fd-2 writes off the viewport while we own the terminal; a failing stdout means it is gone.
+			// Keep foreign fd-1/fd-2 writes off the viewport while we own the terminal; a failing output means
+			// it is gone. The private stream re-reads its size before the input half (whose SIGWINCH listener
+			// registers in `terminal.start()`) reads it, and catches up on a resize made while stopped.
 			if (ownsProcessTerminal) {
-				suppressTerminalStderr();
-				process.stdout.on("error", onStdoutError);
+				guardTerminalOutput({ stdout: terminalOutput !== undefined });
+				output.on("error", onStdoutError);
+				if (terminalOutput) {
+					refreshSize();
+					process.on("SIGWINCH", refreshSize);
+				}
 			}
 			await terminal.start();
 			if (!running) return;
