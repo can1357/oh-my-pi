@@ -35,6 +35,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-discovery";
 import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { MODEL_ROLES } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -2369,6 +2370,74 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("opper", "opper-full-a")?.baseUrl).toBe("https://api.opper.ai/v3/compat");
+	});
+
+	test.each(["gemini-3.7-flash", "gemini-3.8-flash"])(
+		"native Gemini discovery keeps %s on supported thinking levels for a custom gateway",
+		async id => {
+			const config: DiscoveryProviderConfig = {
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			};
+			const [model] = await discoverOpenAIModelsList(
+				config,
+				noKeyCtx(
+					routes({
+						[`${CUSTOM}/models`]: {
+							models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+						},
+					}),
+				),
+			);
+			if (!model) throw new Error("Missing discovered Gemini model");
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+			let payload: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } } | undefined;
+			const fetch: FetchImpl = async (_url, init) => {
+				payload = JSON.parse(String(init?.body));
+				const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+				return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			};
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			expect(() => streamSimple(model, context, { apiKey: "test", fetch, reasoning: Effort.Minimal })).toThrow(
+				/Thinking effort minimal is not supported/,
+			);
+			expect(payload).toBeUndefined();
+			await streamSimple(model, context, { apiKey: "test", fetch, disableReasoning: true }).result();
+			expect(payload?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("LOW");
+		},
+	);
+
+	test("native Gemini discovery preserves the image model role for bundled image models", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [flashImage, proImage, chat] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: ["gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-2.5-flash"].map(name => ({
+							name: `models/${name}`,
+							supportedGenerationMethods: ["generateContent"],
+						})),
+					},
+				}),
+			),
+		);
+		for (const model of [flashImage, proImage]) {
+			if (!model) throw new Error("Missing discovered Gemini image model");
+			expect(MODEL_ROLES.image.accepts(model)).toBe(true);
+			expect(MODEL_ROLES.default.accepts(model)).toBe(false);
+		}
+		if (!chat) throw new Error("Missing discovered Gemini chat model");
+		expect(MODEL_ROLES.default.accepts(chat)).toBe(true);
 	});
 
 	test("native Gemini discovery keeps unadvertised thinking unknown but respects explicit false", async () => {

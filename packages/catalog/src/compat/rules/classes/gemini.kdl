@@ -74,12 +74,14 @@ class "gemini" {
 	// never send the rejected value and keep the four-tier ladder.
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
 	// https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "flash" {
 			revision ">=3.7" {
 				thinking-efforts "low" "medium" "high"
 			}
 		}
+	}
+	on "google" "google-vertex" "opencode-zen" {
 		// Exact ids: a revision-wide rule would tie with the Pro low/high ladder.
 		// Gemini API discovery infers `reasoning: false` for a Gemini 4 id with no
 		// bundled reference; repair it so the ladder is selectable.

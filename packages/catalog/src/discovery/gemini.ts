@@ -59,7 +59,7 @@ const geminiModelListResponseSchema = type({
 
 type GeminiModelMetadata = Pick<
 	ModelSpec<"google-generative-ai">,
-	"id" | "name" | "contextWindow" | "maxTokens" | "reasoning" | "input" | "supportsTools"
+	"id" | "name" | "contextWindow" | "maxTokens" | "reasoning" | "input" | "supportsTools" | "kind"
 > & { advertisedThinking?: boolean; topK?: number };
 
 /** Gemini ListModels omits the top-k default when overrides are unsupported. */
@@ -210,6 +210,7 @@ function normalizeModel(item: GeminiModelListItem): GeminiModelMetadata | null {
 	return {
 		id,
 		name: normalizeModelName(item.displayName, reference?.name ?? id),
+		...(reference?.kind !== undefined ? { kind: reference.kind } : {}),
 		// Native gateway aliases without a trusted reference need capability probing.
 		reasoning: reference?.thinking?.unverified ? undefined : reference?.reasoning,
 		input: reference?.input ?? inferInputFromIdentity(id),
