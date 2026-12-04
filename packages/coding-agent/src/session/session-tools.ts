@@ -99,6 +99,7 @@ import {
 } from "./settings";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
+	cfgSecurityEnabled,
 	cfgToolInterceptorEnabled,
 	cfgToolInterceptorRules,
 	cfgToolsApproval,
@@ -191,8 +192,6 @@ export interface SettingsGatedToolDelta {
 	readonly removed: readonly string[];
 	/** Tool command state after following `tools.commands`; undefined while mounting is off. */
 	readonly toolCommands: ToolCommandState | undefined;
-	/** Reconcile-owned system-prompt inputs (e.g. `security.enabled`) whose live value changed since the last build. */
-	readonly changedPromptInputs?: readonly string[];
 }
 
 /**
@@ -437,6 +436,8 @@ interface PromptSurface {
 	mcpInstructions: ReadonlyMap<string, string>;
 	/** Signature of the mounted MCP route guidance the system prompt renders. */
 	mcpRoutes: string;
+	/** Whether `security://` prompt guidance is enabled (reconciled via `cfgSessionToolGates`). */
+	securityEnabled: boolean;
 }
 
 /**
@@ -985,6 +986,7 @@ export class SessionTools {
 			// A copy: the committed snapshot must not follow a source that mutates its map.
 			mcpInstructions: new Map(this.#getMcpServerInstructions?.()),
 			mcpRoutes: this.#mountedMCPRouteSignature(),
+			securityEnabled: cfgSecurityEnabled.get(this.#host.settings) === true,
 		};
 	}
 
@@ -2943,14 +2945,14 @@ export class SessionTools {
 	 * Re-resolves settings-gated tools (built-in factories, image/speech generation,
 	 * tool command mounting) against live settings: registers newly allowed tools,
 	 * unregisters disallowed ones, and reapplies the enabled set. By default, any
-	 * registry, tool-command, or reconcile-owned prompt-input delta forces a single
-	 * prompt rebuild (keeping mounted command catalogs, inactive built-in provenance,
-	 * and prompt flags in sync), while empty-delta reconciles use `"on-change"` so
-	 * live tool metadata edits still rebuild without rebuilding on true no-ops. With
-	 * `refreshPrompt: false` (judge rejections, role edits) the change is applied
-	 * as an implicit one: a no-op delta returns early, and a prefix-bound
-	 * transcript keeps its prompt while the roster change rides its notices.
-	 * Unrelated selections and MCP/extension tools are preserved.
+	 * registry or tool-command delta forces a single prompt rebuild (keeping mounted
+	 * command catalogs, inactive built-in provenance, and inline hints in sync),
+	 * while empty-delta reconciles use `"on-change"` so live tool metadata and
+	 * reconcile-owned prompt flags (`security.enabled`) still rebuild without
+	 * rebuilding on true no-ops. With `refreshPrompt: false` (judge rejections,
+	 * role edits) the change is applied as an implicit one: a no-op delta returns
+	 * early, and a prefix-bound transcript keeps its prompt while the roster change
+	 * rides its notices. Unrelated selections and MCP/extension tools are preserved.
 	 */
 	reconcileBuiltinTools({ refreshPrompt = true }: { refreshPrompt?: boolean } = {}): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -2973,11 +2975,7 @@ export class SessionTools {
 				this.#toolCommands = delta.toolCommands;
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
-			const hasDelta =
-				toolCommandChanged ||
-				delta.added.length > 0 ||
-				delta.removed.length > 0 ||
-				(delta.changedPromptInputs?.length ?? 0) > 0;
+			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
 			if (!refreshPrompt && !hasDelta) return;
 			const refreshMode: PromptRefreshMode = !refreshPrompt ? "implicit" : hasDelta ? "force" : "on-change";
 			await this.#applyActiveToolsByName([...enabled], refreshMode);
@@ -3246,7 +3244,8 @@ export class SessionTools {
 			.map(tool => tool.name)
 			.sort()
 			.join("\u0002");
-		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}`;
+		const securitySegment = surface.securityEnabled ? "1" : "0";
+		return `${nameSegment}\u0003${descriptionSegment}\u0007${instructionsSegment}\u0008${mountedMCPRouteSegment}\u0009${mountedReaderSegment}\u000a${securitySegment}`;
 	}
 
 	/**
