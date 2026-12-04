@@ -23,7 +23,6 @@ import {
 	ESCAPE_STOPPED_MESSAGE,
 	screenLockedCaptureNotice,
 	screenStateNotice,
-	secureInputReminder,
 } from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
 import {
 	beginComputerTurnForOwner,
@@ -1543,8 +1542,11 @@ describe("computer worker round trips", () => {
 		const held = await run();
 		expect(held).toContain("secure input");
 		expect(held).toContain("held by `SecurityAgent`");
-		// The same holder again: one line instead of the full note.
-		expect(await run()).toBe(secureInputReminder(native.capabilities));
+		// The same holder again: one line instead of the full note, still naming the holder and what it stops.
+		const reminder = await run();
+		expect(reminder).toStartWith("Note: macOS secure input still on (held by `SecurityAgent`)");
+		expect(reminder).toContain("Escape does not stop takeover input");
+		expect(reminder).not.toContain("\n");
 		native.secureInputApp = "Terminal";
 		expect(await run()).toContain("held by `Terminal`: a password field");
 
