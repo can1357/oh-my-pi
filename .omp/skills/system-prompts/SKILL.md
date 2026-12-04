@@ -25,7 +25,7 @@ Tags: authoritative, literal structural markers; meaning exactly matches name. N
 
 ## Normative Language
 
-Requirement words: full caps, no bold; all-caps form is the marker. NEVER cite the IETF keyword RFC by number in a prompt or list the six standard requirement words after it: Google Antigravity rejects that sequence with a bare 429.
+Requirement words: full caps, no bold; all-caps form is the marker. NEVER write the RFC number, a colon, then the six standard requirement words as a comma list: Google Antigravity answered that exact sequence with a bare 429 ([#13379](https://github.com/can1357/oh-my-pi/pull/13379)); a word such as `keywords` between the citation and the list cleared it.
 
 |Keyword|Meaning|Replaces|
 |---|---|---|
@@ -39,7 +39,7 @@ Aliases: prefer `NEVER` to `MUST NOT`; `AVOID` to `SHOULD NOT`. Both: single-tok
 
 Near top, inside `<system-conventions>`, state once:
 
-> Requirement words: MUST/REQUIRED = mandatory; SHOULD/RECOMMENDED = default unless there is a reason; MAY/OPTIONAL = allowed. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
+> Requirement words: MUST/REQUIRED = mandatory; SHOULD/RECOMMENDED = default, deviate only for a known and weighed tradeoff; MAY/OPTIONAL = allowed. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
 
 NEVER convert factual descriptions (tool returns, parameter behavior), code blocks, examples, schema, or Handlebars template syntax.
 

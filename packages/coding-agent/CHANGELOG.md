@@ -9,6 +9,7 @@
 ### Changed
 
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+- Reworded the requirement-word conventions in the bundled compression prompt and the prompt-authoring skills to describe uppercase requirement words without citing RFC 2119 ([#21763](https://github.com/can1357/oh-my-pi/pull/21763) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
