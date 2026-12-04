@@ -2149,7 +2149,7 @@ async function prepareProviderCall(
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
-		pruneDescriptions: !!config.pruneToolDescriptions && !ownedDialect,
+		pruneDescriptions: (config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions) && !ownedDialect,
 		inheritedDescriptions: config.inheritedToolDescriptions,
 	};
 	let llmContext: Context;
