@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Resuming a session after a reply that stopped at its output limit and was retried no longer makes the provider write the cached conversation again: the retry's hidden reminder is now saved with the session
 
 ## [19.4.5] - 2026-12-05
 
