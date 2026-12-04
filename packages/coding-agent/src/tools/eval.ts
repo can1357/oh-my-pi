@@ -725,23 +725,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
 			const aborted = failed && (result.cancelled || exitCode === undefined);
-			// The text the result opens with: a cancelled cell falls back to the raw output, then to "[aborted]".
+			// The text around the log block: a cancelled cell opens with the raw output, then "[aborted]"; a nonzero exit
+			// closes with its notice.
 			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
-			// The log block shares that text's inline budget, so the composed result stays within one.
+			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			// The log block gets what that text leaves of the inline budget, separators included.
 			const logText =
 				loggedLines > 0
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES - Buffer.byteLength(leading, "utf-8"),
+							DEFAULT_MAX_BYTES - Buffer.byteLength(leading, "utf-8") - Buffer.byteLength(trailing, "utf-8") - 4,
 						)
 					: "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
-				outputText = [leading, logText, aborted || exitCode === undefined ? "" : formatExitCodeNotice(exitCode)]
-					.filter(Boolean)
-					.join("\n\n");
+				outputText = [leading, logText, trailing].filter(Boolean).join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
@@ -837,12 +837,14 @@ const LOG_BLOCK_OVERHEAD_BYTES = 96;
 
 /**
  * The newest of the cell's `log()` lines that fit `budgetBytes`, so the model reads what the user's status display
- * shows without the result outgrowing the inline output budget the printed text already used. Lines the bounded
- * status log ({@link recordStatusEvent}) or the budget left out are counted, with `print()` as the way to read them.
+ * shows without the result outgrowing the inline output budget. Lines the bounded status log
+ * ({@link recordStatusEvent}) or the budget left out are counted, with `print()` as the way to read them. Printed
+ * text that leaves no room for that count leaves the lines on the user's display only, as for any cell on `main`.
  */
 function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
-	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
 	let room = budgetBytes - LOG_BLOCK_OVERHEAD_BYTES;
+	if (room < 0) return "";
+	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
 	let first = lines.length;
 	while (first > 0) {
 		const bytes = Buffer.byteLength(lines[first - 1]!, "utf-8") + 1;
