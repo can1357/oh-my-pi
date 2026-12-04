@@ -36,12 +36,15 @@ function maintain(session: AgentSession, resume = true): Promise<void> {
 
 const harness = useSnapcompactSessions();
 
-/** An archive of 40 turns carrying assistant reasoning, or of `text`, on `frame` (a tiny PNG by default). */
-function archiveData(frameCount = SEEDED, text = defaultArchiveText(), frame?: snapcompact.Frame) {
+/**
+ * An archive of 40 turns carrying assistant reasoning, or of `text`, on `frame` (a tiny PNG by default); `textless`
+ * keeps only its text edges, as one written before `Archive.text` does.
+ */
+function archiveData(frameCount = SEEDED, text = defaultArchiveText(), frame?: snapcompact.Frame, textless = false) {
 	return {
 		snapcompact: {
 			frames: frame ? Array.from({ length: frameCount }, () => frame) : frames(frameCount),
-			text,
+			...(textless ? { textHead: text.slice(0, 200), textTail: text.slice(-200) } : { text }),
 			totalChars: text.length,
 			truncatedChars: 0,
 		},
@@ -61,6 +64,8 @@ interface Setup {
 	text?: string;
 	/** The archive's frame, repeated `frameCount` times. */
 	frame?: snapcompact.Frame;
+	/** The stale archive keeps text edges but no source text (written before `Archive.text`). */
+	textless?: boolean;
 	model?: Model;
 	/** Seed no archive; a `session_before_compact` hook writes one (post-pass dead-end). */
 	hookArchive?: boolean;
@@ -85,7 +90,7 @@ async function setup(options: Setup = {}) {
 						summary: "compacted",
 						firstKeptEntryId: preparation.firstKeptEntryId,
 						tokensBefore: preparation.tokensBefore,
-						preserveData: archiveData(options.frameCount, options.text, options.frame),
+						preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
 					},
 				}));
 			},
@@ -111,7 +116,7 @@ async function setup(options: Setup = {}) {
 	if (!options.hookArchive) {
 		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
 		sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
-			preserveData: archiveData(options.frameCount, options.text, options.frame),
+			preserveData: archiveData(options.frameCount, options.text, options.frame, options.textless),
 		});
 	}
 	if (!kept?.beforeArchive) appendKept();
@@ -472,6 +477,13 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		["the active model is not vision-capable", { model: { ...SONNET, input: ["text"] } }],
 		// Declares image input, so only the wire predicate tells it apart from a vision model.
 		["the active model's wire strips image input", { model: pinnedModel("fireworks", "deepseek-v4-flash") }],
+		// DeepSeek V4.1 Flash is sent this archive's frames (it keeps no source text to read), so it is priced as a
+		// reader of frames: the band holds all 16 (the host's cap of 26 at 994 tokens each, where the 4,001 tokens a
+		// frame's text costs would allow 9), and a rebuild from the text edges alone would drop the imaged middle.
+		[
+			"DeepSeek V4.1 Flash keeps the frames of an archive without source text, and they fit",
+			{ model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"), textless: true },
+		],
 	])("skips the frame rescue and warns once when %s", async (_label, options) => {
 		// The oversized turn leaves nothing summarizable (as in the #4786 guard tests).
 		if (options.kept) vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
