@@ -415,9 +415,9 @@ function acceptedLadder(
  * Purely overlay learned controls on a model whose thinking ladder or host dialect is
  * unverified, preserving authored/advertised capability. An unverified ladder takes the
  * learned one; a known ladder keeps its tiers and wire values and only narrows to accepted
- * tiers. A learned chat-completions off switch becomes `reasoningDisableMode`; `"none"`
- * keeps the resolved one. The result keeps `dialectUnverified` so a direction not yet
- * learned can still be probed.
+ * tiers. A learned chat-completions off switch becomes `reasoningDisableMode`; an independent
+ * on probe selects the enabled request format. The result keeps `dialectUnverified` so a
+ * direction not yet learned can still be probed.
  */
 export function applyThinkingCapability<TApi extends Api>(
 	model: Model<TApi>,
@@ -435,6 +435,15 @@ export function applyThinkingCapability<TApi extends Api>(
 	const spec = toModelSpec(model);
 	const overrides = enable === undefined ? undefined : enableOverrides(model, enable, ladderKnown);
 	const compat = overrides || off ? Object.assign({}, spec.compat, overrides, off) : spec.compat;
+	const enabledFormat = overrides && "thinkingFormat" in overrides ? overrides.thinkingFormat : undefined;
+	if (model.api === "openai-completions" && enabledFormat && compat && "reasoningDisableMode" in compat) {
+		const enabledMode = resolveReasoningDisableMode(enabledFormat);
+		const whenThinking = "whenThinking" in compat ? compat.whenThinking : undefined;
+		// Probe and dispatch the same on encoding, even when a cached off switch uses another dialect.
+		if (enabledMode !== (whenThinking?.reasoningDisableMode ?? compat.reasoningDisableMode)) {
+			Object.assign(compat, { whenThinking: { ...whenThinking, reasoningDisableMode: enabledMode } });
+		}
+	}
 	let thinking: ThinkingConfig | undefined;
 	let built: Model<TApi>;
 	if (enable !== undefined && (!ladderKnown || enable.format === "none")) {

@@ -5,7 +5,7 @@ import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/t
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { sseResponse } from "./helpers/tai8";
 import { mockFetch } from "./helpers/fetch-mock";
-import { readThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
+import { readThinkingCapability, withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 
@@ -257,18 +257,35 @@ describe("unknown-dialect thinking off switch", () => {
 		},
 	);
 
-	it("keeps a learned off switch when a later effort request learns the on controls within the known ladder", async () => {
+	it.each([false, true])("uses a separate on encoding after learning an off switch (reload: %s)", async reload => {
 		await using temp = await TempDir.create("@thinking-probe-");
-		const test = harness(temp, honoring("chat-template-thinking-false"), deepseekModel());
-		await test.off();
+		const model = deepseekModel();
+		const respond = (body: Record<string, unknown>) => {
+			if (nested(body, "chat_template_kwargs").reasoning_effort !== undefined) {
+				return Response.json(
+					{
+						error: {
+							message: "apply_chat_template() got multiple values for keyword argument 'reasoning_effort'",
+						},
+					},
+					{ status: 500, headers: { "retry-after": "0" } },
+				);
+			}
+			return honoring("chat-template-thinking-false")(body);
+		};
+		const first = harness(temp, respond, model);
+		expect((await first.off()).stopReason).toBe("stop");
+		const test = reload ? harness(temp, respond, withThinkingCapability(model, temp.join("models.db"))) : first;
 		const offProbes = test.probes().length;
-		await test.run(Effort.High);
+
+		expect((await test.run(Effort.High, { maxHttpAttempts: 1 })).stopReason).toBe("stop");
+		expect(test.sent().reasoning_effort).toBe("high");
 		const onProbes = test.probes().slice(offProbes);
 		expect(new Set(onProbes.map(body => body.reasoning_effort))).toEqual(new Set(["high", "low", "max", undefined]));
-		expect(test.stored()).toMatchObject({
-			enable: { format: "openai", efforts: [Effort.Low, Effort.High, Effort.Max] },
-			disable: { mode: "chat-template-thinking-false" },
-		});
+
+		expect((await test.off()).stopReason).toBe("stop");
+		expect(offEncoding(test.sent())).toBe("chat-template-thinking-false");
+		expect(test.probes()).toHaveLength(offProbes + onProbes.length);
 	});
 });
 

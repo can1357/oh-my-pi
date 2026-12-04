@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed requests on custom OpenAI-compatible gateways ignoring the reasoning-effort format that passed the thinking-on probe when thinking off uses a different format ([#21672](https://github.com/can1357/oh-my-pi/issues/21672)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
