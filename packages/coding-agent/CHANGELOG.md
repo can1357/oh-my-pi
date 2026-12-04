@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Vibe and Guided Goal handoffs to Plan Review, letting an approved plan start in Vibe or the native Guided Goal interview ([#21735](https://github.com/can1357/oh-my-pi/pull/21735) by [@zaramzamzam](https://github.com/zaramzamzam)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
