@@ -72,16 +72,17 @@ export interface ExtractOptions extends ReadableExtractOptions {
 export function extractArgs(
 	formatArg: unknown,
 	optsArg: ExtractOptions | undefined,
-): { format: ReadableFormat; opts: ReadableExtractOptions | undefined } {
+): { format: ReadableFormat; opts: ReadableExtractOptions } {
 	const { selector, opts } = optionalSelectorArgs(formatArg, optsArg);
-	const format = selector ?? opts?.format ?? "markdown";
+	const { format: optionsFormat, ...readable } = opts ?? {};
+	const format = selector ?? optionsFormat ?? "markdown";
 	if (format !== "markdown" && format !== "text") {
 		const got = typeof format === "string" ? JSON.stringify(format) : typeof format;
 		throw new ToolError(
 			`tab.extract() format must be "markdown" or "text", got ${got}; selector, outline and filter are options: extract(format?, {selector?, outline?, filter?})`,
 		);
 	}
-	return { format, opts };
+	return { format, opts: readable };
 }
 
 /** The delta keys `scroll({…})`/`wheel({…})` reads; an object with none of them names no scroll. */
