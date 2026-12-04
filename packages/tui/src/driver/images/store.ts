@@ -26,7 +26,8 @@
  * added ones; older referenced images show their text fallback in the rows
  * the image took, so nothing below moves. Kitty keeps transmitted data
  * (so scrollback copies stay visible) for at most `budget` images; the
- * oldest images no longer drawn are freed first.
+ * oldest images no longer drawn are freed first. iTerm2 images are not
+ * budgeted: they are text cells that stay drawn with the scrollback.
  */
 import { encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -276,11 +277,13 @@ export class TerminalImages {
 		if (!this.#dirty) return false;
 		this.#dirty = false;
 		const referenced = [...this.#entries.values()].filter(entry => entry.refs > 0).sort((a, b) => b.seq - a.seq);
+		// iTerm2 images are part of the text grid and leave with the scrollback: nothing to free, so never demote them.
+		const budget = this.#capabilities().images === "iterm" ? 0 : this.#budget;
 		let changed = false;
 		batch(() => {
 			for (let index = 0; index < referenced.length; index++) {
 				const entry = referenced[index]!;
-				const live = this.#budget <= 0 || index < this.#budget;
+				const live = budget <= 0 || index < budget;
 				if (entry.live.peek() === live) continue;
 				entry.live.set(live);
 				changed = true;
