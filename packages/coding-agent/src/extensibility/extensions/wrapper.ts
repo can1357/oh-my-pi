@@ -20,12 +20,13 @@ import {
 	extensionAnswerable,
 	recordApprovalGrant,
 	buildApprovalPrompt,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { getApprovalGrants } from "../../tools/approval-cache";
+import { type ApprovalGrantStore, getApprovalGrants } from "../../tools/approval-cache";
 import type { Settings } from "../../config/settings";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
@@ -323,14 +324,34 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			context,
 		);
 		if (resolved.policy !== "prompt") return resolved.policy === "deny";
-		// The foreground gate's rule: a session-wide approval never covers private arguments, nor a call the
-		// operator's mode would remember by target.
+		const safetyChecks = computerSafetyChecks(context).length > 0;
+		return !this.#rememberable(resolved, args, grants, privateArgs, safetyChecks).sessionApproved;
+	}
+
+	/**
+	 * How the prompt `resolved` raised can be remembered: by target, when `grants` is set and the tool names what it
+	 * touches, or else for the rest of the session. Private arguments and provider safety checks allow neither.
+	 */
+	#rememberable(
+		resolved: ResolvedApproval,
+		args: unknown,
+		grants: ApprovalGrantStore | undefined,
+		privateArgs: boolean,
+		safetyChecks: boolean,
+	): { byTarget: boolean; sessionScope: { subject: string; key: string } | undefined; sessionApproved: boolean } {
+		const remembers = !privateArgs && !safetyChecks;
 		const byTarget =
+			remembers &&
 			grants !== undefined &&
+			resolved.policy === "prompt" &&
 			resolved.source === "mode" &&
 			(this.tool.approvalCacheTargets?.(args)?.length ?? 0) > 0;
-		const scope = privateArgs || byTarget ? undefined : sessionApprovalScope(resolved, this.tool.name);
-		return !(scope && this.runner.hasSessionApproval(scope.key));
+		const sessionScope = remembers && !byTarget ? sessionApprovalScope(resolved, this.tool.name) : undefined;
+		return {
+			byTarget,
+			sessionScope,
+			sessionApproved: sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key),
+		};
 	}
 
 	async #execute(
@@ -497,21 +518,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
-		// checks are per-call, so they never offer a grant of any kind.
-		const grantable =
-			!privateApproval &&
-			approvalGrants !== undefined &&
-			resolved.policy === "prompt" &&
-			resolved.source === "mode" &&
-			pendingSafetyChecks.length === 0;
-		const cacheTargets = grantable ? (this.tool.approvalCacheTargets?.(resolvedArgs)?.length ?? 0) > 0 : false;
-		// A prompt the approval mode raised can be approved for the rest of the session — unless the call
-		// can be remembered by target instead, which keeps the grant to what it touches.
-		const sessionScope =
-			!privateApproval && pendingSafetyChecks.length === 0 && !cacheTargets
-				? sessionApprovalScope(resolved, toolName)
-				: undefined;
-		const sessionApproved = sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key);
+		// checks are per-call, so they never offer a grant of any kind. Otherwise a prompt the approval mode
+		// raised can be approved for the rest of the session.
+		const {
+			byTarget: cacheTargets,
+			sessionScope,
+			sessionApproved,
+		} = this.#rememberable(resolved, resolvedArgs, approvalGrants, privateApproval, pendingSafetyChecks.length > 0);
 		const approvalCheck = {
 			required: pendingSafetyChecks.length > 0 || (resolved.policy === "prompt" && !acpBypass && !sessionApproved),
 			reason:
