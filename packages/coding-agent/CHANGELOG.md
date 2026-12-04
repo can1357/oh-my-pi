@@ -2,9 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `PromptOptions.onPromptDropped`, called when a session branch drops a prompt before it reaches the agent ([#21650](https://github.com/can1357/oh-my-pi/pull/21650) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
+- Fixed a prompt sent while a session branches running a model turn on the transcript the branch replaces; the editor gets such a prompt, or a `/skill` it queued, back ahead of any draft typed meanwhile ([#21650](https://github.com/can1357/oh-my-pi/pull/21650) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
