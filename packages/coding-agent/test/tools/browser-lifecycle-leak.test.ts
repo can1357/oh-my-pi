@@ -234,6 +234,18 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		expect(getTabsMapForTest().get("ssa")).toBe(first.tab);
 	});
 
+	it("lets another agent open a name whose tab is being closed", async () => {
+		const closing = Promise.withResolvers<Record<string, unknown>>();
+		mockCmuxClient(() => closing.promise);
+		const browser = await acquireBrowser(makeKind("closing"), { cwd: "/tmp" });
+		await acquireTab("ssa", browser, { timeoutMs: 1_000, ownerSessionId: "kernel-A", ownerAgentId: "Lister" });
+		const close = releaseTab("ssa", { kill: false });
+		const open = acquireTab("ssa", browser, { timeoutMs: 1_000, ownerSessionId: "kernel-B", ownerAgentId: "Packer" });
+		closing.resolve({});
+		await close;
+		expect((await open).tab.ownerSessionId).toBe("kernel-B");
+	});
+
 	it.each(["agent-subagent", undefined])(
 		"releases owned tabs for browser.close(all), owner %p (#15975)",
 		async owner => {
