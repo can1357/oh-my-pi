@@ -107,9 +107,9 @@ function blockText(root: DomNs.Element): string {
 
 /**
  * Extract readable content from raw HTML.
- * Tries Readability (article-isolation scoring) first, then falls back to a
- * CSS selector chain over the same pre-parsed DOM. Returns null if neither
- * path yields usable content.
+ * Tries Readability (article-isolation scoring) first. A page it finds no article in is rendered whole;
+ * otherwise, and for a `selector`, a CSS selector chain over the same pre-parsed DOM is the fallback.
+ * Returns null if no path yields usable content.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -141,6 +141,13 @@ export async function extractReadableFromHtml(
 				options,
 			);
 			if (result) return result;
+		} else {
+			// Readability consumes the document it parses and, finding no article, leaves its body empty. The
+			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies;
+			// a filter or outline renders it in `toReadableResult` instead.
+			const plain = format === "text" && !options.filter && !options.outline;
+			const text = plain ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
+			return await toReadableResult(url, format, text, () => html, { title: document.title }, options);
 		}
 	}
 
