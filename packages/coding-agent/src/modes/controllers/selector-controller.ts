@@ -1338,6 +1338,7 @@ export class SelectorController {
 							: undefined,
 					},
 					terminalRows: () => size().rows,
+					terminalColumns: () => size().columns,
 					onState: state => {
 						hub = state;
 					},
@@ -2827,6 +2828,7 @@ export class SelectorController {
 			registry: this.ctx.collabGuest?.agentRegistry,
 			remote,
 			sessionFile,
+			sessionId: this.ctx.sessionManager.getSessionId(),
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;

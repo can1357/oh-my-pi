@@ -1443,7 +1443,7 @@ export class ExtensionUiController {
 					host,
 					{
 						kind: "editor",
-						title: boundPromptTitle("Custom answer: ", displayQuestion),
+						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
 					},
 					signal,
 				);

@@ -1203,10 +1203,21 @@ class RpcClientTests(unittest.TestCase):
                 },
             )
 
-    def test_form_data_rejects_booleans_before_sending(self) -> None:
+    def test_form_data_sends_booleans_as_booleans(self) -> None:
         with self.make_client() as client:
-            with self.assertRaises(TypeError):
-                client.send_ui_data("ui-form", {"agree": True})
+            client.send_ui_data("ui-form", {"agree": True, "reject": False})
+            client.wait_for_idle(timeout=2.0)
+            response = client.request_raw("debug_last_ui_response")
+            self.assertEqual(
+                response,
+                {
+                    "type": "extension_ui_response",
+                    "id": "ui-form",
+                    "data": {"agree": True, "reject": False},
+                },
+            )
+            self.assertIs(response["data"]["agree"], True)
+            self.assertIs(response["data"]["reject"], False)
 
     def test_form_data_rejects_non_finite_numbers_before_sending(self) -> None:
         with self.make_client() as client:

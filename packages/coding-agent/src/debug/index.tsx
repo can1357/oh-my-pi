@@ -70,6 +70,8 @@ export interface DebugHost {
 	showDebugSelector(): Promise<void>;
 }
 
+const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
+
 /** Debug menu options. */
 const DEBUG_MENU_ITEMS = [
 	{ id: "open-artifacts", label: "Open: artifact folder", detail: "Open session artifacts in file manager" },
@@ -88,7 +90,11 @@ const DEBUG_MENU_ITEMS = [
 		detail: "Expose JavaScriptCore inspector socket (experimental)",
 	},
 	{ id: "transcript", label: "Export: TUI transcript", detail: "Write visible TUI conversation to a temp txt" },
-	{ id: "clear-cache", label: "Clear: artifact cache", detail: "Remove old session artifacts" },
+	{
+		id: "clear-cache",
+		label: "Clear: artifact cache",
+		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
+	},
 ] as const;
 
 type DebugAction = (typeof DEBUG_MENU_ITEMS)[number]["id"];
@@ -479,15 +485,22 @@ export class DebugTools {
 		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : "unknown";
 		const confirmed = await this.#host.showHookConfirm(
 			"Clear Artifact Cache",
-			`Found ${stats.count} artifact directories (${sizeStr})\nOldest: ${oldestStr}\n\nRemove artifacts older than 30 days?`,
+			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
 		);
 		if (!confirmed) {
 			this.#host.showStatus("Cache clear cancelled.");
 			return;
 		}
 		try {
-			const result = await this.#working("Clearing artifact cache…", () => clearArtifactCache(sessionsDir, 30));
-			const line: TspSpan[] = [{ s: "success", t: `- Cleared ${result.removed} artifact directories` }];
+			const result = await this.#working("Clearing artifact cache…", () =>
+				clearArtifactCache(sessionsDir, ARTIFACT_CACHE_MAX_AGE_DAYS),
+			);
+			const line: TspSpan[] = [
+				{
+					s: "success",
+					t: `- Removed ${result.removed} saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
+				},
+			];
 			// A terminal separates blocks by a blank row; Tern gets the line's own spacer over a wrapped text.
 			this.#host.present(
 				() => () =>
