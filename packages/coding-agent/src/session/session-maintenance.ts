@@ -5146,7 +5146,7 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean },
+		options: { skipElide: boolean; hasProgress: () => boolean; pendingTokens?: number },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5158,6 +5158,7 @@ export class SessionMaintenance {
 			this.#host.sessionManager.getBranch(),
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
+			options.pendingTokens,
 		);
 		if (frameRescue !== undefined && options.hasProgress()) return true;
 		let elided = 0;
@@ -5306,11 +5307,14 @@ export class SessionMaintenance {
 	 * `firstKeptEntryId`, so the kept tail is untouched, and persisting
 	 * through `appendCompaction()` lets the write-time superseded-compaction
 	 * elision drop the stale frame payload from the JSONL automatically.
+	 * `pendingTokens` (a pre-prompt pass's prompt, not yet in the session)
+	 * shares the recovery band with the rebuilt context.
 	 */
 	async #rescueSnapcompactFrameOverflow(
 		branchEntries: SessionEntry[],
 		settings: EngineCompactionSettings,
 		signal: AbortSignal,
+		pendingTokens = 0,
 	): Promise<snapcompact.CompactionResult | undefined> {
 		if (signal.aborted) return undefined;
 		// Re-rendering frames needs a vision-capable model, same gate as the
@@ -5347,10 +5351,12 @@ export class SessionMaintenance {
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
-		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens);
+		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens + pendingTokens);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
 		const ctxWindow = model.contextWindow;
-		const band = ctxWindow ? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) : undefined;
+		const band = ctxWindow
+			? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) - pendingTokens
+			: undefined;
 		const readsText = archiveReader(model).withoutFrames;
 
 		let result: snapcompact.CompactionResult | undefined;
@@ -6137,6 +6143,7 @@ export class SessionMaintenance {
 						pathEntriesForCompaction,
 						effectiveSettings,
 						autoCompactionSignal,
+						options.pendingContextTokens,
 					);
 					if (frameRescueResult) {
 						rescueRewroteHistory = true;
@@ -6146,6 +6153,7 @@ export class SessionMaintenance {
 					if (!frameRescueCreatedHeadroom) {
 						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 							skipElide: fallbackFromShake,
+							pendingTokens: options.pendingContextTokens,
 							hasProgress: () => {
 								// Only reached when a tier actually freed something, so the
 								// branch has been rewritten either way.
