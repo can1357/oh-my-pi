@@ -125,17 +125,20 @@ fn resolve_by<'a>(
 		return unique(first, exact.next(), input).map(Some);
 	}
 	let folded = input.to_lowercase();
+	let mut named: Vec<&Application> = apps
+		.iter()
+		.filter(|app| app.name.to_lowercase() == folded)
+		.collect();
 	// Only when no name matches as given does one that differs by invisible
 	// direction marks alone.
-	let as_given = apps.iter().any(|app| app.name.to_lowercase() == folded);
-	let unmarked = unmarked_lowercase(input);
-	let mut names = apps.iter().filter(|app| {
-		if as_given {
-			app.name.to_lowercase() == folded
-		} else {
-			unmarked_lowercase(&app.name) == unmarked
-		}
-	});
+	if named.is_empty() {
+		let unmarked = unmarked_lowercase(input);
+		named = apps
+			.iter()
+			.filter(|app| unmarked_lowercase(&app.name) == unmarked)
+			.collect();
+	}
+	let mut names = named.into_iter();
 	let Some(first) = names.next() else {
 		return Ok(None);
 	};
@@ -416,6 +419,8 @@ mod tests {
 		let apps = [app("plain", "Editor", "/A.app"), app("marked", "\u{200E}Editor", "/B.app")];
 		assert_eq!(resolve(&apps, "editor").unwrap().unwrap().path, "/A.app");
 		assert_eq!(resolve(&apps, "\u{200E}Editor").unwrap().unwrap().path, "/B.app");
+		// Two names that match only once marks are removed still need a path.
+		assert!(resolve(&apps, "\u{200F}Editor").is_err());
 	}
 
 	#[test]
