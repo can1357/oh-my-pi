@@ -1,7 +1,7 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { markHandled } from "../run-scope";
-import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { truncateToWidth } from "../../utils/text-width";
 import { ToolError, throwIfAborted } from "../tool-errors";
@@ -182,7 +182,8 @@ export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(chil
 function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
 	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
 	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
-		const label = redactUrlForLog(frame.url, "omit");
+		const redacted = redactUrlForLog(frame.url, "omit");
+		const label = redacted.startsWith("file:") ? shortenPath(URL.parse(redacted)?.pathname ?? redacted) : redacted;
 		// A page sets the name: cap its code units first, since zero-width characters take no display width.
 		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
 		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
