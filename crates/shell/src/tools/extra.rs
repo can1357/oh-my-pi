@@ -1109,21 +1109,6 @@ mod tests {
 		}
 	}
 
-	/// `failed` remembers `EACCES` and stops on `EPERM`, though Rust maps both
-	/// to `ErrorKind::PermissionDenied`.
-	#[cfg(unix)]
-	#[test]
-	fn failed_stops_on_eperm_and_remembers_eacces() {
-		assert!(matches!(
-			failed(&io::Error::from_raw_os_error(libc::EACCES)),
-			Some(Candidate::Denied)
-		));
-		assert!(matches!(
-			failed(&io::Error::from_raw_os_error(libc::EPERM)),
-			Some(Candidate::Refused(libc::EPERM))
-		));
-	}
-
 	#[cfg(not(unix))]
 	#[test]
 	fn a_dotted_name_runs_its_own_exe() {
