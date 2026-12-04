@@ -4,8 +4,8 @@
  * ({@link AgentSession.restoreInterruptedTurn}) and the subagents it was running.
  *
  * The parent's latest activation before this restore limits recovery to
- * subagents active since that boundary, including revivals registered before
- * a second crash; older interrupted work is not restarted.
+ * subagents active since that boundary, including the full revival set recorded
+ * before any child starts; older interrupted work is not restarted.
  * Every persisted subagent transcript under the session ({@link collectSubSessions})
  * that its process left mid-turn ({@link hasRestorableTurn}), was not killed (no
  * tombstone) and can be revived (a `session_init` contract, not isolated) runs one
@@ -46,20 +46,20 @@ import { cfgTaskMaxRuntimeMs } from "./settings";
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
 function previousActivation(entries: readonly SessionEntry[]): { start: number; reactivated: Set<string> } | undefined {
-	let current = false;
 	const reactivated = new Set<string>();
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "custom") continue;
 		if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) {
-			if (!current) {
-				current = true;
-				continue;
-			}
 			const start = Date.parse(entry.timestamp);
-			return Number.isFinite(start) ? { start, reactivated } : undefined;
+			if (!Number.isFinite(start)) return undefined;
+			if (Array.isArray(entry.data)) {
+				for (const id of entry.data) if (typeof id === "string") reactivated.add(id);
+			}
+			return { start, reactivated };
 		}
-		if (current && entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
+		// Older versions wrote individual revival markers after the activation.
+		if (entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
 			reactivated.add(entry.data);
 		}
 	}
@@ -98,14 +98,24 @@ export interface RestoreOutcome {
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
 	// Without background jobs (the `async.enabled` setting off) no result could be delivered.
 	const manager = session.asyncJobManager;
-	let revivals: Revival[] = [];
-	if (manager) {
-		revivals = await findRevivals(session);
-		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
+	const sessionFile = session.sessionManager.getSessionFile();
+	const revivals = manager && sessionFile ? await findRevivals(session, sessionFile) : [];
+	if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
+	const subagents = revivals.map(revival => revival.id);
+	if (sessionFile) {
+		// One transcript record advances the boundary and lists *every* child that
+		// crossed it. Never start a child before the full plan is on disk.
+		session.sessionManager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE, subagents);
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
 	}
-	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
+	if (manager) {
+		for (const revival of revivals) startRevival(session, manager, revival, revivals, options);
+	}
+	if (subagents.length > 0) logger.info("Restored interrupted subagents", { ids: subagents });
 	const turn = await session.restoreInterruptedTurn(continuingOf(MAIN_AGENT_ID, revivals));
-	return { turn, subagents: revivals.map(revival => revival.id) };
+	return { turn, subagents };
 }
 
 /** A subagent its last process left mid-turn that can go on. */
@@ -131,9 +141,7 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
  */
-async function findRevivals(session: AgentSession): Promise<Revival[]> {
-	const sessionFile = session.sessionManager.getSessionFile();
-	if (!sessionFile) return [];
+async function findRevivals(session: AgentSession, sessionFile: string): Promise<Revival[]> {
 	const previous = previousActivation(session.sessionManager.getEntries());
 	if (previous === undefined) {
 		logger.debug("Previous session activation unknown; subagents not restored");
@@ -170,21 +178,17 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
  * Register `revival`'s interrupted turn as a background job of its parent, telling it
  * which of its own children in `revivals` go on beside it.
  */
-async function startRevival(
+function startRevival(
 	session: AgentSession,
 	manager: AsyncJobManagerApi,
 	revival: Revival,
 	revivals: readonly Revival[],
 	options: RestoreOptions,
-): Promise<void> {
+): void {
 	const { id, ref, sessionFile, init } = revival;
 	const agentName = persistedAgentName(ref.displayName, init);
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
-	// Persist ownership before launching a revival: its transcript may remain
-	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
-	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
-	await session.sessionManager.flush();
 	manager.register(
 		"task",
 		id,
