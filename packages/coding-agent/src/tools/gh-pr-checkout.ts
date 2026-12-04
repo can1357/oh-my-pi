@@ -30,7 +30,7 @@ import {
 	resolveOriginRepo,
 	tryResolveCurrentRepoFresh,
 } from "./gh-common";
-import { sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
+import { sanitizeDisplayWarnings } from "../utils/render-utils";
 import { pushLine } from "./gh-format";
 import { formatShortSha } from "./gh-format";
 import type { GhPrViewData, GhRepoViewData, GithubInput } from "./gh-types";
@@ -515,19 +515,17 @@ async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: s
 
 /**
  * Warns when the hook of a reused worktree failed or never finished when the worktree was created.
- * How to clear the marker is its own warning, so the display cap on the first cannot cut its path.
+ * How to clear the marker is its own warning, worded to fit the display cap at any repository depth.
  */
 async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
-	let markerPath: string;
 	let text: string;
 	try {
-		markerPath = hookMarkerPath(worktreePath);
-		text = await Bun.file(markerPath).text();
+		text = await Bun.file(hookMarkerPath(worktreePath)).text();
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		return [`post-checkout hook state could not be read: ${error instanceof Error ? error.message : String(error)}`];
 	}
-	const clear = `delete ${shortenPath(markerPath)} once the hook has run to stop this warning`;
+	const clear = `run the hook, then delete ${HOOK_MARKER} in \`git rev-parse --git-dir\` to stop this warning`;
 	let marker: unknown;
 	try {
 		marker = JSON.parse(text);

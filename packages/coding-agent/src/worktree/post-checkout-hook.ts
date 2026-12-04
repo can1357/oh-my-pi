@@ -2,7 +2,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $which } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayLines } from "../utils/render-utils";
 
-/** Bytes at the end of a failed hook's output that are searched for its last line. */
+/** Bytes kept from the end of each of the hook's output streams, where its last line is searched. */
 const HOOK_OUTPUT_TAIL_BYTES = 4096;
 
 /**
@@ -18,13 +18,14 @@ export async function runNewWorktreeHook(
 ): Promise<string | undefined> {
 	if (!$which("git")) return undefined;
 	try {
-		const hook = await vcs.runPostCheckoutHook(worktreePath, head, hooksDir ? { hooksDir } : undefined);
+		const hook = await vcs.runPostCheckoutHook(worktreePath, head, {
+			hooksDir,
+			outputTailBytes: HOOK_OUTPUT_TAIL_BYTES,
+		});
 		if (hook.exitCode === 0) return undefined;
 		// `git hook run` sends the hook's stdout to stderr; the fallback for git older than 2.36 keeps
 		// them apart, and stderr's last line wins.
-		const tails = [hook.stdout, hook.stderr].map(bytes =>
-			new TextDecoder().decode(bytes.subarray(-HOOK_OUTPUT_TAIL_BYTES)),
-		);
+		const tails = [hook.stdout, hook.stderr].map(bytes => new TextDecoder().decode(bytes));
 		const lastLine = sanitizeDisplayLines(tails.join("\n"))
 			.map(line => line.trim())
 			.findLast(Boolean);

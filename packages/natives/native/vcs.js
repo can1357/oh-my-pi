@@ -215,18 +215,20 @@ export async function findPostCheckoutHook(hooksDir) {
  * do not run and the hook's own git commands do not inherit a pinned
  * `core.hooksPath`. On Windows, which cannot start a `#!/bin/sh` hook directly,
  * Git runs it as `git -c core.hooksPath=<dir> hook run`, and that pin is visible
- * to the hook's own git commands. Only the last {@link HOOK_OUTPUT_TAIL_BYTES} of
- * each output stream are kept.
+ * to the hook's own git commands. With `options.outputTailBytes` only that many
+ * bytes from the end of each output stream are kept, so a hook that writes
+ * without end cannot grow memory without bound; by default all output is kept.
  */
 export async function runPostCheckoutHook(worktreeRoot, head, options = {}) {
 	const nullOid = "0".repeat(head.length);
+	const tailBytes = options.outputTailBytes ?? Infinity;
 	if ((options.hooksDir && process.platform !== "win32") || (await gitPredatesHookRun())) {
-		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir);
+		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir, tailBytes);
 	}
 	const hookRun = ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"];
 	return options.hooksDir
-		? spawnCaptured(["git", "-c", `core.hooksPath=${options.hooksDir}`, ...hookRun], worktreeRoot, envWithoutGitLocation())
-		: spawnCaptured(["git", ...hookRun], worktreeRoot, process.env);
+		? spawnCaptured(["git", "-c", `core.hooksPath=${options.hooksDir}`, ...hookRun], worktreeRoot, envWithoutGitLocation(), tailBytes)
+		: spawnCaptured(["git", ...hookRun], worktreeRoot, process.env, tailBytes);
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
@@ -249,7 +251,7 @@ async function gitPredatesHookRun() {
  * the exec path on PATH, an empty GIT_PREFIX) and no stdin; its exit status
  * and output are kept.
  */
-async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDir) {
+async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDir, tailBytes) {
 	let hooksDir = givenHooksDir;
 	if (!hooksDir) {
 		const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
@@ -272,10 +274,10 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 	};
 	const args = [nullOid, head, "1"];
 	try {
-		return await spawnCaptured([file, ...args], worktreeRoot, env);
+		return await spawnCaptured([file, ...args], worktreeRoot, env, tailBytes);
 	} catch (error) {
 		// Like Git, run an executable without a `#!` line through `sh`.
-		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnCaptured(["sh", file, ...args], worktreeRoot, env);
+		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnCaptured(["sh", file, ...args], worktreeRoot, env, tailBytes);
 		throw error;
 	}
 }
@@ -291,18 +293,12 @@ async function gitExecPath() {
 	return builtIn && !builtIn.includes("\uFFFD") ? builtIn : undefined;
 }
 
-/** Bytes kept from the end of each output stream of a hook run: where its failure is reported. */
-const HOOK_OUTPUT_TAIL_BYTES = 64 * 1024;
-
-/**
- * Spawn `argv` with no stdin and collect its exit status and the last {@link HOOK_OUTPUT_TAIL_BYTES}
- * of stdout and stderr, so a hook that writes without end cannot grow memory without bound.
- */
-async function spawnCaptured(argv, cwd, env) {
+/** Spawn `argv` with no stdin and collect its exit status and the last `tailBytes` of stdout and stderr. */
+async function spawnCaptured(argv, cwd, env, tailBytes) {
 	const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
-		readTail(proc.stdout, HOOK_OUTPUT_TAIL_BYTES),
-		readTail(proc.stderr, HOOK_OUTPUT_TAIL_BYTES),
+		readTail(proc.stdout, tailBytes),
+		readTail(proc.stderr, tailBytes),
 		proc.exited,
 	]);
 	return { exitCode, stdout, stderr };
