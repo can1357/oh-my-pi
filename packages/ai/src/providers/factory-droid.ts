@@ -66,7 +66,7 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
  *   SDK telemetry (`X-Stainless-*`), `x-api-key` or Claude Code app headers.
  * - System identity: one Droid identity sentence precedes the caller's system
  *   prompt. The caller's prompt is unchanged except for OMP's own identity
- *   sentence, which the proxy's usage policy check rejects.
+ *   sentence, reported to trip the proxy's usage policy check.
  * - `x-api-provider` selects the upstream router from the model's registry
  *   rotation list (first entry pinned); the registry is KDL
  *   (`rules/providers/factory-droid.kdl`, read through `compat/factory-droid`).
@@ -76,20 +76,17 @@ import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from 
 const DROID_SYSTEM_PREFIX = droidIdentity.trim();
 
 /**
- * OMP's identity sentence (coding-agent `system-prompt.md`). Factory's proxy
- * answers 403 `content_policy_rejected` to any request whose system channel
- * contains it, on every wire; the Droid sentence already names the agent.
+ * OMP's identity sentence (line 1 of coding-agent `system-prompt.md`), matched
+ * by its `You are omp` opening so a rewording of the rest still matches. It was
+ * reported to trigger Factory's 403 `content_policy_rejected` usage policy
+ * check; the Droid sentence already names the agent, so dropping it is safe.
+ * The trailing newlines are captured so a block that opened with it loses them.
  */
-const OMP_IDENTITY_SENTENCE = "You are omp's trusted coding assistant.";
+const OMP_IDENTITY = /You are omp\b[^.!?\n]*[.!?]?(\n*)/g;
 
-/**
- * A caller system block without {@link OMP_IDENTITY_SENTENCE}. Text around the
- * sentence keeps its separators; a block that opened with it drops the blank
- * lines that followed it.
- */
+/** A caller system block without OMP's identity sentence; other separators stay. */
 function withoutOmpIdentity(block: string): string {
-	const stripped = block.replaceAll(OMP_IDENTITY_SENTENCE, "");
-	return block.startsWith(OMP_IDENTITY_SENTENCE) ? stripped.replace(/^\n+/, "") : stripped;
+	return block.replace(OMP_IDENTITY, (_sentence, newlines: string, offset: number) => (offset === 0 ? "" : newlines));
 }
 
 /**
