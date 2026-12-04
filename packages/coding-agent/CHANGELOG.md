@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent's final `yield` no longer cancels writes or other tools called before it in the same message
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
