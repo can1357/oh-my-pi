@@ -30,6 +30,7 @@ export interface HindsightChildReport {
 	bankId: string;
 	recalled: string | null;
 	instructions: string | undefined;
+	recallBlock: string | undefined;
 }
 
 /** What a worker-hosted Mnemopi child saw and did through its alias. */
@@ -95,6 +96,7 @@ function buildProbe(): MemoryProbe {
 			await alias.flushRetainQueue();
 			const { context } = await alias.recallForContext(query);
 			const instructions = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session);
+			const recallBlock = hindsightBackend.buildRecallPromptBlock?.(settings, session);
 			const report: HindsightChildReport = {
 				childSessionId: session.sessionId,
 				aliasesRemoteParent: alias.aliasOf === parent && parent instanceof RemoteHindsightSessionState,
@@ -103,6 +105,7 @@ function buildProbe(): MemoryProbe {
 				bankId: alias.bankId,
 				recalled: context,
 				instructions,
+				recallBlock,
 			};
 			await session.dispose();
 			return report;
