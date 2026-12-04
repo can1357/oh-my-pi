@@ -9,6 +9,15 @@
 ### Changed
 
 - Yolo-Auto turns off on 2026-12-18 (service shutdown): it leaves `/login` and its keys stop resolving
+- Inception turns off after 2026-12-28, when its Mercury API shuts down
+- OpenCode Zen is now listed as OpenCode Console (its new name), and its requests go to the current `https://opencode.ai/inference` endpoint instead of the legacy `/zen` one
+- Umans is now listed as Umans AI: its flat Coding Plans ended and keys are pay-per-token
+- GitHub Copilot defaults to GPT-6.1 Sol; GPT-5.5 was retired from Copilot
+- Meta Model API defaults to Muse Spark 1.3, which Meta recommends for new work
+
+### Removed
+
+- Removed models their providers retired from the bundled catalog: GitHub Copilot's GPT-5.5, GPT-5.4, GPT-5.4 mini, GPT-5 mini, GPT-5.6 Terra, Grok 4.5, Claude Opus 5, Claude Opus 4.7, Gemini 3.5/3.6/3.7 Flash and Kimi K2.7 Code; eight Workers AI models on Cloudflare AI Gateway (stopped 2026-11-20); Xiaomi MiMo-V2.5 and MiMo-V2.5-Pro
 
 ## [19.4.3] - 2026-12-04
 
