@@ -5005,14 +5005,25 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Whether the active model takes images but reads an archive's text (catalog
-	 * `snapcompact-text-archive`): its post-commit and dead-end checks count a
-	 * pre-prompt pass's pending prompt ({@link #archiveTextPendingTokens}) and the
-	 * archive as text; every other reader measures persisted history as on main.
+	 * Whether the active model takes images but reads `archive` (by default the
+	 * branch's latest) as text (catalog `snapcompact-text-archive`): its
+	 * post-commit and dead-end checks count a pre-prompt pass's pending prompt
+	 * ({@link #archiveTextPendingTokens}) and price the archive as text. Every
+	 * other reader, and this one on an archive whose frames it keeps
+	 * ({@link keepsFrames}), measures persisted history and frames as on main.
 	 */
-	#readsArchiveText(): boolean {
+	#readsArchiveText(
+		archive = snapcompact.getPreservedArchive(
+			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.preserveData,
+		),
+	): boolean {
 		const reader = this.#model && archiveReader(this.#model);
-		return reader !== undefined && reader.withoutFrames && reader.readsImages;
+		return (
+			reader !== undefined &&
+			reader.withoutFrames &&
+			reader.readsImages &&
+			!(archive !== undefined && keepsFrames(reader, archive))
+		);
 	}
 
 	/** The share of a pre-prompt pass's pending prompt (not yet in the session) its headroom check and dead-end rescue count. */
@@ -5289,7 +5300,11 @@ export class SessionMaintenance {
 	 * Returns 0 when not even one frame fits that budget — the rebuild could
 	 * never create headroom, so the caller must not append it.
 	 */
-	#computeSnapcompactRescueMaxFrames(settings: EngineCompactionSettings, keptTailTokens: number): number {
+	#computeSnapcompactRescueMaxFrames(
+		settings: EngineCompactionSettings,
+		keptTailTokens: number,
+		readsText: boolean,
+	): number {
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
@@ -5304,7 +5319,9 @@ export class SessionMaintenance {
 		const textEdgeTokens = archiveTextTokens(2 * edgeCap);
 		const SUMMARY_TEMPLATE_TOKENS = 2000;
 		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS;
-		const frameCost = snapcompactFrameCost(this.#model, shape);
+		const frameCost = readsText
+			? archiveTextTokens(snapcompact.geometry(shape).capacity)
+			: snapcompact.plannedFrameTokens(shape);
 		if (frameBudget < frameCost) return 0;
 		// Same hard caps as #computeSnapcompactMaxFrames: a threshold-derived
 		// count above the per-request payload or provider image budget would
@@ -5376,13 +5393,15 @@ export class SessionMaintenance {
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
-		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens + pendingTokens);
+		// A reader of the archive's text is sent this archive's frames when it keeps them, and is priced as a
+		// reader of frames then.
+		const readsText = this.#readsArchiveText(archive);
+		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens + pendingTokens, readsText);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
 		const ctxWindow = model.contextWindow;
 		const band = ctxWindow
 			? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) - pendingTokens
 			: undefined;
-		const readsText = archiveReader(model).withoutFrames;
 
 		let result: snapcompact.CompactionResult | undefined;
 		let rebuilt: snapcompact.Archive | undefined;
