@@ -384,7 +384,7 @@ export const cfgTaskPerCallModel = register({
 		group: "Subagents",
 		label: "Per-Call Model",
 		description:
-			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models a chat role names, or that the global task.perCallModelAllow lists exactly, are accepted. Project settings can turn it off but not on, and never approve a model.",
+			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the operator's configuration already routes to (a chat role, the parent's live model, or a bundled or user agent's own model), or that the operator's task.perCallModelAllow lists exactly, are accepted. Project settings can turn it off but not on, and never approve a model.",
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
