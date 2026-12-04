@@ -24,7 +24,19 @@ const direct = { platform: "darwin" as const, wsl: false, tmuxPassthrough: true 
 
 describe("terminal identity", () => {
 	it.each([
-		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		// Kitty started from a WezTerm shell keeps WezTerm's TERM_PROGRAM; Zed started from Kitty resets TERM.
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-kitty", TERM_PROGRAM: "WezTerm" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "zed" }, "alacritty"],
+		[{ KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "kitty"],
+		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", TERM: "tmux-256color" }, "kitty"],
+		// An unrecognized TERM_PROGRAM owns the PTY; markers leaked from the launching emulator don't count.
+		[{ TERM_PROGRAM: "Hyper", GHOSTTY_RESOURCES_DIR: "/x", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Apple_Terminal", WEZTERM_PANE: "0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Tabby", ITERM_SESSION_ID: "w0", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "mintty", VSCODE_PID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "Hyper", KITTY_WINDOW_ID: "1", TERM: "xterm-256color" }, "base"],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0", GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
+		[{ TERM: "screen-256color", STY: "1.pts", WEZTERM_PANE: "0" }, "wezterm"],
 		[{ GHOSTTY_RESOURCES_DIR: "/x" }, "ghostty"],
 		[{ WEZTERM_PANE: "0" }, "wezterm"],
 		[{ ITERM_SESSION_ID: "w0" }, "iterm2"],
