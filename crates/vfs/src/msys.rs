@@ -182,7 +182,8 @@ pub fn discovered_git_roots() -> &'static [PathBuf] {
 	&ROOTS
 }
 
-/// [`discover_git_roots`] over the given sources (each queried once).
+/// The roots the `registry` and `where_git` sources report, in that order,
+/// without duplicates (each source queried once; see [`discovered_git_roots`]).
 pub fn discover_git_roots_with(
 	registry: impl FnOnce() -> Option<String>,
 	where_git: impl FnOnce() -> Option<String>,
