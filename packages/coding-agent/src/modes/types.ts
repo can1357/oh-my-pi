@@ -39,7 +39,7 @@ import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentViewSession } from "../session/agent-session-handle";
-import type { DroppedPrompt, PromptFollowUp } from "../session/agent-session-types";
+import type { DroppedPrompt, PromptFollowUp, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { CompactMode } from "../session/compact-modes";
 import type { ToolActivityMode } from "./settings";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -864,6 +864,11 @@ export interface InteractiveModeContext {
 	runYieldCompaction(): void;
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
 	restoreCompactionQueueToEditor(status?: string): void;
+	/**
+	 * Return input a branch dropped ahead of the draft, in order. Wait for held input to replay, for
+	 * any submission waiting for attachments to take its draft or be cancelled, and for submissions to finish clearing.
+	 */
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
@@ -906,8 +911,13 @@ export interface InteractiveModeContext {
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
-	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
-	restoreDroppedPrompt(prompt: DroppedPrompt): void;
+	/**
+	 * Return a prompt that never reached the agent (and any unsent follow-ups as one `=>` list).
+	 * A branch drop waits for held input to replay, for any submission waiting for attachments to take its draft
+	 * or be cancelled, and for submissions to finish clearing. It then goes ahead of any draft.
+	 * Other drops decide at once: an occupied editor refuses them. Returns true if taken or deferred.
+	 */
+	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
 	finishPendingSubmission(input: SubmittedUserInput): void;
 	/**

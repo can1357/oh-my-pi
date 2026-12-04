@@ -116,6 +116,7 @@ import {
 	type DroppedPrompt,
 	type PromptFollowUp,
 	type ResolvedRoleModel,
+	type RestoredQueuedMessage,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import {
@@ -3408,21 +3409,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	/** Hand a prompt the session dropped before dispatch (never persisted) back to the editor. */
-	restoreDroppedPrompt(prompt: DroppedPrompt): void {
+	/**
+	 * Hand a prompt the session dropped before dispatch (never persisted) back to the editor. Returns whether
+	 * the editor took it or deferred the decision, or a /btw inject kept it for its own retry.
+	 */
+	restoreDroppedPrompt(prompt: DroppedPrompt): boolean {
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
 		this.rebuildChatFromMessages();
 		// A /btw inject keeps its own retry.
-		if (this.#btwController.reclaimDroppedPrompt(prompt)) return;
+		if (this.#btwController.reclaimDroppedPrompt(prompt)) return true;
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously: never clobber a draft typed meanwhile.
-		if (!this.composer.text().trim()) {
-			const restored = recoveredPrompt(prompt);
-			this.composer.setRichText(restored.richText, restored.images, restored.links);
-		}
+		const restored = recoveredPrompt(prompt);
+		return this.#inputController.restoreDroppedPrompt(
+			{ text: prompt.text, richText: restored.richText, images: [...restored.images] },
+			prompt.branchDropped === true,
+			restored.links,
+		);
 	}
 
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean {
@@ -7530,6 +7535,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	restoreCompactionQueueToEditor(status?: string): void {
 		this.#inputController.restoreCompactionQueueToEditor(status);
+	}
+
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		this.#inputController.returnDroppedToEditor(entries);
 	}
 
 	waitForSubmissionDispatches(): Promise<void> {

@@ -52,7 +52,7 @@ import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
 import { resolveReadPath } from "../../tools/path-utils";
 import { vocalizer } from "../../tts/vocalizer";
-import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
+import { type AttachmentLoad, collapsesPaste, type DraftImage } from "../../ui/composer/attachments";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../ui/composer/magic-keywords";
 import { attachQueueShorthand } from "../../ui/composer/queue-shorthand";
 import { draftAddress } from "../../ui/composer/address";
@@ -195,6 +195,15 @@ interface PromptImagePaste {
 	finish(): void;
 }
 
+/** The editor's document with its image slots and their links, in the form `Composer.setRichText` takes. */
+interface EditorContent {
+	richText: readonly RichTextPart[];
+	images: readonly DraftImage[];
+	links: readonly (string | undefined)[];
+}
+
+const EMPTY_EDITOR: EditorContent = { richText: [], images: [], links: [] };
+
 const SHELL_PROMPT_COMMAND_RE =
 	/^(?:\.{0,2}\/|~\/|cd(?:\s|$)|sudo(?:\s|$)|git(?:\s|$)|bun(?:\s|$)|npm(?:\s|$)|pnpm(?:\s|$)|yarn(?:\s|$)|node(?:\s|$)|python\d*(?:\s|$)|cargo(?:\s|$)|go(?:\s|$)|make(?:\s|$)|docker(?:\s|$)|kubectl(?:\s|$))/;
 const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/;
@@ -327,6 +336,15 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+	/** Submissions that can still clear the editor, distinct from those waiting for session admission. */
+	#editorOwners = 0;
+	#editorReleased: PromiseWithResolvers<void> | undefined;
+	/**
+	 * The last hand-back of dropped input to the editor: the entries it returned, the draft it kept after them, and
+	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
+	 */
+	#handBack: { entries: RestoredQueuedMessage[]; draft: EditorContent; shown: EditorContent } | undefined;
+	readonly #deferredHandBacks: (() => void)[] = [];
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -359,10 +377,12 @@ export class InputController {
 		| undefined;
 	#invalidateSecretsAutocomplete: (() => void) | undefined;
 	/**
-	 * Keys and pastes that arrived while an image paste was not yet in the draft, or while a
-	 * submission waits for the draft's attachments, replayed in order once they are.
+	 * Keys and pastes that arrived while an image or secret paste held input, or while a
+	 * submission waits for the draft's attachments. Replayed in order after the hold.
 	 */
 	readonly #heldInput: InputEvent[] = [];
+	/** Created when a hand-back needs to wait for the held input to finish replaying. */
+	#heldInputReplayed: PromiseWithResolvers<void> | undefined;
 	/**
 	 * A large paste whose menu waits for the rest of its stdin read: a submit key sent with the
 	 * paste stages it instead (nobody could answer the menu before that submit).
@@ -1018,7 +1038,12 @@ export class InputController {
 	 */
 	#replayHeldInput(): void {
 		const composer = this.ctx.composer;
-		while (this.#secretPastes === 0 && this.#imagePastes === 0 && this.#heldInput.length > 0) {
+		while (this.#secretPastes === 0 && this.#imagePastes === 0) {
+			if (this.#heldInput.length === 0) {
+				this.#heldInputReplayed?.resolve();
+				this.#heldInputReplayed = undefined;
+				return;
+			}
 			if (composer.waitingForAttachments()) {
 				void composer.whenAttached().then(() => this.#replayHeldInput());
 				return;
@@ -1430,7 +1455,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+		const submit = async (raw: string, document: readonly RichTextPart[], releaseEditor: () => void) => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			let {
@@ -1768,6 +1793,9 @@ export class InputController {
 				}
 				return;
 			}
+
+			// Plain prompts do not clear the editor again. Let hand-backs run without waiting for the turn.
+			releaseEditor();
 
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
@@ -2567,6 +2595,7 @@ export class InputController {
 	async handleFollowUp(): Promise<void> {
 		// Sent with its attachments: one still loading holds the follow-up until it is in.
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
+		using editor = this.#holdEditorForSubmission();
 		const composer = this.ctx.composer;
 		let { text, richText, images, imageLinks } = this.#captureDraft(
 			composer.expandedText().trim(),
@@ -2590,7 +2619,10 @@ export class InputController {
 		const dispatch = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(dispatch.promise);
 		const admitted = () => {
-			if (this.#submissionDispatches.delete(dispatch.promise)) dispatch.resolve();
+			if (this.#submissionDispatches.delete(dispatch.promise)) {
+				editor[Symbol.dispose]();
+				dispatch.resolve();
+			}
 		};
 		try {
 			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
@@ -2785,6 +2817,101 @@ export class InputController {
 		this.ctx.showStatus(status);
 	}
 
+	/**
+	 * Put input a branch dropped back in the editor ahead of the draft, sending nothing (see
+	 * {@link #restoreEntriesToEditor}). While the editor still shows the last hand-back unchanged, the entries go
+	 * after the ones it returned and ahead of the same draft, so the input comes back in the order it was sent.
+	 */
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		this.#handBackWhenEditorIsFree(() => this.#mergeDroppedEntries(entries));
+	}
+
+	/** Return an ordinary drop only if the editor is empty when reported; a branch drop can wait and merge. */
+	restoreDroppedPrompt(
+		entry: RestoredQueuedMessage,
+		branchDropped: boolean,
+		links?: readonly (string | undefined)[],
+	): boolean {
+		const composer = this.ctx.composer;
+		if (!branchDropped) {
+			if (composer.text().trim() !== "") return false;
+			this.#restoreDroppedPromptToEmptyEditor(entry, links);
+			return true;
+		}
+		this.#handBackWhenEditorIsFree(() => {
+			if (composer.text().trim() !== "") this.#mergeDroppedEntries([entry]);
+			else this.#restoreDroppedPromptToEmptyEditor(entry, links);
+		});
+		return true;
+	}
+
+	#restoreDroppedPromptToEmptyEditor(entry: RestoredQueuedMessage, links?: readonly (string | undefined)[]): void {
+		this.ctx.composer.setRichText(entry.richText ?? entry.text, entry.images ?? [], links);
+		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
+	}
+
+	/** Branch hand-backs wait for held input to replay and for submissions to finish clearing the draft. */
+	#handBackWhenEditorIsFree(handBack: () => void): void {
+		const queued = this.#deferredHandBacks.length > 0;
+		if (
+			!queued &&
+			this.#heldInput.length === 0 &&
+			!this.ctx.composer.waitingForAttachments() &&
+			this.#editorOwners === 0
+		) {
+			handBack();
+			return;
+		}
+		this.#deferredHandBacks.push(handBack);
+		if (!queued) void this.#releaseDeferredHandBacks();
+	}
+
+	async #releaseDeferredHandBacks(): Promise<void> {
+		const composer = this.ctx.composer;
+		for (const handBack of this.#deferredHandBacks) {
+			for (;;) {
+				if (this.#heldInput.length > 0) {
+					this.#heldInputReplayed ??= Promise.withResolvers<void>();
+					await this.#heldInputReplayed.promise;
+				} else if (composer.waitingForAttachments()) {
+					await composer.whenAttached();
+				} else if (this.#editorOwners > 0) {
+					this.#editorReleased ??= Promise.withResolvers<void>();
+					await this.#editorReleased.promise;
+				} else {
+					break;
+				}
+			}
+			handBack();
+		}
+		this.#deferredHandBacks.length = 0;
+	}
+
+	#mergeDroppedEntries(entries: readonly RestoredQueuedMessage[]): void {
+		const composer = this.ctx.composer;
+		const last = this.#handBack;
+		// Unchanged: the same document over the same image slots.
+		const joins =
+			last !== undefined &&
+			composer.pendingImages.length === last.shown.images.length &&
+			composer.pendingImages.every((image, i) => image === last.shown.images[i]) &&
+			Bun.deepEquals(composer.richText(), last.shown.richText);
+		if (joins) composer.setRichText(last.draft.richText, last.draft.images, last.draft.links);
+		const draft = joins ? last.draft : this.#editorContent();
+		const returned = joins ? [...last.entries, ...entries] : [...entries];
+		this.#restoreEntriesToEditor(returned);
+		this.#handBack = { entries: returned, draft, shown: this.#editorContent() };
+	}
+
+	#editorContent(): EditorContent {
+		const composer = this.ctx.composer;
+		return {
+			richText: composer.richText(),
+			images: [...composer.pendingImages],
+			links: [...composer.pendingImageLinks],
+		};
+	}
+
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */
 	releaseStaleYieldCompaction(): void {
 		const request = this.ctx.yieldCompaction;
@@ -2807,22 +2934,39 @@ export class InputController {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
 	}
 
+	#holdEditorForSubmission(): Disposable {
+		this.#editorOwners++;
+		let released = false;
+		return {
+			[Symbol.dispose]: () => {
+				if (released) return;
+				released = true;
+				if (--this.#editorOwners === 0) {
+					this.#editorReleased?.resolve();
+					this.#editorReleased = undefined;
+				}
+			},
+		};
+	}
+
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+		dispatch: (text: string, richText: readonly RichTextPart[], releaseEditor: () => void) => Promise<void>,
 	): Promise<void> {
+		const editor = this.#holdEditorForSubmission();
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text, richText);
+			await dispatch(text, richText, editor[Symbol.dispose]);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
 			this.#restoreResetSubmission(richText ?? text);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
+			editor[Symbol.dispose]();
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}

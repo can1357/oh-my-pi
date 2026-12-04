@@ -1168,10 +1168,15 @@ export class UiHelpers {
 		if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 	}
 
-	/** Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues. */
+	/**
+	 * Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues, and
+	 * `onDropped` decides what happens when a branch drops its skill: `handBack` returns it to the editor and says
+	 * whether the editor took it.
+	 */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		onDropped: (handBack: () => void) => void,
 	): Promise<void> {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
@@ -1202,6 +1207,7 @@ export class UiHelpers {
 				images: message.images,
 				richText: message.richText,
 				onPromptQueued: onQueued,
+				onPromptDropped: onDropped,
 			})
 		) {
 			return;
@@ -1270,6 +1276,39 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
+		// Branch-dropped entries that are headed to the editor, even if held until the first prompt settles.
+		// A rollback leaves them out, and a second drop does not return them again.
+		const returnedToEditor = new Set<CompactionQueuedMessage>();
+		// The first prompt of a normal flush is not awaited, so a branch can drop an entry delivered after it before
+		// the first prompt's own outcome is known. Such entries wait for that outcome and then go back to the editor
+		// after the first prompt, in batch order.
+		let firstPending = false;
+		const held: (() => void)[] = [];
+		const releaseHeld = () => {
+			firstPending = false;
+			for (const returnEntry of held.splice(0)) returnEntry();
+		};
+		const takeBranchDropped = (message: CompactionQueuedMessage, leftOut = false): boolean => {
+			if (returnedToEditor.has(message)) return false;
+			if (restored && !leftOut) {
+				// Only the restored queue can give this entry back now. If it is gone, another path owns it.
+				const queue = this.ctx.compactionQueuedMessages;
+				const at = queue.indexOf(message);
+				if (at === -1) return false;
+				// A new array: the restored queue can be the flush's own batch, which the flush still reads.
+				this.ctx.compactionQueuedMessages = queue.filter((_, index) => index !== at);
+				this.ctx.updatePendingMessagesDisplay();
+			}
+			returnedToEditor.add(message);
+			return true;
+		};
+		const onDropped = (message: CompactionQueuedMessage) => (handBack: () => void) => {
+			if (!takeBranchDropped(message)) return;
+			if (firstPending) held.push(handBack);
+			else handBack();
+		};
+		const deliver = (message: CompactionQueuedMessage) =>
+			this.#deliverQueuedMessage(message, onDelivered, onDropped(message));
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
 		// of sending it again on the next flush — unless the prompt itself fails.
@@ -1279,6 +1318,8 @@ export class UiHelpers {
 		let firstQueued: readonly AgentMessage[] = [];
 		let firstFailed = false;
 		let firstLeftOut = false;
+		/** Set when another path (Alt+Up, a later flush) took the restored first prompt out of the batch: it owns it. */
+		let firstTaken = false;
 
 		const reportFailure = (count: number, error: unknown) => {
 			this.ctx.updatePendingMessagesDisplay();
@@ -1295,7 +1336,8 @@ export class UiHelpers {
 			restored = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
-			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const kept = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const batch = returnedToEditor.size > 0 ? kept.filter(message => !returnedToEditor.has(message)) : kept;
 			this.ctx.compactionQueuedMessages = batch;
 			reportFailure(batch.length, error);
 		};
@@ -1303,7 +1345,7 @@ export class UiHelpers {
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1319,7 +1361,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				return;
 			}
@@ -1333,7 +1375,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1349,13 +1391,15 @@ export class UiHelpers {
 					this.ctx.session.dropQueuedMessages(firstAdmitted);
 				} else {
 					firstLeftOut = true;
+					firstTaken = !this.ctx.compactionQueuedMessages.includes(first);
 					this.ctx.compactionQueuedMessages = this.ctx.compactionQueuedMessages.filter(m => m !== first);
 					this.ctx.updatePendingMessagesDisplay();
 				}
 			};
-			/** Put the first prompt back into the batch, after the slash commands that preceded it. */
+			/** Put the first prompt back into the batch after the slash commands before it, unless it was taken. */
 			const putFirstBack = () => {
 				firstLeftOut = false;
+				if (firstTaken) return;
 				const current = this.ctx.compactionQueuedMessages;
 				let at = 0;
 				for (let i = 0; i < current.length; i++) if (preCommands.includes(current[i])) at = i + 1;
@@ -1371,10 +1415,8 @@ export class UiHelpers {
 				putFirstBack();
 				reportFailure(1, error);
 			};
-			// A skill prompt the session dropped before sending it (usage preflight, cost cap, an
-			// interrupt) resolves `false` even after admission, and nothing hands a custom prompt
-			// back to the editor: the session does not own it after all, so a restore keeps it in
-			// the batch, or puts it back if one already left it out.
+			// Other drops (such as usage preflight, cost cap or interrupt) keep the first prompt in the batch
+			// or put it back if a restore left it out. The branch callback handles its own drop first.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
 				if (!firstLeftOut) return;
@@ -1397,15 +1439,29 @@ export class UiHelpers {
 					first.richText,
 				);
 				if (built) {
+					// Clear firstLeftOut so the false result cannot requeue a skill a branch has dropped.
+					const onFirstBranchDrop = () => {
+						const leftOut = firstLeftOut;
+						firstAdmitted = undefined;
+						firstLeftOut = false;
+						if (!firstTaken && takeBranchDropped(first, leftOut)) {
+							const { text, richText, images } = first;
+							this.ctx.restoreDroppedPrompt({ text, richText, images, branchDropped: true });
+						}
+						releaseHeld();
+					};
+					firstPending = true;
 					this.ctx.session
 						.promptCustomMessage(built.message, {
 							...built.options,
 							onPromptQueued: onFirstQueued,
 							onPromptAdmitted: onFirstAdmitted,
+							onPromptDropped: onFirstBranchDrop,
 						})
 						.then(sent => {
 							if (sent === false) onFirstDropped();
-						}, onFirstFailed);
+						}, onFirstFailed)
+						.finally(releaseHeld);
 				}
 			} else {
 				const disposeFirstPrompt = this.ctx.recordLocalSubmission(
@@ -1413,6 +1469,8 @@ export class UiHelpers {
 					first.images?.length ?? 0,
 					first.richText,
 				);
+				firstPending = true;
+				// A branch's drop of a plain prompt is handed back by the session itself, before the prompt settles.
 				this.ctx.session
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
@@ -1424,11 +1482,12 @@ export class UiHelpers {
 					.catch((error: unknown) => {
 						disposeFirstPrompt();
 						onFirstFailed(error);
-					});
+					})
+					.finally(releaseHeld);
 			}
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {

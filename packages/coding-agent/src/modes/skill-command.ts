@@ -51,6 +51,11 @@ interface InvokeSkillCommandOptions {
 	/** With `queueOnly`: called with the messages the skill prompt pushed onto a queue (see `PromptOptions.onPromptQueued`). */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * If a branch drops the skill and the session hands nothing back, the caller chooses when to call `handBack`.
+	 * The hand-back returns the skill ahead of any draft, after a newer submission waiting for its attachments.
+	 */
+	onPromptDropped?: (handBack: () => void) => void;
+	/**
 	 * Without `queueOnly`: prompts that must run after the skill, in order (see `PromptOptions.followUps`).
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
@@ -185,9 +190,21 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
+		// A branch dropped it before it reached the agent. The session hands a dropped prompt back itself only with
+		// the follow-ups it holds behind it, so without them its input, as typed and with its images, goes back to the
+		// editor here. A caller can delay the hand-back to keep its batch in order.
+		const sessionHandsBack = !options?.queueOnly && (options?.followUps?.length ?? 0) > 0;
+		const onPromptDropped = sessionHandsBack
+			? undefined
+			: () => {
+					const dropped = { text, richText: options?.richText, images: options?.images, branchDropped: true };
+					const handBack = () => ctx.restoreDroppedPrompt(dropped);
+					if (options?.onPromptDropped) options.onPromptDropped(handBack);
+					else handBack();
+				};
 		const promptOptions = options?.queueOnly
-			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued }
-			: { ...built.options, followUps: options?.followUps };
+			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued, onPromptDropped }
+			: { ...built.options, followUps: options?.followUps, onPromptDropped };
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

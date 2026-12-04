@@ -294,6 +294,17 @@ export interface RecoveryCompactionResult {
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
+/**
+ * The fence a claim of {@link TurnRecovery.promptAgentWithIdleRetry} passes before each attempt. `check` answers in
+ * the same synchronous step as the claim it guards; `wait` waits out what made it answer `"wait"`, and the claim
+ * asks `check` again after it.
+ */
+export interface AgentClaimGate {
+	/** `"claim"` lets the claim go ahead now, `"wait"` waits first, and `"drop"` ends it with the Agent unclaimed. */
+	check(): "claim" | "wait" | "drop";
+	wait(): Promise<void>;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -1013,15 +1024,18 @@ export class TurnRecovery {
 		return (await recorded).switchedCredential;
 	}
 
-	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
-	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. */
+	/** Prompts after transient overlap with a prior agent run. `gate` is asked before every attempt,
+	 *  busy retries included; resolves false when it dropped the claim, so the Agent was never claimed.
+	 *  Time spent in the gate's waits does not count against the busy-retry limit.
+	 *  `onClaimed` fires synchronously right after a successful `agent.prompt` claim (before the run
+	 *  is awaited), letting the caller mark the exact moment its own run went live. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
+		gate?: AgentClaimGate,
 		onClaimed?: () => void,
-	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
+	): Promise<boolean> {
+		return this.#promptAgentWithIdleRetry(messages, options, gate, onClaimed);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -3653,10 +3667,23 @@ export class TurnRecovery {
 	async #promptAgentWithIdleRetry(
 		messages: AgentMessage[],
 		options?: { toolChoice?: ToolChoice },
+		gate?: AgentClaimGate,
 		onClaimed?: () => void,
-	): Promise<void> {
-		const deadline = Date.now() + 30_000;
+	): Promise<boolean> {
+		let deadline = Date.now() + 30_000;
 		for (;;) {
+			// No await between the gate's last answer and the claim below. With nothing to wait for, the gate
+			// answers at once, so the attempt runs as it does without one.
+			if (gate) {
+				let state = gate.check();
+				while (state === "wait") {
+					const waitStarted = Date.now();
+					await gate.wait();
+					deadline += Date.now() - waitStarted;
+					state = gate.check();
+				}
+				if (state === "drop") return false;
+			}
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -3675,7 +3702,7 @@ export class TurnRecovery {
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return;
+				return true;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;

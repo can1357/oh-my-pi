@@ -1133,7 +1133,7 @@ export class SessionTools {
 
 	/** Serializes every registry and presentation mutation for this session. */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
+		if (this.inToolRegistryMutation) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
 			return this.#toolRegistryMutationScope.run(true, mutation);
@@ -1144,6 +1144,11 @@ export class SessionTools {
 			() => undefined,
 		);
 		return operation;
+	}
+
+	/** Whether the caller runs inside a {@link runToolRegistryMutation} mutation, a system-prompt rebuild included. */
+	get inToolRegistryMutation(): boolean {
+		return this.#toolRegistryMutationScope.getStore() === true;
 	}
 
 	/** Names of every registered tool. */
@@ -2202,7 +2207,11 @@ export class SessionTools {
 	 */
 	#ensureAnnouncedMountsSeeded(): void {
 		if (this.#announcedMountsSeeded) return;
+		this.#seedAnnouncedMounts(this.#announcedMounts);
 		this.#announcedMountsSeeded = true;
+	}
+
+	#seedAnnouncedMounts(announcedMounts: Set<string>): void {
 		for (const message of this.#host.agent.state.messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE) continue;
 			const details = message.details;
@@ -2213,8 +2222,8 @@ export class SessionTools {
 				Array.isArray(details.removed) &&
 				details.removed.every(name => typeof name === "string")
 			) {
-				for (const name of details.added) this.#announcedMounts.add(name);
-				for (const name of details.removed) this.#announcedMounts.delete(name);
+				for (const name of details.added) announcedMounts.add(name);
+				for (const name of details.removed) announcedMounts.delete(name);
 			}
 		}
 	}
@@ -2573,21 +2582,23 @@ export class SessionTools {
 	}
 
 	/**
-	 * Consumes the mount notice only when its rendered content still matches the
-	 * preview included in the context estimate.
+	 * Consumes the live mount projection. When supplied, the content key must
+	 * match the preview included in the context estimate.
 	 */
 	takePendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
 		baseRoutesDelivered: boolean;
-		expectedContentKey: string;
+		expectedContentKey?: string;
 	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
 		const projection = this.#projectPendingToolCommandMountNotice(
 			options.baseCatalogDelivered,
 			options.baseRoutesDelivered,
 		);
 		if (!projection) return undefined;
-		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
-		if (!contentMatches) {
+		if (
+			options.expectedContentKey !== undefined &&
+			this.#toolCommandNoticeContentKey(projection.notice) !== options.expectedContentKey
+		) {
 			// Changed rendered content can follow mount/catalog changes or a
 			// same-named MCP tool reconnect whose schema replacement does not change
 			// mount membership or the applied-tool signature.
@@ -2607,6 +2618,7 @@ export class SessionTools {
 	#consumeToolCommandMountProjection(projection: ToolCommandMountNoticeProjection): void {
 		this.#pendingToolCommandMountDelta = undefined;
 		this.#announcedMounts = projection.announcedMounts;
+		this.#announcedMountsSeeded = true;
 	}
 
 	/** Stable fingerprint of a mount notice's rendered text, ignoring its timestamp. */
@@ -2643,8 +2655,9 @@ export class SessionTools {
 	): ToolCommandMountNoticeProjection | undefined {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return undefined;
-		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
+		// A preview can run before a branch installs its transcript. Only consumption remembers this baseline.
+		if (!this.#announcedMountsSeeded) this.#seedAnnouncedMounts(announcedMounts);
 		// A pending add for a command the outgoing base prompt already lists in its
 		// catalog needs no notice line — but only when the final provider prompt
 		// still carries that base catalog. A `before_agent_start` replacement that

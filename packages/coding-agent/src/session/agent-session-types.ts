@@ -532,6 +532,12 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called synchronously when this prompt is dropped before it reaches the agent because a branch replaced the
+	 * transcript it was sent to, or because it was sent from inside that branch's own work (its system-prompt rebuild)
+	 * while the branch commits. A drop for any other reason, such as an abort or the cost cap, does not call it.
+	 */
+	onPromptDropped?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
@@ -544,8 +550,8 @@ export interface PromptOptions {
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
- *  before it reached the agent (an abort or usage preflight denial raced turn
- *  setup), so it was never persisted to the session. A prompt carrying
+ *  before it reached the agent (an abort, usage preflight denial or branch raced
+ *  turn setup), so it was never persisted to the session. A prompt carrying
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
@@ -559,6 +565,11 @@ export interface DroppedPrompt {
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: PromptFollowUp[];
+	/**
+	 * Set when a branch replaced the transcript the prompt was sent to (where {@link PromptOptions.onPromptDropped} is
+	 * called); never for an abort, a usage preflight denial or the cost cap.
+	 */
+	branchDropped?: boolean;
 }
 
 /** One queued list item: plain SDK input or a complete structured composer draft. */
