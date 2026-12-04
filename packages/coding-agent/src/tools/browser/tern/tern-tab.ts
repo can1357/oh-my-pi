@@ -3280,20 +3280,24 @@ export class TernTab implements InProcessRunTab {
 	async frames(): Promise<BrowserFrameInfo[]> {
 		await this.#pull();
 		const children = await this.#kit<TernFrameInfo[]>("frames", []);
-		const result: BrowserFrameInfo[] = [{ id: "main", name: "", url: this.#url, parentId: null }];
-		for (const child of children) {
-			const parent = child.path.includes(".") ? child.path.slice(0, child.path.lastIndexOf(".")) : "main";
-			const info: BrowserFrameInfo = {
-				id: child.path,
-				name: child.name ?? child.id ?? "",
-				url: child.url ?? this.#frameUrls.get(child.path) ?? child.src ?? "",
-				parentId: parent,
-			};
-			if (child.id) info.selector = `iframe[id=${JSON.stringify(child.id)}]`;
-			else if (child.name) info.selector = `iframe[name=${JSON.stringify(child.name)}]`;
-			result.push(info);
-		}
-		return result;
+		return [
+			{ id: "main", name: "", url: this.#url, parentId: null },
+			...children.map(child => this.#frameInfo(child)),
+		];
+	}
+
+	/** A child frame as `frames()` reports it. */
+	#frameInfo(child: TernFrameInfo): BrowserFrameInfo {
+		const parent = child.path.includes(".") ? child.path.slice(0, child.path.lastIndexOf(".")) : "main";
+		const info: BrowserFrameInfo = {
+			id: child.path,
+			name: child.name ?? child.id ?? "",
+			url: child.url ?? this.#frameUrls.get(child.path) ?? child.src ?? "",
+			parentId: parent,
+		};
+		if (child.id) info.selector = `iframe[id=${JSON.stringify(child.id)}]`;
+		else if (child.name) info.selector = `iframe[name=${JSON.stringify(child.name)}]`;
+		return info;
 	}
 
 	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL, else as {@link pickFrame} reads a URL. */
@@ -3308,22 +3312,23 @@ export class TernTab implements InProcessRunTab {
 			const found = await this.#kit<string | null>("frameOf", [spec]).catch(() => null);
 			if (found) return new TernFrame(this, found);
 		}
-		const exact = (await this.frames()).find(
-			frame =>
-				frame.parentId !== null &&
-				(frame.id === selectorOrNameOrUrl ||
-					frame.name === selectorOrNameOrUrl ||
-					frame.url === selectorOrNameOrUrl),
-		);
-		if (exact) return new TernFrame(this, exact.id);
-		// A part of a URL matches the frame's live URL, or its `src` when cross-origin: `#frameUrls` is keyed by frame
-		// path, which a removed sibling shifts onto another frame.
-		const children = (await this.#kit<TernFrameInfo[]>("frames", [])).map(child => ({
-			id: child.path,
+		await this.#pull();
+		const children = await this.#kit<TernFrameInfo[]>("frames", []);
+		const exact = children.find(child => {
+			const info = this.#frameInfo(child);
+			return (
+				info.id === selectorOrNameOrUrl || info.name === selectorOrNameOrUrl || info.url === selectorOrNameOrUrl
+			);
+		});
+		if (exact) return new TernFrame(this, exact.path);
+		// A part of a URL matches the frame's live URL, or its resolved `src` when cross-origin: `#frameUrls` is keyed
+		// by frame path, which a removed sibling shifts onto another frame.
+		const candidates = children.map(child => ({
+			path: child.path,
 			name: child.name ?? child.id ?? "",
-			url: child.url ?? child.src ?? "",
+			url: child.url ?? child.resolvedSrc ?? "",
 		}));
-		return new TernFrame(this, pickFrame(children, selectorOrNameOrUrl).id);
+		return new TernFrame(this, pickFrame(candidates, selectorOrNameOrUrl).path);
 	}
 
 	/** The confirm/prompt Tern holds for a decision. */

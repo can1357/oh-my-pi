@@ -1,7 +1,7 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { markHandled } from "../run-scope";
-import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
@@ -156,9 +156,6 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** The most frames a `tab.frame()` refusal lists; `tab.frames()` returns them all in full. */
-const LISTED_FRAMES = 10;
-
 /**
  * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
  * whose URL contains `query` or matches its `*` glob, as `tab.waitForUrl()` reads it. Several matches, or none,
@@ -182,8 +179,8 @@ export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(chil
 
 /** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
 function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
-	let shortened = frames.length > LISTED_FRAMES;
-	const lines = frames.slice(0, LISTED_FRAMES).map(frame => {
+	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
 		const parsed = URL.parse(frame.url);
 		const cut = parsed?.search || parsed?.hash ? "?…" : "";
 		let label: string;
@@ -191,13 +188,18 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 			label = `${parsed.origin}${parsed.pathname}${cut}`;
 		} else if (parsed?.protocol === "about:") label = `about:${parsed.pathname}${cut}`;
 		else label = parsed ? `${parsed.protocol}…` : "";
-		const quotedName = frame.name ? JSON.stringify(frame.name) : "";
-		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.CONTENT);
-		const url = truncateToWidth(label, TRUNCATE_LENGTHS.LONG);
-		if (url !== frame.url || name !== quotedName) shortened = true;
-		return `- ${name ? `name ${name}, ` : ""}${url}`;
+		// A page sets the name: cap its code units first, since zero-width characters take no display width.
+		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
+		const row = `- ${name ? `name ${name}, ` : ""}${label}`;
+		const shown = truncateToWidth(row, TRUNCATE_LENGTHS.LINE);
+		if (label !== frame.url || name !== quotedName || frame.name.length > TRUNCATE_LENGTHS.SHORT || shown !== row) {
+			shortened = true;
+		}
+		return shown;
 	});
-	if (frames.length > LISTED_FRAMES) lines.push(`- and ${frames.length - LISTED_FRAMES} more`);
+	if (frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS)
+		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
 	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
 	return lines.join("\n");
 }
@@ -215,9 +217,12 @@ export async function resolveFrame(
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			// The root element reports the main frame as its own, and other elements none: `*` is CSS as well as a URL
-			// glob, so either leaves the string to the lookups below.
-			if (frame && frame !== page.mainFrame()) return frame;
+			// `*` is CSS as well as a URL glob: a selector with one that finds the root element (whose frame is the main
+			// frame) or an element holding no frame leaves the string to the lookups below.
+			const glob = selectorOrNameOrUrl.includes("*");
+			if (frame && !(glob && frame === page.mainFrame())) return frame;
+			if (!glob)
+				throw new ToolError(`tab.frame(${JSON.stringify(selectorOrNameOrUrl)}) matched an element without a frame`);
 		}
 	} catch (error) {
 		throwIfAborted(signal);
