@@ -337,17 +337,14 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	let silentTicks = 0;
 	const watchdog =
 		heartbeatTimeoutMs > 0
-			? setInterval(
-					() => {
-						if (exited || !pinging || ++silentTicks <= silentTickLimit) return;
-						io.log(`extension silent for ${Math.round(heartbeatTimeoutMs / 1000)}s; stopping the rpc child`);
-						child.kill("SIGTERM");
-						setTimeout(() => {
-							if (!exited) child.kill("SIGKILL");
-						}, KILL_GRACE_MS);
-					},
-					watchdogTickMs,
-				)
+			? setInterval(() => {
+					if (exited || !pinging || ++silentTicks <= silentTickLimit) return;
+					io.log(`extension silent for ${Math.round(heartbeatTimeoutMs / 1000)}s; stopping the rpc child`);
+					child.kill("SIGTERM");
+					setTimeout(() => {
+						if (!exited) child.kill("SIGKILL");
+					}, KILL_GRACE_MS);
+				}, watchdogTickMs)
 			: undefined;
 
 	const inbound = (async () => {
