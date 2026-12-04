@@ -1338,6 +1338,7 @@ export class SelectorController {
 							: undefined,
 					},
 					terminalRows: () => size().rows,
+					terminalColumns: () => size().columns,
 					onState: state => {
 						hub = state;
 					},

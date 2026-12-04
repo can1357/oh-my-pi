@@ -787,11 +787,18 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.listedFrom = instant;
 				break;
 			}
-			case "disabled":
-				leaf(child, []);
+			case "disabled": {
+				leaf(child, ["from"]);
 				result.disabled = singleString(child);
 				if (!result.disabled.trim()) malformed(child);
+				const from = propString(child, "from");
+				if (from !== undefined) {
+					const instant = utcInstant(from);
+					if (instant === undefined) malformed(child);
+					result.disabledFrom = instant;
+				}
 				break;
+			}
 			case "login-warning":
 				leaf(child, []);
 				result.loginWarning = singleString(child);
