@@ -1982,10 +1982,19 @@ export class SessionTools {
 			this.#notifyToolRosterDelta(previousActiveToolNames, validToolNames);
 			this.#lastAppliedToolSignature = frozenSignature;
 			this.#promptRosterHeld = true;
-		} else if (mcpHeld) {
-			// The base keeps the MCP state it rendered; a forced rebuild of a prefix-bound
-			// prompt re-renders its committed roster first (see #prepareHeldRosterPrompt).
-			this.#promptRosterHeld = true;
+		} else {
+			if (refreshMode === "on-change" && this.#lastAppliedToolSignature === undefined && this.#rebuildSystemPrompt) {
+				// A no-op explicit reconcile matched the startup signature; adopt it and the
+				// startup roster so later implicit changes on a prefix-bound transcript freeze
+				// rather than treating the prompt as unbound.
+				this.#lastAppliedToolSignature = this.#initialToolSignature;
+				this.#recordPromptRoster(validToolNames);
+			}
+			if (mcpHeld) {
+				// The base keeps the MCP state it rendered; a forced rebuild of a prefix-bound
+				// prompt re-renders its committed roster first (see #prepareHeldRosterPrompt).
+				this.#promptRosterHeld = true;
+			}
 		}
 		this.#stepNoticesDue = true;
 	}
