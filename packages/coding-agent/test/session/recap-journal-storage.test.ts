@@ -23,6 +23,8 @@ import type {
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
@@ -283,6 +285,44 @@ describe("the idle recap journal of a session with an agent dir of its own", () 
 			firstDrop: expect.stringContaining("failed to remove artifacts directory"),
 			afterDelete: [],
 		});
+	});
+
+	it("drops from that agent dir's history.db the recaps of a session the TUI's /session delete removes", async () => {
+		const { agentDir, session, sessionManager, dispose } = await scopedSession(new FileSessionStorage());
+		const sessionId = sessionManager.getSessionId();
+		const sessionFile = sessionManager.getSessionFile();
+		let beforeDelete: string[];
+		try {
+			sessionManager.recordRecap(RECAP);
+			beforeDelete = recapsIn(getHistoryDbPath(agentDir), sessionId);
+			// The TUI host of the SDK session: `/session delete` detaches it onto a new
+			// session, deletes the file it left, and opens the selector (not drawn here).
+			vi.spyOn(SelectorController.prototype, "showSessionSelector").mockResolvedValue(undefined);
+			const ctx = {
+				sessionManager,
+				session,
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+				showStatus: () => {},
+				showHookConfirm: async () => true,
+				prepareSessionSwitch: async () => {},
+				resetObserverRegistry: () => {},
+				clearTransientSessionUi: () => {},
+				statusLine: { refresh: () => {}, resetActiveTime: () => {} },
+				updateEditorBorderColor: () => {},
+				renderInitialMessages: async () => {},
+				reloadTodos: async () => {},
+			};
+			await new SelectorController(ctx as unknown as InteractiveModeContext).handleSessionDeleteCommand();
+		} finally {
+			await dispose();
+		}
+		expect({
+			deleted: sessionFile !== undefined && !fs.existsSync(sessionFile),
+			beforeDelete,
+			afterDelete: recapsIn(getHistoryDbPath(agentDir), sessionId),
+		}).toEqual({ deleted: true, beforeDelete: [RECAP], afterDelete: [] });
 	});
 
 	it("lists the process agent dir's sessions with the recaps of that dir's journal", async () => {
