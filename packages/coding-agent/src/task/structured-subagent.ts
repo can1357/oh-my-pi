@@ -11,6 +11,7 @@ import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
+	type ModelSelectionTier,
 	resolveAgentModelSelection,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
@@ -208,6 +209,8 @@ export interface EffectiveSubagentPolicy {
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source that supplied {@link modelOverride}, before any `before_subagent_spawn` replacement. */
+	modelSelectionTier: ModelSelectionTier;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
@@ -367,6 +370,18 @@ export function normalizeModelSelector<T>(model: T): T | undefined {
 }
 
 /**
+ * Spellings that read as "use the parent's / the default model" rather than naming one. None is an
+ * exact selector; each gets its own refusal so a caller learns to omit `model` instead.
+ */
+const INHERIT_INTENT_SELECTORS: Record<string, true> = {
+	default: true,
+	inherit: true,
+	"@default": true,
+	"*": true,
+	"pi/default": true,
+};
+
+/**
  * Why a per-call `model` cannot be used before dispatch: the `task.perCallModel` gate first, so a
  * caller is never told to fix a selector it may not send, then anything but one exact
  * `provider/model-id[:level]` selector. `undefined` when there is no problem.
@@ -379,6 +394,10 @@ export function invalidModelSelectorReason(
 	if (normalizeModelSelector(model) === undefined) return undefined;
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
 	if (disabled) return disabled;
+	const selectorBase = typeof model === "string" ? model.trim().split(":")[0]!.toLowerCase() : undefined;
+	if (selectorBase !== undefined && Object.hasOwn(INHERIT_INTENT_SELECTORS, selectorBase)) {
+		return `${label} has an ambiguous \`model\` value ${JSON.stringify(model)}: it names no model. Omit \`model\` to run the agent's configured model, which follows the parent session's model when the agent sets none, or name the parent's model exactly.`;
+	}
 	if (
 		typeof model !== "string" ||
 		!/^[^\s/@,*?[\]{}]+\/[^\s,*?{}]+$/.test(model.trim()) ||
@@ -585,12 +604,16 @@ export async function resolveEffectiveSubagentPolicy(
 		activeModelPattern: parentActiveModelPattern,
 		fallbackModelPattern: request.session.getModelString?.(),
 	};
-	// Role identity and patterns come from one call so they cannot be derived
+	// Role identity, patterns and tier come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+	const {
+		patterns: modelOverride,
+		role: modelRole,
+		tier: modelSelectionTier,
+	} = perCallModelGrants
+		? { patterns: [(perCallSelector as string).trim()], role: undefined, tier: "request" as const }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -607,6 +630,7 @@ export async function resolveEffectiveSubagentPolicy(
 		effectiveAgent,
 		modelOverride,
 		modelRole,
+		modelSelectionTier,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		oauthAccountPools,
@@ -650,6 +674,7 @@ async function applySpawnHook(
 			agent: policy.agentName,
 			invocationKind: request.invocationKind,
 			modelRole: policy.modelRole,
+			modelSelectionTier: policy.modelSelectionTier,
 			patterns: policy.modelOverride ?? [],
 			spawnKey,
 			...(request.parentToolCallId !== undefined
@@ -764,6 +789,7 @@ function buildExecutorOptions(
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
+		modelSelectionTier: policy.modelSelectionTier,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
@@ -892,6 +918,7 @@ function buildFailureResult(
 			requests: 0,
 			modelOverride: policy.modelOverride,
 			modelRole: policy.modelRole,
+			modelSelectionTier: policy.modelSelectionTier,
 			error: message,
 		};
 	};

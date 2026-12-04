@@ -468,6 +468,7 @@ describe("structured subagent dispatch", () => {
 			agent: "worker",
 			invocationKind: "task",
 			modelRole: "definition",
+			modelSelectionTier: "agent-frontmatter",
 			patterns: [OPUS],
 		});
 
@@ -809,7 +810,11 @@ describe("per-call model preflight", () => {
 		call: { perCallModel, ...extra.call },
 	});
 	const mode = (perCallModel: string) => ({ ...REVIEW, "task.perCallModel": perCallModel });
-	const ROUTED = { modelOverride: ["mock/target:high"], parentActiveModelPattern: undefined };
+	const ROUTED = {
+		modelOverride: ["mock/target:high"],
+		modelSelectionTier: "request",
+		parentActiveModelPattern: undefined,
+	};
 	const deferred = (model: string) => ({ modelOverride: [model], perCallModelGrants: expect.anything() });
 	const LOW = { modelOverride: ["mock/target:low"] };
 	const discoveredM1 = { ...AGENT, name: "m1", source: "project" as const, thinkingLevel: Effort.High };
@@ -835,7 +840,12 @@ describe("per-call model preflight", () => {
 		[
 			"leaves calls without model on their configured routing",
 			{ agent: OWN, call: {} },
-			{ modelOverride: ["mock/agent-own"], perCallModelGrants: undefined, parentActiveModelPattern: "mock/parent" },
+			{
+				modelOverride: ["mock/agent-own"],
+				modelSelectionTier: "agent-frontmatter",
+				perCallModelGrants: undefined,
+				parentActiveModelPattern: "mock/parent",
+			},
 		],
 		[
 			"routes an untagged mention through its own grant",
@@ -861,6 +871,14 @@ describe("per-call model preflight", () => {
 		],
 		["task calls under eval", pick("@smol", { config: mode("eval") }), /task\.perCallModel: eval/],
 		["a selector that is not provider/model-id", pick("@smol"), /invalid `model`/],
+		// Each reads as "use the parent's model" yet names none; the caller is told to omit `model` instead.
+		...["default", "inherit", "INHERIT", "@default", "@default:high", "*", "pi/default"].map(
+			(literal): [string, PerCallCase, RegExp] => [
+				`the inherit-intent literal ${literal}`,
+				pick(literal),
+				/ambiguous `model`[\s\S]*Omit `model`/,
+			],
+		),
 		// Shaped like provider/model-id, but names the configured custom role `review`.
 		["a legacy alias of a custom role", pick("pi/review"), /invalid `model`/],
 		["an unavailable model", pick("mock/missing"), /No available model matches/],

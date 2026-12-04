@@ -5,10 +5,12 @@
 ### Added
 
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
+- Subagent results (task progress and results, eval `agent()` details) and the `before_subagent_spawn` event report `modelSelectionTier`: whether the call's own `model`, `task.agentModelOverrides`, the agent definition, the parent's model, or `modelRoles.default` chose the model
 
 ### Changed
 
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+- A per-call `model` of `default`, `inherit`, `@default` or `*` is refused as ambiguous, with an error that says to omit `model` to use the agent's configured model, instead of as a malformed selector
 
 ### Fixed
 

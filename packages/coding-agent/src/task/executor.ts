@@ -40,6 +40,7 @@ import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
 	formatModelStringWithRouting,
+	type ModelSelectionTier,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -525,6 +526,8 @@ export interface ExecutorOptions {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}; surfaced as `modelSelectionTier` on progress and the result. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -1511,6 +1514,8 @@ interface RunMonitorArgs {
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** Selection source of {@link modelOverride}. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Extension routing note for the chosen model. */
 	modelRoute?: string;
 	signal?: AbortSignal;
@@ -1690,6 +1695,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		durationMs: 0,
 		modelOverride: args.modelOverride,
 		modelRole: args.modelRole,
+		modelSelectionTier: args.modelSelectionTier,
 		resolvedModelRoute: args.modelRoute,
 	};
 
@@ -3612,6 +3618,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
 		resolvedModelRoute: progress.resolvedModelRoute,
+		modelSelectionTier: progress.modelSelectionTier,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
 		aborted: wasAborted,
@@ -5249,6 +5256,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		journalTaskLabel: options.journalTaskLabel,
 		modelOverride,
 		modelRole,
+		modelSelectionTier: options.modelSelectionTier,
 		modelRoute: options.modelRoute,
 		signal,
 		onProgress,
