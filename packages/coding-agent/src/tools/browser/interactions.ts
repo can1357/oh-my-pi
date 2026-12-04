@@ -92,13 +92,13 @@ export type InteractionHandle = Omit<ElementHandle, "select" | "type"> & {
 interface ClickPoint {
 	x: number;
 	y: number;
-	/** The point is on one of the element's labels, aimed at in its place. */
-	throughLabel?: true;
+	/** Index of the element's label the point is on, aimed at in its place. */
+	label?: number;
 }
 
 type ActionabilityResult =
-	/** `throughLabel`: the point is on one of the element's labels, which the element's box does not follow. */
-	| { ok: true; x: number; y: number; throughLabel?: true }
+	/** `label`: index of the element's label the point is on, which the element's box does not follow. */
+	| { ok: true; x: number; y: number; label?: number }
 	| {
 			ok: false;
 			reason: string;
@@ -194,6 +194,7 @@ interface PageGlobals {
 	File: new (parts: Uint8Array[], name: string, options: { type: string; lastModified?: number }) => unknown;
 	DataTransfer: new () => { items: { add(file: unknown): void }; files: unknown };
 	DragEvent: new (type: string, options: { bubbles: boolean; cancelable: boolean; dataTransfer: unknown }) => unknown;
+	HTMLLabelElement: { prototype: object };
 	MessageChannel: new () => {
 		port1: { onmessage: (() => void) | null; close(): void };
 		port2: { postMessage(message: null): void; close(): void };
@@ -332,7 +333,9 @@ interface ClickFlags {
 	viaLabel: boolean;
 	/** A click is about to go out: a labelled checkbox or radio hidden from the pointer may take it through its label. */
 	throughLabel: boolean;
-	/** The element is a label aimed at for its control: only a hit the label forwards, or one on that control, counts. */
+	/** Indices of the element's labels not to aim through. */
+	skipLabels?: number[];
+	/** The element is a label aimed at for its control: only a hit the label forwards counts. */
 	asLabel?: boolean;
 }
 
@@ -403,30 +406,31 @@ function checkClickActionable(
 		let current: PageElement | null = hit;
 		while (current && current !== owner) {
 			if (current.matches(interactiveContent)) return false;
-			// A label aimed at in its control's place must forward the click; a custom element inside it may hide
-			// interactive content in a closed shadow root.
-			if (asLabel && current.tagName.includes("-")) return false;
 			current = current.assignedSlot ?? current.parentElement ?? current.getRootNode().host ?? null;
 		}
 		return current === owner;
 	};
-	// A label's own checkbox or radio lying over it takes the label's left click in its place; a page's label may
-	// define a `control` of its own that is no element.
-	const labelled = viaLabel && throughLabel && element.matches("label") ? element.control : null;
-	const control =
-		typeof labelled?.matches === "function" && labelled.matches('input[type="checkbox"], input[type="radio"]')
-			? labelled
-			: null;
 	const onTarget = asLabel
-		? forwardedBy(element) || (control !== null && contains(control, topElement))
+		? forwardedBy(element)
 		: contains(element, topElement) ||
 			contains(topElement, element) ||
-			(viaLabel && Array.from(element.labels ?? []).some(forwardedBy)) ||
-			(control !== null && contains(control, topElement));
+			(viaLabel && Array.from(element.labels ?? []).some(forwardedBy));
+	// A label's own enabled checkbox or radio lying over it takes the label's left click in its place. The native
+	// getter reads it, since a page may give a label a `control` of its own.
+	const control =
+		!onTarget && !asLabel && viaLabel && throughLabel && element.matches("label")
+			? (Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(element) as
+					| PageElement
+					| null
+					| undefined)
+			: null;
+	const onControl =
+		!!control?.matches('input[type="checkbox"]:enabled, input[type="radio"]:enabled') &&
+		contains(control, topElement);
 	// A label whose point shows only something around it (a closed shadow root's host) cannot be checked, and is
 	// no cover to report.
 	if (asLabel && !onTarget && contains(topElement, element)) return { ok: false as const, reason: "label hidden" };
-	if (!onTarget) {
+	if (!onTarget && !onControl) {
 		const tag = topElement.tagName.toLowerCase();
 		const id = topElement.id ? `#${topElement.id}` : "";
 		const classes = Array.from(topElement.classList)
@@ -496,7 +500,10 @@ function checkClickTarget(
 		return result;
 	}
 	const asLabel: ClickFlags = { ...flags, asLabel: true };
-	for (const label of Array.from(element.labels ?? [])) {
+	const labels = Array.from(element.labels ?? []);
+	for (let index = 0; index < labels.length; index++) {
+		if (flags.skipLabels?.includes(index)) continue;
+		const label = labels[index];
 		// A label in an open modal dialog that leaves the control outside reaches a control the dialog made inert.
 		let modal: PageElement | null = label;
 		while (modal && !modal.matches(":modal")) {
@@ -516,7 +523,7 @@ function checkClickTarget(
 				ok: true as const,
 				x: through.x + box.left - rect.left,
 				y: through.y + box.top - rect.top,
-				throughLabel: true as const,
+				label: index,
 			};
 		}
 		// The label a user would click is covered: that is the refusal to report, and to wait out.
@@ -545,11 +552,12 @@ const clickActionableInPage = new Function(
 export async function isClickActionable(
 	handle: ElementHandle,
 	signal?: AbortSignal,
-	options: Pick<ClickAtOptions, "button"> & Partial<Pick<ClickFlags, "throughLabel">> = {},
+	options: Pick<ClickAtOptions, "button"> & Partial<Pick<ClickFlags, "throughLabel" | "skipLabels">> = {},
 ): Promise<ActionabilityResult> {
 	const flags: ClickFlags = {
 		viaLabel: (options.button ?? "left") === "left",
 		throughLabel: options.throughLabel ?? false,
+		skipLabels: options.skipLabels,
 	};
 	return await untilAborted(signal, () => handle.evaluate(clickActionableInPage, flags));
 }
@@ -563,6 +571,29 @@ function sameBox(previous: BoundingBox | null, current: BoundingBox | null): boo
 		Math.abs(previous.width - current.width) < 0.5 &&
 		Math.abs(previous.height - current.height) < 0.5
 	);
+}
+
+/**
+ * Whether label `index` of the element holds a closed shadow root: a page script sees only its host there, not what a
+ * point lands on inside it, which may be a link. The protocol's pierced read of the label's subtree shows those roots.
+ */
+async function labelHoldsClosedRoot(handle: ElementHandle, index: number, signal?: AbortSignal): Promise<boolean> {
+	const label = await untilAborted(signal, () =>
+		handle.evaluateHandle((el, i) => (el as unknown as PageElement).labels?.[i] ?? null, index),
+	);
+	try {
+		const objectId = label.remoteObject().objectId;
+		if (!objectId) return true;
+		const { node } = await untilAborted(signal, () =>
+			handle.frame.client.send("DOM.describeNode", { objectId, depth: -1, pierce: true }),
+		);
+		const holdsClosed = (node: Protocol.DOM.Node): boolean =>
+			(node.shadowRoots ?? []).some(root => root.shadowRootType === "closed" || holdsClosed(root)) ||
+			(node.children ?? []).some(holdsClosed);
+		return holdsClosed(node);
+	} finally {
+		await label.dispose();
+	}
 }
 
 async function actionableClickPoint(
@@ -582,27 +613,40 @@ async function actionableClickPoint(
 	let previous = await untilAborted(signal, () => handle.boundingBox());
 	let refusal: string | undefined;
 	let aimed: ClickPoint | undefined;
+	// Labels holding a closed shadow root, where what a point hits cannot be checked.
+	const opaque: number[] = [];
 	try {
 		while (true) {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => Bun.sleep(16));
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			const stable = sameBox(previous, current);
-			const result = await isClickActionable(handle, signal, { button: options.button, throughLabel: true });
+			const result = await isClickActionable(handle, signal, {
+				button: options.button,
+				throughLabel: true,
+				skipLabels: opaque,
+			});
 			if (!result.ok && result.detached) throw new ElementDetachedError(label);
 			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
 			const point =
 				result.ok && current
-					? { x: current.x + result.x, y: current.y + result.y, throughLabel: result.throughLabel }
+					? { x: current.x + result.x, y: current.y + result.y, label: result.label }
 					: undefined;
 			// A point on a label moves with the label, which `current` does not follow: it must hold still too.
 			const settled =
-				!(result.ok && result.throughLabel) ||
+				result.ok === false ||
+				result.label === undefined ||
 				(aimed !== undefined &&
 					point !== undefined &&
+					aimed.label === point.label &&
 					Math.abs(aimed.x - point.x) < 0.5 &&
 					Math.abs(aimed.y - point.y) < 0.5);
-			if (stable && settled && point) return point;
+			if (stable && settled && point) {
+				if (point.label === undefined || !(await labelHoldsClosedRoot(handle, point.label, signal))) return point;
+				opaque.push(point.label);
+				aimed = undefined;
+				continue;
+			}
 			aimed = point;
 			// A cover counts once the target holds still and any `waitUnobscured` grace is over.
 			if (stable && !result.ok && result.coveredBy && Date.now() >= coverDeadline) {
@@ -754,123 +798,122 @@ export async function clickElement(
 	options: ClickElementOptions = {},
 ): Promise<void> {
 	const point = await actionableClickPoint(handle, label, signal, options);
-	// A left click is the one a label forwards; `throughLabel` says the point is on one of the element's labels.
-	const watchArgs = {
-		overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(),
-		leftClick: (options.button ?? "left") === "left",
-		throughLabel: point.throughLabel === true,
-	};
+	// The label the point is on, in the target's place; a left click is the one a label forwards to its control.
+	const standIn = { label: point.label ?? -1, leftClick: (options.button ?? "left") === "left" };
 	const watch = await untilAborted(signal, () =>
-		handle.evaluateHandle((el, { overlayHostTag, leftClick, throughLabel }) => {
-			interface InputEvent {
-				type: string;
-				defaultPrevented: boolean;
-				composedPath(): unknown[];
-			}
-			interface Mutation {
-				type: string;
-				target: unknown;
-				addedNodes: ArrayLike<unknown>;
-				removedNodes: ArrayLike<unknown>;
-			}
-			type Listen = (type: string, listener: (event: InputEvent) => void, capture: boolean) => void;
-			const target = el as unknown as { addEventListener: Listen; removeEventListener: Listen };
-			const page = globalThis as unknown as {
-				addEventListener: Listen;
-				removeEventListener: Listen;
-				location: { href: string };
-				document: { documentElement: unknown };
-				MutationObserver: new (callback: (records: Mutation[]) => void) => {
-					observe(node: unknown, options: Record<string, boolean>): void;
-					disconnect(): void;
-				};
-			};
-			const isOverlayHost = (node: unknown) =>
-				typeof node === "object" &&
-				node !== null &&
-				"tagName" in node &&
-				typeof node.tagName === "string" &&
-				node.tagName.toLowerCase() === overlayHostTag;
-			// The overlay draws inside its host's closed shadow root, which the observer never sees; what it can see
-			// is the host itself coming, going, or changing its attributes.
-			const overlayOnly = (record: Mutation) => {
-				if (isOverlayHost(record.target)) return true;
-				if (record.type !== "childList") return false;
-				const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
-				return nodes.length > 0 && nodes.every(isOverlayHost);
-			};
-			const pointerDowns: InputEvent[] = [];
-			const href = page.location.href;
-			let changed = false;
-			// A left click on a checkbox or radio, or on a label of one, shows it reached the control by the control's
-			// own state, however the page routed the events: through a label, or from the control lying over its label.
-			const owner = el as unknown as PageElement;
-			const checkable = 'input[type="checkbox"], input[type="radio"]';
-			const labelled = leftClick && owner.matches("label") ? owner.control : null;
-			const control = typeof labelled?.matches === "function" && labelled.matches(checkable) ? labelled : null;
-			const box = !leftClick ? null : owner.matches(checkable) ? owner : control;
-			const wasChecked = box?.checked;
-			const state = {
-				get detached() {
-					return !(el as unknown as PageElement).isConnected;
-				},
-				reached: false,
-				// Read after the click: the page's handlers have run by then. A handler that replaced the element,
-				// changed the DOM, submitted a form or navigated also shows the page took the click,
-				// even when it re-rendered the target before the listeners saw it.
-				delivered: () =>
-					state.reached ||
-					pointerDowns.some(event => event.defaultPrevented) ||
-					state.detached ||
-					changed ||
-					(box !== null && box.checked !== wasChecked) ||
-					page.location.href !== href,
-				stop: () => {},
-			};
-			if (state.detached) return state;
-			const observer = new page.MutationObserver(records => {
-				if (!records.every(overlayOnly)) changed = true;
-			});
-			const onChange = () => {
-				changed = true;
-			};
-			const record = (event: InputEvent) => {
-				if (event.type === "pointerdown") pointerDowns.push(event);
-				else state.reached = true;
-			};
-			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
-			// the window's sees an event a page handler stops before it reaches the target. The element a click went to in
-			// the target's place, the label it was aimed through or a label's control lying over it, takes those events
-			// even when the control's state stays as it was, so it is listened on too.
-			const standIns = throughLabel ? Array.from(owner.labels ?? []) : control ? [control] : [];
-			const listened = [target, ...standIns.map(node => node as unknown as typeof target)];
-			const onPage = (event: InputEvent) => {
-				const path = event.composedPath();
-				if (listened.some(node => path.includes(node))) record(event);
-			};
-			const types = ["pointerdown", "mousedown", "click"];
-			const pageChanges = ["submit", "beforeunload", "pagehide"];
-			for (const type of types) {
-				for (const node of listened) node.addEventListener(type, record, true);
-				page.addEventListener(type, onPage, true);
-			}
-			for (const type of pageChanges) page.addEventListener(type, onChange, true);
-			observer.observe(page.document.documentElement, {
-				childList: true,
-				subtree: true,
-				attributes: true,
-				characterData: true,
-			});
-			state.stop = () => {
-				observer.disconnect();
-				for (const type of types) {
-					for (const node of listened) node.removeEventListener(type, record, true);
-					page.removeEventListener(type, onPage, true);
+		handle.evaluateHandle(
+			(el, { overlayHostTag, standIn }) => {
+				interface InputEvent {
+					type: string;
+					defaultPrevented: boolean;
+					composedPath(): unknown[];
 				}
-				for (const type of pageChanges) page.removeEventListener(type, onChange, true);
-			};
-			return state;
-		}, watchArgs),
+				interface Mutation {
+					type: string;
+					target: unknown;
+					addedNodes: ArrayLike<unknown>;
+					removedNodes: ArrayLike<unknown>;
+				}
+				type Listen = (type: string, listener: (event: InputEvent) => void, capture: boolean) => void;
+				const target = el as unknown as { addEventListener: Listen; removeEventListener: Listen };
+				const page = globalThis as unknown as {
+					addEventListener: Listen;
+					removeEventListener: Listen;
+					location: { href: string };
+					HTMLLabelElement: { prototype: object };
+					document: { documentElement: unknown };
+					MutationObserver: new (callback: (records: Mutation[]) => void) => {
+						observe(node: unknown, options: Record<string, boolean>): void;
+						disconnect(): void;
+					};
+				};
+				const isOverlayHost = (node: unknown) =>
+					typeof node === "object" &&
+					node !== null &&
+					"tagName" in node &&
+					typeof node.tagName === "string" &&
+					node.tagName.toLowerCase() === overlayHostTag;
+				// The overlay draws inside its host's closed shadow root, which the observer never sees; what it can see
+				// is the host itself coming, going, or changing its attributes.
+				const overlayOnly = (record: Mutation) => {
+					if (isOverlayHost(record.target)) return true;
+					if (record.type !== "childList") return false;
+					const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
+					return nodes.length > 0 && nodes.every(isOverlayHost);
+				};
+				const pointerDowns: InputEvent[] = [];
+				const href = page.location.href;
+				let changed = false;
+				const owner = el as unknown as PageElement;
+				const state = {
+					get detached() {
+						return !(el as unknown as PageElement).isConnected;
+					},
+					reached: false,
+					// Read after the click: the page's handlers have run by then. A handler that replaced the element,
+					// changed the DOM, submitted a form or navigated also shows the page took the click,
+					// even when it re-rendered the target before the listeners saw it.
+					delivered: () =>
+						state.reached ||
+						pointerDowns.some(event => event.defaultPrevented) ||
+						state.detached ||
+						changed ||
+						page.location.href !== href,
+					stop: () => {},
+				};
+				if (state.detached) return state;
+				const observer = new page.MutationObserver(records => {
+					if (!records.every(overlayOnly)) changed = true;
+				});
+				const onChange = () => {
+					changed = true;
+				};
+				const record = (event: InputEvent) => {
+					if (event.type === "pointerdown") pointerDowns.push(event);
+					else state.reached = true;
+				};
+				// The target's own listener sees events inside a closed shadow root, which the window's path hides;
+				// the window's sees an event a page handler stops before it reaches the target. The label the point was on
+				// in the target's place, or the control a label clicked forwards to, takes those events instead. The
+				// native getter reads that control, since a page may give a label a `control` of its own.
+				const other =
+					standIn.label >= 0
+						? (owner.labels?.[standIn.label] ?? null)
+						: standIn.leftClick && owner.matches("label")
+							? (Object.getOwnPropertyDescriptor(page.HTMLLabelElement.prototype, "control")?.get?.call(
+									owner,
+								) as PageElement | null | undefined)
+							: null;
+				const listened = other ? [target, other as unknown as typeof target] : [target];
+				const onPage = (event: InputEvent) => {
+					const path = event.composedPath();
+					if (listened.some(node => path.includes(node))) record(event);
+				};
+				const types = ["pointerdown", "mousedown", "click"];
+				const pageChanges = ["submit", "beforeunload", "pagehide"];
+				for (const type of types) {
+					for (const node of listened) node.addEventListener(type, record, true);
+					page.addEventListener(type, onPage, true);
+				}
+				for (const type of pageChanges) page.addEventListener(type, onChange, true);
+				observer.observe(page.document.documentElement, {
+					childList: true,
+					subtree: true,
+					attributes: true,
+					characterData: true,
+				});
+				state.stop = () => {
+					observer.disconnect();
+					for (const type of types) {
+						for (const node of listened) node.removeEventListener(type, record, true);
+						page.removeEventListener(type, onPage, true);
+					}
+					for (const type of pageChanges) page.removeEventListener(type, onChange, true);
+				};
+				return state;
+			},
+			{ overlayHostTag: OVERLAY_HOST_TAG.toLowerCase(), standIn },
+		),
 	);
 	const frame = handle.frame;
 	// The main frame outlives any press; a child frame's record is read once while the first press is down, since

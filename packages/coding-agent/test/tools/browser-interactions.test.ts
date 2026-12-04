@@ -1661,21 +1661,21 @@ return await tab.evaluate(refusals => ({
 	test("never aims a click at a label that cannot reach its hidden checkbox", async () => {
 		await withPage(async page => {
 			// #boxed and its label sit in the shadow root of a zero-size host, which clips them: the label's centre is
-			// the body's. #nested's label centre is a link in an open shadow root, #shut's a custom element with a closed
-			// one. #veiled and #faint are visible under their parent's ::after, not clipped, #faint despite a clip rule.
-			// #gone has no box, its label a page below. #closed and its label sit in a closed shadow root. #bar's
-			// `labels` throws. #inside sits in a modal dialog under an inert shell, which the dialog escapes; #outside is
-			// outside it, with its label inside; #stacked is in a second modal over the first.
+			// the body's. #nested's label centre is a link in an open shadow root. #veiled and #faint are visible under
+			// their parent's ::after, not clipped, #faint despite a clip rule. #gone has no box, its label a page below.
+			// #closed and its label sit in a closed shadow root. #bar's `labels` throws. #dim-label lies under its own
+			// disabled checkbox. #inside sits in a modal dialog under an inert shell, which the dialog escapes; #outside
+			// is outside it, with its label inside; #stacked is in a second modal over the first.
 			await page.setContent(`<style>.veil { position: relative; display: inline-block } .veil::after { content: ""; position: absolute; inset: -4px }</style>
 <input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
 <div inert><input type="checkbox" id="asleep" style="pointer-events:none"></div><label for="asleep">Asleep</label>
 <div style="interactivity: inert"><input type="checkbox" id="styled" style="pointer-events:none"></div><label for="styled">Styled</label>
 <div id="tiny" style="width: 0; height: 0; overflow: hidden"></div><div id="nest"></div><div id="sealed"></div>
-<input type="checkbox" id="shut" style="pointer-events:none"><label for="shut"><x-shut></x-shut></label>
 <div class="veil"><input type="checkbox" id="veiled"></div><label for="veiled">Veiled</label>
 <div class="veil"><input type="checkbox" id="faint" style="clip-path: inset(0)"></div><label for="faint">Faint</label>
 <div style="display: none"><input type="checkbox" id="gone"></div>
 <div role="toolbar" id="bar">Bar</div>
+<div style="position:relative"><input type="checkbox" disabled id="dim" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label id="dim-label" for="dim" style="display:inline-block;padding:8px 40px">Dim</label></div>
 <input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>
 <div inert><dialog id="modal"><input type="checkbox" id="inside" style="pointer-events:none"><label for="inside">Inside</label></dialog></div>
 <dialog id="upper"><input type="checkbox" id="stacked" style="pointer-events:none"><label for="stacked">Stacked</label></dialog>
@@ -1687,7 +1687,6 @@ return await tab.evaluate(refusals => ({
 	const nest = document.getElementById("nest").attachShadow({ mode: "open" });
 	nest.innerHTML = '<input type="checkbox" id="nested" style="pointer-events:none"><label for="nested"><span id="link"></span></label>';
 	nest.getElementById("link").attachShadow({ mode: "open" }).innerHTML = '<a href="#terms">the terms and conditions</a>';
-	document.querySelector("x-shut").attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms">the terms and conditions</a>';
 	const sealed = document.getElementById("sealed").attachShadow({ mode: "closed" });
 	sealed.innerHTML = '<input type="checkbox" id="closed" style="pointer-events:none"><label for="closed">Closed</label>';
 	Object.defineProperty(document.getElementById("bar"), "labels", { get() { throw new Error("unresolved"); } });
@@ -1700,10 +1699,10 @@ return await tab.evaluate(refusals => ({
 					: await page.$(`#${id}`);
 				if (!handle) throw new Error(`#${id} missing`);
 				const result = await isClickActionable(handle as ElementHandle, undefined, { throughLabel: true });
-				aims[id] = result.ok ? (result.throughLabel ? "label" : "point") : result.reason;
+				aims[id] = result.ok ? (result.label === undefined ? "point" : "label") : result.reason;
 				await handle.dispose();
 			};
-			for (const id of ["off", "asleep", "styled", "boxed", "nested", "shut", "closed", "veiled", "faint"]) {
+			for (const id of ["off", "asleep", "styled", "boxed", "nested", "closed", "veiled", "faint", "dim-label"]) {
 				await aim(id);
 			}
 			for (const id of ["gone", "bar", "live"]) await aim(id);
@@ -1718,10 +1717,10 @@ return await tab.evaluate(refusals => ({
 				styled: "pointer-events:none",
 				boxed: "covered",
 				nested: "covered",
-				shut: "covered",
 				closed: "pointer-events:none",
 				veiled: "point",
 				faint: "point",
+				"dim-label": "covered",
 				gone: "zero-size",
 				bar: "point",
 				live: "label",
@@ -1733,20 +1732,47 @@ return await tab.evaluate(refusals => ({
 		});
 	}, 30_000);
 
+	test("aims past a label holding a closed shadow root, where its point cannot be checked", async () => {
+		await withPage(async page => {
+			// A plain <span> in each first label hosts a closed shadow root with a link at the label's centre. #shut
+			// has no other label; #twice has a plain second one.
+			await page.setContent(`<input type="checkbox" id="shut" style="pointer-events:none"><label for="shut"><span></span></label>
+<input type="checkbox" id="twice" style="pointer-events:none"><label for="twice"><span></span></label><label for="twice">Twice</label>`);
+			await page.evaluate(`window.linkClicks = 0;
+for (const span of document.querySelectorAll("label span")) {
+	span.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault(); window.linkClicks++">the terms and conditions</a>';
+}`);
+			const [shut, twice] = await Promise.all(["#shut", "#twice"].map(selector => page.$(selector)));
+			if (!shut || !twice) throw new Error("fixture missing");
+			const refused = await clickElement(shut, "shut", AbortSignal.timeout(1_000)).then(
+				() => "clicked",
+				(error: Error) => (error instanceof ClickRefusedError ? error.refusal : error.message),
+			);
+			await clickElement(twice, "twice");
+			expect({ refused, state: await page.evaluate("[shut.checked, twice.checked, linkClicks]") }).toEqual({
+				refused: "pointer-events:none",
+				state: [false, true, 0],
+			});
+			await Promise.all([shut.dispose(), twice.dispose()]);
+		});
+	}, 30_000);
+
 	test("confirms a click a label or its own checkbox takes in the other's place", async () => {
 		await withPage(async page => {
 			// #managed's label cancels its click and sets the box itself, so no click reaches the input. #picked, already
 			// checked, lies over its label and takes its click without changing state; #kept, already checked and
 			// hidden, has a label that cancels its click. #ctl and the label #odd carry a `control` that is no element;
-			// #wrong's throws, and it takes a right click.
+			// #wrong's throws. `hits` counts trusted clicks by target, so delivery is proven apart from any page change.
 			await page.setContent(`<input type="checkbox" id="managed" style="pointer-events:none">
-<label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>
+<label id="managed-label" for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>
 <div style="position:relative"><input type="radio" checked id="picked" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1"><label for="picked" style="display:inline-block;padding:8px 40px">Picked</label></div>
-<input type="radio" checked id="kept" style="pointer-events:none"><label for="kept" onclick="event.preventDefault(); this.dataset.clicked = 'yes'">Kept</label>
-<button id="ctl" onclick="this.dataset.clicked = 'yes'">Ctl</button>
-<label id="odd" onclick="this.dataset.clicked = 'yes'">Odd</label>
-<label id="wrong" oncontextmenu="event.preventDefault(); this.dataset.clicked = 'yes'">Wrong</label>`);
-			await page.evaluate(`ctl.control = "not an element";
+<input type="radio" checked id="kept" style="pointer-events:none"><label id="kept-label" for="kept" onclick="event.preventDefault()">Kept</label>
+<button id="ctl">Ctl</button>
+<label id="odd">Odd</label>
+<label id="wrong">Wrong</label>`);
+			await page.evaluate(`window.hits = {};
+document.addEventListener("click", event => { if (event.isTrusted && event.target.id) hits[event.target.id] = (hits[event.target.id] ?? 0) + 1; }, true);
+ctl.control = "not an element";
 Object.defineProperty(odd, "control", { get: () => "a controller" });
 Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved"); } });`);
 			// In a closed shadow root, where the window's event path names only the host: a label its own checkbox lies
@@ -1769,12 +1795,14 @@ Object.defineProperty(wrong, "control", { get() { throw new Error("unresolved");
 			await clickElement(kept, "kept");
 			await clickElement(ctl, "ctl");
 			await clickElement(odd, "odd");
-			await clickElement(wrong, "wrong", undefined, { button: "right" });
-			expect(
-				await page.evaluate(
-					`[overBox.checked, managed.checked, ...[kept, ctl, odd, wrong].map(node => (node.labels?.[0] ?? node).dataset.clicked)]`,
-				),
-			).toEqual([true, true, "yes", "yes", "yes", "yes"]);
+			await clickElement(wrong, "wrong");
+			expect(await page.evaluate("[overBox.checked, managed.checked, picked.checked, kept.checked, hits]")).toEqual([
+				true,
+				true,
+				true,
+				true,
+				{ "managed-label": 1, picked: 1, "kept-label": 1, ctl: 1, odd: 1, wrong: 1 },
+			]);
 			await Promise.all([label, managed, picked, kept, ctl, odd, wrong].map(handle => handle.dispose()));
 		});
 	}, 30_000);
