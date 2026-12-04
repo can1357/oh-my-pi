@@ -1086,6 +1086,21 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
 	});
 
+	test("keeps TypeScript selections scoped to their nested project", async () => {
+		const a = path.join(cwd, "a");
+		const b = path.join(cwd, "b");
+		for (const project of [a, b]) await localBin(project, ["tsc", "typescript-language-server"]);
+		await Bun.write(path.join(a, "node_modules", "typescript", "package.json"), '{"version":"7.0.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');
+		await Bun.write(path.join(b, "node_modules", "typescript", "lib", "tsserver.js"), "");
+
+		const config = await loadConfigAsync(cwd);
+		const forFile = (file: string) => getServersForFile(config, file).map(([name]) => name);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+		expect(forFile(path.join(b, "main.ts"))).toEqual(["typescript-language-server"]);
+		expect(forFile(path.join(a, "main.ts"))).toEqual(["typescript-native"]);
+	});
+
 	test("selects the native server in each nested TypeScript 7 project", async () => {
 		const a = path.join(cwd, "a");
 		const b = path.join(cwd, "b");
