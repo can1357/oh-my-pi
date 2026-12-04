@@ -40,12 +40,12 @@ const SSE = new TextEncoder().encode(
 		.join(""),
 );
 
-function claude(baseUrl: string, id = "claude-opus-4-8"): Model<"anthropic-messages"> {
+function claude(baseUrl: string, id = "claude-opus-4-8", provider = "anthropic"): Model<"anthropic-messages"> {
 	return buildModel({
 		id,
 		name: "Claude Opus 4.8",
 		api: "anthropic-messages",
-		provider: "anthropic",
+		provider,
 		baseUrl,
 		reasoning: true,
 		input: ["text"],
@@ -80,7 +80,12 @@ function assistant(
 	};
 }
 
-async function send(messages: Context["messages"], options: AnthropicOptions = {}, reader?: string): Promise<string> {
+async function send(
+	messages: Context["messages"],
+	options: AnthropicOptions = {},
+	reader?: string,
+	provider?: string,
+): Promise<string> {
 	let requestBody: unknown;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -91,7 +96,7 @@ async function send(messages: Context["messages"], options: AnthropicOptions = {
 		},
 	});
 	try {
-		const model = claude(server.url.toString(), reader);
+		const model = claude(server.url.toString(), reader, provider);
 		await streamAnthropic(model, { messages }, { apiKey: "sk-test", ...options }).result();
 		if (requestBody === undefined) throw new Error("the Anthropic stub received no request");
 		return JSON.stringify(requestBody);
@@ -236,30 +241,37 @@ describe("Claude history on the Anthropic wire", () => {
 		else expect(body).not.toContain(FOREIGN_THINKING);
 	});
 
-	it("drops the thinking of a turn requested and served as ids the catalog does not know", async () => {
-		const body = await send([
-			{ role: "user", content: "Fix the parser.", timestamp: 0 },
-			{
-				...assistant(
-					[
-						{ type: "thinking", thinking: FOREIGN_THINKING, thinkingSignature: "sig_unknown" },
-						{ type: "toolCall", id: "toolu_unknown", name: "read", arguments: { path: "config.ts" } },
-					],
-					"anthropic-messages",
-					"anthropic",
-					"mystery-model-a",
-				),
-				upstreamModel: "mystery-model-b",
-			},
-			{
-				role: "toolResult",
-				toolCallId: "toolu_unknown",
-				toolName: "read",
-				content: [{ type: "text", text: "export const config = {};" }],
-				isError: false,
-				timestamp: 2,
-			},
-		]);
+	// The catalog leaves GitLab Duo's Claude aliases unclassified but gives them Claude's input classifier. The reader
+	// drops thinking it did not write, and two unclassed ids must not count as the same model.
+	it("drops the thinking when a GitLab Duo Claude alias reads a turn that another unclassed id served", async () => {
+		const body = await send(
+			[
+				{ role: "user", content: "Fix the parser.", timestamp: 0 },
+				{
+					...assistant(
+						[
+							{ type: "thinking", thinking: FOREIGN_THINKING, thinkingSignature: "sig_duo" },
+							{ type: "toolCall", id: "toolu_duo", name: "read", arguments: { path: "config.ts" } },
+						],
+						"anthropic-messages",
+						"gitlab-duo",
+						"duo-chat-opus-4-6",
+					),
+					upstreamModel: "duo-chat-opus-4-5",
+				},
+				{
+					role: "toolResult",
+					toolCallId: "toolu_duo",
+					toolName: "read",
+					content: [{ type: "text", text: "export const config = {};" }],
+					isError: false,
+					timestamp: 2,
+				},
+			],
+			{},
+			"duo-chat-opus-4-6",
+			"gitlab-duo",
+		);
 
 		expect(body).not.toContain(FOREIGN_THINKING);
 		expect(body).toContain('"type":"tool_use"');
