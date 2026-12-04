@@ -88,7 +88,12 @@ import {
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
-import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import {
+	type CustomMessageEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type ServiceTierChangeEntry,
+	type SessionEntry,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -283,6 +288,40 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 		if (isSkippedToolResult(result)) return undefined;
 	}
 	return start;
+}
+
+/**
+ * Newest `service_tier_change` inside the doomed entry's subtree, if any. A user
+ * tier choice (e.g. `/fast` off) landing while a rollback's synchronization
+ * awaited sits inside that subtree and `discardEntryDurably()` only reparents
+ * direct metadata children, so the newest entry must be re-journaled on the
+ * surviving branch or a resume restores the pre-rollback tier.
+ */
+function newestSubtreeServiceTier(sessionManager: SessionManager, entryId: string): ServiceTierChangeEntry | undefined {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return undefined;
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return undefined;
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	let newest: ServiceTierChangeEntry | undefined;
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && entry.type === "service_tier_change") {
+			newest = entry;
+		}
+	}
+	return newest;
 }
 
 /** Result shape shared with automatic maintenance recovery. */
@@ -2596,6 +2635,12 @@ export class TurnRecovery {
 				// the active model, and the previous model is already reinstated here, so
 				// the entry matches what the surviving hop journaled.
 				this.#host.setThinkingLevel(currentThinkingLevel);
+				// A user service-tier choice (e.g. Fast toggled off) landing while the
+				// synchronization awaited lives inside the subtree this discard removes;
+				// `discardEntryDurably()` preserves only direct metadata children, so a
+				// tier entry below the hop's `thinking_level_change` would fall off the
+				// active branch and a resume would restore the pre-rollback tier.
+				const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, appendedModelChangeId);
 				// Durably discard the cancelled fallback `model_change`: moving only the
 				// in-memory leaf is lost on reload, because the loader selects the last
 				// physical journal entry and would resurrect the cancelled selection.
@@ -2607,14 +2652,21 @@ export class TurnRecovery {
 				// and its effort, and the cancelled hop's saved level must not overwrite
 				// it.
 				if (generation !== this.#fallbackGeneration || this.#host.model() !== previousModel) return false;
+				// Re-journal the preserved tier choice on the surviving branch (live
+				// state already holds it; this only keeps replay faithful).
+				if (preservedTier) this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
 				// The pre-swap synchronization may already have committed the candidate's
 				// base prompt (edit-mode or inline-descriptor change) before cancellation
 				// landed. The model restore reconciles archive/think-tool state only, so
 				// rebuild here to put the previous model's prompt surface back.
-				// The rebuild awaits: forward the ownership predicate so a stale
-				// rebuild (a newer selection landing mid-render) is rejected before
+				// The rebuild awaits: forward a model-specific ownership predicate so a
+				// stale rebuild (a newer selection landing mid-render) is rejected before
 				// it can journal the cancelled hop's prompt surface over newer state.
-				await this.#host.refreshBaseSystemPrompt(() => generation === this.#fallbackGeneration);
+				// The model comparison, not `#fallbackGeneration`: an effort-only change
+				// advances the generation without scheduling another synchronization, so
+				// gating on the generation would skip this rebuild and leave the restored
+				// model carrying the cancelled candidate's edit-mode/template prompt.
+				await this.#host.refreshBaseSystemPrompt(() => this.#host.model() === previousModel);
 			}
 			return false;
 		}
@@ -3048,6 +3100,11 @@ export class TurnRecovery {
 			// and the fallback model is already reinstated here, so the entry matches what
 			// the fallback hop journaled.
 			this.#host.setThinkingLevel(currentThinkingLevel);
+			// A user service-tier choice (e.g. Fast toggled off) landing while the
+			// synchronization awaited lives inside the subtree this discard removes;
+			// capture it so it can be re-journaled on the surviving branch after the
+			// discard, keeping replay faithful to the user's newer selection.
+			const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, primaryChangeEntryId);
 			// Durably discard the restore attempt's journal entries (the primary's
 			// ordinary `model_change`, the thinking-level writes under it, and the
 			// them on the branch cleared `preFallbackThinking` in
@@ -3065,14 +3122,21 @@ export class TurnRecovery {
 			// the active model here; a newer explicit selection owns both the model
 			// and its effort, and the fallback's saved level must not overwrite it.
 			if (generation !== this.#fallbackGeneration || this.#host.model() !== currentModel) return false;
+			// Re-journal the preserved tier choice on the surviving branch (live
+			// state already holds it; this only keeps replay faithful).
+			if (preservedTier) this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
 			// The pre-cancellation synchronization may already have committed the
 			// primary's base prompt (edit-mode or inline-descriptor change). The
 			// fallback model restore reconciles archive/think-tool state only, so
 			// rebuild here to put the fallback's prompt surface back; otherwise the
 			// next request keeps the primary's editing/tool instructions. The
-			// rebuild awaits: forward the ownership predicate so a stale rebuild is
-			// rejected before commit.
-			await this.#host.refreshBaseSystemPrompt(() => generation === this.#fallbackGeneration);
+			// rebuild awaits: forward a model-specific ownership predicate so a stale
+			// rebuild is rejected before commit. The model comparison, not
+			// `#fallbackGeneration`: an effort-only change advances the generation
+			// without scheduling another synchronization, so gating on the generation
+			// would skip this rebuild and leave the restored fallback carrying the
+			// primary's editing/tool instructions.
+			await this.#host.refreshBaseSystemPrompt(() => this.#host.model() === currentModel);
 			return false;
 		}
 		return true;
