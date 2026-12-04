@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude's `reasoning_extraction` refusal recovery now also leaves out unsigned thinking that sat beside signed thinking in one assistant message (e.g. a gateway that failed over mid-stream), instead of resending it as text on every request ([#21745](https://github.com/can1357/oh-my-pi/issues/21745)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

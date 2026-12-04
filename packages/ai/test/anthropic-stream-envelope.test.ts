@@ -905,7 +905,7 @@ describe("anthropic stream envelope handling", () => {
 
 	describe("demoted cross-model reasoning", () => {
 		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
-		// so both replay as text. Opus signed its own turn here: its unsigned block is the turn's own.
+		// so both replay as text. Opus's unsigned block beside its signed one replays as text too.
 		const assistant = (
 			api: AssistantMessage["api"],
 			provider: string,
@@ -963,7 +963,7 @@ describe("anthropic stream envelope handling", () => {
 			return JSON.stringify(calls[0]?.params);
 		};
 
-		it("reports the other models' reasoning a refused request replayed as text", async () => {
+		it("reports the reasoning a refused request replayed as text", async () => {
 			const { client, calls } = refusingClient();
 			const result = await streamAnthropic(model, reasoningContext, { client }).result();
 
@@ -972,17 +972,20 @@ describe("anthropic stream envelope handling", () => {
 				expect(sent).toContain(reasoning);
 			}
 			expect(result.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(result.demotedReasoningBlocks).toBe(2);
+			expect(result.demotedReasoningBlocks).toBe(3);
 		});
 
-		it("leaves other models' reasoning out under omitDemotedReasoning and keeps a turn's own", async () => {
+		it("leaves reasoning replayed as text out under omitDemotedReasoning and keeps signed thinking", async () => {
 			const { client, calls } = refusingClient();
 			const result = await streamAnthropic(model, reasoningContext, { client, omitDemotedReasoning: true }).result();
 
 			const sent = sentBody(calls);
-			expect(sent).not.toContain("gemini private plan");
-			expect(sent).not.toContain("kimi private plan");
-			for (const kept of ["Gemini answer", "Kimi answer", "opus signed plan", "opus unsigned note"]) {
+			// Unsigned thinking beside signed thinking (#21745): a gateway that fails over inside
+			// one stream leaves the failed attempt's reasoning unsigned in the same message.
+			for (const omitted of ["gemini private plan", "kimi private plan", "opus unsigned note"]) {
+				expect(sent).not.toContain(omitted);
+			}
+			for (const kept of ["Gemini answer", "Kimi answer", "opus signed plan", "Opus answer"]) {
 				expect(sent).toContain(kept);
 			}
 			expect(result.stopReason).toBe("error");
@@ -1058,7 +1061,7 @@ describe("anthropic stream envelope handling", () => {
 				fallback_credit_token: "fct_carried",
 			});
 			const refused = await streamAnthropic(model, reasoningContext, { client: refusing.client }).result();
-			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(2);
+			expect(refused.fallbackCreditHandle?.demotedReasoningBlocks).toBe(3);
 
 			// The fallback model replays the frozen body, which carries the same reasoning.
 			const redeeming = refusingClient();
@@ -1069,7 +1072,7 @@ describe("anthropic stream envelope handling", () => {
 
 			expect(sentBody(redeeming.calls)).toContain("fct_carried");
 			expect(redeemed.errorMessage).toBe("Refusal (reasoning_extraction)");
-			expect(redeemed.demotedReasoningBlocks).toBe(2);
+			expect(redeemed.demotedReasoningBlocks).toBe(3);
 		});
 	});
 
