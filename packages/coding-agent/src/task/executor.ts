@@ -3157,6 +3157,9 @@ async function driveSessionToResult(
 			}
 		};
 
+		// A yield the cap stops the run behind may predate the work the refused call was for.
+		let modelCallCapRefusedAfterYield = false;
+
 		// Yield ladder + quiescence barrier (structured concurrency), one
 		// loop: a turn without a yield first waits for its run to end, then
 		// spends reminders only after there is nothing left to wait for.
@@ -3186,10 +3189,16 @@ async function driveSessionToResult(
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
-				if (modelCallCapReached()) break;
+				if (modelCallCapReached()) {
+					modelCallCapRefusedAfterYield = monitor.yieldCalled();
+					break;
+				}
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
-					if (modelCallCapReached()) break;
+					if (modelCallCapReached()) {
+						modelCallCapRefusedAfterYield = monitor.yieldCalled();
+						break;
+					}
 					if (
 						!monitor.yieldCalled() &&
 						(monitor.budgetStopRequested() ||
@@ -3305,9 +3314,10 @@ async function driveSessionToResult(
 		}
 
 		// A cap refused a request mid-run (the loop stops before the model call
-		// without throwing): its message is why the run produced no result.
+		// without throwing): its message is why the run produced no result, or
+		// why a yield made before the refusal is kept only as failed-run salvage.
 		const refusal = requestCapRefusal();
-		if (!delivered && refusal && !aborted) {
+		if (refusal && !aborted && (!delivered || modelCallCapRefusedAfterYield)) {
 			exitCode = 1;
 			error ??= refusal.message;
 		}

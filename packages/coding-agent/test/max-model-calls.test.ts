@@ -476,6 +476,45 @@ it("(e4) keeps the call spent by a prompt in the successful switch reconciler", 
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
+it("(e4) keeps the call spent by a prompt the accepted cwd change starts in the target file", async () => {
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	await using harness = createSession([callTool("target-tool"), answer], makeSettings(1), {
+		persistent: true,
+		waitForTool: () => {
+			toolStarted.resolve();
+			return finishTool.promise;
+		},
+	});
+	const { session, provider } = harness;
+	await session.sessionManager.ensureOnDisk();
+	using targetCwd = TempDir.createSync("@omp-model-call-switch-");
+	const other = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await other.ensureOnDisk();
+	const target = other.getSessionFile()!;
+	await other.close();
+	let prompted: Promise<boolean> | undefined;
+	const onCwdChange = vi.fn(async () => {
+		expect(session.sessionFile).toBe(target);
+		prompted = session.prompt("Run the tool in the target session");
+		await toolStarted.promise;
+		return true;
+	});
+	session.setSessionSwitchReconciler(async () => finishTool.resolve());
+
+	try {
+		expect(await session.switchSession(target, { onCwdChange })).toBe(true);
+	} finally {
+		finishTool.resolve();
+	}
+	expect(onCwdChange).toHaveBeenCalledTimes(1);
+	expect(await prompted).toBe(true);
+	await session.waitForIdle();
+	expect(harness.toolExecutions).toEqual(["target-tool"]);
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
 it.each(["fork", "entry fork", "branch", "/btw branch"] as const)(
 	"(e) keeps the spent call across %s and gives the next prompt a fresh count",
 	async boundary => {
