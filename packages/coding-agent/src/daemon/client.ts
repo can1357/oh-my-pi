@@ -188,8 +188,10 @@ function dial(): Promise<IpcConnection> {
  */
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
-	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	const runtimeDir = path.resolve(daemonDir());
+	const cwd = spawn.cwd ?? runtimeDir;
+	// The child must bind the endpoint the parent is dialing, regardless of its own cwd or config root.
+	const env = workerEnvFromParent({ [DAEMON_DIR_ENV]: runtimeDir });
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });
