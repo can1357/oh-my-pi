@@ -79,7 +79,7 @@ export const webSearchSchema = type({
 export type SearchToolParams = typeof webSearchSchema.infer;
 
 export interface SearchQueryParams extends Omit<SearchToolParams, "provider"> {
-	/** Catalog selector for one-shot CLI searches; wins over `provider`. */
+	/** Catalog selector for one-shot CLI searches; wins over `provider` and runs even if `providers.webSearchExclude` lists it. */
 	model?: string;
 	/**
 	 * Per-request search provider. Explicit selection is terminal: it bypasses the
