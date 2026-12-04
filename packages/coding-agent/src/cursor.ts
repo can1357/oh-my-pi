@@ -361,7 +361,13 @@ async function executeTool(
 	// not `undefined`, or ArkType validation rejects the call.
 	const toolArgs = omitUndefinedArgs(args);
 
-	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
+	options.emitEvent?.({
+		type: "tool_execution_start",
+		toolCallId,
+		toolName,
+		args: toolArgs,
+		isExtensionTool: tool.isExtensionTool?.() === true,
+	});
 
 	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
 		? partialResult => {
@@ -835,7 +841,13 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			timeout: timeoutSeconds,
 		});
 
-		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: toolArgs });
+		this.options.emitEvent?.({
+			type: "tool_execution_start",
+			toolCallId,
+			toolName,
+			args: toolArgs,
+			isExtensionTool: tool.isExtensionTool?.() === true,
+		});
 
 		let rawText = "";
 		let sanitizedRawText = "";
