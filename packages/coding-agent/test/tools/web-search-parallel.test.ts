@@ -2,8 +2,6 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, v
 import { AuthStorage, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import type { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { searchWithParallel } from "@oh-my-pi/pi-coding-agent/web/parallel";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { ParallelProvider, searchParallel } from "@oh-my-pi/pi-coding-agent/web/search/providers/parallel";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
@@ -15,7 +13,7 @@ const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
 afterAll(() => anonymous.close());
 
-const endpoint = "https://api.parallel.ai/v1beta/search";
+const endpoint = "https://api.parallel.ai/v1/search";
 const article = {
 	title: "Parallel result",
 	url: "https://example.com/article",
@@ -29,12 +27,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", excerpts: { max_chars_per_result: 10_000 } };
-const oauth = {
-	listAuthCredentials: async () => [
-		{ id: 1, credential: { type: "oauth", access: "token", expires: Date.now() + 60_000, accountId: "account" } },
-	],
-} as unknown as AgentStorage;
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -81,19 +74,6 @@ afterEach(() => {
 });
 
 describe("Parallel REST", () => {
-	it("serializes an OAuth search and maps excerpts, warnings, and usage", async () => {
-		const usage = [{ name: "sku_search", count: 1 }];
-		const f = fixture(() => Response.json({ ...payload, warnings: null, usage }));
-		const result = await searchWithParallel("query", ["query"], { fetch: f.fetch }, oauth);
-		expect(f.request().body).toEqual({ objective: "query", search_queries: ["query"], ...defaults });
-		expect(result).toEqual({
-			requestId: "search-1",
-			sources: [{ ...source, excerpts: article.excerpts }],
-			warnings: [],
-			usage,
-		});
-	});
-
 	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {
 		const f = fixture();
 		expect(await searchParallel({ query: "query", fetch: f.fetch }, restKey())).toMatchObject({
@@ -103,8 +83,9 @@ describe("Parallel REST", () => {
 		});
 		expect(f.request()).toMatchObject({
 			url: endpoint,
-			headers: { "x-api-key": "parallel-key", "parallel-beta": "search-extract-2025-10-10" },
+			headers: { "x-api-key": "parallel-key" },
 		});
+		expect(new Headers(f.request().headers).has("parallel-beta")).toBe(false);
 	});
 
 	const policies = [
@@ -135,7 +116,7 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				source_policy: policy,
+				advanced_settings: { source_policy: policy },
 			});
 		},
 	);
@@ -182,7 +163,7 @@ describe("anonymous Parallel MCP", () => {
 			fetch: f.fetch,
 		});
 		expect(f.request()).toEqual({
-			url: "https://search.parallel.ai/mcp",
+			url: "https://mcp.parallel.ai/mcp",
 			headers: {
 				"Content-Type": "application/json",
 				Accept: "application/json, text/event-stream",

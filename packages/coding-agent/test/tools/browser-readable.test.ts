@@ -13,6 +13,22 @@ describe("browser readable extraction", () => {
 		expect(result?.[format]).toContain(body);
 	});
 
+	const signInPage = (bodyAttributes = "") =>
+		`<!doctype html><html><head><title>Sign in</title></head><body${bodyAttributes}><h1>Sign in</h1><form style="--display: none"><label>Email <input name="email"></label><label>Password <input type="password"></label><p hidden>Wrong password.</p><div style="color: red; display: none !important">Locked.</div><details><summary>Trouble?</summary>Reset it.</details><iframe>Fallback warning</iframe><button>Sign in</button></form><script type="application/json">{"state":"ready"}</script></body></html>`;
+
+	it.each([
+		["text", "Sign in\n\nEmail Password\n\nTrouble?\n\nSign in"],
+		["markdown", "# Sign in\n\nEmail Password\n\n**Trouble?**\n\nSign in"],
+	] as const)("falls back to the shown page %s when Readability finds no article", async (format, expected) => {
+		const result = await extractReadableFromHtml(signInPage(), "https://example.com/login", format);
+		expect(result?.title).toBe("Sign in");
+		expect(result?.[format]).toBe(expected);
+	});
+
+	it("finds no content when Readability finds no article in a hidden body", async () => {
+		expect(await extractReadableFromHtml(signInPage(" hidden"), "https://example.com/login", "text")).toBeNull();
+	});
+
 	it("scopes extraction to a selector", async () => {
 		const html = `<main>
 			<section id="first"><h1>First</h1><p>Keep me.</p></section>

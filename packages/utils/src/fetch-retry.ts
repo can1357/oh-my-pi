@@ -18,8 +18,10 @@ const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mi
 // remainders ("Resets in 3 days", "Resets in 2hr 15min", "Resets in 45min").
 const WILL_RESET_IN_PATTERN =
 	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
-// OpenCode Go compound remainder: "Resets in 2hr 15min".
-const RESET_IN_HR_MIN_PATTERN = /resets?\s+in\s+~?\s*(\d+(?:\.\d+)?)\s*hr\s*(\d+(?:\.\d+)?)\s*min\b/i;
+// Compound hours-and-minutes remainder: OpenCode Go "Resets in 2hr 15min",
+// Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute".
+const RESET_IN_HR_MIN_PATTERN =
+	/resets?\s+in\s+~?\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\s*(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/i;
 // "Your limit will reset at 2026-09-01 09:44:51" / "reset at 2026-09-01T09:44:51Z" / "rests until 2026-11-25T14:30:00Z"
 const WILL_RESET_AT_PATTERN =
 	/\b(?:(?:will\s+)?reset at|rests until)\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i;
@@ -208,15 +210,14 @@ export function extractRetryHint(
 			else considerNaive(parsed - Date.now());
 		}
 	}
-	// OpenCode Go compound remainder ("Resets in 2hr 15min"): the generic
-	// pattern only captures the leading "2hr", so add the trailing minutes.
+	// Compound remainder ("Resets in 2hr 15min", "reset in 9 hours 45 minutes"):
+	// the generic pattern only captures the leading hours, so add the minutes.
 	const compoundResetMatch = hasStructuredQuotaDelay ? null : RESET_IN_HR_MIN_PATTERN.exec(body);
 	if (compoundResetMatch?.[1] && compoundResetMatch[2]) {
 		const hours = Number.parseFloat(compoundResetMatch[1]);
 		const minutes = Number.parseFloat(compoundResetMatch[2]);
-		if (Number.isFinite(hours) && Number.isFinite(minutes) && hours >= 0 && minutes > 0) {
-			consider(hours * 60 * 60_000 + minutes * 60_000);
-		}
+		const totalMs = (hours * 60 + minutes) * 60_000;
+		if (Number.isFinite(totalMs) && hours >= 0 && minutes >= 0 && totalMs > 0) consider(totalMs);
 	}
 	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
 	if (accountResetMatch?.[1]) {
@@ -583,7 +584,7 @@ export function isUnexpectedSocketCloseMessage(message: string): boolean {
 }
 
 const TRANSIENT_MESSAGE_PATTERN =
-	/overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|unable to connect|fetch failed|network error|stream stall|other side closed|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)/i;
+	/overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|unable to connect|fetch failed|network error|stream stall|other side closed|socket hang up|tls handshake (?:failed|timed? ?out|error)|disconnected before secure tls connection was established|\bFailedToOpenSocket\b|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)/i;
 
 const VALIDATION_MESSAGE_PATTERN =
 	/invalid|validation|bad request|unsupported|schema|missing required|not found|unauthorized|forbidden/i;

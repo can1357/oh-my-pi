@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent, TextContent, Usage } from "@oh-my-pi/pi-ai";
 import { isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
@@ -72,6 +73,8 @@ const toolResult = (toolCallId: string, toolName: string, text: string, details?
 /** Write a session `<root>/sessions/<name>` whose header is `id` and cwd is `<root>/project`. */
 async function writeSource(root: string, id: string, entries: readonly Json[], name = "source.jsonl") {
 	const cwd = path.join(root, "project");
+	// A missing cwd makes the opened session fall back. Its forks then go to the agent dir's session store.
+	await fs.mkdir(cwd, { recursive: true });
 	const sessionDir = path.join(root, "sessions");
 	const sourceFile = path.join(sessionDir, name);
 	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd };
@@ -353,9 +356,13 @@ describe("SessionManager.forkFrom", () => {
 		expect((await headerOf(copy.file))?.inheritedThroughEntryId).toBe("a1");
 		// A branch ending before the boundary drops it; the header marker must carry the prefix instead.
 		const branched = await open();
-		expect((await headerOf(branched.createBranchedSession("u1")))?.inheritedThroughEntryId).toBe("u1");
+		const branchedFile = branched.createBranchedSession("u1");
+		expect(path.dirname(branchedFile!)).toBe(source.sessionDir);
+		expect((await headerOf(branchedFile))?.inheritedThroughEntryId).toBe("u1");
 		const forked = await open();
-		expect((await headerOf((await forked.fork())?.newSessionFile))?.inheritedThroughEntryId).toBe("a1");
+		const forkedFile = (await forked.fork())?.newSessionFile;
+		expect(path.dirname(forkedFile!)).toBe(source.sessionDir);
+		expect((await headerOf(forkedFile))?.inheritedThroughEntryId).toBe("a1");
 		await Promise.all([copy.manager.close(), branched.close(), forked.close()]);
 	});
 

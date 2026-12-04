@@ -35,6 +35,12 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "rio", COLORTERM: "truecolor" }, "rio"],
 		[{ TERM_PROGRAM: "tern", TERM: "xterm-256color" }, "tern"],
 		[{ TERM_PROGRAM: "otty" }, "otty"],
+		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
+		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],
+		// Alacritty started from an iTerm2 shell keeps iTerm2's TERM_PROGRAM; iTerm2 started from Alacritty resets TERM.
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "alacritty", TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "w0" }, "alacritty"],
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "iTerm.app" }, "iterm2"],
+		[{ TERM_PROGRAM: "WarpTerminal", WEZTERM_PANE: "0", VSCODE_PID: "1" }, "warp"],
 		[{ TERM: "monstar", COLORTERM: "truecolor" }, "monstar"],
 		[{ TERM: "xterm-rex", SSH_CONNECTION: "a 1 b 22" }, "rex"],
 		[{ TERM: "xterm-ghostty" }, "ghostty"],
@@ -63,6 +69,11 @@ describe("terminal identity", () => {
 		const caps = capabilitiesFromEnv(env, { ...direct, platform: "win32", id: detectTerminalId(env) });
 		expect(caps).toMatchObject({ truecolor: true, synchronizedOutput: true, hyperlinks: false, images: null });
 		expect(caps.emoji).toEqual({ vs16Wide: true, bareFits: false });
+	});
+
+	it("draws no images in a Zed terminal that inherited Ghostty's marker from the launching shell", () => {
+		const env = { TERM_PROGRAM: "zed", TERM: "xterm-256color", COLORTERM: "truecolor", GHOSTTY_RESOURCES_DIR: "/x" };
+		expect(capabilitiesFromEnv(env, { ...direct, id: detectTerminalId(env) }).images).toBeNull();
 	});
 
 	it("uses the attached tmux client's identity when the pane says tmux", () => {
@@ -212,6 +223,7 @@ describe("images from the environment", () => {
 		["trueColor", {}, direct, null],
 		["warp", {}, { ...direct, platform: "win32" as const }, null],
 		["warp", {}, { ...direct, platform: "linux" as const, wsl: true }, null],
+		["warp", {}, direct, "iterm"],
 		["ghostty", { HERDR_ENV: "1" }, direct, null],
 		["kitty", { PASEO_TERMINAL_ID: "t" }, direct, null],
 		["base", { TERM: "screen-256color" }, direct, "kitty"],

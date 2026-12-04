@@ -100,10 +100,14 @@ const PAGES: Record<string, (url: URL) => string> = {
 	"/login": url =>
 		`<title>Login ${url.searchParams.get("who")}</title><form onsubmit="event.preventDefault(); document.title = 'Signed in'"><input id="pw" type="password"><button id="go">Log in</button></form>`,
 	"/download": () =>
-		`<title>Download</title><a id="report" href="/report.csv">Report</a><a id="held" href="/held.csv">Held</a>`,
+		`<title>Download</title><a id="report" href="/report.csv">Report</a><a id="held" href="/held.csv">Held</a><a id="popup" href="/report.csv" target="_blank">Popup</a><a id="pdf" href="/statement.pdf">Statement</a>`,
 	// Another site (localhost, not 127.0.0.1), so Chrome runs the frame in its own process and session.
 	"/framed": url => `<title>Framed</title><iframe src="http://localhost:${url.port}/download"></iframe>`,
 };
+
+/** A one-page PDF Chrome's viewer opens. */
+const PDF =
+	"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
 
 const TEST_BACKGROUND = `const testRegisterDetach = chrome.debugger.onDetach.addListener.bind(chrome.debugger.onDetach);
 chrome.debugger.onDetach.addListener = listener => {
@@ -162,6 +166,9 @@ async function launchRelayFixture(
 		fetch(request) {
 			const url = new URL(request.url);
 			if (url.pathname === "/report.csv") return csv("report.csv", "a,b\n1,2\n");
+			if (url.pathname === "/statement.pdf") {
+				return new Response(PDF, { headers: { "Content-Type": "application/pdf" } });
+			}
 			if (url.pathname === "/held.csv") {
 				const release = Promise.withResolvers<void>();
 				held.push(release);
@@ -742,16 +749,32 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const waitForDownload = async () =>
 				(await run(name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000))
 					.returnValue as BrowserDownload;
-			// Clicked before any wait: the tab tracks downloads from the moment it opens.
+			// Clicked before any wait: the tab tracks downloads from the moment it opens. The download finishes before
+			// the wait starts, the way it does on a fast machine.
 			await run(name, "await tab.click('#report');", 20_000);
+			const finishedBy = Date.now() + 10_000;
+			while (((await run(name, "return (await tab.downloads()).length;")).returnValue as number) === 0) {
+				if (Date.now() > finishedBy) throw new Error("the download did not finish");
+				await Bun.sleep(20);
+			}
 			const download = await waitForDownload();
 			expect(download).toEqual({
 				path: path.join(fixture.downloads, "report.csv"),
 				suggestedFilename: "report.csv",
+				filename: "report.csv",
 				url: `${fixture.origin}/report.csv`,
+				finalUrl: `${fixture.origin}/report.csv`,
+				mimeType: "text/csv",
 				bytes: 8,
+				state: "complete",
 			});
 			expect(await Bun.file(download.path).text()).toBe("a,b\n1,2\n");
+			// The wait let the site start several downloads without Chrome's prompt.
+			expect(
+				await fixture.inExtension(
+					`chrome.contentSettings.automaticDownloads.get({ primaryUrl: ${JSON.stringify(`${fixture.origin}/`)} }).then(found => found.setting)`,
+				),
+			).toBe("allow");
 
 			// From a cross-site frame.
 			await run(
@@ -780,6 +803,72 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const earlier = await waitForDownload();
 			expect(earlier.path).toBe(path.join(fixture.downloads, "held.csv"));
 			expect(await Bun.file(earlier.path).text()).toBe("a,b\n1,2\n");
+
+			// From a tab the link opened, which Chrome turns into the download and closes: no page of omp's reports it.
+			await run(
+				name,
+				`await tab.goto(${JSON.stringify(`${fixture.origin}/download`)}); await tab.click('#popup');`,
+				20_000,
+			);
+			const popped = await waitForDownload();
+			expect(popped).toMatchObject({ url: `${fixture.origin}/report.csv`, state: "complete" });
+			expect(await Bun.file(popped.path).text()).toBe("a,b\n1,2\n");
+
+			// A wait names the file Chrome saves, and moves it to the caller's folder.
+			const wanted = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-wanted-"));
+			tempDirs.push(wanted);
+			const placed = (
+				await run(
+					name,
+					`const pending = tab.waitForDownload({ dir: ${JSON.stringify(wanted)}, filename: "march.csv", timeout: 10000 }); await tab.click('#report'); return await pending;`,
+					20_000,
+				)
+			).returnValue as BrowserDownload;
+			expect(placed).toMatchObject({
+				path: path.join(wanted, "march.csv"),
+				filename: "march.csv",
+				state: "complete",
+			});
+			expect(await Bun.file(placed.path).text()).toBe("a,b\n1,2\n");
+		});
+	}, 60_000);
+
+	it("saves a PDF a link opens in the tab as the tab's download", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const { name } = await open("pdf", { url: "/download" });
+			// Chrome detaches omp as the tab opens its PDF viewer, which may fail this call.
+			const clicked = await run(name, "await tab.click('#pdf');", 20_000).then(shown, (error: unknown) =>
+				String(error),
+			);
+			expect(clicked).toContain(`${fixture.origin}/statement.pdf`);
+			await run(name, `await tab.goto(${JSON.stringify(`${fixture.origin}/download`)});`, 20_000);
+			const result = await run(name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000);
+			const saved = result.returnValue as BrowserDownload;
+			expect(saved).toMatchObject({ mimeType: "application/pdf", state: "complete" });
+			expect(await Bun.file(saved.path).text()).toBe(PDF);
+		});
+	}, 60_000);
+
+	it("saves a file the page fetches with the user's session", async () => {
+		await withRelay(async ({ fixture, open }) => {
+			const { name } = await open("fetch-file", { url: "/download" });
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-fetch-"));
+			tempDirs.push(dir);
+			const fetched = (
+				await run(name, `return await tab.fetchFile("/report.csv", { dir: ${JSON.stringify(dir)} });`, 20_000)
+			).returnValue as BrowserDownload;
+			expect(fetched).toEqual({
+				path: path.join(dir, "report.csv"),
+				suggestedFilename: "report.csv",
+				filename: "report.csv",
+				url: "/report.csv",
+				finalUrl: `${fixture.origin}/report.csv`,
+				mimeType: "text/csv",
+				bytes: 8,
+				state: "complete",
+			});
+			expect(await Bun.file(fetched.path).text()).toBe("a,b\n1,2\n");
+			expect((await run(name, "return await tab.downloads();")).returnValue).toEqual([fetched]);
 		});
 	}, 60_000);
 });
