@@ -11,12 +11,15 @@ import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
 	APP_NAME,
+	getCustomSessionFilesDir,
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
+	getTerminalSessionsDir,
 	isEnoent,
 	localDay,
 	logger,
+	normalizePathForComparison,
 	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
@@ -24,6 +27,7 @@ import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
+import { collectBreadcrumbSessionFiles, collectRegisteredSessionPaths } from "../session/session-paths";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -467,6 +471,10 @@ const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+
 export interface ArtifactCacheOptions {
 	platform?: NodeJS.Platform;
 	tmpDir?: string;
+	/** Registry of session files outside the sessions folder (`<agentDir>/custom-session-files`). */
+	customSessionFilesDir?: string;
+	/** Terminal breadcrumbs, each naming its terminal's last session file (`<agentDir>/terminal-sessions`). */
+	terminalSessionsDir?: string;
 }
 
 interface SpillDir {
@@ -580,6 +588,8 @@ async function* sessionSpillDirs(
 interface SpillGroup {
 	spillDirs: SpillDir[];
 	lastUsed: Date;
+	/** The clear removes nothing of this group in this run. */
+	kept?: boolean;
 }
 
 /**
@@ -596,10 +606,51 @@ async function walkSession(
 }
 
 /**
+ * Sessions whose transcript lies outside `sessionsDir`, as the custom-session-files registry and the terminal
+ * breadcrumbs name them. Keep a `.jsonl` file whose transcript or folder (the file without `.jsonl`) exists; its
+ * last use is the newer mtime of those two that exist. Return undefined when either folder cannot be read for a
+ * reason other than a missing folder.
+ */
+async function listOutsideSessionDirs(
+	sessionsDir: string,
+	options: Required<ArtifactCacheOptions>,
+): Promise<ArtifactDir[] | undefined> {
+	const files = new Map<string, string>();
+	let registered: string[];
+	let breadcrumbs: string[];
+	try {
+		registered = await collectRegisteredSessionPaths(options.customSessionFilesDir);
+		breadcrumbs = await collectBreadcrumbSessionFiles(options.terminalSessionsDir);
+	} catch {
+		// A session that cannot be read can use any temporary root, so no temporary root can be dated.
+		return undefined;
+	}
+	for (const file of [...registered, ...breadcrumbs]) files.set(normalizePathForComparison(file), file);
+	const dirs: ArtifactDir[] = [];
+	for (const transcriptPath of files.values()) {
+		if (!transcriptPath.endsWith(JSONL_SUFFIX) || !isOutsideSessionDir(sessionsDir, transcriptPath)) continue;
+		const dirPath = transcriptPath.slice(0, -JSONL_SUFFIX.length);
+		let lastUsed: Date | undefined;
+		for (const target of [dirPath, transcriptPath]) {
+			const mtime = (await fs.stat(target).catch(() => undefined))?.mtime;
+			if (mtime && (!lastUsed || mtime > lastUsed)) lastUsed = mtime;
+		}
+		if (lastUsed) dirs.push({ path: dirPath, transcriptPath, lastUsed });
+	}
+	return dirs;
+}
+
+/**
  * Walk every session, then each temporary `local://` root once. Copies of a transcript share one session id,
  * so their sessions can reach the same root. Return one group per session, with the spills in its folder and
  * its last use, and one group per temporary root, with its spills and the newest last use of the sessions
- * that reach it.
+ * that reach it. A session file outside the sessions folder that the custom-session-files registry or a
+ * terminal breadcrumb names dates each temporary root that it shares with a session in the sessions folder,
+ * but adds no group: the spills in its own folder, and a temporary root that only such sessions reach, are
+ * neither counted nor removed. When the registry or the terminal-sessions folder cannot be read for a reason
+ * other than a missing folder, neither the stats nor the clear throws: each temporary root's group is kept, so
+ * the clear removes no spill of a temporary `local://` root in that run but still removes spills in the folders
+ * of sessions in the sessions folder, and the stats count every spill.
  */
 async function collectSpillGroups(sessionsDir: string, options: Required<ArtifactCacheOptions>): Promise<SpillGroup[]> {
 	const groups: SpillGroup[] = [];
@@ -612,12 +663,21 @@ async function collectSpillGroups(sessionsDir: string, options: Required<Artifac
 			if (!seen || lastUsed > seen) rootUses.set(root, lastUsed);
 		}
 	}
+	const outside = await listOutsideSessionDirs(sessionsDir, options);
+	for (const dir of outside ?? []) {
+		// Skip the session's own spill groups: it only dates the roots that a session in the sessions folder reaches.
+		const { temporaryRoots, lastUsed } = await walkSession(dir, options);
+		for (const root of temporaryRoots) {
+			const seen = rootUses.get(root);
+			if (seen && lastUsed > seen) rootUses.set(root, lastUsed);
+		}
+	}
 	for (const [root, lastUsed] of rootUses) {
 		// A temporary root is no spill root, so its walk records nothing in its `SessionWalk`.
 		const spillDirs = await Array.fromAsync(
 			sessionSpillDirs(root, root, options, { lastUsed, temporaryRoots: new Set() }, undefined, true),
 		);
-		groups.push({ spillDirs, lastUsed });
+		groups.push({ spillDirs, lastUsed, kept: outside === undefined });
 	}
 	return groups;
 }
@@ -641,12 +701,23 @@ async function pruneEmptySpillDirs(directory: string, pruneBoundary: string): Pr
  * The oldest date is the earliest last use among session folders and temporary roots with spills. A session's
  * last use is its newest mtime from its folder, its transcript, or a regular transcript directly in a spill root.
  * A temporary root's last use is the newest last use of the sessions that reach it.
+ * A session file outside the sessions folder that the custom-session-files registry or a terminal breadcrumb
+ * names dates each temporary root that it shares with a session in the sessions folder; the stats count
+ * nothing in that session's own folder. When the registry or the terminal-sessions folder cannot be read for a
+ * reason other than a missing folder, neither the stats nor the clear throws: the stats count every spill, and
+ * the clear removes no spill of a temporary `local://` root in that run but still removes spills in the folders
+ * of sessions in the sessions folder.
  */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
-	{ platform = process.platform, tmpDir = os.tmpdir() }: ArtifactCacheOptions = {},
+	{
+		platform = process.platform,
+		tmpDir = os.tmpdir(),
+		customSessionFilesDir = getCustomSessionFilesDir(),
+		terminalSessionsDir = getTerminalSessionsDir(),
+	}: ArtifactCacheOptions = {},
 ): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
-	const options = { platform, tmpDir };
+	const options = { platform, tmpDir, customSessionFilesDir, terminalSessionsDir };
 	let count = 0;
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
@@ -675,6 +746,12 @@ export async function getArtifactCacheStats(
  * its spill roots. Copies of a transcript can share one `%TEMP%/omp-local/<session id>` folder. The clear
  * and the stats walk that folder once, and the clear removes its spills only when each of those sessions
  * is unused for `daysOld` days, so the clear walks the sessions it keeps too.
+ * A session file outside the sessions folder that the custom-session-files registry or a terminal breadcrumb
+ * names dates each temporary root that it shares with a session in the sessions folder; the clear removes
+ * nothing in that session's own folder. When the registry or the terminal-sessions folder cannot be read for a
+ * reason other than a missing folder, neither the clear nor the stats throws: the clear removes no spill of a
+ * temporary `local://` root in that run but still removes spills in the folders of sessions in the sessions
+ * folder, and the stats count every spill.
  * Check in-tree spill directories and temporary `local://` roots, including for transcript-only sessions.
  * Keep other files. Remove only directories the clear leaves empty, and never the parents of a
  * temporary `local://` root.
@@ -682,14 +759,19 @@ export async function getArtifactCacheStats(
 export async function clearArtifactCache(
 	sessionsDir: string,
 	daysOld: number = 30,
-	{ platform = process.platform, tmpDir = os.tmpdir() }: ArtifactCacheOptions = {},
+	{
+		platform = process.platform,
+		tmpDir = os.tmpdir(),
+		customSessionFilesDir = getCustomSessionFilesDir(),
+		terminalSessionsDir = getTerminalSessionsDir(),
+	}: ArtifactCacheOptions = {},
 ): Promise<{ removed: number }> {
-	const options = { platform, tmpDir };
+	const options = { platform, tmpDir, customSessionFilesDir, terminalSessionsDir };
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir, options)) {
-		if (lastUsed >= cutoff) continue;
+	for (const { spillDirs, lastUsed, kept } of await collectSpillGroups(sessionsDir, options)) {
+		if (kept || lastUsed >= cutoff) continue;
 		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
 		for (const { directory, spills, pruneBoundary } of spillDirs) {
 			const previousCount = removed;
