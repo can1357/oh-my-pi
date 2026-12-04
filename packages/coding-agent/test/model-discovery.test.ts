@@ -1709,10 +1709,28 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
+	});
+
+	test("configured litellm fallback refetches rows cached before a flat context_window was read", async () => {
+		const baseUrl = `${GW}/v1`;
+		writeRawModelsJson({ "litellm-test": provider(baseUrl, "litellm") });
+		cacheModels("litellm-test:litellm-rich-v10", [
+			localModel("litellm-test", "flat-window", {
+				api: "openai-completions",
+				baseUrl,
+				contextWindow: 128_000,
+			}),
+		]);
+		const registry = newRegistry(
+			routes({ [`${baseUrl}/models`]: { data: [{ id: "flat-window", context_window: 1_000_000 }] } }),
+		);
+		await registry.refreshProvider("litellm-test", "online-if-uncached");
+
+		expect(registry.find("litellm-test", "flat-window")?.contextWindow).toBe(1_000_000);
 	});
 
 	test("configured openai-models-list discovery ignores rows cached under the bare provider namespace", async () => {
@@ -1871,6 +1889,33 @@ describe("ModelRegistry runtime discovery", () => {
 			[{ id: "flat-max-tokens", max_tokens: 65_536 }, 65_536],
 			[{ id: "flat-max-tokens-and-context", context_length: 1_048_576, max_tokens: 65_536 }, 65_536, 1_048_576],
 			[{ id: "flat-over-context", context_length: 8_192, max_tokens: 65_536 }, 8_192],
+			// Gateways such as OpenGateway publish a flat `context_window` that the row otherwise omits.
+			[{ id: "flat-window", context_window: 1_000_000, max_output_tokens: 65_536 }, 65_536, 1_000_000],
+			[
+				{
+					id: "flat-window-outranks-sum",
+					context_window: 1_000_000,
+					limits: { max_input_tokens: 922_000, max_output_tokens: 128_000 },
+				},
+				128_000,
+				1_000_000,
+			],
+			[{ id: "length-outranks-flat-window", context_length: 100_000, context_window: 1_000_000 }, 32_768, 100_000],
+			[
+				{ id: "metadata-outranks-flat-window", metadata: { context_window: 200_000 }, context_window: 1_000_000 },
+				32_768,
+				200_000,
+			],
+			[{ id: "malformed-flat-window", context_window: "1M" }, 32_768, 128_000],
+			[
+				{
+					id: "fraction-flat-window",
+					context_window: 0.5,
+					limits: { max_input_tokens: 100_000, max_output_tokens: 32_768 },
+				},
+				32_768,
+				132_768,
+			],
 			[
 				{
 					id: "nested-outranks-flat",
@@ -1934,6 +1979,9 @@ describe("ModelRegistry runtime discovery", () => {
 			[
 				{ id: "nested-limits", ...endpoints, limits: { max_input_tokens: 200_000, max_output_tokens: 200_000 } },
 				{ id: "incomplete-nested-limits", ...endpoints, limits: { max_input_tokens: 200_000 } },
+				// OpenGateway-shaped proxy rows publish the window as a flat `context_window`.
+				{ id: "flat-window", ...endpoints, context_window: 1_000_000 },
+				{ id: "length-outranks-flat-window", ...endpoints, context_length: 100_000, context_window: 1_000_000 },
 			],
 			"proxy",
 		);
@@ -1946,6 +1994,13 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(models.find(model => model.id === "incomplete-nested-limits")).toMatchObject({
 			contextWindow: DISCOVERY_DEFAULT_CONTEXT_WINDOW,
 			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "flat-window")).toMatchObject({
+			contextWindow: 1_000_000,
+			maxTokens: 32_768,
+		});
+		expect(models.find(model => model.id === "length-outranks-flat-window")).toMatchObject({
+			contextWindow: 100_000,
 		});
 	});
 
@@ -2382,6 +2437,20 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("lms", "local-vlm")?.input).toEqual(["text", "image"]);
+	});
+
+	test("lm-studio discovery keeps the loaded context window over a flat architectural one", async () => {
+		writeRawModelsJson({ lms: provider(GW, "lm-studio") });
+		const registry = newRegistry(
+			routes({
+				[`${GW}/v1/models`]: { data: [{ id: "local-llm", context_window: 262_144 }] },
+				[`${GW}/api/v0/models`]: {
+					data: [{ id: "local-llm", type: "llm", state: "loaded", loaded_context_length: 82_000 }],
+				},
+			}),
+		);
+		await registry.refresh();
+		expect(registry.find("lms", "local-llm")?.contextWindow).toBe(82_000);
 	});
 
 	test("lm-studio discovery serves decision models as judges over /v1/decisions", async () => {
