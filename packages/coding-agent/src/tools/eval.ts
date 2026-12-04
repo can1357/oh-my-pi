@@ -729,13 +729,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			// closes with its notice.
 			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
 			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
-			// The log block gets what that text leaves of the inline budget, separators included.
+			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
 			const logText =
 				loggedLines > 0
 					? formatLogLines(
 							cellStatus.statusEvents ?? [],
 							loggedLines,
-							DEFAULT_MAX_BYTES - Buffer.byteLength(leading, "utf-8") - Buffer.byteLength(trailing, "utf-8") - 4,
+							DEFAULT_MAX_BYTES -
+								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
+								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
 						)
 					: "";
 			let outputText: string;
@@ -832,9 +834,6 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 	};
 }
 
-/** Bytes kept for the header and the omission line of {@link formatLogLines}. */
-const LOG_BLOCK_OVERHEAD_BYTES = 96;
-
 /**
  * The newest of the cell's `log()` lines that fit `budgetBytes`, so the model reads what the user's status display
  * shows without the result outgrowing the inline output budget. Lines the bounded status log
@@ -842,18 +841,25 @@ const LOG_BLOCK_OVERHEAD_BYTES = 96;
  * text that leaves no room for that count leaves the lines on the user's display only, as for any cell on `main`.
  */
 function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
-	let room = budgetBytes - LOG_BLOCK_OVERHEAD_BYTES;
-	if (room < 0) return "";
+	const header = "log():";
 	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
-	let first = lines.length;
-	while (first > 0) {
-		const bytes = Buffer.byteLength(lines[first - 1]!, "utf-8") + 1;
-		if (bytes > room) break;
-		room -= bytes;
-		first--;
-	}
-	const kept = lines.slice(first);
-	const omitted = logged - kept.length;
-	if (omitted > 0) kept.unshift(`… ${omitted} log() line${omitted === 1 ? "" : "s"} not shown; print() to read them`);
-	return `log():\n${kept.join("\n")}`;
+	// Index of the oldest line kept when the newest lines get `room` bytes, each charged with its leading newline.
+	const oldestFitting = (room: number): number => {
+		let first = lines.length;
+		while (first > 0) {
+			const bytes = Buffer.byteLength(lines[first - 1]!, "utf-8") + 1;
+			if (bytes > room) break;
+			room -= bytes;
+			first--;
+		}
+		return first;
+	};
+	const room = budgetBytes - header.length;
+	if (lines.length === logged && oldestFitting(room) === 0) return [header, ...lines].join("\n");
+	const omission = (count: number) => `… ${count} log() line${count === 1 ? "" : "s"} not shown; print() to read them`;
+	// The widest count row bounds the one written, whose count is at most `logged`.
+	const rowRoom = room - Buffer.byteLength(omission(logged), "utf-8") - 1;
+	if (rowRoom < 0) return "";
+	const kept = lines.slice(oldestFitting(rowRoom));
+	return [header, omission(logged - kept.length), ...kept].join("\n");
 }

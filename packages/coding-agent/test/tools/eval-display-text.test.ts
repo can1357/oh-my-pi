@@ -160,6 +160,12 @@ describe("EvalTool printed views", () => {
 			"log():\ndone",
 		);
 
+		// A sole line that fills the budget exactly is shown whole, with no count row reserved.
+		const exact = "x".repeat(DEFAULT_MAX_BYTES - "log():\n".length);
+		expect(resultText(await execute("", [{ type: "status", event: { op: "log", message: exact } }]))).toBe(
+			`log():\n${exact}`,
+		);
+
 		// Printed text and an exit notice that leave no room for the count leave the log lines out.
 		const full = `${"p".repeat(DEFAULT_MAX_BYTES - 40)}\n`;
 		const failed = resultText(await execute(full, logged, { exitCode: 1 }));
