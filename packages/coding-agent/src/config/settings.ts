@@ -3981,6 +3981,11 @@ export class Settings {
 			prependLocalRole("tiny", legacy(providerSettings, "tinyModel", "providers.tinyModel"));
 			prependLocalRole("memory", legacy(providerSettings, "memoryModel", "providers.memoryModel"));
 
+			// `webSearchExclude` stays live: besides filtering the migrated chain,
+			// web_search refuses an excluded engine even when a request names it.
+			const liveWebExclude = Array.isArray(legacyWebExclude)
+				? legacyWebExclude.filter((value): value is string => typeof value === "string")
+				: [];
 			for (const key of [
 				"webSearch",
 				"webSearchOrder",
@@ -3996,6 +4001,11 @@ export class Settings {
 				"memoryModel",
 			]) {
 				removeLegacy(providerSettings, key, `providers.${key}`);
+			}
+			if (liveWebExclude.length > 0) {
+				const providersRoot = providerSettings ?? {};
+				providersRoot.webSearchExclude = liveWebExclude;
+				raw.providers = providersRoot;
 			}
 			removeLegacy(ttsSettings, "localModel", "tts.localModel");
 			removeLegacy(sttSettings, "modelName", "stt.modelName");

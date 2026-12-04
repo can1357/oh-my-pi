@@ -14,7 +14,12 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
-import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
+import {
+	pickDefaultAvailableModel,
+	type RoleChainCandidate,
+	resolveModelRoleValue,
+	resolveRoleChain,
+} from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
 import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
@@ -38,14 +43,23 @@ import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./p
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
 	DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+	getSearchProviderLabel,
 	MAX_WEB_SEARCH_TIMEOUT_SECONDS,
+	SEARCH_PROVIDER_LABELS,
 	SearchProviderError,
 	type SearchFailureDetail,
+	type SearchProviderId,
 	type SearchResponse,
 	type SearchResultDetails,
 } from "./types";
 
-import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
+import {
+	cfgProvidersWebKeyless,
+	cfgProvidersWebSearchExclude,
+	cfgProvidersWebSearchTimeoutSeconds,
+} from "../../session/settings";
+
+const SEARCH_PROVIDER_IDS = Object.keys(SEARCH_PROVIDER_LABELS) as SearchProviderId[];
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -55,12 +69,42 @@ export const webSearchSchema = type({
 	max_tokens: "number?",
 	temperature: "number?",
 	num_search_results: "number?",
+	"provider?": type
+		.enumerated("auto", ...SEARCH_PROVIDER_IDS)
+		.describe(
+			"search provider for this request; overrides the configured web chain (default: auto = configured fallback chain). providers.webSearchExclude still applies",
+		),
 });
 
 export type SearchToolParams = typeof webSearchSchema.infer;
 
-export interface SearchQueryParams extends SearchToolParams {
+export interface SearchQueryParams extends Omit<SearchToolParams, "provider"> {
+	/** Catalog selector for one-shot CLI searches; wins over `provider`. */
 	model?: string;
+	/**
+	 * Per-request search provider. Explicit selection is terminal: it bypasses the
+	 * configured chain (and the keyless gate) and fails instead of falling back.
+	 * `providers.webSearchExclude` still wins: an excluded provider is refused.
+	 */
+	provider?: SearchProviderId | "auto";
+}
+
+/**
+ * Candidates for an explicit `provider`: the `web/<id>` engine, or for a
+ * grounding (`anthropic`, `xai`, …) the configured chain's models grounding that
+ * way, else the default available one.
+ */
+function explicitProviderCandidates(
+	id: SearchProviderId,
+	chain: readonly RoleChainCandidate[],
+	pool: Model<Api>[],
+): RoleChainCandidate[] {
+	const matches = (model: Model<Api>) =>
+		!isHostedPlaceholder(model) && (modelKind(model) === "search" ? model.id : model.webSearch) === id;
+	const listed = chain.filter(candidate => matches(candidate.model));
+	if (listed.length > 0) return listed.map(candidate => ({ ...candidate, explicit: true }));
+	const model = pickDefaultAvailableModel(pool.filter(matches));
+	return model ? [{ model, explicit: true }] : [];
 }
 
 /** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
@@ -271,6 +315,18 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	// A CLI `model` selector wins over `provider`; `auto` walks the configured chain.
+	const explicitProvider = !params.model && params.provider !== "auto" ? params.provider : undefined;
+	if (explicitProvider && cfgProvidersWebSearchExclude.get(activeSettings).includes(explicitProvider)) {
+		// Exclusion outranks an explicit override: refuse before the query leaves the process.
+		const message = `${getSearchProviderLabel(explicitProvider)} web search is excluded by providers.webSearchExclude. Remove it from that setting or omit the provider argument to use the configured chain.`;
+		return {
+			content: [{ type: "text" as const, text: `Error: ${message}` }],
+			details: { response: { provider: explicitProvider, sources: [] }, error: message },
+		};
+	}
+	// A pinned request names its backend; chain reordering, cooldowns, and the keyless gate do not apply.
+	const pinned = params.model !== undefined || explicitProvider !== undefined;
 	const candidates = params.model
 		? (() => {
 				const resolved = resolveModelRoleValue(params.model, pool, { settings: activeSettings });
@@ -278,7 +334,9 @@ async function executeSearch(
 					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
 					: [];
 			})()
-		: resolveRoleChain("web", activeSettings, pool);
+		: explicitProvider
+			? explicitProviderCandidates(explicitProvider, resolveRoleChain("web", activeSettings, pool), pool)
+			: resolveRoleChain("web", activeSettings, pool);
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
@@ -286,12 +344,20 @@ async function executeSearch(
 		activeSettings,
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
+	if (!pinned && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
-	if (!params.model && hnOnly) expanded = preferHackerNews(expanded, pool);
+	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
+	// The X/HN reorders can prepend engines the configured chain omits; an excluded one never runs.
+	const excluded = cfgProvidersWebSearchExclude.get(activeSettings);
+	if (!pinned && excluded.length > 0) {
+		expanded = expanded.filter(candidate => {
+			const id = modelKind(candidate.model) === "search" ? candidate.model.id : candidate.model.webSearch;
+			return !id || !excluded.includes(id);
+		});
+	}
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
@@ -303,8 +369,8 @@ async function executeSearch(
 		// Preserve the default for one-shot callers that do not initialize Settings.
 	}
 
-	// Only a per-request selector reaches a keyless service once the user turned them off.
-	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(activeSettings);
+	// Only a per-request selector or provider reaches a keyless service once the user turned them off.
+	const keylessAllowed = pinned || cfgProvidersWebKeyless.get(activeSettings);
 	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
@@ -336,7 +402,7 @@ async function executeSearch(
 		lastProvider = candidateMeta;
 		const engineKey = `${candidate.model.provider}/${candidate.model.id}`;
 		const cooldownEnds = rateLimitedUntil.get(engineKey);
-		if (cooldownEnds !== undefined && !params.model) {
+		if (cooldownEnds !== undefined && !pinned) {
 			if (cooldownEnds > Date.now()) {
 				const minutes = RATE_LIMIT_COOLDOWN_MS / 60_000;
 				failures.push({
@@ -508,9 +574,11 @@ async function executeSearch(
 			? "No web search backend is available on the active model's provider under --offline."
 			: params.model
 				? `No web search model matches selector "${params.model}".`
-				: keylessSkipped
-					? "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
-					: "No web search model configured.";
+				: explicitProvider
+					? `${getSearchProviderLabel(explicitProvider)} web search is unavailable: no matching web search model is available. Omit the provider argument to use the configured chain.`
+					: keylessSkipped
+						? "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
+						: "No web search model configured.";
 		return {
 			content: [{ type: "text" as const, text: `Error: ${message}` }],
 			details: { response: { provider: "none", sources: [] }, error: message },
