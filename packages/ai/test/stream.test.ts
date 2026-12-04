@@ -746,9 +746,9 @@ describe("Generate E2E Tests", () => {
 		},
 	);
 	describeE2E(
-		"GitHub Copilot Provider (gpt-5-mini)",
+		"GitHub Copilot Provider (gpt-5.2)",
 		githubCopilotToken,
-		() => getBundledModel("github-copilot", "gpt-5-mini"),
+		() => getBundledModel("github-copilot", "gpt-5.2"),
 		{
 			thinking: { ...copilot, ...high },
 			multiTurn: { ...copilot, ...high },

@@ -6,7 +6,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonDbPath, daemonStartFailurePath, daemonTokenPath } from "../../src/daemon/paths";
+import {
+	daemonDbPath,
+	daemonEndpoint,
+	daemonLaunchClaimPath,
+	daemonStartFailurePath,
+	daemonTokenPath,
+} from "../../src/daemon/paths";
 import { type DaemonCompletionEvent, GLOBAL_SCOPE, type ProcSpec } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -142,6 +148,25 @@ describe("daemon client", () => {
 			keep.close();
 		}
 	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"reports a denied daemon socket without waiting for startup or launching a daemon",
+		async () => {
+			// Deny the native socket dial while leaving the daemon token readable.
+			const blocked = path.join(harness.dir, "blocked");
+			await fs.mkdir(blocked);
+			await fs.symlink(path.join(blocked, "daemon.sock"), daemonEndpoint());
+			await fs.chmod(blocked, 0o000);
+			try {
+				const startedAt = Date.now();
+				await expect(daemonClient("startup-only")).rejects.toMatchObject({ code: "EACCES" });
+				expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+				expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+			} finally {
+				await fs.chmod(blocked, 0o700);
+			}
+		},
+	);
 
 	it("reports a daemon that fails to start and backs off instead of respawning it per dial", async () => {
 		// A store that is not a database fails every start the same way, before the daemon listens.

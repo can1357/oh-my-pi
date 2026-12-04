@@ -15,6 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -3157,9 +3158,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						},
 						onPrompt: async prompt => {
 							if (prompt.secret) {
-								throw new Error(
+								throw new OAuthError(
 									`Provider '${command.providerId}' requires secret input, ` +
 										"which is not supported in RPC mode. Use the terminal UI to log in.",
+									{ kind: "configuration", provider: command.providerId },
 								);
 							}
 							if (!authEmitted && !prompt.riskAcknowledgement) {

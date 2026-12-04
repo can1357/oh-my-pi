@@ -1,7 +1,8 @@
 // Provider-wire compat for "github-copilot"; regenerated from the frozen census using deployment contract selectors.
 
 provider "github-copilot" {
-	default-model "gpt-5.5"
+	// GPT-5.5 was deprecated on Copilot 2026-10-19; GitHub names GPT-6.1 Sol its replacement.
+	default-model "gpt-6.1-sol"
 	env "COPILOT_GITHUB_TOKEN"
 	// The authenticated `/models` roster is the account's own list: a bundled model it omits is not offered.
 	dynamic-models-authoritative #true
@@ -80,13 +81,6 @@ provider "github-copilot" {
 			cost input=4 output=15 cache-read=0.2 cache-write=5
 			limits context=1050000 max-tokens=128000
 		}
-		model "grok-4.5-1m" name="Grok 4.5 (500K)" {
-			request-model-id "grok-4.5"
-			reasoning #true
-			input "text" "image"
-			cost input=4 output=12 cache-read=1 cache-write=0
-			limits context=500000 max-tokens=128000
-		}
 		model "grok-4.6-1m" name="Grok 4.6 (500K)" {
 			request-model-id "grok-4.6"
 			reasoning #true
@@ -135,8 +129,8 @@ provider "github-copilot" {
 	// `"detailed"` and `"concise"`. `"detailed"` helped gpt-6.2-sol at high
 	// effort (3 non-empty blocks / 1466 chars vs 1 / 451 for `"auto"`; stored
 	// Sol sessions often had blank `"auto"` blocks). gpt-6.2-astra went the
-	// other way (2 / 1395 vs 6 / 3598) and gpt-5.5 was not verified, so the
-	// default stays on the verified model; widen it only with evidence.
+	// other way (2 / 1395 vs 6 / 3598), so the default stays on the verified
+	// model; widen it only with evidence.
 	// residue: the verified model alone, plus its synthesized `-1m` long-context
 	// row (same wire model); `family`/`revision` would also take gpt-6.2-astra.
 	on-api "openai-responses" {
@@ -155,15 +149,6 @@ provider "github-copilot" {
 	on-api "openai-completions" {
 		supports-reasoning-params #false
 		reasoning-opaque-replay #true
-	}
-	// Copilot caps GPT-5.4 below the lineage's 1M window (model-limits in
-	// runtime/behavior.kdl), so the class-wide window patch and uncapped
-	// window do not apply here.
-	class "openai" {
-		models "gpt-5.4" {
-			limits-patch {}
-			long-context-window-uncapped #false
-		}
 	}
 	class "anthropic" {
 		revision ">=4 <4.6" {
@@ -212,7 +197,7 @@ provider "github-copilot" {
 		thinking-efforts "medium" "high"
 	}
 	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "grok-4.5" "grok-4.5-1m" "mai-code-1-flash-picker" {
+	models "mai-code-1-flash-picker" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
 	// Live `/models` advertises `["low", "medium", "high", "xhigh"]` on Copilot's
@@ -255,7 +240,7 @@ provider "github-copilot" {
 		}
 		max-context-window 1050000
 	}
-	models "gpt-5.6-sol" "gpt-5.6-terra" "gpt-6-astra" "gpt-6.1-sol" "gpt-6.2-astra" "gpt-6.2-sol" {
+	models "gpt-5.6-sol" "gpt-6-astra" "gpt-6.1-sol" "gpt-6.2-astra" "gpt-6.2-sol" {
 		limits-patch {
 			context-window 272000
 		}
@@ -267,7 +252,7 @@ provider "github-copilot" {
 		}
 		max-context-window 1000000
 	}
-	models "grok-4.5" "grok-4.6" "grok-4.7" {
+	models "grok-4.6" "grok-4.7" {
 		limits-patch {
 			context-window 200000
 		}
@@ -277,13 +262,11 @@ provider "github-copilot" {
 	// OpenAI and Grok `-1m` siblings verified by both GitHub's official
 	// `models-and-pricing` rate card and live `/models` `token_prices.long_context`
 	// (2x across input, cache read, and cache write), so omitted cache legs on
-	// older or enterprise payloads scale cleanly. `gpt-5.6-terra-1m` remains
-	// excluded (and unseeded) because `gpt-5.6-terra` is absent from both the
-	// current rate card and live `/models`, so its long-tier cache scaling is
-	// unverified while its existing 272K/1.05M base cap above is retained.
+	// older or enterprise payloads scale cleanly. Grok 4.5 and GPT-5.6 Terra were
+	// since deprecated on Copilot (2026-10-19, 2026-11-16).
 	models "gpt-5.6-luna-1m" "gpt-5.6-sol-1m" "gpt-6-astra-1m" "gpt-6-luna-1m" "gpt-6-sol-1m" \
 		"gpt-6.1-sol-1m" "gpt-6.1-terra-1m" "gpt-6.2-astra-1m" "gpt-6.2-sol-1m" \
-		"grok-4.5-1m" "grok-4.6-1m" "grok-4.7-1m" {
+		"grok-4.6-1m" "grok-4.7-1m" {
 		tier-cache-follows-input #true
 	}
 	// Claude Haiku 5.5: default tier ends at 100K prompt tokens ($0.10/$0.50,
