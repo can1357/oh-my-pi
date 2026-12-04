@@ -245,10 +245,10 @@ export interface DiscoveryContext {
 async function withBearerKey<T>(
 	apiKey: ApiKey | undefined,
 	baseHeaders: Record<string, string>,
-	attempt: (headers: Record<string, string>) => Promise<T>,
+	attempt: (headers: Record<string, string>, key?: string) => Promise<T>,
 ): Promise<T> {
 	return apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
+		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }, key))
 		: await attempt(baseHeaders);
 }
 
@@ -258,8 +258,9 @@ async function fetchDiscoveryJson(
 	url: string,
 	headers: Record<string, string>,
 	signal: AbortSignal,
+	redirect?: RequestInit["redirect"],
 ): Promise<unknown> {
-	return readDiscoveryJson(await ctx.fetch(url, { headers, signal }), url);
+	return readDiscoveryJson(await ctx.fetch(url, { headers, signal, redirect }), url);
 }
 
 async function readDiscoveryJson(response: Response, url: string): Promise<unknown> {
@@ -1256,7 +1257,12 @@ export async function discoverOpenAIModelsList(
 	const timeoutMs = lmStudio
 		? discoveryProbeTimeoutMs(baseUrl, 250, providerConfig.discovery.timeoutMs)
 		: (providerConfig.discovery.timeoutMs ?? REMOTE_DISCOVERY_TIMEOUT_MS);
-	const attempt = async (h: Record<string, string>) => {
+	const nativeGemini =
+		providerConfig.api === "google-generative-ai" && providerConfig.discovery.type === "openai-models-list";
+	const hasConfiguredAuth = Object.keys(baseHeaders).some(header =>
+		["authorization", "x-goog-api-key"].includes(header.toLowerCase()),
+	);
+	const attempt = async (h: Record<string, string>, key?: string) => {
 		const nativeMetadataPromise = lmStudio
 			? withTimeoutSignal(timeoutMs, signal =>
 					fetchLmStudioNativeModelMetadata(baseUrl, ctx.fetch, { headers: h, signal }),
@@ -1299,19 +1305,21 @@ export async function discoverOpenAIModelsList(
 					return asOpenAI(payload);
 				}
 				return withTimeoutSignal(timeoutMs, async signal => {
-					const payload = await fetchDiscoveryJson(ctx, modelsUrl, h, signal);
-					if (
-						providerConfig.api === "google-generative-ai" &&
-						providerConfig.discovery.type === "openai-models-list" &&
-						isRecord(payload) &&
-						!Array.isArray(payload.data) &&
-						Array.isArray(payload.models)
-					) {
+					let headers = h;
+					let redirect: RequestInit["redirect"];
+					const payload = await fetchDiscoveryJson(ctx, modelsUrl, h, signal).catch(error => {
+						if (!nativeGemini || !key || hasConfiguredAuth || !isDiscoveryAuthRejection(error)) throw error;
+						headers = { ...baseHeaders, "x-goog-api-key": key };
+						// Fetch only strips standard auth headers on cross-origin redirects.
+						redirect = "manual";
+						return fetchDiscoveryJson(ctx, modelsUrl, headers, signal, redirect);
+					});
+					if (nativeGemini && isRecord(payload) && !Array.isArray(payload.data) && Array.isArray(payload.models)) {
 						const gemini = await collectGeminiModelPages(async pageToken => {
 							if (!pageToken) return payload;
 							const url = new URL(modelsUrl);
 							url.searchParams.set("pageToken", pageToken);
-							return fetchDiscoveryJson(ctx, url.toString(), h, signal);
+							return fetchDiscoveryJson(ctx, url.toString(), headers, signal, redirect);
 						});
 						if (!gemini) throw new Error(`Invalid Gemini model list from ${modelsUrl}`);
 						return { gemini };

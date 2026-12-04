@@ -28,7 +28,7 @@ class "gemini" {
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "pro" {
 			revision ">=2.5 <2.6" {
 				thinking-effort-budgets {

@@ -2587,6 +2587,42 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test("native Gemini discovery sends Gemini 2.5 thinking budgets through a custom gateway", async () => {
+		const ids = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+		const models = await discoverOpenAIModelsList(
+			{
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			},
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
+					},
+				}),
+			),
+		);
+		expect(models.map(model => model.id)).toEqual(ids);
+		const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+		const budgets: unknown[] = [];
+		const fetch: FetchImpl = async (_url, init) => {
+			const payload: { generationConfig?: { thinkingConfig?: { thinkingBudget?: number } } } = JSON.parse(
+				String(init?.body),
+			);
+			budgets.push(payload.generationConfig?.thinkingConfig?.thinkingBudget);
+			const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		for (const model of models) {
+			await streamSimple(model, context, { apiKey: "test", fetch, reasoning: Effort.Low }).result();
+		}
+		expect(budgets).toEqual([2048, 2048, 2048]);
+	});
+
 	test("native Gemini discovery preserves the image model role for bundled image models", async () => {
 		const config: DiscoveryProviderConfig = {
 			provider: "gemini-gateway",
@@ -2889,6 +2925,51 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("gemini-gateway", "gateway-preview")?.reasoning).toBe(true);
 		expect(registry.find("gemini-gateway", "gemini-2.5-flash")?.name).toBe("Gateway Flash");
 	});
+
+	test.each([401, 403])(
+		"native Gemini discovery retries HTTP %i with the Google key header and keeps it across pages",
+		async status => {
+			const baseUrl = `${GW}/gemini/v1beta`;
+			const modelsUrl = `${baseUrl}/models`;
+			const nextUrl = `${modelsUrl}?pageToken=next`;
+			writeRawModelsJson({
+				"gemini-gateway": provider(
+					baseUrl,
+					{ type: "openai-models-list", injectV1: false },
+					{
+						api: "google-generative-ai",
+						auth: undefined,
+						apiKey: "gateway-test-key",
+						headers: { "x-gateway": "gemini" },
+					},
+				),
+			});
+			const requiresGoogleKey = (call: FetchCall) =>
+				call.headers.get("x-goog-api-key") === "gateway-test-key" && !call.headers.has("authorization");
+			const fetch = routes({
+				[modelsUrl]: call =>
+					requiresGoogleKey(call)
+						? {
+								models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+								nextPageToken: "next",
+							}
+						: new Response(null, { status }),
+				[nextUrl]: call =>
+					requiresGoogleKey(call)
+						? { models: [{ name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] }] }
+						: new Response(null, { status }),
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("gemini-gateway");
+
+			expect(providerIds(registry, "gemini-gateway")).toEqual(["gemini-2.5-flash", "gemini-2.5-pro"]);
+			const calls = fetch.to(GW);
+			expect(calls.map(call => call.url)).toEqual([modelsUrl, modelsUrl, nextUrl]);
+			expect(auth(calls)).toEqual(["Bearer gateway-test-key", null, null]);
+			expect(calls.slice(1).map(call => call.init?.redirect)).toEqual(["manual", "manual"]);
+			expect(calls.map(call => call.headers.get("x-gateway"))).toEqual(["gemini", "gemini", "gemini"]);
+		},
+	);
 
 	test("openai-models-list stops native Gemini discovery after 25 pages with distinct tokens", async () => {
 		const modelsUrl = `${GW}/v1/models`;
