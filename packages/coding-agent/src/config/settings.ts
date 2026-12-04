@@ -3883,7 +3883,9 @@ export class Settings {
 				typeof value === "string" ? webSelectors(value, geminiModel) : [],
 			);
 			// The Gemini model only shapes an ordered `gemini` entry; the defaults hold no chat models.
-			if (orderedWebSelectors.length > 0 || excludedWebProviders.size > 0) {
+			// The live `webSearchExclude` alone writes no chain: web_search filters it at query time,
+			// and every layer (project, overlay, `--setting`) re-runs this migration.
+			if (orderedWebSelectors.length > 0) {
 				setRoleChain(
 					"web",
 					dedupe([...orderedWebSelectors, ...roleDefaultModels().web]).filter(
