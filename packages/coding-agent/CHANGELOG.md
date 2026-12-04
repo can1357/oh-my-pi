@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash and eval no longer wait for daemon startup when the operating system denies access to the daemon socket.
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
