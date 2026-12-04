@@ -3,8 +3,9 @@ import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../src/config/settings";
 import type { ToolSession } from "../src/sdk";
 import * as hashlineFormat from "../src/tools/hashline-format";
+import type { LineRange } from "../src/tools/line-ranges";
 import { postProcessToolResult } from "../src/tools/output-meta";
-import { buildInMemoryTextResult } from "../src/tools/read-format";
+import { buildInMemoryMultiRangeResult, buildInMemoryTextResult } from "../src/tools/read-format";
 import { cfgToolsArtifactSpillThreshold } from "../src/tools/settings";
 
 afterEach(() => {
@@ -137,4 +138,43 @@ test("two reads of one large text share its lines, and a changed text gets new l
 	expect(splitsFor(changed)).toBe(1);
 	expect(splitsFor(source)).toBe(1);
 	expect(textOutput(updated)).toContain(`${lineCount + 1}:line ${lineCount + 1} ${"b".repeat(52)}`);
+});
+
+test("two multi-range reads of one large text share its lines, and a changed text gets new lines", async () => {
+	const { session } = reader(50);
+	const lineCount = 20_000;
+	// A line body unlike the test above's: the line map is keyed by the text, so the tests share no entry.
+	const body = "c".repeat(52);
+	const source = Array.from({ length: lineCount }, (_, i) => `row ${i + 1} ${body}`).join("\n");
+	expect(source.length).toBeGreaterThanOrEqual(1024 * 1024);
+
+	const splitSpy = vi.spyOn(hashlineFormat, "splitAddressableFileLines");
+	const splitsFor = (text: string) => splitSpy.mock.calls.filter(([arg]) => arg === text).length;
+	const readRanges = (text: string, ranges: readonly LineRange[]) =>
+		buildInMemoryMultiRangeResult(session, text, ranges, {
+			details: {},
+			sourcePath: "/tmp/shared-ranges.txt",
+			entityLabel: "file",
+		});
+	const windows: LineRange[] = [
+		{ startLine: 10, endLine: 12 },
+		{ startLine: 15_000, endLine: 15_001 },
+	];
+
+	const [first, second] = await Promise.all([readRanges(source, windows), readRanges(source, windows)]);
+	expect(splitsFor(source)).toBe(1);
+	expect(textOutput(second)).toBe(textOutput(first));
+	expect(textOutput(first)).toContain(`10:row 10 ${body}`);
+	expect(textOutput(first)).toContain(`12:row 12 ${body}`);
+	expect(textOutput(first)).toContain(`15000:row 15000 ${body}`);
+	expect(textOutput(first)).toContain(`15001:row 15001 ${body}`);
+
+	const changed = `${source}\nrow ${lineCount + 1} ${"d".repeat(52)}`;
+	const updated = await readRanges(changed, [
+		{ startLine: 1, endLine: 1 },
+		{ startLine: lineCount + 1, endLine: lineCount + 1 },
+	]);
+	expect(splitsFor(changed)).toBe(1);
+	expect(splitsFor(source)).toBe(1);
+	expect(textOutput(updated)).toContain(`${lineCount + 1}:row ${lineCount + 1} ${"d".repeat(52)}`);
 });

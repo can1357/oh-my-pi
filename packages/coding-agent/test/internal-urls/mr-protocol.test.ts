@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
-import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import {
+	getCached,
+	resetForTests as resetCacheForTests,
+	resolveGitlabCacheAuthKey,
+} from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -94,6 +98,27 @@ describe("mr:// diff family", () => {
 		expect(all.notes?.[0]).toMatch(/^Cached:/);
 		await expect(router.resolve(`${base}/3`)).rejects.toThrow(/MR has 2 files/);
 		expect(textSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("a resource resolved through the router keeps its decoded diff copy across a collection", async () => {
+		stubMrRevision();
+		const textSpy = vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
+		const router = InternalUrlRouter.instance();
+		// The first read fills the cache; the second is warm and holds the row's shared decoded copy.
+		await router.resolve("mr://gitlab.com/g/p/7/diff");
+		const resource = await router.resolve("mr://gitlab.com/g/p/7/diff/all");
+		const authKey = resolveGitlabCacheAuthKey("gitlab.com");
+		// Only a WeakRef: a strong reference here would keep the copy alive by itself.
+		const held = new WeakRef(getCached<object>("gitlab.com/g/p", "mr-diff", 7, false, authKey)!.payload);
+		// A WeakRef target lives until the current task ends, and fake timers cannot end a task: yield one.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const next = await router.resolve("mr://gitlab.com/g/p/7/diff/all");
+		expect(held.deref()).toBeDefined();
+		expect(getCached<object>("gitlab.com/g/p", "mr-diff", 7, false, authKey)?.payload).toBe(held.deref());
+		expect(textSpy).toHaveBeenCalledTimes(1);
+		expect(next.content).toBe(diffText);
+		expect(resource.content).toBe(diffText);
 	});
 
 	it("refreshes the patch when the live refs change", async () => {
