@@ -143,6 +143,13 @@ describe("error-id classification", () => {
 		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(true);
 	});
 
+	it("does not retry a TLS handshake that completed without negotiating HTTP/2", () => {
+		const errorMessage =
+			'Cursor run transport could not negotiate HTTP/2 with https://api2.cursor.sh: "h2 is not supported". The TLS handshake did not negotiate h2 via ALPN, typically because a TLS-intercepting proxy stripped ALPN.';
+		expect(AIError.retriable(AIError.classifyMessage(message({ errorMessage })))).toBe(false);
+		expect(AIError.isProviderRetryableError(new Error(errorMessage))).toBe(false);
+	});
+
 	it("retries a statusless gateway stream interruption but not a 400 rejection with the same wording", () => {
 		const errorMessage = "Provider error (Dots3 Note Preview (Kilo)): stream interrupted";
 		const id = AIError.classifyMessage(message({ errorMessage }));
