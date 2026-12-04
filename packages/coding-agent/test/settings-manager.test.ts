@@ -37,6 +37,7 @@ import {
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
 	cfgProvidersMaxInFlightRequests,
+	cfgProvidersWebSearchExclude,
 	cfgRetryFallbackChains,
 	cfgProviderAppendOnlyContext,
 	cfgDefaultThinkingLevel,
@@ -1288,7 +1289,10 @@ describe("Settings", () => {
 				expect(saved.modelRoles ?? {}).toEqual(expectedRoles);
 				expect((saved.retry as Record<string, unknown> | undefined)?.fallbackChains ?? {}).toEqual(expectedChains);
 				expect(Object.hasOwn(saved, legacyPath)).toBe(false);
-				expect(Object.hasOwn((saved[root] as Record<string, unknown> | undefined) ?? {}, key)).toBe(false);
+				// `webSearchExclude` also stays a live setting (normalized to the nested form).
+				const keptNested = legacyPath === "providers.webSearchExclude";
+				expect((saved[root] as Record<string, unknown> | undefined)?.[key]).toEqual(keptNested ? value : undefined);
+				if (keptNested) expect(cfgProvidersWebSearchExclude.get(settings)).toEqual(value as string[]);
 			}
 		});
 

@@ -36,6 +36,7 @@ import { formatKeyHint } from "../ui/keys/hints";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "../thinking/levels";
 
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
+const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
@@ -1146,6 +1147,17 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 			{ value: "300", label: "5 minutes" },
 		],
 	},
+});
+
+/**
+ * Search engines `web_search` must never query, even when a request names one
+ * through its `provider` override. Ids are search provider ids (`brave`, `xai`,
+ * `public`, …); config migration also drops them from the web role chain.
+ */
+export const cfgProvidersWebSearchExclude = register({
+	id: "providers.webSearchExclude",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
 });
 
 /**
