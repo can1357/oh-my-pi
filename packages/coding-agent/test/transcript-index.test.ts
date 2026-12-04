@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,7 +11,14 @@ import {
 	syncTranscriptIndex,
 	transcriptSessionIds,
 } from "@oh-my-pi/pi-coding-agent/session/transcript-index";
-import { getConfigRootDir, getSessionsDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import {
+	getConfigRootDir,
+	getSessionsDir,
+	getTranscriptIndexDbPath,
+	removeSyncWithRetries,
+	setAgentDir,
+} from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -113,4 +121,28 @@ it("indexes user and assistant text as session files grow, shrink, and vanish", 
 	await syncTranscriptIndex();
 	expect(sessionsMatching("fresh")).toEqual([]);
 	expect(sessionsMatching("widget")).toEqual(["s2"]);
+});
+
+it("backfills guest prompt search in a session already indexed by an older version", async () => {
+	const file = path.join(bucket, "2024-01-01T00-00-00-000Z_s1.jsonl");
+	fs.writeFileSync(file, header("s1") + line(message("user", "host question")));
+	await syncTranscriptIndex();
+	fs.appendFileSync(
+		file,
+		line({
+			type: "custom_message",
+			customType: COLLAB_PROMPT_MESSAGE_TYPE,
+			attribution: "user",
+			content: "guest followup",
+		}),
+	);
+	// The old index consumed this line but did not store its text.
+	using db = new Database(getTranscriptIndexDbPath());
+	db.run("PRAGMA user_version = 0");
+	db.run("UPDATE files SET indexed = ? WHERE path = ?", [fs.statSync(file).size, file]);
+	expect(sessionsMatching("guest followup")).toEqual([]);
+	expect(isTranscriptIndexFresh(60_000)).toBe(false);
+	await syncTranscriptIndex();
+	expect(sessionsMatching("guest followup")).toEqual(["s1"]);
+	expect(sessionsMatching("host question")).toEqual(["s1"]);
 });

@@ -24,8 +24,8 @@ import type { DaemonClient } from "../protocol";
 
 /** Module kind and `caps` key. */
 export const TRANSCRIPTS_KIND = "transcripts";
-/** Bumped on incompatible changes to {@link TRANSCRIPTS_SYNC_METHOD}'s params or result. */
-export const TRANSCRIPTS_VERSION = 1;
+/** Sync contract version, including which parser generation a successful sync covers. */
+export const TRANSCRIPTS_VERSION = 2;
 /** Call method: params `{ dbPath, sessionsRoot }`, result {@link TranscriptSyncResult}. */
 export const TRANSCRIPTS_SYNC_METHOD = "sync";
 /** How long the daemon's indexer worker outlives its last sync. */
@@ -84,7 +84,7 @@ async function transcriptsDaemon(): Promise<DaemonClient | undefined> {
 	try {
 		const daemon = await daemonClient();
 		if (daemon.welcome.caps[TRANSCRIPTS_KIND] === TRANSCRIPTS_VERSION) return daemon;
-		logger.debug("Daemon lacks the transcripts module; indexing transcripts in-process");
+		logger.debug("Daemon lacks compatible transcript indexing; indexing transcripts in-process");
 	} catch (error) {
 		logger.debug("Daemon unavailable; indexing transcripts in-process", { error: String(error) });
 	}

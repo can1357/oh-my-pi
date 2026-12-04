@@ -19,16 +19,21 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { SessionProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/session-protocol";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import {
 	closeSessionIndex,
 	recordSessionRecap,
 	recordSessionTitle,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -470,6 +475,63 @@ describe("archive activity", () => {
 			detail: { call: "brief", result: "omit" },
 		});
 		expect(brief.text).toContain("calls: read ×5 ✓30 (1 failed), grep ✓3, bash ×2 ✓6 (1 failed)");
+	});
+
+	it("reads guest prompts as user turns and finds them in a guest-only collab session", async () => {
+		const first = `first guest request ${"with more context ".repeat(20)}keep the ending`;
+		const second = "second guest request";
+		const manager = SessionManager.create(app);
+		const id = manager.getSessionId();
+		try {
+			manager.appendCustomMessageEntry(
+				COLLAB_PROMPT_MESSAGE_TYPE,
+				first,
+				true,
+				{ from: "Guest" },
+				"user",
+				Date.parse(at(1)),
+			);
+			manager.appendMessage({ ...makeAssistantMessage(), content: [{ type: "text", text: "First reply." }] });
+			manager.appendCustomMessageEntry(COLLAB_PROMPT_MESSAGE_TYPE, "non-user guest request", true, {}, "agent");
+			manager.appendCustomMessageEntry(
+				COLLAB_PROMPT_MESSAGE_TYPE,
+				[{ type: "text", text: second }],
+				true,
+				{ from: "Guest" },
+				"user",
+				Date.parse(at(2)),
+			);
+			manager.appendMessage({ ...makeAssistantMessage(), content: [{ type: "text", text: "Second reply." }] });
+			await manager.flush();
+		} finally {
+			await manager.close();
+		}
+
+		const messages = await call<ArchiveMessage[]>({ action: "messages", id, kinds: ["user"] });
+		expect(messages.map(message => [message.kind, message.text])).toEqual([
+			["user", first],
+			["user", second],
+		]);
+		const turn = await call<ArchiveTranscript>({ action: "transcript", id, turns: 2, detail: "full" });
+		expect(turn.turns).toBe(2);
+		expect(turn.text).toContain(second);
+		expect(turn.text).toContain("Second reply.");
+		expect(turn.text).not.toContain("First reply.");
+
+		const hits = await call<ArchiveGrepHit[]>({ action: "grep", pattern: "guest request", sources: ["user"] });
+		expect(hits.map(hit => [hit.session, hit.source, hit.at])).toEqual([
+			[id, "user", at(2)],
+			[id, "user", at(1)],
+		]);
+		expect((await syncTranscripts()).outcome).toBe("synced");
+		const search = await call<ArchiveSearchHit[]>({ action: "search", query: second });
+		expect(search.map(hit => [hit.id, hit.matches[0]?.source])).toEqual([[id, "user"]]);
+
+		const view = await new SessionProtocolHandler().resolve(parseInternalUrl(`session://${id}?detail=user:full`), {
+			cwd: app,
+		});
+		expect(view.content).toContain(first);
+		expect(view.content).toMatch(/^#2 · .*user: second guest request$/m);
 	});
 
 	describe("on a long session", () => {

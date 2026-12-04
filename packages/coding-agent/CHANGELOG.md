@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
+- Fixed collab guest prompts missing from archive messages, transcript turns, and search, and appearing truncated in `session://` reads ([#21792](https://github.com/can1357/oh-my-pi/issues/21792))
 
 ## [19.4.4] - 2026-12-04
 

@@ -6,12 +6,12 @@
 //! `messages`. The caller picks the transcripts (project, time window,
 //! subagents); this module reads them in parallel.
 //!
-//! A line is classified from its head before any parse: entries other than
-//! `session` and `message`, and message roles a scan does not need, are never
-//! decoded. Each file is one blocking job on Tokio's pool; the export settles
-//! a Promise and never holds the JS thread. Capped scans read files newest
-//! first in batches and stop once the next batch is older than every hit they
-//! keep.
+//! A line is classified from its head before any parse. Only headers and
+//! messages needed by the scan are decoded, including collab guest prompts
+//! for scans that need user messages. Each file is one blocking job on
+//! Tokio's pool; the export settles a Promise and never holds the JS thread.
+//! Capped scans read files newest first in batches and stop once the next
+//! batch is older than every hit they keep.
 
 use std::{
 	borrow::Cow, collections::HashMap, fmt, fs, marker::PhantomData, num::NonZero, sync::Arc,
@@ -842,6 +842,7 @@ struct PairedCalls<'a> {
 enum LineKind {
 	Session,
 	Message,
+	CustomMessage,
 }
 
 /// Entry type at the head of a line, spaced JSON (`{"type": "message"`)
@@ -852,6 +853,8 @@ fn line_kind(line: &[u8]) -> Option<LineKind> {
 	let rest = rest.strip_prefix(b":")?.trim_ascii_start();
 	if rest.starts_with(b"\"message\"") {
 		Some(LineKind::Message)
+	} else if rest.starts_with(b"\"custom_message\"") {
+		Some(LineKind::CustomMessage)
 	} else if rest.starts_with(b"\"session\"") {
 		Some(LineKind::Session)
 	} else {
@@ -888,6 +891,17 @@ fn read_transcript(buf: &[u8], roles: Roles) -> Transcript<'_> {
 				};
 				push_message(entry, roles, &mut transcript.records);
 			},
+			Some(LineKind::CustomMessage) if roles.user => {
+				if let Ok(text) = std::str::from_utf8(line)
+					&& let Ok(prompt) = serde_json::from_str::<CustomMessageLine<'_>>(text)
+					&& prompt.custom_type.0.as_deref() == Some("collab-prompt")
+					&& prompt.attribution.0.as_deref() == Some("user")
+					&& let Ok(content) = serde_json::from_str(prompt.content.get())
+				{
+					let at = prompt.timestamp.0.as_deref().map_or(0, parse_time);
+					push_user(content, at, prompt.id.0, &mut transcript.records);
+				}
+			},
 			Some(LineKind::Session) if transcript.header.is_none() => {
 				let Ok(text) = std::str::from_utf8(line) else {
 					continue;
@@ -915,12 +929,7 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 	let at = line.timestamp.0.as_deref().map_or(0, parse_time);
 	let entry = line.id.0;
 	match role {
-		"user" => {
-			let text = trimmed(join_text(message.content));
-			if !text.is_empty() {
-				out.push(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
-			}
-		},
+		"user" => push_user(message.content, at, entry, out),
 		"assistant" => {
 			let Content::Blocks(blocks) = message.content else {
 				if let Content::Text(text) = message.content {
@@ -983,6 +992,18 @@ fn push_message<'a>(line: Line<'a>, roles: Roles, out: &mut Vec<Record<'a>>) {
 			}));
 		},
 		_ => {},
+	}
+}
+
+fn push_user<'a>(
+	content: Content<'a>,
+	at: i64,
+	entry: Option<Cow<'a, str>>,
+	out: &mut Vec<Record<'a>>,
+) {
+	let text = trimmed(join_text(content));
+	if !text.is_empty() {
+		out.push(Record::Text(Utterance { role: TextRole::User, at, entry, text }));
 	}
 }
 
@@ -1223,6 +1244,22 @@ struct Line<'a> {
 	runtime:   Option<Runtime<'a>>,
 	#[serde(default, borrow)]
 	message:   Option<Message<'a>>,
+}
+
+/// Custom messages only decode their content after classification as a guest
+/// prompt.
+#[derive(Deserialize)]
+struct CustomMessageLine<'a> {
+	#[serde(default, borrow)]
+	id:          Str<'a>,
+	#[serde(default, borrow)]
+	timestamp:   Str<'a>,
+	#[serde(default, borrow, rename = "customType")]
+	custom_type: Str<'a>,
+	#[serde(default, borrow)]
+	attribution: Str<'a>,
+	#[serde(borrow)]
+	content:     &'a RawValue,
 }
 
 #[derive(Deserialize)]

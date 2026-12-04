@@ -21,6 +21,7 @@ import { type TranscriptRecord, TranscriptRecordKind } from "@oh-my-pi/pi-native
 import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, stripAnsi, truncateTinyMessage } from "../tiny/message-preproc";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { previewLine } from "../utils/render-utils";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
@@ -256,6 +257,15 @@ export function renderTranscriptMessages(
 				builder.result(at, message.toolName, message.toolCallId, contentToText(message.content), message.isError);
 				break;
 			default: {
+				if (
+					message.role === "custom" &&
+					message.customType === COLLAB_PROMPT_MESSAGE_TYPE &&
+					message.attribution === "user"
+				) {
+					const text = contentToText(message.content).trim();
+					if (text) builder.prompt(at, text);
+					break;
+				}
 				const line = formatHistoryEventLine(message);
 				if (line !== undefined) builder.note(at, line);
 			}

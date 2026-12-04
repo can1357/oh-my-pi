@@ -27,6 +27,7 @@ import {
 	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
+import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { matchingExcerpt, type WordQuery } from "./search-query";
 import { listSessionFiles } from "./session-listing";
 import type { TimeWindow } from "./time-window";
@@ -63,6 +64,9 @@ CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
 END;
 `;
 
+/** Parser generation; older indexes skipped collab guest prompts. */
+const TRANSCRIPT_INDEX_VERSION = 1;
+
 /** Bytes of a session file read per step, bounding memory on huge transcripts. */
 const SYNC_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Leading bytes of a line that carry its entry type. */
@@ -79,13 +83,20 @@ const MESSAGE_ROLE = /"message"\s*:\s*\{\s*"role"\s*:\s*"(\w+)"/;
 
 /** The fields of a session header line the index keeps. */
 const SessionHeader = type({ id: "string", cwd: "string" });
+const MessageContent = type("string").or(type({ type: "string", "text?": "string" }).array());
 /** The fields of a user or assistant message line the index keeps. */
 const MessageEntry = type({
 	"timestamp?": "string",
 	message: {
 		role: "'user' | 'assistant'",
-		content: type("string").or(type({ type: "string", "text?": "string" }).array()),
+		content: MessageContent,
 	},
+});
+const GuestPromptEntry = type({
+	customType: type.unit(COLLAB_PROMPT_MESSAGE_TYPE),
+	attribution: "'user'",
+	"timestamp?": "string",
+	content: MessageContent,
 });
 
 /** Message roles the index holds. */
@@ -203,7 +214,11 @@ export function isTranscriptIndexFresh(maxAgeMs: number): boolean {
 	const db = openTranscriptIndex();
 	if (!db) return false;
 	try {
-		const synced = db.query<{ value: number }, []>("SELECT value FROM meta WHERE key = 'synced_at'").get();
+		const synced = db
+			.query<{ value: number }, [number]>(
+				"SELECT value FROM meta WHERE key = 'synced_at' AND (SELECT user_version FROM pragma_user_version) = ?",
+			)
+			.get(TRANSCRIPT_INDEX_VERSION);
 		return synced !== null && Date.now() - synced.value < maxAgeMs;
 	} catch (error) {
 		logger.debug("Transcript index query failed", { error: String(error) });
@@ -227,6 +242,15 @@ export async function syncTranscriptIndex(options: TranscriptSyncOptions = {}): 
 		return result;
 	}
 	try {
+		const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+		if (version !== undefined && version < TRANSCRIPT_INDEX_VERSION) {
+			// Rebuild each file from its first line, keeping its old rows until that file is reached.
+			db.transaction(() => {
+				db.run("UPDATE files SET indexed = 0");
+				db.run("DELETE FROM meta WHERE key = 'synced_at'");
+				db.run(`PRAGMA user_version = ${TRANSCRIPT_INDEX_VERSION}`);
+			})();
+		}
 		const known = new Map<string, IndexedFile>();
 		for (const row of db.query<IndexedFile, []>("SELECT id, path, indexed FROM files").all()) {
 			known.set(row.path, row);
@@ -290,7 +314,7 @@ RETURNING id`);
 	 * none and stays unrecorded.
 	 */
 	async index(file: string, size: number, indexed: IndexedFile | undefined): Promise<number> {
-		let id = indexed && size >= indexed.indexed ? indexed.id : undefined;
+		let id = indexed && indexed.indexed > 0 && size >= indexed.indexed ? indexed.id : undefined;
 		let offset = id === undefined ? 0 : (indexed?.indexed ?? 0);
 		let added = 0;
 		let span = SYNC_CHUNK_BYTES;
@@ -363,6 +387,12 @@ function readChunk(lines: Uint8Array): Chunk {
 			chunk.records++;
 			const row = messageRow(line);
 			if (row) chunk.rows.push(row);
+		} else if (kind === "custom_message") {
+			const entry = GuestPromptEntry(parseLine(line));
+			if (!(entry instanceof type.errors)) {
+				const row = textRow("user", entry.content, entry.timestamp);
+				if (row) chunk.rows.push(row);
+			}
 		} else if (kind === "session" && !chunk.header) {
 			const header = SessionHeader(parseLine(line));
 			if (!(header instanceof type.errors)) chunk.header = { id: header.id, cwd: header.cwd };
@@ -377,10 +407,18 @@ function messageRow(line: Uint8Array): MessageRow | undefined {
 	if (role !== undefined && role !== "user" && role !== "assistant") return undefined;
 	const entry = MessageEntry(parseLine(line));
 	if (entry instanceof type.errors) return undefined;
-	const text = textContent(entry.message.content, "\n").trim();
+	return textRow(entry.message.role, entry.message.content, entry.timestamp);
+}
+
+function textRow(
+	role: TranscriptRole,
+	content: typeof MessageContent.infer,
+	timestamp: string | undefined,
+): MessageRow | undefined {
+	const text = textContent(content, "\n").trim();
 	if (!text) return undefined;
-	const at = entry.timestamp ? Date.parse(entry.timestamp) : Number.NaN;
-	return { role: entry.message.role, at: Number.isFinite(at) ? at : 0, text };
+	const at = timestamp ? Date.parse(timestamp) : Number.NaN;
+	return { role, at: Number.isFinite(at) ? at : 0, text };
 }
 
 /** The JSON value of a line; `undefined` when malformed. */
