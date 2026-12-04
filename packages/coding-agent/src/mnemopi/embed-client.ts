@@ -8,7 +8,7 @@
  */
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
-import { $env, getFastembedCacheDir, logger } from "@oh-my-pi/pi-utils";
+import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	INFER_CONNECTION_CLOSED,
 	InferConnection,
@@ -26,6 +26,13 @@ import {
 } from "./embed-protocol";
 
 type EmbedConnection = InferConnection<MnemopiEmbedCall | { type: "ping"; id: string }, MnemopiEmbedWorkerOutbound>;
+
+/**
+ * Longest a model load may wait for its worker's `init` reply. First use can install the runtime and
+ * download the model, so this is generous; past it the worker is wedged (issue #12276), and the caller
+ * falls back to keyword-only memory instead of waiting forever on a turn or on shutdown.
+ */
+const MNEMOPI_EMBED_INIT_TIMEOUT_MS = 15 * 60_000;
 
 type PendingRequest =
 	| { kind: "init"; key: string; resolve: (error: string | undefined) => void }
@@ -96,15 +103,19 @@ export class MnemopiEmbedClient {
 		return { embed: (texts, batchSize) => this.#streamEmbed(model, cacheDir, texts, batchSize) };
 	}
 
-	/** Load the model; resolves `undefined` once ready, else the failure text. */
-	async load(model: MnemopiEmbedModelId, cacheDir: string | undefined): Promise<string | undefined> {
+	/** Load the model; resolves `undefined` once ready, else the failure text (including a timed-out wait). */
+	async load(
+		model: MnemopiEmbedModelId,
+		cacheDir: string | undefined,
+		timeoutMs: number = MNEMOPI_EMBED_INIT_TIMEOUT_MS,
+	): Promise<string | undefined> {
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
 		try {
 			const { key, connection } = this.#ensureConnection(model, cacheDir);
 			this.#pending.set(id, { kind: "init", key, resolve });
 			connection.send({ type: "init", id, model, cacheDir });
-			return await promise;
+			return await withTimeout(promise, timeoutMs, `mnemopi embed worker did not finish init within ${timeoutMs}ms`);
 		} catch (error) {
 			return error instanceof Error ? error.message : String(error);
 		} finally {
