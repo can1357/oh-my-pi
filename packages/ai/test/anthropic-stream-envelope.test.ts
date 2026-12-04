@@ -224,6 +224,14 @@ describe("anthropic stream envelope handling", () => {
 			4,
 		],
 		[
+			// A malformed gateway's non-string block type is ignored like an unknown one, not a TypeError.
+			"a non-string content block type",
+			[messageStart("msg_bad_type"), ...wholeBlock(0, { type: 1 }), ...textBlock(1, "hello"), ...messageEnd()],
+			"stop",
+			"msg_bad_type",
+			4,
+		],
+		[
 			// Proxies that omit usage/delta objects must degrade to anomaly logs, not TypeErrors.
 			"envelopes missing usage and delta payloads",
 			[

@@ -2343,12 +2343,14 @@ const streamAnthropicOnce = (
 								// A server-tool call (`server_tool_use`, `mcp_tool_use`) or result
 								// (`*_tool_result`) the turn leaves out, such as a gateway web search
 								// or a code execution, still ran its tool: a resend would run and
-								// bill it again, as for a kept server-tool block.
-								const blockType: string = contentBlock.type;
+								// bill it again, as for a kept server-tool block. A malformed gateway
+								// can send a non-string type; that block is ignored all the same.
+								const blockType: unknown = contentBlock.type;
 								if (
-									blockType === "server_tool_use" ||
-									blockType === "mcp_tool_use" ||
-									blockType.endsWith("_tool_result")
+									typeof blockType === "string" &&
+									(blockType === "server_tool_use" ||
+										blockType === "mcp_tool_use" ||
+										blockType.endsWith("_tool_result"))
 								) {
 									streamedReplayUnsafeContent = true;
 								}
