@@ -227,13 +227,13 @@ describe("ensureRuntimeInstalled install lock", () => {
 		return {
 			runtimeDir,
 			spec,
+			src,
 			lock: `${runtimeDir}.lock`,
 			installed: Bun.file(path.join(runtimeDir, "node_modules", probe, "package.json")),
 			install(options: Partial<EnsureRuntimeInstalledOptions> = {}) {
 				return ensureRuntimeInstalled({
 					runtimeDir,
 					install: { dependencies: { [probe]: spec } },
-					probePackage: probe,
 					lockAttempts: 8,
 					lockSleepMs: 50,
 					...options,
@@ -241,6 +241,31 @@ describe("ensureRuntimeInstalled install lock", () => {
 			},
 		};
 	}
+
+	test("retries a partial install and reuses the cache only after success", async () => {
+		const { src, runtimeDir, installed, install } = await fixture();
+		const native = "omp-native-fixture";
+		const nativeSrc = path.join(path.dirname(src), native);
+		const manifest = JSON.stringify({
+			name: probe,
+			version: "1.0.0",
+			dependencies: { [native]: `file:${nativeSrc}` },
+		});
+		await Bun.write(path.join(src, "package.json"), manifest);
+		await Bun.write(installed, manifest);
+
+		await expect(install()).rejects.toThrow("Failed to install runtime");
+
+		await Bun.write(path.join(nativeSrc, "package.json"), JSON.stringify({ name: native, version: "1.0.0" }));
+		await Bun.write(path.join(nativeSrc, "index.js"), 'module.exports = "runtime ready";');
+		await install();
+		const require = Module.createRequire(path.join(runtimeDir, "node_modules", probe, "package.json"));
+		expect(require(native)).toBe("runtime ready");
+
+		const phases: string[] = [];
+		await install({ onPhase: phase => phases.push(phase) });
+		expect(phases).toEqual([]);
+	}, 15_000);
 
 	test("reclaims a stale legacy .lock directory and reserves it during install", async () => {
 		const { install, lock, installed } = await fixture();

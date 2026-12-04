@@ -343,7 +343,14 @@ async function loadFromRuntimeInstall(): Promise<FastembedModule> {
 	const runtimeDir = await ensureRuntimeInstalled({
 		runtimeDir: path.join(getFastembedRuntimeDir(), plan.versionKey),
 		install: plan.install,
-		probePackage: "fastembed",
+		installEnv: {
+			// FastEmbed defaults to CPU, whose binaries ship with onnxruntime-node.
+			ONNXRUNTIME_NODE_INSTALL_CUDA:
+				Bun.env.ONNXRUNTIME_NODE_INSTALL_CUDA || Bun.env.npm_config_onnxruntime_node_install_cuda || "skip",
+		},
+	}).catch(error => {
+		logger.warn("mnemopi: fastembed runtime install failed", { error: String(error) });
+		throw error;
 	});
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	// The compiled-binary resolver ignores `main`/`exports` for real-FS bare

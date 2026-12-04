@@ -89,7 +89,6 @@ export async function loadSherpaRuntime(onPhase?: (phase: RuntimeInstallPhase) =
 	const runtimeDir = await ensureRuntimeInstalled({
 		runtimeDir: path.join(path.dirname(getTinyModelsCacheDir()), "stt-runtime", `sherpa-${SHERPA_VERSION}`),
 		install: { dependencies: { [SHERPA_PACKAGE]: SHERPA_VERSION } },
-		probePackage: SHERPA_PACKAGE,
 		onPhase,
 	});
 	const nodeModules = path.join(runtimeDir, "node_modules");

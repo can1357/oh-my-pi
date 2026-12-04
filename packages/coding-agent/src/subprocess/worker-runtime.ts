@@ -408,7 +408,6 @@ export function loadTransformersRuntime<T extends ConfigurableTransformers, K>(
 					dependencies: { [TRANSFORMERS_PACKAGE]: TRANSFORMERS_VERSION },
 					trustedDependencies: ["onnxruntime-node"],
 				},
-				probePackage: TRANSFORMERS_PACKAGE,
 				onPhase: phase =>
 					transport.send({
 						type: "progress",

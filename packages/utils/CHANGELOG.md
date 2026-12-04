@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `ensureRuntimeInstalled()` no longer accepts `probePackage`; it retries incomplete runtime installs and rechecks existing caches once ([#21731](https://github.com/can1357/oh-my-pi/issues/21731)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Breaking Changes

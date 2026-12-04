@@ -11,7 +11,6 @@ if (!runtimeDir || !dependencySpec || !readyPath) {
 await ensureRuntimeInstalled({
 	runtimeDir,
 	install: { dependencies: { "omp-runtime-fixture": dependencySpec } },
-	probePackage: "omp-runtime-fixture",
 	onPhase: phase => {
 		if (phase !== "download") return;
 		fs.writeFileSync(readyPath, "ready");

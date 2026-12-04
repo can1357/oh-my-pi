@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Mnemopi installs local embeddings without downloading CUDA by default, repairs incomplete runtime caches on the next start, and logs install failures as warnings ([#21731](https://github.com/can1357/oh-my-pi/issues/21731)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Fixed

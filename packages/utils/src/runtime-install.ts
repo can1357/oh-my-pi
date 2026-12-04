@@ -330,8 +330,8 @@ export interface EnsureRuntimeInstalledOptions {
 	/** Directory owning the runtime `package.json` + `node_modules`. */
 	runtimeDir: string;
 	install: RuntimeInstallSpec;
-	/** Package whose installed manifest marks the runtime complete; defaults to the first dependency. */
-	probePackage?: string;
+	/** Environment overrides for Bun and its install scripts. */
+	installEnv?: Record<string, string>;
 	/** Phase notifications (progress UI); not emitted when already installed. */
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
@@ -438,8 +438,8 @@ export async function runAsBun(
 	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
 }
 
-async function runRuntimeInstall(runtimeDir: string): Promise<void> {
-	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"]);
+async function runRuntimeInstall(runtimeDir: string, env: Record<string, string> | undefined): Promise<void> {
+	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], { env });
 	if (exitCode === 0) return;
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
@@ -449,6 +449,8 @@ async function runRuntimeInstall(runtimeDir: string): Promise<void> {
 /**
  * Materialize a pinned dependency set into `runtimeDir` (idempotent,
  * cross-process safe). Returns `runtimeDir`.
+ * A marker written after Bun exits successfully distinguishes a completed
+ * install from packages left behind by a failed or interrupted install.
  *
  * Serialization uses the OS-backed {@link withFileLock} at
  * `${runtimeDir}.install.lock`, which the kernel releases on process death, so
@@ -458,17 +460,12 @@ async function runRuntimeInstall(runtimeDir: string): Promise<void> {
  * new install so older processes cannot cross the migration boundary.
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
-	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
-	let probePackage = options.probePackage;
-	if (!probePackage) {
-		for (const name in install.dependencies) {
-			probePackage = name;
-			break;
-		}
+	const { runtimeDir, install, installEnv, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
+	if (Object.keys(install.dependencies).length === 0) {
+		throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
 	}
-	if (!probePackage) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifest = Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json"));
-	if (await probeManifest.exists()) return runtimeDir;
+	const complete = Bun.file(path.join(runtimeDir, "node_modules", ".omp-install-complete"));
+	if (await complete.exists()) return runtimeDir;
 
 	onPhase?.("initiate");
 	// withFileLock does not create parent directories; the runtime cache dir may
@@ -478,10 +475,11 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 		`${runtimeDir}.install`,
 		() =>
 			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
-				if (await probeManifest.exists()) return runtimeDir;
+				if (await complete.exists()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir);
+				await runRuntimeInstall(runtimeDir, installEnv);
+				await Bun.write(complete, "");
 				onPhase?.("done");
 				return runtimeDir;
 			}),
