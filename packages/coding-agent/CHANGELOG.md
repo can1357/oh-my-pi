@@ -2,10 +2,16 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `ModelControls.restoreThinkingSnapshot()` takes the `ThinkingSnapshot` that `ModelControls.thinkingSnapshot()` returns, in place of the level, the `auto` flag and the resolved effort, so a failed session switch also restores the level the last ordinary `auto` prompt resolved
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 - Resuming a session after a reply that stopped at its output limit and was retried no longer makes the provider write the cached conversation again: the retry's hidden reminder is now saved with the session
+- On a model without per-message effort control (Claude 4.x and other budget-thinking models), thinking level `auto` no longer classifies each prompt again and changes the effort, which made the provider write the whole cached conversation again; the level is classified again after a compaction or a deliberate level or model change, and an `ultrathink` prompt still raises it for that prompt only
+- At thinking level `auto`, a prompt whose classification fails after an `ultrathink` prompt no longer keeps the `ultrathink` effort: it falls back to the level the last ordinary prompt resolved
 
 ## [19.4.5] - 2026-12-05
 
