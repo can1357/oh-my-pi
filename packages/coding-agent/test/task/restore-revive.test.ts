@@ -9,7 +9,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -23,6 +23,8 @@ const MOCK_API_SOURCE = "test/restore-revive";
 const workspace = useMockWorkspace("@omp-restore-revive-", MOCK_API_SOURCE, { jobs: true });
 
 const SPAWN_MODEL = "mock-model";
+const BACKGROUND_RESULT = "background job finished";
+const OPERATOR_PROMPT = "operator asks for a status";
 const HANDOFF_MODEL = "mock-handoff";
 
 /** The mock carries no effort ladder; without one every configured effort clamps away. */
@@ -36,8 +38,15 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
  * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
  * `yields` gives the subagent the `yield` tool, which it answers with.
+ * `pause` makes the revived subagent start a background job and end its turn, pausing
+ * its run until the job's result arrives: `async-result` lets the result wake it,
+ * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  */
-async function restoreInterruptedChild(options: { transcript?: "handoff" | "fallback"; yields?: boolean } = {}) {
+async function restoreInterruptedChild(
+	options: { transcript?: "handoff" | "fallback"; yields?: boolean; pause?: "async-result" | "user-prompt" } = {},
+) {
+	const background = Promise.withResolvers<string>();
+	const paused = Promise.withResolvers<void>();
 	const cwd = workspace.join("home", "work");
 	const notes = path.join(cwd, "notes.txt");
 	await Bun.write(notes, "the answer is 42\n");
@@ -110,6 +119,23 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
 					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
+					if (options.pause) {
+						const seen = JSON.stringify(last);
+						for (const [cue, data] of [
+							[BACKGROUND_RESULT, "final answer"],
+							[OPERATOR_PROMPT, "status for the operator"],
+						]) {
+							if (seen.includes(cue)) return { content: [{ type: "toolCall", name: "yield", arguments: { data } }] };
+						}
+						if (last?.role === "toolResult" && last.toolName === "read") {
+							workspace.manager.register("bash", "background", () => background.promise, {
+								id: "background",
+								ownerId: AGENT_ID,
+							});
+							queueMicrotask(paused.resolve);
+							return { content: ["waiting on a background job"] };
+						}
+					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
@@ -152,6 +178,17 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	try {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
+		if (options.pause) {
+			await paused.promise;
+			const child = AgentRegistry.global().get(AGENT_ID)?.session;
+			if (!child) throw new Error("Expected the revived subagent to be live");
+			await child.waitForIdle();
+			if (options.pause === "user-prompt") {
+				await child.prompt(OPERATOR_PROMPT);
+				await child.waitForIdle();
+			}
+			background.resolve(BACKGROUND_RESULT);
+		}
 		const text = await delivered.promise;
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
@@ -195,3 +232,15 @@ it("delivers a revived subagent's yielded answer to the parent once, as its rest
 	expect(deliveredIds).toEqual([AGENT_ID]);
 	expect(workspace.manager.getAllJobs().map(job => job.id)).toEqual([AGENT_ID]);
 }, 20_000);
+
+// While the run waits on its background job the session is idle; a turn started then belongs to the same run.
+it.each(["async-result", "user-prompt"] as const)(
+	"delivers a revived subagent's answer once when a %s turn yields while its run is paused",
+	async pause => {
+		const { deliveredIds } = await restoreInterruptedChild({ yields: true, pause });
+
+		expect(deliveredIds).toEqual([AGENT_ID]);
+		expect(workspace.manager.getAllJobs().map(job => job.id)).not.toContain(`${AGENT_ID}-2`);
+	},
+	20_000,
+);
