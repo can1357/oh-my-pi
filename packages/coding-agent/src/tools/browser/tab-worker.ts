@@ -118,7 +118,7 @@ import {
 	readReactTree,
 } from "./react/tree";
 import { collectVitals, installVitalsObservers, type VitalsOptions, type VitalsResult } from "./react/vitals";
-import { parseRoleSelector, registerSemanticQueryHandlers } from "./query-handlers";
+import { parseRoleSelector, registerSemanticQueryHandlers, SEMANTIC_QUERY_HANDLERS } from "./query-handlers";
 import {
 	type ElementQueryHelpers,
 	enrichElementQueries,
@@ -1944,10 +1944,14 @@ export function formatSelectorMatchHint(count: number): string {
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
 const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
+/** Query-handler prefixes a selector can lead with: Puppeteer's built-ins and the ones this tool registers. */
+const QUERY_HANDLER_NAMES = ["aria", "text", "xpath", "pierce", "role", ...Object.keys(SEMANTIC_QUERY_HANDLERS)].join(
+	"|",
+);
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
-const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
+const LISTED_HANDLER_PREFIX_RE = new RegExp(`,\\s*((?:${QUERY_HANDLER_NAMES})/)`);
 /** A query-handler selector (`role/…`, `text/…`); its handler, not Chromium's CSS parser, reads the rest. */
-const QUERY_HANDLER_SELECTOR_RE = /^[\w-]+\//;
+const QUERY_HANDLER_SELECTOR_RE = new RegExp(`^(?:${QUERY_HANDLER_NAMES})/`);
 
 export interface InflightOp {
 	label: string;
