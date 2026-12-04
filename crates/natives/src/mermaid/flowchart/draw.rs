@@ -1224,7 +1224,7 @@ fn draw_labels(
 	let mut marks: HashSet<(i32, i32)> = marks
 		.into_iter()
 		.flatten()
-		.flat_map(|layer| layer.unordered_cells().map(|(x, y, _)| (x, y)))
+		.flat_map(|layer| layer.cells().map(|(x, y, _)| (x, y)))
 		.collect();
 	for (sg, bounds) in graph.subgraphs.iter().enumerate() {
 		if !bounds.nodes.is_empty() {
@@ -1246,7 +1246,7 @@ fn draw_labels(
 	let mut drawn = HashMap::new();
 	let mut crossings = HashSet::new();
 	for layer in lines {
-		for (x, y, cell) in layer.unordered_cells() {
+		for (x, y, cell) in layer.cells() {
 			let across = horizontal(cell);
 			if drawn
 				.insert((x, y), across)

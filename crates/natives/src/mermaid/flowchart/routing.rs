@@ -5,10 +5,10 @@ use super::{
 	grid::get_node_subgraph,
 	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
-use crate::{mermaid::text::display_width, utils::Fx};
+use crate::mermaid::text::display_width;
 
 /// Route cells: hashed for each cell a search reaches.
-type CellSet = HashSet<GridCoord, Fx>;
+type CellSet = HashSet<GridCoord, crate::utils::Fx>;
 
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
 const RANK_PITCH: i32 = 4;

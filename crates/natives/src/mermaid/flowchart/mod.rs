@@ -330,22 +330,22 @@ pub struct AsciiConfig {
 /// Full layout and rendering state for one flowchart.
 #[derive(Debug)]
 pub struct AsciiGraph {
-	pub nodes:               Vec<AsciiNode>,
-	pub edges:               Vec<AsciiEdge>,
-	pub canvas:              Canvas,
-	pub role_canvas:         RoleCanvas,
+	pub nodes:        Vec<AsciiNode>,
+	pub edges:        Vec<AsciiEdge>,
+	pub canvas:       Canvas,
+	pub role_canvas:  RoleCanvas,
 	/// Grid occupancy: which node reserved each grid cell. Routing and every
 	/// grid-to-canvas conversion read these three maps: their keys are small
 	/// trusted integers, so they hash with Fx.
-	pub(crate) grid:         HashMap<GridCoord, NodeId, Fx>,
-	pub(crate) column_width: HashMap<i32, i32, Fx>,
-	pub(crate) row_height:   HashMap<i32, i32, Fx>,
-	pub subgraphs:           Vec<AsciiSubgraph>,
-	pub config:              AsciiConfig,
+	pub grid:         HashMap<GridCoord, NodeId, Fx>,
+	pub column_width: HashMap<i32, i32, Fx>,
+	pub row_height:   HashMap<i32, i32, Fx>,
+	pub subgraphs:    Vec<AsciiSubgraph>,
+	pub config:       AsciiConfig,
 	/// Offset applied to all drawing coords to make room for subgraph borders.
-	pub offset_x:            i32,
-	pub offset_y:            i32,
-	pub bundles:             Vec<EdgeBundle>,
+	pub offset_x:     i32,
+	pub offset_y:     i32,
+	pub bundles:      Vec<EdgeBundle>,
 }
 
 /// Render a flowchart or state diagram. `direction` overrides the source's
