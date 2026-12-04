@@ -725,8 +725,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
 			const aborted = failed && (result.cancelled || exitCode === undefined);
-			// The text around the log block: a cancelled cell opens with the raw output, then "[aborted]"; a nonzero exit
-			// closes with its notice.
+			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
+			// open the result, a nonzero exit's notice closes it.
 			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
 			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
 			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
@@ -736,6 +736,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							cellStatus.statusEvents ?? [],
 							loggedLines,
 							DEFAULT_MAX_BYTES -
+								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
 								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
 								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
 						)
