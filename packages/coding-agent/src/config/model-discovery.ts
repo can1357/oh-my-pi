@@ -1331,9 +1331,18 @@ export async function discoverOpenAIModelsList(
 		const models: Model<Api>[] = [];
 		const trustAdvertisedReasoning = advertisedReasoningEnabled(providerConfig);
 		for (const { advertisedThinking, topK, ...spec } of payload.gemini) {
+			const contextWindow = spec.contextWindow ?? DISCOVERY_DEFAULT_CONTEXT_WINDOW;
+			const chatLimits =
+				(spec.kind ?? "chat") === "chat"
+					? {
+							contextWindow,
+							maxTokens: Math.min(spec.maxTokens ?? DISCOVERY_DEFAULT_MAX_TOKENS, contextWindow),
+						}
+					: {};
 			const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
 				buildProviderModel(providerConfig, {
 					...spec,
+					...chatLimits,
 					reasoning: (trustAdvertisedReasoning ? advertisedThinking : undefined) ?? spec.reasoning,
 					compat: { samplingParameters: geminiSamplingParameters(topK) },
 					api: "google-generative-ai",

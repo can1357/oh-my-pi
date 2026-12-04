@@ -25,6 +25,7 @@ import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
 	DISCOVERY_DEFAULT_CONTEXT_WINDOW,
+	DISCOVERY_DEFAULT_MAX_TOKENS,
 	type DiscoveryProviderConfig,
 	discoverLiteLLMModels,
 	discoverLlamaCppModels,
@@ -2477,6 +2478,76 @@ describe("ModelRegistry runtime discovery", () => {
 		}
 		if (!chat) throw new Error("Missing discovered Gemini chat model");
 		expect(MODEL_ROLES.default.accepts(chat)).toBe(true);
+	});
+
+	test.each([
+		["gemini-4-argon", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-argon-cyber-permissive", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-carbon", [Effort.Low, Effort.Medium, Effort.High]],
+		["gemini-4-hydrogen", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]],
+		["gemini-4-neon", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh]],
+	] as const)("native Gemini discovery preserves %s thinking levels through a custom gateway", async (id, efforts) => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [model] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+					},
+				}),
+			),
+		);
+		if (!model) throw new Error("Missing discovered Gemini model");
+		expect(model.thinking?.efforts).toEqual(efforts);
+		let payload: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } } | undefined;
+		const fetch: FetchImpl = async (_url, init) => {
+			payload = JSON.parse(String(init?.body));
+			const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+			return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+		await streamSimple(model, context, { apiKey: "test", fetch, disableReasoning: true }).result();
+		expect(payload?.generationConfig?.thinkingConfig?.thinkingLevel).toBe("LOW");
+	});
+
+	test("native Gemini discovery fills missing chat limits and caps output to context", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const windows = [
+			["unknown-limits", {}, DISCOVERY_DEFAULT_CONTEXT_WINDOW, DISCOVERY_DEFAULT_MAX_TOKENS],
+			["output-only", { outputTokenLimit: 1024 }, DISCOVERY_DEFAULT_CONTEXT_WINDOW, 1024],
+			["input-only", { inputTokenLimit: 8192 }, 8192, 8192],
+			["bounded-output", { inputTokenLimit: 4096, outputTokenLimit: 65536 }, 4096, 4096],
+		] as const;
+		const models = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: windows.map(([name, limits]) => ({
+							name: `models/${name}`,
+							supportedGenerationMethods: ["generateContent"],
+							...limits,
+						})),
+					},
+				}),
+			),
+		);
+		for (const [id, , contextWindow, maxTokens] of windows) {
+			expect(models.find(model => model.id === id)).toMatchObject({ contextWindow, maxTokens });
+		}
 	});
 
 	test("native Gemini discovery keeps unadvertised thinking unknown but respects explicit false", async () => {

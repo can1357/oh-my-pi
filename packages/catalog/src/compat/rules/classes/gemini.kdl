@@ -80,8 +80,6 @@ class "gemini" {
 				thinking-efforts "low" "medium" "high"
 			}
 		}
-	}
-	on "google" "google-vertex" "opencode-zen" {
 		// Exact ids: a revision-wide rule would tie with the Pro low/high ladder.
 		// Gemini API discovery infers `reasoning: false` for a Gemini 4 id with no
 		// bundled reference; repair it so the ladder is selectable.
