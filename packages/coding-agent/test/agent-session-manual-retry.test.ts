@@ -374,6 +374,100 @@ describe("AgentSession manual retry", () => {
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried with job result" });
 	});
 
+	/**
+	 * A custom row a run took as its input, which the session stores with `startedTurn: true`: a rule's injection, or a
+	 * background result delivered at idle. The before-model-call gate (a cost cap) stopped that run before its first
+	 * request, so no answer follows it.
+	 */
+	const STARTED_TURN_ROWS = [
+		["a rule injection", "ttsr-injection", "Output interrupted: violated user-defined rule."],
+		["a background result", "async-result", "Background job bg_1 finished: build ok"],
+	] as const;
+	const startedTurnRow = (customType: string, content: string): AgentMessage => ({
+		role: "custom",
+		customType,
+		content,
+		display: false,
+		attribution: "agent",
+		startedTurn: true,
+		timestamp: Date.now(),
+	});
+
+	// The custom row is the last row. It is context the aborted turn trails, as it is for a row that started no turn,
+	// so the session offers the Retry of the aborted tool call and retries it with the custom row kept.
+	it.each(STARTED_TURN_ROWS)(
+		"retries an aborted tool-call turn past %s no answer followed",
+		async (_label, customType, content) => {
+			const executed: string[] = [];
+			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
+			const session = startSession(mock, {
+				tools: [recordingTool("ask", executed)],
+				messages: [
+					user("ask me"),
+					...interruptedToolTurn("ask", { value: "which?" }, "Ask tool was cancelled by the user"),
+					startedTurnRow(customType, content),
+				],
+			});
+
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			const messages = session.agent.state.messages;
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"toolResult",
+				"custom",
+				"assistant",
+			]);
+			const kept = messages[3];
+			expect(kept.role === "custom" ? kept.customType : undefined).toBe(customType);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
+		},
+	);
+
+	// The same after a reopen. The rebuild leaves the failed tool-call turn and its result out of the active context and
+	// carries them on the prompt, since the custom row after them started a turn: the Retry picks the carried turn. The
+	// "Retry" offer reads the stored transcript, which ends with the custom row.
+	it.each(STARTED_TURN_ROWS)(
+		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
+		async (_label, customType, content) => {
+			const mock = createMockModel({
+				responses: [stalledWrite, { content: ["recovered past the row"], stopReason: "stop" }],
+			});
+			const sessionManager = SessionManager.inMemory();
+			const original = startSession(mock, { sessionManager });
+			await prompt(original, "write before the row");
+			sessionManager.appendCustomMessageEntry(
+				customType,
+				content,
+				false,
+				undefined,
+				"agent",
+				Date.now(),
+				undefined,
+				true,
+			);
+
+			const reopenedManager = SessionManager.inMemory();
+			reopenedManager.restoreState(sessionManager.captureState());
+			const restoredMessages = reopenedManager.buildSessionContext().messages;
+			// The failed turn left the active context: the rebuild ends with the prompt and the custom row (stored with
+			// `startedTurn: true` where the session records that mark).
+			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
+
+			const session = startSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
+		},
+	);
+
 	it("retries a persisted failed turn after rebuilding provider context", async () => {
 		const mock = createMockModel({
 			responses: [stalledWrite, { content: ["recovered after session reopen"], stopReason: "stop" }],

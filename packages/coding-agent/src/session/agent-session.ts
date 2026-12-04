@@ -485,6 +485,8 @@ import {
 	RESTORED_SUBAGENTS_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isInterruptReason,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
 	titleContextWordCount,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
@@ -1015,9 +1017,6 @@ interface TitleInput {
 	/** A title request ran for it; an interrupt clears this so its next reply tries again. */
 	tried: boolean;
 }
-
-const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
-type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
@@ -2811,6 +2810,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
+			persistAppendedMessage: message => this.#persistAppendedMessage(message),
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
@@ -3145,6 +3145,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
+			persistAppendedMessage: message => this.#persistAppendedMessage(message),
+			recordDroppedTurn: message => {
+				this.#recovery.recordDroppedTurn(message).catch(error => {
+					logger.warn("Recording a dropped turn failed", { error: String(error) });
+				});
+			},
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
 		this.#extensionRunner?.setToolCallPreflight?.({
@@ -4962,6 +4968,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
+	/**
+	 * Stores a message that was appended to the agent's context without a `message_end` event, as the event would:
+	 * in emission order, through the one point that marks the messages a run takes as its input.
+	 */
+	#persistAppendedMessage(message: AgentMessage): void {
+		this.#queueMessageEndPersistence(message, this.#promptGeneration).catch(error => {
+			logger.warn("Persisting an appended message failed", { error: String(error) });
+		});
+	}
+
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// One rule at one point: every custom message a run takes as its input (whether the run's start message
@@ -5971,6 +5987,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					) {
 						await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 					}
+					// Like the error tail it skips: a dead end that took the stored turn out of the live context
+					// records the drop, so a rebuild drops the turn too.
+					await this.#recovery.recordDroppedTurn(msg);
 					maintenanceRoute("active-goal-pre-empt-compaction-handled", {
 						continuationScheduled: compactionResult.continuationScheduled,
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
@@ -6099,6 +6118,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
+			// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
+			// record it: record the drop, so a rebuild drops the turn too.
+			await this.#recovery.recordDroppedTurn(msg);
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the

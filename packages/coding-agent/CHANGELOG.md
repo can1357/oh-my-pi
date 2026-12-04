@@ -7,6 +7,7 @@
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 - Pruning tool results no longer rebuilds the live conversation or drops empty error turns from it ([#21322](https://github.com/can1357/oh-my-pi/pull/21322) by [@sjawhar](https://github.com/sjawhar))
 - Resuming a session on a Claude model no longer makes the provider write the cached conversation again after a request that failed with no output (an empty 429) at another effort or tool set: the rebuilt conversation leaves the failed turn out as before, but the requests after the resume still send that request's effort and tool changes where the requests before the restart sent them ([#21322](https://github.com/can1357/oh-my-pi/pull/21322) by [@sjawhar](https://github.com/sjawhar))
+- Resuming a session no longer makes the provider write the cached conversation again after a turn that failed or was stopped (a stream cut off after some text, a stopped answer): the rebuilt history still leaves the failed turn out, so the session never continues from it, but each request once a later message follows sends the turn, its tool calls and its effort and tool changes where the live requests sent them ([#21322](https://github.com/can1357/oh-my-pi/pull/21322) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 

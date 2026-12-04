@@ -1,7 +1,9 @@
+import * as fs from "node:fs/promises";
 import { expect, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -139,6 +141,9 @@ export async function withMaintenanceSession(
 		nativeCompaction?: boolean;
 		toolNames?: string[];
 		extensions?: readonly ExtensionFactory[];
+		rules?: readonly Rule[];
+		sessionFile?: string;
+		secretsYml?: string;
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -184,7 +189,20 @@ export async function withMaintenanceSession(
 				useless: true,
 			}),
 		};
-		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		if (options?.secretsYml !== undefined) {
+			await fs.mkdir(dir.join(".omp"), { recursive: true });
+			await Bun.write(dir.join(".omp", "secrets.yml"), options.secretsYml);
+		}
+		let manager: SessionManager;
+		if (options?.sessionFile) {
+			const sessionsDir = dir.join("sessions");
+			await fs.mkdir(sessionsDir, { recursive: true });
+			const copyPath = dir.join("sessions", "fixture.jsonl");
+			await fs.copyFile(options.sessionFile, copyPath);
+			manager = await SessionManager.open(copyPath);
+		} else {
+			manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		}
 		const withSession = async (use: (session: AgentSession) => Promise<void>) => {
 			const { session } = await createAgentSession({
 				cwd: dir.path(),
@@ -217,6 +235,7 @@ export async function withMaintenanceSession(
 				contextFiles: [],
 				skills: [],
 				extensions: options?.extensions ? [...options.extensions] : undefined,
+				rules: options?.rules ? [...options.rules] : undefined,
 			});
 			try {
 				await use(session);

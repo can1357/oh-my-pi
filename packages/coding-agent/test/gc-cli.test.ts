@@ -1831,6 +1831,36 @@ describe("runGcCommand replay data stripping", () => {
 		expect(contentOf(after[6])).toEqual([{ type: "thinking", thinking: "" }]);
 	});
 
+	test("a restored partial-error reply that is the latest surviving turn keeps its record", async () => {
+		const id = Bun.randomUUIDv7();
+		const lines = [
+			line(header(id)),
+			prompt("first"),
+			assistant([thinking("old", "EqQBold"), { type: "text", text: "first answer" }]),
+			prompt("second"),
+			// Failed with partial text, then another prompt followed (which got an empty 429):
+			// on resume, the partial reply is restored and is the last surviving assistant reply,
+			// so gc --strip must protect its JSONL line rather than its carrier prompt's line.
+			assistant([thinking("partial", "EqQBpartial"), { type: "text", text: "partial output" }], {
+				stopReason: "error",
+				requestControls: { messageIndex: 2, effort: { topLevel: "high", tail: "low" } },
+			}),
+			prompt("third"),
+			assistant([], { stopReason: "error", errorStatus: 429 }),
+		];
+		const file = await writeJsonl(transcriptPath(id), lines, 40);
+
+		const result = await stripGc();
+
+		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 1 });
+		const after = await readLines(file);
+		expect(contentOf(after[2])).toEqual([
+			{ type: "thinking", thinking: "old" },
+			{ type: "text", text: "first answer" },
+		]);
+		expect(after[4]).toBe(lines[4]);
+	});
+
 	test("resume rules keep the latest turn across excluded commands, mid-loop compaction, branching, and key order", async () => {
 		const id = Bun.randomUUIDv7();
 		const lines = [
