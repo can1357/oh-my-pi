@@ -163,7 +163,7 @@ export class TranscriptPointer {
 					Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0),
 					row === bounds.last ? bounds.end : view.width,
 					inverse,
-					true,
+					info !== undefined,
 				);
 			}
 		}

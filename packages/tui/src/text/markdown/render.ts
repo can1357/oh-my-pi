@@ -121,12 +121,13 @@ function wrapRows(text: string, width: number, skip = 0, literal = false): Row[]
 	if (rows.length === 1 && !skip && !literal) return rows;
 	const join = rows.length > 1 ? wrapJoins(text, skip) : undefined;
 	const gaps = rows.map(row => join?.(row));
+	const omitFirst = skip > 0 && gaps[1] !== undefined && visibleWidth(rows[0]!) <= skip;
 	return rows.map((text, index) => ({
 		text,
 		skip: index === 0 ? skip : 0,
-		join: gaps[index],
+		join: omitFirst && index === 1 ? undefined : gaps[index],
 		literal,
-		...(index === 0 && skip > 0 && gaps[1] !== undefined && visibleWidth(text) <= skip && { omit: true }),
+		...(index === 0 && omitFirst && { omit: true }),
 	}));
 }
 
@@ -559,11 +560,13 @@ function renderListItem(r: Renderer, item: Tokens.ListItem, marker: string, widt
 		if (child.type === "list") {
 			const nested = renderList(r, child as Tokens.List, Math.max(1, width - NESTED_LIST_INDENT), ctx);
 			const pad = spaces(NESTED_LIST_INDENT);
-			rows = prefixRows(
-				nested,
-				first ? lead + spaces(Math.max(0, NESTED_LIST_INDENT - markerWidth)) : pad,
-				pad,
-				first ? 0 : NESTED_LIST_INDENT,
+			const nestedLead = first ? lead + spaces(Math.max(0, NESTED_LIST_INDENT - markerWidth)) : pad;
+			rows = nested.map((row, i) =>
+				decorateRow(
+					row,
+					i === 0 ? nestedLead : pad,
+					typeof row !== "string" && row.join !== undefined ? NESTED_LIST_INDENT : 0,
+				),
 			);
 		} else if (first && checkbox && (child.type === "text" || child.type === "paragraph")) {
 			const hang = markerWidth + checkbox.length;
@@ -726,7 +729,9 @@ function padRows(rows: readonly Row[], width: number, paddingX: number): Row[] {
 		const free = width - visibleWidth(line);
 		const text = free >= 0 ? line + spaces(free) : truncate(line, width, "");
 		const skip = part.skip + (part.literal ? 0 : paddingX);
-		return skip || part.join !== undefined || part.omit ? { text, skip, join: part.join, omit: part.omit } : text;
+		return free > 0 || skip || part.join !== undefined || part.omit
+			? { text, skip, join: part.join, omit: part.omit }
+			: text;
 	});
 }
 

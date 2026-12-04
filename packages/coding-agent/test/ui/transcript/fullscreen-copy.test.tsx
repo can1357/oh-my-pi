@@ -66,3 +66,42 @@ test("user bubble selection leaves its fill out and rejoins the prompt across vi
 		term.dispose();
 	}
 });
+
+for (const { name, prompt, columns, expected } of [
+	{
+		name: "keeps the break before a long fenced code line",
+		prompt: "```\nbefore\nabcdefghijklmnopqrstuvwxyz\n```",
+		columns: 12,
+		expected: "```\nbefore\nabcdefghijklmnopqrstuvwxyz\n```",
+	},
+	{
+		name: "keeps nested list indentation only at logical line starts",
+		prompt: "- parent\n  - child with several words that wrap\n  - sibling",
+		columns: 20,
+		expected: "- parent\n  - child with several words that wrap\n  - sibling",
+	},
+]) {
+	test(`user bubble copy ${name}`, () => {
+		const copied: string[] = [];
+		const term = createTestTerminal(
+			() => ({
+				main: (
+					<card role="omp.user">
+						<md text={prompt} />
+					</card>
+				),
+				dock: <rows lines={["draft"]} />,
+			}),
+			{ columns, rows: 14, screen: () => "fullscreen", copySelection: text => copied.push(text) },
+		);
+		try {
+			const last = term.rows().findLastIndex(row => stripEscapes(row).trim() !== "" && !row.includes("draft"));
+			term.mouse({ action: "press", row: 0, col: 0, button: "left", mods: [] });
+			term.mouse({ action: "drag", row: last, col: columns - 2, button: "left", mods: [] });
+			term.mouse({ action: "release", row: last, col: columns - 2, button: "none", mods: [] });
+			expect(copied).toEqual([expected]);
+		} finally {
+			term.dispose();
+		}
+	});
+}
