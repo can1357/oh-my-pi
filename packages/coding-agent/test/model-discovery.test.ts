@@ -2411,6 +2411,45 @@ describe("ModelRegistry runtime discovery", () => {
 		},
 	);
 
+	test.each(["gemma-4-31b-it", "gemma-4-26b-a4b-it"])(
+		"native Gemini discovery sends %s thinking levels through a custom gateway",
+		async id => {
+			const config: DiscoveryProviderConfig = {
+				provider: "gemini-gateway",
+				api: "google-generative-ai",
+				baseUrl: CUSTOM,
+				discovery: { type: "openai-models-list" },
+			};
+			const [model] = await discoverOpenAIModelsList(
+				config,
+				noKeyCtx(
+					routes({
+						[`${CUSTOM}/models`]: {
+							models: [{ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] }],
+						},
+					}),
+				),
+			);
+			if (!model) throw new Error("Missing discovered Gemma model");
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			for (const [options, expected] of [
+				[{ reasoning: Effort.High }, { includeThoughts: true, thinkingLevel: "HIGH" }],
+				[{ disableReasoning: true }, { includeThoughts: false, thinkingLevel: "MINIMAL" }],
+			] as const) {
+				let payload: { generationConfig?: { thinkingConfig?: unknown } } | undefined;
+				const fetch: FetchImpl = async (_url, init) => {
+					payload = JSON.parse(String(init?.body));
+					const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+					return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+						headers: { "content-type": "text/event-stream" },
+					});
+				};
+				await streamSimple(model, context, { apiKey: "test", fetch, ...options }).result();
+				expect(payload?.generationConfig?.thinkingConfig).toEqual(expected);
+			}
+		},
+	);
+
 	test("native Gemini discovery preserves the image model role for bundled image models", async () => {
 		const config: DiscoveryProviderConfig = {
 			provider: "gemini-gateway",
