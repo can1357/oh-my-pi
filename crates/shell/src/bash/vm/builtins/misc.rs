@@ -6,6 +6,7 @@ use bstr::{BString, ByteSlice};
 
 use super::{Ctx, R, doc_table::TABLE, done, help::STRMATCH, io::invalid_number, opts};
 use crate::bash::{
+	Image,
 	diag::Diag,
 	host::Rlimit,
 	ids::IntrinsicId,
@@ -74,9 +75,7 @@ pub fn usable(
 	// A program's shell is a bash without readline
 	// ([`crate::bash::Profile::Tool`]): no programmable completion, no key
 	// bindings. `compgen` stays: scripts list names with it.
-	if matches!(resolved, Some(IntrinsicId::Complete | IntrinsicId::Compopt | IntrinsicId::Bind))
-		&& crate::bash::vm::is_tool(store, vp)?
-	{
+	if resolved.is_some_and(withheld_in_tool) && crate::bash::vm::is_tool(store, vp)? {
 		return Ok(None);
 	}
 	if name == b"strmatch" {
@@ -103,6 +102,26 @@ pub fn usable(
 		return Ok(Some(IntrinsicId::ModuleStub));
 	}
 	Ok(resolved)
+}
+
+/// The builtins a program's shell ([`crate::bash::Profile::Tool`]) lacks:
+/// programmable completion and key bindings.
+const fn withheld_in_tool(id: IntrinsicId) -> bool {
+	matches!(id, IntrinsicId::Complete | IntrinsicId::Compopt | IntrinsicId::Bind)
+}
+
+/// Whether [`usable`] still finds builtin `id` in the subshell of a callout
+/// whose command is `id`'s name, once its fork dropped the caller's `enable`
+/// state (`DisabledBuiltins`, `LoadedBuiltins`) from `image`: `strmatch`
+/// exists only after `enable -f`, and a program's shell lacks
+/// [`withheld_in_tool`]'s. A name that fails this runs the program of that
+/// name, if the path has one, so it is no shell code.
+pub fn usable_after_enable_reset(image: &Image, id: IntrinsicId) -> bool {
+	let tool = matches!(
+		image.get(Key::Misc(MiscKey::Profile)),
+		Some(Record::Misc(v)) if v.as_slice() == b"tool"
+	);
+	id != IntrinsicId::Strmatch && !(tool && withheld_in_tool(id))
 }
 
 /// The builtin names `enable` knows, sorted as bash's table: bash's

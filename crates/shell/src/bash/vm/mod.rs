@@ -263,6 +263,14 @@ pub struct Script {
 	/// shell code itself (`env eval`): its `SHELLOPTS` then follows its own
 	/// options. What the subshell defines or sets itself is its own.
 	pub as_program:      bool,
+	/// The new subshell runs a command line a utility's program hands to a
+	/// shell (awk's `system()`): the shell that program starts. Forked from
+	/// a program's subshell, it takes its options from the `SHELLOPTS` the
+	/// program holds: an exported value turns them on, as bash does at
+	/// startup, and any other value is rewritten to the options. The other
+	/// subshells a tool starts (what `timeout`, `nohup`, `time` and `git`
+	/// run) are no shell: they keep the options they forked with.
+	pub command_line:    bool,
 }
 
 impl Script {
@@ -281,6 +289,7 @@ impl Script {
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
 			as_program:      false,
+			command_line:    false,
 		}
 	}
 }
@@ -1879,6 +1888,7 @@ impl Shell {
 			unexport_env: script.unexport_env,
 			args:         script.args,
 			as_program:   script.as_program,
+			command_line: script.command_line,
 		};
 		let p = &self.procs[parent];
 		let mut fds = p.fds.clone();
@@ -3032,13 +3042,14 @@ fn pause_handles(p: &mut Vproc, on: bool) {
 
 /// What a submitted script changes in the state its new subshell forks
 /// ([`Script::env`], [`Script::foreign_env`], [`Script::unexport_env`],
-/// [`Script::args`], [`Script::as_program`]).
+/// [`Script::args`], [`Script::as_program`], [`Script::command_line`]).
 struct ForkEdits {
 	env:          Vec<(BString, BString)>,
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
 	as_program:   bool,
+	command_line: bool,
 }
 
 impl ForkEdits {
@@ -3055,17 +3066,8 @@ impl ForkEdits {
 		{
 			vp.locale_gen = None;
 		}
-		let dialect = vp.mode.dialect();
-		// A program's subshell runs shell code itself only for a builtin of
-		// the shell (`env eval`, `xargs eval`): its `SHELLOPTS` then follows
-		// its own options. A program, a shell the engine runs itself, a tool
-		// or an extra gets the caller's `SHELLOPTS`, as GNU's tools pass it on.
-		let shell_code = self.as_program
-			&& self
-				.args
-				.as_ref()
-				.and_then(|args| args.first())
-				.is_some_and(|name| IntrinsicId::lookup(name, vp.mode).is_some());
+		let mode = vp.mode;
+		let dialect = mode.dialect();
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
@@ -3076,13 +3078,36 @@ impl ForkEdits {
 			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
 				image.del(Key::Trap(key));
 			}
+			let exported_functions = hide_shell_commands(image);
+			// A program's subshell runs shell code itself only for a builtin
+			// of the shell (`env eval`, `xargs eval`) that it still has once
+			// the caller's `enable` state is gone: its `SHELLOPTS` then
+			// follows its own options. A program, a shell the engine runs
+			// itself, a tool or an extra, and a name of a builtin this
+			// subshell lacks (a `strmatch` the caller loaded, `bind` in a
+			// program's shell), which starts the program of that name from
+			// the path, get the caller's `SHELLOPTS`, as GNU's tools pass it
+			// on.
+			let shell_code = self
+				.args
+				.as_ref()
+				.and_then(|args| args.first())
+				.and_then(|name| IntrinsicId::lookup(name, mode))
+				.is_some_and(|id| builtins::misc::usable_after_enable_reset(image, id));
 			state::clear_image_option(image, dialect, OptId::Xtrace, shell_code);
-			hide_shell_commands(image)
+			exported_functions
 				.into_iter()
 				.map(|(name, value)| (Some(name), Some(value)))
 				.chain(self.foreign_env)
 				.collect()
 		} else {
+			// A command line is the shell a program starts (awk's `system()`
+			// forks from awk's own subshell above): its options and `SHELLOPTS`
+			// must agree. What a tool such as `timeout` runs is no shell, and
+			// keeps what it forked with.
+			if self.command_line {
+				state::start_image_shell(image, dialect);
+			}
 			self.foreign_env
 		};
 		if !foreign_env.is_empty() {

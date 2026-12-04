@@ -2015,9 +2015,14 @@ pub fn clear_image_option(image: &mut Image, dialect: Dialect, opt: OptId, sync_
 	if opt_value(opt, image.get(Key::Opt(opt))) {
 		image.put(Key::Opt(opt), Record::Opt(false));
 	}
-	if !sync_shellopts || dialect != Dialect::Bash {
-		return;
+	if sync_shellopts && dialect == Dialect::Bash {
+		sync_image_shellopts(image);
 	}
+}
+
+/// Rewrite `SHELLOPTS` in `image` to the options it holds, keeping its
+/// attributes (including `EXPORT`).
+fn sync_image_shellopts(image: &mut Image) {
 	let Ok((set, _)) =
 		option_lists::<core::convert::Infallible>(|o| Ok(opt_value(o, image.get(Key::Opt(o)))));
 	let current = image.var(b"SHELLOPTS");
@@ -2031,6 +2036,38 @@ pub fn clear_image_option(image: &mut Image, dialect: Dialect, opt: OptId, sync_
 	}
 	let attrs = current.map_or(Attrs::READONLY, |v| v.attrs.with(Attrs::READONLY));
 	image.set_var(b"SHELLOPTS", Some(Var::scalar(set, attrs)));
+}
+
+/// Make the options of `image` and its `SHELLOPTS` agree, for a subshell
+/// that stands for a shell a program started (a command line a tool runs,
+/// such as awk's `system()`). In the bash dialect, a value the program
+/// passed on in its environment (an exported `SHELLOPTS`) turns its options
+/// on, as bash imports `SHELLOPTS` when it starts; any other value is not
+/// what the program's children inherit, so it is rewritten to the options.
+/// A subshell forked from a shell that is not a program's (or from a program
+/// whose `SHELLOPTS` was rewritten) already agrees: no write.
+pub fn start_image_shell(image: &mut Image, dialect: Dialect) {
+	if dialect != Dialect::Bash {
+		return;
+	}
+	let on: Vec<OptId> = image
+		.var(b"SHELLOPTS")
+		.filter(|v| v.attrs.contains(Attrs::EXPORT))
+		.and_then(|v| match &v.value {
+			VarValue::Str(s) => Some(s),
+			_ => None,
+		})
+		.into_iter()
+		.flat_map(|value| value.split(|&c| c == b':'))
+		.filter_map(OptId::from_name)
+		.filter(|o| {
+			o.kind() == crate::bash::store::OptKind::Set && !opt_value(*o, image.get(Key::Opt(*o)))
+		})
+		.collect();
+	for opt in on {
+		image.put(Key::Opt(opt), Record::Opt(true));
+	}
+	sync_image_shellopts(image);
 }
 
 /// Every `set -o` and `shopt` option back to its default, as bash's

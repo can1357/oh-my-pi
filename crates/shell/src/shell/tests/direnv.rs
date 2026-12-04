@@ -293,3 +293,23 @@ async fn failing_strict_envrc_fails_the_load() {
 	assert!(exported.get("DIRENV_FILE").is_some(), "bookkeeping is exported: {exported}");
 	assert!(exported.get("BEFORE").is_none(), "a failed load exports nothing else: {exported}");
 }
+
+/// `direnv edit` runs `$EDITOR` and the file's name as a command line of the
+/// shell: the shell the program starts, so behind `env`, with an exported
+/// `SHELLOPTS` that lists `xtrace`, the editor's line turns `xtrace` on. The
+/// editor here writes the line's `$-` into the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_runs_the_editor_as_a_shell_that_takes_xtrace_from_an_exported_shellopts() {
+	let project = Project::new();
+	project.write("tree/proj/.envrc", "export FOO=1\n");
+	let script = [
+		"exec 2>/dev/null",
+		"set -x; export SHELLOPTS",
+		"env EDITOR='echo \"$-\" >' direnv edit .",
+		"cat .envrc",
+	]
+	.join("\n");
+	let (status, output) = project.run(&script).await;
+	assert_eq!(status, Some(0), "{output}");
+	assert!(output.trim().contains('x'), "$- lacks x: {output:?}");
+}

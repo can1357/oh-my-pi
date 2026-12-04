@@ -482,6 +482,35 @@ async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
 	}
 }
 
+/// An exported `SHELLOPTS` that lists `xtrace` does not trace the command that
+/// `timeout` or `nohup` runs for `xargs` or `env`: both exec it and start no
+/// shell, and bash reads `SHELLOPTS` only when a bash process starts. The
+/// caller traces its own lines, and none is the command's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exported_shellopts_does_not_trace_the_command_timeout_and_nohup_run() {
+	for (command, traces, stdout) in [
+		("echo x | xargs timeout 5 /usr/bin/printf '%s\\n'", 3, "x\n"),
+		("env nohup /usr/bin/printf 'y\\n'", 2, "y\n"),
+	] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, stdout), "{line}: {}", ran.stderr);
+		// `export SHELLOPTS`, the command's own words, and for `xargs` its input.
+		let traced: Vec<&str> = ran
+			.stderr
+			.lines()
+			.filter(|line| line.starts_with('+'))
+			.collect();
+		assert_eq!(traced.len(), traces, "{line}: {traced:?}");
+		assert!(
+			traced
+				.iter()
+				.all(|line| !line.starts_with("+ /usr/bin/printf")),
+			"{line}: the command was traced: {traced:?}"
+		);
+	}
+}
+
 /// Turning `xtrace` off for a callout keeps `$-` and `$SHELLOPTS` in sync
 /// for shell code the callout runs itself (`env eval`), also behind a
 /// wrapper callout (`env env eval`, `xargs env eval`), without rewriting an
@@ -631,6 +660,126 @@ async fn a_shell_a_callout_starts_gets_the_callers_exported_shellopts() {
 			flags.len() == 1 && flags[0].contains('x'),
 			"{command}: the child shell's $- lacks x: {flags:?}"
 		);
+	}
+}
+
+/// A name that is a builtin only where the subshell has the caller's `enable`
+/// state or the user's profile (`strmatch`, which `enable -f` loads;
+/// `complete`, `compopt` and `bind`, which a program's shell lacks) starts
+/// the program of that name from the path in a callout. It runs no shell
+/// code, so it gets the caller's exported `SHELLOPTS` unchanged, `xtrace`
+/// included, as any other program does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_named_like_a_builtin_the_callout_lacks_gets_the_callers_shellopts() {
+	use std::os::unix::fs::symlink;
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().display();
+	for name in ["strmatch", "complete", "compopt", "bind"] {
+		// `env` run under another name prints its environment.
+		symlink("/usr/bin/env", dir.path().join(name)).unwrap();
+	}
+	for (setup, name) in [
+		("", "strmatch"),
+		("enable -f dummy strmatch; ", "strmatch"),
+		("", "complete"),
+		("", "compopt"),
+		("", "bind"),
+	] {
+		for command in [format!("env {name}"), format!("xargs {name} < /dev/null")] {
+			let line =
+				format!("set -x; export SHELLOPTS; export PATH={path}:\"$PATH\"; {setup}{command}");
+			let ran = run(&mut session_in(dir.path(), &[]), &line).await;
+			assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+			let entries: Vec<&str> = ran
+				.stdout
+				.lines()
+				.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+				.collect();
+			assert_eq!(entries.len(), 1, "{line}: unexpected SHELLOPTS entries: {entries:?}");
+			assert!(
+				entries[0].split(':').any(|opt| opt == "xtrace"),
+				"{line}: the program lost the caller's xtrace: {:?}",
+				entries[0]
+			);
+		}
+	}
+}
+
+/// A command line a program runs (awk's `system()`) is a shell that program
+/// starts. With no exported `SHELLOPTS` in the program's environment, the
+/// line has no `xtrace` and its `SHELLOPTS` agrees with `$-`: nothing of the
+/// caller's `set -x` reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_line_a_program_runs_has_the_options_its_shellopts_names() {
+	let show = r#"'BEGIN { system("echo \"$-\"; echo \"$SHELLOPTS\"") }'"#;
+	for command in [format!("echo x | xargs awk {show}"), format!("env awk {show}")] {
+		let line = format!("set -x; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+		let lines: Vec<&str> = ran.stdout.lines().collect();
+		assert_eq!(lines.len(), 2, "{line}: {:?}", ran.stdout);
+		assert!(!lines[0].contains('x'), "{line}: $- has x: {:?}", lines[0]);
+		assert!(
+			!lines[1].split(':').any(|opt| opt == "xtrace"),
+			"{line}: SHELLOPTS lists xtrace: {:?}",
+			lines[1]
+		);
+	}
+}
+
+/// With the caller's `SHELLOPTS` exported, a command line a program runs
+/// (awk's `system()`) starts from it as a shell does, as bash does: it turns
+/// `xtrace` on, its `SHELLOPTS` agrees with `$-`, and what it starts gets the
+/// exported value, as for a shell started by `xargs sh -c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_line_a_program_runs_takes_xtrace_from_an_exported_shellopts() {
+	let show = r#"'BEGIN { system("echo \"$-\"; echo \"$SHELLOPTS\"; /usr/bin/env") }'"#;
+	for command in [format!("echo x | xargs awk {show}"), format!("env awk {show}")] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+		let lines: Vec<&str> = ran.stdout.lines().collect();
+		assert!(lines.len() > 2, "{line}: {:?}", ran.stdout);
+		assert!(lines[0].contains('x'), "{line}: $- lacks x: {:?}", lines[0]);
+		assert!(
+			lines[1].split(':').any(|opt| opt == "xtrace"),
+			"{line}: SHELLOPTS lacks xtrace: {:?}",
+			lines[1]
+		);
+		let entries: Vec<&str> = lines
+			.iter()
+			.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+			.collect();
+		assert_eq!(entries.len(), 1, "{line}: unexpected SHELLOPTS entries: {entries:?}");
+		assert!(
+			entries[0].split(':').any(|opt| opt == "xtrace"),
+			"{line}: a program the line started lost xtrace: {:?}",
+			entries[0]
+		);
+	}
+}
+
+/// Every way a utility hands a command line to a shell ends in the same fork,
+/// so with an exported `SHELLOPTS` each line is a shell that turns `xtrace` on,
+/// behind `env`: awk's `system()`, its input and output pipes, perl's
+/// `system`, `flock -c` and `watchexec`'s line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_command_line_a_utility_runs_takes_xtrace_from_an_exported_shellopts() {
+	let (_dir, root) = watched_dir();
+	for command in [
+		r#"env awk 'BEGIN { system("echo \"$-\"") }'"#,
+		r#"env awk 'BEGIN { "echo \"$-\"" | getline flags; print flags }'"#,
+		r#"env awk 'BEGIN { print "" | "echo \"$-\"" }'"#,
+		r#"env perl -e 'system("echo \"\$-\"")'"#,
+		r#"env flock lock -c 'echo "$-"'"#,
+		r#"env watchexec -1 -q 'echo "$-"'"#,
+	] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session_in(&root, &[]), &line).await;
+		assert_eq!(ran.status, 0, "{command}: {}", ran.stderr);
+		let flags = ran.stdout.lines().rfind(|line| !line.is_empty());
+		assert!(flags.is_some_and(|flags| flags.contains('x')), "{command}: {:?}", ran.stdout);
 	}
 }
 
