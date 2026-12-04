@@ -4,12 +4,12 @@
 
 ### Breaking Changes
 
-- `switchSession()` (also an extension's `ctx.switchSession()`) to a session file that does not exist now throws `SessionFileNotFoundError` (`Session "<path>" not found.`) and keeps the current session, instead of starting a new session with a random ID at that path. To switch to a new session, use `newSession()` or the path `SessionManager.createEmptySessionFile()` returns
+- `switchSession()` (also an extension's `ctx.switchSession()`) to a session file that does not exist now throws `SessionFileNotFoundError` (`Session "<path>" not found.`) and keeps the current session, instead of starting a new session with a random ID at that path. To switch to a new session, use `newSession()` or the path `SessionManager.createEmptySessionFile()` returns ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 
-- `--continue`, the `/resume` picker, RPC `switch_session` and `open_session`, ACP `session/load`, `session/resume` and `session/fork`, and a reload now fail with a session-not-found error when the saved session's file is removed just before it opens, instead of starting a new session under a random ID in the removed file
-- A reload of a fresh, never-saved session now keeps that session, and `/leave` from a collab session joined from one now returns to a new session, instead of writing a session with a different ID under the fresh session's planned file name
+- `--continue`, the `/resume` picker, RPC `switch_session` and `open_session`, ACP `session/load`, `session/resume` and `session/fork`, and a reload now fail with a session-not-found error when the saved session's file is removed just before it opens, instead of starting a new session under a random ID in the removed file ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
+- A reload of a fresh, never-saved session now keeps that session, and `/leave` from a collab session joined from one now returns to a new session, instead of writing a session with a different ID under the fresh session's planned file name ([#21759](https://github.com/can1357/oh-my-pi/pull/21759) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.3] - 2026-12-04
 
