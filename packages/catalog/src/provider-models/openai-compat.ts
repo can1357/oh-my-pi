@@ -2084,7 +2084,8 @@ export function mistralModelManagerOptions(config?: ProviderConfig): ModelManage
 		},
 	});
 }
-const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/zen";
+/** OpenCode Console (formerly Zen) pay-as-you-go gateway; the legacy `/zen` path is superseded. */
+const OPENCODE_ZEN_BASE_PATH = "https://opencode.ai/inference";
 const OPENCODE_ZEN_GOOGLE_BASE_URL = "https://opencode.ai/inference/google/v1beta";
 
 function withoutV1Suffix(url: string): string {
@@ -5076,9 +5077,9 @@ function openCodeModelsDevDescriptor(
 
 const OPENCODE_GO_BASE_PATH = "https://opencode.ai/inference/go";
 
-/** OpenCode Go endpoint for one request API; the generator re-bases retained rows with it. */
-export function openCodeGoBaseUrlForApi(api: Api): string {
-	return openCodeBaseUrlForApi(api, OPENCODE_GO_BASE_PATH);
+/** OpenCode Go or Console endpoint for one request API; the generator re-bases retained rows with it. */
+export function openCodeProviderBaseUrlForApi(providerId: "opencode-go" | "opencode-zen", api: Api): string {
+	return openCodeBaseUrlForApi(api, providerId === "opencode-go" ? OPENCODE_GO_BASE_PATH : OPENCODE_ZEN_BASE_PATH);
 }
 
 const COPILOT_BASE_URL = "https://api.githubcopilot.com";

@@ -973,7 +973,7 @@ describe("replayed Responses reasoning", () => {
 	});
 
 	test("follows a cold Responses session, which rebuilds encrypted reasoning out of the request", async () => {
-		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.4");
+		const copilot = bundled<"openai-responses">("github-copilot", "gpt-5.2");
 		const encrypted = responsesTurn(copilot, history(copilot.provider));
 		// Plaintext reasoning bound to no server state replays natively even cold.
 		const plaintext = responsesTurn(
