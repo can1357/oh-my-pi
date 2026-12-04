@@ -1322,6 +1322,9 @@ export async function discoverOpenAIModelsList(
 		// headers/baseUrl/cost stay local.
 		const reference = resolveModelReference(id, references) as ModelSpec<Api> | undefined;
 		const referenceCompat = reference?.compat as OpenAICompat | undefined;
+		// Whether `reasoning_effort` is sent is a host contract, not a model fact, so
+		// only a same-provider reference lends it, as with its thinking.
+		const sameProviderCompat = reference?.provider === providerConfig.provider ? referenceCompat : undefined;
 		// codex-lb and similar registries nest the route's identity beside its
 		// reasoning ladder: `display_name`, `context_window`, `input_modalities`.
 		const metadata = isRecord(item.metadata) ? item.metadata : undefined;
@@ -1413,12 +1416,12 @@ export async function discoverOpenAIModelsList(
 			compat: {
 				supportsStore: false,
 				supportsDeveloperRole: false,
-				...(referenceCompat?.supportsReasoningEffort !== undefined
-					? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+				...(sameProviderCompat?.supportsReasoningEffort !== undefined
+					? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 					: {}),
 				...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-				...(referenceCompat?.omitReasoningEffort !== undefined
-					? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+				...(sameProviderCompat?.omitReasoningEffort !== undefined
+					? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 					: {}),
 			},
 		} as ModelSpec<Api>;
@@ -1584,8 +1587,11 @@ export async function discoverProxyModels(
 		if (!api) continue;
 		const isAnthropic = api === "anthropic-messages";
 		const reference = resolveModelReference(id, getBundledModelReferenceIndex());
+		// Effort support is a host contract, so only a same-provider reference lends it.
 		const referenceEffortSupport =
-			reference?.compat && "supportsReasoningEffort" in reference.compat
+			reference?.provider === providerConfig.provider &&
+			reference.compat &&
+			"supportsReasoningEffort" in reference.compat
 				? reference.compat.supportsReasoningEffort
 				: undefined;
 		// A proxy that dispatches with its own catalog advertises the ladder it
