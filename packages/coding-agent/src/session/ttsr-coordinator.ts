@@ -30,6 +30,7 @@ import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" w
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
+import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 import { TtsrToolInspector } from "./ttsr-outputs";
 
@@ -90,6 +91,10 @@ export interface TtsrCoordinatorHost {
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
 	sessionGeneration(): number;
+	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
+	persistAppendedMessage(message: AgentMessage): void;
+	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too. */
+	recordDroppedTurn(message: AssistantMessage): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -835,9 +840,13 @@ export class TtsrCoordinator {
 						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
 					}
 					let followsDroppedResult = false;
+					const droppedTurns: AgentMessage[] = [];
 					this.#host.agent.replaceMessages(
 						messages.filter((message, index) => {
-							if (index === targetAssistantIndex) return false;
+							if (index === targetAssistantIndex) {
+								droppedTurns.push(message);
+								return false;
+							}
 							if (message.role === "toolResult") {
 								followsDroppedResult = toolCallIds.has(message.toolCallId);
 								return !followsDroppedResult;
@@ -846,19 +855,25 @@ export class TtsrCoordinator {
 								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
 							followsDroppedResult = false;
 							if (hookContext) return false;
-							return !(
+							const emptyAborted =
 								index > targetAssistantIndex &&
 								message.role === "assistant" &&
 								message.stopReason === "aborted" &&
-								message.content.length === 0
-							);
+								message.content.length === 0;
+							if (emptyAborted) droppedTurns.push(message);
+							return !emptyAborted;
 						}),
 					);
+					// No later live request holds a dropped turn and no retry answers it, whatever row the session
+					// stores after it: record the drop, so a rebuild drops the turn too.
+					for (const turn of droppedTurns) {
+						if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
+					}
 				}
 				const injection = this.#getInjectionContent(ttsrInterruptTemplate);
 				if (injection) {
 					const details = { rules: injection.rules.map(rule => rule.name), matched: injection.matched };
-					this.#host.agent.appendMessage({
+					const injectionMessage: CustomMessage = {
 						role: "custom",
 						customType: "ttsr-injection",
 						content: injection.content,
@@ -866,15 +881,12 @@ export class TtsrCoordinator {
 						details,
 						attribution: "agent",
 						timestamp: Date.now(),
-					});
-					this.#host.sessionManager.appendCustomMessageEntry(
-						"ttsr-injection",
-						injection.content,
-						false,
-						details,
-						"agent",
-					);
-					this.#markInjected(details.rules, retryTurn);
+					};
+					this.#host.agent.appendMessage(injectionMessage);
+					// The session stores it as it stores every input a run takes (with `startedTurn`), and records the
+					// injected rules then; only the delivery turn is marked here.
+					this.#host.persistAppendedMessage(injectionMessage);
+					this.#manager?.markInjectedByNames(details.rules, retryTurn);
 				}
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",

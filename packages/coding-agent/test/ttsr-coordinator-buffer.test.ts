@@ -69,13 +69,14 @@ function makeHost(tools: readonly TtsrTool[] = []): CoordinatorHostBundle {
 		sessionManager: {
 			getCwd: () => "/tmp",
 			appendTtsrInjection: vi.fn(),
-			appendCustomMessageEntry: vi.fn(),
 		} as unknown as SessionManager,
 		settings: {} as Settings,
 		emitSessionEvent,
 		schedulePostPromptTask,
 		scheduleAgentContinue,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
+		recordDroppedTurn: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
 	return {
 		host,
@@ -677,5 +678,10 @@ describe("TTSR interrupt retry", () => {
 		expect(finalMessages[1]).toBe(queuedFollowUp);
 		expect(finalMessages[2]).toMatchObject({ role: "custom", customType: "ttsr-injection" });
 		expect(scheduleAgentContinue).toHaveBeenCalledTimes(1);
+		// The follow-up stays between the dropped turn and the injection: the drop itself is recorded, so a rebuild
+		// drops the turn whatever row follows it.
+		expect(host.recordDroppedTurn).toHaveBeenCalledTimes(2);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(interrupted);
+		expect(host.recordDroppedTurn).toHaveBeenCalledWith(abortedTail);
 	});
 });

@@ -1466,8 +1466,20 @@ function convertMessageAt(
 	return convert(m, false);
 }
 
-/** Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced. */
+/**
+ * Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced,
+ * or `{ entryId, dropped: true }` when the live context dropped the turn without a Retry replacing it. A rebuild
+ * leaves the turn out either way; a manual Retry may still select a `dropped: true` turn until Retry's own entry marks
+ * it replaced.
+ */
 export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
+
+/**
+ * Custom session entry type durably recording `{ entryId }` of a failed assistant turn that an auto-retry kept: the
+ * continuation was sent with the turn and its tool results, so a rebuild keeps it where an assistant answered it,
+ * whatever its `retryRecovery` says.
+ */
+export const RETRY_KEPT_TURN_ENTRY_TYPE = "retry-kept-turn";
 
 /** A turn a session rebuild left out of model context: a failed assistant turn, or a tool result paired with its call. */
 export type LeftOutTurn = AssistantMessage | ToolResultMessage;
@@ -1486,6 +1498,18 @@ const kLeftOutTurns = Symbol("agent.message.leftOutTurns");
 
 /** Carries the turns left out after a message without exposing a string-keyed property. */
 export type LeftOutTurnsCarrier = object & { [kLeftOutTurns]?: readonly LeftOutTurn[] };
+
+/**
+ * The id of the session entry that stores an assistant message. A live reply gets it when it is persisted. A
+ * model-context rebuild hands out a reply that failed, was stopped or was cut off as a copy that has it, and every
+ * other reply as stored; a display transcript hands out every reply as stored. A later Retry, resume or drop then finds
+ * the entry by id: the content a rebuild hands out can differ from the stored content (it strips tool calls whose
+ * results are off the path), and a content match would then miss.
+ */
+export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
+
+/** An assistant message that knows the session entry storing it ({@link kPersistedSessionEntryId}). */
+export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
 /** Cached carrier copies with {@link kLeftOutTurns} stripped, keeping message identity stable across requests. */
 const withoutLeftOutTurnsCache = new WeakMap<AgentMessage, AgentMessage>();
