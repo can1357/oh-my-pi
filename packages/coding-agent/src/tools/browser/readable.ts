@@ -38,28 +38,6 @@ const BLOCK_TAG_NAMES =
 const BLOCK_TAGS = new Set(BLOCK_TAG_NAMES.split(" "));
 /** Never rendered as text; skipped below the extraction root. */
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
-
-/**
- * Whether `el` is hidden by its `hidden` or `aria-hidden` attribute or an inline `display: none` or
- * `visibility: hidden` declaration, the rule `is_hidden` in `crates/web` applies to rendered pages.
- */
-function isHidden(el: DomNs.Element): boolean {
-	if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden")?.trim().toLowerCase() === "true") return true;
-	for (const declaration of (el.getAttribute("style") ?? "").split(";")) {
-		const colon = declaration.indexOf(":");
-		if (colon < 0) continue;
-		const property = declaration.slice(0, colon).trim().toLowerCase();
-		const value = declaration
-			.slice(colon + 1)
-			.split("!", 1)[0]!
-			.trim()
-			.toLowerCase();
-		if ((property === "display" && value === "none") || (property === "visibility" && value === "hidden"))
-			return true;
-	}
-	return false;
-}
-
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
 
@@ -129,9 +107,9 @@ function blockText(root: DomNs.Element): string {
 
 /**
  * Extract readable content from raw HTML.
- * Tries Readability (article-isolation scoring) first, then falls back to a
- * CSS selector chain over the page. Returns null if neither path yields usable
- * content.
+ * Tries Readability (article-isolation scoring) first. A page it finds no article in is rendered whole;
+ * otherwise, and for a `selector`, a CSS selector chain over the same pre-parsed DOM is the fallback.
+ * Returns null if no path yields usable content.
  */
 export async function extractReadableFromHtml(
 	html: string,
@@ -145,7 +123,6 @@ export async function extractReadableFromHtml(
 	const selected = options.selector ? document.querySelector(options.selector) : null;
 	if (options.selector && !selected) return null;
 
-	let page = document;
 	// --- Primary: Readability article extraction ---
 	if (!selected) {
 		// Keep the article element: text mode walks it for block boundaries, which Readability's
@@ -165,21 +142,10 @@ export async function extractReadableFromHtml(
 			);
 			if (result) return result;
 		} else {
-			// Readability consumes the document it parses and, finding no article, leaves its body empty.
-			// The chain reads a fresh parse instead, without what the browser does not render: hidden or raw-text
-			// elements and the body of a closed `<details>` past its summary, as the Markdown renderer drops them.
-			page = parseHTML(html).document;
-			const { body, documentElement } = page;
-			if (!body || !documentElement || isHidden(body) || isHidden(documentElement)) return null;
-			for (const el of Array.from(body.querySelectorAll("*"))) {
-				const tag = el.tagName.toUpperCase();
-				if (SKIP_TAGS.has(tag) || isHidden(el)) {
-					el.remove();
-				} else if (tag === "DETAILS" && !el.hasAttribute("open")) {
-					const summary = Array.from(el.children).find(child => child.tagName.toUpperCase() === "SUMMARY");
-					for (const child of Array.from(el.childNodes)) if (child !== summary) child.remove();
-				}
-			}
+			// Readability consumes the document it parses and, finding no article, leaves its body empty. The
+			// page's visible content then comes from the HTML renderer, whose hidden-content policy it applies.
+			const text = format === "text" ? markdownToPlainText(await renderHtml(html, { mode: "full" })) : undefined;
+			return await toReadableResult(url, format, text, () => html, { title: document.title }, options);
 		}
 	}
 
@@ -188,16 +154,16 @@ export async function extractReadableFromHtml(
 		? [selected]
 		: [
 				...["[data-pagefind-body]", "main article", "article", "main", "[role='main']"].map(css =>
-					page.querySelector(css),
+					document.querySelector(css),
 				),
-				page.body,
+				document.body,
 			];
 	for (const el of candidates) {
 		if (!el) continue;
 		const innerHTML = el.innerHTML?.trim();
 		const textContent = format === "text" ? blockText(el) : el.textContent?.trim();
 		if (!innerHTML || !textContent) continue;
-		const meta = { title: page.title, excerpt: textContent.slice(0, 240) };
+		const meta = { title: document.title, excerpt: textContent.slice(0, 240) };
 		const result = await toReadableResult(url, format, textContent, () => innerHTML, meta, options);
 		if (result) return result;
 	}
