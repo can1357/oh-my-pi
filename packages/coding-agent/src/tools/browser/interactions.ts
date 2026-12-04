@@ -106,6 +106,8 @@ type ActionabilityResult =
 			/** Whether {@link coverDetail} names a dialog, which closing would clear. */
 			coverDialog?: boolean;
 			detached?: true;
+			/** A selector for the label a hidden checkbox or radio takes clicks through ({@link labelToClick}). */
+			label?: string | null;
 	  };
 
 interface PageRect {
@@ -142,6 +144,8 @@ interface PageElement {
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
+	readonly htmlFor?: string;
+	querySelectorAll(selector: string): ArrayLike<PageElement>;
 	matches(selector: string): boolean;
 	closest(selector: string): PageElement | null;
 	readonly innerText: string;
@@ -191,6 +195,7 @@ interface PageGlobals {
 		port1: { onmessage: (() => void) | null; close(): void };
 		port2: { postMessage(message: null): void; close(): void };
 	};
+	top: unknown;
 }
 
 /** A click aborted while its element was still refused; `refusal` names the last failed check. */
@@ -323,14 +328,24 @@ function coverRefusal(result: ActionabilityResult): string {
 
 interface ClickFlags {
 	viaLabel: boolean;
+	/** Look up the label a hidden checkbox or radio takes clicks through ({@link labelToClick}). */
+	labelHint?: boolean;
 }
 
-/** Page half of {@link isClickActionable}; `contains` is {@link composedContains}, bound in by `clickActionableInPage`. */
+/** Content inside a label that takes a click itself instead of forwarding it to the label's control. */
+const LABEL_INTERACTIVE_CONTENT =
+	'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
+
+/**
+ * Page half of {@link isClickActionable}; `contains` is {@link composedContains} and `interactiveContent`
+ * {@link LABEL_INTERACTIVE_CONTENT}, bound in by `clickActionableInPage`.
+ */
 function checkClickActionable(
 	el: unknown,
 	{ viaLabel }: ClickFlags,
 	contains: typeof composedContains,
 	describe: typeof describeCover,
+	interactiveContent: string,
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
 	const page = globalThis as unknown as PageGlobals;
@@ -385,8 +400,6 @@ function checkClickActionable(
 	}
 	if (!topElement) return { ok: false as const, reason: "elementFromPoint-null" };
 	// A label forwards a click to its control unless the hit is other interactive content inside it.
-	const interactiveContent =
-		'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
 	const hit: PageElement = topElement;
 	const forwardedBy = (owner: PageElement): boolean => {
 		let current: PageElement | null = hit;
@@ -419,14 +432,82 @@ function checkClickActionable(
 	return { ok: true as const, x: x - rect.left, y: y - rect.top };
 }
 
+/** Refusals for a control's own style or box, which its label does not share. */
+const HIDDEN_CONTROL_REASONS = ["pointer-events:none", "zero-size", "off-viewport"];
+
 /**
- * {@link checkClickActionable} with {@link composedContains} and {@link describeCover} bound in, as one self-contained
- * page function.
+ * Page function: a selector matching exactly one visible, non-inert label of an enabled, non-inert checkbox or radio
+ * in the top document, which takes the clicks the control's own style refuses; null when there is none. A label
+ * holding other interactive content or a custom element (which may hide some) is passed over: a click on it may land
+ * there instead. A frame's selector would resolve against the top document, so frames get none.
+ */
+function labelToClick(el: unknown, interactiveContent: string): string | null {
+	const element = el as PageElement;
+	const page = globalThis as unknown as PageGlobals;
+	if (
+		page.top !== page ||
+		!element.matches('input[type="checkbox"]:enabled, input[type="radio"]:enabled') ||
+		element.closest("[inert]") ||
+		element.getRootNode() !== page.document
+	) {
+		return null;
+	}
+	// Ids, names and values a selector carries unescaped: an escape such as `\:` reads as Playwright syntax to the tool.
+	const plain = (text: string | null | undefined): string => (text && /^[\w-]+$/.test(text) ? text : "");
+	const id = plain(element.id);
+	const name = plain(element.getAttribute("name"));
+	const value = plain(element.getAttribute("value"));
+	for (const label of Array.from(element.labels ?? [])) {
+		const style = page.getComputedStyle(label);
+		const box = label.getBoundingClientRect();
+		const x = box.left + box.width / 2;
+		const y = box.top + box.height / 2;
+		const inView = x >= 0 && y >= 0 && x < page.innerWidth && y < page.innerHeight;
+		const hit = inView ? page.document.elementFromPoint(x, y) : null;
+		if (
+			box.width < 1 ||
+			box.height < 1 ||
+			(inView && !(hit && label.contains(hit))) ||
+			label.closest("[inert]") ||
+			style.pointerEvents === "none" ||
+			style.visibility !== "visible" ||
+			Array.from(label.querySelectorAll("*")).some(
+				node => node !== element && (node.matches(interactiveContent) || node.tagName.includes("-")),
+			)
+		) {
+			continue;
+		}
+		const selectors = [
+			plain(label.id) && `label[id="${label.id}"]`,
+			id && label.htmlFor === id && `label[for="${id}"]`,
+			id && `label:has([id="${id}"])`,
+			name && value && `label:has(input[name="${name}"][value="${value}"])`,
+		];
+		for (const selector of selectors) {
+			const matches = selector ? page.document.querySelectorAll(selector) : [];
+			if (matches.length === 1 && matches[0] === label) return selector || null;
+		}
+	}
+	return null;
+}
+
+/**
+ * {@link checkClickActionable} with {@link composedContains}, {@link describeCover} and
+ * {@link LABEL_INTERACTIVE_CONTENT} bound in, as one self-contained page function. A left click refused for a hidden
+ * checkbox's or radio's own style also gets {@link labelToClick}'s selector, read in the same pass so it is current;
+ * a page that breaks that lookup leaves only the hint out, never the check.
  */
 const clickActionableInPage = new Function(
 	"el",
 	"flags",
-	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()});`,
+	`const interactive = ${JSON.stringify(LABEL_INTERACTIVE_CONTENT)};
+const result = (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()}, interactive);
+if (flags.labelHint && !result.ok && ${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
+	try {
+		result.label = (${labelToClick.toString()})(el, interactive);
+	} catch {}
+}
+return result;`,
 ) as (el: unknown, flags: ClickFlags) => ActionabilityResult;
 
 /**
@@ -436,9 +517,10 @@ const clickActionableInPage = new Function(
 export async function isClickActionable(
 	handle: ElementHandle,
 	signal?: AbortSignal,
-	options: Pick<ClickAtOptions, "button"> = {},
+	options: Pick<ClickAtOptions, "button"> & Pick<ClickFlags, "labelHint"> = {},
 ): Promise<ActionabilityResult> {
-	const flags: ClickFlags = { viaLabel: (options.button ?? "left") === "left" };
+	const viaLabel = (options.button ?? "left") === "left";
+	const flags: ClickFlags = { viaLabel, labelHint: viaLabel && options.labelHint === true };
 	return await untilAborted(signal, () => handle.evaluate(clickActionableInPage, flags));
 }
 
@@ -475,7 +557,7 @@ async function actionableClickPoint(
 			await untilAborted(signal, () => Bun.sleep(16));
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			const stable = sameBox(previous, current);
-			const result = await isClickActionable(handle, signal, options);
+			const result = await isClickActionable(handle, signal, { button: options.button, labelHint: true });
 			if (!result.ok && result.detached) throw new ElementDetachedError(label);
 			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
 			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
@@ -487,7 +569,13 @@ async function actionableClickPoint(
 						: `; pass { waitUnobscured: ms } to wait for it to clear${result.coverDialog ? ", or close the dialog first" : ""}`;
 				throw new ToolError(`${label} blocked: ${coverRefusal(result)}${next}`);
 			}
-			refusal = result.ok ? "still moving" : result.coveredBy ? coverRefusal(result) : result.reason;
+			// A checkbox or radio its own style keeps from the pointer takes clicks only through its label: if the
+			// deadline comes first, its refusal names that label.
+			refusal = result.ok
+				? "still moving"
+				: result.coveredBy
+					? coverRefusal(result)
+					: `${result.reason}${result.label ? `; click its label instead: ${result.label}` : ""}`;
 			previous = current;
 			await untilAborted(signal, () => Bun.sleep(34));
 		}
