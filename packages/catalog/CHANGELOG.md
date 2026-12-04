@@ -8,6 +8,14 @@
 
 - Auth rules can declare a second registered OAuth callback port with `fallback-port` on `callback`, tried when `port` is in use; `openai-codex` sets 1457 ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Grok and Xiaomi MiMo get their reasoning-effort handling on every host, custom gateways included: Grok models without an effort dial (grok-4, grok-4-fast, grok-4.1-fast, grok-4.20, grok-code-fast, grok-build) no longer send `reasoning_effort`, and `minimal`/`xhigh` map to the levels each model serves
+- Venice's `xiaomi-mimo-*` models are recognized as MiMo
+- Models listed under a bare id (e.g. OpenCode Go's `deepseek-v4.1-flash`) show the intelligence score of their dated snapshot (`deepseek-v4.1-flash-1017`) when it is the only snapshot of that model
+- Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
+- Added `from="<instant>"` to the auth `disabled "<reason>"` rule: a provider can be scheduled to turn off at a set time (for announced shutdowns), including in sessions already running
+
 ### Changed
 
 - Yolo-Auto turns off on 2026-12-18 (service shutdown): it leaves `/login` and its keys stop resolving

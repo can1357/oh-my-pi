@@ -32,7 +32,8 @@ describe("CatalogMetricsIndex", () => {
 			"anthropic.claude-opus-4-1-20250805-v1:0",
 			50.2,
 		],
-		["no sibling-revision fallback", "anthropic", "claude-opus-4-1", undefined],
+		["bare id inherits its sole dated snapshot", "anthropic", "claude-opus-4-1", 50.2],
+		["no sibling-revision fallback", "anthropic", "claude-opus-4-5", undefined],
 		["no crossing product lines sharing a revision", "openai", "gpt-5.6-luna", undefined],
 		["no crossing to a pro line", "openai", "gpt-5.5-pro", undefined],
 		["mantle vendor prefix with dotted revision", "bedrock-mantle", "openai.gpt-5.5", 56.3],
@@ -66,6 +67,19 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve(query)?.int).toBe(10);
 		expect(index.resolve({ ...row, id: "proxy/opaque", identity: { class: "unknown" } })).toBeUndefined();
 		expect(index.resolve({ ...row, id: "opaque", identity: { class: "unknown" } })?.int).toBe(10);
+	});
+
+	test("a dated snapshot fills only fields the bare id lacks, and two snapshots fill nothing", () => {
+		const index = new CatalogMetricsIndex([
+			model("deepseek", "deepseek-v4.1-flash", { tps: 204.3 }),
+			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+			model("openai", "gpt-5.5-0423", { int: 50 }),
+			model("openai", "gpt-5.5-0813", { int: 56 }),
+		]);
+		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
+		expect(index.resolve(model("openrouter", "openai/gpt-5.5"))).toBeUndefined();
+		// A different revision never borrows the snapshot.
+		expect(index.resolve(model("deepseek", "deepseek-v4-flash"))).toBeUndefined();
 	});
 
 	test("exact id wins over dialect matching and merges partial rows", () => {
