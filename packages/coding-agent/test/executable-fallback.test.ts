@@ -113,6 +113,24 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 		expect(resolveRestartCmd()).toEqual([running]);
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"restarts through the stable launcher, not the versioned build it resolves to",
+		() => {
+			using dir = utils.TempDir.createSync("@omp-versioned-launcher-");
+			const build = path.join(dir.path(), "installs", "19.4.2", "omp");
+			const latest = path.join(dir.path(), "installs", "latest");
+			fs.mkdirSync(path.dirname(build), { recursive: true });
+			fs.writeFileSync(build, "", { mode: 0o755 });
+			fs.symlinkSync("19.4.2", latest);
+			const onPath = path.join(latest, "omp");
+			setProcessProp("execPath", build);
+			setProcessProp("argv0", "omp");
+			vi.spyOn(utils, "isCompiledBinary").mockReturnValue(true);
+			vi.spyOn(utils, "$which").mockImplementation(name => (name === "omp" ? onPath : null));
+			expect(resolveRestartCmd()).toEqual([onPath]);
+		},
+	);
+
 	// cmd.exe runs `omp` from the current directory before PATH and passes argv0 as typed, so on
 	// Windows a bare argv0 cannot say which copy is running.
 	it.skipIf(process.platform !== "win32")("restarts a bare-named Windows launch as itself", () => {
