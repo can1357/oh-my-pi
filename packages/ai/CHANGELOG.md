@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Factory Droid requests being rejected (403 `content_policy_rejected`) when the system prompt contains omp's default identity line ([#19583](https://github.com/can1357/oh-my-pi/pull/19583) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
