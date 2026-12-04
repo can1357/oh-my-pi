@@ -105,13 +105,8 @@ export function stripBorrowedEffortCompat(spec: ModelSpec<Api>): OpenAICompat {
  * still comes from the reference, but the dial it implied must not survive:
  * a model the deployment cannot reason with must not receive
  * `reasoning_effort`.
- *
- * Discovery also uses this to drop the dial a bundled reference lent a
- * catalog-known row whose gateway endpoint is silent about reasoning: the
- * reference identifies the model, but whether the route accepts vendor
- * reasoning fields is a wire fact only the endpoint can state.
  */
-export function withoutReasoning(spec: ModelSpec<Api>, isAnthropic: boolean): ModelSpec<Api> {
+function withoutReasoning(spec: ModelSpec<Api>, isAnthropic: boolean): ModelSpec<Api> {
 	if (isAnthropic) return { ...spec, reasoning: false, thinking: undefined };
 	return {
 		...spec,

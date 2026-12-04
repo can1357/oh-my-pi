@@ -101,13 +101,19 @@ interface ProbeOutcome {
 	observed: boolean;
 }
 
+/**
+ * `"server-error"`: the host answered 5xx. Inconclusive alone; the enable probe counts it as a
+ * rejection only beside an accepted plain control, where the thinking fields are the difference.
+ */
+type ProbeResult = ProbeOutcome | "server-error" | undefined;
+
 /** One small real request; `undefined` when it did not finish (quota, auth, transport, timeout). */
 async function probeRequest<TApi extends Api>(
 	candidate: Model<TApi>,
 	request: Pick<SimpleStreamOptions, "reasoning" | "disableReasoning" | "maxTokens">,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
-): Promise<ProbeOutcome | undefined> {
+): Promise<ProbeResult> {
 	const controller = new AbortController();
 	const timeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
 	const signal = AbortSignal.any([controller.signal, timeout, ...(options.signal ? [options.signal] : [])]);
@@ -153,6 +159,7 @@ async function probeRequest<TApi extends Api>(
 		}).result();
 		options.signal?.throwIfAborted();
 		if (responseStatus === 400 || responseStatus === 422) return { accepted: false, observed: false };
+		if (responseStatus !== undefined && responseStatus >= 500) return "server-error";
 		if (result.stopReason === "error" || result.stopReason === "aborted") return undefined;
 		const observed =
 			(result.usage.reasoningTokens ?? 0) > 0 ||
@@ -164,6 +171,7 @@ async function probeRequest<TApi extends Api>(
 		options.signal?.throwIfAborted();
 		const status = responseStatus ?? AIError.status(error);
 		if (status === 400 || status === 422) return { accepted: false, observed: false };
+		if (status !== undefined && status >= 500) return "server-error";
 		return undefined;
 	} finally {
 		controller.abort();
@@ -178,14 +186,14 @@ async function probeAttempt<TApi extends Api>(
 	sent: Effort | undefined,
 	options: SimpleStreamOptions,
 	run: RunRequest<TApi>,
-): Promise<ThinkingProbeAttempt | undefined> {
+): Promise<ThinkingProbeAttempt | "server-error" | undefined> {
 	// The plain control carries no thinking fields at all, whatever the model's ladder.
 	const candidate =
 		format === "none"
 			? { ...model, reasoning: false, thinking: undefined }
 			: applyThinkingCapability(model, { enable: hypothesis(format) });
 	const outcome = await probeRequest(candidate, { reasoning: sent, maxTokens: PROBE_OUTPUT_TOKENS }, options, run);
-	return outcome && { format, effort, ...outcome };
+	return outcome === "server-error" || !outcome ? outcome : { format, effort, ...outcome };
 }
 
 function ladderComplete(
@@ -240,25 +248,56 @@ async function probe<TApi extends Api>(
 		if (!formats) continue;
 		const probed = new Map<ThinkingProbeFormat, ThinkingProbeAttempt[]>();
 		const rowsOf = (format: ThinkingProbeFormat): readonly ThinkingProbeAttempt[] => probed.get(format) ?? [];
-		const jobs: { format: ThinkingProbeFormat; promise: Promise<ThinkingProbeAttempt | undefined> }[] = [];
+		const jobs: {
+			format: ThinkingProbeFormat;
+			effort: Effort | undefined;
+			promise: Promise<ThinkingProbeAttempt | "server-error" | undefined>;
+		}[] = [];
 		for (const format of formats) {
 			probed.set(format, []);
 			for (const effort of TOGGLE_FORMATS[format] ? [undefined] : efforts) {
-				jobs.push({ format, promise: probeAttempt(model, format, effort, effort ?? toggleEffort, options, run) });
+				jobs.push({
+					format,
+					effort,
+					promise: probeAttempt(model, format, effort, effort ?? toggleEffort, options, run),
+				});
 			}
 		}
 		if (index === 0) {
-			jobs.push({ format: "none", promise: probeAttempt(model, "none", undefined, undefined, options, run) });
+			jobs.push({
+				format: "none",
+				effort: undefined,
+				promise: probeAttempt(model, "none", undefined, undefined, options, run),
+			});
 		}
 		const results = await Promise.all(jobs.map(job => job.promise));
 		options.signal?.throwIfAborted();
+		const plain = index === 0 ? results.at(-1) : undefined;
+		if (plain && plain !== "server-error") {
+			baseline = plain;
+			attempts.push(plain);
+		}
+		const serverErrors: ThinkingProbeAttempt[] = [];
 		for (let jobIndex = 0; jobIndex < jobs.length; jobIndex++) {
-			const result = results[jobIndex];
 			const job = jobs[jobIndex];
-			if (!result || !job) continue;
+			const result = results[jobIndex];
+			if (!job || job.format === "none" || !result) continue;
+			if (result === "server-error") {
+				serverErrors.push({ format: job.format, effort: job.effort, accepted: false, observed: false });
+				continue;
+			}
 			attempts.push(result);
-			if (job.format === "none") baseline = result;
-			else probed.get(job.format)?.push(result);
+			probed.get(job.format)?.push(result);
+		}
+		// With the plain control served, a format the host only ever answered with 5xx fails on its
+		// own fields (a relay forwarding unknown fields as SDK kwargs crashes instead of answering 400).
+		// A 5xx beside an accepted tier of the same format stays inconclusive.
+		if (baseline?.accepted) {
+			for (const rejected of serverErrors) {
+				if (rowsOf(rejected.format).some(attempt => attempt.accepted)) continue;
+				attempts.push(rejected);
+				probed.get(rejected.format)?.push(rejected);
+			}
 		}
 		// A quota, auth, transport, or timeout failure is not a rejection, and it
 		// belongs only to the format that failed. A winning format whose own ladder
@@ -350,7 +389,7 @@ async function probeDisable<TApi extends Api>(
 		const mode = modes[index];
 		const outcome = outcomes[index];
 		if (mode === undefined) continue;
-		if (!outcome) {
+		if (!outcome || outcome === "server-error") {
 			inconclusive = true;
 			if (winner === undefined) inconclusiveAhead = true;
 			continue;
