@@ -12056,6 +12056,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let observation: TurnObservation | undefined;
+		let turnError: unknown;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
@@ -12065,6 +12067,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			// Executor-driven turns already have a monitor and own the yield contract.
+			if (this.#ircWakeHolds === 0 && this.#workPoolYieldItems.length === 0 && !this.agent.state.isStreaming) {
+				observation = this.#startTurnObservation(prepared);
+			}
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -12073,6 +12079,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 			await this.#waitForPostPromptRecovery();
 			return true;
+		} catch (error) {
+			turnError = error;
+			throw error;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
@@ -12080,6 +12089,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
+			// Settling owned async work may outlast this prompt call.
+			void this.#finishTurnObservation(observation, turnError);
 		}
 	}
 

@@ -225,6 +225,58 @@ it("publishes a consumed parent injection during a peer wake without publishing 
 	}
 }, 15_000);
 
+it.each([false, true])(
+	"publishes an advisor-started report only with parent input (%s)",
+	async parentSends => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const request = "Parent asks for a revised result.";
+		const revised = "REVISED_FINAL";
+		const advisorOnly = "ADVISOR_ONLY_FINAL";
+		let calls = 0;
+		const child = await spawnKeptAliveChild({
+			structured: false,
+			enableIrc: true,
+			handler: async ({ messages }) => {
+				if (++calls === 1) return { content: ["INITIAL_FINAL"] };
+				if (calls === 2) {
+					started.resolve();
+					await release.promise;
+				}
+				return { content: [JSON.stringify(messages).includes(request) ? revised : advisorOnly] };
+			},
+		});
+		const turn = child.session.sendCustomMessage(
+			{ customType: "advisor", content: "Blocker: revise the report.", display: true, attribution: "agent" },
+			{ deliverAs: "steer", triggerTurn: true },
+		);
+		try {
+			await started.promise;
+			if (parentSends) {
+				const parent = await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: request });
+				expect(parent.outcome).toBe("injected");
+			}
+			release.resolve();
+			await turn;
+			await child.session.waitForTurnObservations();
+			await drainParentDeliveries();
+
+			expect(child.session.getLastAssistantMessage()?.content).toContainEqual({
+				type: "text",
+				text: parentSends ? revised : advisorOnly,
+			});
+			expect(child.deliveries).toHaveLength(parentSends ? 1 : 0);
+			if (parentSends) expect(child.deliveries[0]).toContain(revised);
+			expect(await Bun.file(child.artifact).text()).toBe(parentSends ? revised : "INITIAL_FINAL");
+		} finally {
+			release.resolve();
+			await turn.catch(() => {});
+			child.close();
+		}
+	},
+	15_000,
+);
+
 for (const source of ["queued steering", "async completion"] as const) {
 	it(`publishes a consumed parent injection during ${source}`, async () => {
 		const continuationStarted = Promise.withResolvers<void>();

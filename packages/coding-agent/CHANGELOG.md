@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Fixed advisor-started subagent continuations dropping the revised report after consuming a parent follow-up ([#21768](https://github.com/can1357/oh-my-pi/issues/21768))
 - Fixed `bun run dev` on Windows failing with `ENOENT … Could not change directory to "packages/coding-agent"`
 - Fixed the `computer` tool guide not saying that `windows()` record ids are strings, so agents compared them with numbers (`w.id === 39452`) and never matched ([#21677](https://github.com/can1357/oh-my-pi/pull/21677) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed fuzzy replace-all hanging on empty files or trailing blank lines ([#21620](https://github.com/can1357/oh-my-pi/pull/21620) by [@dogac-fal](https://github.com/dogac-fal))
