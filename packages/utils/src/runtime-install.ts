@@ -322,6 +322,8 @@ export interface RuntimeInstallSpec {
 	overrides?: Record<string, string>;
 	/** Packages whose lifecycle scripts bun may run during the install. */
 	trustedDependencies?: string[];
+	/** Extra environment variables for the `bun install` child (e.g. lifecycle-script opt-outs). */
+	env?: Record<string, string>;
 }
 
 export type RuntimeInstallPhase = "initiate" | "download" | "done";
@@ -330,8 +332,8 @@ export interface EnsureRuntimeInstalledOptions {
 	/** Directory owning the runtime `package.json` + `node_modules`. */
 	runtimeDir: string;
 	install: RuntimeInstallSpec;
-	/** Package whose installed manifest marks the runtime complete; defaults to the first dependency. */
-	probePackage?: string;
+	/** Package(s) whose installed manifests mark the runtime complete; defaults to the first dependency. */
+	probePackage?: string | readonly string[];
 	/** Phase notifications (progress UI); not emitted when already installed. */
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
@@ -438,8 +440,10 @@ export async function runAsBun(
 	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
 }
 
-async function runRuntimeInstall(runtimeDir: string): Promise<void> {
-	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"]);
+async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
+	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
+		env: install.env,
+	});
 	if (exitCode === 0) return;
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
@@ -459,16 +463,34 @@ async function runRuntimeInstall(runtimeDir: string): Promise<void> {
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
 	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
-	let probePackage = options.probePackage;
-	if (!probePackage) {
+	// Every probe package's manifest must exist for the install to count as
+	// complete: a `bun install` that failed partway can leave the first
+	// dependency extracted while a trusted-lifecycle package (e.g.
+	// onnxruntime-node, whose postinstall downloads the CUDA EP and 404s) never
+	// lands — probing only the first would skip reinstalling forever (#21731).
+	const probePackages: string[] =
+		options.probePackage === undefined
+			? []
+			: typeof options.probePackage === "string"
+				? [options.probePackage]
+				: [...options.probePackage];
+	if (probePackages.length === 0) {
 		for (const name in install.dependencies) {
-			probePackage = name;
+			probePackages.push(name);
 			break;
 		}
 	}
-	if (!probePackage) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifest = Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json"));
-	if (await probeManifest.exists()) return runtimeDir;
+	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
+	const probeManifests = probePackages.map(probePackage =>
+		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
+	);
+	// Probe freshly on every check: results captured before acquiring the lock go
+	// stale while a concurrent waiter waits on the lock holder's install (#21740).
+	const allInstalled = async (): Promise<boolean> => {
+		const results = await Promise.all(probeManifests.map(manifest => manifest.exists()));
+		return results.every(exists => exists);
+	};
+	if (await allInstalled()) return runtimeDir;
 
 	onPhase?.("initiate");
 	// withFileLock does not create parent directories; the runtime cache dir may
@@ -478,10 +500,10 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 		`${runtimeDir}.install`,
 		() =>
 			withLegacyInstallLock(runtimeDir, lockSleepMs, async () => {
-				if (await probeManifest.exists()) return runtimeDir;
+				if (await allInstalled()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir);
+				await runRuntimeInstall(runtimeDir, install);
 				onPhase?.("done");
 				return runtimeDir;
 			}),
