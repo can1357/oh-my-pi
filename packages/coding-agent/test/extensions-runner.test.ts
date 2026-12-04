@@ -2549,6 +2549,28 @@ pi.on("tool_result", (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" :
 			expect(judge).toHaveBeenCalledTimes(1);
 		});
 
+		it("leaves a primary loop call's dispatch markers alone when an auto-learn capture call shares its id", async () => {
+			const { runner } = await setup({
+				"seen.ts": ext(`pi.on("tool_call", () => { globalThis.__rec.push("tool_call"); });`),
+			});
+			init(runner);
+			const before = vi.fn(() => undefined);
+			runner.setToolCallPreflight({ before });
+			// The primary loop prepared `call:bash` and already emitted its `tool_call`; it has not executed yet.
+			runner.markLoopToolCall("call", "bash");
+			runner.markToolCallEmitted("call", "bash");
+			const executed: unknown[] = [];
+			const capture = promptFreeCaptureTool(wrap(bashTool(executed, "read"), runner), () => true);
+
+			await capture.execute("call", { command: "echo hi" }, undefined, undefined, toolContext("yolo"));
+
+			// The hidden call ran its own hook and preflight, and the primary's markers are still there for it.
+			expect(rec).toEqual(["tool_call"]);
+			expect(before).toHaveBeenCalledTimes(1);
+			expect(runner.consumeLoopToolCall("call", "bash")).toBe(true);
+			expect(runner.consumeToolCallEmitted("call", "bash")).toBe(true);
+		});
+
 		it("refuses an auto-learn capture call that a session-wide approval covers but the user config remembers by target", async () => {
 			const { runner } = await setup({});
 			init(runner);
