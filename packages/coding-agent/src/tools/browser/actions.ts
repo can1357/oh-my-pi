@@ -4,6 +4,7 @@ import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EvalPreludeCallInfo, EvalPreludeContext } from "../../eval/preludes";
 import type { ToolSession } from "../../sdk";
 import { AgentRegistry } from "../../registry/agent-registry";
+import { sessionFileBelongsToRoot } from "../../registry/persisted-agents";
 import { enforceInlineByteCap, saveOutputArtifact } from "../streaming-output";
 import { CmuxUnavailableError } from "./cmux/rpc";
 import { answerChromeDialog, listChromeDialogs } from "./chrome-dialogs";
@@ -52,6 +53,7 @@ import {
 	releaseIdleTabsForOwner,
 	releaseTab,
 	runInTab,
+	sameAllowedDomains,
 	type TabOpener,
 	type TabSession,
 	type TernTabSession,
@@ -420,8 +422,8 @@ async function openBrowser(
 	const opener = tabOpener(session);
 	const held = getTab(name);
 	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
-	// ancestor's when `app: "webkit"` would move it to another browser.
-	if (held) claimTabName(held, opener, params.app === "webkit" && held.kindTag !== "webkit" ? "replace" : "reuse");
+	// ancestor's that the open would close to reopen.
+	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
@@ -627,10 +629,27 @@ function matchingTab(name: string, kind: BrowserKind, opener: TabOpener): TabSes
 }
 
 /**
- * The calling agent as `acquireTab` records and checks it: its owner ids, its transcript, and the live agents it
- * descends from by their session keys. A registry id alone proves nothing (ids are reused after an agent ends, and
- * separate registries each hold a `Main`), so the agent under the parent's id counts only while it is the session
- * that spawned the child (`parentSessionKey`).
+ * Whether an open with `params` closes `tab` to reopen it, as far as the parameters alone tell: another browser for
+ * an explicit `app: "webkit"`, worker-init options, or another dialog policy or domain list.
+ */
+function replacesTab(tab: TabSession, params: BrowserParams): boolean {
+	return (
+		(params.app === "webkit" && tab.kindTag !== "webkit") ||
+		(params.init_scripts?.length ?? 0) > 0 ||
+		params.downloads !== undefined ||
+		params.user_agent !== undefined ||
+		params.insecure === true ||
+		(params.dialogs !== undefined && params.dialogs !== tab.dialogPolicy) ||
+		(params.allowed_domains !== undefined && !sameAllowedDomains(params.allowed_domains, tab.allowedDomains))
+	);
+}
+
+/**
+ * The calling agent as `acquireTab` records and checks it: its owner ids and the live agents it descends from, by
+ * their session keys. Those are the live agents whose current transcript tree holds the caller's, at any depth and
+ * whatever happened to the agents between them (parked, revived, restored, or the ancestor resuming another
+ * conversation), and, for agents without transcripts, the chain of live spawners (`parentSessionKey`). A registry id
+ * alone proves nothing: ids are reused after an agent ends, and separate registries each hold a `Main`.
  */
 function tabOpener(session: ToolSession): TabOpener {
 	const ownerAgentId = session.getAgentId?.() ?? undefined;
@@ -646,13 +665,17 @@ function tabOpener(session: ToolSession): TabOpener {
 		ancestorAgentKeys.push(key);
 		ref = parent;
 	}
-	return {
-		ownerSessionId: tabOwnerId(session),
-		ownerAgentId,
-		ownerAgentKey,
-		ownerSessionFile: session.getSessionFile() ?? undefined,
-		ancestorAgentKeys,
-	};
+	const sessionFile = session.getSessionFile();
+	if (sessionFile) {
+		for (const agent of registry.list()) {
+			const key = agent.session?.instanceKey;
+			const file = agent.session?.sessionFile;
+			if (!key || !file || file === sessionFile || key === ownerAgentKey || ancestorAgentKeys.includes(key))
+				continue;
+			if (sessionFileBelongsToRoot(sessionFile, file)) ancestorAgentKeys.push(key);
+		}
+	}
+	return { ownerSessionId: tabOwnerId(session), ownerAgentId, ownerAgentKey, ancestorAgentKeys };
 }
 
 async function openOnKind(
