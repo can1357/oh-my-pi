@@ -361,6 +361,11 @@ function zeroFtsRootPage(dbPath: string): void {
 	fs.writeFileSync(dbPath, bytes);
 }
 
+/** A quarantined store, counted once: its `-wal`/`-shm` copies exist only where SQLite left those files. */
+function isQuarantinedStore(name: string): boolean {
+	return name.startsWith("history.db.corrupt-") && !name.endsWith("-wal") && !name.endsWith("-shm");
+}
+
 it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
 	tempDir = TempDir.createSync("@omp-history-fts-damage-");
 	const dbPath = tempDir.join("history.db");
@@ -378,7 +383,7 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	expect(storage.search("beta", 10)).toMatchObject([
 		{ prompt: "beta prompt after damage", cwd: "/project", sessionId: "session-b" },
 	]);
-	const backups = fs.readdirSync(tempDir.path()).filter(name => name.startsWith("history.db.corrupt-"));
+	const backups = fs.readdirSync(tempDir.path()).filter(isQuarantinedStore);
 	expect(backups).toHaveLength(1);
 });
 
@@ -394,7 +399,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
 	const dir = tempDir.path();
-	const backups = () => fs.readdirSync(dir).filter(name => name.startsWith("history.db.corrupt-"));
+	const backups = () => fs.readdirSync(dir).filter(isQuarantinedStore);
 	try {
 		// Each held write retries the repair; a failed attempt keeps no copy of the store.
 		for (const prompt of ["beta one while held", "beta two while held", "beta three while held"]) {

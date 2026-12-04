@@ -142,7 +142,7 @@ describe("Enter while a file attachment is loading", () => {
 
 				const submission = await sent.promise;
 				await Promise.resolve();
-				expect(submission.text).toMatch(/^\[Image #1[^\]]*\] \[Image #2[^\]]*\] $/);
+				expect(submission.text).toMatch(/^<IMG id="1"[^>]*\/> <IMG id="2"[^>]*\/> $/);
 				expect(submission.paths.map(path => (path === undefined ? undefined : normalize(path)))).toEqual(paths);
 				expect(ctx.composer.text()).toBe("next draft");
 			} finally {
