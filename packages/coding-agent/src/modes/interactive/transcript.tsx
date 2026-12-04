@@ -43,6 +43,7 @@ import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import {
+	foldedHeads,
 	joinsToolRun,
 	type RunItem,
 	type RunMember,
@@ -224,11 +225,20 @@ export class TranscriptPresenter {
 	readonly #runItems = new WeakMap<TranscriptBlock, Accessor<RunItem>>();
 	/** Bumped when a block's item is recorded: the block is listed before its mount returns. */
 	readonly #runItemsRevision = signal(0);
-	/** Runs the user opened in Tern, by a member, until the transcript-wide expand state next changes. */
-	readonly #openedRuns = signal<ReadonlySet<RunMember>>(new Set());
+	/**
+	 * Runs the user opened in Tern, by a member, until the mode or the transcript-wide expand state next
+	 * changes. Weak: a block the transcript dropped (`/clear`, a rebuild) is not kept alive by its member.
+	 */
+	#openedRuns = new WeakSet<RunMember>();
+	/** Whether {@link #openedRuns} may name a member (a weak set cannot say). */
+	#anyOpened = false;
+	/** Bumped when a run opens or the opened runs fold again. */
+	readonly #openedRevision = signal(0);
 	/** A member's last drawn form: what it keeps while a staged rebuild holds its block out of the list. */
 	readonly #lastGrouped = new WeakMap<RunMember, ToolPresentation>();
 	readonly #runs: Accessor<ReadonlyMap<RunMember | UsageMark, ToolRun>>;
+	/** The heads of the runs that fold into their summary row: decided once per run, not once per member. */
+	readonly #foldedHeads: Accessor<ReadonlySet<RunMember>>;
 	/** Read call ids currently folded into a grouped run (their assistant-attached media stays hidden until unfolded). */
 	readonly #foldedReads: Accessor<ReadonlySet<string>>;
 	/** Active read groups (for telling whether an assistant's read-image media has a read group of its own). */
@@ -245,6 +255,10 @@ export class TranscriptPresenter {
 			},
 			{ equals: sameRuns },
 		);
+		this.#foldedHeads = computed((): ReadonlySet<RunMember> => {
+			this.#openedRevision();
+			return foldedHeads(this.#runs(), member => this.#openedRuns.has(member));
+		});
 		this.#foldedReads = computed(
 			(): ReadonlySet<string> => {
 				const ids = new Set<string>();
@@ -282,20 +296,40 @@ export class TranscriptPresenter {
 	#groupedPresentation(member: RunMember, run: ToolRun): ToolPresentation {
 		if (!this.#folded(run)) return "concise";
 		if (run[0] !== member) return "hidden";
-		const onOpen = (): void => this.#openedRuns.set(new Set([...this.#openedRuns.peek(), member]));
+		const onOpen = (): void => this.#openRun(member);
 		return {
 			compact: { ...runSummary(run, this.#host.shell.native() ? "" : actionKey("app.tools.expand")), onOpen },
 		};
 	}
 
+	/**
+	 * Whether `run` folds. A run is told apart by its head: `#runs` keeps a value that compares equal under
+	 * {@link sameRuns} without keeping its arrays, so nothing may be keyed by the array.
+	 */
 	#folded(run: ToolRun): boolean {
-		const opened = this.#openedRuns();
-		return run.length > 1 && !run.some(member => opened.has(member));
+		return this.#foldedHeads().has(run[0]!);
+	}
+
+	/** The user opened the run `member` heads: its calls draw as their own rows until the next fold. */
+	#openRun(member: RunMember): void {
+		this.#openedRuns.add(member);
+		this.#anyOpened = true;
+		this.#openedRevision.set(this.#openedRevision.peek() + 1);
 	}
 
 	/** Ctrl+O or a mode switch: every run folds again. */
 	#closeRuns(): void {
-		if (this.#openedRuns.peek().size > 0) this.#openedRuns.set(new Set());
+		if (!this.#anyOpened) return;
+		this.#openedRuns = new WeakSet();
+		this.#anyOpened = false;
+		this.#openedRevision.set(this.#openedRevision.peek() + 1);
+	}
+
+	/** Whether `member` draws inside its run's one summary row, as the row itself or folded behind it. */
+	#inRunRow(member: RunMember): boolean {
+		if (this.#host.display.toolOutputExpanded()) return false;
+		const stock = this.#stockPresentation(member);
+		return stock === "hidden" || typeof stock === "object";
 	}
 
 	/** Whether read `id` belongs to a mounted read group. */
@@ -810,10 +844,11 @@ export class TranscriptPresenter {
 			});
 			this.#watchPresentation(() => block, answer);
 			this.#watchGrouped(() => block, shown);
-			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
+			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing)
+			// and folds into a run's summary row with it.
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
-				return result && !call.facts.partial() ? this.#spotlightNotice(call.id, result) : undefined;
+				return result && !call.facts.partial() ? this.#spotlightNotice(call.id, result, member) : undefined;
 			};
 			return [<ToolBlock call={call} />, notice];
 		};
@@ -926,8 +961,11 @@ export class TranscriptPresenter {
 		};
 	}
 
-	/** The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. */
-	#spotlightNotice(toolCallId: string, result: ToolCallResult): JSXNode {
+	/**
+	 * The Spotlight notice of call `toolCallId`'s final result, when shaping cut or held it back. It rides
+	 * with `member`'s row: a call folded into a run's summary row takes its notice along.
+	 */
+	#spotlightNotice(toolCallId: string, result: ToolCallResult, member: RunMember): JSXNode {
 		const spotlight = spotlightDetails(result.details);
 		if (!spotlight || !(spotlight.original || spotlight.holdout || spotlight.gated)) return undefined;
 		const reduced = result.content.map(part => part.text ?? "").join("");
@@ -935,7 +973,7 @@ export class TranscriptPresenter {
 			<SpotlightNotice
 				toolCallId={toolCallId}
 				spotlight={spotlight}
-				hidden={() => this.#host.display.toolActivity() === "hidden"}
+				hidden={() => this.#host.display.toolActivity() === "hidden" || this.#inRunRow(member)}
 				onOpen={() => this.#host.openSpotlight?.(spotlight, reduced)}
 			/>
 		);
@@ -1012,7 +1050,7 @@ export class TranscriptPresenter {
 				() => group.entries().map(entry => group.presentation(entry)),
 			);
 			const notices = (): JSXNode[] =>
-				[...finals().entries()].map(([id, result]) => this.#spotlightNotice(id, result));
+				[...finals().entries()].map(([id, result]) => this.#spotlightNotice(id, result, memberOf(id)));
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });

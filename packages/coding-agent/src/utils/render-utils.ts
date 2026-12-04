@@ -64,6 +64,8 @@ export const PREVIEW_LIMITS = {
 	DIFF_COLLAPSED_HUNKS: 8,
 	/** Max diff lines shown when collapsed (edit tool) */
 	DIFF_COLLAPSED_LINES: 40,
+	/** Targets a one-tool run's summary row names (`display.toolActivity: grouped`) */
+	RUN_TARGETS: 2,
 } as const;
 
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
@@ -119,6 +121,8 @@ export const TRUNCATE_LENGTHS = {
 	SHORT: 40,
 	/** Idle recap status line (~40-word LLM reply) */
 	RECAP: 280,
+	/** A call's target in a grouped run's summary row */
+	RUN_TARGET: 24,
 } as const;
 
 /**
