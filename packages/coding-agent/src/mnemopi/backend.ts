@@ -107,6 +107,7 @@ async function installMnemopiState(
 		throw error;
 	}
 	state.lastRecallSnippet = inherited?.lastRecallSnippet;
+	state.lastRecallOrigin = inherited?.lastRecallOrigin;
 	const previous = setMnemopiSessionState(session, state);
 	await previous?.dispose();
 	try {
@@ -180,6 +181,11 @@ export const mnemopiBackend: MemoryBackend = {
 			const snippet = primary?.lastRecallSnippet;
 			if (!snippet) return undefined;
 			const subagent = (taskDepth ?? 0) > 0 || state?.aliasOf !== undefined;
+			// A resumed owning session keeps its persisted recall bytes verbatim even when the
+			// current injection token budget is smaller, matching `beforeAgentStartPrompt`.
+			if (!subagent && primary?.lastRecallOrigin === "persisted") {
+				return snippet;
+			}
 			const instructions = renderMnemopiInstructions(settings, subagent);
 			const budgeted = truncateApproxTokens(
 				[instructions, snippet].join("\n\n").trim(),
