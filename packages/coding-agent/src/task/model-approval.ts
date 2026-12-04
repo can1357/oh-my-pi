@@ -150,11 +150,17 @@ function allowlistAdmitsIdentity(allow: string[], identity: string): boolean {
 }
 
 /**
- * The operator's allowlist and the live one, which includes project and subagent-injected layers.
- * A model must satisfy both, so a project list can narrow the operator's but never replace it.
+ * The operator's allowlist, the live one (project and subagent-injected layers merged under any
+ * `--config` or runtime list) and the project layer's own list. A model must satisfy all three, so a
+ * project list narrows the operator's even when an operator layer merges over it, and never replaces it.
  */
-function perCallAllowlists(settings: Settings): [operator: string[], live: string[]] {
-	return [cfgTaskPerCallModelAllow.get(settings.grantAuthority()), cfgTaskPerCallModelAllow.get(settings)];
+function perCallAllowlists(settings: Settings): [operator: string[], live: string[], project: string[]] {
+	const project = settings.projectValue(cfgTaskPerCallModelAllow);
+	return [
+		cfgTaskPerCallModelAllow.get(settings.grantAuthority()),
+		cfgTaskPerCallModelAllow.get(settings),
+		Array.isArray(project) ? project.filter(entry => typeof entry === "string") : [],
+	];
 }
 
 function allowlistsAdmitIdentity(allowlists: string[][], identity: string): boolean {

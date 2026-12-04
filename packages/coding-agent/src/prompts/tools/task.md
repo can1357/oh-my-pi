@@ -70,7 +70,7 @@ Run one agent synchronously.
     - the selected bundled/user agent's own configured model
   - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
 {% if perCallModelAdvertisement.allowlist %}
-  - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} ({% if perCallModelAdvertisement.allowlistApproves %}each approved{% else %}must also be approved{% endif %}).
+  - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} ({% if perCallModelAdvertisement.allowlistApproves %}an entry approves exactly the model whose `provider/id` it spells, case and all; otherwise the model must also be approved{% else %}must also be approved{% endif %}).
 {% endif %}
   - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with `model`.
   - Omit unless needed.

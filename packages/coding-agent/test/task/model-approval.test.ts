@@ -581,6 +581,17 @@ describe("project settings and per-call grants", () => {
 		},
 	);
 
+	it("keeps a project allowlist restriction when a runtime override supplies the operator's list", async () => {
+		const settings = await load(
+			{ modelRoles: { review: "mock/target, mock/other" } },
+			{ task: { perCallModelAllow: ["mock/other"] } },
+		);
+		// A runtime (or --config) list merges over the project layer; the project list must still narrow.
+		cfgTaskPerCallModelAllow.override(settings, ["mock/target", "mock/other"]);
+		const grants = { settings, agentName: "worker" };
+		expect([target, other].filter(model => approved(model, grants)).map(model => model.id)).toEqual(["other"]);
+	});
+
 	it("grants an operator allowlist entry, while a project allowlist entry only narrows", async () => {
 		const settings = await load(
 			{ task: { perCallModelAllow: ["mock/target"] } },
