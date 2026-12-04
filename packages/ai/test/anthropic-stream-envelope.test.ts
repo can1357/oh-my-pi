@@ -739,6 +739,28 @@ describe("anthropic stream envelope handling", () => {
 		},
 	);
 
+	it.each([
+		// An `error` frame with no data line: nothing in it to quote.
+		[
+			"an error frame without a payload",
+			() => rawSse(["event: error\n\n"]),
+			"Anthropic stream error frame without a payload",
+		],
+		// A rejection whose error has an empty message but keeps its status and type.
+		[
+			"a rejection with an empty message",
+			() => new AIError.ProviderHttpError("", 403, { code: "permission_error" }),
+			"anthropic request failed: HTTP 403, permission_error",
+		],
+	] as const)("names the cause of %s", async (_label, reply, expected) => {
+		stubCreate(() => reply());
+
+		const { result } = await run({ providerRetryWait: async () => {} });
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe(expected);
+	});
+
 	it("retries a stream cut before any stop_reason when no content streamed", async () => {
 		// Only message_start arrived. (Any content_block_start already marks the stream replay-unsafe.)
 		const bodies = stubCreate(attempt => (attempt === 1 ? [messageStart()] : textEvents("recovered")));
