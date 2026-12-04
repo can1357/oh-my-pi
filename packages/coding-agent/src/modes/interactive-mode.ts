@@ -6221,7 +6221,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#disposeInlineImageLimits = undefined;
 		this.#hideSessionInfo();
 		if (this.#ownsStartedUi) {
-			void this.shell.stop();
+			void this.shell.stop().catch(error => {
+				logger.warn("Terminal hand-back failed during stop", { error: errorMessage(error) });
+			});
 			this.#ownsStartedUi = false;
 		}
 		// The Markdown painter's link schemes and the link-click provider are process-wide.
@@ -6458,8 +6460,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options?.clearResume) clearProgramResume();
 		else disposeProgramResume();
 		popTerminalTitle();
+		const ownsUi = this.#ownsStartedUi;
 		this.stop();
-		await this.shell.stop();
+		if (ownsUi) {
+			try {
+				await this.shell.stop();
+			} catch (error) {
+				logger.warn("Terminal hand-back failed during teardown", { error: errorMessage(error) });
+			}
+		}
 	}
 
 	requestShutdown(): void {
