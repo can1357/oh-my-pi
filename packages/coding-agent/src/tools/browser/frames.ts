@@ -1,6 +1,5 @@
 import { sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
-import { uriToFile } from "../../lsp/uri";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { truncateToWidth } from "../../utils/text-width";
@@ -174,7 +173,7 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 		// A decoded path holds whatever the URL escaped: drop controls and cap its code units, since zero-width
 		// characters take no display width.
 		const label = redacted.startsWith("file:")
-			? sanitizeText(shortenPath(uriToFile(redacted)).slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ")
+			? sanitizeText(shortenPath(filePathOf(redacted)).slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ")
 			: redacted;
 		// A page sets the name: cap its code units first, since zero-width characters take no display width.
 		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
@@ -190,6 +189,15 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
 	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
 	return lines.join("\n");
+}
+
+/** The path a `file:` URL names, or the URL itself when it names none here (a remote host on POSIX). */
+function filePathOf(url: string): string {
+	try {
+		return Bun.fileURLToPath(url);
+	} catch {
+		return url;
+	}
 }
 
 /** Resolve a frame by owning-element selector, frame name, or exact frame URL. */

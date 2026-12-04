@@ -141,6 +141,14 @@ test("hands any waitUntil other than load/domcontentloaded to Puppeteer unchange
 	expect(seen).toEqual(["networkidle0", ["load", "networkidle2"]]);
 });
 
+test("lists a file: frame by its home-relative path, unescaped", () => {
+	// A space the file URL escapes as %20, in a directory under the home directory the row shortens to ~.
+	const url = pathToFileURL(path.join(os.homedir(), ".omp frame test", "child-one.html")).href;
+	const refusal = noFrameError("child", [{ name: "", url }]).message;
+	expect(refusal).toMatch(/~[\\/]\.omp frame test[\\/]child-one\.html/);
+	expect(refusal).not.toContain(os.homedir());
+});
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", () => {
 	test("drives history and SPA navigation without reloading", async () => {
 		const tab = await open("nav", "one");
@@ -323,14 +331,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		expect(refusal).toContain("about:blank");
 		expect(refusal).not.toContain("s3cret");
 	}, 30_000);
-
-	test("lists a file: frame by its home-relative path, unescaped", () => {
-		// A space the file URL escapes as %20, in a directory under the home directory the row shortens to ~.
-		const url = pathToFileURL(path.join(os.homedir(), ".omp frame test", "child-one.html")).href;
-		const refusal = noFrameError("child", [{ name: "", url }]).message;
-		expect(refusal).toMatch(/~[\\/]\.omp frame test[\\/]child-one\.html/);
-		expect(refusal).not.toContain(os.homedir());
-	});
 
 	test.each(["observe-frames", "observe-shadow-frame"])(
 		"scoped observe includes the iframe in %s",
