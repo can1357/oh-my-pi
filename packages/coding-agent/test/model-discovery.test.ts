@@ -11,6 +11,8 @@ import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shar
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
+import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -19,7 +21,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -2089,6 +2091,74 @@ describe("ModelRegistry runtime discovery", () => {
 		});
 		expect(unknown?.compatConfig).not.toMatchObject({ supportsReasoningEffort: false });
 	});
+
+	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
+	async function discoverWithReference(
+		type: "openai-models-list" | "proxy" | "litellm",
+		referenceProvider: string,
+		compat: OpenAICompat,
+	): Promise<Model> {
+		const reference = buildModel({
+			id: "host-pinned-model",
+			name: "Host Pinned Model",
+			provider: referenceProvider,
+			api: "openai-completions",
+			baseUrl: "https://pinned-host.example/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: ZERO_COST,
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			compat,
+		});
+		vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
+			buildModelReferenceIndex([reference]),
+		);
+		// A LiteLLM row whose rich metadata answers without `supported_openai_params`.
+		const [model] =
+			type === "litellm"
+				? await discoverLiteLLMModels(
+						{ provider: "custom", baseUrl: GW, api: "openai-completions", discovery: { type } },
+						noKeyCtx(
+							routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "vendor/host-pinned-model" }] } }),
+						),
+					)
+				: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+		expect(model?.reasoning).toBe(true);
+		return model!;
+	}
+
+	// The reference row's `supportsReasoningEffort: false` is its host's contract,
+	// not the model's: a "custom" reference is the discovering host and binds it,
+	// while a gateway serving another host's model keeps its own default.
+	test.each([
+		["openai-models-list", "pinned-host", "high"],
+		["proxy", "pinned-host", "high"],
+		["litellm", "pinned-host", "high"],
+		["openai-models-list", "custom", undefined],
+		["proxy", "custom", undefined],
+		["litellm", "custom", undefined],
+	] as const)(
+		"%s discovery from a %s reference that omits reasoning_effort sends %p",
+		async (type, referenceProvider, expected) => {
+			const model = await discoverWithReference(type, referenceProvider, { supportsReasoningEffort: false });
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
+
+	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
+	test.each([
+		["pinned-host", "high"],
+		["custom", "max"],
+	] as const)(
+		"openai-models-list discovery from a %s reference with a reasoning-effort map sends %p",
+		async (referenceProvider, expected) => {
+			const model = await discoverWithReference("openai-models-list", referenceProvider, {
+				reasoningEffortMap: { [Effort.High]: "max" },
+			});
+			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
+		},
+	);
 
 	test.each(["openai-models-list", "proxy", "lm-studio"] as const)(
 		"%s discovery distinguishes missing reasoning evidence from advertised true and false",
