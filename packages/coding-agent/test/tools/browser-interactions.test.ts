@@ -888,13 +888,14 @@ return {
 	}, 30_000);
 
 	test("matches text/ ignoring case and whitespace kind only when the exact text matches nothing, on puppeteer and Tern", async () => {
-		const html = `<!doctype html><script>window.clicked = [];</script>
+		const html = `<!doctype html><meta charset="utf-8"><script>window.clicked = [];</script>
 <button id="nbsp" onclick="clicked.push(this.id)">Save&nbsp;and&nbsp;Continue</button>
 <button id="upper" style="text-transform:uppercase" onclick="clicked.push(this.id)">Verify Now</button>
 <button id="cased" onclick="clicked.push(this.id)">NEXT STEP</button>
 <span id="exact" onclick="clicked.push(this.id)">Next step</span>
-<button id="resign">Resign</button>`;
-		const selectors = ["text/Save and Continue", "text/VERIFY NOW", "text/Next step"];
+<button id="resign">Resign</button>
+<button id="sharp" onclick="clicked.push(this.id)">STRAẞE</button>`;
+		const selectors = ["text/Save and Continue", "text/VERIFY NOW", "text/Next step", "text/Straße"];
 		const code = `const counts = [];
 for (const selector of ${JSON.stringify(selectors)}) {
 	counts.push(await tab.count(selector));
@@ -918,12 +919,13 @@ await tab.evaluate(() => document.getElementById("cased").remove());
 const gone = await tab.waitForSelector("text/Next step", { state: "hidden" });
 return { clicked: await tab.evaluate(() => window.clicked), counts, tern, waitedOn, gone };`;
 		expect(await runInTab(html, code)).toEqual({
-			clicked: ["nbsp", "upper", "exact"],
-			counts: [1, 1, 1, 0],
+			clicked: ["nbsp", "upper", "exact", "sharp"],
+			counts: [1, 1, 1, 1, 0],
 			tern: [
 				["nbsp", 1],
 				["upper", 1],
 				["exact", 1],
+				["sharp", 1],
 				[null, 0],
 			],
 			waitedOn: "cased",

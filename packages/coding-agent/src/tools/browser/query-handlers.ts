@@ -109,9 +109,10 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
  * shadow root; form controls by value; script, style and head content skipped.
  */
 function queryByLooseText(node: QueryNode, selector: string): QueryNode[] {
-	// Upper case maps each character alone (lower case reads a sigma's neighbours), so text folds the same in any span.
+	// Lower then upper case: capitals without an upper-case pair (ẞ, the Kelvin sign) meet their letters, and a sigma
+	// ends as Σ whichever form its neighbours gave it, so text folds the same in any span.
 	// Whitespace the caller put at either end stays: `text/ Sign` must not find "Resign".
-	const fold = (text: string): string => text.replace(/\s+/g, " ").toUpperCase();
+	const fold = (text: string): string => text.replace(/\s+/g, " ").toLowerCase().toUpperCase();
 	const wanted = fold(selector);
 	const result: QueryNode[] = [];
 	if (!wanted.trim()) return result;

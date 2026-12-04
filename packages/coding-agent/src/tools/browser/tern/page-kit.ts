@@ -377,8 +377,8 @@ const resolveAll = sel => {
 			textQueryAll(document, text => text.includes(sel.query), cache, out);
 			if (out.length > 0 || !sel.query.trim()) return out;
 			// No exact match: ignore case and read each whitespace run, no-break spaces included, as one space, as the
-			// Chromium handler does (queryByLooseText). Upper case folds each character alone, unlike a final sigma.
-			const fold = text => text.replace(/\s+/g, " ").toUpperCase();
+			// Chromium handler does (queryByLooseText), lower then upper case.
+			const fold = text => text.replace(/\s+/g, " ").toLowerCase().toUpperCase();
 			const wanted = fold(sel.query);
 			textQueryAll(document, text => fold(text).includes(wanted), cache, out);
 			return out;
