@@ -1,6 +1,10 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { markHandled } from "../run-scope";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { redactUrlForLog } from "../../utils/redact-url";
+import { truncateToWidth } from "../../utils/text-width";
+import { uriToFile } from "../../lsp/uri";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
@@ -18,6 +22,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { urlMatcher } from "./network";
 import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
@@ -153,22 +158,65 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
+/**
+ * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
+ * whose URL contains `query` or matches its `*` glob, as `tab.waitForUrl()` reads it. Several matches, or none,
+ * throw a {@link ToolError} listing the frames it could have meant.
+ */
+export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(children: readonly T[], query: string): T {
+	const matches = typeof query === "string" && query.trim() ? urlMatcher(query) : undefined;
+	const found = matches ? children.filter(frame => matches(frame.url)) : [];
+	if (found.length === 1) return found[0]!;
+	const quoted = JSON.stringify(query);
+	if (found.length > 1) {
+		throw new ToolError(
+			`tab.frame(${quoted}) matches ${found.length} frame URLs; pass more of the URL, the frame name, or its <iframe> selector:\n${frameList(found)}`,
+		);
+	}
+	if (children.length === 0) throw new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
+	throw new ToolError(
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or frame URL; the page's child frames:\n${frameList(children)}`,
+	);
+}
+
+/** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
+function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
+	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
+		const redacted = redactUrlForLog(frame.url, "omit");
+		const label = redacted.startsWith("file:") ? shortenPath(uriToFile(redacted)) : redacted;
+		// A page sets the name: cap its code units first, since zero-width characters take no display width.
+		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
+		const row = `- ${name ? `name ${name}, ` : ""}${label}`;
+		const shown = truncateToWidth(row, TRUNCATE_LENGTHS.LINE);
+		if (label !== frame.url || name !== quotedName || frame.name.length > TRUNCATE_LENGTHS.SHORT || shown !== row) {
+			shortened = true;
+		}
+		return shown;
+	});
+	if (frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS)
+		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
+	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
+	return lines.join("\n");
+}
+
+/** Resolve a frame by owning-element selector, exact frame name or URL, else as {@link pickFrame} reads a URL. */
 export async function resolveFrame(
 	page: Page,
 	selectorOrNameOrUrl: string,
 	normalizeSelector: (selector: string) => string,
 	signal?: AbortSignal,
 ): Promise<Frame> {
-	const quoted = JSON.stringify(selectorOrNameOrUrl);
 	let element: ElementHandle | null = null;
 	try {
 		const selector = normalizeSelector(selectorOrNameOrUrl);
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			if (!frame) throw new ToolError(`tab.frame(${quoted}) matched an element without a frame`);
-			return frame;
+			// A selector that finds an element holding no frame leaves the string to the lookups below, and so does one
+			// finding the root element (whose frame is the main frame) when it holds a `*`, which is CSS as well as a glob.
+			if (frame && !(selectorOrNameOrUrl.includes("*") && frame === page.mainFrame())) return frame;
 		}
 	} catch (error) {
 		throwIfAborted(signal);
@@ -177,11 +225,16 @@ export async function resolveFrame(
 	} finally {
 		await element?.dispose().catch(() => undefined);
 	}
-	const frame = page
-		.frames()
-		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
-	return frame;
+	const frames = page.frames();
+	const exact = frames.find(
+		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
+	);
+	if (exact) return exact;
+	const mainFrame = page.mainFrame();
+	const children = frames
+		.filter(frame => frame !== mainFrame)
+		.map(frame => ({ frame, name: frame.name(), url: frame.url() }));
+	return pickFrame(children, selectorOrNameOrUrl).frame;
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */

@@ -1,3 +1,7 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, test } from "bun:test";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
@@ -47,6 +51,15 @@ const server = Bun.serve({
 			return new Response(
 				`<section id="checkout" aria-label="Checkout"><button>Main</button><iframe id="pay" src="${card}"></iframe></section><iframe srcdoc="<button>Outside</button>"></iframe>`,
 				{ headers },
+			);
+		}
+		if (pathname === "/frames-by-url") {
+			const card = `http://localhost:${new URL(request.url).port}/card?token=s3cret`;
+			return new Response(
+				`<token></token><iframe name="card" src="/card?same"></iframe><iframe src="${card}"></iframe><iframe src="about:blank#s3cret"></iframe>`,
+				{
+					headers,
+				},
 			);
 		}
 		if (pathname === "/observe-shadow-frame") {
@@ -299,6 +312,54 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		).toEqual(["run", expect.stringContaining("run"), expect.stringContaining("selector must be a string")]);
 		await tab.chain(["frame", "#f"], ["fill", "#in", "direct"]);
 		expect(await tab.chain(["frame", "#f"], ["text", "#out"])).toBe("direct");
+	}, 30_000);
+
+	test("picks a frame by part of its URL, and lists the frames when the part fits several or none", async () => {
+		const tab = await open("frames-by-url");
+		const same = `${baseUrl}/card?same`;
+		const cross = `http://localhost:${server.port}/card?token=s3cret`;
+		const frameAt = (query: string) =>
+			tab.run<string>(`
+			try { return await (await tab.frame(${JSON.stringify(query)})).evaluate(() => location.href); }
+			catch (error) { return error.message; }
+		`);
+		expect(await frameAt("localhost")).toBe(cross);
+		expect(await frameAt("*localhost*/card*")).toBe(cross);
+		// `token` is also a CSS selector, finding an element that holds no frame.
+		expect(await frameAt("token")).toBe(cross);
+		// The frame named "card" wins over the URLs that contain "card".
+		expect(await frameAt("card")).toBe(same);
+		const cards = [`${baseUrl}/card`, `localhost:${server.port}/card`];
+		const ambiguous = await frameAt("/card");
+		for (const card of cards) expect(ambiguous).toContain(card);
+		expect(ambiguous).not.toContain("about:blank");
+		// `*` is also a CSS selector, matching the page's root element; as a glob it fits every child frame.
+		for (const query of ["checkout", "*"]) {
+			const refusal = await frameAt(query);
+			for (const card of [...cards, "about:blank"]) expect(refusal).toContain(card);
+			expect(refusal).not.toContain("s3cret");
+		}
+	}, 30_000);
+
+	test("lists a file: frame by its home-relative path, unescaped", async () => {
+		// A space the file URL escapes as %20, in a directory under the home directory the row shortens to ~.
+		const dir = await fs.mkdtemp(path.join(os.homedir(), ".omp frame test "));
+		try {
+			for (const name of ["one", "two"]) await Bun.write(path.join(dir, `child-${name}.html`), `<p>${name}</p>`);
+			await Bun.write(
+				path.join(dir, "top.html"),
+				`<iframe src="child-one.html"></iframe><iframe src="child-two.html"></iframe>`,
+			);
+			const tab = host.tab("file-home");
+			await tab.open(pathToFileURL(path.join(dir, "top.html")).href);
+			const refusal = await tab.run<string>(
+				`try { await tab.frame("child"); } catch (error) { return error.message; }`,
+			);
+			expect(refusal).toContain(`~/${path.basename(dir)}/child-one.html`);
+			expect(refusal).not.toContain(os.homedir());
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	}, 30_000);
 
 	test.each(["observe-frames", "observe-shadow-frame"])(

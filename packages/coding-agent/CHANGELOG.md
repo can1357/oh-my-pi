@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser tool's `tab.frame()` rejecting part of a frame's URL on Chromium, WebKit and Tern tabs: it matches a URL the way `waitForUrl` does, refuses a part that fits several frames, and lists the page's frames when none match ([#21661](https://github.com/can1357/oh-my-pi/pull/21661) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
