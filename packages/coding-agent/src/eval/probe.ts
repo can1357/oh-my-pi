@@ -172,50 +172,123 @@ export type CandidateProbeResult =
 	| { ok: true; index: number }
 	| { ok: false; aborted: boolean; timedOut?: boolean; failures: string[] };
 
+interface SettledProbe {
+	index: number;
+	label: string;
+	exitCode: number | null;
+	timedOut: boolean;
+	aborted: boolean;
+	error?: string;
+}
+
 /**
- * Probe candidates in priority order and return the first that exits 0, sharing
- * ONE discovery deadline across the whole list. Each candidate is bounded by the
- * budget still remaining, so N hung candidates can never consume N× the eval
- * timeout (issue #9466 review). A fast failure (wrong exit code, ENOENT) barely
- * touches the budget, so healthy fallbacks still get their turn.
+ * Probe every candidate at once under ONE discovery deadline and return the
+ * earliest priority that exits 0. A hung candidate used to spend the whole
+ * budget, so every later interpreter was recorded `(probe budget exhausted)`
+ * without being spawned. Concurrent probes keep that #9466 ceiling (N hung
+ * candidates still finish inside one bound, not N times it) while a fast later
+ * candidate can still win.
+ *
+ * Once a higher-priority candidate exits 0, lower-priority probes are aborted
+ * and not reported. A non-zero exit is that candidate's own failure. A timeout
+ * is reported on the candidate that hung, and the result is marked `timedOut`
+ * so the caller can treat it as retryable rather than a missing backend.
  */
 export async function probeCandidates(
 	candidates: ProbeCandidate[],
 	{ cwd, signal, timeoutMs }: BackendProbeOptions & { cwd: string },
 ): Promise<CandidateProbeResult> {
+	if (signal?.aborted) return { ok: false, aborted: true, failures: [] };
+	if (candidates.length === 0) return { ok: false, aborted: false, failures: [] };
+
 	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_PROBE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS);
-	const deadline = Date.now() + bound;
-	const failures: string[] = [];
-	let timedOut = false;
-	for (let index = 0; index < candidates.length; index++) {
-		const candidate = candidates[index];
-		if (signal?.aborted) return { ok: false, aborted: true, failures };
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) {
-			// Discovery budget exhausted by earlier candidates; stop rather than
-			// let each remaining candidate spend the full timeout again.
-			failures.push(`${candidate.label} (probe budget exhausted)`);
-			timedOut = true;
-			break;
-		}
-		try {
-			const probe = await runBoundedProbe(candidate.command, {
+	const controller = new AbortController();
+	const onAbort = (): void => controller.abort();
+	signal?.addEventListener("abort", onAbort, { once: true });
+
+	const settled = candidates.map(
+		(candidate, index): Promise<SettledProbe> =>
+			runBoundedProbe(candidate.command, {
 				cwd,
 				env: candidate.env,
-				signal,
-				timeoutMs: remaining,
-			});
-			if (probe.exitCode === 0) return { ok: true, index };
-			if (probe.aborted) return { ok: false, aborted: true, failures };
-			if (probe.timedOut) timedOut = true;
-			failures.push(
-				probe.timedOut
-					? `${candidate.label} (probe timed out)`
-					: `${candidate.label} (${describeProbeExit(candidate, probe.exitCode)})`,
-			);
-		} catch (err) {
-			failures.push(`${candidate.label} (${err instanceof Error ? err.message : String(err)})`);
-		}
+				signal: controller.signal,
+				timeoutMs: bound,
+			}).then(
+				probe => ({ index, label: candidate.label, ...probe }),
+				err => ({
+					index,
+					label: candidate.label,
+					exitCode: null,
+					timedOut: false,
+					aborted: controller.signal.aborted,
+					error: err instanceof Error ? err.message : String(err),
+				}),
+			),
+	);
+
+	const outcomes: SettledProbe[] = [];
+	try {
+		await new Promise<void>((resolve, reject) => {
+			let pending = settled.length;
+			const finish = (): void => {
+				pending -= 1;
+				const seen = new Set(outcomes.map(item => item.index));
+				const winner = outcomes
+					.filter(item => item.exitCode === 0)
+					.map(item => item.index)
+					.sort((a, b) => a - b)[0];
+				// A later success cannot outrank an earlier candidate that is still running.
+				const higherPrioritySettled =
+					winner !== undefined && [...Array(winner).keys()].every(index => seen.has(index));
+				if (higherPrioritySettled) {
+					controller.abort();
+					resolve();
+					return;
+				}
+				if (pending === 0) resolve();
+			};
+			for (const probe of settled) {
+				probe.then(outcome => {
+					outcomes.push(outcome);
+					finish();
+				}, reject);
+			}
+		});
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
-	return { ok: false, aborted: false, ...(timedOut ? { timedOut: true } : {}), failures };
+	// A winner aborts the probes still running. Wait for those kills so a hung
+	// interpreter does not outlive the call that already chose another candidate.
+	if (outcomes.length < settled.length) {
+		controller.abort();
+		await Promise.allSettled(settled);
+	}
+
+	const winner = outcomes
+		.filter(item => item.exitCode === 0)
+		.map(item => item.index)
+		.sort((a, b) => a - b)[0];
+	if (winner !== undefined) return { ok: true, index: winner };
+
+	const byIndex = outcomes.slice().sort((a, b) => a.index - b.index);
+	if (signal?.aborted || byIndex.some(item => item.aborted && item.error === undefined && !item.timedOut)) {
+		return { ok: false, aborted: true, failures: failureLines(candidates, byIndex) };
+	}
+	const timedOut = byIndex.some(item => item.timedOut);
+	return {
+		ok: false,
+		aborted: false,
+		...(timedOut ? { timedOut: true } : {}),
+		failures: failureLines(candidates, byIndex),
+	};
+}
+
+function failureLines(candidates: ProbeCandidate[], outcomes: SettledProbe[]): string[] {
+	return outcomes.map(outcome => {
+		const candidate = candidates[outcome.index];
+		if (outcome.error !== undefined) return `${outcome.label} (${outcome.error})`;
+		if (outcome.timedOut) return `${outcome.label} (probe timed out)`;
+		if (outcome.aborted) return `${outcome.label} (probe cancelled)`;
+		return `${outcome.label} (${describeProbeExit(candidate, outcome.exitCode)})`;
+	});
 }

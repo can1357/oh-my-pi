@@ -261,15 +261,22 @@ async function resolveBackend(
 		const availability = await pythonBackend.checkAvailability(session, probeOpts);
 		throwIfAborted(probeOpts?.signal);
 		if (!availability.ok) {
-			const remedy = allowJs
-				? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
-				: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
 			const reason = availability.reason
 				? truncateToWidth(
 						replaceTabs(sanitizeText(shortenEmbeddedPaths(availability.reason))).replaceAll("\n", " "),
 						TRUNCATE_LENGTHS.RECAP,
 					)
 				: undefined;
+			// A timeout does not mean Python is missing. Naming it unavailable
+			// steers the model to rewrite the cell as JavaScript.
+			if (availability.transient && (reason === undefined || reason.includes("probe timed out"))) {
+				const retry =
+					"Python availability probe timed out. Retry this call; the interpreter was not shown to be missing.";
+				throw new ToolError(reason ? `${retry}\n${reason}` : retry);
+			}
+			const remedy = allowJs
+				? 'Python backend is unavailable in this session. Pass language: "js", or provide a working Python 3.8+ on PATH (or set python.interpreter).'
+				: 'Python backend is unavailable in this session. Provide a working Python 3.8+ on PATH (or set python.interpreter) to use language: "py".';
 			throw new ToolError(reason ? `${remedy}\n${reason}` : remedy);
 		}
 		return { backend: pythonBackend };

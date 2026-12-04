@@ -104,6 +104,29 @@ describe("EvalTool language dispatch", () => {
 		expect(probeSpy.mock.calls[0]?.[1]).toMatchObject({ timeoutMs: 1_000 });
 	});
 
+	it("names a timed-out probe as retryable instead of reporting the backend unavailable", async () => {
+		const reason = "No working Python interpreter found. Tried: /shims/python3 (probe timed out)";
+		vi.spyOn(evalIndex.pythonBackend, "checkAvailability").mockResolvedValue({
+			ok: false,
+			reason,
+			transient: true,
+		});
+
+		let message = "";
+		try {
+			await new EvalTool(makeSession()).execute("call-py-probe-retry", {
+				language: "py",
+				code: "never runs",
+			});
+		} catch (err) {
+			if (err instanceof Error) message = err.message;
+		}
+		expect(message).toContain("probe timed out");
+		expect(message).toMatch(/[Rr]etry/);
+		expect(message).not.toContain("Python backend is unavailable");
+		expect(message).not.toContain('language: "js"');
+	});
+
 	it("shortens home paths and bounds a failed Python probe list in the eval error", async () => {
 		const home = os.homedir();
 		const reason = `No working Python interpreter found. Tried: ${path.join(home, ".local", "share", "mise", "shims", "python")} (exit code 1);\t${Array.from({ length: 40 }, (_, index) => `/opt/broken-${index}/python (exit code 1)`).join("; ")}`;

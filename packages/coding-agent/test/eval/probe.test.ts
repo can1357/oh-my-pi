@@ -138,4 +138,20 @@ describe("probeCandidates", () => {
 		);
 		expect(result).toEqual({ ok: true, index: 1 });
 	});
+
+	test("probes past a hung candidate", async () => {
+		const start = Date.now();
+		const result = await probeCandidates(
+			[
+				{ command: HANG, env: baseEnv(), label: "hung" },
+				{ command: [bun, "-e", "process.exit(0)"], env: baseEnv(), label: "fast" },
+			],
+			{ cwd: process.cwd(), timeoutMs: 800 },
+		);
+		expect(result).toEqual({ ok: true, index: 1 });
+		// Concurrent probes share one ceiling. A sequential probe would spend the
+		// hung candidate's whole bound before starting the fast one, so the wall
+		// clock would pass that bound plus the second spawn.
+		expect(Date.now() - start).toBeLessThan(1_200);
+	});
 });

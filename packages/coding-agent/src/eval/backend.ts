@@ -67,6 +67,12 @@ export interface BackendAvailability {
 	ok: boolean;
 	/** Why the backend cannot run (e.g. which interpreters failed to start); surfaced in the eval error. */
 	reason?: string;
+	/**
+	 * The probe did not establish that the runtime is missing. A timeout or a
+	 * cancelled probe sets this; a non-zero exit does not. Callers must report
+	 * it as retryable instead of steering the model to another language.
+	 */
+	transient?: boolean;
 }
 
 /** Pluggable language backend for the eval tool. */
