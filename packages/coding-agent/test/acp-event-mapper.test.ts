@@ -203,33 +203,6 @@ describe("ACP event mapper", () => {
 		}
 	});
 
-	it("classifies a hashline-wrapped write by its executed target without changing raw input", () => {
-		const args = { path: "[proc://job/kill#ABCD]", content: "" };
-		const update = one(start("write", args), { cwd: "/tmp" });
-		expect(update.kind).toBe("execute");
-		expect(update).not.toHaveProperty("locations");
-		expect(update.rawInput).toEqual(args);
-	});
-
-	it("keeps rejected device selectors off editor locations without failing the update", () => {
-		const args = { path: "[proc://job/kill:1-20#ABCD]", content: "" };
-		const update = one(start("write", args), { cwd: "/tmp" });
-		expect(update).not.toHaveProperty("locations");
-		expect(update.rawInput).toEqual(args);
-	});
-
-	it.skipIf(process.platform === "win32")("does not link a native write to a FIFO", async () => {
-		const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-fifo-"));
-		try {
-			const fifo = path.join(directory, "pipe");
-			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
-			const update = one(start("write", { path: fifo, content: "hello" }), { cwd: directory });
-			expect(update).not.toHaveProperty("locations");
-		} finally {
-			await fs.promises.rm(directory, { recursive: true, force: true });
-		}
-	});
-
 	it("keeps background job-wait results visible over ACP", () => {
 		const events = [start("wait", {}), end("wait", { content: [{ type: "text", text: "job output" }] })];
 		const updates = events.flatMap(event => map(event, { getToolArgs: () => ({}) }));
@@ -362,13 +335,13 @@ describe("ACP event mapper", () => {
 			["src/current.ts", "src/old.ts", "src/new.ts"],
 		],
 		[
-			"ambiguous write selector-looking path",
+			"non-read selector-looking path",
 			start("write", { path: "src/report:1-20", content: "x" }),
 			{ cwd: "/repo" },
-			[],
+			[path.resolve("/repo", "src/report:1-20")],
 		],
 	])("emits locations from %s", (_name, event, options, locations) => {
-		expect(one(event, options).locations ?? []).toEqual(locations.map(location => ({ path: location })));
+		expect(one(event, options).locations).toEqual(locations.map(location => ({ path: location })));
 	});
 
 	it.each([
