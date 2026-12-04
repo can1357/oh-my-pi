@@ -18,7 +18,7 @@ import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
 import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
-import { AgentSideConnection, type AnyMessage } from "@oh-my-pi/pi-utils/acp";
+import { AgentSideConnection, type AnyMessage, type RequestPermissionRequest } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
@@ -462,6 +462,72 @@ it("isolates an advisor permission whose provider ID collides with a primary cal
 	expect(permission.toolCallId).not.toBe(primaryId);
 	expect(permission).toMatchObject({ title: "read: Advisor.txt", kind: "read" });
 	expect(terminals).toEqual([{ id: permission.toolCallId, status: "completed" }]);
+});
+
+it("includes command content and traced intent on an unpublished advisor bash permission", async () => {
+	const requests: RequestPermissionRequest[] = [];
+	const connection = {
+		requestPermissionWithCancel(request: RequestPermissionRequest) {
+			requests.push(request);
+			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" as const } }), cancel() {} };
+		},
+		sessionUpdate: async () => {},
+	} as unknown as AgentSideConnection;
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { bash: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const wrapped = new ExtensionToolWrapper(makeFakeTool("bash"), runner) as AgentTool;
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Missing test model");
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [
+			toolCallResponse("advisor-bash", "bash", { command: "echo hello", i: "Check the setup" }),
+			{ content: ["done"] },
+		],
+	});
+	session = new AgentSession({
+		agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: [], tools: [] } }),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	advisor.intentTracing = true;
+	advisor.setTools([wrapped]);
+	await advisor.prompt("Run a command");
+	expect(requests).toHaveLength(1);
+	expect(requests[0]!.toolCall).toMatchObject({
+		title: "$ echo hello",
+		kind: "execute",
+		content: [{ type: "content", content: { type: "text", text: "$ echo hello" } }],
+		_meta: { intent: "Check the setup" },
+	});
 });
 
 it("cancels an advisor permission when the primary session receives a user steer", async () => {
@@ -963,11 +1029,12 @@ it("includes free-form edit targets in the ACP permission title and locations", 
 });
 
 it.each([
-	["Edit approval-intent.txt", false, "edit"],
-	["Fix the typo", false, "apply_patch"],
-])("preserves any published edit intent: %s", async (intent, expectsTitle, toolName) => {
+	["Edit approval-intent.txt", true, "edit"],
+	["Fix the typo", true, "apply_patch"],
+	["Fix the typo", false, "edit"],
+])("preserves edit intent %s (published: %s)", async (intent, published, toolName) => {
 	const bridge = makeBridge();
-	bridge.isToolCallPublished = () => true;
+	bridge.isToolCallPublished = () => published;
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
@@ -1000,8 +1067,8 @@ it.each([
 	expect(bridge.requests[0]!.locations).toEqual([
 		expect.objectContaining({ path: expect.stringContaining("approval-intent.txt") }),
 	]);
-	if (expectsTitle) expect(bridge.requests[0]!.title).toContain("approval-intent.txt");
-	else expect(bridge.requests[0]).not.toHaveProperty("title");
+	if (published) expect(bridge.requests[0]).not.toHaveProperty("title");
+	else expect(bridge.requests[0]!.title).toBe(intent);
 });
 
 it("includes both paths in a structured native edit move permission", async () => {

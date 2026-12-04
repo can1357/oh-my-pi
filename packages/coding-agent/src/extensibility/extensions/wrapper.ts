@@ -619,13 +619,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										? {
 												title: fallback.title,
 												kind: fallback.kind,
+												...(fallback.content ? { content: fallback.content } : {}),
+												...(fallback._meta ? { _meta: fallback._meta } : {}),
 												...(fallback.locations?.length ? { locations: fallback.locations } : {}),
 											}
 										: {};
 								const editTitle =
-									editTargets?.length && !(published && intent?.trim())
-										? `edit: ${editTargets.join(", ")}`
-										: undefined;
+									editTargets?.length && !intent?.trim() ? `edit: ${editTargets.join(", ")}` : undefined;
 								const request = (steeringSignal: AbortSignal | undefined) => {
 									return bridge.requestPermission!(
 										{
