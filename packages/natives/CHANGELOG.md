@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.3] - 2026-12-04
 
 ### Breaking Changes
@@ -16,7 +20,6 @@
 
 - Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
 - Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
-- Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS
 
 ## [19.4.2] - 2026-12-03
 
