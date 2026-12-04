@@ -1186,9 +1186,8 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 
 			const second = await checkout(305);
 			expect(reusedOf(second)).toBe(true);
-			expect(textOf(second)).toContain(
-				"Warning: post-checkout hook failed when this worktree was created: post-checkout hook exited",
-			);
+			// The whole failure reason fits the display cap.
+			expect(textOf(second)).toContain("Warning: earlier post-checkout hook exited with 7: boom: nope\n");
 			// Its own line, short enough for the display cap whatever the repository path.
 			const clearMarker =
 				'\nWarning: run the hook, then rm "$(git rev-parse --git-dir)/omp-post-checkout-hook" in the worktree\n';
@@ -1209,21 +1208,50 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(await checkout(305))).not.toContain("Warning:");
 		}, 30_000);
 
-		it("hands a concurrent checkout of the same PR the unfinished marker, and the first call the failure", async () => {
+		it("makes a concurrent checkout of the same PR wait for the running hook and report how it ended", async () => {
 			const gate = waitForRelease();
 			await installGitDirHook(`${gate.body}\necho run >> "${hookLog}"\necho "boom: nope" >&2\nexit 7`);
 			mockPr(306);
 			const first = ghTool(fixture.repoRoot).execute("pr-checkout-a", { op: "pr_checkout", pr: "306" });
-			try {
+			// The second call's last config write comes just before it finds the worktree with its hook running.
+			const configured = Promise.withResolvers<void>();
+			const configSet = VcsGitRepo.prototype.configSet;
+			const second = (async () => {
 				await waitUntil(() => pathExists(gate.started), "the hook to start");
-				const second = await checkout(306);
-				expect(reusedOf(second)).toBe(true);
-				expect(textOf(second)).toContain("Warning: post-checkout hook did not finish");
+				vi.spyOn(VcsGitRepo.prototype, "configSet").mockImplementation(async function (
+					this: VcsGitRepo,
+					key,
+					value,
+					signal,
+				) {
+					const written = await configSet.call(this, key, value, signal);
+					if (key.endsWith(".ompPrMaintainerCanModify")) configured.resolve();
+					return written;
+				});
+				return checkout(306);
+			})();
+			try {
+				await Promise.race([configured.promise, second]);
 			} finally {
 				await Bun.write(gate.release, "");
 			}
+			vi.restoreAllMocks();
 			expect(textOf(await first)).toContain("Warning: post-checkout hook exited with 7: boom: nope");
+			const reused = await second;
+			expect(reusedOf(reused)).toBe(true);
+			expect(textOf(reused)).toContain("Warning: earlier post-checkout hook exited with 7: boom: nope");
+			expect(textOf(reused)).not.toContain("did not finish");
 			expect(await readHookLines()).toEqual(["run"]);
+		}, 30_000);
+
+		it("leaves the marker of a worktree another process added for the PR alone when its own add fails", async () => {
+			const first = await checkout(319);
+			expect(await pathExists(hookMarkerOf(worktreeOf(first)))).toBe(false);
+			// A snapshot taken before the other process added its worktree: the add then fails on the branch in use.
+			vi.spyOn(VcsGitRepo.prototype, "worktrees").mockResolvedValueOnce([]);
+			await expect(checkout(319)).rejects.toThrow();
+			vi.restoreAllMocks();
+			expect(await pathExists(hookMarkerOf(worktreeOf(first)))).toBe(false);
 		}, 30_000);
 
 		it("rejects with an abort error mid-hook, then clears the marker when the hook still succeeds", async () => {
@@ -1276,7 +1304,7 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(result)).toContain("Warning: post-checkout hook could not run: ref store unavailable");
 			expect(await readHookLines()).toEqual([]);
 			expect(textOf(await checkout(317))).toContain(
-				"Warning: post-checkout hook failed when this worktree was created",
+				"Warning: earlier post-checkout hook could not run: ref store unavailable",
 			);
 		}, 30_000);
 

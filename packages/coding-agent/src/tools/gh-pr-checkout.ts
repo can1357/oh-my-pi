@@ -334,6 +334,17 @@ export async function ensureCheckoutWorktree(
 		return { resolvedWorktreePath: await fs.realpath(existingWorktree.path), clonedWith: undefined };
 	}
 	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
+	return addCheckoutWorktree(session, repository, localBranch, finalWorktreePath, signal);
+}
+
+/** Add a worktree for `localBranch` at exactly `finalWorktreePath` (cloned when settings allow). */
+async function addCheckoutWorktree(
+	session: ToolSession,
+	repository: VcsGitRepo,
+	localBranch: string,
+	finalWorktreePath: string,
+	signal: AbortSignal | undefined,
+): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined }> {
 	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
 	const result = await repository.worktreeAdd(
 		finalWorktreePath,
@@ -479,6 +490,19 @@ export interface PrCheckoutOutcome {
 const HOOK_MARKER = "omp-post-checkout-hook";
 
 /**
+ * Hook phases this process has not finished, by the real path of the worktree they run in. Registered
+ * under the repository lock as the worktree is added, so a concurrent checkout that reuses it waits for
+ * the hook instead of reporting it unfinished. Removed once the hook exits and its marker is written,
+ * or when the phase ends without starting the hook.
+ */
+const unsettledHooks = new Map<string, PromiseWithResolvers<void>>();
+
+function settleHook(worktreePath: string): void {
+	unsettledHooks.get(worktreePath)?.resolve();
+	unsettledHooks.delete(worktreePath);
+}
+
+/**
  * `running` from just after the worktree is added until the hook settles; an abort before the hook
  * starts or an omp exit mid-hook leaves it. An abort mid-hook does not: the hook runs on and
  * settles the marker. Marker data that does not parse as one of these reads as `running`.
@@ -503,14 +527,20 @@ async function setHookMarker(worktreePath: string, marker: HookMarker | undefine
 	}
 }
 
-/** After a failed or aborted add, marks the hook owed on a worktree git registered anyway. Never throws. */
-async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: string): Promise<void> {
+/**
+ * After a failed or aborted add, marks the hook owed on the worktree at `addPath` when git registered
+ * it for `localBranch` anyway. A worktree another omp process added for the same branch is left alone.
+ * Never throws.
+ */
+async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: string, addPath: string): Promise<void> {
 	const entries = await repository.worktrees().catch((error: unknown) => {
 		logger.warn("could not check for a worktree left by a failed add", { localBranch, error });
 		return [];
 	});
 	const entry = entries.find(item => item.branch === toLocalBranchRef(localBranch));
-	if (entry) await setHookMarker(entry.path, { state: "running" });
+	if (!entry) return;
+	const [registered, attempted] = await Promise.all([fs.realpath(entry.path), fs.realpath(addPath)]).catch(() => []);
+	if (registered && registered === attempted) await setHookMarker(entry.path, { state: "running" });
 }
 
 /**
@@ -533,8 +563,10 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 		marker = undefined;
 	}
 	if (typeof marker === "object" && marker !== null && "state" in marker && marker.state === "failed") {
-		const reason = "reason" in marker && typeof marker.reason === "string" ? marker.reason : "unknown reason";
-		return [`post-checkout hook failed when this worktree was created: ${reason}`, clear];
+		// Every recorded reason starts with "post-checkout hook"; the short prefix leaves it room under the cap.
+		const reason =
+			"reason" in marker && typeof marker.reason === "string" ? marker.reason : "post-checkout hook failed";
+		return [`earlier ${reason}`, clear];
 	}
 	return ["post-checkout hook did not finish when this worktree was created (still running or interrupted)", clear];
 }
@@ -557,7 +589,8 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
  *
  * An abort rejects the call at once; the hook process cannot be killed (`vcs.runPostCheckoutHook`
  * takes no signal), so it runs on and its result still settles the marker. A failure of this phase
- * is a warning and is recorded in the marker; it never fails the checkout.
+ * is a warning and is recorded in the marker; it never fails the checkout. The phase ends in
+ * {@link settleHook}: when the hook exits and its marker is written, or here when the hook never starts.
  */
 async function runHookWithMarker(
 	repository: VcsGitRepo,
@@ -566,7 +599,9 @@ async function runHookWithMarker(
 	isCrossRepository: boolean,
 	signal: AbortSignal | undefined,
 ): Promise<string[]> {
+	let hookStarted = false;
 	try {
+		signal?.throwIfAborted();
 		const hooksDir = await vcs.resolveHooksDir(worktreePath);
 		if (!hooksDir || isCrossRepository || pathIsWithin(worktreePath, hooksDir)) {
 			await setHookMarker(worktreePath, undefined);
@@ -587,8 +622,10 @@ async function runHookWithMarker(
 		signal?.throwIfAborted();
 		const settled = runNewWorktreeHook(worktreePath, head, hooksDir).then(async failure => {
 			await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
+			settleHook(worktreePath);
 			return failure;
 		});
+		hookStarted = true;
 		const failure = await untilAborted(signal, settled);
 		return failure ? [failure] : [];
 	} catch (error) {
@@ -596,6 +633,8 @@ async function runHookWithMarker(
 		const failure = `post-checkout hook could not run: ${error instanceof Error ? error.message : String(error)}`;
 		await setHookMarker(worktreePath, { state: "failed", reason: failure });
 		return [failure];
+	} finally {
+		if (!hookStarted) settleHook(worktreePath);
 	}
 }
 
@@ -641,7 +680,7 @@ export async function checkoutPullRequest(
 	// config writes for another checkout.
 	const outcome = await withRepoLock(
 		repoRoot,
-		async () => {
+		async (): Promise<PrCheckoutOutcome> => {
 			const repository = vcs.requireGit(repoRoot);
 			const existingWorktrees = await repository.worktrees(signal);
 			const existingWorktree = existingWorktrees.find(entry => entry.branch === toLocalBranchRef(localBranch));
@@ -683,22 +722,29 @@ export async function checkoutPullRequest(
 				signal,
 			);
 
-			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
-				session,
-				repository,
-				localBranch,
-				worktreePath,
-				existingWorktrees,
-				existingWorktree,
-				signal,
-			).catch(async (error: unknown) => {
-				// An abort or failure can land after git registered the new worktree.
-				if (!existingWorktree) await markHookOwedAfterFailedAdd(repository, localBranch);
-				throw error;
-			});
+			const addPath = existingWorktree
+				? undefined
+				: await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
+			const { resolvedWorktreePath, clonedWith } = await (addPath
+				? addCheckoutWorktree(session, repository, localBranch, addPath, signal).catch(async (error: unknown) => {
+						// An abort or failure can land after git registered the new worktree.
+						await markHookOwedAfterFailedAdd(repository, localBranch, addPath);
+						throw error;
+					})
+				: ensureCheckoutWorktree(
+						session,
+						repository,
+						localBranch,
+						worktreePath,
+						existingWorktrees,
+						existingWorktree,
+						signal,
+					));
 			// A new worktree owes its hook from here; a reused one's earlier hook is only reported.
-			if (!existingWorktree) await setHookMarker(resolvedWorktreePath, { state: "running" });
-			const hookWarnings = existingWorktree ? await earlierHookWarnings(resolvedWorktreePath) : [];
+			if (addPath) {
+				await setHookMarker(resolvedWorktreePath, { state: "running" });
+				unsettledHooks.set(resolvedWorktreePath, Promise.withResolvers());
+			}
 
 			return {
 				data,
@@ -709,23 +755,26 @@ export async function checkoutPullRequest(
 				headRefName,
 				reused: Boolean(existingWorktree),
 				clonedWith,
-				warnings: hookWarnings,
+				warnings: [],
 			};
 		},
 		signal,
 	);
-	if (!outcome.reused) {
-		signal?.throwIfAborted();
-		outcome.warnings.push(
-			...(await runHookWithMarker(
-				vcs.requireGit(repoRoot),
-				localBranch,
-				outcome.worktreePath,
-				Boolean(data.isCrossRepository),
-				signal,
-			)),
-		);
+	if (outcome.reused) {
+		// A checkout in this process that added the worktree may still be running its hook.
+		await untilAborted(signal, unsettledHooks.get(outcome.worktreePath)?.promise ?? Promise.resolve());
+		outcome.warnings.push(...(await earlierHookWarnings(outcome.worktreePath)));
+		return outcome;
 	}
+	outcome.warnings.push(
+		...(await runHookWithMarker(
+			vcs.requireGit(repoRoot),
+			localBranch,
+			outcome.worktreePath,
+			Boolean(data.isCrossRepository),
+			signal,
+		)),
+	);
 	return outcome;
 }
 

@@ -175,17 +175,19 @@ function envWithoutGitLocation() {
 
 /**
  * The directory Git runs hooks from in `worktreeRoot`, absolute, or null when Git cannot say (no
- * `git`, a missing directory, not a repository). Git itself resolves `core.hooksPath` (`~`,
- * `%(prefix)`, includes, `GIT_CONFIG_*`, worktree config) and answers a relative path against the
- * working directory, which is the worktree root here. Repository-location variables an enclosing
- * git hook exported are dropped, so they cannot point the answer at another repository.
+ * `git`, a missing directory, not a repository) or names one that is not UTF-8. Git itself resolves
+ * `core.hooksPath` (`~`, `%(prefix)`, includes, `GIT_CONFIG_*`, worktree config) and answers a
+ * relative path against the working directory, which is the worktree root here. Repository-location
+ * variables an enclosing git hook exported are dropped, so they cannot point the answer at another
+ * repository.
  */
 export async function resolveHooksDir(worktreeRoot) {
 	try {
 		const result = await $`git rev-parse --git-path hooks`.cwd(worktreeRoot).env(envWithoutGitLocation()).quiet().nothrow();
 		if (result.exitCode !== 0) return null;
 		const dir = gitPathLine(result.text());
-		return dir ? path.resolve(worktreeRoot, dir) : null;
+		// Text that is not UTF-8 decodes lossily and would name another directory.
+		return dir && !dir.includes("\uFFFD") ? path.resolve(worktreeRoot, dir) : null;
 	} catch {
 		return null;
 	}

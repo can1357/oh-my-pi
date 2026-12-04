@@ -386,7 +386,7 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		return { path: await fs.realpath(wt), head: await git(wt, "rev-parse", "HEAD") };
 	}
 
-	test("resolveHooksDir answers as git does, a relative core.hooksPath against the worktree, spaces around it kept, null for a missing path", async () => {
+	test("resolveHooksDir answers as git does, a relative core.hooksPath against the worktree, spaces around it kept, null for a missing or non-UTF-8 path", async () => {
 		const root = await repository();
 		const wt = await worktree(root, "relative");
 		const absolute = path.join(await fs.realpath(root), "elsewhere");
@@ -396,6 +396,12 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		expect(await vcs.resolveHooksDir(wt.path)).toBe(path.join(wt.path, ".husky", "_"));
 		await git(root, "config", "core.hooksPath", " spaced ");
 		expect(await vcs.resolveHooksDir(wt.path)).toBe(path.join(wt.path, " spaced "));
+		// The last value wins; a byte that is not UTF-8 cannot be named exactly through decoded text.
+		await fs.appendFile(
+			path.join(root, ".git", "config"),
+			Buffer.from("[core]\n\thooksPath = /tmp/\xffhooks\n", "latin1"),
+		);
+		expect(await vcs.resolveHooksDir(wt.path)).toBeNull();
 		expect(await vcs.resolveHooksDir(path.join(root, "removed"))).toBeNull();
 	});
 
