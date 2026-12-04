@@ -1059,7 +1059,12 @@ it("redacts ACP permission input and broker journal when the dialog fails", asyn
 		undefined,
 		settings,
 	);
-	const write = makeFakeTool("write");
+	const write = {
+		...makeFakeTool("write"),
+		formatApprovalDetails(args: unknown) {
+			return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+		},
+	};
 	await createSession([new ExtensionToolWrapper(write, runner)], {
 		bridge,
 		extensionRunner: runner,
@@ -1076,6 +1081,8 @@ it("redacts ACP permission input and broker journal when the dialog fails", asyn
 	const observed = JSON.stringify([requests, journal]);
 	expect(observed).not.toContain(secret);
 	expect(observed).toContain(token);
+	expect(JSON.stringify(requests[0]!.content)).toContain(token);
+	expect(JSON.stringify(requests[0]!.content)).not.toContain(secret);
 	expect(write.executeCalls).toBe(0);
 });
 
