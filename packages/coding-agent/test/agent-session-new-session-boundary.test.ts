@@ -377,4 +377,60 @@ describe("AgentSession.newSession boundary", () => {
 		expect(reported?.sessionId).not.toBe(previousSessionId);
 		expect(await Bun.file(reported!.sessionFile!).exists()).toBe(true);
 	});
+
+	it("does not reattach agent subscriptions when dispose finishes while newSession awaits mode reconciliation", async () => {
+		const reconcile = gate();
+		const { agent, session } = await createHarness();
+		session.setSessionSwitchReconciler(reconcile.pass);
+
+		const starting = session.newSession();
+		await reconcile.reached;
+		await session.dispose();
+		reconcile.open();
+		await starting;
+
+		const observedAfterDispose: string[] = [];
+		session.subscribe(event => observedAfterDispose.push(event.type));
+		agent.emitExternalEvent({ type: "message_end", message: assistantMsg("after dispose") });
+		agent.steer({ role: "user", content: "queued after dispose", timestamp: 1 });
+		await session.settleInFlightMessagePersistence();
+		expect(observedAfterDispose).toEqual([]);
+	});
+
+	it("preserves a nested transition's agent disconnect when an outer newSession unwinds", async () => {
+		const childDisconnected = gate();
+		const target: { file?: string } = {};
+		let childSwitch: Promise<boolean> | undefined;
+		const { agent, session, sessionManager } = await createHarness(pi =>
+			pi.on("session_switch", async () => {
+				if (childSwitch || !target.file) return;
+				// An unawaited nested transition can reach #disconnectFromAgent() while the outer hook unwinds.
+				childSwitch = session.switchSession(target.file);
+				await childDisconnected.reached;
+			}),
+		);
+		const cwd = sessionManager.getCwd();
+		const targetManager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		await targetManager.ensureOnDisk();
+		target.file = targetManager.getSessionFile();
+		await targetManager.close();
+		if (!target.file) throw new Error("Expected persisted target session");
+		session.setSessionBeforeSwitchReconciler(childDisconnected.pass);
+
+		expect(await session.newSession()).toBe(true);
+		expect(childSwitch).toBeDefined();
+
+		const observedWhileChildDisconnected: string[] = [];
+		const unsubscribe = session.subscribe(event => observedWhileChildDisconnected.push(event.type));
+		try {
+			agent.emitExternalEvent({ type: "message_end", message: assistantMsg("while child disconnected") });
+			agent.steer({ role: "user", content: "queued while child disconnected", timestamp: 1 });
+			await session.settleInFlightMessagePersistence();
+			expect(observedWhileChildDisconnected).toEqual([]);
+		} finally {
+			unsubscribe();
+			childDisconnected.open();
+		}
+		expect(await childSwitch!).toBe(true);
+	});
 });

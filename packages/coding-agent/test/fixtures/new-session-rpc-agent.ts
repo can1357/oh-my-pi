@@ -34,6 +34,7 @@ cfgMnemopiAutoRecall.set(settings, false);
 cfgMnemopiAutoRetain.set(settings, false);
 const sessionManager = SessionManager.create(cwd);
 let failPromptAwayFrom: string | undefined;
+let failNextScheduledReload = false;
 const { session } = await createAgentSession({
 	cwd,
 	agentDir: cwd,
@@ -66,8 +67,19 @@ const { session } = await createAgentSession({
 					failPromptAwayFrom = sessionManager.getSessionFile();
 				},
 			});
+			pi.registerCommand("newsessiontest-fail-scheduled-reload", {
+				description: "make the next scheduled prompts reload during newSession fail",
+				handler: async () => {
+					failNextScheduledReload = true;
+				},
+			});
 		},
 	],
+});
+session.scheduledPrompts.subscribe(() => {
+	if (!failNextScheduledReload) return;
+	failNextScheduledReload = false;
+	throw new Error("newsessiontest: scheduled prompts reload failed");
 });
 const mock = createMockModel({ handler: async () => ({ content: ["Done."] }) });
 session.agent.streamFn = mock.stream;
