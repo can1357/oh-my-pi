@@ -4973,8 +4973,9 @@ export class SessionMaintenance {
 	 *
 	 * When the model/window is unknown we cannot evaluate the band, so we
 	 * optimistically allow the continuation (preserving prior behavior).
+	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
-	#compactionCreatedHeadroom(): boolean {
+	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
@@ -4992,7 +4993,17 @@ export class SessionMaintenance {
 		// pass, the trigger is itself sub-band, and requiring a strict reduction
 		// would suppress a valid continuation and emit a false no-progress warning
 		// even though compaction left the session safe.
-		return residualTokens <= recoveryBand;
+		return residualTokens + pendingTokens <= recoveryBand;
+	}
+
+	/**
+	 * The share of a pre-prompt pass's pending prompt (not yet in the session) its headroom check and
+	 * dead-end rescue count: all of it for a reader that takes images but reads an archive's text
+	 * (catalog `snapcompact-text-archive`), none for any other reader, which measures persisted history.
+	 */
+	#archiveTextPendingTokens(pendingTokens: number | undefined): number {
+		const reader = this.#model && archiveReader(this.#model);
+		return reader?.withoutFrames && reader.readsImages ? (pendingTokens ?? 0) : 0;
 	}
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
@@ -5307,8 +5318,8 @@ export class SessionMaintenance {
 	 * `firstKeptEntryId`, so the kept tail is untouched, and persisting
 	 * through `appendCompaction()` lets the write-time superseded-compaction
 	 * elision drop the stale frame payload from the JSONL automatically.
-	 * `pendingTokens` (a pre-prompt pass's prompt, not yet in the session)
-	 * shares the recovery band with the rebuilt context.
+	 * `pendingTokens` ({@link #archiveTextPendingTokens}) shares the recovery
+	 * band with the rebuilt context.
 	 */
 	async #rescueSnapcompactFrameOverflow(
 		branchEntries: SessionEntry[],
@@ -6066,6 +6077,7 @@ export class SessionMaintenance {
 					suppressContinuation,
 					fallbackFromShake,
 					detachPostCommit: options.detachPostCommit === true,
+					pendingContextTokens: options.pendingContextTokens,
 					autoCompactionSignal,
 					onCommitted: () => {
 						compactionCommitted = true;
@@ -6139,21 +6151,23 @@ export class SessionMaintenance {
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
 				if (reason !== "idle") {
+					const pendingTokens = this.#archiveTextPendingTokens(options.pendingContextTokens);
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
 						pathEntriesForCompaction,
 						effectiveSettings,
 						autoCompactionSignal,
-						options.pendingContextTokens,
+						pendingTokens,
 					);
 					if (frameRescueResult) {
 						rescueRewroteHistory = true;
 						pathEntriesForCompaction = this.#host.sessionManager.getBranch();
+						// A rescue for a reader of the archive's text already fits the pending prompt in the band.
 						frameRescueCreatedHeadroom = this.#compactionCreatedHeadroom();
 					}
 					if (!frameRescueCreatedHeadroom) {
 						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 							skipElide: fallbackFromShake,
-							pendingTokens: options.pendingContextTokens,
+							pendingTokens,
 							hasProgress: () => {
 								// Only reached when a tier actually freed something, so the
 								// branch has been rewritten either way.
@@ -6872,6 +6886,7 @@ export class SessionMaintenance {
 				suppressContinuation,
 				fallbackFromShake,
 				detachPostCommit: options.detachPostCommit === true,
+				pendingContextTokens: options.pendingContextTokens,
 				autoCompactionSignal,
 				onCommitted: () => {
 					compactionCommitted = true;
@@ -6967,6 +6982,8 @@ export class SessionMaintenance {
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
 		onCommitted: () => void;
+		/** A pre-prompt pass's prompt, not yet in the session. */
+		pendingContextTokens?: number;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		if (autoCompactionSignal.aborted) {
@@ -7059,11 +7076,13 @@ export class SessionMaintenance {
 			// when auto-continue is disabled, a no-headroom threshold pass must still
 			// block later automatic continuations (todo reminders/session_stop hooks)
 			// from re-entering the same oversized context.
-			hasHeadroom = this.#compactionCreatedHeadroom();
+			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
+			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom) {
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
-					hasProgress: () => this.#compactionCreatedHeadroom(),
+					pendingTokens,
+					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
 				});
 			}
 			if (!hasHeadroom) {

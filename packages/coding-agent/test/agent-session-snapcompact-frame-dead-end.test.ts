@@ -59,6 +59,8 @@ interface Setup {
 	kept?: { text: string; beforeArchive?: boolean };
 	/** Context usage stays over the band even after a rebuild. */
 	stuck?: boolean;
+	/** The compaction trigger (60k by default). */
+	thresholdTokens?: number;
 }
 
 /** A session whose branch ends on a stale snapcompact archive, with turn/shake/usage stubs and notice capture. */
@@ -74,7 +76,7 @@ async function setup(options: Setup = {}) {
 						summary: "compacted",
 						firstKeptEntryId: preparation.firstKeptEntryId,
 						tokensBefore: preparation.tokensBefore,
-						preserveData: archiveData(),
+						preserveData: archiveData(options.frameCount, options.text),
 					},
 				}));
 			},
@@ -111,7 +113,7 @@ async function setup(options: Setup = {}) {
 			"compaction.autoContinue": true,
 			"compaction.methodOrder": ["snapcompact", "soft"],
 			// Fixed trigger: the 0.8 × 60k band leaves well under 16 frames, so the rebuild must shrink.
-			"compaction.thresholdTokens": 60_000,
+			"compaction.thresholdTokens": options.thresholdTokens ?? 60_000,
 		},
 		{ sessionManager, extensionRunner },
 	);
@@ -232,32 +234,75 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		);
 	});
 
-	// `renders`: after a turn the dense text needs one cut-back; a pending prompt's room is planned before the first.
+	const promptOf = (lines: number) => "Please keep reviewing the loop bounds.\n".repeat(lines);
+	// `renders`: dense text needs one cut-back; a pending prompt's room is planned before the first render.
 	it.each([
-		["after a turn", undefined, 2],
+		{ name: "after a turn", renders: 2 },
 		// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
-		["before a prompt that shares the band", "Please keep reviewing the loop bounds.\n".repeat(1_200), 1],
-	] as const)(
-		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: %s",
-		async (_, prompt, renders) => {
+		{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
+		// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
+		// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
+		{
+			name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
+			prompt: promptOf(4_000),
+			renders: 2,
+			turns: 1_200,
+			keptLines: 10_000,
+			thresholdTokens: 200_000,
+			contextWindow: 1_000_000,
+		},
+		// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
+		{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
+		// The pass's own (hook-written) archive leaves the session under the band, but not with the prompt;
+		// the post-commit headroom check and its rescue count it too.
+		{ name: "after a pre-prompt pass commits its own archive", prompt: promptOf(1_500), renders: 1, hook: true },
+	])(
+		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
+		async ({
+			prompt,
+			renders,
+			turns = 300,
+			keptLines = 4_000,
+			thresholdTokens = 60_000,
+			contextWindow = 200_000,
+			hook = false,
+			declined = false,
+		}) => {
 			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
 			const text = Array.from(
-				{ length: 300 },
+				{ length: turns },
 				(_, i) =>
 					`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
 			).join("\n");
+			const model = pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash", contextWindow);
 			const { session, compact } = await setup({
-				model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"),
-				frameCount: 30,
+				model,
+				frameCount: 40,
 				text,
-				kept: { text: "kept output line\n".repeat(4_000), beforeArchive: true },
+				thresholdTokens,
+				hookArchive: hook,
+				...(hook ? {} : { kept: { text: "kept output line\n".repeat(keptLines), beforeArchive: true } }),
 			});
 			harness.modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
+			if (hook) {
+				for (let turn = 0; turn < 5; turn++) {
+					session.sessionManager.appendMessage({
+						role: "user",
+						content: "kept output line\n".repeat(3_000),
+						timestamp: Date.now(),
+					});
+					session.sessionManager.appendMessage(assistant(model, "reply"));
+				}
+				// Reported usage under the band before the rescue: only the pending prompt puts it over.
+				vi.spyOn(session, "getContextUsage").mockImplementation(() => ({
+					tokens: compactions(session).length > 1 ? 30_000 : 40_000,
+					contextWindow,
+					percent: 0,
+				}));
+			}
 			if (prompt) {
 				// A pre-prompt pass: the prompt is not in the session yet, but the request carries it.
-				session.agent.replaceMessages(
-					session.sessionManager.buildSessionContext({ model: session.model }).messages,
-				);
+				session.agent.replaceMessages(session.sessionManager.buildSessionContext({ model }).messages);
 				await session.prompt(prompt);
 			} else await maintain(session);
 
@@ -266,9 +311,15 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				: 0;
 			const [, rebuilt, ...rest] = compactions(session);
 			expect(rest).toHaveLength(0);
-			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
-			expect((rebuilt?.tokensAfter ?? Number.POSITIVE_INFINITY) + pending).toBeLessThanOrEqual(60_000 * 0.8);
 			expect(compact).toHaveBeenCalledTimes(renders);
+			if (declined) {
+				expect(rebuilt).toBeUndefined();
+				return;
+			}
+			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
+			expect((rebuilt?.tokensAfter ?? Number.POSITIVE_INFINITY) + pending).toBeLessThanOrEqual(
+				thresholdTokens * 0.8,
+			);
 		},
 	);
 
