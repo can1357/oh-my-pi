@@ -568,9 +568,10 @@ const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) 
 ```ts
 pi.on("tool_call", async (event, ctx) => {
 	const judge = ctx.judge?.("deploy-guard");
-	if (!judge || event.toolName !== "bash") return;
+	const command = event.input.command;
+	if (!judge || event.toolName !== "bash" || typeof command !== "string") return;
 	const { answers } = await judge.judge({
-		state: { command: event.input.command, cwd: ctx.cwd },
+		state: { command, cwd: ctx.cwd },
 		questions: {
 			deploys: { type: "noul", instructions: "Does this command deploy to production?" },
 			scope: { type: "choice", instructions: "What does it change?", criteria: { files: null, network: null, none: null } },
