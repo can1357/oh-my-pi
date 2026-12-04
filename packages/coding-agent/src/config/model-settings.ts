@@ -5,7 +5,7 @@
 import { register, effect, operatorValue, type SettingValueOf } from "./registry";
 import type { AuthAccountPolicies } from "@oh-my-pi/pi-ai/auth-storage";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
-import { authProviders } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authProviders, providerDisabledReason } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { cfgDefaultThinkingLevel } from "../session/settings";
 
 /** Display metadata for one model tag. */
@@ -76,10 +76,11 @@ export const cfgAuthAccountPolicies = register({
 	default: EMPTY_AUTH_ACCOUNT_POLICIES,
 });
 
-/** Providers the auth rules pause (`disabled "<reason>"`), offered as opt-back-in choices. */
-const PAUSED_PROVIDER_CHOICES = authProviders()
-	.filter(provider => provider.disabled !== undefined)
-	.map(provider => ({ value: provider.id, label: provider.name, description: provider.disabled }));
+/** Providers the auth rules pause (`disabled "<reason>"`) as of startup, offered as opt-back-in choices. */
+const PAUSED_PROVIDER_CHOICES = authProviders().flatMap(provider => {
+	const reason = providerDisabledReason(provider.id);
+	return reason === undefined ? [] : [{ value: provider.id, label: provider.name, description: reason }];
+});
 
 /**
  * Paused providers the user turns back on, accepting the risk their pause reason names. Read

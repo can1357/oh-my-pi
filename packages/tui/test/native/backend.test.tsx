@@ -16,8 +16,9 @@ import {
 	type UiEvent,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
-import { NativeBackend } from "@oh-my-pi/pi-tui/native/backend";
+import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
@@ -168,6 +169,20 @@ describe("native handshake", () => {
 			false,
 			true,
 		]);
+		connection.close();
+	});
+
+	it("chunks messages to fit one output write even when the terminal allows longer APC strings", async () => {
+		const tern = new FakeTern({ apc: 1 << 20 });
+		const pending = TspConnection.connect(tern, { clock: new ManualClock() });
+		tern.pump();
+		const connection = (await pending)!;
+		const sent = tern.apc.length;
+		connection.sendJson("f", { sf: "s:x", s: 1, ops: [["text", "t", "replace", "é".repeat(64 * 1024)]] });
+		const chunks = tern.apc.slice(sent);
+		expect(chunks.length).toBeGreaterThan(1);
+		// `ESC _` and `ESC \` frame each chunk on the wire.
+		for (const chunk of chunks) expect(Buffer.byteLength(chunk) + 4).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
 		connection.close();
 	});
 
@@ -990,6 +1005,26 @@ describe("native pacing and transport", () => {
 		h.settle();
 		expect(h.frames()).toBe(sent + 3);
 		expect(h.doc().shape("dock")).toEqual([{ k: "editor", p: { text: "h" } }]);
+	});
+
+	it("describes the surface again in place when the terminal loses a frame, at most once an interval", async () => {
+		const text = signal("streamed");
+		const h = await mount(() => ({ main: <text>{text}</text> }));
+		const doc = h.doc();
+		// The lost frame carried an append: without a resync every later append lands on the wrong text.
+		h.tern.lose = 1;
+		h.run(() => text.set("streamed, then lost"));
+		h.run(() => text.set("streamed, then lost, then more"));
+		expect(h.doc()).toBe(doc);
+		expect(h.tern.received.filter(message => message.verb === "o")).toHaveLength(1);
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+
+		h.tern.lose = 1;
+		h.run(() => text.set("again"));
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "streamed, then lost, then more" } }]);
+		h.clock.advance(RESYNC_INTERVAL_MS);
+		h.settle();
+		expect(doc.shape("main")).toEqual([{ k: "text", p: { text: "again" } }]);
 	});
 
 	it("reopens a lost surface and redraws it, ignoring late errors for frames from the old surface", async () => {

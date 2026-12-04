@@ -3179,6 +3179,13 @@ fn collect_section(
 					Ok(())
 				});
 			}
+			// Every new cut supersedes the previous one, even when its
+			// selector is rejected. A later paste must not move the old block.
+			if matches!(action, Action::Cut)
+				&& let Some((unpasted, structural)) = cut.take()
+			{
+				collected.revoke(unpasted, unpasted_cut(unpasted, structural));
+			}
 			if state != State::Pattern || selector.is_none() && !pattern.has_content {
 				let number = collected.operations.len() + 1;
 				collected.poisoned = None;
@@ -3217,12 +3224,7 @@ fn collect_section(
 					)));
 					None
 				},
-				Action::Cut => {
-					if let Some((unpasted, structural)) = cut.replace((number, selector.is_some())) {
-						collected.revoke(unpasted, unpasted_cut(unpasted, structural));
-					}
-					Some(OperationRewrite::Cut)
-				},
+				Action::Cut => Some(OperationRewrite::Cut),
 				Action::Paste(at) => {
 					if let Some((cut, _)) = cut.take() {
 						Some(OperationRewrite::Paste { cut, at })
@@ -3261,6 +3263,14 @@ fn collect_section(
 				operations.push(literal_operation(source, rewrite, all, block, number)?);
 				Ok(())
 			});
+			if matches!(action, Action::Cut)
+				&& collected
+					.operations
+					.last()
+					.is_some_and(|operation| matches!(operation.rewrite, OperationRewrite::Cut))
+			{
+				cut = Some((number, block));
+			}
 			continue;
 		}
 		if selector.is_some() {

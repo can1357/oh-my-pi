@@ -583,9 +583,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
-			// Diffed once, for the settled card: transcripts draw the changed files after it.
-			const changed = live ? undefined : changes.dispatches();
-			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -745,6 +742,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
+			// Transcripts draw changed files only after the settled cell.
+			const changed = await changes.dispatches();
+			if (changed) details.changes = changed;
 			if (failed) details.isError = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
