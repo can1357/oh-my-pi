@@ -2549,6 +2549,30 @@ pi.on("tool_result", (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" :
 			expect(judge).toHaveBeenCalledTimes(1);
 		});
 
+		it("blocks an allowed auto-learn capture call on its preflight before the interceptor's judge sees it", async () => {
+			const { runner } = await setup({});
+			init(runner);
+			// A stream rule that interrupts this call, as the session's preflight reports one.
+			const before = vi.fn(() => ({ block: true, reason: "Rule: no shell probes." }));
+			const judge = vi.fn(() => undefined);
+			runner.setToolCallPreflight({ before, judge });
+			const executed: unknown[] = [];
+			const capture = promptFreeCaptureTool(wrap(bashTool(executed, "read"), runner), () => true);
+
+			await expect(
+				capture.execute(
+					"call",
+					{ command: "echo hi" },
+					undefined,
+					undefined,
+					toolContext("yolo", { settings: interceptedSettings() }),
+				),
+			).rejects.toThrow("Rule: no shell probes.");
+			expect(before).toHaveBeenCalledTimes(1);
+			expect(judge).not.toHaveBeenCalled();
+			expect(executed).toEqual([]);
+		});
+
 		it("leaves a primary loop call's dispatch markers alone when an auto-learn capture call shares its id", async () => {
 			const { runner } = await setup({
 				"seen.ts": ext(`pi.on("tool_call", () => { globalThis.__rec.push("tool_call"); });`),

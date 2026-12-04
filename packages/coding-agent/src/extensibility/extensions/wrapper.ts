@@ -472,8 +472,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 			}
 		}
-		// Preflight is stateful (a once-only stream rule is spent on it), so a headless call runs it only once it
-		// passed the approval refusal below: a refused hidden call must not spend anything.
+		// A headless call runs preflight only once it passed the approval refusal below, so a refused hidden
+		// call starts nothing; it still runs before the interceptor, as the foreground order does.
 		const runPreflight = () =>
 			this.runner.runToolCallPreflightBefore?.(
 				toolCallId,
@@ -549,6 +549,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			cancelPreflight();
 			throw new Error(`Tool "${this.tool.name}" needs approval, and this call cannot ask for it.`);
 		}
+		if (context?.headless && !loopDispatchedToolCall) blockOnPreflight(await runPreflight());
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
@@ -590,7 +591,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		if (context?.headless && !loopDispatchedToolCall) blockOnPreflight(await runPreflight());
 		if (approvalCheck.required) {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
