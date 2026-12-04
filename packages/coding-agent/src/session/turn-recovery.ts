@@ -2792,9 +2792,12 @@ export class TurnRecovery {
 	 * Switch the active model from a Fireworks Fast (`-fast`) variant to its base
 	 * (Standard) id and stick there for the rest of the session — the auto
 	 * fallback that makes Fast a safe default. Returns false when the current
-	 * model is not a fast variant, the base id is missing, or it has no key.
+	 * model is not a fast variant, the base id is missing, or it has no key, and
+	 * for a session that walks only its own chain (a per-call worker), which
+	 * reaches the base model only through that chain.
 	 */
 	async #tryFireworksFastFallback(currentSelector: string, failedMessage: AssistantMessage): Promise<boolean> {
+		if (this.#host.exclusiveRetryFallbackRole?.()) return false;
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));

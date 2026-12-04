@@ -56,7 +56,9 @@ async function runWorker(options: {
 		authStorage.close();
 		await dir.remove();
 	});
-	authStorage.keys.setRuntime("mock", "test-key");
+	for (const provider of new Set(models.map(entry => entry.provider))) {
+		authStorage.keys.setRuntime(provider, "test-key");
+	}
 	registerMockApi(sourceId);
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const find = modelRegistry.find.bind(modelRegistry);
@@ -301,6 +303,41 @@ describe("per-call runtime fallbacks", () => {
 		expect(modelChanges.mock.calls.map(([model]) => model)).not.toContain("mock/unapproved");
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe("Backup answer.");
+	});
+
+	it.each([
+		{ label: "fails when its chain does not name", chain: undefined },
+		{ label: "switches only through its chain to", chain: ["fireworks/foo"] },
+	])("a Fireworks Fast worker $label the Standard model", async ({ chain }) => {
+		const ROUTER = "upstream connect error or disconnect/reset before headers";
+		const fast = createMockModel({ provider: "fireworks", id: "foo-fast", handler: () => ({ throw: ROUTER }) });
+		const base = createMockModel({
+			provider: "fireworks",
+			id: "foo",
+			handler: () => ({ content: ["Base answer."] }),
+		});
+		const result = await runWorker({
+			model: fast,
+			extraModels: [base],
+			perCallModel: "fireworks/foo-fast",
+			settings: perCallSettings(fast, {
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+				"task.perCallModelFallbacks": "runtime",
+				// Both tiers are approved per-call models; only a chain may move the worker between them.
+				modelRoles: { review: "fireworks/foo-fast", backup: "fireworks/foo" },
+				...(chain ? { "retry.fallbackChains": { "fireworks/foo-fast": chain } } : {}),
+			}),
+		});
+		expect(fast.calls.length).toBeGreaterThan(0);
+		if (chain) {
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toBe("Base answer.");
+		} else {
+			expect(base.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+			expect(failure(result)).toContain(ROUTER);
+		}
 	});
 
 	it("never adopts the main loop's default chain", async () => {
