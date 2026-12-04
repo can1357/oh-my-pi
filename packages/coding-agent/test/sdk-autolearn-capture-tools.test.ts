@@ -62,14 +62,10 @@ interface CaptureOptions {
 	onCaptureRequest?: (index: number, session: AgentSession) => void | Promise<void>;
 }
 
-function fileSettings(dir: string, config: NonNullable<CaptureOptions["config"]>): Promise<Settings> {
+async function fileSettings(dir: string, config: NonNullable<CaptureOptions["config"]>): Promise<Settings> {
 	const agentDir = path.join(dir, "agent");
-	fs.mkdirSync(agentDir, { recursive: true });
-	fs.writeFileSync(path.join(agentDir, "config.yml"), Bun.YAML.stringify({ ...CAPTURE_CONFIG, ...config.user }));
-	if (config.project) {
-		fs.mkdirSync(path.join(dir, ".omp"), { recursive: true });
-		fs.writeFileSync(path.join(dir, ".omp", "config.yml"), Bun.YAML.stringify(config.project));
-	}
+	await Bun.write(path.join(agentDir, "config.yml"), Bun.YAML.stringify({ ...CAPTURE_CONFIG, ...config.user }));
+	if (config.project) await Bun.write(path.join(dir, ".omp", "config.yml"), Bun.YAML.stringify(config.project));
 	return Settings.loadReadOnly({ cwd: dir, agentDir });
 }
 
@@ -92,8 +88,8 @@ async function captureReading(
 			return new ModelRegistry(authStorage, modelsPath);
 		},
 	});
-	fs.writeFileSync(kit.dir.join("note.txt"), NOTE);
-	for (const [name, text] of Object.entries(files)) fs.writeFileSync(kit.dir.join(name), text);
+	await Bun.write(kit.dir.join("note.txt"), NOTE);
+	for (const [name, text] of Object.entries(files)) await Bun.write(kit.dir.join(name), text);
 	const captureBodies: string[] = [];
 	let primaryBody = "";
 	const done = Promise.withResolvers<void>();

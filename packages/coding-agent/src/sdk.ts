@@ -1779,9 +1779,14 @@ function captureReadsBlocked(settings: Settings): boolean {
 /**
  * `tool` for a capture's read set. Each call rechecks `allowed`, so a tool turned off during the capture stops
  * running, and runs `headless`: the session's tool wrapper refuses a call that needs approval instead of asking,
- * and its extension hooks get no UI.
+ * and its extension hooks get no UI. `firedStreamRules` is the capture run's own record of fired stream rules,
+ * shared by its read tools, so a rule fires once per run whatever the primary already saw.
  */
-export function promptFreeCaptureTool(tool: AgentTool, allowed: () => boolean): AgentTool {
+export function promptFreeCaptureTool(
+	tool: AgentTool,
+	allowed: () => boolean,
+	firedStreamRules = new Set<string>(),
+): AgentTool {
 	const gated: AgentTool = {
 		name: tool.name,
 		label: tool.label,
@@ -1791,7 +1796,13 @@ export function promptFreeCaptureTool(tool: AgentTool, allowed: () => boolean): 
 		execute: async (toolCallId, params, signal, onUpdate, context) => {
 			if (!context || !allowed()) return { content: [{ type: "text", text: CAPTURE_REFUSED }], isError: true };
 			// No UI either, so no form opens (an `mcp://` read can ask for one).
-			const headless: AgentToolContext = { ...context, ui: undefined, hasUI: false, headless: true };
+			const headless: AgentToolContext = {
+				...context,
+				ui: undefined,
+				hasUI: false,
+				headless: true,
+				firedStreamRules,
+			};
 			return tool.execute(toolCallId, params, signal, onUpdate, headless);
 		},
 	};
@@ -6729,12 +6740,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				},
 			};
 			captureReadSessions.push(captureSession);
+			// One stream-rule record for this capture run, shared by its read tools.
+			const firedStreamRules = new Set<string>();
 			return names.flatMap(name => {
 				const tool = BUILTIN_TOOLS[name](captureSession);
 				// The read built-ins build synchronously; an unavailable one is left out.
 				if (!tool || tool instanceof Promise) return [];
 				const wrapped = new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner);
-				return [promptFreeCaptureTool(wrapped, () => captureReadNames().includes(name))];
+				return [promptFreeCaptureTool(wrapped, () => captureReadNames().includes(name), firedStreamRules)];
 			});
 		};
 		// Closed when the run ends, like the advisor's: dropped, the store would keep its native snapshots until

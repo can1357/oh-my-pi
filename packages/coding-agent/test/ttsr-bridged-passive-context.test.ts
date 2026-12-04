@@ -259,4 +259,67 @@ describe("TTSR reminders on bridged tool calls", () => {
 		expect(sink.join("\n")).toContain(REMINDER);
 		await session.dispose();
 	});
+
+	it("still shows a once rule to a capture run after the primary already got it", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-after-primary-");
+		const { session, write, context } = await createBridgedHarness(dir.path());
+		await write("primary", "FORBIDDEN_TOKEN\n", context([]));
+		const hidden: string[] = [];
+		await write("hidden", "FORBIDDEN_TOKEN\n", { ...context(hidden), headless: true, firedStreamRules: new Set() });
+
+		expect(hidden.join("\n")).toContain(REMINDER);
+		await session.dispose();
+	});
+
+	it("shows a once rule once per capture run: again in a new run, not twice in one", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-per-run-");
+		const { session, write, context } = await createBridgedHarness(dir.path());
+		const run = new Set<string>();
+		const [first, second, nextRun] = [[], [], []] as string[][];
+		await write("hidden-1", "FORBIDDEN_TOKEN\n", { ...context(first), headless: true, firedStreamRules: run });
+		await write("hidden-2", "FORBIDDEN_TOKEN\n", { ...context(second), headless: true, firedStreamRules: run });
+		await write("hidden-3", "FORBIDDEN_TOKEN\n", {
+			...context(nextRun),
+			headless: true,
+			firedStreamRules: new Set(),
+		});
+
+		expect(first.join("\n")).toContain(REMINDER);
+		expect(second.join("\n")).not.toContain(REMINDER);
+		expect(nextRun.join("\n")).toContain(REMINDER);
+		await session.dispose();
+	});
+
+	it("shows a once rule to only one of a capture run's parallel calls", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-parallel-");
+		const { session, write, context } = await createBridgedHarness(dir.path());
+		const run = new Set<string>();
+		const [first, second] = [[], []] as string[][];
+		await Promise.all([
+			write("hidden-1", "FORBIDDEN_TOKEN\n", { ...context(first), headless: true, firedStreamRules: run }),
+			write("hidden-2", "FORBIDDEN_TOKEN\n", { ...context(second), headless: true, firedStreamRules: run }),
+		]);
+
+		expect([first, second].filter(sink => sink.join("\n").includes(REMINDER))).toHaveLength(1);
+		await session.dispose();
+	});
+
+	it("blocks only one of a capture run's parallel calls on an interrupting once rule", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-parallel-block-");
+		const { session, write, context } = await createBridgedHarness(dir.path(), [
+			{ ...RULE, interruptMode: "always" },
+		]);
+		const run = new Set<string>();
+		const outcomes = await Promise.all(
+			["hidden-1", "hidden-2"].map(name =>
+				write(name, "FORBIDDEN_TOKEN\n", { ...context(), headless: true, firedStreamRules: run }).then(
+					() => "ran",
+					(error: unknown) => String(error),
+				),
+			),
+		);
+
+		expect(outcomes.filter(outcome => outcome === "ran")).toHaveLength(1);
+		await session.dispose();
+	});
 });

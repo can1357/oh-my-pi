@@ -26,6 +26,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		 */
 		headless?: boolean;
 		/**
+		 * A headless caller's own record of the stream rules (TTSR) that already fired for it, one per capture run.
+		 * Its rule eligibility comes from this record alone; the session's records are neither read nor changed.
+		 */
+		firedStreamRules?: Set<string>;
+		/**
 		 * Called when a tool waits on a user's verdict that the calling run must return in its own
 		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until
 		 * the returned release runs. Absent when nothing would background the run.
