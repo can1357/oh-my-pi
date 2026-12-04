@@ -1944,39 +1944,13 @@ export function createAutoLearnCaptureRunner(
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
-		// Turn limits: read tools run for the first CAPTURE_READ_TURNS model turns, the capture for CAPTURE_MAX_TURNS.
-		let modelTurns = 0;
-		let stoppedAtTurnLimit = false;
-		captureAgent.subscribe(event => {
-			if (event.type !== "turn_end") return;
-			modelTurns++;
-			// Same names and schemas, so the request keeps its shape; only the calls stop running.
-			if (modelTurns === CAPTURE_READ_TURNS && readTools.length > 0) {
-				captureAgent.setTools(
-					captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)]),
-				);
-			}
-			if (modelTurns === CAPTURE_MAX_TURNS) {
-				stoppedAtTurnLimit = true;
-				captureAgent.abort();
-			}
-		});
-		// The capture runs detached from the primary session, so its tool cards never reach the UI.
-		// Forward a successful skill mutation or read to the host so the capture's effects stay visible.
-		const readNames = new Set(readTools.map(tool => tool.name));
-		captureAgent.subscribe(event => {
-			if (event.type !== "tool_execution_end" || event.isError) return;
-			if (readNames.has(event.toolName)) {
-				options.onReadToolRan?.(event.toolName);
-				return;
-			}
-			if (!options.onSkillMutated) return;
-			const details = toolResultDetails(event.result);
-			if (!details) return;
-			if (event.toolName !== "learn" && event.toolName !== "manage_skill") return;
-			const mutation = skillMutationFromDetails(details);
-			if (mutation) options.onSkillMutated(mutation);
-		});
+		const stoppedAtTurnLimit = limitCaptureTurns(
+			captureAgent,
+			readTools.length > 0
+				? captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)])
+				: undefined,
+		);
+		reportCaptureEffects(captureAgent, readTools, options);
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -1985,18 +1959,7 @@ export function createAutoLearnCaptureRunner(
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		// Names the live read tools, which the nudge alone forbids.
-		const readNote: CustomMessage | undefined =
-			readTools.length > 0
-				? {
-						...captureMessage,
-						content: prompt
-							.render(autolearnNudgeCaptureReads, {
-								tools: readTools.map(tool => `\`${tool.name}\``).join(", "),
-							})
-							.trim(),
-					}
-				: undefined;
+		const readNote = captureReadNote(captureMessage, readTools);
 		const abortCapture = () => captureAgent.abort(signal?.reason);
 		signal?.addEventListener("abort", abortCapture, { once: true });
 		try {
@@ -2006,7 +1969,7 @@ export function createAutoLearnCaptureRunner(
 			}
 			await captureAgent.prompt(readNote ? [captureMessage, readNote] : captureMessage);
 		} catch (error) {
-			if (!signal?.aborted && !stoppedAtTurnLimit) throw error;
+			if (!signal?.aborted && !stoppedAtTurnLimit()) throw error;
 		} finally {
 			signal?.removeEventListener("abort", abortCapture);
 			for (const [providerKey, state] of captureProviderSessionState) {
@@ -2022,6 +1985,62 @@ export function createAutoLearnCaptureRunner(
 			captureProviderSessionState.clear();
 		}
 	};
+}
+
+/**
+ * Caps a capture's model turns: after {@link CAPTURE_READ_TURNS} it swaps in `withoutReads` (the same names and
+ * schemas, so the request keeps its shape; only the read calls stop running), after {@link CAPTURE_MAX_TURNS} it
+ * stops. Returns whether the cap stopped it.
+ */
+function limitCaptureTurns(captureAgent: Agent, withoutReads: AgentTool[] | undefined): () => boolean {
+	let modelTurns = 0;
+	let stopped = false;
+	captureAgent.subscribe(event => {
+		if (event.type !== "turn_end") return;
+		modelTurns++;
+		if (modelTurns === CAPTURE_READ_TURNS && withoutReads) captureAgent.setTools(withoutReads);
+		if (modelTurns === CAPTURE_MAX_TURNS) {
+			stopped = true;
+			captureAgent.abort();
+		}
+	});
+	return () => stopped;
+}
+
+/**
+ * The capture runs detached from the primary session, so its tool cards never reach the UI. Forward each
+ * successful skill mutation, so an automatic mint stays visible, and each successful read, run unseen otherwise.
+ */
+function reportCaptureEffects(
+	captureAgent: Agent,
+	readTools: readonly AgentTool[],
+	{ onSkillMutated, onReadToolRan }: Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "onReadToolRan">,
+): void {
+	if (onSkillMutated) {
+		captureAgent.subscribe(event => {
+			if (event.type !== "tool_execution_end" || event.isError) return;
+			const details = toolResultDetails(event.result);
+			if (!details) return;
+			if (event.toolName !== "learn" && event.toolName !== "manage_skill") return;
+			const mutation = skillMutationFromDetails(details);
+			if (mutation) onSkillMutated(mutation);
+		});
+	}
+	if (onReadToolRan && readTools.length > 0) {
+		const readNames = new Set(readTools.map(tool => tool.name));
+		captureAgent.subscribe(event => {
+			if (event.type === "tool_execution_end" && !event.isError && readNames.has(event.toolName)) {
+				onReadToolRan(event.toolName);
+			}
+		});
+	}
+}
+
+/** The hidden note that names a capture's live read tools, which the nudge alone forbids; none without them. */
+function captureReadNote(captureMessage: CustomMessage, readTools: readonly AgentTool[]): CustomMessage | undefined {
+	if (readTools.length === 0) return undefined;
+	const tools = readTools.map(tool => `\`${tool.name}\``).join(", ");
+	return { ...captureMessage, content: prompt.render(autolearnNudgeCaptureReads, { tools }).trim() };
 }
 /**
  * Create an AgentSession with the specified options.

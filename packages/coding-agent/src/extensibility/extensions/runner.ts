@@ -160,7 +160,7 @@ export interface ToolCallPreflight {
 		result: AgentToolResult,
 		context?: AgentToolContext,
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
-	cancel?: (toolCallId: string) => void;
+	cancel?: (toolCallId: string, context?: AgentToolContext) => void;
 	judge?: (purpose: string, settings?: Settings) => Judge | undefined;
 }
 
@@ -873,8 +873,8 @@ export class ExtensionRunner {
 		return this.#toolCallPreflight?.after?.(toolCallId, result, context);
 	}
 
-	cancelToolCallPreflight(toolCallId: string): void {
-		this.#toolCallPreflight?.cancel?.(toolCallId);
+	cancelToolCallPreflight(toolCallId: string, context?: AgentToolContext): void {
+		this.#toolCallPreflight?.cancel?.(toolCallId, context);
 	}
 
 	/** Whether a native built-in of `name` is available to delegate to. */

@@ -668,7 +668,7 @@ describe("ExtensionToolWrapper pre-approval interception across tools", () => {
 				toolNames: ["read", "mcp__op"],
 			} as unknown as AgentToolContext),
 		).rejects.toThrow();
-		expect(cancelPreflight).toHaveBeenCalledWith("call-abort");
+		expect(cancelPreflight).toHaveBeenCalledWith("call-abort", expect.objectContaining({ settings }));
 
 		await expect(
 			wrapper.execute("call-suggested", { arg: "trigger" } as never, undefined, undefined, {

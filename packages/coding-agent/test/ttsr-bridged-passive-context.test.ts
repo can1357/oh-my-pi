@@ -118,7 +118,7 @@ async function createBridgedHarness(dir: string, rules: Rule[] = [RULE]) {
 		}) as unknown as AgentToolContext;
 	const write = (name: string, content: string, ctx = context()) =>
 		wrappedWrite.execute(`bridged-${name}`, { path: `${dir}/${name}.ts`, content }, undefined, undefined, ctx);
-	return { session, settings, wrappedWrite, injectedRules, context, write };
+	return { session, settings, wrappedWrite, extensionRunner, injectedRules, context, write };
 }
 
 const texts = (content: ReadonlyArray<{ type: string; text?: string }>): string[] =>
@@ -207,6 +207,56 @@ describe("TTSR reminders on bridged tool calls", () => {
 		expect(message[TOOL_RESULT_ADDITIONAL_CONTEXT]).toContain(REMINDER);
 		expect(message[TOOL_RESULT_ADDITIONAL_CONTEXT]).toContain(RULE.content);
 		expect(injectedRules()).toEqual([RULE.name]);
+		await session.dispose();
+	});
+
+	it("shows a once rule to a headless call without spending it, so the next primary call still gets it", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-");
+		const { session, write, context, injectedRules } = await createBridgedHarness(dir.path());
+		const hidden: string[] = [];
+		await write("hidden", "FORBIDDEN_TOKEN\n", { ...context(hidden), headless: true });
+		const primary: string[] = [];
+		await write("primary", "FORBIDDEN_TOKEN\n", context(primary));
+
+		expect(hidden.join("\n")).toContain(REMINDER);
+		expect(primary.join("\n")).toContain(REMINDER);
+		expect(injectedRules()).toEqual([RULE.name]);
+		await session.dispose();
+	});
+
+	it("blocks a headless call on an interrupting once rule without spending it", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-block-");
+		const { session, write, context, injectedRules } = await createBridgedHarness(dir.path(), [
+			{ ...RULE, interruptMode: "always" },
+		]);
+		const hidden = await write("hidden", "FORBIDDEN_TOKEN\n", { ...context(), headless: true }).then(
+			() => "ran",
+			(error: unknown) => String(error),
+		);
+		const primary = await write("primary", "FORBIDDEN_TOKEN\n").then(
+			() => "ran",
+			(error: unknown) => String(error),
+		);
+
+		expect(hidden).toContain(RULE.content);
+		expect(primary).toContain(RULE.content);
+		expect(injectedRules()).toEqual([RULE.name]);
+		await session.dispose();
+	});
+
+	it("keeps a primary call's pending reminder when a headless call with the same id is canceled", async () => {
+		using dir = TempDir.createSync("@pi-ttsr-bridged-headless-cancel-");
+		const { session, wrappedWrite, extensionRunner, context } = await createBridgedHarness(dir.path());
+		const args = { path: `${dir.path()}/probe.ts`, content: "FORBIDDEN_TOKEN\n" };
+		const hidden = { ...context(), headless: true };
+		// Both reminders pending under one id; then the hidden call is refused and canceled.
+		await extensionRunner.runToolCallPreflightBefore("same-id", wrappedWrite, args, context());
+		await extensionRunner.runToolCallPreflightBefore("same-id", wrappedWrite, args, hidden);
+		extensionRunner.cancelToolCallPreflight("same-id", hidden);
+		const sink: string[] = [];
+		await extensionRunner.runToolCallPreflightAfter("same-id", { content: [] }, context(sink));
+
+		expect(sink.join("\n")).toContain(REMINDER);
 		await session.dispose();
 	});
 });

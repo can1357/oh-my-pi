@@ -340,18 +340,19 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		safetyChecks: boolean,
 	): { byTarget: boolean; sessionScope: { subject: string; key: string } | undefined; sessionApproved: boolean } {
 		const remembers = !privateArgs && !safetyChecks;
-		const byTarget =
-			remembers &&
-			grants !== undefined &&
-			resolved.policy === "prompt" &&
-			resolved.source === "mode" &&
-			(this.tool.approvalCacheTargets?.(args)?.length ?? 0) > 0;
+		const byTarget = remembers && this.#remembersByTarget(resolved, args, grants);
 		const sessionScope = remembers && !byTarget ? sessionApprovalScope(resolved, this.tool.name) : undefined;
 		return {
 			byTarget,
 			sessionScope,
 			sessionApproved: sessionScope !== undefined && this.runner.hasSessionApproval(sessionScope.key),
 		};
+	}
+
+	/** Whether the cached approval mode would remember this prompt by what the call touches. */
+	#remembersByTarget(resolved: ResolvedApproval, args: unknown, grants: ApprovalGrantStore | undefined): boolean {
+		if (grants === undefined || resolved.policy !== "prompt" || resolved.source !== "mode") return false;
+		return (this.tool.approvalCacheTargets?.(args)?.length ?? 0) > 0;
 	}
 
 	async #execute(
@@ -418,7 +419,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
 		const cancelPreflight = (): void => {
-			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
+			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId, context);
 		};
 		const emitsLocalToolCall = !loopEmittedToolCall && this.runner.hasHandlers("tool_call");
 		if (emitsLocalToolCall) {

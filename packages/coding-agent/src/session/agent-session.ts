@@ -3137,9 +3137,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#ttsr = new TtsrCoordinator(ttsrHost, config.ttsrManager);
 		this.#extensionRunner?.setToolCallPreflight?.({
-			before: (toolCallId, tool, args) => this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args),
+			before: (toolCallId, tool, args, context) =>
+				this.#ttsr.beforeBridgedToolCall(toolCallId, tool, args, context?.headless === true),
 			after: (toolCallId, result, context) => this.#ttsr.afterBridgedToolCall(toolCallId, result, context),
-			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
+			cancel: (toolCallId, context) => this.#ttsr.cancelBridgedToolCall(toolCallId, context?.headless === true),
 			judge: (purpose, settingsOverride) => {
 				const judgeSettings = settingsOverride ?? this.settings;
 				if (!hasNativeJudge(judgeSettings, this.#modelRegistry, this.model)) return undefined;
