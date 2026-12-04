@@ -64,13 +64,36 @@ function unitBytes(data: string, i: number): { bytes: number; units: number } {
 	return { bytes: 3, units: 1 };
 }
 
+/** Whether the ESC at `at` is a real one, not the second of a pair a tmux passthrough doubles. */
+function realEsc(code: (i: number) => number, at: number): boolean {
+	let run = 0;
+	for (let i = at - 1; i >= 0 && code(i) === 0x1b; i--) run++;
+	return run % 2 === 0;
+}
+
 /**
- * Split `data` into pieces of at most `max` UTF-8 bytes, cut after a line
- * terminator (`\n`, or a `\r` not opening `\r\n`) so escape sequences and rows
- * stay whole; a window without one is cut at a code point boundary.
+ * Whether a write may end right before `at` of the output `code` reads: past a line terminator
+ * (`\n`, or a `\r` not opening `\r\n`), past a string terminator (`ESC \`), or before a CSI. The
+ * terminal reads a write's end as nothing special, but another process writing to the same
+ * terminal lands its bytes there: inside a row they garble it, inside an escape sequence they
+ * corrupt it, and inside a TSP message the terminal rejects the whole message.
+ */
+function mayEndBefore(code: (i: number) => number, at: number): boolean {
+	const prev = code(at - 1);
+	if (prev === 0x0a) return true;
+	if (prev === 0x0d) return code(at) !== 0x0a;
+	if (prev === 0x5c) return code(at - 2) === 0x1b && realEsc(code, at - 2);
+	return code(at) === 0x1b && code(at + 1) === 0x5b && realEsc(code, at);
+}
+
+/**
+ * Split `data` into pieces of at most `max` UTF-8 bytes, each ending where a write may end
+ * ({@link mayEndBefore}) so escape sequences and rows stay whole; a window without such a point is
+ * cut at a code point boundary.
  */
 export function chunkForConPTY(data: string, max: number = CONPTY_CHUNK_BYTES): string[] {
 	if (Buffer.byteLength(data, "utf8") <= max) return [data];
+	const code = (i: number): number => data.charCodeAt(i);
 	const chunks: string[] = [];
 	let pos = 0;
 	while (pos < data.length) {
@@ -81,9 +104,8 @@ export function chunkForConPTY(data: string, max: number = CONPTY_CHUNK_BYTES): 
 			const unit = unitBytes(data, i);
 			if (bytes + unit.bytes > max && i > pos) break;
 			bytes += unit.bytes;
-			const cu = data.charCodeAt(i);
 			i += unit.units;
-			if (cu === 0x0a || (cu === 0x0d && data.charCodeAt(i) !== 0x0a)) cut = i;
+			if (mayEndBefore(code, i)) cut = i;
 		}
 		if (i >= data.length) {
 			chunks.push(data.slice(pos));
@@ -99,6 +121,17 @@ export function chunkForConPTY(data: string, max: number = CONPTY_CHUNK_BYTES): 
 }
 
 const ASYNC_WRITE_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Where an asynchronous write of `buf` from `from` ends when it cannot reach past `end`, short of
+ * the buffer's end: at the last point a write may end ({@link mayEndBefore}), else at `end`.
+ */
+function asyncWriteEnd(buf: Uint8Array, from: number, end: number): number {
+	const code = (i: number): number => buf[i] ?? -1;
+	for (let at = end; at > from; at--) if (mayEndBefore(code, at)) return at;
+	return end;
+}
+
 const EAGAIN_RETRY_MS = 4;
 const SYNC_EAGAIN_SLEEP_MS = 2;
 const MAX_SYNC_EAGAIN_MS = 500;
@@ -267,23 +300,15 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		const isConpty = conpty?.() ?? false;
 		const first = queue[0]!;
 		const firstRemaining = first.byteLength - headOffset;
-		if (!isConpty && queue.length > 1 && firstRemaining < ASYNC_WRITE_CHUNK_BYTES) {
+		// Whole writes only: one ends where its sequences do, a cut into the next might not.
+		if (!isConpty && queue.length > 1 && firstRemaining + queue[1]!.byteLength <= ASYNC_WRITE_CHUNK_BYTES) {
 			const parts: Buffer[] = [headOffset === 0 ? first : first.subarray(headOffset)];
 			let total = firstRemaining;
 			let removeCount = 1;
-			for (let i = 1; i < queue.length && total < ASYNC_WRITE_CHUNK_BYTES; i++) {
-				const next = queue[i]!;
-				const budget = ASYNC_WRITE_CHUNK_BYTES - total;
-				if (next.byteLength <= budget) {
-					parts.push(next);
-					total += next.byteLength;
-					removeCount++;
-				} else {
-					parts.push(next.subarray(0, budget));
-					queue[i] = next.subarray(budget);
-					total += budget;
-					break;
-				}
+			for (let i = 1; i < queue.length && total + queue[i]!.byteLength <= ASYNC_WRITE_CHUNK_BYTES; i++) {
+				parts.push(queue[i]!);
+				total += queue[i]!.byteLength;
+				removeCount++;
 			}
 			const merged = Buffer.concat(parts, total);
 			queue.splice(0, removeCount, merged);
@@ -292,7 +317,8 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 
 		const buf = queue[0]!;
 		const offset = headOffset;
-		const len = Math.min(buf.byteLength - offset, ASYNC_WRITE_CHUNK_BYTES);
+		const end = offset + ASYNC_WRITE_CHUNK_BYTES;
+		const len = (end < buf.byteLength ? asyncWriteEnd(buf, offset, end) : buf.byteLength) - offset;
 		const gen = queueGen;
 		inFlightBytes = len;
 

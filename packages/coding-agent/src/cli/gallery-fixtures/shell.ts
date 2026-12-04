@@ -83,7 +83,7 @@ export const shellFixtures: Record<string, GalleryFixture> = {
 		args: { command: "sed -i 's/retries = 3/retries = 5/' src/config.ts && python3 scripts/gen_routes.py" },
 		result: {
 			content: [{ type: "text", text: "wrote src/generated/routes.ts" }],
-			details: { exitCode: 0, wallTimeMs: 212, access: "execute", changes: galleryFileChanges() },
+			details: { exitCode: 0, wallTimeMs: 212, access: "execute", changes: await galleryFileChanges() },
 		},
 	},
 

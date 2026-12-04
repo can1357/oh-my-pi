@@ -1,83 +1,52 @@
 #!/usr/bin/env bun
 /**
- * SSL.com eSigner SDK: Authenticode-signs Windows PE files (.exe, .dll, .node, Tern's .com launcher, …)
- * and writes detached CMS signatures for anything else (checksum manifests), through eSigner's CSC API
- * without Java. Ports the PE path of CodeSignTool 1.3.3's `sign` command: OAuth login, credential lookup,
- * malware scan, TOTP authorization, remote hash signing, RFC 3161 timestamping and embedding the signature
- * in the PE certificate table.
+ * Code signing with a key held in Google Cloud KMS: Authenticode signatures for Windows PE files (.exe, .dll,
+ * .node, Tern's .com launcher, …) and detached CMS signatures for anything else (checksum manifests), without
+ * Java or signtool. Files are hashed, the PKCS #7 SignedData assembled, timestamped (RFC 3161) and embedded in
+ * the PE certificate table here; KMS only signs the SHA-256 of each signature's signed attributes.
  *
- * Only digests leave the machine: files are hashed here, eSigner signs the SHA-256 of the CMS signed
- * attributes, and the PKCS #7 SignedData is assembled locally. Nothing is written until the result checks
- * out: eSigner's certificate (pinned by `certificateSha256`, valid now, for code signing), its signature
- * against that certificate, the timestamp token's signature and chain to a root in Bun's store, and for
- * PE files the Authenticode digest of the image as written. Each output replaces its file atomically.
+ * Nothing is written until the result checks out: the certificate (valid now, for code signing), KMS's signature
+ * against it, the timestamp token's signature and chain to a root in Bun's store, and for PE files the
+ * Authenticode digest of the image as written. Each output replaces its file atomically.
  *
  * Library:
  * ```ts
- * const signer = new ESigner({ username, password, totpSecret, credentialId });
- * await signer.signFiles(["dist/app.exe"], { outputDir: "signed", malwareBlock: true });
+ * const signer = new CodeSigner({ keyVersion, certificates: await readCertificates("chain.pem"), accessToken });
+ * await signer.signFiles(["dist/app.exe"], { outputDir: "signed" });
  * await signer.signDetached(["SHA256SUMS.txt"]); // writes SHA256SUMS.txt.p7s
  * ```
  *
- * CLI, credentials from `ES_USERNAME`, `ES_PASSWORD`, `ES_TOTP_SECRET` (else prompts for the OTP), the
- * optional `ES_CREDENTIAL_ID`, and the optional certificate pin `ES_CERTIFICATE_SHA256`:
+ * CLI, signing as Stencil Labs, Inc. (`STENCIL`: `codesign-chain.pem` beside this file and its KMS key). Under
+ * GitHub Actions it signs as `codesign-ci`, reached with the job's OIDC token through workload identity
+ * federation (the job needs `permissions: id-token: write`); elsewhere as gcloud's active account:
  * ```sh
- * bun scripts/esigner.ts sign [--sandbox] [--malware-block] [--program-name NAME] [--output-dir DIR] FILE...
- * bun scripts/esigner.ts sign-detached [--sandbox] [--malware-block] [--output-dir DIR] FILE...
- * bun scripts/esigner.ts certs [--sandbox]   # PEM chain of the credential, signer first
+ * bun scripts/codesign.ts sign [--program-name NAME] [--output-dir DIR] FILE...
+ * bun scripts/codesign.ts sign-detached [--output-dir DIR] FILE...
  * ```
  */
-import { createHash, createHmac, randomBytes, verify, X509Certificate } from "node:crypto";
+import { createHash, randomBytes, verify, X509Certificate } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { rootCertificates } from "node:tls";
 import { parseArgs } from "node:util";
 
-/** OAuth client, endpoints and timestamp authority of one eSigner deployment. */
-export interface Environment {
-	clientId: string;
-	oauth2Endpoint: string;
-	cscApiEndpoint: string;
-	tsaUrl: string;
-}
+/** SSL.com's public RFC 3161 timestamp authority. */
+export const DEFAULT_TSA_URL = "http://ts.ssl.com";
 
-/** eSigner deployments, as configured in CodeSignTool's `conf/code_sign_tool.properties`. */
-export const ENVIRONMENTS = {
-	production: {
-		clientId: "kaXTRACNijSWsFdRKg_KAfD3fqrBlzMbWs6TwWHwAn8",
-		oauth2Endpoint: "https://login.ssl.com/oauth2/token",
-		cscApiEndpoint: "https://cs.ssl.com",
-		tsaUrl: "http://ts.ssl.com",
-	},
-	/** Public demo account `esigner_demo`; signs with SSL.com's untrusted test CA. */
-	sandbox: {
-		clientId: "qOUeZCCzSqgA93acB3LYq6lBNjgZdiOxQc-KayC3UMw",
-		oauth2Endpoint: "https://oauth-sandbox.ssl.com/oauth2/token",
-		cscApiEndpoint: "https://cs-try.ssl.com",
-		tsaUrl: "http://ts.ssl.com",
-	},
-} as const satisfies Record<string, Environment>;
-
-export interface ESignerOptions {
-	username: string;
-	password: string;
-	/** Base64 TOTP secret of the signing credential, as shown by eSigner; else `otp` supplies codes. */
-	totpSecret?: string;
-	/** Supplies a one-time password; called after eSigner texts one for SMS-based credentials. */
-	otp?: () => string | Promise<string>;
-	/** Signing credential; discovered when the account has exactly one. */
-	credentialId?: string;
-	/** Hex SHA-256 of the DER certificate eSigner must sign with; a different one stops before any signature. */
-	certificateSha256?: string;
-	/** Defaults to `ENVIRONMENTS.production`. */
-	environment?: Environment;
+export interface CodeSignerOptions {
+	/** KMS key version that signs, `projects/…/cryptoKeyVersions/N`: RSA PKCS #1 v1.5 or ECDSA over SHA-256. */
+	keyVersion: string;
+	/** DER certificates of that key, signer first, as every signature embeds them. */
+	certificates: Buffer[];
+	/** OAuth access token allowed to sign with the key; requested once, at the first signature. */
+	accessToken: () => Promise<string>;
+	/** Defaults to `DEFAULT_TSA_URL`. */
+	tsaUrl?: string;
 }
 
 export interface SignOptions {
 	/** Writes the outputs here (created if missing) instead of beside the inputs. */
 	outputDir?: string;
-	/** Malware-scans every input before signing even when the account's scan setting is off. */
-	malwareBlock?: boolean;
 }
 
 export interface AuthenticodeOptions extends SignOptions {
@@ -85,21 +54,9 @@ export interface AuthenticodeOptions extends SignOptions {
 	programName?: string;
 }
 
-export interface CredentialInfo {
-	/** DER certificates, signer first. */
-	certificates: Buffer[];
-	/** OID of the signature eSigner produces, e.g. `1.2.840.113549.1.1.11` (sha256WithRSAEncryption). */
-	signAlgo: string;
-}
-
-/** eSigner refused the login; the message is its `error_description`. */
-export class AccessTokenError extends Error {
-	override name = "AccessTokenError";
-}
-
-/** A CSC API call failed with HTTP `status`. */
-export class CscApiError extends Error {
-	override name = "CscApiError";
+/** An HTTP API (GitHub's OIDC token service, Google STS, IAM Credentials, Cloud KMS) answered HTTP `status`. */
+export class ApiError extends Error {
+	override name = "ApiError";
 	constructor(
 		message: string,
 		readonly status: number,
@@ -108,49 +65,26 @@ export class CscApiError extends Error {
 	}
 }
 
-/** eSigner's malware scan flagged `file`; nothing was signed. */
-export class MalwareDetectedError extends Error {
-	override name = "MalwareDetectedError";
-	constructor(readonly file: string) {
-		super(`eSigner flagged ${file} as malware; it cannot be signed`);
-	}
-}
-
-/** eSigner account client; one OAuth token per instance. */
-export class ESigner {
-	readonly #options: ESignerOptions;
-	readonly #env: Environment;
+/** Signs with one Cloud KMS key version as the holder of its certificate. */
+export class CodeSigner {
+	readonly #keyVersion: string;
+	readonly #certificate: X509Certificate;
+	readonly #signer: Signer;
+	readonly #accessToken: () => Promise<string>;
 	#token?: Promise<string>;
 
-	constructor(options: ESignerOptions) {
-		this.#options = options;
-		secret(options.password);
-		if (options.totpSecret) secret(options.totpSecret);
-		this.#env = options.environment ?? ENVIRONMENTS.production;
-	}
-
-	/** EVCS then OVCS credential IDs of the account. */
-	async credentialIds(): Promise<string[]> {
-		const [ev, ov] = await Promise.all([this.#credentialIds("EVCS"), this.#credentialIds("OVCS")]);
-		return [...ev, ...ov];
-	}
-
-	/** Certificate chain and signature algorithm of `credentialId`, by default the configured or sole credential. */
-	async credentialInfo(credentialId?: string): Promise<CredentialInfo> {
-		const reply = await this.#csc("/csc/v0/credentials/info", {
-			credentialID: credentialId ?? (await this.#credentialId()),
-			certificates: "chain",
-		});
-		return {
-			certificates: need(reply, ["cert", "certificates"], isStrings).map(cert => Buffer.from(cert, "base64")),
-			signAlgo: need(reply, ["key", "algo", "0"], isString),
-		};
+	/** @throws when the signing certificate is not valid now or not for code signing. */
+	constructor({ keyVersion, certificates, accessToken, tsaUrl = DEFAULT_TSA_URL }: CodeSignerOptions) {
+		if (!certificates.length) throw new Error("no signing certificate");
+		this.#keyVersion = keyVersion;
+		this.#certificate = checkSigningCertificate(certificates[0]);
+		this.#signer = { certificates, signAlgo: signatureAlgorithm(this.#certificate), tsaUrl };
+		this.#accessToken = accessToken;
 	}
 
 	/**
-	 * Authenticode-signs PE files under one eSigner authorization, replacing any existing signature, and returns
-	 * the written paths: the inputs themselves unless `outputDir` is set.
-	 * @throws {MalwareDetectedError} when eSigner's scan flags an input; nothing is signed then.
+	 * Authenticode-signs PE files, replacing any existing signature, and returns the written paths: the inputs
+	 * themselves unless `outputDir` is set.
 	 */
 	signFiles(files: readonly string[], options: AuthenticodeOptions = {}): Promise<string[]> {
 		return this.#sign(files, options, "", (file, bytes) =>
@@ -159,22 +93,17 @@ export class ESigner {
 	}
 
 	/**
-	 * Signs arbitrary files under one eSigner authorization, each as a detached, timestamped CMS SignedData
-	 * (DER) written to `<file>.p7s`, and returns those paths. Verify with
-	 * `openssl cms -verify -binary -inform DER -in FILE.p7s -content FILE -purpose any`.
-	 * @throws {MalwareDetectedError} when eSigner's scan flags an input; nothing is signed then.
+	 * Signs arbitrary files, each as a detached, timestamped CMS SignedData (DER) written to `<file>.p7s`, and
+	 * returns those paths. Verify with `openssl cms -verify -binary -inform DER -in FILE.p7s -content FILE -purpose any`.
 	 */
 	signDetached(files: readonly string[], options: SignOptions = {}): Promise<string[]> {
 		return this.#sign(files, options, ".p7s", (_file, bytes) => prepareDetached(bytes));
 	}
 
-	/**
-	 * Scans, authorizes and signs every file's signed attributes at once, builds and checks every output in
-	 * memory, then replaces each target atomically.
-	 */
+	/** Signs every file's signed attributes, builds and checks every output in memory, then replaces each target atomically. */
 	async #sign(
 		files: readonly string[],
-		{ outputDir, malwareBlock }: SignOptions,
+		{ outputDir }: SignOptions,
 		suffix: string,
 		prepare: (file: string, bytes: Buffer) => Pending,
 	): Promise<string[]> {
@@ -184,51 +113,16 @@ export class ESigner {
 				return { file, bytes, mode };
 			}),
 		);
-		const pending = inputs.map(({ file, bytes }) => prepare(file, bytes));
-		const credentialId = await this.#credentialId();
-		const signer = { ...(await this.credentialInfo(credentialId)), tsaUrl: this.#env.tsaUrl };
-		const certificate = checkSigningCertificate(signer.certificates[0], this.#options.certificateSha256);
-		const hashes = pending.map(({ signedAttributes }) => sha256(signedAttributes).toString("base64"));
-
-		if (malwareBlock || (await this.#malwareScanEnabled(credentialId))) {
-			for (const [i, { file, bytes }] of inputs.entries()) {
-				const scan = await this.#csc("/scan/hash", {
-					credential_id: credentialId,
-					hash_to_scan: sha256(bytes).toString("base64"),
-					hash_to_sign: hashes[i],
-				});
-				if (need(scan, ["malware_detected"], isBoolean)) throw new MalwareDetectedError(file);
-			}
-		}
-		const authorization = await this.#csc("/csc/v0/credentials/authorize", {
-			credentialID: credentialId,
-			numSignatures: hashes.length,
-			hash: hashes,
-			OTP: await this.#oneTimePassword(credentialId),
-		});
-		// eSigner bills each signature, and a dropped connection may still have signed, so signHash is never
-		// resent. An unbilled, retried call right before it absorbs a stale pooled connection (the usual
-		// ECONNRESET after the scans' idle time), so signHash goes out on one that just answered.
-		await this.#csc("/csc/v0/credentials/info", { credentialID: credentialId });
-		const signatures = need(
-			await this.#csc("/csc/v0/signatures/signHash", {
-				credentialID: credentialId,
-				SAD: secret(need(authorization, ["SAD"], isString)),
-				hash: hashes,
-				signAlgo: signer.signAlgo,
-				...(malwareBlock && { clientData: "MALWARE_SCAN" }),
-			}),
-			["signatures"],
-			isStrings,
-		);
-
 		const outputs = await Promise.all(
-			pending.map(({ signedAttributes, finish }, i) => {
-				const signature = Buffer.from(signatures[i], "base64");
-				if (!verify("sha256", signedAttributes, certificate.publicKey, signature)) {
-					throw new Error(`eSigner's signature for ${inputs[i].file} does not verify with its certificate`);
+			inputs.map(async ({ file, bytes }) => {
+				const { signedAttributes, finish } = prepare(file, bytes);
+				const signature = await this.#signDigest(sha256(signedAttributes));
+				if (!verify("sha256", signedAttributes, this.#certificate.publicKey, signature)) {
+					throw new Error(
+						`the signature ${this.#keyVersion} made for ${file} does not verify with the certificate's key`,
+					);
 				}
-				return finish(signature, signer);
+				return finish(signature, this.#signer);
 			}),
 		);
 
@@ -245,72 +139,79 @@ export class ESigner {
 		);
 	}
 
-	async #credentialId(): Promise<string> {
-		if (this.#options.credentialId) return this.#options.credentialId;
-		const ids = await this.credentialIds();
-		if (ids.length === 1) return ids[0];
-		throw new Error(
-			ids.length
-				? `the account has several signing credentials (${ids.join(", ")}); pass credentialId`
-				: "the account has no signing credential",
-		);
+	/** KMS's signature over a SHA-256 `digest` (`cryptoKeyVersions.asymmetricSign`). */
+	async #signDigest(digest: Buffer): Promise<Buffer> {
+		this.#token ??= this.#accessToken().then(secret);
+		const token = await this.#token;
+		const url = `https://cloudkms.googleapis.com/v1/${this.#keyVersion}:asymmetricSign`;
+		const body = { digest: { sha256: digest.toString("base64") } };
+		const reply = await retryTransient(() => request(url, { body, token }));
+		return Buffer.from(need(reply, ["signature"], isString), "base64");
 	}
+}
 
-	async #credentialIds(type: "EVCS" | "OVCS"): Promise<string[]> {
-		const url = `${this.#env.cscApiEndpoint}/csc/v0/credentials/list`;
-		const reply = await retryTransient(() => request(url, { clientData: type }, this.#accessToken()));
-		// eSigner answers an account without credentials of this type with an error.
-		if (!reply.ok && describe(reply).includes("Signing credentials not configured")) return [];
-		if (!reply.ok) throw new CscApiError(describe(reply), reply.status);
-		return need(reply, ["credentialIDs"], isStrings);
-	}
+/** DER certificates of a PEM file, in file order. @throws when it holds none. */
+export async function readCertificates(file: string): Promise<Buffer[]> {
+	const pem = await fs.readFile(file, "utf8");
+	const blocks = pem.matchAll(/-----BEGIN CERTIFICATE-----([^-]+)-----END CERTIFICATE-----/g);
+	const certificates = [...blocks].map(([, body]) => Buffer.from(body, "base64"));
+	if (!certificates.length) throw new Error(`${file} holds no PEM certificate`);
+	return certificates;
+}
 
-	async #malwareScanEnabled(credentialId: string): Promise<boolean> {
-		const reply = await this.#csc("/scan/settings", { credential_id: credentialId });
-		return need(reply, ["malware_scan_enabled"], isBoolean);
-	}
+const CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform";
 
-	async #oneTimePassword(credentialId: string): Promise<string> {
-		const { otp, totpSecret } = this.#options;
-		const auth = await this.#csc("/csc/v0/credentials/info", { credentialID: credentialId, authInfo: true });
-		if (field(auth.json, ["authMode"]) === "explicit" && field(auth.json, ["OTP", "type"]) === "online") {
-			// SMS credential: eSigner texts the code and only the caller can relay it.
-			await this.#csc("/csc/v0/credentials/sendOTP", { credentialID: credentialId }, { once: true });
-			if (!otp) throw new Error(`credential ${credentialId} uses SMS one-time passwords; pass an otp callback`);
-			return secret(await otp());
-		}
-		if (totpSecret) return secret(totp(totpSecret));
-		if (otp) return secret(await otp());
-		throw new Error("pass totpSecret or an otp callback to authorize signing");
-	}
+/**
+ * A 10-minute access token of `serviceAccount` for the running GitHub Actions job: the job's OIDC token, exchanged
+ * at Google STS through the workload identity pool provider `provider` (`projects/N/locations/global/
+ * workloadIdentityPools/POOL/providers/ID`), then for the service account's own token.
+ * @throws when the job lacks `permissions: id-token: write`, or Google refuses either exchange.
+ */
+export async function githubActionsAccessToken(provider: string, serviceAccount: string): Promise<string> {
+	const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: requestToken } = process.env;
+	if (!url || !requestToken) throw new Error("no GitHub OIDC token: the job needs `permissions: id-token: write`");
+	const audience = `//iam.googleapis.com/${provider}`;
+	const oidc = await retryTransient(() =>
+		request(`${url}&audience=${encodeURIComponent(audience)}`, { token: secret(requestToken) }),
+	);
+	const sts = await retryTransient(() =>
+		request("https://sts.googleapis.com/v1/token", {
+			body: {
+				grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+				audience,
+				scope: CLOUD_PLATFORM,
+				requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+				subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+				subjectToken: secret(need(oidc, ["value"], isString)),
+			},
+		}),
+	);
+	const federated = secret(need(sts, ["access_token"], isString));
+	const account = await retryTransient(() =>
+		request(
+			`https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${serviceAccount}:generateAccessToken`,
+			{
+				body: { scope: [CLOUD_PLATFORM], lifetime: "600s" },
+				token: federated,
+			},
+		),
+	);
+	return secret(need(account, ["accessToken"], isString));
+}
 
-	#accessToken(): Promise<string> {
-		this.#token ??= retryTransient(() =>
-			request(this.#env.oauth2Endpoint, {
-				client_id: this.#env.clientId,
-				grant_type: "password",
-				username: this.#options.username,
-				password: this.#options.password,
-			}),
-		).then(reply => {
-			if (!reply.ok) throw new AccessTokenError(describe(reply));
-			return secret(need(reply, ["access_token"], isString));
-		});
-		return this.#token;
+/** Access token of gcloud's active account. @throws when gcloud is missing or needs `gcloud auth login`. */
+export async function gcloudAccessToken(): Promise<string> {
+	const result = await Bun.$`gcloud auth print-access-token`.quiet().nothrow();
+	if (result.exitCode !== 0) {
+		throw new Error(`gcloud auth print-access-token failed: ${result.stderr.toString().trim()}`);
 	}
-
-	/** POSTs a CSC call; `once` for calls with side effects (billing, SMS) that must not be resent. */
-	async #csc(route: string, body: object, { once = route === "/csc/v0/signatures/signHash" } = {}): Promise<Reply> {
-		const send = () => request(`${this.#env.cscApiEndpoint}${route}`, body, this.#accessToken());
-		const reply = await (once ? send() : retryTransient(send));
-		if (!reply.ok) throw new CscApiError(describe(reply), reply.status);
-		return reply;
-	}
+	return secret(result.stdout.toString().trim());
 }
 
 // ── HTTP ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 interface Reply {
+	url: string;
 	status: number;
 	ok: boolean;
 	text: string;
@@ -318,28 +219,31 @@ interface Reply {
 	json: unknown;
 }
 
-async function request(url: string, body: object, token?: Promise<string>): Promise<Reply> {
-	const bearer = token && (await token);
+/** POSTs `body` as JSON, or GETs without one; `token` is sent as the bearer. */
+async function request(url: string, { body, token }: { body?: object; token?: string }): Promise<Reply> {
 	const response = await fetch(url, {
-		method: "POST",
-		headers: { "content-type": "application/json", ...(bearer && { authorization: `Bearer ${bearer}` }) },
-		body: JSON.stringify(body),
+		method: body ? "POST" : "GET",
+		headers: {
+			...(body && { "content-type": "application/json" }),
+			...(token && { authorization: `Bearer ${token}` }),
+		},
+		body: body && JSON.stringify(body),
 		// Overrides BUN_CONFIG_VERBOSE_FETCH, whose curl mode would print the bearer token and the body.
 		verbose: false,
 	});
 	const text = await response.text();
-	return { status: response.status, ok: response.ok, text, json: parseJson(text) };
+	return { url, status: response.status, ok: response.ok, text, json: parseJson(text) };
 }
 
 /**
  * Runs `attempt` up to four times (waiting 1 s, 3 s, 9 s) while it fails before any HTTP answer (reset, refused,
- * DNS, timeout) or answers 502–504; any other reply or error returns at once.
+ * DNS, timeout) or answers 429 or 5xx; any other reply or error returns at once.
  */
 async function retryTransient<T extends { status: number }>(attempt: () => Promise<T>): Promise<T> {
 	for (let delay = 1_000; ; delay *= 3) {
 		try {
 			const reply = await attempt();
-			if (delay > 9_000 || reply.status < 502 || reply.status > 504) return reply;
+			if (delay > 9_000 || (reply.status !== 429 && reply.status < 500)) return reply;
 		} catch (error) {
 			if (delay > 9_000 || !(error instanceof TypeError || (error instanceof Error && "code" in error))) throw error;
 		}
@@ -355,10 +259,12 @@ function parseJson(text: string): unknown {
 	}
 }
 
-/** eSigner's `error_description`, else the start of the raw reply; secrets redacted either way. */
+/** The reply's error message (OAuth `error_description`, Google `error.message`, GitHub `message`), else its start. */
 function describe(reply: Reply): string {
-	const description = field(reply.json, ["error_description"]);
-	return redact(isString(description) ? description : `HTTP ${reply.status}: ${excerpt(reply)}`);
+	const message = [["error_description"], ["error", "message"], ["message"]]
+		.map(keys => field(reply.json, keys))
+		.find(isString);
+	return redact(`${new URL(reply.url).host} answered HTTP ${reply.status}: ${message ?? excerpt(reply)}`);
 }
 
 /** The reply body, cut to an error message's length. */
@@ -393,27 +299,21 @@ function field(json: unknown, keys: readonly string[]): unknown {
 	return value;
 }
 
-/** The value at `keys` of a successful reply, checked by `guard`. */
+/**
+ * The value at `keys` of a successful reply, checked by `guard`.
+ * @throws {ApiError} when the reply is an error or lacks the value.
+ */
 function need<T>(reply: Reply, keys: readonly string[], guard: (value: unknown) => value is T): T {
+	if (!reply.ok) throw new ApiError(describe(reply), reply.status);
 	const value = field(reply.json, keys);
 	if (!guard(value)) {
-		throw new CscApiError(redact(`eSigner reply lacks ${keys.join(".")}: ${excerpt(reply)}`), reply.status);
+		const host = new URL(reply.url).host;
+		throw new ApiError(redact(`${host} reply lacks ${keys.join(".")}: ${excerpt(reply)}`), reply.status);
 	}
 	return value;
 }
 
 const isString = (value: unknown): value is string => typeof value === "string";
-const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
-const isStrings = (value: unknown): value is string[] => Array.isArray(value) && value.every(isString);
-
-/** RFC 6238 code (HMAC-SHA1, 30 s steps, 6 digits) for eSigner's base64 TOTP secret. */
-function totp(secret: string, now = Date.now()): string {
-	const counter = Buffer.alloc(8);
-	counter.writeBigUInt64BE(BigInt(Math.floor(now / 30_000)));
-	const mac = createHmac("sha1", Buffer.from(secret, "base64")).update(counter).digest();
-	const code = (mac.readUInt32BE(mac[19] & 0xf) & 0x7fffffff) % 1_000_000;
-	return String(code).padStart(6, "0");
-}
 
 // ── DER ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -492,7 +392,14 @@ const OID = {
 /** SpcPeImageData as jsign writes it: no flags, file = SpcLink.file of an empty unicode SpcString. */
 const SPC_PE_IMAGE_DATA = der.seq(tlv(0x03, Uint8Array.of(0)), der.explicit(0, der.explicit(2, tlv(0x80))));
 
-type Signer = CredentialInfo & { tsaUrl: string };
+/** What every signature embeds about its signer. */
+interface Signer {
+	/** DER certificates, signer first. */
+	certificates: Buffer[];
+	/** OID of the signature algorithm, e.g. `1.2.840.113549.1.1.11` (sha256WithRSAEncryption). */
+	signAlgo: string;
+	tsaUrl: string;
+}
 
 /** Node digest names of the hashes a timestamp authority may sign with, by DER OID encoding. */
 const DIGEST_NAMES = new Map([
@@ -501,7 +408,7 @@ const DIGEST_NAMES = new Map([
 	[der.oid("2.16.840.1.101.3.4.2.3").toString("hex"), "sha512"],
 ]);
 
-/** One file awaiting eSigner: the DER signed attributes it signs, then the output built from that signature. */
+/** One file awaiting its signature: the DER signed attributes to sign, then the output built from the signature. */
 interface Pending {
 	signedAttributes: Buffer;
 	finish(signature: Buffer, signer: Signer): Promise<Buffer>;
@@ -532,7 +439,7 @@ function prepareAuthenticode(image: PeImage, programName: string | undefined): P
 				await signedData({ content, attributes, timestampType, signature, signer }),
 			);
 			if (!new PeImage(image.file, signed).digest().equals(digest)) {
-				throw new Error(`${image.file}: the signed image no longer matches the digest eSigner signed`);
+				throw new Error(`${image.file}: the signed image no longer matches the digest that was signed`);
 			}
 			return signed;
 		},
@@ -761,15 +668,10 @@ function chainsToRoot(certificate: X509Certificate, intermediates: readonly X509
 }
 
 /**
- * The certificate eSigner signs with, checked before any signature is requested: pinned when
- * `expectedSha256` is set, valid now, and for code signing.
- * @throws when any check fails.
+ * The signing certificate, checked before any signature is requested: valid now and for code signing.
+ * @throws when either check fails.
  */
-function checkSigningCertificate(certificate: Buffer, expectedSha256: string | undefined): X509Certificate {
-	const actual = sha256(certificate).toString("hex");
-	if (expectedSha256 && actual !== expectedSha256.toLowerCase()) {
-		throw new Error(`eSigner's signing certificate has SHA-256 ${actual}, not the expected ${expectedSha256}`);
-	}
+function checkSigningCertificate(certificate: Buffer): X509Certificate {
 	const x509 = new X509Certificate(certificate);
 	const now = new Date();
 	if (now < x509.validFromDate || now > x509.validToDate) {
@@ -777,6 +679,14 @@ function checkSigningCertificate(certificate: Buffer, expectedSha256: string | u
 	}
 	if (!x509.keyUsage?.includes(OID.codeSigning)) throw new Error("the signing certificate is not for code signing");
 	return x509;
+}
+
+/** OID of the signature `certificate`'s key makes over SHA-256 as KMS signs: PKCS #1 v1.5 for RSA, else ECDSA. */
+function signatureAlgorithm(certificate: X509Certificate): string {
+	const type = certificate.publicKey.asymmetricKeyType;
+	if (type === "rsa") return "1.2.840.113549.1.1.11";
+	if (type === "ec") return "1.2.840.10045.4.3.2";
+	throw new Error(`the signing certificate has a ${type} key; only RSA and EC keys are supported`);
 }
 
 /** Parsed BER element sharing its source buffer: enough of X.690 to read certificates and timestamp replies. */
@@ -821,55 +731,45 @@ class Asn1 {
 
 // ── CLI ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const USAGE = `usage: esigner.ts sign [--sandbox] [--malware-block] [--program-name NAME] [--output-dir DIR] FILE...
-       esigner.ts sign-detached [--sandbox] [--malware-block] [--output-dir DIR] FILE...
-       esigner.ts certs [--sandbox]
-credentials: ES_USERNAME, ES_PASSWORD, ES_TOTP_SECRET (else prompts for the OTP), ES_CREDENTIAL_ID (optional)
-certificate pin: ES_CERTIFICATE_SHA256 (optional hex SHA-256 of the DER signing certificate)`;
+/**
+ * Stencil Labs, Inc.'s code signing certificate chain and its key (Cloud KMS, HSM, RSA 3072), plus the workload
+ * identity provider and service account GitHub Actions signs through (only stencil-hq/monorepo and
+ * can1357/oh-my-pi may use them). Replace the chain at renewal; a new key also needs a new `keyVersion`.
+ */
+const STENCIL = {
+	chain: path.join(import.meta.dir, "codesign-chain.pem"),
+	keyVersion:
+		"projects/stencil-base/locations/us/keyRings/codesign/cryptoKeys/stencil-labs-authenticode/cryptoKeyVersions/1",
+	workloadIdentityProvider:
+		"projects/841329421224/locations/global/workloadIdentityPools/github/providers/github-actions",
+	serviceAccount: "codesign-ci@stencil-base.iam.gserviceaccount.com",
+};
+
+const USAGE = `usage: codesign.ts sign [--program-name NAME] [--output-dir DIR] FILE...
+       codesign.ts sign-detached [--output-dir DIR] FILE...
+Signs as Stencil Labs, Inc. through Cloud KMS: under GitHub Actions with the job's OIDC token (the job needs
+\`permissions: id-token: write\`), elsewhere as gcloud's active account.`;
 
 async function main(argv: string[]): Promise<void> {
 	const { values, positionals } = parseArgs({
 		args: argv,
 		allowPositionals: true,
 		options: {
-			sandbox: { type: "boolean", default: false },
-			"malware-block": { type: "boolean", default: false },
 			"program-name": { type: "string" },
 			"output-dir": { type: "string" },
 		},
 	});
 	const [command, ...files] = positionals;
-	const signs = command === "sign" || command === "sign-detached";
-	if (!((signs && files.length) || (command === "certs" && !files.length))) throw new Error(USAGE);
-	const {
-		ES_USERNAME: username,
-		ES_PASSWORD: password,
-		ES_TOTP_SECRET,
-		ES_CREDENTIAL_ID,
-		ES_CERTIFICATE_SHA256,
-	} = process.env;
-	if (!username || !password) throw new Error(`missing ES_USERNAME or ES_PASSWORD\n${USAGE}`);
-	const signer = new ESigner({
-		username,
-		password,
-		totpSecret: ES_TOTP_SECRET || undefined,
-		otp: () => prompt("eSigner one-time password:") ?? "",
-		credentialId: ES_CREDENTIAL_ID || undefined,
-		certificateSha256: ES_CERTIFICATE_SHA256 || undefined,
-		environment: values.sandbox ? ENVIRONMENTS.sandbox : ENVIRONMENTS.production,
+	if (!((command === "sign" || command === "sign-detached") && files.length)) throw new Error(USAGE);
+	const signer = new CodeSigner({
+		keyVersion: STENCIL.keyVersion,
+		certificates: await readCertificates(STENCIL.chain),
+		accessToken: () =>
+			process.env.GITHUB_ACTIONS === "true"
+				? githubActionsAccessToken(STENCIL.workloadIdentityProvider, STENCIL.serviceAccount)
+				: gcloudAccessToken(),
 	});
-	if (command === "certs") {
-		for (const cert of (await signer.credentialInfo()).certificates) {
-			const body = cert.toString("base64").replace(/.{64}/g, "$&\n");
-			console.log(`-----BEGIN CERTIFICATE-----\n${body.trimEnd()}\n-----END CERTIFICATE-----`);
-		}
-		return;
-	}
-	const options = {
-		outputDir: values["output-dir"],
-		programName: values["program-name"],
-		malwareBlock: values["malware-block"],
-	};
+	const options = { outputDir: values["output-dir"], programName: values["program-name"] };
 	const signed =
 		command === "sign" ? await signer.signFiles(files, options) : await signer.signDetached(files, options);
 	for (const file of signed) console.log(`signed ${file}`);
@@ -878,7 +778,7 @@ async function main(argv: string[]): Promise<void> {
 if (import.meta.main) {
 	main(process.argv.slice(2)).catch((error: unknown) => {
 		// Messages only: a printed error object would show its fields and cause chain unredacted.
-		console.error(`esigner: ${redact(error instanceof Error ? error.message : String(error))}`);
+		console.error(`codesign: ${redact(error instanceof Error ? error.message : String(error))}`);
 		process.exit(1);
 	});
 }

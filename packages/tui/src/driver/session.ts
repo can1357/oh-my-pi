@@ -9,7 +9,7 @@
  * stdout and identity comes from the environment.
  */
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
-import { restoreTerminalStderr } from "@oh-my-pi/pi-utils/stderr-guard";
+import { releaseTerminalOutput } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { type DetectedTerminal, detectTerminal } from "./caps/detect";
 import type { TerminalCapabilities } from "./contract";
 import type { ProcessTerminalDriver } from "./index";
@@ -99,7 +99,7 @@ export function notifyTerminal(message: string | TerminalNotification): void {
 
 /**
  * Hand the terminal back from a crash or hard-exit path without awaiting
- * anything: stderr goes back to the terminal (fatal reports must show), and
+ * anything: stdout and stderr go back to the terminal (fatal reports must show), and
  * the running driver restores screen, cursor, input modes and raw mode.
  * Registered with postmortem once a driver has started.
  */
@@ -109,6 +109,6 @@ export function emergencyTerminalRestore(): void {
 	} catch {
 		// The terminal may already be gone.
 	} finally {
-		restoreTerminalStderr();
+		releaseTerminalOutput();
 	}
 }

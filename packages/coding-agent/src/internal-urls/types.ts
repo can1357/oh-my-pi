@@ -174,6 +174,8 @@ export interface SchemeHost {
 	crossInstanceAgents?: boolean;
 	/** The session is a subagent: `agent://all` broadcasts are refused, so they go unadvertised. */
 	subagent: boolean;
+	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
+	agentMessaging?: boolean;
 }
 
 /**

@@ -844,6 +844,14 @@ export interface StreamOptions {
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
 	/**
+	 * Keep an Anthropic subscription session's 1-hour prompt cache warm with
+	 * `cache_touch` renewals while the session is active (beta
+	 * `cache-keepalive-2026-09-03`; first-party OAuth agent-loop requests with a
+	 * `sessionId`). While a record is live the cache lapses about five minutes
+	 * after the last touch rather than an hour after the last request.
+	 */
+	anthropicCacheKeepalive?: boolean;
+	/**
 	 * Prompt-cache pre-warm (Anthropic Messages only). The provider builds the
 	 * request exactly as it would otherwise (same `onPayload` hooks, auth, and
 	 * headers, so the cache key is identical), then sends it non-streaming
@@ -909,6 +917,13 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/**
+	 * Show the progress updates a model writes between tool calls instead of
+	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
+	 * "updates"`); reasoning comes back empty. Elsewhere summaries are unchanged.
+	 * {@link hideThinkingSummary} wins.
+	 */
+	thinkingProgressUpdates?: boolean;
 	/** OpenAI Responses/Codex `text.verbosity` response detail level. */
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */

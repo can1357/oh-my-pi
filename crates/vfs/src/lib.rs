@@ -39,6 +39,7 @@ mod error;
 mod file;
 mod fs;
 mod metadata;
+pub mod msys;
 mod native;
 mod options;
 mod path;

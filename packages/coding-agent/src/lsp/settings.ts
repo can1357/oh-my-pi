@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register } from "../config/registry";
+import { combine, operatorValue, register } from "../config/registry";
 
 // LSP
 export const cfgLspEnabled = register({
@@ -43,6 +43,57 @@ export const cfgLspShared = register({
 			"Start language servers through the per-project daemon broker. Each connection gets its own server. While another omp instance in the project is running, a released server stays warm and the next connection reuses it instead of cold-starting (falls back to private servers when unavailable)",
 	},
 });
+
+export const cfgLspProjectConfig = register({
+	id: "lsp.projectConfig",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "files",
+		group: "LSP",
+		label: "Project LSP Config",
+		description:
+			"Load language-server definitions from the project (lsp.json/.lsp.* in the working directory, lsp.* under .omp/, .claude/ and other project config dirs, project-scoped plugins). Off: only user-level config applies. Project settings cannot set this",
+		// The editor writes the global layer; hide it while a project layer supplies a (disregarded) value.
+		condition: "lspProjectConfigNotProject",
+	},
+});
+
+export const cfgLspLocalBinaries = register({
+	id: "lsp.localBinaries",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "files",
+		group: "LSP",
+		label: "Project-Local LSP Binaries",
+		description:
+			"Prefer language-server binaries from project directories (node_modules/.bin, .venv/bin, venv/bin, vendor/bundle/bin, bin, …) over PATH. Off: servers resolve from PATH only. Project settings cannot set this",
+		condition: "lspLocalBinariesNotProject",
+	},
+});
+
+export const cfgLspWorkspaceDiagnostics = register({
+	id: "lsp.workspaceDiagnostics",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "files",
+		group: "LSP",
+		label: "Workspace Diagnostics",
+		description:
+			'Let lsp diagnostics with file "*" run the project\'s checkers (cargo check, npx tsc --noEmit, go build, pyright), which execute project-controlled code and config. Project settings cannot set this',
+		condition: "lspWorkspaceDiagnosticsNotProject",
+	},
+});
+
+/** Where LSP server definitions and binaries may come from, as the operator configured it (never a project layer). */
+export const cfgOperatorLspSources = operatorValue(
+	combine({ projectConfig: cfgLspProjectConfig, localBinaries: cfgLspLocalBinaries }),
+);
+
+/** `lsp.workspaceDiagnostics` from operator layers only; a repository never turns its own checkers on. */
+export const cfgOperatorLspWorkspaceDiagnostics = operatorValue(cfgLspWorkspaceDiagnostics);
 
 export const cfgLspFormatOnWrite = register({
 	id: "lsp.formatOnWrite",
