@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added Reflection as a loginable provider (OpenAI-compatible at https://api.reflection.ai/openai/v1, model Beam-1.0-501B-A23B), usable via `/login`
 - Added `resolveAnthropicApiVersion()`: Anthropic model discovery sends API version 2026-10-21 to the official API when `PI_ANTHROPIC_API_VERSION=2026-10-21` is set ([#16706](https://github.com/can1357/oh-my-pi/pull/16706) by [@H4vC](https://github.com/H4vC))
 
 ## [18.12.6] - 2026-10-21
@@ -48,7 +49,6 @@
 ### Fixed
 
 - Gemma 4 models on Google AI Studio (`google/gemma-4-31b-it`, `google/gemma-4-26b-a4b-it`, …) no longer fail every request with `Thinking budget is not supported for this model`; thinking is now toggled with `thinkingLevel` (on = `high`, off = `minimal`) ([#16350](https://github.com/can1357/oh-my-pi/issues/16350))
-- Added Reflection as a loginable provider (OpenAI-compatible at https://api.reflection.ai/openai/v1, model Beam-1.0-501B-A23B), usable via `/login`
 
 ## [18.12.2] - 2026-10-18
 
