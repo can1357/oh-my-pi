@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.3] - 2026-12-04
+
 ### Breaking Changes
 
 - Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
