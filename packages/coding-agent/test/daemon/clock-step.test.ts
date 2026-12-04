@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, IpcServer } from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { daemonClient, isolateDaemonForSmokeTest } from "../../src/daemon/client";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
@@ -90,17 +91,6 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	await harness.dispose();
 });
-
-/** `promise`'s value; fails naming `what` once `limitMs` pass without one. */
-async function within<T>(promise: Promise<T>, limitMs: number, what: string): Promise<T> {
-	const late = Promise.withResolvers<never>();
-	const timer = setTimeout(() => late.reject(new Error(`${what} still pending after ${limitMs}ms`)), limitMs);
-	try {
-		return await Promise.race([promise, late.promise]);
-	} finally {
-		clearTimeout(timer);
-	}
-}
 
 function connection(): UnitConnection & { closed: boolean } {
 	return { client: { connectionId: crypto.randomUUID(), pid: 0, build: "" }, closed: false, send() {} };
@@ -271,8 +261,9 @@ describe("daemon unit table on a stepped wall clock", () => {
 			// The last lease goes while the dropped one's grace runs: the idle timer waits out the rest of it.
 			table.release(holder, lease!);
 
-			const waitedMs = (await within(stopped, LEASE_GRACE_MS + LOAD_SLACK_MS, "the idle stop")) - droppedAt;
-			expect(waitedMs).toBeGreaterThanOrEqual(LEASE_GRACE_MS - TIMER_SLACK_MS);
+			const limitMs = LEASE_GRACE_MS + LOAD_SLACK_MS;
+			const stoppedAt = await withTimeout(stopped, limitMs, `the idle stop still pending after ${limitMs}ms`);
+			expect(stoppedAt - droppedAt).toBeGreaterThanOrEqual(LEASE_GRACE_MS - TIMER_SLACK_MS);
 		},
 	);
 
@@ -288,7 +279,13 @@ describe("daemon unit table on a stepped wall clock", () => {
 			clockOffsetMs += stepMs;
 
 			expect(table.keepsDaemonAlive()).toBe(true);
-			expect(await within(graceEnded.promise, LEASE_GRACE_MS + LOAD_SLACK_MS, "the end of the grace")).toBe(false);
+			const limitMs = LEASE_GRACE_MS + LOAD_SLACK_MS;
+			const keptAlive = await withTimeout(
+				graceEnded.promise,
+				limitMs,
+				`the end of the grace still pending after ${limitMs}ms`,
+			);
+			expect(keptAlive).toBe(false);
 		},
 	);
 
@@ -348,7 +345,8 @@ describe("daemon start waits on a stepped wall clock", () => {
 		try {
 			await Bun.sleep(STEP_AFTER_MS);
 			clockOffsetMs += STEP_MS;
-			await within(starting, LOCK_HANDOVER_TIMEOUT_MS + LOAD_SLACK_MS, "the lock wait");
+			const limitMs = LOCK_HANDOVER_TIMEOUT_MS + LOAD_SLACK_MS;
+			await withTimeout(starting, limitMs, `the lock wait still pending after ${limitMs}ms`);
 			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(LOCK_HANDOVER_TIMEOUT_MS - TIMER_SLACK_MS);
 		} finally {
 			vi.restoreAllMocks();
@@ -369,9 +367,9 @@ describe("daemon start waits on a stepped wall clock", () => {
 		try {
 			await Bun.sleep(STEP_AFTER_MS);
 			clockOffsetMs += STEP_MS;
-			expect(await within(connecting, START_TIMEOUT_MS + LOAD_SLACK_MS, "the start wait")).toContain(
-				"did not answer",
-			);
+			const limitMs = START_TIMEOUT_MS + LOAD_SLACK_MS;
+			const outcome = await withTimeout(connecting, limitMs, `the start wait still pending after ${limitMs}ms`);
+			expect(outcome).toContain("did not answer");
 			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(START_TIMEOUT_MS - TIMER_SLACK_MS);
 		} finally {
 			vi.restoreAllMocks();
@@ -391,11 +389,16 @@ describe("daemon start waits on a stepped wall clock", () => {
 		const daemon = await lingeringDaemon(lingering.pid);
 		const cleaning = cleanup();
 		try {
-			await within(daemon.shutdownAnswered, LOAD_SLACK_MS, "the shutdown request");
+			await withTimeout(
+				daemon.shutdownAnswered,
+				LOAD_SLACK_MS,
+				`the shutdown request still pending after ${LOAD_SLACK_MS}ms`,
+			);
 			const answeredAt = performance.now();
 			await Bun.sleep(STEP_AFTER_MS);
 			clockOffsetMs += STEP_MS;
-			await within(cleaning, SMOKE_DAEMON_EXIT_MS + LOAD_SLACK_MS, "the wait for the daemon's exit");
+			const limitMs = SMOKE_DAEMON_EXIT_MS + LOAD_SLACK_MS;
+			await withTimeout(cleaning, limitMs, `the wait for the daemon's exit still pending after ${limitMs}ms`);
 			expect(performance.now() - answeredAt).toBeGreaterThanOrEqual(SMOKE_DAEMON_EXIT_MS - TIMER_SLACK_MS);
 		} finally {
 			vi.restoreAllMocks();
@@ -438,7 +441,8 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 			cleanups.push(() => abort.abort());
 
 			const startedAt = performance.now();
-			const started = await within(
+			const limitMs = READY_TIMEOUT_MS + LOAD_SLACK_MS;
+			const started = await withTimeout(
 				startService(
 					session,
 					{
@@ -451,8 +455,8 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 					// Never fires: it only has the client wait for readiness itself, after the launch.
 					new AbortController().signal,
 				),
-				READY_TIMEOUT_MS + LOAD_SLACK_MS,
-				"the ready wait",
+				limitMs,
+				`the ready wait still pending after ${limitMs}ms`,
 			);
 			harness.track(...started.daemon.pids);
 			expect(started.readyTimedOut).toBe(true);
@@ -531,7 +535,8 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 		const abort = new AbortController();
 		cleanups.push(() => abort.abort());
 
-		const started = await within(
+		const limitMs = READY_TIMEOUT_MS + HANDOFF_MS + LOAD_SLACK_MS;
+		const started = await withTimeout(
 			startService(
 				session,
 				{
@@ -544,8 +549,8 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 				// Never fires: it only has the client wait for readiness itself, after the launch.
 				new AbortController().signal,
 			),
-			READY_TIMEOUT_MS + HANDOFF_MS + LOAD_SLACK_MS,
-			"the ready wait",
+			limitMs,
+			`the ready wait still pending after ${limitMs}ms`,
 		);
 		harness.track(...started.daemon.pids);
 		expect(started.readyTimedOut).toBe(true);
@@ -664,7 +669,8 @@ describe("daemon modules on a stepped wall clock", () => {
 				() => cadence.cancel(),
 				() => clearInterval(stream),
 			);
-			const flushedAt = await within(flushed.promise, maxDirtyMs + LOAD_SLACK_MS, "the flush");
+			const limitMs = maxDirtyMs + LOAD_SLACK_MS;
+			const flushedAt = await withTimeout(flushed.promise, limitMs, `the flush still pending after ${limitMs}ms`);
 			expect(flushedAt - touchedAt).toBeGreaterThanOrEqual(maxDirtyMs - TIMER_SLACK_MS);
 		},
 	);
