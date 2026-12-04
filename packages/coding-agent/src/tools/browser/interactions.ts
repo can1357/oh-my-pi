@@ -405,10 +405,14 @@ function checkClickActionable(
 	};
 	// A label's own checkbox or radio lying over it takes the label's left click in its place.
 	const control =
-		viaLabel && element.control?.matches('input[type="checkbox"], input[type="radio"]') ? element.control : null;
+		viaLabel && throughLabel && element.control?.matches('input[type="checkbox"], input[type="radio"]')
+			? element.control
+			: null;
 	const forwarded = viaLabel && Array.from(element.labels ?? []).some(forwardedBy);
+	// A hit on the host of a closed shadow root holding the element hides where the point lands inside it.
+	const closedHost = contains(topElement, element) && !topElement.contains(element);
 	const onTarget = asLabel
-		? forwardedBy(element) || (control !== null && contains(control, topElement))
+		? forwardedBy(element) || closedHost || (control !== null && contains(control, topElement))
 		: contains(element, topElement) ||
 			contains(topElement, element) ||
 			forwarded ||
@@ -429,13 +433,14 @@ function checkClickActionable(
 			coverDialog: dialog,
 		};
 	}
-	// A labelled checkbox or radio whose point shows only a box around it is clipped out of sight; a click there would
-	// miss it, so its labels take the click ({@link checkClickTarget}).
+	// A labelled checkbox or radio whose point shows only a box around it in its own tree is clipped out of sight; a
+	// click there would miss it, so its labels take the click ({@link checkClickTarget}).
 	if (
 		viaLabel &&
 		throughLabel &&
 		!forwarded &&
 		!contains(element, topElement) &&
+		!closedHost &&
 		(element.labels?.length ?? 0) > 0 &&
 		element.matches('input[type="checkbox"], input[type="radio"]')
 	) {
@@ -789,18 +794,21 @@ export async function clickElement(
 				else state.reached = true;
 			};
 			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
-			// the window's sees an event a page handler stops before it reaches the target, and one a label's own
-			// control took in the label's place.
+			// the window's sees an event a page handler stops before it reaches the target. A label's own checkbox or
+			// radio lying over it takes the label's click in its place, so it is listened on too.
 			const labelled = (el as unknown as PageElement).control;
-			const control = labelled?.matches('input[type="checkbox"], input[type="radio"]') ? labelled : null;
+			const control = labelled?.matches('input[type="checkbox"], input[type="radio"]')
+				? (labelled as unknown as typeof target)
+				: null;
+			const listened = control ? [target, control] : [target];
 			const onPage = (event: InputEvent) => {
 				const path = event.composedPath();
-				if (path.includes(el) || (control !== null && path.includes(control))) record(event);
+				if (listened.some(node => path.includes(node))) record(event);
 			};
 			const types = ["pointerdown", "mousedown", "click"];
 			const pageChanges = ["submit", "beforeunload", "pagehide"];
 			for (const type of types) {
-				target.addEventListener(type, record, true);
+				for (const node of listened) node.addEventListener(type, record, true);
 				page.addEventListener(type, onPage, true);
 			}
 			for (const type of pageChanges) page.addEventListener(type, onChange, true);
@@ -813,7 +821,7 @@ export async function clickElement(
 			state.stop = () => {
 				observer.disconnect();
 				for (const type of types) {
-					target.removeEventListener(type, record, true);
+					for (const node of listened) node.removeEventListener(type, record, true);
 					page.removeEventListener(type, onPage, true);
 				}
 				for (const type of pageChanges) page.removeEventListener(type, onChange, true);

@@ -1609,12 +1609,22 @@ ${["pe", "off", "zero", "clip"]
 <div id="veil"></div><div class="row"><input class="off" type="checkbox" id="veiled"><label for="veiled">Veiled</label></div>
 <div class="row"><input class="pe" type="checkbox" id="linked"><label for="linked"><a href="#terms">the terms</a></label></div>
 <div class="row"><textarea id="notes"></textarea><label for="notes">Notes</label></div>
+<x-closed></x-closed>
 <input type="checkbox" id="far"><div style="height: 3000px"></div><label for="far">Far</label>
 <script>
 window.changes = 0;
 window.links = 0;
 document.addEventListener("change", event => { if (event.isTrusted) changes++; });
 document.addEventListener("click", event => { if (event.target.closest("a")) { links++; event.preventDefault(); } });
+// A closed shadow root, whose host is all a hit test outside it sees: a visible checkbox and a hidden one.
+customElements.define("x-closed", class extends HTMLElement {
+	constructor() {
+		super();
+		const root = this.attachShadow({ mode: "closed" });
+		root.innerHTML = '<label><input type="checkbox">closed around</label> <input type="checkbox" id="in" style="pointer-events:none"><label for="in">closed hidden for</label>';
+		window.closedInputs = root.querySelectorAll("input");
+	}
+});
 </script>`;
 		const code = `const { elements } = await tab.observe();
 for (const element of elements.filter(element => element.role === "checkbox" && / (around|for)$/.test(element.name))) {
@@ -1629,6 +1639,7 @@ const notes = await refusal(() => tab.click('label[for="notes"]'));
 return await tab.evaluate(refusals => ({
 	checked: Array.from(document.querySelectorAll("input"), input => input.checked),
 	changes: window.changes,
+	closed: Array.from(window.closedInputs, input => input.checked),
 	links: window.links,
 	notesFocused: document.activeElement?.id === "notes",
 	...refusals,
@@ -1638,6 +1649,7 @@ return await tab.evaluate(refusals => ({
 			checked: [true, true, true, true, true, true, true, true, true, false, false, true],
 			// One trusted change per click: each one really reached its input.
 			changes: 10,
+			closed: [true, true],
 			links: 0,
 			notesFocused: false,
 			veiled: expect.stringContaining("blocked: covered by <div#veil>"),
@@ -1660,6 +1672,25 @@ return await tab.evaluate(refusals => ({
 				await handle.dispose();
 			}
 			expect(reasons).toEqual({ off: "pointer-events:none", asleep: "pointer-events:none", live: "ok" });
+		});
+	}, 30_000);
+
+	test("confirms a click its own checkbox takes over a label in a closed shadow root", async () => {
+		await withPage(async page => {
+			const label = (
+				await page.evaluateHandle(`(() => {
+	const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "closed" });
+	root.innerHTML = '<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>';
+	window.overBox = root.querySelector("input");
+	return root.querySelector("label");
+})()`)
+			).asElement();
+			if (!label) throw new Error("label missing");
+			// The input, not the label, takes the press, and the window only sees the host: nothing but the control's
+			// own listener can confirm the click.
+			await clickElement(label as ElementHandle, "label");
+			expect(await page.evaluate("window.overBox.checked")).toBe(true);
+			await label.dispose();
 		});
 	}, 30_000);
 
