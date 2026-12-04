@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed `Process.fromPid` returning `null`, and `Process.killTree`, `Process.terminate`, `Process.children`, cancelled-command cleanup and `pkill` doing nothing, on Linux systems without pidfd support (kernels before 5.3, seccomp-filtered sandboxes) ([#21370](https://github.com/can1357/oh-my-pi/pull/21370) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed `Process.terminate`'s final KILL reaching an unrelated process group that took over the group's id during the grace period (Linux and macOS), and `Process.children` returning the children of an unrelated process that took over an exited parent's pid (Linux), with or without pidfd support ([#21370](https://github.com/can1357/oh-my-pi/pull/21370) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `Process.terminate`'s final KILL reaching an unrelated process group that took over the group's id during the grace period (Linux and macOS), `Process.terminate` with `group: true` resolving `true` while a member of that group that had left the process's descendant tree (a daemon whose parent exited) was still running after ignoring TERM (Linux and macOS), and `Process.children` returning the children of an unrelated process that took over an exited parent's pid (Linux), with or without pidfd support ([#21370](https://github.com/can1357/oh-my-pi/pull/21370) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 
