@@ -239,11 +239,17 @@ describe("--session-id project lookup", () => {
 describe("caller-chosen session ids and the terminal's breadcrumb", () => {
 	useTempAgentDir("omp-explicit-id-crumb-");
 	const paneBefore = process.env.ZELLIJ_PANE_ID;
+	let stdinIsTTYBefore: PropertyDescriptor | undefined;
 	beforeEach(() => {
-		// A test process has no terminal of its own, and without one no breadcrumb is written.
+		// A test process has no terminal of its own, and without one no breadcrumb is written. The terminal id comes from
+		// `ZELLIJ_PANE_ID` only while stdin is no TTY: run from a terminal, the TTY device would name it.
+		stdinIsTTYBefore = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
 		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
 	});
 	afterEach(() => {
+		if (stdinIsTTYBefore) Object.defineProperty(process.stdin, "isTTY", stdinIsTTYBefore);
+		else Reflect.deleteProperty(process.stdin, "isTTY");
 		if (paneBefore === undefined) delete process.env.ZELLIJ_PANE_ID;
 		else process.env.ZELLIJ_PANE_ID = paneBefore;
 	});
