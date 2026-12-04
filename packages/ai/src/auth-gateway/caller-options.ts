@@ -24,6 +24,7 @@ const OPTION_TIERS = {
 	stopSequences: "client",
 	maxTokens: "client",
 	prewarm: "client",
+	toolFreeTurn: "client",
 	reasoning: "client",
 	disableReasoning: "client",
 	forceReasoningOff: "client",

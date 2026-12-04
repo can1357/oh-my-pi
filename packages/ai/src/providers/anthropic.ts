@@ -527,6 +527,25 @@ export function anthropicHostRunsTool(
 	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
 }
 
+/**
+ * Whether a request's final body (after `onPayload`) declares a tool that keeps `tool_choice: none`: the gateway's
+ * own web search while its header is on (`useUmansGatewayWebSearch`) or an MCP server the API connects to, which the
+ * provider runs itself and no client that declines its call can stop, or any typed tool (a server tool such as
+ * Anthropic's `web_search_*`, or a typed client tool, which keeps `none` too).
+ */
+function declaresHostRunTool(params: MessageCreateParamsStreaming, useUmansGatewayWebSearch: boolean): boolean {
+	const body = params as MessageCreateParamsStreaming & { mcp_servers?: unknown };
+	if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+	const tools: unknown = params.tools;
+	if (!Array.isArray(tools)) return false;
+	return tools.some(
+		tool =>
+			isRecord(tool) &&
+			((typeof tool.type === "string" && tool.type !== "custom") ||
+				(typeof tool.name === "string" && shouldUseUmansGatewayWebSearch(tool.name, useUmansGatewayWebSearch))),
+	);
+}
+
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
 	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
 }
@@ -1833,6 +1852,17 @@ const streamAnthropicOnce = (
 				if (killSwitchActive) withholdKillSwitchFields(nextParams);
 				if (nextParams.compaction) stripCompactionIncompatibleParams(nextParams);
 				if (!transport && model.compat.bedrockMessagesApi) fitBedrockAnthropicPayload(nextParams);
+				// A tool-free turn whose caller declines any tool call (`toolFreeTurn`) keeps `tool_choice: none` only
+				// while the request as sent, the hook's tools included, declares the gateway's own `web_search` while
+				// its header is on, an MCP server, or any typed tool (a server tool or a typed client tool): else
+				// it sends none, the `tool_choice` the cached messages are keyed on.
+				if (
+					options?.toolFreeTurn &&
+					nextParams.tool_choice?.type === "none" &&
+					!declaresHostRunTool(nextParams, umansGatewayWebSearchHeader !== undefined)
+				) {
+					delete nextParams.tool_choice;
+				}
 				// Vertex rawPredict carries betas in the body: the binding token follows the
 				// final params; a token the hook itself put there is left as it is.
 				const bodyBetas = nextParams.anthropic_beta ?? [];
@@ -3327,12 +3357,12 @@ function createClient(
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 
-/** The compaction request is a standalone summary call, not a generation turn. */
+/** The compaction request is a standalone summary call, not a generation turn, and forces no tool. */
 function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming): void {
 	delete params.context_management;
 	delete params.stop_sequences;
 	if (params.tool_choice?.type === "any" || params.tool_choice?.type === "tool") {
-		params.tool_choice = { type: "auto" };
+		delete params.tool_choice;
 	}
 	if (params.output_config) {
 		delete params.output_config.format;
@@ -4277,14 +4307,16 @@ function buildParams(
 				),
 			};
 		}
-		// Models that reject forced tool use (Fable/Mythos 5), and compaction
-		// requests, downgrade to auto; the tool stays available.
+		// Models that reject forced tool use (`supportsForcedToolChoice: false`, such as Fable/Mythos 5, Opus/Sonnet 5.5
+		// and MiniMax), and compaction requests, send no `tool_choice` (Anthropic's default, `auto`), as every request
+		// that forces nothing does: an explicit `auto` would change the `tool_choice` the cached messages are keyed on.
+		// The tool stays available. Any other forced choice goes out as given.
 		const choiceType = params.tool_choice?.type;
 		if (
 			(choiceType === "any" || choiceType === "tool") &&
 			(compactionRequest || !model.compat.supportsForcedToolChoice)
 		) {
-			params.tool_choice = { type: "auto" };
+			delete params.tool_choice;
 		}
 	}
 

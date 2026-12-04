@@ -262,9 +262,9 @@ describe("Anthropic preserved-thinking request shaping", () => {
 describe("Anthropic forced tool_choice", () => {
 	const named = { type: "tool", name: "get_weather" } as const;
 	it.each([
-		["claude-fable-5", named, "auto"],
-		["claude-mythos-5", "any", "auto"],
-		["claude-opus-5-5", named, "auto"],
+		["claude-fable-5", named, undefined],
+		["claude-mythos-5", "any", undefined],
+		["claude-opus-5-5", named, undefined],
 		["claude-opus-5", named, "tool"],
 	] as const)("maps %s forced choice (%j) to %s", async (id, toolChoice, wire) => {
 		const payload = await capturePayload(adaptiveModel(id), { toolChoice });
@@ -411,7 +411,7 @@ describe("MiniMax Anthropic adaptive thinking", () => {
 		expect(payload.output_config?.effort).toBe("low");
 	});
 
-	it("strips sampling params and context_management and demotes forced tool_choice on MiniMax-M4", async () => {
+	it("strips sampling params and context_management and drops forced tool_choice on MiniMax-M4", async () => {
 		const payload = await capturePayload(makeMiniMaxAnthropicModel("MiniMax-M4", "minimax"), {
 			thinkingEnabled: true,
 			reasoning: Effort.High,
@@ -425,7 +425,7 @@ describe("MiniMax Anthropic adaptive thinking", () => {
 		expect(payload.top_p).toBeUndefined();
 		expect(payload.top_k).toBeUndefined();
 		expect(payload.context_management).toBeUndefined();
-		expect(payload.tool_choice?.type).toBe("auto");
+		expect(payload.tool_choice).toBeUndefined();
 	});
 
 	it("omits tools and tool_choice when toolChoice is none on MiniMax-M4, while Claude Fable keeps none", async () => {
