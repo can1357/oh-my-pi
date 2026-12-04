@@ -300,6 +300,11 @@ export interface AgentDefinition {
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
+	/**
+	 * Allowlist of parent skills its subagents receive: exact names or `Bun.Glob` patterns, matched like
+	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` still load.
+	 */
+	skills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
 	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */

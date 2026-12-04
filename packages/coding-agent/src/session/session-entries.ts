@@ -425,6 +425,13 @@ export interface PersistedSessionInit {
 	readSummarize?: boolean;
 	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
 	memory?: boolean;
+	/**
+	 * Names in the subagent's skill list when its agent's `skills` allowlist narrowed it; cold revival restores that
+	 * list instead of rediscovering every skill. Absent when the agent declared no allowlist.
+	 */
+	skills?: string[];
+	/** Names in {@link skills} the subagent kept out of its `<skills>` listing; revival keeps them unlisted. */
+	hiddenSkills?: string[];
 	/** Effective advisor for this subagent: `"on"` = advisor-role model, else an explicit model pattern; absent = unadvised. */
 	advisor?: string;
 	/** Effective thresholds for a child with an explicit compaction override. */
