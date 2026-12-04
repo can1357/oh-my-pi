@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `from="<instant>"` to the auth `disabled "<reason>"` rule: a provider can be scheduled to turn off at a set time (for announced shutdowns), including in sessions already running
+
+### Changed
+
+- Yolo-Auto turns off on 2026-12-18 (service shutdown): it leaves `/login` and its keys stop resolving
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
