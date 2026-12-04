@@ -356,7 +356,7 @@ async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Pr
 		// Discovery found no live relay, which omp cannot tell apart from Chrome being closed, the extension missing or
 		// its native host failing; every repair stays listed. A launcher that cannot run is the one cause omp can see.
 		const launcher = relayNativeHostLauncher();
-		const noLauncher = canRunRelayNativeHostLauncher(launcher)
+		const noLauncher = (await canRunRelayNativeHostLauncher(launcher))
 			? ""
 			: `, and no runnable native host launcher at ${shortenPath(launcher)}`;
 		throw new ToolError(

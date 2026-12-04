@@ -1,7 +1,6 @@
 import * as fs from "node:fs/promises";
-import { accessSync, constants } from "node:fs";
 import * as path from "node:path";
-import { getBrowserRelayInstallRegistryFile, isEnoent, isExecutable } from "@oh-my-pi/pi-utils";
+import { getBrowserRelayInstallRegistryFile, isEnoent } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import { writeFileAtomically } from "../../../utils/atomic-file";
@@ -63,11 +62,13 @@ async function writeLauncher(file: string, platform: NodeJS.Platform, command: r
 }
 
 /** Whether this user can start the launcher: a file it may execute and, for the POSIX shell script, read. */
-export function canRunRelayNativeHostLauncher(file: string, platform: NodeJS.Platform = process.platform): boolean {
-	if (!isExecutable(file)) return false;
-	if (platform === "win32") return true;
+export async function canRunRelayNativeHostLauncher(
+	file: string,
+	platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
 	try {
-		accessSync(file, constants.R_OK);
+		if (!(await fs.stat(file)).isFile()) return false;
+		if (platform !== "win32") await fs.access(file, fs.constants.X_OK | fs.constants.R_OK);
 		return true;
 	} catch {
 		return false;
@@ -111,7 +112,7 @@ export async function writeRelayNativeHost(
 	await fs.mkdir(dir, { recursive: true });
 	await writeLauncher(launcher, platform, options.command ?? resolveCliEntryCmd());
 	// An explicit install also repairs a current launcher Chrome can no longer run; startup refreshes leave its mode.
-	if (!canRunRelayNativeHostLauncher(launcher, platform)) await fs.chmod(launcher, 0o700);
+	if (!(await canRunRelayNativeHostLauncher(launcher, platform))) await fs.chmod(launcher, 0o700);
 	const content = manifestText(launcher, extensionIds);
 	await Promise.all(
 		targets.map(async target => {
