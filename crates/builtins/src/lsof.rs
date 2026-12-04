@@ -42,6 +42,7 @@ use std::{
 	borrow::Cow,
 	cell::OnceCell,
 	collections::{HashMap, HashSet},
+	ffi::OsString,
 	fmt::Write as _,
 	io::{self, Write as _},
 	net::{IpAddr, ToSocketAddrs},
@@ -74,7 +75,7 @@ use windows as platform;
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct LsofCommand {
 	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
-	argv: Vec<String>,
+	argv: Vec<OsString>,
 }
 
 impl Process for LsofCommand {
@@ -82,9 +83,9 @@ impl Process for LsofCommand {
 
 	/// Puts a `--` ahead of the arguments so clap hands every one through,
 	/// including a later `--` that ends lsof's own option scan.
-	fn rewrite_argv(mut argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(mut argv: Vec<OsString>) -> Vec<OsString> {
 		if !argv.is_empty() {
-			argv.insert(1, "--".to_owned());
+			argv.insert(1, OsString::from("--"));
 		}
 		argv
 	}
@@ -185,9 +186,13 @@ fn help_hint() -> &'static str {
 }
 
 /// Parses `argv`, scans the processes and renders the listing.
-fn execute(argv: &[String], paths: &ShellPaths, cancel: Option<&CancellationToken>) -> Outcome {
+fn execute(argv: &[OsString], paths: &ShellPaths, cancel: Option<&CancellationToken>) -> Outcome {
+	// The selector parser is `&str`-indexed (option groups, `&arg[1..]`); a
+	// non-UTF-8 operand degrades as it always has, while the type system keeps
+	// the bytes up to this boundary.
+	let argv: Vec<String> = argv.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
 	let names = NameCache::default();
-	let options = match parse(argv, paths, cancel, &names) {
+	let options = match parse(&argv, paths, cancel, &names) {
 		Ok(Parsed::Run(options)) => options,
 		Ok(Parsed::Help) => {
 			return Outcome {

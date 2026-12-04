@@ -54,7 +54,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BStr, BString, ByteSlice, ByteVec};
 use omp_builtins::extras::{ExtraKind, Fd, Invocation, SpeechHost};
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -180,7 +180,7 @@ pub(crate) fn defers_to_path(name: &BStr, argv: &[BString]) -> bool {
 		&name.to_str_lossy(),
 		argv
 			.iter()
-			.map(|arg| arg.to_str_lossy().into_owned())
+			.map(|arg| arg.to_vec().into_os_string_lossy())
 			.collect(),
 	)
 }
@@ -258,7 +258,7 @@ pub(crate) fn invocation(
 ) -> Invocation {
 	let argv = argv
 		.iter()
-		.map(|arg| arg.to_str_lossy().into_owned())
+		.map(|arg| arg.to_vec().into_os_string_lossy())
 		.collect();
 	// Files the extra creates get the shell's `umask`, not the process's.
 	let fs = config.filesystem().with_creation_mask(Some(umask));
