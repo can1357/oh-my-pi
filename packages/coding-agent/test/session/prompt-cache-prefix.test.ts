@@ -1,0 +1,225 @@
+/**
+ * A provider's prompt cache reads a request's prefix only while it is byte-identical to the prefix an earlier request
+ * wrote: on Anthropic the tools, then the system prompt, then the messages, and a change of `tool_choice` or of the
+ * thinking parameters invalidates the cached messages. Each row drives a session against a mocked Anthropic gateway
+ * (a plain-HTTP base URL, so requests go through `globalThis.fetch`) and checks that a later request continues an
+ * earlier one, naming the first byte where it stops on failure.
+ */
+import { afterEach, expect, it, vi } from "bun:test";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { withOfficialAnthropicEndpoint } from "../helpers/anthropic-endpoint";
+import { asGlobalFetch } from "../helpers/fetch-mock";
+import { LEAN_STARTUP } from "../helpers/sdk-lean-session";
+
+// A base URL in the environment would replace the gateway's.
+withOfficialAnthropicEndpoint();
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+const GATEWAY = "http://gateway.test.local:4000";
+const MESSAGES_URL = `${GATEWAY}/v1/messages`;
+/** The bundled Anthropic models, served by {@link GATEWAY}. */
+const MODELS_YML = `providers:\n  anthropic:\n    baseUrl: ${GATEWAY}\n`;
+
+/** A `/v1/messages` request body, as far as the rows read it. */
+interface MessagesRequest {
+	model?: string;
+	system?: unknown;
+	tools?: unknown[];
+	messages: { role: string; content: unknown }[];
+	thinking?: unknown;
+	output_config?: { effort?: unknown };
+	tool_choice?: unknown;
+}
+
+/** A streamed reply of one content block, the endpoint's `turn`th. */
+function streamedAnswer(turn: number, block: Record<string, unknown>, deltas: unknown[], stopReason: string): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${turn}`,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: block },
+		...deltas.map(delta => ({ type: "content_block_delta", index: 0, delta })),
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 3 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A streamed text reply, `seen <turn>`. */
+function answer(turn: number): Response {
+	return streamedAnswer(turn, { type: "text", text: "" }, [{ type: "text_delta", text: `seen ${turn}` }], "end_turn");
+}
+
+/** Records each `/v1/messages` request body and answers it with `reply` of its 1-based number. */
+function mockMessagesFetch(reply: (turn: number) => Response = answer): MessagesRequest[] {
+	const requests: MessagesRequest[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (!url.startsWith(MESSAGES_URL)) throw new Error(`Unexpected request to ${url}`);
+			requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			return reply(requests.length);
+		}),
+	);
+	return requests;
+}
+
+/** Every text a wire value carries: text blocks, string contents and nested tool results. */
+function textOf(value: unknown): string {
+	if (typeof value === "string") return value;
+	if (Array.isArray(value)) return value.map(textOf).join("\n");
+	if (typeof value !== "object" || value === null) return "";
+	const record = value as Record<string, unknown>;
+	return [record.text, record.content].map(textOf).join("\n");
+}
+
+/** Cache breakpoints follow the end of each request, so they are left out of the comparison. */
+function withoutCacheControl(value: unknown): string {
+	return JSON.stringify(value, (key, inner) => (key === "cache_control" ? undefined : inner));
+}
+
+const CACHE_ORDER = ["tools", "system", "messages"] as const;
+const utf8 = new TextEncoder();
+
+/**
+ * Where `later` stops sending `earlier`'s prompt in cache order (each tool, system block and message without its cache
+ * breakpoints), as `byte <n> of <part> block <i>`; undefined when `later` sends all of it.
+ */
+function firstPromptDifference(earlier: MessagesRequest, later: MessagesRequest): string | undefined {
+	const items = (request: MessagesRequest) =>
+		CACHE_ORDER.flatMap(part => {
+			const value: unknown = request[part] ?? [];
+			return (Array.isArray(value) ? value : [value]).map((item: unknown, block) => ({
+				part,
+				block,
+				bytes: utf8.encode(withoutCacheControl(item)),
+			}));
+		});
+	const after = items(later);
+	let offset = 0;
+	for (const [index, was] of items(earlier).entries()) {
+		const now = after[index] ?? { part: was.part, block: was.block, bytes: new Uint8Array() };
+		let shared = 0;
+		while (shared < was.bytes.length && was.bytes[shared] === now.bytes[shared]) shared++;
+		if (now.part !== was.part || shared !== was.bytes.length || now.bytes.length !== was.bytes.length) {
+			const named = CACHE_ORDER.indexOf(now.part) < CACHE_ORDER.indexOf(was.part) ? now : was;
+			return `byte ${offset + shared} of ${named.part} block ${named.block}`;
+		}
+		offset += was.bytes.length;
+	}
+	return undefined;
+}
+
+/** `later` reads all of `earlier`'s prompt from the cache; a failure names the first byte where it stops. */
+function expectContinues(earlier: MessagesRequest | undefined, later: MessagesRequest | undefined): void {
+	if (!earlier || !later) throw new Error("Expected both requests");
+	expect(firstPromptDifference(earlier, later)).toBeUndefined();
+}
+
+interface ProcessOptions extends Omit<Partial<CreateAgentSessionOptions>, "settings"> {
+	/** The gateway's model the session runs on; claude-opus-5-5 unless given. */
+	modelId?: string;
+	settings?: Record<string, unknown>;
+}
+
+/**
+ * Runs `steps` on one process of a session in `dir`, a new session or the one in `sessionFile`, on the gateway's
+ * {@link ProcessOptions.modelId}; returns the session file.
+ */
+async function runProcess(
+	dir: TempDir,
+	sessionFile: string | undefined,
+	steps: (session: AgentSession) => Promise<void>,
+	{ modelId = "claude-opus-5-5", settings, ...options }: ProcessOptions = {},
+): Promise<string> {
+	await Bun.write(dir.join("models.yml"), MODELS_YML);
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+	const model = modelRegistry.find("anthropic", modelId);
+	if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+	const sessionManager = sessionFile
+		? await SessionManager.open(sessionFile)
+		: SessionManager.create(dir.path(), dir.join("sessions"));
+	const { session } = await createAgentSession({
+		cwd: dir.path(),
+		agentDir: dir.path(),
+		...LEAN_STARTUP,
+		authStorage,
+		modelRegistry,
+		sessionManager,
+		settings: Settings.isolated(settings),
+		model,
+		toolNames: ["read"],
+		...options,
+	});
+	try {
+		await steps(session);
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a persisted session");
+		return file;
+	} finally {
+		await session.dispose();
+		authStorage.close();
+	}
+}
+
+// A reasoning-only reply that stops at the output limit is dropped and retried with a hidden length-stop reminder. The
+// retry request carries the reminder, so a resumed process must rebuild it at the same place and continue that request.
+it("a relaunch after a length-stopped reply and its retry keeps the request prefix", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-length-stop-");
+	const retried = Promise.withResolvers<void>();
+	const requests = mockMessagesFetch(turn => {
+		if (turn === 1) {
+			return streamedAnswer(
+				turn,
+				{ type: "thinking", thinking: "" },
+				[
+					{ type: "thinking_delta", thinking: "Planning the whole task." },
+					{ type: "signature_delta", signature: "sig_length_stop" },
+				],
+				"max_tokens",
+			);
+		}
+		retried.resolve();
+		return answer(turn);
+	});
+	const sessionFile = await runProcess(dir, undefined, async session => {
+		await session.prompt("task");
+		await retried.promise;
+		await session.waitForIdle();
+	});
+	expect(requests).toHaveLength(2);
+	const retryRequest = requests[1];
+	// Precondition: the retry request carries the reminder.
+	expect(textOf(retryRequest?.messages)).toContain("output limit");
+
+	await runProcess(dir, sessionFile, async session => {
+		await session.prompt("next task");
+	});
+
+	expect(requests).toHaveLength(3);
+	expectContinues(retryRequest, requests[2]);
+}, 60_000);

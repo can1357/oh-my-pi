@@ -3853,9 +3853,11 @@ export class SessionMaintenance {
 					await this.#host.dropPersistedAssistantTurn(assistantMessage);
 					// The dropped turn spent the output cap on reasoning. Re-sending the
 					// same context re-runs the same plan into the same cap, so tell the
-					// model what happened and to act in smaller steps.
+					// model what happened and to act in smaller steps. The reminder goes
+					// onto the branch too: a resumed session rebuilds it at its place, so
+					// its first request continues the prefix the retry cached.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
+						const reminder: Message = {
 							role: "developer",
 							content: [
 								{
@@ -3869,7 +3871,9 @@ export class SessionMaintenance {
 							],
 							attribution: "agent",
 							timestamp: Date.now(),
-						});
+						};
+						this.#host.agent.appendMessage(reminder);
+						this.#host.sessionManager.appendMessage(reminder);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,

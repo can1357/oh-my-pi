@@ -6,6 +6,7 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Resuming a session after a reply that stopped at its output limit and was retried no longer makes the provider write the cached conversation again: the retry's hidden reminder is now saved with the session
 
 ## [19.4.4] - 2026-12-04
 
