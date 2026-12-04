@@ -347,7 +347,6 @@ export interface ToolSession {
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
-				| "getCompactionCount"
 			>
 		>;
 	/**
