@@ -72,7 +72,6 @@ Before `pr_checkout`, derive `$MAIN` from original cwd: `git rev-parse --show-to
 ```bash
 git fetch origin main
 git rebase origin/main
-bun install --frozen-lockfile
 ```
 
 Mechanical conflicts (formatting, import order, adjacent edits): resolve, continue. Semantic conflicts: abort, note final report, do not commit.
@@ -80,6 +79,8 @@ Mechanical conflicts (formatting, import order, adjacent edits): resolve, contin
 #### Review and fix
 
 Review for correctness, security, regressions, breaking-change impact, and new-path test coverage. Fix merge blockers only: build/test failure, obvious PR-introduced bugs, or edge cases required by the PR's goal. Do NOT taste-rewrite, unrelated-refactor, or expand scope.
+
+Only after the rebase completes cleanly and static review approves any `package.json`, `bun.lock`, or `prepare`/generator changes, install worktree-local deps before running builds/tests: `bun install --frozen-lockfile` (for untrusted external PRs, run in an isolated environment or pass `--ignore-scripts` and run only audited generators).
 
 Each fix: read existing patterns; follow `AGENTS.md` conventions; add/update behavior-change tests; run targeted area test files only—no project-wide subagent tests. End with `bun fmt` over union of edited files.
 
