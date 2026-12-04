@@ -27,7 +27,15 @@ import {
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
-import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	enforceInlineByteCap,
+	findColumnCapped,
+	OutputSink,
+	type OutputSummary,
+	saveOutputArtifact,
+	TailBuffer,
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -672,6 +680,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const cellStatus: StatusEventLog = {};
 			const cellViews: EvalViewEntry[] = [];
 			const imageNotes: string[] = [];
+			let loggedLines = 0;
 			for (const output of result.displayOutputs) {
 				if (output.type === "view") {
 					// Views only restyle text already in stdout; dropped ones still show as that text.
@@ -699,6 +708,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const dimensionNote = formatDimensionNote(resized);
 					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
 				} else if (output.type === "status") {
+					if (output.event.op === "log") loggedLines++;
 					// Kept on the cell only: a call-level copy doubled every persisted event.
 					recordStatusEvent(cellStatus, resolveStatusEvent(output.event));
 				}
@@ -722,18 +732,20 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			const logText =
+				loggedLines > 0 ? await formatLogLines(session, cellStatus.statusEvents ?? [], loggedLines) : "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
 				outputText =
 					result.cancelled || exitCode === undefined
-						? cellOutput || result.output || "[aborted]"
-						: [cellOutput, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
+						? [cellOutput || result.output || "[aborted]", logText].filter(Boolean).join("\n\n")
+						: [cellOutput, logText, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
 				outputText =
-					cellOutput ||
+					[cellOutput, logText].filter(Boolean).join("\n\n") ||
 					(images.length > 0
 						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
@@ -817,4 +829,18 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 		columnTruncatedRange: raw.columnTruncatedRange,
 		columnMax: raw.columnMax,
 	};
+}
+
+/**
+ * The cell's `log()` lines as its status display keeps them, so the model reads what the user sees. That log holds
+ * a bounded number of events ({@link recordStatusEvent}), so the lines it dropped are counted; the text is held to
+ * the inline output budget, with the whole block in an artifact when cut.
+ */
+function formatLogLines(session: ToolSession, events: readonly EvalStatusEvent[], logged: number): Promise<string> {
+	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+	const dropped = logged - lines.length;
+	if (dropped > 0) lines.unshift(`… ${dropped} earlier log() line${dropped === 1 ? "" : "s"} dropped`);
+	return enforceInlineByteCap(`log():\n${lines.join("\n")}`, {
+		saveArtifact: full => saveOutputArtifact(session, full),
+	});
 }

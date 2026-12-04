@@ -82,8 +82,8 @@ A requested unavailable runtime raises `ToolError` with the bounded, sanitized p
 
 `execute()` returns one text content block plus any image blocks. `onUpdate` streams the active cell's output and details while it runs, coalesced at 50 ms intervals.
 
-- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes.
-- Image-only success reports `(displayed N image(s); no text output)`; a cell with no visible output reports `(no output)`.
+- Text is stdout/stderr (exactly what `print` and the trailing-expression echo wrote) plus image dimension notes, then the cell's `log()` lines under `log():` as its status display keeps them (up to 200 status events, with a count of the `log()` lines it dropped), held to the inline output budget with the whole block in an artifact when cut.
+- Image-only success reports `(displayed N image(s); no text output)`; a cell with neither text nor `log()` lines reports `(no output)`.
 - A nonzero backend exit appends `[exit code N]`, marks the cell `error`, and sets `details.isError`.
 - Cancellation returns the captured output or `[aborted]`, with `details.isError=true`.
 
