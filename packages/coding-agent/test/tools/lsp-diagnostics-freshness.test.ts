@@ -729,6 +729,35 @@ describe("LSP diagnostics freshness", () => {
 		expect(reconcile).toHaveBeenCalledWith(client, expect.anything());
 	});
 
+	it("prepares deferred diagnostics after a mid-flow budget timeout", async () => {
+		const filePath = file("catch-prepare.ts");
+		const clock = installVirtualTime();
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("catch error")], null));
+		});
+		client.serverCapabilities = { executeCommandProvider: { commands: ["typescript.tsserverRequest"] } };
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockResolvedValue(0);
+		const budgetTimeout = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
+			ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
+		let interrupted = false;
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (_client, method) => {
+			if (method === "workspace/executeCommand" && !interrupted) {
+				interrupted = true;
+				budgetTimeout.abort();
+				throw new Error("budget");
+			}
+			return { success: true };
+		});
+
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		const lateResult = await awaitDeferred(late, realTimeout);
+		expect(hasMessage(lateResult.messages, "catch error")).toBe(true);
+	});
+
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
 	function lateDiagnosticsSession(setting: "lsp.diagnosticsOnWrite" | "lsp.diagnosticsOnEdit") {
 		const clock = installVirtualTime();

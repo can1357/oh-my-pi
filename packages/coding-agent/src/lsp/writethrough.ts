@@ -535,6 +535,22 @@ async function runLspWritethrough(
 		};
 	};
 	let minVersions: ServerVersionMap | undefined;
+	/** Sync/save/version work the normal path does before a deferred diagnostics read. */
+	const prepareDeferredDiagnostics = async (
+		diagnosticsServers: Array<[string, ServerConfig]>,
+		prepareSignal: AbortSignal,
+	): Promise<ServerVersionMap | undefined> => {
+		// The created-file barrier must precede didOpen, as in the normal path.
+		if (changeType === FileChangeType.Created) {
+			await reloadTypeScriptProjectsAfterCreate(cwd, diagnosticsServers, prepareSignal);
+		}
+		// Other overlays may hold dependencies changed on disk by another tool.
+		await reconcileOpenOverlays(cwd, diagnosticsServers, prepareSignal);
+		await syncFileContent(documentPath, finalContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
+		const versions = await captureOpenFileVersions(documentPath, cwd, diagnosticsServers, prepareSignal);
+		await notifyFileSaved(documentPath, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
+		return versions;
+	};
 	const commitWithoutLsp = async (servers?: Array<[string, ServerConfig]>) => {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
@@ -551,21 +567,8 @@ async function runLspWritethrough(
 				waitMs: options.deferredWaitMs,
 				signal: deferred.signal,
 				callback: deferred.onDeferredDiagnostics,
-				// This exit never reached the normal sync/save, so the delayed read needs both,
-				// plus the post-sync versions the cold-publish check keys on.
-				prepare: async signal => {
-					// The created-file barrier must precede didOpen, as in the normal path.
-					if (changeType === FileChangeType.Created) {
-						await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, signal);
-					}
-					// Other overlays may hold dependencies changed on disk by another tool;
-					// reconcile them before the saved document is synced and read.
-					await reconcileOpenOverlays(cwd, lspServers, signal);
-					await syncFileContent(documentPath, finalContent, cwd, lspServers, signal, enableDiagnostics);
-					const versions = await captureOpenFileVersions(documentPath, cwd, lspServers, signal);
-					await notifyFileSaved(documentPath, cwd, lspServers, signal, enableDiagnostics);
-					return versions;
-				},
+				// This exit never reached the normal sync/save, so the delayed read needs it.
+				prepare: signal => prepareDeferredDiagnostics(lspServers, signal),
 			});
 		}
 		return { finalContent, diagnostics: skippedDiagnostics(servers) };
@@ -734,6 +737,8 @@ async function runLspWritethrough(
 					waitMs: options.deferredWaitMs,
 					signal: deferred.signal,
 					callback: deferred.onDeferredDiagnostics,
+					// The timeout interrupted the normal sync/save; finish it for the late read.
+					prepare: signal => prepareDeferredDiagnostics(lspServers, signal),
 				});
 			}
 		}
