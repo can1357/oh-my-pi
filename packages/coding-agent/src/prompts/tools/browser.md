@@ -18,7 +18,7 @@ await browser.close({name, all, kill, timeout})
 
 BrowserTab, every helper awaited:
 navigation: url title goto back forward reload pushState
-inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract(format?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
+inspection: observe({selector?, compact?, viewportOnly?, includeAll?}) ariaSnapshot(selector?, {interactive?, compact?, urls?, diff?}) a11y extract("markdown"|"text"?, {selector?, outline?, filter?}) form(selector?) text html value attr count box styles isVisible isEnabled isChecked
 capture: screenshot({selector?, fullPage?, silent?, annotate?, format?, quality?, ifChanged?, threshold?}) diffScreenshot(baselinePath, {threshold?, output?}) pdf({path?, format?, landscape?, scale?, printBackground?, margin?, pageRanges?})
 interaction: click(selector, {button?, count?, waitUnobscured?}) dblclick(selector, {waitUnobscured?}) hover focus check uncheck type(selector, text) fill(selector, text) press(key, {selector?}) keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?}) wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView select(selector, …values) uploadFile(selector, …paths)
 waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText

@@ -497,6 +497,8 @@ Can return:
 - `context` (extra context lines injected into `<additional-context>`)
 - `preserveData` (stored on compaction entry)
 
+When several extensions handle the event, their results combine in handler order: `context` lines are concatenated, `prompt` comes from the last handler that sets it, and `preserveData` is shallow-merged by key, so a later handler's value wins for a key two handlers both set.
+
 ### `session_compact`
 
 Post-compaction notification with saved `compactionEntry` and `fromExtension` flag.

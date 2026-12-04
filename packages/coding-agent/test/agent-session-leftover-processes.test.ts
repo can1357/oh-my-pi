@@ -11,6 +11,7 @@ import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { listProcessesWithEnvPrefix, processInfo } from "@oh-my-pi/pi-natives";
 import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
 
@@ -189,6 +190,18 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect([alive(plain), alive(sub), alive(subChild)]).toEqual([true, true, true]);
+	});
+
+	it("does not suggest adopting leftovers as services when service launch is disabled", async () => {
+		const session = createSession();
+		cfgLaunchEnabled.override(session.settings, false);
+		const { plain } = await spawnLeftovers();
+
+		const [reminder] = await stopTurn(session);
+		expect(reminder).toContain(`pid ${plain} (&,`);
+		expect(reminder).not.toContain("o2ctl services add");
+		expect(reminder).toContain("stop them if no longer needed");
+		await session.dispose();
 	});
 
 	it("leaves service processes out of the reminder and the session-end kill", async () => {
