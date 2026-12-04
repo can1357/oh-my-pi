@@ -32,7 +32,15 @@ const BLOCKS = [
 	{ block: 7, url: "https://docs.example/c", title: "Docs C", owner: null, shown: true, driven: false },
 ];
 
-const ENV_KEYS = ["TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN", "PI_BROWSER_RELAY", "PI_PANEL_RELAY_URL"];
+// PI_CONFIG_DIR is cleared too, so a mocked home holds the relay's files.
+const ENV_KEYS = [
+	"TERN_PANE_SOCKET",
+	"TERN_PANE",
+	"PI_BROWSER_TERN",
+	"PI_BROWSER_RELAY",
+	"PI_PANEL_RELAY_URL",
+	"PI_CONFIG_DIR",
+];
 let savedEnv: Map<string, string | undefined>;
 
 let daemon: FakeDaemon | undefined;
@@ -364,14 +372,16 @@ describe("browser targets with the relay", () => {
 		try {
 			const tool = session();
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
-				message: expect.stringMatching(/ no native host at .* `omp browser-relay install` sets the relay up/),
+				message: expect.stringMatching(
+					/ no native host launcher at ~.* `omp browser-relay install --no-chrome` to register the native host without touching Chrome, .* otherwise `omp browser-relay install` sets the relay up/,
+				),
 			});
 			const launcher = relayNativeHostLauncher();
 			await fs.mkdir(path.dirname(launcher), { recursive: true });
 			await Bun.write(launcher, "");
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
-					/ its native host is installed\. .* run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome/,
+					/ the native host launcher exists\. .* run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome/,
 				),
 			});
 		} finally {
