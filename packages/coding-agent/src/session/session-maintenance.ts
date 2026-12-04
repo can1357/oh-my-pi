@@ -659,24 +659,29 @@ interface ArchiveReader {
 	withoutFrames: boolean;
 	/** It takes image input, so frames reach it as images. */
 	readsImages: boolean;
-	/** Both flags as one value, for caches and scan bookkeeping. */
-	key: `${boolean}:${boolean}`;
+	/** All three flags as one value, for caches and scan bookkeeping. */
+	key: `${boolean}:${boolean}:${boolean}`;
 }
 
 function archiveReader(model: Model): ArchiveReader {
 	const excludeThinking = !snapcompact.readerIncludesThinking(model);
 	const readsImages = sendsImageInputOnWire(model);
 	const withoutFrames = !readsImages || snapcompact.readerTakesArchiveText(model);
-	return { excludeThinking, withoutFrames, readsImages, key: `${excludeThinking}:${withoutFrames}` };
+	return {
+		excludeThinking,
+		withoutFrames,
+		readsImages,
+		key: `${excludeThinking}:${withoutFrames}:${readsImages}`,
+	};
 }
 
 /**
- * Whether `reader`, a reader of text in place of frames, keeps `archive`'s frames instead. An archive without kept
- * source text (written before `Archive.text`, or by an extension) reads as its text edges alone, its imaged middle
- * dropped, so a reader that takes images keeps its frames.
+ * Whether `reader`, a reader of text in place of frames, keeps `archive`'s frames instead. An archive with frames but
+ * without kept source text (written before `Archive.text`, or by an extension) reads as its text edges alone, its
+ * imaged middle dropped, so a reader that takes images keeps its frames.
  */
 function keepsFrames(reader: ArchiveReader, archive: snapcompact.Archive): boolean {
-	return reader.withoutFrames && reader.readsImages && archive.text === undefined;
+	return reader.withoutFrames && reader.readsImages && archive.text === undefined && archive.frames.length > 0;
 }
 
 /**
