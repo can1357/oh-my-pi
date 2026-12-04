@@ -504,9 +504,11 @@ const check = ${checkClickActionable.toString()};
 const contains = ${composedContains.toString()};
 const describe = ${describeCover.toString()};
 const result = check(el, flags, contains, describe, interactive);
-if (flags.labelHint && !result.ok && ${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
+if (flags.labelHint && !result.ok) {
 	try {
-		result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive));
+		if (${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
+			result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive));
+		}
 	} catch {}
 }
 return result;`,
