@@ -131,7 +131,7 @@ interface RequestWithRecord extends HTTPRequest {
 
 /** A response body loaded on demand and capped to `RESPONSE_BODY_LIMIT_BYTES`. */
 export interface NetworkResponseBody {
-	/** UTF-8 text for textual content types (`isTextualBody`), base64 bytes otherwise. */
+	/** UTF-8 text for textual content types, base64 bytes otherwise. */
 	value: string | { base64: string };
 	/** Response Content-Type, `application/octet-stream` when absent. */
 	contentType: string;
@@ -139,7 +139,7 @@ export interface NetworkResponseBody {
 	truncated: boolean;
 	/** Full (uncapped) body size in bytes. */
 	bytes: number;
-	/** Whether `value` is text, per `isTextualBody`. */
+	/** Whether `contentType` is textual per `isTextualContentType`. */
 	isText: boolean;
 }
 
@@ -816,7 +816,7 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 	const truncated = bytes > RESPONSE_BODY_LIMIT_BYTES;
 	const capped = truncated ? buffer.subarray(0, RESPONSE_BODY_LIMIT_BYTES) : buffer;
 	const contentType = headerValue(response.headers(), "content-type") ?? "application/octet-stream";
-	const isText = isTextualBody(contentType, capped, truncated);
+	const isText = isTextualContentType(contentType);
 	return {
 		value: isText ? capped.toString("utf8") : { base64: capped.toString("base64") },
 		contentType,
@@ -824,23 +824,6 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 		bytes,
 		isText,
 	};
-}
-
-/**
- * Whether a body reads as text: its type is textual, or the Content-Type declares a charset and the bytes are valid
- * UTF-8, so a binary body mislabelled with a charset stays base64. Chromium hands over a body it reads as text already
- * decoded from its declared charset, so `bytes` are UTF-8 whatever the charset names (`charset=utf-16le` included). A
- * body cut at the limit may end inside a character.
- */
-function isTextualBody(contentType: string, bytes: Buffer, truncated: boolean): boolean {
-	if (isTextualContentType(contentType)) return true;
-	if (!/;\s*charset\s*=/i.test(contentType)) return false;
-	try {
-		new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: truncated });
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 /** Whether a Content-Type carries text (text/*, JSON, NDJSON, GraphQL, XML, JavaScript, form-encoded, SVG). */
