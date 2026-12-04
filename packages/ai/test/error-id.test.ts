@@ -107,6 +107,7 @@ describe("error-id classification", () => {
 
 	it.each([
 		"ETIMEDOUT",
+		"EPROTO",
 		"ECONNRESET",
 		"ECONNREFUSED",
 		"ECONNABORTED",
@@ -134,6 +135,7 @@ describe("error-id classification", () => {
 		"Upstream response stream was interrupted",
 		"Upstream stream ended before terminal chunk",
 		"Client network socket disconnected before secure TLS connection was established",
+		"EPROTO: The TLS handshake failed. Does the server speak TLS on this port?",
 	])("classifies statusless stream-drop families as transient + retryable on both paths: %s", errorMessage => {
 		const id = AIError.classifyMessage(message({ errorMessage }));
 		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
