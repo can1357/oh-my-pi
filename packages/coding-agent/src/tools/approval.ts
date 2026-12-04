@@ -6,7 +6,14 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	prompt,
+	relativePathWithinNormalizedRoot,
+	sanitizeText,
+	toError,
+	UNRESOLVABLE_EQUIVALENT_PATH,
+} from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -573,8 +580,12 @@ function restrictionSubjects(
 		for (const target of targets) {
 			const treeFolder = approvalTreeSearchFolderKey(target);
 			const subject = treeFolder ?? target;
-			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator.
-			if (path.isAbsolute(subject)) {
+			// Re-keyed: the path resolves symlinks and drops a directory key's trailing separator. A target
+			// that could not be resolved is already its own key; resolving it again would read the sentinel's
+			// leading `..` as a real path and turn it into something that matches no folder.
+			if (subject === UNRESOLVABLE_EQUIVALENT_PATH) {
+				subjects.push({ path: subject, recursive: false });
+			} else if (path.isAbsolute(subject)) {
 				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
 			}
 		}
@@ -620,6 +631,12 @@ export function restrictedFolderReason(
 	}
 	if (folders.length === 0) return undefined;
 	for (const subject of restrictionSubjects(tool, args, restrictions.cwd)) {
+		// A symlink cycle has no physical destination, so whether it lands in a restricted folder cannot
+		// be judged. Its key matches no folder — which would otherwise read as "outside all of them" and
+		// let yolo allow the call — so it prompts instead.
+		if (subject.path === UNRESOLVABLE_EQUIVALENT_PATH) {
+			return "Restricted folder: the target path cannot be resolved (symlink cycle)";
+		}
 		for (const { key, label } of folders) {
 			if (isWithinFolder(key, subject.path) || (subject.recursive && isWithinFolder(subject.path, key))) {
 				return `Restricted folder: ${sanitizeText(shortenPath(label))}`;

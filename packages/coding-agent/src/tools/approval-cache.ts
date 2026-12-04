@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
-import { getAgentDir, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
+import { getAgentDir, logger, resolveEquivalentPath, UNRESOLVABLE_EQUIVALENT_PATH } from "@oh-my-pi/pi-utils";
 
 export const APPROVAL_CACHE_FILENAME = "approval-cache.db";
 
@@ -110,10 +110,18 @@ function caseFold(resolved: string): string {
 
 /**
  * Cache key for a filesystem target: absolute, symlinks resolved (through the deepest existing
- * ancestor for a path that does not exist yet), case-folded on Windows.
+ * ancestor for a path that does not exist yet, following a final symlink whose target does not exist
+ * yet to where the write would create it), case-folded on Windows.
+ *
+ * A symlink cycle has no physical destination. Its key is the raw {@link UNRESOLVABLE_EQUIVALENT_PATH}
+ * sentinel — not the link's lexical path, and not case-folded — so it matches no folder, no remembered
+ * grant, and no previously approved path. Callers that only allow a call when its key sits inside an
+ * approved folder therefore fail closed on it.
  */
 export function approvalCacheKeyForPath(target: string): string {
-	return caseFold(resolveEquivalentPath(target, { throughMissing: true }));
+	const resolved = resolveEquivalentPath(target, { throughMissing: true });
+	if (resolved === UNRESOLVABLE_EQUIVALENT_PATH) return resolved;
+	return caseFold(resolved);
 }
 
 /** Cache key for a directory grant: {@link approvalCacheKeyForPath} plus a trailing separator. */

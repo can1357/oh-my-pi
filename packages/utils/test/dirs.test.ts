@@ -13,6 +13,7 @@ import {
 	relativePathWithinRoot,
 	resolveEquivalentPath,
 	setProjectDir,
+	UNRESOLVABLE_EQUIVALENT_PATH,
 } from "@oh-my-pi/pi-utils/dirs";
 
 const originalProjectDir = fs.realpathSync(process.cwd()).replace(/^\/private(?=\/)/, "");
@@ -145,6 +146,142 @@ describe("getTestTempDir", () => {
 });
 
 describe("resolveEquivalentPath", () => {
+	/** A symlink chain `realpath` cannot follow because its final target does not exist yet. */
+	function dangling(temp: string): { secret: string; link: string; target: string } | undefined {
+		const secret = path.join(temp, "secret");
+		fs.mkdirSync(secret);
+		const link = path.join(temp, "out");
+		const target = path.join(secret, "new.txt");
+		try {
+			fs.symlinkSync(target, link);
+		} catch {
+			return undefined; // Symlinks unavailable on this host.
+		}
+		return { secret, link, target };
+	}
+
+	it("follows a dangling symlink to the path a write would create, not the link's own name", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-link-"));
+		try {
+			const made = dangling(temp);
+			if (!made) return;
+			const { secret, link, target } = made;
+			const resolved = resolveEquivalentPath(link, { throughMissing: true });
+			expect(resolved).toBe(path.join(fs.realpathSync(secret), "new.txt"));
+			expect(resolved).not.toBe(path.resolve(link));
+			// The same shape without the link: a missing file under a real directory keeps its suffix.
+			expect(resolveEquivalentPath(target, { throughMissing: true })).toBe(resolved);
+			// Without `throughMissing` the path does not exist, so it stays lexical.
+			expect(resolveEquivalentPath(link)).toBe(path.resolve(link));
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves a dangling symlink's relative target against the link's parent", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-relative-"));
+		try {
+			const secret = path.join(temp, "secret");
+			fs.mkdirSync(secret);
+			const link = path.join(temp, "out");
+			try {
+				fs.symlinkSync(path.join("secret", "new.txt"), link);
+			} catch {
+				return;
+			}
+			expect(resolveEquivalentPath(link, { throughMissing: true })).toBe(
+				path.join(fs.realpathSync(secret), "new.txt"),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("follows a symlink whose target climbs back through another symlink", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-dotdot-"));
+		try {
+			const secret = path.join(temp, "secret");
+			const ws = path.join(temp, "ws");
+			fs.mkdirSync(secret);
+			fs.mkdirSync(ws);
+			const link = path.join(ws, "back");
+			try {
+				// `sec` is a directory link, so the `..` is resolved after it is followed, not before.
+				fs.symlinkSync(`..${path.sep}secret`, path.join(ws, "sec"));
+				// Not `path.join`: it cancels `..` before the link is created, and the `..` is the point.
+				fs.symlinkSync(`sec${path.sep}..${path.sep}secret${path.sep}back.txt`, link);
+			} catch {
+				return;
+			}
+			expect(resolveEquivalentPath(link, { throughMissing: true })).toBe(
+				path.join(fs.realpathSync(secret), "back.txt"),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("follows a chain of dangling symlinks to the file a write would create", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-chain-"));
+		try {
+			const secret = path.join(temp, "secret");
+			fs.mkdirSync(secret);
+			const inner = path.join(temp, "inner");
+			const outer = path.join(temp, "outer");
+			try {
+				fs.symlinkSync(path.join(secret, "new.txt"), inner);
+				fs.symlinkSync(inner, outer);
+			} catch {
+				return;
+			}
+			expect(resolveEquivalentPath(outer, { throughMissing: true })).toBe(
+				path.join(fs.realpathSync(secret), "new.txt"),
+			);
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("does not invent a destination past a symlink whose target directory does not exist", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-dangling-deep-"));
+		try {
+			const secret = path.join(temp, "secret");
+			fs.mkdirSync(secret);
+			const link = path.join(temp, "twomiss");
+			try {
+				// `secret/no` does not exist, so `open` fails with ENOENT and creates nothing.
+				fs.symlinkSync(path.join(secret, "no", "such.txt"), link);
+			} catch {
+				return;
+			}
+			const resolved = resolveEquivalentPath(link, { throughMissing: true });
+			expect(resolved).toBe(UNRESOLVABLE_EQUIVALENT_PATH);
+			expect(resolved).not.toBe(path.join(fs.realpathSync(secret), "no", "such.txt"));
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
+	it("does not report a symlink cycle as the link's own lexical path", () => {
+		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-symlink-cycle-"));
+		try {
+			const a = path.join(temp, "a");
+			const b = path.join(temp, "b");
+			try {
+				fs.symlinkSync("b", a);
+				fs.symlinkSync("a", b);
+			} catch {
+				return;
+			}
+			const resolved = resolveEquivalentPath(a, { throughMissing: true });
+			expect(resolved).toBe(UNRESOLVABLE_EQUIVALENT_PATH);
+			expect(resolved).not.toBe(path.resolve(a));
+			expect(resolved).not.toBe(path.resolve(b));
+		} finally {
+			fs.rmSync(temp, { recursive: true, force: true });
+		}
+	});
+
 	it("resolves a missing path through its deepest existing ancestor only when asked", () => {
 		const temp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-through-missing-"));
 		try {

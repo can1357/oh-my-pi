@@ -174,8 +174,151 @@ export interface EquivalentPathOptions {
 	/**
 	 * Resolve a path that does not exist yet through its deepest existing ancestor, keeping the
 	 * missing suffix, so a symlinked parent canonicalizes the same before and after the path appears.
+	 *
+	 * A symlink whose target does not exist yet is followed too: `open`/`write` create that target,
+	 * so the equivalent path is where the bytes land, not the link's own name. Relative targets
+	 * resolve against the link's parent; absolute targets stay absolute. A cycle has no physical
+	 * destination, so the result is {@link UNRESOLVABLE_EQUIVALENT_PATH} rather than the link's own
+	 * lexical path, which a caller could otherwise mistake for a safe location.
 	 */
 	throughMissing?: boolean;
+}
+
+/** `open` follows this many links before giving up; past it a chain is a cycle or hostile. */
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Stand-in for a path whose physical destination cannot be judged (a symlink cycle, or a chain past
+ * {@link MAX_SYMLINK_HOPS}). It is not a path on any platform: it contains `..` segments, so it is
+ * inside no directory a caller compares against, and it never equals the symlink's lexical path.
+ */
+export const UNRESOLVABLE_EQUIVALENT_PATH = `${path.sep}..${path.sep}..${path.sep}omp-unresolvable-symlink`;
+
+/**
+ * Where a not-yet-existing path physically lands once `throughMissing` is set.
+ *
+ * `realpath` stops at the first missing component and reports the same `ENOENT` for "nothing here"
+ * and "a symlink whose target is not there yet". A write follows the second, so the walk follows every
+ * symlink it reaches — a relative target against the link's parent, an absolute target as given — and
+ * keeps walking the suffix from there. A missing suffix under a directory that exists is a real
+ * destination: `Bun.write` creates the directories in between and then the file, whether or not a
+ * symlink stands between the path and that directory. A symlink whose own target runs past a directory
+ * that does not exist yet is not: the write fails with ENOENT and creates nothing, so the result is
+ * {@link UNRESOLVABLE_EQUIVALENT_PATH} rather than a plausible path that lands nowhere. A cycle, or a
+ * chain longer than {@link MAX_SYMLINK_HOPS}, returns the same.
+ */
+
+/**
+ * Follow `linkText` the way `open` does, one component at a time, so `..` climbs out of a directory
+ * only after that directory's own symlinks have been entered.
+ *
+ * `landed` is the deepest component that exists. `pending` is what comes after it: the final name a
+ * write would create, or several names when the link runs on past a directory that is not there yet.
+ * The walk stops at the first missing component, so `pending` is never itself a symlink to resolve.
+ */
+function climbLinkTarget(linkText: string): { landed: string; pending: string[] } | undefined {
+	const pending: string[] = [];
+	let current = path.parse(linkText).root;
+	for (const part of linkText.split(path.sep)) {
+		if (part === "" || part === ".") continue;
+		if (pending.length > 0) {
+			pending.push(part);
+			continue;
+		}
+		if (part === "..") {
+			const parent = path.dirname(current);
+			if (parent === current) continue;
+			// The directory being climbed out of may be reached through a symlink, and `..` leaves its real
+			// parent. A directory that cannot be resolved has no parent to climb to.
+			try {
+				current = path.dirname(fs.realpathSync(current));
+			} catch {
+				return undefined;
+			}
+			continue;
+		}
+		const next = path.join(current, part);
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(next);
+		} catch {
+			pending.push(part);
+			continue;
+		}
+		// A symlink whose target exists is entered, so the components after it — including `..` — are
+		// resolved from its target rather than from the directory the link itself sits in. One whose
+		// target does not exist yet is left as is: the caller expands it, since the write follows it.
+		if (stat.isSymbolicLink()) {
+			try {
+				current = fs.realpathSync(next);
+				continue;
+			} catch {
+				// Dangling: fall through and keep the link's own path.
+			}
+		}
+		current = next;
+	}
+	return { landed: current, pending };
+}
+
+function resolveThroughMissing(resolvedPath: string): string {
+	const seen = new Set<string>();
+	let current = resolvedPath;
+	const missing: string[] = [];
+	for (let hops = 0; hops <= MAX_SYMLINK_HOPS; hops++) {
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(current);
+		} catch (error) {
+			if (!isEnoent(error) && !isEnotdir(error)) return UNRESOLVABLE_EQUIVALENT_PATH;
+			const parent = path.dirname(current);
+			if (parent === current) return path.join(resolvedPath, ...missing);
+			missing.unshift(path.basename(current));
+			current = parent;
+			continue;
+		}
+		if (stat.isSymbolicLink()) {
+			// Only the links still being expanded count as a cycle. A link reached again after its own
+			// expansion finished (two chains joining) is not one, so it is dropped once the walk moves on.
+			if (seen.has(current)) return UNRESOLVABLE_EQUIVALENT_PATH;
+			seen.add(current);
+			const expanding = current;
+			let target: string;
+			try {
+				target = fs.readlinkSync(current);
+			} catch {
+				return UNRESOLVABLE_EQUIVALENT_PATH;
+			}
+			// Walk the link text one component at a time. `path.resolve` would cancel `..` lexically, but
+			// the kernel cancels it only after entering the directory, so a `..` that climbs out of a
+			// symlinked directory lands in that directory's real parent, not the link's.
+			// Joining normalizes `dir/..` away, and that `..` has to be walked after `dir` is entered
+			// because `dir` may be a symlink. Concatenating keeps every component for the walk below.
+			const linkText = path.isAbsolute(target) ? target : `${path.dirname(current)}${path.sep}${target}`;
+			const climbed = climbLinkTarget(linkText);
+			if (!climbed) return UNRESOLVABLE_EQUIVALENT_PATH;
+			// A suffix appended after the link is re-resolved wherever the link lands, and a write creates
+			// the directories in it. The link text itself is not: only its deepest existing component can be
+			// followed, and more than one component past that is a directory the write cannot create.
+			current = climbed.landed;
+			if (climbed.pending.length > 1) return UNRESOLVABLE_EQUIVALENT_PATH;
+			if (climbed.pending.length === 1) current = path.join(current, climbed.pending[0]);
+			if (missing.length > 0) {
+				current = path.join(current, ...missing);
+				missing.length = 0;
+			}
+			seen.delete(expanding);
+			continue;
+		}
+		// Existing non-link: `realpath` folds the symlinks above it, then the missing suffix (which
+		// cannot itself be a link, or the walk would still be following it) is where the write lands.
+		try {
+			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
+		} catch {
+			return UNRESOLVABLE_EQUIVALENT_PATH;
+		}
+	}
+	return UNRESOLVABLE_EQUIVALENT_PATH;
 }
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
@@ -187,19 +330,7 @@ export function resolveEquivalentPath(inputPath: string, options?: EquivalentPat
 	} catch {
 		if (!options?.throughMissing) return resolvedPath;
 	}
-	const missing: string[] = [];
-	let current = resolvedPath;
-	for (;;) {
-		const parent = path.dirname(current);
-		if (parent === current) return resolvedPath;
-		missing.unshift(path.basename(current));
-		current = parent;
-		try {
-			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
-		} catch {
-			// Keep walking: a higher ancestor may exist.
-		}
-	}
+	return resolveThroughMissing(resolvedPath);
 }
 
 function comparablePath(inputPath: string, options?: EquivalentPathOptions): string {

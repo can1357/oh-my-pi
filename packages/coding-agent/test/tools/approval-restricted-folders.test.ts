@@ -143,6 +143,48 @@ describe("restricted folder resolution", () => {
 		}
 		expect(yolo(read, { path: "link/secret.txt" }).policy).toBe("prompt");
 	});
+
+	it("prompts for a dangling symlink whose target a write would create inside the folder", () => {
+		const read = pathTool("read", "read");
+		const out = path.join(cwd, "out");
+		try {
+			// `restricted/new.txt` does not exist. `realpath` stops at the link, but the write follows it.
+			fs.symlinkSync(path.join(restricted, "new.txt"), out);
+		} catch {
+			return; // Symlinks unavailable on this host.
+		}
+		const key = approvalTargetKey(cwd, out)!;
+		expect(key.startsWith(approvalDirectoryKey(restricted))).toBe(true);
+		expect(key).not.toBe(path.resolve(out));
+		// A plain not-yet-existing file (no symlink) is keyed the same way, under its real parent.
+		expect(approvalTargetKey(cwd, path.join(restricted, "new.txt"))).toBe(key);
+		expect(yolo(read, { path: out }).policy).toBe("prompt");
+		expect(yolo(read, { path: "out" }).reason).toStartWith("Restricted folder: ");
+		// The sibling outside the folder is still not restricted.
+		expect(yolo(read, { path: path.join(cwd, "plain", "new.txt") }).policy).toBe("allow");
+	});
+
+	it("does not treat a symlink cycle as a path outside the restricted folder", () => {
+		const read = pathTool("read", "read");
+		const a = path.join(cwd, "cycle-a");
+		const b = path.join(cwd, "cycle-b");
+		try {
+			fs.symlinkSync("cycle-b", a);
+			fs.symlinkSync("cycle-a", b);
+		} catch {
+			return;
+		}
+		const key = approvalTargetKey(cwd, a)!;
+		expect(key).not.toBe(path.resolve(a));
+		expect(key).not.toBe(path.resolve(b));
+		// No physical destination, so it matches no folder — including the restricted one — and the
+		// key is not one a grant for the link's own path could have recorded.
+		expect(key.startsWith(approvalDirectoryKey(restricted))).toBe(false);
+		expect(key.startsWith(approvalDirectoryKey(cwd))).toBe(false);
+		// A cycle has no physical destination, so it cannot be judged as outside the folder. Yolo prompts
+		// rather than allowing it.
+		expect(yolo(read, { path: a }).policy).toBe("prompt");
+	});
 });
 
 describe("restricted folder wrapper gate", () => {
