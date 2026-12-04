@@ -627,7 +627,7 @@ export const cfgTodoMidRunNudges = register({
 		group: "Todos",
 		label: "Mid-Run Todo Nudges",
 		description:
-			"How often a long turn is reminded to update its todo list while it keeps changing things; needs Todo Reminders on",
+			"Requires Todo Reminders. How often a long turn is reminded to update its todo list while it keeps changing things",
 		options: [
 			{ value: "off", label: "Off", description: "Never nudge mid-run" },
 			{
