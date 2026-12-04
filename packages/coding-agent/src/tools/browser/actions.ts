@@ -419,8 +419,9 @@ async function openBrowser(
 ): Promise<AgentToolResult<unknown>> {
 	const opener = tabOpener(session);
 	const held = getTab(name);
-	// Another agent's tab under the name is refused before an engine is installed or a browser discovered.
-	if (held) claimTabName(held, opener, "reuse");
+	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
+	// ancestor's when `app: "webkit"` would move it to another browser.
+	if (held) claimTabName(held, opener, params.app === "webkit" && held.kindTag !== "webkit" ? "replace" : "reuse");
 	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
 	const resolved = await resolveBrowserKind(params, session);
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;

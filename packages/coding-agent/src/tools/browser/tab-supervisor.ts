@@ -612,14 +612,16 @@ export type TabOpener = Pick<
  * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
  * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
  * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
- * tab would belong to the caller and close the page the ancestor may still be using.
+ * tab would belong to the caller and close the page the ancestor may still be using. A tab already being closed holds
+ * no claim: the open joins its release and opens its own, as on any dead tab.
  *
  * The tab's creator is an ancestor when the caller's transcript sits in the creator's session tree, which holds
  * however the agents between them were parked, revived or restored, or, for agents without transcripts, when its
  * session key is among the live spawners the caller descends from.
  */
 export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
-	if (!tab.ownerSessionId || !opener.ownerSessionId || tab.ownerSessionId === opener.ownerSessionId) return;
+	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
+	if (tab.ownerSessionId === opener.ownerSessionId) return;
 	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
 	const ancestor =
 		(tab.ownerSessionFile !== undefined &&
