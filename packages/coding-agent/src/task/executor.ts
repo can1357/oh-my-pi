@@ -2925,10 +2925,11 @@ const MAX_PROMPT_DISPATCH_ATTEMPTS = 4;
 const PROMPT_DISPATCH_IDLE_TIMEOUT_MS = 5_000;
 
 class PromptDispatchError extends Error {}
+class RequestCapError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
-	return err instanceof PromptDispatchError || err instanceof CostCapError;
+	return err instanceof PromptDispatchError || err instanceof CostCapError || err instanceof RequestCapError;
 }
 
 /**
@@ -2984,7 +2985,6 @@ async function driveSessionToResult(
 		const refusal = session.requestCapRefusal;
 		return refusal !== refusalBefore ? refusal : undefined;
 	};
-	const modelCallCapReached = (): boolean => requestCapRefusal()?.code === "model_call_cap";
 	const checkAbort = () => {
 		if (abortSignal.aborted) {
 			aborted = monitor.isAbortedRun();
@@ -3010,6 +3010,9 @@ async function driveSessionToResult(
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
+			// A new prompt would reset the session's model-call count. Stop before it can dispatch.
+			const refusalBeforeSend = requestCapRefusal();
+			if (refusalBeforeSend?.code === "model_call_cap") throw new RequestCapError(refusalBeforeSend.message);
 			if (forceFinalYield) monitor.markFinalYieldForced(true);
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
@@ -3018,9 +3021,7 @@ async function driveSessionToResult(
 				if (!(err instanceof PromptDroppedError)) throw err;
 			}
 			const refusal = requestCapRefusal();
-			// Stop this dispatch without retrying; the run outcome below reports the refusal.
-			if (refusal?.code === "model_call_cap") return;
-			if (refusal) throw new CostCapError(refusal);
+			if (refusal) throw new RequestCapError(refusal.message);
 			if (forceFinalYield) monitor.markFinalYieldForced(false);
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
@@ -3088,7 +3089,6 @@ async function driveSessionToResult(
 			let retryCount = 0;
 			let retriesForced = false;
 			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
-				if (modelCallCapReached()) break;
 				// A budget stop collapses the reminder ladder to a single forced
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
@@ -3157,15 +3157,6 @@ async function driveSessionToResult(
 			}
 		};
 
-		// A model-call refusal can stop the run behind a yield before owner work that would supersede it is
-		// delivered; that yield is stale. A suppressed (acknowledged or `wait`-watched) job never delivers, and
-		// a completed workpool item is final: `yield` refuses to take it again.
-		let modelCallCapRefusedAfterYield = false;
-		const yieldSupersedable = (): boolean =>
-			monitor.yieldCalled() &&
-			session.getWorkPoolYieldItems().length === 0 &&
-			((session.wakeSources?.jobs.length ?? 0) > 0 || session.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE));
-
 		// Yield ladder + quiescence barrier (structured concurrency), one
 		// loop: a turn without a yield first waits for its run to end, then
 		// spends reminders only after there is nothing left to wait for.
@@ -3195,16 +3186,8 @@ async function driveSessionToResult(
 		const settle = async (): Promise<void> => {
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
-				if (modelCallCapReached()) {
-					modelCallCapRefusedAfterYield = yieldSupersedable();
-					break;
-				}
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
-					if (modelCallCapReached()) {
-						modelCallCapRefusedAfterYield = yieldSupersedable();
-						break;
-					}
 					if (
 						!monitor.yieldCalled() &&
 						(monitor.budgetStopRequested() ||
@@ -3265,7 +3248,7 @@ async function driveSessionToResult(
 			const delivered = structured
 				? monitor.yieldCalled()
 				: session.getLastAssistantMessage()?.stopReason === "stop";
-			if (!delivered || abortSignal.aborted || monitor.budgetStopRequested() || modelCallCapReached()) break;
+			if (!delivered || abortSignal.aborted || monitor.budgetStopRequested()) break;
 			if (stepReports) {
 				const report = stepReport(monitor, structured, stepYieldStart);
 				if (report?.trim()) await awaitAbortable(sendStepReport(stepReports, report));
@@ -3326,12 +3309,6 @@ async function driveSessionToResult(
 			exitCode = 1;
 			error ??= refusal.message;
 		}
-		// The refusal, not an earlier provider error the retry it refused was for, is why the yield is only
-		// failed-run salvage.
-		if (modelCallCapRefusedAfterYield && refusal && !aborted) {
-			exitCode = 1;
-			error = refusal.message;
-		}
 
 		// A recorded yield that async-result deliveries superseded and the
 		// model never refreshed is stale: fail the run instead of letting the
@@ -3350,9 +3327,9 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
+				// A cap refusal is a reason for the parent, not a crash to diagnose.
 				error =
-					err instanceof CostCapError
+					err instanceof CostCapError || err instanceof RequestCapError
 						? err.message
 						: err instanceof Error
 							? err.stack || err.message
