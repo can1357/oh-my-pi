@@ -289,7 +289,6 @@ export class TanCommandController {
 								tanFork: true,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
-								parentSessionKey: session.instanceKey,
 								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
 								rootSessionId: parentLocalSessionId,
 								agentRegistry,

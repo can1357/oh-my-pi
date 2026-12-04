@@ -731,6 +731,16 @@ async function acquireTabImpl(
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else {
+				// Worker-init options cannot reach a live tab. An open recycles its own tab for them before it is
+				// queued; an ancestor's tab that was published while the open waited is not its to recycle.
+				if (
+					(opts.initScripts?.length ?? 0) > 0 ||
+					opts.downloadsPath !== undefined ||
+					opts.userAgent !== undefined ||
+					opts.insecure === true
+				) {
+					claimTabName(existing, opts, "replace");
+				}
 				readoptHeldOutTab(name, opts.timeoutMs);
 				const readopting = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
 				if (readopting) await readopting;
