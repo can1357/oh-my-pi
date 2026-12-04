@@ -9,6 +9,7 @@
 ### Changed
 
 - An Auto-Learn capture turn now stops after 6 model turns, and its notice appears once when the capture ends ([#21732](https://github.com/can1357/oh-my-pi/pull/21732) by [@Orbsynated](https://github.com/Orbsynated))
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
