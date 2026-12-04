@@ -4455,7 +4455,7 @@ export function convertAnthropicMessages(
 	return encodeAnthropicMessages(messages, model, isOAuthToken, opts).messages;
 }
 
-/** {@link convertAnthropicMessages}, also counting the other models' reasoning blocks it replayed as text. */
+/** {@link convertAnthropicMessages}, also counting the reasoning blocks it replayed as text. */
 function encodeAnthropicMessages(
 	messages: Message[],
 	model: Model<"anthropic-messages">,
@@ -4650,11 +4650,13 @@ function encodeAnthropicMessages(
 						continue;
 					}
 					if (block.thinking.trim().length === 0) continue;
-					// Unsigned beside signed thinking is the turn's own reasoning: always text.
+					// Unsigned beside signed thinking is a leftover of the same turn (a truncated or
+					// abandoned attempt): never native. Its text replay is demoted reasoning like any
+					// other, so the `omitDemotedReasoning` recovery can leave it out.
 					if (!hasSignedThinking && model.compat.replayUnsignedThinking) {
 						blocks.push({ type: "thinking", thinking: block.thinking.toWellFormed(), signature: "" });
-					} else if (hasSignedThinking || !opts?.omitDemotedReasoning) {
-						if (!hasSignedThinking) demotedReasoningBlocks++;
+					} else if (!opts?.omitDemotedReasoning) {
+						demotedReasoningBlocks++;
 						blocks.push({ type: "text", text: renderDemotedThinking(model.id, block.thinking) });
 					}
 				} else if (block.type === "redactedThinking") {

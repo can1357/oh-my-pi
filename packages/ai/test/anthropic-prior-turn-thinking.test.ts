@@ -272,6 +272,32 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		]);
 	});
 
+	it("leaves a turn's unsigned thinking beside its signed thinking out under omitDemotedReasoning (#21745)", () => {
+		// A gateway that fails over inside one stream: the failed attempt's thinking closes
+		// unsigned, and the next upstream's signed thinking follows in the same message.
+		const target = makeModel({ provider: "claude-gateway", id: "claude-opus-4-8" });
+		const messages: Message[] = [
+			user("Read fixture.txt"),
+			assistant(
+				[thinking("abandoned attempt", ""), thinking("completed plan", "sig_completed"), text("Checking.")],
+				{
+					provider: "claude-gateway",
+					model: "claude-opus-4-8",
+				},
+			),
+			user("Continue."),
+		];
+		const signed = { type: "thinking", thinking: "completed plan", signature: "sig_completed" };
+		expect(assistantBlocks(messages, target).slice(0, 2)).toEqual([
+			{ type: "text", text: renderDemotedThinking(target.id, "abandoned attempt") },
+			signed,
+		]);
+		expect(assistantBlocks(messages, target, { omitDemotedReasoning: true }).slice(0, 2)).toEqual([
+			signed,
+			{ type: "text", text: "Checking." },
+		]);
+	});
+
 	it.each([
 		[
 			"official Anthropic (signature stripped)",
