@@ -1412,6 +1412,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircAwaitingAssignment = false;
 	/** The observation whose monitor is attached; at most one at a time. */
 	#openTurnObservation: TurnObservation | undefined;
+	/** Active {@link ownContinuations} holds: an executor monitor is driving this session's run. */
+	#continuationOwners = 0;
 	/** Observations whose finish has not returned yet, open or closing; see {@link waitForTurnObservations}. */
 	readonly #unsettledTurnObservations = new Set<Promise<void>>();
 	// Agent identity (registry id) used for IRC routing and job ownership.
@@ -6356,8 +6358,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					releasePending(false);
 					const coalescedSources = new Set([options.source]);
 					let observation: TurnObservation | undefined;
+					// A continuation while a task executor monitor drives this session's run ({@link ownContinuations})
+					// belongs to that run, which already watches it: observed here too, its `yield` would also reach the
+					// parent as a second job (`<id>-2`), as a restored subagent's did after `omp --restore`.
 					const onStart = this.#ircWakeTurnObserver
 						? () => {
+								if (this.#continuationOwners > 0) return;
 								observation = this.#startTurnObservation(options.turnRecords ?? []);
 							}
 						: undefined;
@@ -15266,6 +15272,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#ircWakeHolds--;
 			this.#resumeStrandedIrcAsides();
 			this.#notifyWakeState();
+		};
+	}
+
+	/**
+	 * Has the continuations this session schedules (retries, `omp --restore`'s resumed turn) belong to the task
+	 * executor monitor driving its run, until the returned release: the IRC wake observer opens no observation of
+	 * its own for them. The executor takes it only while that monitor is attached. Returns the release.
+	 */
+	ownContinuations(): () => void {
+		this.#continuationOwners++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#continuationOwners--;
 		};
 	}
 
