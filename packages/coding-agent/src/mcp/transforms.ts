@@ -40,9 +40,11 @@ export interface MCPDropTransform {
 /** One entry of {@link BUILTIN_MCP_TRANSFORMS}; a union so other kinds can join `drop`. */
 export type MCPBuiltinTransform = MCPDropTransform;
 
-/** A server a built-in drop kept from connecting. */
+/** A server discovery kept from connecting: a built-in drop, or a `platforms` list excluding this OS. */
 export interface MCPDroppedServer {
-	/** The {@link MCPDropTransform.reason} of the drop that applied. */
+	/** `builtin`: a {@link BUILTIN_MCP_TRANSFORMS} drop; `platform`: the entry's `platforms` omit `process.platform`. */
+	kind: "builtin" | "platform";
+	/** Why the server was dropped; `/mcp list` shows it beside the server's name. */
 	reason: string;
 	/** Where the dropped entry was configured. */
 	source: SourceMeta;

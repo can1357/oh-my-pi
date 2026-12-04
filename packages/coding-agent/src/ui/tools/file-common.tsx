@@ -83,6 +83,45 @@ export function displayPath(filePath: string): string {
 	return shortenHome(filePath);
 }
 
+/** File names a multi-file head lists before `N more files`. */
+const LISTED_FILES = 3;
+
+/**
+ * Several files as the head target of a multi-file edit or read group: each
+ * file's name, led by as many parent directories as set it apart from the
+ * others' (`touch/mod.rs, vfs/mod.rs`); past four files, the first three and
+ * `N more files`.
+ */
+export function fileNames(paths: readonly string[]): string {
+	const files = [...new Set(paths)].map(file => {
+		const parts = file.split(/[\\/]+/).filter(Boolean);
+		return parts.length > 0 ? parts : [file];
+	});
+	const depth = files.map(() => 1);
+	const label = (i: number): string => files[i]!.slice(-depth[i]!).join("/");
+	for (let grew = true; grew;) {
+		grew = false;
+		const byLabel = new Map<string, number[]>();
+		for (let i = 0; i < files.length; i++) {
+			const key = label(i);
+			const same = byLabel.get(key);
+			if (same) same.push(i);
+			else byLabel.set(key, [i]);
+		}
+		for (const same of byLabel.values()) {
+			if (same.length < 2) continue;
+			for (const i of same) {
+				if (depth[i]! >= files[i]!.length) continue;
+				depth[i]!++;
+				grew = true;
+			}
+		}
+	}
+	const names = [...new Set(files.map((_, i) => label(i)))];
+	if (names.length <= LISTED_FILES + 1) return names.join(", ");
+	return [...names.slice(0, LISTED_FILES), `${names.length - LISTED_FILES} more files`].join(", ");
+}
+
 /** The native link (`href`) of an absolute path: a `file:` URI, or the configured `PI_LINK_SCHEME` handler's. */
 export function fileHref(filePath: string | undefined): string | undefined {
 	return filePath && path.isAbsolute(filePath) ? tryFileUri(filePath) : undefined;

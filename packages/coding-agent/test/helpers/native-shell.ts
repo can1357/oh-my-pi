@@ -1,3 +1,4 @@
+import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { encodeTsp, encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -31,9 +32,23 @@ export interface NativePage {
 	region(id: "main" | "dock" | "layer"): unknown;
 }
 
+/** How {@link nativeShell} sets up its Tern peer and starts the shell. */
+export interface NativeShellOptions {
+	readonly kinds?: readonly string[];
+	/** Terminal width in columns (default the peer's 80). */
+	readonly cols?: number;
+	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
+	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
+}
+
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
-export async function nativeShell(shell = new Shell(), options?: { readonly kinds?: readonly string[] }) {
-	const tern = new FakeTern({ features: ["aside", "settle"], autoAck: false, kinds: options?.kinds });
+export async function nativeShell(shell = new Shell(), options?: NativeShellOptions) {
+	const tern = new FakeTern({
+		features: ["aside", "settle"],
+		autoAck: false,
+		kinds: options?.kinds,
+		cols: options?.cols,
+	});
 	const term = memoryTerminal({
 		columns: tern.columns,
 		rows: tern.rows,
@@ -48,7 +63,8 @@ export async function nativeShell(shell = new Shell(), options?: { readonly kind
 		if (event.type === "tsp" && (event.verb === "r" || event.verb === "e"))
 			term.feed(encodeTsp(event.verb, event.body, event.params));
 	});
-	await shell.start({ theme: currentTheme, driver: term.options, role: "omp.session" });
+	const start = options?.start ?? (driver => shell.start({ theme: currentTheme, driver, role: "omp.session" }));
+	await start(term.options);
 	const sf = tern.frames[0]?.sf;
 	if (!shell.native() || !sf || !shell.host?.feature("aside")) throw new Error("The shell did not negotiate Tern");
 	const flush = () => {

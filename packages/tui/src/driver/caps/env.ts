@@ -119,7 +119,7 @@ export function imageProtocolFromEnv(id: TerminalId, env: Env, context: ImageCon
 		id === "warp"
 			? context.platform === "win32" || context.wsl
 				? null
-				: "kitty"
+				: "iterm"
 			: (TERMINAL_PROFILES[id].images ?? imageProtocolFromTerm(id, env));
 	if (images === null || env.PASEO_TERMINAL_ID || hasMultiplexerSession("herdr", env)) return null;
 	// Through tmux a direct Kitty placement lands at tmux's outer cursor, not the pane's;
@@ -183,6 +183,8 @@ export function capabilitiesFromEnv(env: Env, context: EnvCapabilityContext): Te
 		emoji: emojiSupportFor(id, env),
 		styledUnderlines: TERMINAL_PROFILES[id].styledUnderlines,
 		italics: italicsDefault(env),
+		// Only the Glyph Protocol handshake confirms in-band icons.
+		glyphs: false,
 	};
 }
 

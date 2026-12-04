@@ -743,7 +743,7 @@ impl Session {
 		let (reply_tx, reply_rx) = flume::bounded(1);
 		let job = Job { options, stdio, cancel: Arc::clone(&level), reply: reply_tx };
 		jobs
-			.send(Request::Run(job))
+			.send(Request::Run(Box::new(job)))
 			.map_err(|_| SessionError::Closed)?;
 		self.waker.wake_by_ref();
 		let mut guard = CancelOnDrop { level: &level, waker: &self.waker, armed: true };
@@ -842,8 +842,8 @@ impl Drop for CancelOnDrop<'_> {
 
 /// What the driver is asked to do.
 enum Request {
-	/// Run a command.
-	Run(Job),
+	/// Run a command (boxed: a job is far larger than the other requests).
+	Run(Box<Job>),
 	/// Count the background jobs running an external.
 	LiveJobs(flume::Sender<usize>),
 }
@@ -878,7 +878,7 @@ impl Driver {
 			// Adopted fork changes land before any request that follows them.
 			self.image.publish_adopted(&mut self.store);
 			match self.jobs.try_recv() {
-				Ok(Request::Run(job)) => self.run(job).await,
+				Ok(Request::Run(job)) => self.run(*job).await,
 				Ok(Request::LiveJobs(reply)) => {
 					let _ = reply.send(self.shell.live_external_jobs(&mut self.store));
 				},
@@ -998,6 +998,7 @@ impl Driver {
 		self.shell.set_event_mask(EventMask::NONE);
 		self.host.set_reported_error(None);
 		self.host.set_commands(None);
+		self.host.close_touch_routes();
 		self.restore_overlay(saved);
 		self.image.publish(&mut self.store);
 		let cwd = store_cwd(&self.store);
