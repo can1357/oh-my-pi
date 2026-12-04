@@ -4979,10 +4979,15 @@ export class SessionMaintenance {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
-		const residualTokens = compactionContextTokens(
-			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
-			this.#estimateStoredContextTokens(),
-		);
+		// The live summary carries the archive's frames until the next model call
+		// swaps in the text a reader of the archive's text is sent: measure that
+		// request as the pre-prompt check does.
+		const residualTokens = this.#readsArchiveText()
+			? this.#estimatePrePromptContextTokens([], contextWindow)
+			: compactionContextTokens(
+					this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
+					this.#estimateStoredContextTokens(),
+				);
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 		// Residual at/below the band is authoritative headroom: the band sits
@@ -4997,13 +5002,19 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The share of a pre-prompt pass's pending prompt (not yet in the session) its headroom check and
-	 * dead-end rescue count: all of it for a reader that takes images but reads an archive's text
-	 * (catalog `snapcompact-text-archive`), none for any other reader, which measures persisted history.
+	 * Whether the active model takes images but reads an archive's text (catalog
+	 * `snapcompact-text-archive`): its post-commit and dead-end checks count a
+	 * pre-prompt pass's pending prompt ({@link #archiveTextPendingTokens}) and the
+	 * archive as text; every other reader measures persisted history as on main.
 	 */
-	#archiveTextPendingTokens(pendingTokens: number | undefined): number {
+	#readsArchiveText(): boolean {
 		const reader = this.#model && archiveReader(this.#model);
-		return reader?.withoutFrames && reader.readsImages ? (pendingTokens ?? 0) : 0;
+		return reader !== undefined && reader.withoutFrames && reader.readsImages;
+	}
+
+	/** The share of a pre-prompt pass's pending prompt (not yet in the session) its headroom check and dead-end rescue count. */
+	#archiveTextPendingTokens(pendingTokens: number | undefined): number {
+		return this.#readsArchiveText() ? (pendingTokens ?? 0) : 0;
 	}
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */

@@ -253,9 +253,26 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		},
 		// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
 		{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
-		// The pass's own (hook-written) archive leaves the session under the band, but not with the prompt;
-		// the post-commit headroom check and its rescue count it too.
-		{ name: "after a pre-prompt pass commits its own archive", prompt: promptOf(1_500), renders: 1, hook: true },
+		// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
+		// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
+		{
+			name: "after a pre-prompt pass commits its own archive",
+			prompt: promptOf(1_500),
+			renders: 1,
+			hook: true,
+			hookLines: 2_500,
+		},
+		// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
+		// 42.9k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
+		// rebuild can shrink a single frame.
+		{
+			name: "after a pre-prompt pass commits a one-frame archive",
+			prompt: promptOf(300),
+			renders: 0,
+			hook: true,
+			frameCount: 1,
+			declined: true,
+		},
 	])(
 		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
 		async ({
@@ -266,7 +283,9 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			thresholdTokens = 60_000,
 			contextWindow = 200_000,
 			hook = false,
+			frameCount = 40,
 			declined = false,
+			hookLines = 3_000,
 		}) => {
 			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
 			const text = Array.from(
@@ -275,9 +294,9 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 					`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
 			).join("\n");
 			const model = pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash", contextWindow);
-			const { session, compact } = await setup({
+			const { session, compact, noticesWith } = await setup({
 				model,
-				frameCount: 40,
+				frameCount,
 				text,
 				thresholdTokens,
 				hookArchive: hook,
@@ -288,12 +307,12 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 				for (let turn = 0; turn < 5; turn++) {
 					session.sessionManager.appendMessage({
 						role: "user",
-						content: "kept output line\n".repeat(3_000),
+						content: "kept output line\n".repeat(hookLines),
 						timestamp: Date.now(),
 					});
 					session.sessionManager.appendMessage(assistant(model, "reply"));
 				}
-				// Reported usage under the band before the rescue: only the pending prompt puts it over.
+				// Usage reported for the context as frames: under the band before the rescue.
 				vi.spyOn(session, "getContextUsage").mockImplementation(() => ({
 					tokens: compactions(session).length > 1 ? 30_000 : 40_000,
 					contextWindow,
@@ -314,6 +333,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			expect(compact).toHaveBeenCalledTimes(renders);
 			if (declined) {
 				expect(rebuilt).toBeUndefined();
+				expect(noticesWith("Compaction freed too little")).toHaveLength(1);
 				return;
 			}
 			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
