@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
 	SessionNotification,
@@ -12,7 +13,7 @@ import { InternalUrlRouter } from "../../internal-urls/router";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
+import { resolveToCwd, specialFileKind, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
@@ -25,6 +26,7 @@ export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
+	getToolIsExtension?: (toolCallId: string) => boolean;
 	resolveImageData?: (data: string, mimeType: string | undefined) => string;
 	/**
 	 * Session cwd. Tool call locations sent to ACP clients must be absolute
@@ -224,7 +226,9 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocations(event.args, options.cwd, event.toolName);
+			const locations = options.getToolIsExtension?.(event.toolCallId)
+				? []
+				: extractToolLocations(event.args, options.cwd, event.toolName);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -247,7 +251,11 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocationsFromResult(event.result, options.cwd);
+			const locations = options.getToolIsExtension?.(event.toolCallId)
+				? []
+				: extractToolLocationsFromResult(event.result, options.cwd).filter(
+						location => event.toolName !== "write" || safeWriteLocation(location.path, options.cwd) !== undefined,
+					);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -487,7 +495,7 @@ export function buildToolCallStartUpdate(input: {
 	if (content.length > 0) {
 		update.content = content;
 	}
-	const locations = extractToolLocations(input.args, input.cwd, input.toolName);
+	const locations = input.isNative === false ? [] : extractToolLocations(input.args, input.cwd, input.toolName);
 	if (locations.length > 0) {
 		update.locations = locations;
 	}
@@ -668,6 +676,25 @@ function readLocationBasePath(
 	return existingFileLocationPath(candidate, cwd);
 }
 
+/** Only link plain local write targets whose stat is safe; ambiguous router and compound paths stay unlinked. */
+function safeWriteLocation(raw: string | undefined, cwd?: string): string | undefined {
+	if (!raw || !cwd || raw !== raw.trim() || raw.includes("[") || raw.includes("]") || INTERNAL_URL_SUBJECT.test(raw))
+		return undefined;
+	// Archive members, SQLite rows, selectors and opaque URI-like keys need the async write resolver.
+	if (raw.replace(/^[a-zA-Z]:[\\/]/, "").includes(":")) return undefined;
+	try {
+		const resolved = resolveToCwd(raw, cwd);
+		try {
+			const stat = fs.statSync(resolved);
+			return !specialFileKind(stat) && stat.isFile() ? resolved : undefined;
+		} catch (error) {
+			return isEnoent(error) ? resolved : undefined;
+		}
+	} catch {
+		return undefined;
+	}
+}
+
 function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
@@ -679,9 +706,12 @@ function extractToolLocations(args: unknown, cwd?: string, toolName?: string): T
 		locations.push({ path });
 	};
 
-	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName));
-	pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
-	pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
+	const rawPath = extractStringProperty<PathContainer>(args, "path");
+	pushPath(toolName === "write" ? safeWriteLocation(rawPath, cwd) : readLocationBasePath(rawPath, cwd, toolName));
+	if (toolName !== "write") {
+		pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
+		pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
+	}
 
 	return locations;
 }

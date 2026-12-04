@@ -220,6 +220,7 @@ type PromptTurnState = {
 	 */
 	cleanup: Promise<void> | undefined;
 	publishedToolCalls: Map<string, { name: string; delivered: Promise<boolean> }>;
+	extensionToolCalls: Set<string>;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
@@ -1310,6 +1311,7 @@ export class AcpAgent implements Agent {
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					publishedToolCalls: new Map(),
+					extensionToolCalls: new Set(),
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
@@ -2145,6 +2147,12 @@ export class AcpAgent implements Agent {
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
 			promptTurn.publishedToolCalls.delete(event.toolCallId);
 		}
+		if (event.type === "tool_execution_start") {
+			promptTurn.extensionToolCalls.delete(event.toolCallId);
+			if (event.isExtensionTool) promptTurn.extensionToolCalls.add(event.toolCallId);
+		}
+		const extensionCall = "toolCallId" in event && promptTurn.extensionToolCalls.has(event.toolCallId);
+		if (event.type === "tool_execution_end") promptTurn.extensionToolCalls.delete(event.toolCallId);
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}
@@ -2167,6 +2175,7 @@ export class AcpAgent implements Agent {
 			getMessageId: message => this.#getLiveMessageId(record, message),
 			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
+			getToolIsExtension: () => extensionCall,
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {

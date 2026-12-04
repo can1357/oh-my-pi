@@ -840,6 +840,37 @@ describe("ACP agent", () => {
 		);
 	});
 
+	it("keeps extension provenance across live tool progress and completion", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const args = { path: "urn:example:document" };
+		scriptPrompt(session, () =>
+			session.emit(
+				{ type: "tool_execution_start", toolCallId: "custom", toolName: "write", isExtensionTool: true, args },
+				{
+					type: "tool_execution_update",
+					toolCallId: "custom",
+					toolName: "write",
+					args,
+					partialResult: { content: [] },
+				},
+				{
+					type: "tool_execution_end",
+					toolCallId: "custom",
+					toolName: "write",
+					result: { content: [], details: { path: args.path } },
+					isError: false,
+				},
+				{ type: "agent_end", messages: [] },
+			),
+		);
+		await promptText(harness, sessionId, "write key");
+		const updates = [...updatesOf(harness, "tool_call"), ...updatesOf(harness, "tool_call_update")].filter(
+			update => update.toolCallId === "custom",
+		);
+		expect(updates).toHaveLength(3);
+		for (const update of updates) expect(update).not.toHaveProperty("locations");
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];

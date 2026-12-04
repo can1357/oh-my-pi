@@ -3,6 +3,7 @@
  * behind `ClientBridge.requestPermission`; regular file-editing tools keep their TUI no-approval behavior.
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -10,6 +11,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -344,6 +346,109 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
 	expect(terminals).toEqual([]);
+});
+
+it.each([true, false])("reuses only a primary Cursor call's published permission card (primary: %s)", async primary => {
+	const bridge = makeBridge(selected("reject_once"));
+	const starts: string[] = [];
+	const terminals: string[] = [];
+	bridge.isToolCallPublished = () => true;
+	bridge.finishPermissionToolCall = async id => {
+		terminals.push(id);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const tool = new ExtensionToolWrapper(makeFakeTool("write"), runner) as AgentTool;
+	await createSession([tool], { bridge, extensionRunner: runner, settings: { "tools.approvalMode": "always-ask" } });
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		modelRegistry: registry,
+		model: session!.model,
+		settings,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		...(primary ? { primarySessionToolCall: true } : {}),
+	};
+	const cursor = new CursorExecHandlers({
+		cwd: tempDir.path(),
+		tools: new Map([["write", tool]]),
+		getToolContext: () => context,
+		...(primary
+			? {
+					emitEvent: event => {
+						if (event.type === "tool_execution_start") starts.push(event.toolCallId);
+					},
+				}
+			: {}),
+	});
+	await cursor.piWrite({ toolCallId: "cursor-write", args: { path: "test.txt", content: "hello" } } as never);
+	expect(bridge.requests).toHaveLength(1);
+	if (primary) {
+		expect(starts).toEqual(["cursor-write"]);
+		expect(bridge.requests[0]!.toolCallId).toBe("cursor-write");
+		expect(terminals).toEqual([]);
+	} else {
+		expect(starts).toEqual([]);
+		expect(bridge.requests[0]!.toolCallId).toStartWith("omp-side:");
+		expect(terminals).toEqual([bridge.requests[0]!.toolCallId]);
+	}
+});
+
+it("does not link a native write permission to a FIFO", async () => {
+	const target = tempDir.join("pipe");
+	await Bun.write(target, "fixture");
+	const originalStat = fs.statSync;
+	const regular = originalStat(target);
+	const fifo = Object.create(regular) as fs.Stats;
+	fifo.isFIFO = () => true;
+	fifo.isFile = () => false;
+	const stat = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) =>
+		file === target ? fifo : Reflect.apply(originalStat, fs, [file, ...args])) as typeof fs.statSync);
+	try {
+		const bridge = makeBridge(selected("reject_once"));
+		const manager = SessionManager.inMemory(tempDir.path());
+		const auth = await AuthStorage.create(":memory:");
+		authStorages.push(auth);
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			manager,
+			new ModelRegistry(auth),
+			undefined,
+			settings,
+		);
+		const tool = new ExtensionToolWrapper(new WriteTool(makeToolSession(bridge)) as AgentTool, runner);
+		await createSession([tool], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "always-ask" },
+			responses: [
+				toolCallResponse("fifo-write", "write", { path: target, content: "hello" }),
+				{ content: ["done"] },
+			],
+		});
+		await session!.setActiveToolsByName(["write"]);
+		await session!.prompt("Write the pipe");
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).not.toHaveProperty("locations");
+	} finally {
+		stat.mockRestore();
+	}
 });
 
 it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
@@ -1288,15 +1393,19 @@ it.each(["custom", "registered"] as const)(
 			bridge,
 			extensionRunner: runner,
 			settings: { "tools.approvalMode": "always-ask" },
-			responses: [toolCallResponse("custom-write", "write", { path: "proc://job/kill" }), { content: ["done"] }],
+			responses: [
+				toolCallResponse("custom-write", "write", { path: "urn:example:document" }),
+				{ content: ["done"] },
+			],
 		});
 		await session!.setActiveToolsByName(["write"]);
 		await session!.prompt("Write the key");
 		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).not.toHaveProperty("locations");
 		expect(bridge.requests[0]).toMatchObject({
 			kind: "other",
-			title: "write: proc://job/kill",
-			rawInput: { path: "proc://job/kill" },
+			title: "write: urn:example:document",
+			rawInput: { path: "urn:example:document" },
 		});
 	},
 );
