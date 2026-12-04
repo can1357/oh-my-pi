@@ -590,6 +590,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										false);
 								// An unpublished call may reuse an ID from an earlier, completed card.
 								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
+								const label = this.tool.label || this.tool.name;
 								const request = (steeringSignal: AbortSignal | undefined) => {
 									return bridge.requestPermission!(
 										{
@@ -598,7 +599,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 											rawInput: observableArgs,
 											...(!published
 												? {
-														title: this.tool.label || this.tool.name,
+														title: secrets?.sanitizeText(label) ?? label,
 														kind: "other",
 														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
 													}
