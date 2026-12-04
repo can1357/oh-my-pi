@@ -250,8 +250,8 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
-	/// When `PATH` is unset, top-level command lookup in this run searches
-	/// [`probe::standard_path`] (`_CS_PATH`), as glibc's `execvp` does,
+	/// When `PATH` is unset, command lookup in this run outside a function
+	/// searches `execvp`'s default search path ([`crate::sys::DEFAULT_PATH`])
 	/// instead of the current directory. An explicitly empty `PATH=` still
 	/// searches the current directory, and `PATH` stays unset in the child's
 	/// environment.

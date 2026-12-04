@@ -58,14 +58,7 @@ use crate::{
 		SigTarget, Signal, ToolCall, VprocSel,
 	},
 	extras::Done,
-	sys::StdFile,
-};
-
-/// `execvp`'s search path when a command's environment has no `PATH`.
-const DEFAULT_PATH: &str = if cfg!(any(target_os = "linux", target_os = "android")) {
-	"/bin:/usr/bin"
-} else {
-	"/usr/bin:/bin"
+	sys::{DEFAULT_PATH, StdFile},
 };
 
 /// How a command a utility asked for ended, back to the utility.

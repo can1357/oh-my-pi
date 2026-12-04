@@ -755,12 +755,13 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 }
 
 /// When `PATH` is absent (`unset PATH` or `env -u PATH`), `timeout` and
-/// `nohup` search the platform default path (`_CS_PATH`, `/bin:/usr/bin` on
-/// Linux) as glibc's `execvp` does, without adding `PATH` to the child's
+/// `nohup` search `execvp`'s default search path (`/bin:/usr/bin` on
+/// Linux) as GNU's do, without adding `PATH` to the child's
 /// environment and without running a same-named file in the working
-/// directory. An explicitly empty `PATH=` still searches the working
-/// directory, and a shell function invoked under a wrapper keeps the shell's
-/// own unset-`PATH` lookup inside its body.
+/// directory, also when called from a function or with a prefix assignment.
+/// An explicitly empty `PATH=` still searches the working directory, and a
+/// shell function invoked under a wrapper keeps the shell's own unset-`PATH`
+/// lookup inside its body.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_nohup_use_default_path_when_path_is_absent() {
@@ -774,54 +775,60 @@ async fn timeout_and_nohup_use_default_path_when_path_is_absent() {
 	for wrapper in ["timeout 5", "nohup"] {
 		let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
 
-		// Absent PATH: finds /usr/bin/getconf via _CS_PATH.
-		let ran = run(&mut s, &format!("env -u PATH {wrapper} getconf PATH")).await;
+		// Absent PATH: finds /usr/bin/getconf on `execvp`'s default path.
+		let cmd = format!("env -u PATH {wrapper} getconf PATH");
+		let ran = run(&mut s, &cmd).await;
 		assert_eq!(
 			(ran.status, ran.stdout.as_str()),
 			(0, "/bin:/usr/bin\n"),
-			"{wrapper} env -u PATH getconf PATH: stderr={:?}",
+			"{cmd}: stderr={:?}",
 			ran.stderr
 		);
 
 		// Absent PATH: does not execute a same-named file in cwd.
-		let ran = run(&mut s, &format!("env -u PATH {wrapper} mycmd")).await;
-		assert_eq!(
-			(ran.status, ran.stdout.as_str()),
-			(127, ""),
-			"{wrapper} env -u PATH mycmd: stderr={:?}",
-			ran.stderr
-		);
+		let cmd = format!("env -u PATH {wrapper} mycmd");
+		let ran = run(&mut s, &cmd).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (127, ""), "{cmd}: stderr={:?}", ran.stderr);
 
 		// Explicitly empty PATH=: searches cwd and runs ./mycmd.
-		let ran = run(&mut s, &format!("env PATH= {wrapper} mycmd")).await;
-		assert_eq!(
-			(ran.status, ran.stdout.as_str()),
-			(0, "CWD\n"),
-			"{wrapper} env PATH= mycmd: stderr={:?}",
-			ran.stderr
-		);
+		let cmd = format!("env PATH= {wrapper} mycmd");
+		let ran = run(&mut s, &cmd).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, "CWD\n"), "{cmd}: stderr={:?}", ran.stderr);
 
-		// Absent PATH: finds real /usr/bin/printenv via _CS_PATH, and PATH
-		// stays unset in the child process's environment.
+		// Absent PATH: finds real /usr/bin/printenv on `execvp`'s default
+		// path, and PATH stays unset in the child process's environment.
 		let mut s_ext =
 			session_in(dir.path(), &[("LC_ALL", "C"), ("PI_DISABLE_UUTILS_BUILTINS", "1")]);
-		let ran = run(&mut s_ext, &format!("unset PATH; {wrapper} printenv PATH")).await;
-		assert_eq!(
-			(ran.status, ran.stdout.as_str()),
-			(1, ""),
-			"{wrapper} unset PATH printenv PATH: stderr={:?}",
-			ran.stderr
-		);
+		let cmd = format!("unset PATH; {wrapper} printenv PATH");
+		let ran = run(&mut s_ext, &cmd).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (1, ""), "{cmd}: stderr={:?}", ran.stderr);
 	}
 
 	// Inside a shell function invoked under `timeout`, bash's own unset-PATH
 	// lookup applies rather than `execvp`'s default.
 	let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
-	let ran = run(&mut s, "unset PATH; f() { mycmd; }; timeout 5 f").await;
-	assert_eq!(
-		(ran.status, ran.stdout.as_str()),
-		(0, "CWD\n"),
-		"unset PATH function under timeout: stderr={:?}",
-		ran.stderr
-	);
+	let cmd = "unset PATH; f() { mycmd; }; timeout 5 f";
+	let ran = run(&mut s, cmd).await;
+	assert_eq!((ran.status, ran.stdout.as_str()), (0, "CWD\n"), "{cmd}: stderr={:?}", ran.stderr);
+
+	// Absent PATH, a wrapper called from a function or with a prefix
+	// assignment, whose subshell copies the caller's scopes: still
+	// `execvp`'s default path. Every case runs before the check, so a
+	// failure lists each one.
+	let mut wrong = Vec::new();
+	for wrapper in ["timeout 5", "nohup"] {
+		for cmd in [
+			format!("f() {{ {wrapper} getconf PATH; }}; unset PATH; f"),
+			format!("unset PATH; LC_ALL=C {wrapper} getconf PATH"),
+			format!("f() {{ env -u PATH {wrapper} getconf PATH; }}; f"),
+		] {
+			let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+			let ran = run(&mut s, &cmd).await;
+			let got = (ran.status, ran.stdout.as_str());
+			if got != (0, "/bin:/usr/bin\n") {
+				wrong.push(format!("{cmd}: {got:?}, stderr={:?}", ran.stderr));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "want (0, \"/bin:/usr/bin\\n\"), got:\n{}", wrong.join("\n"));
 }

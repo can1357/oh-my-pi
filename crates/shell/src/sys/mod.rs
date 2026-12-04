@@ -73,5 +73,12 @@ pub const PATH_MAX: usize = libc::PATH_MAX as usize;
 #[cfg(not(unix))]
 pub const PATH_MAX: usize = 4096;
 
+/// `execvp`'s search path when a command's environment has no `PATH`.
+pub(crate) const DEFAULT_PATH: &str = if cfg!(any(target_os = "linux", target_os = "android")) {
+	"/bin:/usr/bin"
+} else {
+	"/usr/bin:/bin"
+};
+
 #[cfg(test)]
 mod suites;

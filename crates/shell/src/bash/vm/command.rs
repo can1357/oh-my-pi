@@ -2065,8 +2065,15 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
-					let default_path =
-						vp.scopes.is_empty() && vp.runs.front().is_some_and(|run| run.default_path);
+					// The wrapper subshell's own commands, not those of a
+					// function it runs: a call pushes a function frame, while
+					// the scopes the subshell copied from its caller and a
+					// builtin's temporary scope (`exec`) push none.
+					let default_path = vp.runs.front().is_some_and(|run| run.default_path)
+						&& !vp
+							.frames
+							.iter()
+							.any(|f| matches!(f.kind, FrameKind::Function { .. }));
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
 					} else {
@@ -2076,9 +2083,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 							.and_then(|v| v.as_scalar().map(BString::from))
 						{
 							Some(value) => value,
-							None if default_path => {
-								BString::from(probe::standard_path(k.engine.config().platform))
-							},
+							None if default_path => BString::from(crate::sys::DEFAULT_PATH),
 							None => BString::default(),
 						}
 					};

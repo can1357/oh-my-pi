@@ -693,8 +693,9 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
-		// External wrappers (`timeout`, `nohup`, `time`) search `_CS_PATH` via
-		// `execvp` when `PATH` is absent rather than the current directory.
+		// External wrappers (`timeout`, `nohup`, `time`) search `execvp`'s
+		// default search path (`crate::sys::DEFAULT_PATH`), not the current
+		// directory, when `PATH` is absent.
 		script.default_path = true;
 		self.status = None;
 		let lineage = Lineage { label: self.label, detached };
