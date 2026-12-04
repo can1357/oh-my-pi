@@ -166,6 +166,15 @@ describe("EvalTool printed views", () => {
 			`log():\n${exact}`,
 		);
 
+		// The count row is sized for the count it writes, not the number of lines logged.
+		const row = "… 1 log() line not shown; print() to read them";
+		const fill = "f".repeat(DEFAULT_MAX_BYTES - "log():\n".length - Buffer.byteLength(row) - 1 - 1 - 8 * 2);
+		const boundary: EvalDisplayOutput[] = ["x".repeat(DEFAULT_MAX_BYTES), fill, ..."abcdefgh"].map(message => ({
+			type: "status",
+			event: { op: "log", message },
+		}));
+		expect(resultText(await execute("", boundary))).toBe(["log():", row, fill, ..."abcdefgh"].join("\n"));
+
 		// Printed text and an exit notice that leave no room for the count leave the log lines out.
 		const full = `${"p".repeat(DEFAULT_MAX_BYTES - 40)}\n`;
 		const failed = resultText(await execute(full, logged, { exitCode: 1 }));
