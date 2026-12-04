@@ -576,11 +576,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 									const row = rows().selected;
 									return row ? frontierChart().pointIds.get(row) : undefined;
 								}}
-								onSelect={id => {
-									// The first of the point's model's routes the list shows (the query may hide some).
-									for (const [route, point] of frontierChart().pointIds)
-										if (point === id && browser.routePickerItem(route, false)) return;
-								}}
+								// The first of the point's model's routes the list shows (the query may hide some).
+								onSelect={id =>
+									void frontierChart()
+										.routes.get(id)
+										?.some(route => browser.routePickerItem(route, false))
+								}
 							/>,
 						]
 			}

@@ -52,7 +52,7 @@ export interface FrontierOptions {
 	readonly speedOf?: (item: ModelBrowserItem) => number | undefined;
 }
 
-/** The roles a model holds through any of its routes, as chip labels, built-in order first. */
+/** The roles a model holds through any of its charted routes, as chip labels, built-in order first. */
 export interface FrontierRoles {
 	/** Configured roles: the point joins {@link ROLE_GROUP}, the tooltip names them. */
 	readonly assigned: readonly string[];
@@ -376,10 +376,13 @@ export function frontierPoints(
 		});
 }
 
-/** A frontier chart's points and each picker row id (every route) → its point's id. */
+/** A frontier chart's points and the lookups between them and picker rows. */
 export interface FrontierChart {
 	readonly points: TspChartPoint[];
+	/** Each picker row id (every route) → its point's id. */
 	readonly pointIds: ReadonlyMap<string, string>;
+	/** Each point's id → its model's routes, preferred first: where a click on the point lands. */
+	readonly routes: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -401,6 +404,7 @@ export function frontierChart(
 	return {
 		points: frontierPoints(models, frontierRoles(models, items, roles, source)),
 		pointIds: frontierPointIds(models),
+		routes: new Map(models.map(model => [model.id, model.routes])),
 	};
 }
 
