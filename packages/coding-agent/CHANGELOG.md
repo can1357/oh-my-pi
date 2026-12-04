@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a `skills` field to agent definitions that limits which of the parent session's skills its subagents receive; `skills: []` passes none ([#21665](https://github.com/can1357/oh-my-pi/pull/21665) by [@alphastorm](https://github.com/alphastorm)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
