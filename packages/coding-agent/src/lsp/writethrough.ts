@@ -346,17 +346,19 @@ async function scheduleDeferredDiagnosticsFetch(args: {
 	waitMs: number;
 	signal: AbortSignal;
 	callback: (diagnostics: FileDiagnosticsResult) => void;
-	/** Work the early-exit path skipped before diagnostics can be read; returns the post-sync versions. */
-	prepare?: (signal: AbortSignal) => Promise<ServerVersionMap | undefined>;
+	/** Work the early-exit path skipped before diagnostics can be read; returns the baselines. */
+	prepare?: (
+		signal: AbortSignal,
+	) => Promise<{ minVersions?: ServerVersionMap; expectedDocumentVersions?: ServerVersionMap } | undefined>;
 }): Promise<void> {
 	try {
 		const deferredTimeout = AbortSignal.timeout(Math.max(25_000, args.waitMs + DIAGNOSTICS_PIPELINE_GRACE_MS));
 		const combined = AbortSignal.any([args.signal, deferredTimeout]);
-		const expectedDocumentVersions = args.prepare ? await args.prepare(combined) : args.expectedDocumentVersions;
+		const prepared = args.prepare ? await args.prepare(combined) : undefined;
 		const diagnostics = await getDiagnosticsForFile(args.documentPath, args.cwd, args.servers, {
 			signal: combined,
-			minVersions: args.minVersions,
-			expectedDocumentVersions,
+			minVersions: prepared ? prepared.minVersions : args.minVersions,
+			expectedDocumentVersions: prepared ? prepared.expectedDocumentVersions : args.expectedDocumentVersions,
 			timeoutMs: args.waitMs,
 		});
 		if (args.signal.aborted || diagnostics === undefined || isUnverifiedOnly(diagnostics)) return;
@@ -539,7 +541,7 @@ async function runLspWritethrough(
 	const prepareDeferredDiagnostics = async (
 		diagnosticsServers: Array<[string, ServerConfig]>,
 		prepareSignal: AbortSignal,
-	): Promise<ServerVersionMap | undefined> => {
+	): Promise<{ minVersions: ServerVersionMap; expectedDocumentVersions: ServerVersionMap } | undefined> => {
 		// The created-file barrier must precede didOpen, as in the normal path.
 		if (changeType === FileChangeType.Created) {
 			await reloadTypeScriptProjectsAfterCreate(cwd, diagnosticsServers, prepareSignal);
@@ -548,10 +550,17 @@ async function runLspWritethrough(
 		await reconcileOpenOverlays(cwd, diagnosticsServers, prepareSignal);
 		// A later write may replace or remove the target; never replay older bytes.
 		const currentContent = await Bun.file(dst).text();
+		// Reports already published before the resync must not satisfy the late read.
+		const minVersions = await captureDiagnosticVersions(cwd, diagnosticsServers, undefined, prepareSignal);
 		await syncFileContent(documentPath, currentContent, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
-		const versions = await captureOpenFileVersions(documentPath, cwd, diagnosticsServers, prepareSignal);
+		const expectedDocumentVersions = await captureOpenFileVersions(
+			documentPath,
+			cwd,
+			diagnosticsServers,
+			prepareSignal,
+		);
 		await notifyFileSaved(documentPath, cwd, diagnosticsServers, prepareSignal, enableDiagnostics);
-		return versions;
+		return { minVersions, expectedDocumentVersions };
 	};
 	const commitWithoutLsp = async (servers?: Array<[string, ServerConfig]>) => {
 		await commitFinalWrite();

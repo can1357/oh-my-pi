@@ -170,9 +170,15 @@ function expireBudgetDuringCapture() {
 	vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
 		ms === 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
 	const stalled = Promise.withResolvers<never>();
-	vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(() => {
-		budgetTimeout.abort();
-		return stalled.promise;
+	const realCapture = lspDiagnostics.captureDiagnosticVersions;
+	let calls = 0;
+	vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation((...args) => {
+		calls += 1;
+		if (calls === 1) {
+			budgetTimeout.abort();
+			return stalled.promise;
+		}
+		return realCapture(...args);
 	});
 	return realTimeout;
 }
@@ -782,6 +788,7 @@ describe("LSP diagnostics freshness", () => {
 
 	it("does not reopen a deleted target during deferred preparation", async () => {
 		const filePath = file("deferred-deleted.ts");
+		const realSleep = Bun.sleep.bind(Bun);
 		const clock = installVirtualTime();
 		const client = mockLspServer(cwd, (mockClient, uri) => {
 			clock.in(10, () => publishDiagnostics(mockClient, uri, [createDiagnostic("deleted error")], null));
@@ -795,8 +802,23 @@ describe("LSP diagnostics freshness", () => {
 		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
 		await fs.promises.rm(filePath);
 		gate.resolve();
-		await new Promise(resolve => setTimeout(resolve, 25));
+		await realSleep(25);
 		expect(sync.mock.calls.some(([, file]) => file === filePath)).toBe(false);
+	});
+
+	it("ignores a warm pre-write report in deferred early-exit diagnostics", async () => {
+		const filePath = file("deferred-warm.ts");
+		const clock = installVirtualTime();
+		const client = mockLspServer(cwd, (mockClient, uri) => {
+			clock.in(700, () => publishDiagnostics(mockClient, uri, [createDiagnostic("warm baseline error")], null));
+		});
+		client.startedAt = Date.now() - 60_000;
+		publishDiagnostics(client, fileToUri(filePath), [], null);
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		const lateResult = await awaitDeferred(late, realTimeout);
+		expect(hasMessage(lateResult.messages, "warm baseline error")).toBe(true);
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */
