@@ -669,8 +669,11 @@ async function openOnKind(
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
+	const bound = getTab(name);
+	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
+	if (bound) claimTabName(bound, opener, "reuse");
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
-	const boundKind = getTab(name)?.browser.kind;
+	const boundKind = bound?.browser.kind;
 	if (!wslRelay || (boundKind !== undefined && boundKind.kind !== "relay")) matchingTab(name, kind, opener);
 	// Chrome's extension debugger API exposes no Security domain, so the relay cannot honor the override.
 	if (params.insecure && kind.kind === "relay") {

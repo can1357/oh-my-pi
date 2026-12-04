@@ -147,10 +147,12 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 	// Each open is queued behind the first for the same name, past any check made before the name was taken.
 	it.each([
 		// A differing dialog policy would close the tab and reopen it for the caller.
-		["a sibling's open with another dialog policy", "key-Main", "sibling", "open in another agent (Lister)"],
-		["a subagent's open with another dialog policy", "key-Lister", "sibling", "was opened by an agent this one"],
-		["a subagent's open on another browser", "key-Lister", "other-browser", "was opened by an agent this one"],
-	])("refuses %s and leaves the tab to its owner", async (_, parentKey, kindName, expected) => {
+		["a sibling's open with another dialog policy", "key-Main", "sibling", { dialogs: "accept" }, "another agent"],
+		["a subagent's open with another dialog policy", "key-Lister", "sibling", { dialogs: "accept" }, "descends"],
+		["a subagent's open on another browser", "key-Lister", "other-browser", {}, "descends"],
+		// Worker-init options, which the open recycles a tab for before it is queued.
+		["a subagent's open with a user agent", "key-Lister", "sibling", { userAgent: "probe" }, "descends"],
+	] as const)("refuses %s and leaves the tab to its owner", async (_, parentKey, kindName, options, expected) => {
 		mockCmuxClient();
 		const browser = await acquireBrowser(makeKind("sibling"), { cwd: "/tmp" });
 		const first = await acquireTab("ssa", browser, {
@@ -163,7 +165,7 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const error = await rejectionOf(
 			acquireTab("ssa", await acquireBrowser(makeKind(kindName), { cwd: "/tmp" }), {
 				timeoutMs: 1_000,
-				dialogs: "accept",
+				...options,
 				ownerSessionId: "kernel-B",
 				ownerAgentId: "Packer",
 				ownerAgentKey: "key-Packer",

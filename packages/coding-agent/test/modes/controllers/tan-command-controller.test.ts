@@ -142,7 +142,6 @@ function createContext(overrides: ContextOptions = {}) {
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
 		sessionId: "parent-session",
-		instanceKey: "parent-instance",
 		configuredThinkingLevel: vi.fn(() => undefined),
 		systemPrompt: ["system prompt"],
 		getActiveToolNames: vi.fn(() => activeToolNames),
@@ -477,7 +476,6 @@ describe("TanCommandController", () => {
 		const opts = tan.created();
 		// The clone's own id doubles as its artifact prefix, never as its parent link.
 		expect(opts?.parentAgentId).toBe("FocusedParent");
-		expect(opts?.parentSessionKey).toBe("parent-instance");
 		expect(opts?.parentTaskPrefix).toBe(tan.harness.agentId);
 		expect(opts?.parentTaskPrefix).not.toBe("FocusedParent");
 		expect(opts?.providerPromptCacheKey).toBe("grandparent-cache-key");
