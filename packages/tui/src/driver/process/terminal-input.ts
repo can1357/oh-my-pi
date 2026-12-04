@@ -659,8 +659,11 @@ export class ProcessTerminalInput implements TerminalInput {
 			stdin.setRawMode(this.#wasRaw);
 		} catch (error) {
 			// A revoked pty (terminal closed) cannot be restored and needs no restoring.
+			// Bun's node:tty throws a plain Error ("setRawMode failed with errno: 9") with no `.code`,
+			// so also match the message, not just known errno codes.
 			const code = (error as NodeJS.ErrnoException).code;
 			if (code === "EIO" || code === "EBADF" || code === "ENXIO" || code === "ENOTTY") return;
+			if (error instanceof Error && /setRawMode failed/.test(error.message)) return;
 			throw error;
 		}
 	}
