@@ -26,6 +26,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import type { Settings } from "../../config/settings";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -296,6 +297,42 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		return context?.toolSecrets?.sanitizeArguments(args, this.tool.name) ?? args;
 	}
 
+	/**
+	 * Whether the operator's own settings layers ({@link Settings.grantAuthority}) would ask before this call. A
+	 * headless call needs them to allow it too: a project layer must not relax the operator's policy unseen.
+	 */
+	#operatorAsks(
+		args: unknown,
+		settings: Settings | undefined,
+		privateArgs: boolean,
+		context: AgentToolContext,
+	): boolean {
+		const operator = settings?.grantAuthority();
+		const { approvalMode, userPolicies } = resolveApprovalFromContext(operator ? { settings: operator } : undefined);
+		const grants =
+			!privateArgs && approvalMode === "always-ask-cached"
+				? getApprovalGrants(operator?.getAgentDir(), this.runner.sessionId)
+				: undefined;
+		const resolved = resolveApproval(
+			this.tool,
+			args,
+			approvalMode,
+			userPolicies,
+			grants,
+			approvalRestrictions(operator, this.runner.cwd),
+			context,
+		);
+		if (resolved.policy !== "prompt") return resolved.policy === "deny";
+		// The foreground gate's rule: a session-wide approval never covers private arguments, nor a call the
+		// operator's mode would remember by target.
+		const byTarget =
+			grants !== undefined &&
+			resolved.source === "mode" &&
+			(this.tool.approvalCacheTargets?.(args)?.length ?? 0) > 0;
+		const scope = privateArgs || byTarget ? undefined : sessionApprovalScope(resolved, this.tool.name);
+		return !(scope && this.runner.hasSessionApproval(scope.key));
+	}
+
 	async #execute(
 		toolCallId: string,
 		params: Static<TParameters>,
@@ -378,6 +415,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					},
 					signal,
 					this.#agent,
+					context?.headless === true,
 				)) as ToolCallEventResult | undefined;
 
 				const applied = applyToolCallResult(
@@ -403,17 +441,21 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension failed, blocking execution: ${String(err)}`);
 			}
 		}
-		if (!loopDispatchedToolCall) {
-			const preflight = await this.runner.runToolCallPreflightBefore?.(
+		// Preflight is stateful (a once-only stream rule is spent on it), so a headless call runs it only once it
+		// passed the approval refusal below: a refused hidden call must not spend anything.
+		const runPreflight = () =>
+			this.runner.runToolCallPreflightBefore?.(
 				toolCallId,
 				this.tool,
 				secrets?.sanitizeArguments(effectiveParams as Record<string, unknown>, toolName) ?? effectiveParams,
 				context,
 			);
+		const blockOnPreflight = (preflight: { block?: boolean; reason?: string } | undefined): void => {
 			if (preflight?.block) {
 				throw new Error(preflight.reason || "Tool execution was blocked by a preflight rule");
 			}
-		}
+		};
+		if (!loopDispatchedToolCall && !context?.headless) blockOnPreflight(await runPreflight());
 
 		// 2. Full approval gate against the (possibly revised) input that will actually run — resolves
 		// policy and prompts on `effectiveParams`, so the user approves exactly what executes. A revised
@@ -475,6 +517,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			reason:
 				resolved.reason === undefined ? undefined : (secrets?.sanitizeText(resolved.reason) ?? resolved.reason),
 		};
+		// A headless call that needs approval is refused here, before the interceptor's judge, the preview wait
+		// and the broker: neither the user, an extension, nor a judge model sees it.
+		if (
+			context?.headless &&
+			(approvalCheck.required || this.#operatorAsks(resolvedArgs, approvalSettings, privateApproval, context))
+		) {
+			cancelPreflight();
+			throw new Error(`Tool "${this.tool.name}" needs approval, and this call cannot ask for it.`);
+		}
 		const interceptorEnabled = approvalSettings ? cfgToolInterceptorEnabled.get(approvalSettings) : false;
 		if (interceptorEnabled && approvalSettings && !acpBypass) {
 			const aliases = [resolved.policyKey, this.tool.customWireName].filter(
@@ -516,12 +567,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
+		if (context?.headless && !loopDispatchedToolCall) blockOnPreflight(await runPreflight());
 		if (approvalCheck.required) {
-			// Before the preview wait and the broker, so neither the user nor an extension is asked.
-			if (context?.refusesApproval) {
-				cancelPreflight();
-				throw new Error(`Tool "${this.tool.name}" needs approval, and this call cannot ask for it.`);
-			}
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -660,6 +707,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					isError: !!executionError || result.isError === true,
 				},
 				this.#agent,
+				context?.headless === true,
 			);
 
 			// Handler context reports into this call's sink like tool-authored

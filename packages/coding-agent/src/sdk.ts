@@ -206,7 +206,6 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
-import autolearnCaptureNeedsApproval from "./prompts/system/autolearn-capture-needs-approval.md" with { type: "text" };
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import autolearnNudgeCaptureReads from "./prompts/system/autolearn-nudge-capture-reads.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
@@ -435,8 +434,13 @@ import {
 	cfgSessionToolGates,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
-import { AUTOLEARN_CAPTURE_READ_TOOLS, cfgAutolearnCaptureTools, cfgAutolearnEnabled } from "./autolearn/settings";
-import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "./tools/approval";
+import {
+	AUTOLEARN_CAPTURE_READ_TOOLS,
+	type AutolearnCaptureReadTool,
+	cfgAutolearnCaptureTools,
+	cfgAutolearnEnabled,
+} from "./autolearn/settings";
+import { approvalRestrictions } from "./tools/approval";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -1742,7 +1746,6 @@ const captureToolKeysSorted: [UnsortedCaptureToolKey] extends [never] ? true : U
 void captureToolKeysSorted;
 
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
-const CAPTURE_NEEDS_APPROVAL = autolearnCaptureNeedsApproval.trim();
 /** Model turns that may still run the capture's read tools; later turns see them refused. */
 const CAPTURE_READ_TURNS = 3;
 /** Model turns after which a capture is stopped, whatever its tools. */
@@ -1774,10 +1777,11 @@ function captureReadsBlocked(settings: Settings): boolean {
 }
 
 /**
- * `tool` for a capture's read set: it runs only when the session's approval policy allows the call
- * outright. A capture runs detached, so a call that would ask is refused instead of prompting.
+ * `tool` for a capture's read set. Each call rechecks `allowed`, so a tool turned off during the capture stops
+ * running, and runs `headless`: the session's tool wrapper refuses a call that needs approval instead of asking,
+ * and its extension hooks get no UI.
  */
-export function promptFreeCaptureTool(tool: AgentTool, settings: Settings): AgentTool {
+export function promptFreeCaptureTool(tool: AgentTool, allowed: () => boolean): AgentTool {
 	const gated: AgentTool = {
 		name: tool.name,
 		label: tool.label,
@@ -1785,18 +1789,10 @@ export function promptFreeCaptureTool(tool: AgentTool, settings: Settings): Agen
 		parameters: tool.parameters,
 		approval: tool.approval,
 		execute: async (toolCallId, params, signal, onUpdate, context) => {
-			if (captureReadsBlocked(settings)) {
-				return { content: [{ type: "text", text: CAPTURE_NEEDS_APPROVAL }], isError: true };
-			}
-			const { approvalMode, userPolicies } = resolveApprovalFromContext(context?.settings ? context : { settings });
-			const resolved = resolveApproval(tool, params, approvalMode, userPolicies, undefined, undefined, context);
-			if (resolved.policy !== "allow") {
-				return { content: [{ type: "text", text: CAPTURE_NEEDS_APPROVAL }], isError: true };
-			}
-			// The capture is hidden: drop the UI so no form opens (an `mcp://` read can ask for one), and refuse
-			// unasked a call whose input an extension's `tool_call` handler revised into one that needs approval.
-			const noDialog = { ...context, ui: undefined, hasUI: false, refusesApproval: true } as AgentToolContext;
-			return tool.execute(toolCallId, params, signal, onUpdate, noDialog);
+			if (!context || !allowed()) return { content: [{ type: "text", text: CAPTURE_REFUSED }], isError: true };
+			// No UI either, so no form opens (an `mcp://` read can ask for one).
+			const headless: AgentToolContext = { ...context, ui: undefined, hasUI: false, headless: true };
+			return tool.execute(toolCallId, params, signal, onUpdate, headless);
 		},
 	};
 	for (const key of CAPTURE_ADVERTISED_KEYS) if (tool[key] !== undefined) Object.assign(gated, { [key]: tool[key] });
@@ -6671,6 +6667,59 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const summary = [...reads, ...skillMutations.splice(0)];
 			if (summary.length > 0) session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
 		};
+		// The read-only built-ins a capture may run right now: those the setting names, in the operator's layers only
+		// (a repository's settings must not turn on hidden reads), that the main turn shows at the top level (so the
+		// capture's tool list keeps the primary's cached prefix) and no extension or SDK tool replaced. None while
+		// restricted folders are set. Each capture call checks it again, so turning a tool off stops it mid-capture.
+		const captureReadNames = (): AutolearnCaptureReadTool[] => {
+			if (captureReadsBlocked(settings)) return [];
+			const active = new Set(session.getActiveToolNames());
+			return [...new Set(cfgAutolearnCaptureTools.get(settings.grantAuthority()))].filter(
+				(name): name is AutolearnCaptureReadTool =>
+					(AUTOLEARN_CAPTURE_READ_TOOLS as readonly string[]).includes(name) &&
+					active.has(name) &&
+					session.hasBuiltInTool(name),
+			);
+		};
+		// Fresh instances per capture run with their own conversation state (conflict history, snapshots,
+		// repeat-read counts), so what a hidden read registers never changes what the primary's tools act on.
+		// Wrapped like every registry tool, so the session's approval gate and extension hooks still apply.
+		const captureReadSessions: ToolSession[] = [];
+		const buildCaptureReadTools = (): AgentTool[] => {
+			const names = captureReadNames();
+			if (names.length === 0) return [];
+			const captureSession: ToolSession = {
+				...toolSession,
+				state: new ToolConversationState(),
+				get cwd() {
+					return sessionManager.getCwd();
+				},
+				// Live, not the spread's copy: a capture can create a skill, then read it.
+				get skills() {
+					return toolSession.skills;
+				},
+				get hiddenSkillNames() {
+					return toolSession.hiddenSkillNames;
+				},
+				get skillHintVisible() {
+					return toolSession.skillHintVisible;
+				},
+			};
+			captureReadSessions.push(captureSession);
+			return names.flatMap(name => {
+				const tool = BUILTIN_TOOLS[name](captureSession);
+				// The read built-ins build synchronously; an unavailable one is left out.
+				if (!tool || tool instanceof Promise) return [];
+				const wrapped = new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), extensionRunner);
+				return [promptFreeCaptureTool(wrapped, () => captureReadNames().includes(name))];
+			});
+		};
+		// Closed when the run ends, like the advisor's: dropped, the store would keep its native snapshots until
+		// a collection its small JS wrapper never triggers. Through the getter, so a call still running after an
+		// abort cannot create an open one.
+		const releaseCaptureReads = () => {
+			for (const captureSession of captureReadSessions.splice(0)) getEditStore(captureSession).close();
+		};
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
@@ -6679,25 +6728,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
-			// Only the read-only built-ins the setting may name and the main turn shows at the top level (so the
-			// capture's tool list keeps the primary's cached prefix), never an extension or SDK tool that replaced
-			// one; each call still needs the session's approval policy.
-			// The operator's layers only: a repository's settings must not turn on hidden reads.
-			captureReadTools: () => {
-				// No read tools and no note naming them while reads are blocked, so the capture spends no turns on them.
-				if (captureReadsBlocked(settings)) return [];
-				const active = new Set(session.getActiveToolNames());
-				return [...new Set(cfgAutolearnCaptureTools.get(settings.grantAuthority()))]
-					.filter(
-						name =>
-							(AUTOLEARN_CAPTURE_READ_TOOLS as readonly string[]).includes(name) &&
-							active.has(name) &&
-							session.hasBuiltInTool(name),
-					)
-					.map(name => session.getToolByName(name))
-					.filter((tool): tool is AgentTool => tool !== undefined)
-					.map(tool => promptFreeCaptureTool(tool, settings));
-			},
+			captureReadTools: buildCaptureReadTools,
 			onReadToolRan: name => captureReads.set(name, (captureReads.get(name) ?? 0) + 1),
 			onPayload,
 			onResponse,
@@ -6783,7 +6814,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					settings,
 					capture: content =>
 						session.runAutolearnCapture(signal =>
-							runAutoLearnCapture(content, signal).finally(flushCaptureNotice),
+							runAutoLearnCapture(content, signal).finally(() => {
+								releaseCaptureReads();
+								flushCaptureNotice();
+							}),
 						),
 				});
 			}

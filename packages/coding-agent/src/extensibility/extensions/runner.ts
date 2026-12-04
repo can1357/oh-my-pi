@@ -2137,6 +2137,8 @@ export class ExtensionRunner {
 	 *
 	 * `agent` replaces this runner's identity as `ctx.agent` for work done on behalf of another
 	 * agent that shares the runner (the advisor's toolset, see `ExtensionToolWrapper`).
+	 *
+	 * `headless` gives the handlers no UI, for a call nobody watches (a hidden auto-learn capture).
 	 */
 	createContext(
 		model?: Model,
@@ -2149,6 +2151,7 @@ export class ExtensionRunner {
 			onUpdate?: AgentToolUpdateCallback;
 		},
 		agent: ExtensionAgentIdentity = this.agent,
+		headless = false,
 	): ExtensionContext {
 		const getModel = model ? () => model : this.#getModel;
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
@@ -2159,13 +2162,17 @@ export class ExtensionRunner {
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
 		return {
-			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
+			ui: headless
+				? noOpUIContext
+				: delegation?.extensionPath
+					? this.#uiForPath(delegation.extensionPath)
+					: this.#uiContext,
 			mode: this.#mode,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
-			hasUI: this.hasUI(),
+			hasUI: !headless && this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,
 			modelRegistry: this.modelRegistry,
@@ -2661,8 +2668,9 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		agent?: ExtensionAgentIdentity,
+		headless = false,
 	): Promise<ToolResultEventResult | undefined> {
-		const ctx = this.createContext(undefined, undefined, agent);
+		const ctx = this.createContext(undefined, undefined, agent, headless);
 		const currentEvent: ToolResultEvent = { ...event };
 		let modified = false;
 		const contexts: string[] = [];
@@ -2725,14 +2733,16 @@ export class ExtensionRunner {
 	 * pre-execution gate — an unresponsive extension MUST NOT be treated as
 	 * silent consent to run the tool.
 	 *
-	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner.
+	 * `agent` overrides `ctx.agent` when the tool runs for another agent sharing this runner; `headless`
+	 * gives the handlers no UI.
 	 */
 	async emitToolCall(
 		event: ToolCallEvent,
 		signal?: AbortSignal,
 		agent?: ExtensionAgentIdentity,
+		headless = false,
 	): Promise<ToolCallEventResult | undefined> {
-		const ctx = this.createContext(undefined, undefined, agent);
+		const ctx = this.createContext(undefined, undefined, agent, headless);
 		const timeoutMs = normalizeHandlerTimeout(
 			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
 				extensionHandlerTimeoutMs,

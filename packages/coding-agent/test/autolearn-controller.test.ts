@@ -743,9 +743,11 @@ describe("isolated auto-learn capture", () => {
 			"Automated capture prompt",
 		);
 
-		const [without, withReads] = mock.calls.map(call => JSON.stringify(call.context.messages));
-		expect(without).not.toContain("check it against the current files");
-		expect(withReads).toContain("you may use `read` to check it against the current files");
+		const [without, withReads] = mock.calls.map(call => call.context.messages);
+		// One extra message, and it names the live read tool.
+		expect(withReads.length).toBe(without.length + 1);
+		expect(JSON.stringify(withReads.at(-1))).toContain("`read`");
+		expect(JSON.stringify(without)).not.toContain("`read`");
 	});
 
 	it("stops a capture that keeps calling tools after six model turns", async () => {
@@ -767,25 +769,13 @@ describe("isolated auto-learn capture", () => {
 				return { content: text("resource") };
 			},
 		};
-		const gated = promptFreeCaptureTool(recordingRead, Settings.isolated({}));
+		const gated = promptFreeCaptureTool(recordingRead, () => true);
 		const ui = { formDialog: async () => undefined } as unknown as ExtensionUIContext;
 
 		await gated.execute("call", {}, undefined, undefined, { ui, hasUI: true } as AgentToolContext);
 
 		expect(elicitHandler({ ui, hasUI: true })).toBeDefined();
 		expect(canElicit).toBe(false);
-	});
-
-	it("reads nothing while the operator restricts a folder, even when a lower layer clears the list", async () => {
-		const execute = spyFunction(async () => ({ content: text("file contents") }));
-		const operator = Settings.isolated({ "tools.restrictedFolders": ["secrets"] });
-		const cleared = operator.overlay({ "tools.restrictedFolders": [] }, { derived: true });
-		const gated = promptFreeCaptureTool({ ...readTool, approval: "read", execute }, cleared);
-
-		const result = await gated.execute("call", {});
-
-		expect(execute).not.toHaveBeenCalled();
-		expect(result.isError).toBe(true);
 	});
 });
 
