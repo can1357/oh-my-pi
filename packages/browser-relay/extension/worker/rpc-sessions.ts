@@ -177,13 +177,16 @@ export class RpcSessions {
 		port.postMessage(open);
 
 		await ready.promise;
-		live.heartbeat = setInterval(() => {
+		const ping = () => {
 			try {
 				port.postMessage({ t: "ping" } satisfies ToNativeHost);
 			} catch {
 				// The port is closing; the disconnect listener ends the session.
 			}
-		}, HEARTBEAT_INTERVAL_MS);
+		};
+		// The first ping arms the host's watchdog, which leaves workers that never ping alone.
+		ping();
+		live.heartbeat = setInterval(ping, HEARTBEAT_INTERVAL_MS);
 		// Stop buttons and overlay clicks route a tab to its one session.
 		for (const other of sessions) {
 			if (!other.exited) other.tabIds = other.tabIds.filter(tabId => !info.tabIds.includes(tabId));
