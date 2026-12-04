@@ -6711,6 +6711,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const captureSession: ToolSession = {
 				...toolSession,
 				state: new ToolConversationState(),
+				// No Spotlight shaping: it would claim the hidden call's id and journal it in the primary's experiment.
+				spotlight: undefined,
 				get cwd() {
 					return sessionManager.getCwd();
 				},

@@ -2490,7 +2490,7 @@ describe("ExtensionRunner", () => {
 			const select = vi.fn(async () => "Approve");
 			init(runner, { ui: uiWith(runner, { select }) });
 			// The interactive host's preview waiter: the hidden capture never publishes the preview it waits for.
-			runner.setToolApprovalPreviewWaiter(() => new Promise(() => {}));
+			runner.setToolApprovalPreviewWaiter(() => Promise.withResolvers<void>().promise);
 			// Stateful, as a once-only stream rule is: a refused hidden call must not run it.
 			const before = vi.fn(() => undefined);
 			const judge = vi.fn(() => undefined);
