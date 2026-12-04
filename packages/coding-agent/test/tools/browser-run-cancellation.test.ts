@@ -220,6 +220,25 @@ describe("browser run cancellation", () => {
 		expect(received).toEqual([]);
 	});
 
+	it("keeps native promises recognizable without exposing a frozen browser constructor to a sibling", async () => {
+		const release = Promise.withResolvers<void>();
+		const work = (async () => "complete")();
+		const browserRun = runFixture().track(async () => {
+			class BrowserSubclass<T> extends Promise<T> {}
+			Object.freeze(Promise);
+			expect(work instanceof Promise).toBe(true);
+			expect(work instanceof BrowserSubclass).toBe(false);
+			await release.promise;
+		});
+		try {
+			expect(Object.isFrozen(Promise)).toBe(false);
+			expect(Promise.resolve(work)).toBe(work);
+		} finally {
+			release.resolve();
+			await browserRun;
+		}
+	});
+
 	it.each(["all", "race", "allSettled", "any"] as const)(
 		"reports browser errors rethrown through Promise.%s",
 		async name => {
