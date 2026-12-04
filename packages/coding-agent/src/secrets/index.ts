@@ -157,11 +157,16 @@ export {
 	obfuscateProviderContext,
 	obfuscateToolResult,
 	obfuscateToolArguments,
+	schemaHasSecretConstraint,
 } from "./message-transform";
 export { type NamedSecretEntry, type SecretEntry, SecretObfuscator, type SecretPlaceholderInfo } from "./obfuscator";
 export * from "./patterns";
 export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from "./placeholder";
-export { buildBranchSecretObfuscator, collectBranchSecretIds } from "./session-secrets";
+export {
+	buildBranchSecretObfuscator,
+	collectBranchSecretIds,
+	collectRetainedInheritedSecrets,
+} from "./session-secrets";
 export {
 	completeWithSecretBoundary,
 	obfuscateTextWithBoundary,

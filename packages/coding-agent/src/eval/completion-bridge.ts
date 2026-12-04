@@ -39,7 +39,7 @@ import {
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
-import { mapNativeSchema } from "../secrets/message-transform";
+import { mapNativeSchema, schemaHasSecretConstraint } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { Semaphore } from "../task/parallel";
@@ -459,6 +459,9 @@ async function executeCompletion(
 	if (!registry) throw new ToolError("completion() has no model registry.");
 
 	const obfuscator = session.getObfuscator?.();
+	if (schema && obfuscator && schemaHasSecretConstraint(schema, obfuscator)) {
+		throw new ToolError("completion() schema constraints (enum, const, default, pattern) cannot contain secrets.");
+	}
 	const safeSchema =
 		schema && obfuscator?.obfuscates()
 			? (mapNativeSchema(schema, text => obfuscator.obfuscate(text)) as Record<string, unknown>)
@@ -660,6 +663,10 @@ export async function runEvalCompletion(
 		);
 	}
 	const journalRole = role;
+	const obfuscator = options.session.getObfuscator?.();
+	if (schema && obfuscator && schemaHasSecretConstraint(schema, obfuscator)) {
+		throw new ToolError("completion() schema constraints (enum, const, default, pattern) cannot contain secrets.");
+	}
 
 	return retainCompletionHandle("cmp", options, async (signal, attempts) => {
 		const rawBuffer = new RawSseDebugBuffer();

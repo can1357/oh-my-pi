@@ -8,7 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
-import { isNonDeobfuscatedWritePath, NON_DEOBFUSCATED_TOOLS } from "../../sdk";
+import { NON_DEOBFUSCATED_TOOLS, isNonDeobfuscatedWritePath } from "../../sdk";
 import { committedTodoPhases } from "../../tools/todo";
 import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
@@ -193,6 +193,7 @@ export function bridgeValueFromToolResult(
 	result: AgentToolResult,
 	emitStatus?: (event: JsStatusEvent) => void,
 	summarize: StatusSummarizer = summarizeToolResult,
+	sanitizeText?: (text: string) => string,
 ): ToolValue {
 	const textBlocks = result.content.filter(
 		(content): content is { type: "text"; text: string } =>
@@ -205,10 +206,10 @@ export function bridgeValueFromToolResult(
 	const text = textBlocks.map(block => block.text).join("");
 	const hasError = toolResultHasError(result);
 	if (emitStatus) {
-		const event = summarize(name, args, result, text, hasError);
+		const safeText = sanitizeText ? sanitizeText(text) : text;
+		const event = summarize(name, args, result, safeText, hasError);
 		if (event) emitStatus(event);
 	}
-	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
 	const value: Exclude<ToolValue, string> = { text, details: result.details };
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
@@ -319,6 +320,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 				result,
 				options.emitStatus,
 				summarizePreludeResult(options.session),
+				options.session.getToolContext?.()?.toolSecrets?.sanitizeText,
 			);
 		} catch (error) {
 			const rawError = error instanceof Error ? error.message : String(error);
@@ -367,7 +369,16 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return await runEvalMcpCall(args, options);
 	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
-	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+	const secrets = options.session.getToolContext?.()?.toolSecrets;
+	const safeArgs = secrets && isRecord(call.args) ? secrets.sanitizeArguments(call.args, call.name) : call.args;
+	return bridgeValueFromToolResult(
+		call.name,
+		safeArgs,
+		call.result,
+		options.emitStatus,
+		summarizeToolResult,
+		secrets?.sanitizeText,
+	);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
@@ -432,7 +443,16 @@ async function runSessionTool(
 	const secrets = context?.toolSecrets;
 	let effectiveArgs = validatedArgs;
 	if (secrets && isRecord(validatedArgs)) {
-		if (NON_DEOBFUSCATED_TOOLS.has(name) || (name === "write" && isNonDeobfuscatedWritePath(validatedArgs.path))) {
+		if (secrets.prepareEvalBridgeArguments) {
+			try {
+				effectiveArgs = secrets.prepareEvalBridgeArguments(validatedArgs, name);
+			} catch (error) {
+				throw new ToolError(error instanceof Error ? error.message : String(error));
+			}
+		} else if (
+			NON_DEOBFUSCATED_TOOLS.has(name) ||
+			(name === "write" && isNonDeobfuscatedWritePath(validatedArgs.path))
+		) {
 			effectiveArgs = secrets.sanitizeArguments(validatedArgs, name);
 		} else if (name === "bash" && typeof validatedArgs.name === "string") {
 			const sanitized = secrets.sanitizeArguments(validatedArgs, "bash");
@@ -443,7 +463,6 @@ async function runSessionTool(
 			}
 		}
 	}
-	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
 	const reply =
 		isReplyWrite(name, effectiveArgs) === true && isRecord(effectiveArgs) && typeof effectiveArgs.content === "string"
 			? effectiveArgs.content

@@ -267,7 +267,7 @@ import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/mes
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
-import { SessionSecrets } from "../secrets/session-secrets";
+import { collectRetainedInheritedSecrets, SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -16191,11 +16191,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			request && (request.role === "user" || request.role === "custom")
 				? this.#extractUserMessageImages(request.content)
 				: [];
+		const selectedRichText = request ? readMessageRichText(request) : undefined;
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
 			requireIdleFor: options?.requireIdle ? "branch the session" : undefined,
+			extraDrafts: [selectedEntry],
 		});
-		const selectedRichText = request ? readMessageRichText(request) : undefined;
 		return { selectedText, selectedRichText, selectedImages, cancelled: !completed };
 	}
 
@@ -16211,7 +16212,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
+		options?: { copyArtifacts?: boolean; requireIdleFor?: string; extraDrafts?: readonly unknown[] },
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options?.requireIdleFor;
@@ -16285,10 +16286,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch(), [
-					...(this.#obfuscator?.getNamedSecrets() ?? []),
-					...(this.#obfuscator?.exportDynamicMappings() ?? []),
-				]);
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(this.#obfuscator, retainedBranch, options?.extraDrafts),
+				);
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -16407,6 +16409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			const safeQuestion = this.#providerBoundary.obfuscateText(question) ?? question;
 			try {
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
@@ -16416,10 +16419,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), [
-					...(this.#obfuscator?.getNamedSecrets() ?? []),
-					...(this.#obfuscator?.exportDynamicMappings() ?? []),
-				]);
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(this.#obfuscator, retainedBranch, [safeQuestion, assistantMessage]),
+				);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -16433,10 +16437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rehydrateCheckpointRewindState();
 			this.sessionManager.appendMessage({
 				role: "user",
-				content: [
-					{ type: "text", text: this.#providerBoundary.obfuscateText(question) ?? question },
-					...(promotedImages ?? []),
-				],
+				content: [{ type: "text", text: safeQuestion }, ...(promotedImages ?? [])],
 				attribution: "user",
 				timestamp: Date.now(),
 			});

@@ -239,7 +239,12 @@ describe("secret obfuscator coverage boundaries", () => {
 		});
 
 		const result = await judge.judge({
-			state: { summary: `nested ${SECRET}`, rawText: `line ${REGEX_SECRET}` },
+			state: {
+				summary: `nested ${SECRET}`,
+				rawText: `line ${REGEX_SECRET}`,
+				[SECRET]: "keyed-value",
+				nestedKey: { [REGEX_SECRET]: "val" },
+			},
 			questions: {
 				decision: {
 					type: "choice",
@@ -612,6 +617,47 @@ describe("secret obfuscator coverage boundaries", () => {
 		expect(session.obfuscator?.deobfuscate(reg.placeholder)).toBe(ephemeralSecret);
 		const lastUser = session.messages.findLast(m => m.role === "user");
 		expect(JSON.stringify(lastUser)).not.toContain(ephemeralSecret);
+
+		// /branch before introduction drops secret grants introduced only in discarded turns
+		const regDiscarded = await session.registerNamedSecret("discarded-key", "discarded_turn_secret_7788", {
+			ephemeral: true,
+		});
+		await session.prompt("second turn", {
+			richText: ["Discarded ", { type: "secret", id: "discarded-key", n: regDiscarded.n, ephemeral: true }],
+		});
+		const firstEntry = session.sessionManager
+			.getEntries()
+			.find(e => e.type === "message" && e.message.role === "user");
+		expect(firstEntry).toBeDefined();
+		await session.branch(firstEntry!.id);
+		expect(session.obfuscator?.deobfuscate(regDiscarded.placeholder)).toBe(regDiscarded.placeholder);
+
+		// prepareSecretArguments restores local paths on write(agent://), generate_image, tts, vibe_send while keeping outbound fields masked
+		const boundaryCtx = (
+			session as unknown as { agent: { getToolContext?: () => AgentToolContext } }
+		).agent?.getToolContext?.();
+		const toolSecrets = boundaryCtx?.toolSecrets;
+		if (toolSecrets) {
+			const pSecret = session.obfuscator!.obfuscate(SECRET);
+			const writeAgent = toolSecrets.prepareArguments(
+				{ path: `agent://${pSecret}`, content: `note ${SECRET}` },
+				"write",
+			);
+			expect(writeAgent.path).toBe(`agent://${SECRET}`);
+			expect(writeAgent.content).toBe(`note ${pSecret}`);
+			const genImg = toolSecrets.prepareArguments(
+				{ subject: `draw ${pSecret}`, input: [{ path: `dir/${pSecret}/a.png` }] },
+				"generate_image",
+			);
+			expect((genImg.input as Array<{ path: string }>)[0]?.path).toBe(`dir/${SECRET}/a.png`);
+			expect(genImg.subject).toBe(`draw ${pSecret}`);
+			const ttsArgs = toolSecrets.prepareArguments(
+				{ text: `say ${pSecret}`, output_path: `audio/${pSecret}.mp3` },
+				"tts",
+			);
+			expect(ttsArgs.output_path).toBe(`audio/${SECRET}.mp3`);
+			expect(ttsArgs.text).toBe(`say ${pSecret}`);
+		}
 
 		// /move reconfigures secrets from new cwd's .omp/secrets.yml
 		await session.sessionManager.moveTo(cwdB);

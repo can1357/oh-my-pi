@@ -614,14 +614,20 @@ async function resolveMnemopiProviderOptions(
 							signal,
 						});
 						if (result !== null) {
+							const safeResult = obfuscator?.obfuscates()
+								? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(result))
+								: result;
 							// A null result may never have reached the worker, so only produced output is journaled.
-							if (result) {
+							if (safeResult) {
 								journal?.(
-									{ ...unmeteredMessage(model, result), duration: Math.round(performance.now() - started) },
+									{
+										...unmeteredMessage(model, safeResult),
+										duration: Math.round(performance.now() - started),
+									},
 									safePrompt,
 								);
 							}
-							return result;
+							return safeResult;
 						}
 						if (signal?.aborted) return null;
 						logger.warn("Mnemopi: local memory completion failed; trying the next configured fallback.", {

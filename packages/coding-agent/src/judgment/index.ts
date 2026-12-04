@@ -78,7 +78,11 @@ import localPromptTemplate from "../prompts/system/judgment-local.md" with { typ
 import { tinyModelClient } from "../tiny/title-client";
 import { type JsonValue as SecretJsonValue, type SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
-import { mapJsonStrings } from "../secrets/placeholder-scan";
+import {
+	collectJsonKeysAndStringsRegexSecretValues,
+	mapJsonKeysAndStrings,
+	mapJsonStrings,
+} from "../secrets/placeholder-scan";
 import { obfuscateProviderError } from "../secrets/provider-stream";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
@@ -1158,7 +1162,12 @@ function obfuscateJudgmentRequest<Q extends Questions>(
 			return text;
 		};
 		if (typeof request.state === "string") collect(request.state);
-		else mapJsonStrings(request.state as SecretJsonValue, collect);
+		else {
+			for (const value of collectJsonKeysAndStringsRegexSecretValues(obfuscator, request.state as SecretJsonValue)) {
+				sharedRegexSecretValues.add(value);
+			}
+			mapJsonStrings(request.state as SecretJsonValue, collect);
+		}
 		for (const q of Object.values(request.questions)) {
 			collect(q.instructions);
 			if (q.type === "choice") {
@@ -1182,7 +1191,7 @@ function obfuscateJudgmentRequest<Q extends Questions>(
 		const state: JudgmentState =
 			typeof request.state === "string"
 				? redact(request.state)
-				: (mapJsonStrings(request.state as SecretJsonValue, redact) as JudgmentState);
+				: (mapJsonKeysAndStrings(request.state as SecretJsonValue, redact) as JudgmentState);
 
 		let questionsChanged = false;
 		const mappedQuestions: Record<string, Question> = {};

@@ -44,6 +44,7 @@ import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -520,11 +521,8 @@ export const NON_DEOBFUSCATED_TOOLS = new Set([
 	"recall",
 	"reflect",
 	"web_search",
-	"generate_image",
-	"tts",
-	"vibe_spawn",
-	"vibe_send",
 	"learn",
+	"advise",
 ]);
 
 export function isNonDeobfuscatedWritePath(rawPath: unknown): boolean {
@@ -4173,22 +4171,61 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const spotlightShape: CalledToolShaper | undefined = spotlightExperiment
 			? call => shapeCalledTool(toolSession, call)
 			: undefined;
+		function sanitizeOutboundWithLocalPaths(
+			obfuscator: SecretObfuscator,
+			args: Record<string, unknown>,
+			toolName: string,
+		): Record<string, unknown> | undefined {
+			if (toolName === "write") {
+				const resolvedPath = typeof args.path === "string" ? obfuscator.deobfuscate(args.path) : args.path;
+				if (isNonDeobfuscatedWritePath(resolvedPath)) {
+					return {
+						...args,
+						path: resolvedPath,
+						content: typeof args.content === "string" ? obfuscator.obfuscate(args.content) : args.content,
+					};
+				}
+				return undefined;
+			}
+			if (toolName === "generate_image") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				if (!Array.isArray(args.input)) return sanitized;
+				const sanitizedInput = Array.isArray(sanitized.input) ? sanitized.input : args.input;
+				const input = args.input.map((entry, idx) => {
+					const target = isRecord(sanitizedInput[idx]) ? sanitizedInput[idx] : entry;
+					if (!isRecord(entry) || typeof entry.path !== "string") return target;
+					return { ...(isRecord(target) ? target : {}), path: obfuscator.deobfuscate(entry.path) };
+				});
+				return { ...sanitized, input };
+			}
+			if (toolName === "tts") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				return typeof args.output_path === "string"
+					? { ...sanitized, output_path: obfuscator.deobfuscate(args.output_path) }
+					: sanitized;
+			}
+			if (toolName === "vibe_send") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				return typeof args.session === "string"
+					? { ...sanitized, session: obfuscator.deobfuscate(args.session) }
+					: sanitized;
+			}
+			if (toolName === "vibe_spawn") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				return typeof args.name === "string"
+					? { ...sanitized, name: obfuscator.deobfuscate(args.name) }
+					: sanitized;
+			}
+			return undefined;
+		}
 		function prepareSecretArguments(
 			obfuscator: SecretObfuscator | undefined,
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
 			if (!obfuscator?.obfuscates() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
-			if (toolName === "write") {
-				const resolvedPath = typeof args.path === "string" ? obfuscator.deobfuscate(args.path) : args.path;
-				if (isNonDeobfuscatedWritePath(resolvedPath)) {
-					return {
-						...args,
-						path: args.path,
-						content: typeof args.content === "string" ? obfuscator.obfuscate(args.content) : args.content,
-					};
-				}
-			}
+			const scoped = sanitizeOutboundWithLocalPaths(obfuscator, args, toolName);
+			if (scoped !== undefined) return scoped;
 			const prepared = deobfuscateToolArguments(obfuscator, args);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(
@@ -4197,15 +4234,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			return prepared;
 		}
+		function prepareEvalBridgeSecretArguments(
+			obfuscator: SecretObfuscator | undefined,
+			args: Record<string, unknown>,
+			toolName: string,
+		): Record<string, unknown> {
+			if (!obfuscator?.obfuscates()) return args;
+			if (NON_DEOBFUSCATED_TOOLS.has(toolName)) return obfuscateToolArguments(obfuscator, args);
+			const scoped = sanitizeOutboundWithLocalPaths(obfuscator, args, toolName);
+			if (scoped !== undefined) return scoped;
+			if (toolName === "bash" && typeof args.name === "string") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				if (JSON.stringify(sanitized) !== JSON.stringify(args)) {
+					throw new Error(
+						"Secret placeholders cannot be substituted in a persistent shell service. Use a foreground or session job.",
+					);
+				}
+			}
+			return args;
+		}
 
 		const toolSecretBoundary = (): ToolSecretBoundary | undefined => {
 			const obfuscator = secrets.obfuscator;
 			if (!obfuscator?.obfuscates()) return undefined;
 			return {
 				prepareArguments: (args, toolName) => prepareSecretArguments(obfuscator, args, toolName),
+				prepareEvalBridgeArguments: (args, toolName) =>
+					prepareEvalBridgeSecretArguments(obfuscator, args, toolName),
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result => obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)),
 				sanitizeText: text => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
+				streamPrefixEnd: (text, from) =>
+					obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from)),
 			};
 		};
 		const getSessionContext = () => ({

@@ -25,6 +25,8 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
 import { obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
@@ -143,6 +145,219 @@ export interface ShapedBlocks {
  * trace points at. One block's original names its window by `start`/`path`; several blocks' name theirs in
  * `windows`, each with its own rank.
  */
+function alignRedactedLines(origLines: readonly string[], redactedJoined: string): string[] {
+	const redactedLines = redactedJoined.split("\n");
+	if (redactedLines.length === origLines.length) return redactedLines;
+
+	const origLen = origLines.length;
+	const redLen = redactedLines.length;
+	let prefix = 0;
+	while (prefix < origLen && prefix < redLen && origLines[prefix] === redactedLines[prefix]) prefix++;
+
+	let suffix = 0;
+	while (
+		suffix < origLen - prefix &&
+		suffix < redLen - prefix &&
+		origLines[origLen - 1 - suffix] === redactedLines[redLen - 1 - suffix]
+	) {
+		suffix++;
+	}
+
+	const out = origLines.slice();
+	const origMidStart = prefix;
+	const origMidEnd = origLen - suffix;
+	const redMidStart = prefix;
+	const redMidEnd = redLen - suffix;
+
+	// Index redacted middle lines for anchor synchronization when multiple edits exist.
+	const redIndexByLine = new Map<string, number[]>();
+	for (let r = redMidStart; r < redMidEnd; r++) {
+		const line = redactedLines[r]!;
+		let list = redIndexByLine.get(line);
+		if (!list) {
+			list = [];
+			redIndexByLine.set(line, list);
+		}
+		list.push(r);
+	}
+
+	const mapSpan = (oStart: number, oEnd: number, rStart: number, rEnd: number): void => {
+		const oCount = oEnd - oStart;
+		const rCount = rEnd - rStart;
+		if (oCount <= 0) return;
+		if (rCount <= 0) {
+			for (let i = oStart; i < oEnd; i++) out[i] = "";
+			return;
+		}
+		if (oCount === rCount) {
+			for (let k = 0; k < oCount; k++) out[oStart + k] = redactedLines[rStart + k]!;
+			return;
+		}
+		if (rCount < oCount) {
+			for (let k = 0; k < oCount; k++) {
+				out[oStart + k] = k < rCount ? redactedLines[rStart + k]! : "";
+			}
+			return;
+		}
+		for (let k = 0; k < oCount - 1; k++) out[oStart + k] = redactedLines[rStart + k]!;
+		out[oEnd - 1] = redactedLines.slice(rStart + oCount - 1, rEnd).join("\n");
+	};
+
+	let oCursor = origMidStart;
+	let rCursor = redMidStart;
+	for (let o = origMidStart; o < origMidEnd; o++) {
+		const matches = redIndexByLine.get(origLines[o]!);
+		const matchR = matches?.find(idx => idx >= rCursor);
+		if (matchR === undefined) continue;
+		mapSpan(oCursor, o, rCursor, matchR);
+		out[o] = origLines[o]!;
+		oCursor = o + 1;
+		rCursor = matchR + 1;
+	}
+	mapSpan(oCursor, origMidEnd, rCursor, redMidEnd);
+	return out;
+}
+
+const LINE_PREFIX_RE = /^\s*\d+(?:#[A-Z0-9]+)?\|/;
+const HASHLINE_PREFIX_RE = /^\s*\d+#[A-Z0-9]+\|/;
+
+function projectLinePrefixed(
+	shown: readonly string[],
+	origLines: readonly string[],
+	safeLines: readonly string[],
+): string[] {
+	return shown.map((line, i) => {
+		const orig = origLines[i] ?? "";
+		const safe = safeLines[i] ?? "";
+		if (safe === orig) return line;
+		if (orig.length > 0 && line.endsWith(orig)) {
+			return `${line.slice(0, line.length - orig.length)}${safe}`;
+		}
+		const prefix = LINE_PREFIX_RE.exec(line)?.[0] ?? "";
+		return `${prefix}${safe}`;
+	});
+}
+
+function redactBlockTextWithWindow(
+	text: string,
+	obfuscator: SecretObfuscator,
+	sharedRegexValues: ReadonlySet<string>,
+	origShownJoined?: string,
+	safeShownJoined?: string,
+): string {
+	let nextText = text;
+	if (origShownJoined !== undefined && safeShownJoined !== undefined && nextText.includes(origShownJoined)) {
+		nextText = nextText.replace(origShownJoined, safeShownJoined);
+	} else {
+		const lines = nextText.split("\n");
+		const hasHashlines = lines.some(line => HASHLINE_PREFIX_RE.test(line));
+		if (hasHashlines) {
+			let idx = 0;
+			while (idx < lines.length) {
+				if (!HASHLINE_PREFIX_RE.test(lines[idx]!)) {
+					idx++;
+					continue;
+				}
+				const start = idx;
+				const prefixes: string[] = [];
+				const bodies: string[] = [];
+				while (idx < lines.length) {
+					const match = HASHLINE_PREFIX_RE.exec(lines[idx]!);
+					if (!match) break;
+					prefixes.push(match[0]);
+					bodies.push(lines[idx]!.slice(match[0].length));
+					idx++;
+				}
+				const joinedBodies = bodies.join("\n");
+				const redactedBodies = obfuscator.obfuscate(joinedBodies, sharedRegexValues);
+				if (redactedBodies !== joinedBodies) {
+					const aligned = alignRedactedLines(bodies, redactedBodies);
+					for (let k = 0; k < aligned.length; k++) {
+						lines[start + k] = `${prefixes[k]!}${aligned[k]!}`;
+					}
+				}
+			}
+			nextText = lines.join("\n");
+		}
+	}
+	return obfuscator.obfuscate(nextText, sharedRegexValues);
+}
+
+function obfuscateShapeBlocks(
+	obfuscator: SecretObfuscator,
+	blocks: readonly ShapeBlockRequest[],
+): readonly ShapeBlockRequest[] {
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const sharedRegexValues = new SecretValueSet();
+			const collectText = (value: string | undefined): void => {
+				if (value === undefined) return;
+				for (const secret of obfuscator.collectRegexSecretValuesForObfuscation(value)) {
+					sharedRegexValues.add(secret);
+				}
+			};
+			for (const block of blocks) {
+				collectText(block.text);
+				collectText(block.plain);
+				collectText(block.path);
+				if (block.read) {
+					collectText(block.read.path);
+					collectText(block.read.lines.join("\n"));
+					collectText(block.read.shown.join("\n"));
+				}
+			}
+			return blocks.map(block => {
+				let safeRead = block.read;
+				let origShownJoined: string | undefined;
+				let safeShownJoined: string | undefined;
+				if (block.read) {
+					const origLines = block.read.lines;
+					const origJoined = origLines.join("\n");
+					const redactedSource = obfuscator.obfuscate(origJoined, sharedRegexValues);
+					const safeLines =
+						redactedSource === origJoined ? origLines : alignRedactedLines(origLines, redactedSource);
+					const rawSafeShown =
+						safeLines === origLines
+							? block.read.shown
+							: projectLinePrefixed(block.read.shown, origLines, safeLines);
+					const safeShown = rawSafeShown.map(line => obfuscator.obfuscate(line, sharedRegexValues));
+					origShownJoined = block.read.shown.join("\n");
+					safeShownJoined = safeShown.join("\n");
+					safeRead = {
+						...block.read,
+						path: obfuscator.obfuscate(block.read.path, sharedRegexValues),
+						lines: safeLines,
+						shown: safeShown,
+					};
+				}
+				const safeText = redactBlockTextWithWindow(
+					block.text,
+					obfuscator,
+					sharedRegexValues,
+					origShownJoined,
+					safeShownJoined,
+				);
+				const safePlain =
+					block.plain === undefined
+						? undefined
+						: redactBlockTextWithWindow(
+								block.plain,
+								obfuscator,
+								sharedRegexValues,
+								origShownJoined,
+								safeShownJoined,
+							);
+				return {
+					...block,
+					text: safeText,
+					...(safePlain !== undefined ? { plain: safePlain } : {}),
+					...(block.path !== undefined ? { path: obfuscator.obfuscate(block.path, sharedRegexValues) } : {}),
+					...(safeRead !== undefined ? { read: safeRead } : {}),
+				};
+			});
+		}),
+	);
+}
 export async function shapeToolBlocks(
 	session: ToolSession,
 	toolCallId: string,
@@ -166,26 +381,7 @@ export async function shapeToolBlocks(
 			)
 		: call;
 	const safeBlocks: readonly ShapeBlockRequest[] = obfuscator?.obfuscates()
-		? obfuscator.withOutputRedaction(() =>
-				obfuscator.batch(() =>
-					blocks.map(block => ({
-						...block,
-						text: obfuscator.obfuscate(block.text),
-						...(block.plain !== undefined ? { plain: obfuscator.obfuscate(block.plain) } : {}),
-						...(block.path !== undefined ? { path: obfuscator.obfuscate(block.path) } : {}),
-						...(block.read !== undefined
-							? {
-									read: {
-										...block.read,
-										path: obfuscator.obfuscate(block.read.path),
-										lines: block.read.lines.map(line => obfuscator.obfuscate(line)),
-										shown: block.read.shown.map(line => obfuscator.obfuscate(line)),
-									},
-								}
-							: {}),
-					})),
-				),
-			)
+		? obfuscateShapeBlocks(obfuscator, blocks)
 		: blocks;
 	const safeLayout: ShapeLayout = obfuscator?.obfuscates()
 		? obfuscator.withOutputRedaction(() =>

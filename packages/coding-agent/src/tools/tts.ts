@@ -163,8 +163,12 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				{
 					text: sanitize ? sanitize(params.text) : params.text,
 					format: modelCodec,
-					...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
-					...(params.language !== undefined ? { language: params.language } : {}),
+					...(params.voice_id !== undefined
+						? { voice: sanitize ? sanitize(params.voice_id) : params.voice_id }
+						: {}),
+					...(params.language !== undefined
+						? { language: sanitize ? sanitize(params.language) : params.language }
+						: {}),
 					...(xai && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
 					...(xai && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 				},

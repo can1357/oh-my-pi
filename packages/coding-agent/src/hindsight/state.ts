@@ -137,8 +137,11 @@ export class HindsightRetainQueue {
 		}
 		const state = this.#state;
 		if (items.some(item => item.scope === "global")) state.assertGlobalRetainAvailable();
+		const safeContext = redactMemorySecrets(
+			obfuscateTextWithBoundary(state.session.obfuscator, state.config.retainContext),
+		);
 		this.#pending += await this.#getOutbox().enqueue(
-			{ sessionId: state.sessionId, toolCallId, context: state.config.retainContext, tags: state.retainTags },
+			{ sessionId: state.sessionId, toolCallId, context: safeContext, tags: state.retainTags },
 			items,
 		);
 		if (this.#pending >= RETAIN_FLUSH_BATCH_SIZE) {
@@ -482,9 +485,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		options.signal?.throwIfAborted();
+		const safeContext = redactMemorySecrets(
+			obfuscateTextWithBoundary(this.session.obfuscator, this.config.retainContext),
+		);
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
-			context: this.config.retainContext,
+			context: safeContext,
 			metadata: { session_id: this.sessionId },
 			tags: this.retainTags,
 			timestamp: sourceTimestamp,

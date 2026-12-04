@@ -1925,6 +1925,10 @@ export class SessionAdvisors {
 	 * emitted, so a deferred flush replays the backlog without re-filtering.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
+		const obfuscator = this.#host.obfuscator();
+		const safeNote = obfuscator?.obfuscates()
+			? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(note))
+			: note;
 		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
@@ -1939,14 +1943,14 @@ export class SessionAdvisors {
 		// the next user turn.
 		if (this.#advisorTerminalBoundaryOpen) {
 			this.#advisorBoundaryNotes.push({
-				note,
+				note: safeNote,
 				severity,
 				advisor: source,
 				turn: turn ?? this.#advisorPrimaryTurnsCompleted,
 			});
 			return;
 		}
-		const notes: AdvisorNote[] = [{ note, severity, advisor: source }];
+		const notes: AdvisorNote[] = [{ note: safeNote, severity, advisor: source }];
 		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
 		// A note that lands after the boundary window closed (catch-up off, or a
 		// review slower than its wait) gets exactly what the merged boundary flush
@@ -1975,7 +1979,7 @@ export class SessionAdvisors {
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
 		});
 		if (channel === "aside") {
-			this.#host.yieldQueue.enqueue("advisor", { note, severity, advisor: source });
+			this.#host.yieldQueue.enqueue("advisor", { note: safeNote, severity, advisor: source });
 			return;
 		}
 		this.#deliverAdvisorBatch(notes, formatAdvisorBatchContent(notes), channel === "steer", advisor);
@@ -2904,7 +2908,7 @@ export class SessionAdvisors {
 			try {
 				const obfuscatedPreparation =
 					this.#host.obfuscatePreparationForProvider?.(candidatePreparation) ?? candidatePreparation;
-				const streamFn = this.#advisorStreamFn ?? this.#host.sideStreamFn;
+				const streamFn = this.#host.sideStreamFn;
 				compactResult = await withCredentialRedaction(
 					isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#host.settings)),
 					() =>
@@ -2922,7 +2926,9 @@ export class SessionAdvisors {
 								tools: agent.state.tools,
 								// The advisor's own live prompt, so a provider-native compaction
 								// re-issues the advisor's request shape and reads its cached prefix.
-								remoteSystemPrompt: agent.state.systemPrompt,
+								remoteSystemPrompt: this.#host.obfuscator()?.obfuscates()
+									? agent.state.systemPrompt.map(block => this.#host.obfuscator()!.obfuscate(block))
+									: agent.state.systemPrompt,
 								sessionId: advisorProviderSessionId,
 								promptCacheKey: advisorProviderSessionId,
 								metadata: advisorMetadata,

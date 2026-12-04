@@ -21,7 +21,7 @@ import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { obfuscateTextWithBoundary } from "../secrets/side-completion";
-import { mapNativeSchema } from "../secrets/message-transform";
+import { mapNativeSchema, schemaHasSecretConstraint } from "../secrets/message-transform";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -197,6 +197,9 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		: undefined;
 
 	const obfuscator = options.session.getObfuscator?.();
+	if (Object.hasOwn(parsed, "schema") && obfuscator && schemaHasSecretConstraint(parsed.schema, obfuscator)) {
+		throw new ToolError("agent() schema constraints (enum, const, default, pattern) cannot contain secrets.");
+	}
 	const safePrompt = obfuscateTextWithBoundary(obfuscator, parsed.prompt);
 	const safeLabel = parsed.label === undefined ? undefined : obfuscateTextWithBoundary(obfuscator, parsed.label);
 	const safeSchema =

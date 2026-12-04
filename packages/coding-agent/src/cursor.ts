@@ -743,9 +743,26 @@ function buildTodoSyncResult(
 	};
 }
 
-export class CursorExecHandlers implements ICursorExecHandlers {
-	constructor(private options: CursorExecBridgeOptions) {}
+function redactCursorError(error: unknown, sanitize: ((text: string) => string) | undefined): unknown {
+	if (!sanitize) return error;
+	if (!(error instanceof Error)) return new Error(sanitize(String(error)));
+	const message = sanitize(error.message);
+	const name = sanitize(error.name);
+	const stack = error.stack === undefined ? undefined : sanitize(error.stack);
+	if (message === error.message && name === error.name && stack === error.stack) return error;
+	const safe = new Error(message);
+	safe.name = name;
+	if (stack !== undefined) safe.stack = stack;
+	if ("code" in error && (error as NodeJS.ErrnoException).code !== undefined) {
+		(safe as NodeJS.ErrnoException).code = (error as NodeJS.ErrnoException).code;
+	}
+	return safe;
+}
 
+export class CursorExecHandlers implements ICursorExecHandlers {
+	#mcpResourceUriAliases = new Map<string, Map<string, string>>();
+
+	constructor(private options: CursorExecBridgeOptions) {}
 	/**
 	 * Modern Cursor builds paginate the legacy `read` frame with
 	 * `offset`/`limit`, exactly as `pi_read` does. Dropping them returns the
@@ -865,6 +882,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		this.options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: observableArgs });
 
 		let rawText = "";
+		let safeRawCut = 0;
 		let sanitizedRawText = "";
 		let streamedSanitizedText = "";
 		let canStreamSanitizedDelta = true;
@@ -874,8 +892,12 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				return;
 			}
 			rawText = newRawText;
-			const secretSafeText = secrets ? secrets.sanitizeText(newRawText) : newRawText;
-			sanitizedRawText = sanitizeText(secretSafeText);
+			const cleanRawText = sanitizeText(newRawText);
+			safeRawCut = secrets?.streamPrefixEnd
+				? secrets.streamPrefixEnd(cleanRawText, safeRawCut)
+				: cleanRawText.length;
+			const safePrefix = cleanRawText.slice(0, safeRawCut);
+			sanitizedRawText = secrets ? secrets.sanitizeText(safePrefix) : safePrefix;
 			const maskedPartial = secrets ? secrets.transformResult(partialResult, toolName) : partialResult;
 			const sanitizedPartialResult: AgentToolResult<unknown> = {
 				content: [{ type: "text" as const, text: sanitizedRawText }],
@@ -911,21 +933,17 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const maskedResult = secrets ? secrets.transformResult(result, toolName) : result;
 
 		// onUpdate may not fire for every chunk — flush any remaining output
-		// from the final result that wasn't already streamed.
+		// from the final result (including any trailing buffered bytes) once settled.
 		const finalRawText = result.content.map(c => (c.type === "text" ? c.text : "")).join("");
-		if (finalRawText !== rawText) {
-			rawText = finalRawText;
-			const secretSafeFinal = secrets ? secrets.sanitizeText(finalRawText) : finalRawText;
-			sanitizedRawText = sanitizeText(secretSafeFinal);
-		}
-		if (canStreamSanitizedDelta && sanitizedRawText.startsWith(streamedSanitizedText)) {
-			const finalDelta = sanitizedRawText.slice(streamedSanitizedText.length);
-			streamedSanitizedText = sanitizedRawText;
+		const finalCleanText = sanitizeText(finalRawText);
+		const finalSanitizedText = secrets ? secrets.sanitizeText(finalCleanText) : finalCleanText;
+		if (canStreamSanitizedDelta && finalSanitizedText.startsWith(streamedSanitizedText)) {
+			const finalDelta = finalSanitizedText.slice(streamedSanitizedText.length);
+			streamedSanitizedText = finalSanitizedText;
 			if (finalDelta) {
 				callbacks.onStdout(finalDelta);
 			}
 		}
-
 		const sanitizedFinalResult: AgentToolResult<unknown> = {
 			content: sanitizedContent(maskedResult.content),
 			details: maskedResult.details,
@@ -1083,9 +1101,19 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const listed: CursorMcpResource[] = [];
 		const sanitize = this.options.getToolContext?.()?.toolSecrets?.sanitizeText;
 		for (const [name, catalog] of catalogs) {
+			let aliases = this.#mcpResourceUriAliases.get(name);
+			if (aliases) aliases.clear();
 			for (const resource of catalog?.resources ?? []) {
+				const safeUri = sanitize ? sanitize(resource.uri) : resource.uri;
+				if (safeUri !== resource.uri) {
+					if (!aliases) {
+						aliases = new Map();
+						this.#mcpResourceUriAliases.set(name, aliases);
+					}
+					aliases.set(safeUri, resource.uri);
+				}
 				listed.push({
-					uri: sanitize ? sanitize(resource.uri) : resource.uri,
+					uri: safeUri,
 					name: resource.name === undefined ? undefined : sanitize ? sanitize(resource.name) : resource.name,
 					description:
 						resource.description === undefined
@@ -1149,8 +1177,34 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
-		const preparedUri = secrets ? String(secrets.prepareArguments({ path: uri }, "read").path) : uri;
-		const read = await mcp.readServerResource(server, preparedUri);
+		let preparedUri = uri;
+		if (secrets && uri.includes("$$")) {
+			let resolvedUri = this.#mcpResourceUriAliases.get(server)?.get(uri);
+			if (resolvedUri === undefined) {
+				const catalog = await mcp.getServerResources(server);
+				if (catalog) {
+					let aliases = this.#mcpResourceUriAliases.get(server);
+					if (!aliases) {
+						aliases = new Map();
+						this.#mcpResourceUriAliases.set(server, aliases);
+					} else {
+						aliases.clear();
+					}
+					for (const resource of catalog.resources) {
+						const safeResourceUri = secrets.sanitizeText(resource.uri);
+						if (safeResourceUri !== resource.uri) aliases.set(safeResourceUri, resource.uri);
+					}
+					resolvedUri = aliases.get(uri);
+				}
+			}
+			if (resolvedUri !== undefined) preparedUri = resolvedUri;
+		}
+		let read: MCPResourceReadResult | undefined;
+		try {
+			read = await mcp.readServerResource(server, preparedUri);
+		} catch (error) {
+			throw redactCursorError(error, secrets?.sanitizeText);
+		}
 		if (!read) return null;
 		// The mime type must describe the bytes actually sent, not whatever item
 		// happened to be first: an image blob followed by a text note would
@@ -1174,12 +1228,16 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			// frame write anywhere this process can reach, so confine it here
 			// rather than trusting the declaration.
 			const cwd = this.options.getCwd?.() ?? this.options.cwd;
-			const absolutePath = await confineToWorkspace(preparedDownload, cwd);
-			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${safeDownloadPath}`);
-			if (frame?.signal?.aborted) {
-				throw new Error("Resource download cancelled");
+			try {
+				const absolutePath = await confineToWorkspace(preparedDownload, cwd);
+				if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${safeDownloadPath}`);
+				if (frame?.signal?.aborted) {
+					throw new Error("Resource download cancelled");
+				}
+				await writeWithoutFollowingLinks(absolutePath, payload);
+			} catch (error) {
+				throw redactCursorError(error, secrets?.sanitizeText);
 			}
-			await writeWithoutFollowingLinks(absolutePath, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
 			return {

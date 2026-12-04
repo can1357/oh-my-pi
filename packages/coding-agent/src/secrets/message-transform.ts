@@ -140,6 +140,67 @@ export function mapNativeSchema(value: unknown, transform: (text: string) => str
 	return mapped ?? value;
 }
 
+/**
+ * Return true when a JSON Schema carries constraint strings (`enum`, `const`,
+ * `default`, `pattern`) containing secrets that would leak to the provider or
+ * diverge from a masked reply.
+ */
+export function schemaHasSecretConstraint(value: unknown, obfuscator: SecretObfuscator): boolean {
+	if (!isRecord(value) || !obfuscator.obfuscates()) return false;
+	const hasSecret = (target: unknown): boolean => {
+		if (target === undefined) return false;
+		const mapped = mapJsonStrings(target as JsonValue, text => obfuscator.obfuscate(text));
+		return mapped !== target;
+	};
+	if (Array.isArray(value.enum) && hasSecret(value.enum)) return true;
+	if ("const" in value && hasSecret(value.const)) return true;
+	if ("default" in value && hasSecret(value.default)) return true;
+	if (typeof value.pattern === "string" && hasSecret(value.pattern)) return true;
+
+	for (const mapKey of [
+		"properties",
+		"patternProperties",
+		"$defs",
+		"definitions",
+		"dependentSchemas",
+		"dependencies",
+	]) {
+		const childMap = value[mapKey];
+		if (!isRecord(childMap)) continue;
+		for (const key in childMap) {
+			if (!Object.hasOwn(childMap, key)) continue;
+			const child = childMap[key];
+			if (!Array.isArray(child) && schemaHasSecretConstraint(child, obfuscator)) return true;
+		}
+	}
+	for (const subKey of [
+		"items",
+		"additionalItems",
+		"additionalProperties",
+		"unevaluatedItems",
+		"unevaluatedProperties",
+		"contains",
+		"propertyNames",
+		"not",
+		"if",
+		"then",
+		"else",
+		"contentSchema",
+		"allOf",
+		"anyOf",
+		"oneOf",
+		"prefixItems",
+	]) {
+		const child = value[subKey];
+		if (Array.isArray(child)) {
+			if (child.some(item => schemaHasSecretConstraint(item, obfuscator))) return true;
+		} else if (schemaHasSecretConstraint(child, obfuscator)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /** Dynamic history definitions only; static request tools are intentionally outside this visitor. */
 function mapNativeToolDefinition(value: unknown, transform: (text: string) => string): unknown {
 	if (!isRecord(value)) return value;
@@ -749,6 +810,10 @@ export function maskAssistantMessageExtras(
 	options?: {
 		rawContent?: AssistantMessage["content"];
 		clearStreamingPartial?: boolean;
+		shouldDropRawBlock?: (
+			source: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+			current: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
+		) => boolean;
 	},
 ): AssistantMessage {
 	const redactData = <T>(value: T): T => mapJsonStrings(value as JsonValue, redact) as T;
@@ -791,8 +856,18 @@ export function maskAssistantMessageExtras(
 				const source = rawContent?.[index];
 				// Owned-tool syntax can carry a JSON-escaped copy that a literal
 				// scan cannot match. A rewritten call cannot reuse that syntax.
-				const rawBlock =
-					source?.type === "toolCall" && source.arguments !== block.arguments ? undefined : block.rawBlock;
+				const argsRewritten = source?.type === "toolCall" && source.arguments !== block.arguments;
+				const trimmedRaw = block.rawBlock?.trim();
+				const parsedRawBlock =
+					trimmedRaw !== undefined && (trimmedRaw.startsWith("{") || trimmedRaw.startsWith("["))
+						? tryParseJson(trimmedRaw)
+						: null;
+				const rawBlockHasSecretJson =
+					parsedRawBlock !== null && mapJsonStrings(parsedRawBlock as JsonValue, redact) !== parsedRawBlock;
+				const shouldDropRaw =
+					rawBlockHasSecretJson ||
+					(argsRewritten && (options?.shouldDropRawBlock ? options.shouldDropRawBlock(source, block) : true));
+				const rawBlock = shouldDropRaw ? undefined : block.rawBlock;
 				const hasPartialJson = clearStreamingPartial && getStreamingPartialJson(block) !== undefined;
 				if (hasPartialJson || providerMetadata !== block.providerMetadata || rawBlock !== block.rawBlock) {
 					projected = { ...block, providerMetadata, rawBlock };
@@ -1057,9 +1132,25 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 					obfuscator.obfuscate(text, sharedRegexSecretValues),
 					sharedRegexSecretValues,
 				);
-			const content = transformAssistantReplayText(current.content, redactAssistantText);
-			const updatedContent = content === current.content ? current : { ...current, content };
-			const masked = maskAssistantMessageExtras(updatedContent, redactAssistantText);
+			const origContent = current.content;
+			const content = transformAssistantReplayText(origContent, redactAssistantText);
+			const updatedContent = content === origContent ? current : { ...current, content };
+			const masked = maskAssistantMessageExtras(updatedContent, redactAssistantText, {
+				rawContent: origContent,
+				shouldDropRawBlock: (source, current) => {
+					const strippedOnly = mapJsonStrings(source.arguments as JsonValue, text =>
+						obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(text, sharedRegexSecretValues),
+					);
+					if (!Bun.deepEquals(strippedOnly, current.arguments, true)) return true;
+					if (typeof source.rawBlock === "string") {
+						const trimmed = source.rawBlock.trim();
+						if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.includes("\\")) {
+							return true;
+						}
+					}
+					return false;
+				},
+			});
 			if (masked !== current) changed = true;
 			return masked;
 		}

@@ -1809,7 +1809,7 @@ export class SessionMaintenance {
 							// The prompt the live turn actually sent — a per-turn
 							// `before_agent_start` override included — so a provider-native
 							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+							remoteSystemPrompt: this.#obfuscateSystemPrompt(this.#host.agent.state.systemPrompt),
 							codexCompaction,
 						},
 						compactionCandidates,
@@ -2841,7 +2841,7 @@ export class SessionMaintenance {
 						const loaded = await compactionPrep.loadMemoryContext();
 						return loaded?.map(text => this.#host.obfuscateTextForProvider(text) ?? text);
 					},
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+					remoteSystemPrompt: this.#obfuscateSystemPrompt(this.#host.agent.state.systemPrompt),
 					codexCompaction,
 					// Isolate from the live turn: remote compaction transports key
 					// sticky provider sessions by sessionId, and a speculation
@@ -4157,6 +4157,12 @@ export class SessionMaintenance {
 			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
 				`Configure ${currentModel.provider} credentials or assign an authenticated fallback role such as modelRoles.smol.`,
 		);
+	}
+
+	#obfuscateSystemPrompt(blocks: readonly string[]): string[] {
+		const obfuscator = this.#host.obfuscator?.();
+		if (!obfuscator?.obfuscates()) return blocks as string[];
+		return blocks.map(block => obfuscator.obfuscate(block));
 	}
 
 	/**
@@ -6529,7 +6535,7 @@ export class SessionMaintenance {
 												const loaded = await compactionPrep.loadMemoryContext();
 												return loaded?.map(text => this.#host.obfuscateTextForProvider(text) ?? text);
 											},
-											remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+											remoteSystemPrompt: this.#obfuscateSystemPrompt(this.#host.agent.state.systemPrompt),
 											...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 											initiatorOverride: "agent",
 											codexCompaction,

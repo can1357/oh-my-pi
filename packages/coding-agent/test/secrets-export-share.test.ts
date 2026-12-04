@@ -115,24 +115,30 @@ describe("secrets share, HTML export, and debug report bundle", () => {
 		expect(decodedRedacted).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 	});
 
-	it("customShare passes session.obfuscator to exportToHtml only when share.redactSecrets is true", async () => {
+	it("customShare uploads redacted HTML payload when share.redactSecrets is true and unredacted when false", async () => {
 		const temp = TempDir.createSync("@omp-custom-share-");
 		temps.push(temp);
 		const obfuscator = makeObfuscator();
+		const sm = SessionManager.create(temp.path(), temp.join("sessions"));
+		sm.appendMessage({ role: "user", content: [{ type: "text", text: `secret is ${SECRET}` }], timestamp: 1 });
+		await sm.flush();
+
 		vi.spyOn(CommandController.prototype, "openInBrowser").mockImplementation(() => {});
+		const uploadedPayloads: string[] = [];
 		vi.spyOn(customShareLoader, "loadCustomShare").mockResolvedValue({
 			path: "/tmp/share.ts",
-			fn: async filePath => `https://share.example/${path.basename(filePath)}`,
+			fn: async filePath => {
+				const html = await Bun.file(filePath).text();
+				uploadedPayloads.push(JSON.stringify(decodeHtmlPayload(html)));
+				return `https://share.example/${path.basename(filePath)}`;
+			},
 		});
 
-		const calls: Array<{ obfuscator?: SecretObfuscator }> = [];
-		const exportToHtml = vi.fn(
-			async (outputPath?: string, _useUserThemes?: boolean, opts?: { obfuscator?: SecretObfuscator }) => {
-				calls.push(opts ?? {});
-				if (outputPath) await Bun.write(outputPath, "<html></html>");
-				return outputPath ?? "";
-			},
-		);
+		const exportToHtml = async (
+			outputPath?: string,
+			_useUserThemes?: boolean,
+			opts?: { obfuscator?: SecretObfuscator },
+		) => exportSessionToHtml(sm, undefined, { outputPath, includeSubSessions: false, obfuscator: opts?.obfuscator });
 		const makeCtx = (redactSecrets: boolean): InteractiveModeContext =>
 			({
 				settings: Settings.isolated({ "share.redactSecrets": redactSecrets }),
@@ -145,8 +151,10 @@ describe("secrets share, HTML export, and debug report bundle", () => {
 		await new CommandController(makeCtx(true)).handleShareCommand();
 		await new CommandController(makeCtx(false)).handleShareCommand();
 
-		expect(calls[0]?.obfuscator).toBe(obfuscator);
-		expect(calls[1]?.obfuscator).toBeUndefined();
+		expect(uploadedPayloads).toHaveLength(2);
+		expect(uploadedPayloads[0]).not.toContain(SECRET);
+		expect(uploadedPayloads[0]).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+		expect(uploadedPayloads[1]).toContain(SECRET);
 	});
 
 	it("createReportBundle redacts session, raw SSE, logs, config, and UTF-8 artifacts while preserving binary artifacts", async () => {
@@ -201,5 +209,94 @@ describe("secrets share, HTML export, and debug report bundle", () => {
 			expect(text).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 		}
 		expect(await members.get("artifacts/shot.bin")!.bytes()).toEqual(binaryBytes);
+	});
+
+	it("createReportBundle redacts JSON-escaped secrets in decoded structured members and does not call SessionManager.open or create missing transcripts", async () => {
+		const temp = TempDir.createSync("@omp-bundle-decoded-secrets-");
+		temps.push(temp);
+		const root = temp.path();
+		if (process.platform === "linux" || process.platform === "darwin") {
+			await fs.mkdir(path.join(root, "state", "omp"), { recursive: true });
+			process.env.XDG_STATE_HOME = path.join(root, "state");
+		} else {
+			process.env.HOME = root;
+			process.env.USERPROFILE = root;
+		}
+		for (const name of ["TMPDIR", "TMP", "TEMP"]) process.env[name] = root;
+		setAgentDir(FALLBACK_AGENT_DIR);
+		await fs.mkdir(getLogsDir(), { recursive: true });
+
+		const escapedLiteral = 'sk_"quote"\\slash\nnewline_secret_99';
+		const obfuscator = new SecretObfuscator(
+			[{ type: "plain", content: escapedLiteral, friendlyName: "escaped-key" }],
+			KEY,
+		);
+		const openSpy = vi.spyOn(SessionManager, "open");
+
+		// Missing sessionFile must not be created on disk by createReportBundle
+		const missingSessionFile = path.join(root, "sessions", "missing.jsonl");
+		await createReportBundle({ sessionFile: missingSessionFile });
+		expect(openSpy).not.toHaveBeenCalled();
+		expect(await Bun.file(missingSessionFile).exists()).toBe(false);
+
+		// Existing sessionFile with JSON-escaped literal in transcript, config, logs, SSE, and .jsonl.gz
+		const sessionId = "sess-escaped-1";
+		const sessionFile = path.join(root, "sessions", `${sessionId}.jsonl`);
+		const artifactsDir = sessionFile.slice(0, -6);
+		const headerLine = JSON.stringify({
+			type: "session",
+			version: 3,
+			id: sessionId,
+			cwd: root,
+			timestamp: "2026-12-04T00:00:00Z",
+		});
+		const msgLine = JSON.stringify({
+			type: "message",
+			id: "m1",
+			parentId: null,
+			message: { role: "user", content: `val=${escapedLiteral}`, timestamp: 1 },
+		});
+		await Bun.write(sessionFile, `${headerLine}\n${msgLine}\n`);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "sub.jsonl.gz"), Bun.gzipSync(new TextEncoder().encode(`${msgLine}\n`)));
+		const today = localDay(new Date());
+		await Bun.write(
+			path.join(getLogsDir(), `omp.${today}.${process.pid}.log`),
+			`${JSON.stringify({ sessionId, message: `log ${escapedLiteral}` })}\n`,
+		);
+
+		const bundle = await createReportBundle({
+			sessionFile,
+			settings: { nested: { secretVal: escapedLiteral } },
+			rawSseText: `data: ${JSON.stringify({ delta: escapedLiteral })}\n`,
+			obfuscator,
+		});
+		expect(openSpy).not.toHaveBeenCalled();
+
+		const members = await new Bun.Archive(await Bun.file(bundle.path).bytes()).files();
+		const parsedConfig = JSON.parse(await members.get("config.json")!.text()) as { nested: { secretVal: string } };
+		expect(parsedConfig.nested.secretVal).not.toContain(escapedLiteral);
+		expect(parsedConfig.nested.secretVal).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+
+		const sessionEntry = JSON.parse((await members.get("session.jsonl")!.text()).trim().split("\n")[1]!) as {
+			message: { content: string };
+		};
+		expect(sessionEntry.message.content).not.toContain(escapedLiteral);
+		expect(sessionEntry.message.content).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+
+		const sessionLog = JSON.parse((await members.get("session-logs.txt")!.text()).trim()) as { message: string };
+		expect(sessionLog.message).not.toContain(escapedLiteral);
+		expect(sessionLog.message).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+
+		const ssePayload = JSON.parse((await members.get("raw-sse.txt")!.text()).trim().replace(/^data:\s*/, "")) as {
+			delta: string;
+		};
+		expect(ssePayload.delta).not.toContain(escapedLiteral);
+		expect(ssePayload.delta).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+
+		const subText = new TextDecoder().decode(Bun.gunzipSync(await members.get("artifacts/sub.jsonl.gz")!.bytes()));
+		const subEntry = JSON.parse(subText.trim()) as { message: { content: string } };
+		expect(subEntry.message.content).not.toContain(escapedLiteral);
+		expect(subEntry.message.content).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 	});
 });

@@ -195,10 +195,8 @@ describe("secrets message-transform parity", () => {
 			"recall",
 			"reflect",
 			"web_search",
-			"generate_image",
-			"tts",
-			"vibe_spawn",
-			"vibe_send",
+			"learn",
+			"advise",
 		]) {
 			expect(NON_DEOBFUSCATED_TOOLS.has(tool)).toBe(true);
 		}
@@ -239,9 +237,18 @@ describe("secrets message-transform parity", () => {
 		expect(seenSystem).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 	});
 
-	it("strips toolCall.rawBlock when JSON-escaped secret appears in replayed content and fallbackCreditHandle.refusedContent", () => {
-		const obfuscator = makeObfuscator();
-		const jsonEscapedRawBlock = `{"type":"tool_use","id":"call_1","name":"bash","input":{"cmd":"echo \\"${SECRET}\\""}}`;
+	it("drops toolCall.rawBlock when JSON-escaped secret appears in replayed content and fallbackCreditHandle.refusedContent", () => {
+		const escapedSecret = 'sk_live_"quote"\nnext\\slash_99';
+		const obfuscator = new SecretObfuscator(
+			[{ type: "plain", content: escapedSecret, friendlyName: "esc-key" }],
+			KEY,
+		);
+		const jsonEscapedRawBlock = JSON.stringify({
+			type: "tool_use",
+			id: "call_1",
+			name: "bash",
+			input: { cmd: `echo ${escapedSecret}` },
+		});
 		const assistant = {
 			role: "assistant" as const,
 			api: "anthropic-messages" as const,
@@ -262,7 +269,7 @@ describe("secrets message-transform parity", () => {
 					type: "toolCall" as const,
 					id: "call_1",
 					name: "bash",
-					arguments: { cmd: `echo ${SECRET}` },
+					arguments: { cmd: `echo ${escapedSecret}` },
 					rawBlock: jsonEscapedRawBlock,
 				},
 			],
@@ -275,7 +282,7 @@ describe("secrets message-transform parity", () => {
 						type: "toolCall" as const,
 						id: "call_2",
 						name: "bash",
-						arguments: { cmd: `echo ${SECRET}` },
+						arguments: { cmd: `echo ${escapedSecret}` },
 						rawBlock: jsonEscapedRawBlock,
 					},
 				],
@@ -288,11 +295,13 @@ describe("secrets message-transform parity", () => {
 		const mainToolCall = transformed.content[0];
 		expect(mainToolCall?.type).toBe("toolCall");
 		if (mainToolCall?.type !== "toolCall") throw new Error("expected toolCall");
-		expect(mainToolCall.rawBlock).not.toContain(SECRET);
+		expect(mainToolCall.rawBlock).toBeUndefined();
+		expect(JSON.stringify(mainToolCall.arguments)).not.toContain(escapedSecret);
 
 		const refusedToolCall = transformed.fallbackCreditHandle?.refusedContent?.[0];
 		expect(refusedToolCall?.type).toBe("toolCall");
 		if (refusedToolCall?.type !== "toolCall") throw new Error("expected refused toolCall");
 		expect(refusedToolCall.rawBlock).toBeUndefined();
+		expect(JSON.stringify(refusedToolCall.arguments)).not.toContain(escapedSecret);
 	});
 });

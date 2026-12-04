@@ -12,6 +12,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -28,7 +29,12 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
-import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
+import { obfuscateProviderContext } from "../secrets/message-transform";
+import type { JsonValue, SecretObfuscator } from "../secrets/obfuscator";
+import { mapJsonStrings } from "../secrets/placeholder-scan";
+import { maskAssistantMessage, obfuscateProviderError } from "../secrets/provider-stream";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { obfuscateTextWithBoundary, obfuscateValueWithBoundary } from "../secrets/side-completion";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
 import consolidationTemplate from "../prompts/memories/consolidation.md" with { type: "text" };
 import consolidationSystemTemplate from "../prompts/memories/consolidation_system.md" with { type: "text" };
@@ -979,7 +985,7 @@ async function runStage1Job(options: {
 		});
 
 		// Billed to the session running the pipeline, whichever thread the rollout belongs to.
-		const response = await completeMemoryPrompt(options, {
+		const { response, parsed } = await completeMemoryJsonPrompt(options, {
 			purpose: "memory:extract",
 			systemPrompt: stageOneSystemTemplate,
 			input: inputPrompt,
@@ -990,7 +996,6 @@ async function runStage1Job(options: {
 		if (response.stopReason === "error") {
 			return { kind: "failed", reason: response.errorMessage || "stage1 model error" };
 		}
-		const parsed = parseResponseJsonObject(response);
 		if (!parsed) {
 			return { kind: "failed", reason: "stage1 JSON parse failure" };
 		}
@@ -1111,7 +1116,7 @@ async function runConsolidationModel(options: {
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
-	const response = await completeMemoryPrompt(options, {
+	const { response, parsed } = await completeMemoryJsonPrompt(options, {
 		purpose: "memory:consolidate",
 		systemPrompt: consolidationSystemTemplate,
 		input,
@@ -1121,7 +1126,6 @@ async function runConsolidationModel(options: {
 	if (response.stopReason === "error") {
 		throw new Error(response.errorMessage || "phase2 model error");
 	}
-	const parsed = parseResponseJsonObject(response);
 	if (!parsed) throw new Error("phase2 JSON parse failure");
 	const schemaOutput = parseConsolidationOutputSchema(parsed);
 	if (!schemaOutput) throw new Error("phase2 JSON schema validation failure");
@@ -1258,11 +1262,21 @@ function formatRolloutFilename(threadId: string, rolloutSlug: string | null): st
 	return `${threadId}-${normalized}`;
 }
 
+function redactDecodedJsonObject(
+	obfuscator: SecretObfuscator | undefined,
+	parsed: Record<string, unknown>,
+): Record<string, unknown> {
+	const afterObfuscator = obfuscator?.hasSecrets()
+		? obfuscator.withOutputRedaction(() => obfuscateValueWithBoundary(obfuscator, parsed))
+		: parsed;
+	return mapJsonStrings(afterObfuscator as JsonValue, redactSecrets) as Record<string, unknown>;
+}
+
 /**
  * One memory-pipeline completion: refused offline when the memory model's provider differs from the
  * session's, journaled to the running session, and retried on transient failures.
  */
-async function completeMemoryPrompt(
+async function completeMemoryJsonPrompt(
 	options: {
 		model: Model;
 		session: AgentSession;
@@ -1271,46 +1285,107 @@ async function completeMemoryPrompt(
 		metadata?: Record<string, unknown>;
 	},
 	request: { purpose: string; systemPrompt: string; input: string; maxTokens: number; effort: Effort },
-): Promise<AssistantMessage> {
+): Promise<{ response: AssistantMessage; parsed: Record<string, unknown> | undefined }> {
 	const { model, session, apiKey } = options;
 	const journal = journalCompletion(session.sessionManager, { purpose: request.purpose });
+	const obfuscator = session.obfuscator;
+	const maskMessage = (message: AssistantMessage): AssistantMessage =>
+		obfuscator?.hasSecrets()
+			? obfuscator.withOutputRedaction(() => maskAssistantMessage(obfuscator, message))
+			: message;
+
 	let safeInput = request.input;
-	return retryTransientCompletion(
-		() => {
-			if (cfgOffline.get(session.settings) && session.model?.provider !== model.provider) {
-				throw new Error("Memory model provider differs from the active session provider");
-			}
-			return completeWithSecretBoundary(
-				{
+	let pendingAttempt: { message: AssistantMessage; prompt: string } | undefined;
+	const flushFailedAttempt = (attempt: { message: AssistantMessage; prompt: string }): void => {
+		journal?.(maskMessage(attempt.message), attempt.prompt);
+	};
+
+	let rawResponse: AssistantMessage;
+	try {
+		rawResponse = await retryTransientCompletion(
+			async () => {
+				if (cfgOffline.get(session.settings) && session.model?.provider !== model.provider) {
+					throw new Error("Memory model provider differs from the active session provider");
+				}
+				const rawContext = {
 					systemPrompt: [request.systemPrompt],
-					messages: [{ role: "user", content: [{ type: "text", text: request.input }], timestamp: Date.now() }],
+					messages: [
+						{
+							role: "user" as const,
+							content: [{ type: "text" as const, text: request.input }],
+							timestamp: Date.now(),
+						},
+					],
+				};
+				const wasObfuscating = obfuscator?.obfuscates() === true;
+				const safeContext = wasObfuscating
+					? obfuscator.batch(() => {
+							const nextContext = obfuscateProviderContext(obfuscator, rawContext);
+							const systemPrompt = nextContext.systemPrompt?.map(block => obfuscator.obfuscate(block));
+							return systemPrompt ? { ...nextContext, systemPrompt } : nextContext;
+						})
+					: rawContext;
+				const firstBlock = safeContext.messages[0]?.content;
+				if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
+					safeInput = firstBlock[0].text;
+				}
+				try {
+					return await withCredentialRedaction(
+						isSecretsScannerEnabled(cfgSecretsEnabled.get(session.settings)),
+						() =>
+							completeSimple(model, safeContext, {
+								apiKey,
+								sessionId: options.sessionId,
+								metadata: options.metadata,
+								maxTokens: request.maxTokens,
+								reasoning: clampThinkingLevelForModel(model, request.effort),
+								cacheRetention: MEMORY_CACHE_RETENTION,
+								// OpenAI chat-completions owns its transient retries in the HTTP
+								// transport; never restart that budget at the provider/oneshot layers.
+								maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+							}),
+					);
+				} catch (error) {
+					throw wasObfuscating && obfuscator?.hasSecrets()
+						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
+						: error;
+				}
+			},
+			{
+				provider: model.provider,
+				maxAttempts: model.api === "openai-completions" ? 1 : undefined,
+				onAttempt: message => {
+					if (pendingAttempt) flushFailedAttempt(pendingAttempt);
+					pendingAttempt = { message, prompt: safeInput };
 				},
-				{ obfuscator: session.obfuscator, settings: session.settings, obfuscateSystemPrompt: true },
-				safeContext => {
-					const firstBlock = safeContext.messages[0]?.content;
-					if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
-						safeInput = firstBlock[0].text;
-					}
-					return completeSimple(model, safeContext, {
-						apiKey,
-						sessionId: options.sessionId,
-						metadata: options.metadata,
-						maxTokens: request.maxTokens,
-						reasoning: clampThinkingLevelForModel(model, request.effort),
-						cacheRetention: MEMORY_CACHE_RETENTION,
-						// OpenAI chat-completions owns its transient retries in the HTTP
-						// transport; never restart that budget at the provider/oneshot layers.
-						maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
-					});
-				},
-			);
-		},
-		{
-			provider: model.provider,
-			maxAttempts: model.api === "openai-completions" ? 1 : undefined,
-			onAttempt: message => journal?.(message, safeInput),
-		},
-	);
+			},
+		);
+	} catch (error) {
+		if (pendingAttempt) flushFailedAttempt(pendingAttempt);
+		throw error;
+	}
+
+	if (rawResponse.stopReason === "error") {
+		const masked = maskMessage(rawResponse);
+		journal?.(masked, safeInput);
+		return { response: masked, parsed: undefined };
+	}
+
+	const rawParsed = parseResponseJsonObject(rawResponse);
+	if (!rawParsed) {
+		const masked = maskMessage(rawResponse);
+		journal?.(masked, safeInput);
+		return { response: masked, parsed: undefined };
+	}
+
+	const redactedParsed = redactDecodedJsonObject(obfuscator, rawParsed);
+	const maskedMeta = maskMessage({ ...rawResponse, content: [] });
+	const sanitizedResponse: AssistantMessage = {
+		...maskedMeta,
+		content: [{ type: "text", text: JSON.stringify(redactedParsed) }],
+	};
+	journal?.(sanitizedResponse, safeInput);
+	return { response: sanitizedResponse, parsed: redactedParsed };
 }
 
 /** The JSON object a memory-model response answered with (its joined text blocks), if any. */
