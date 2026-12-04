@@ -1582,14 +1582,6 @@ export interface AgentModelSelection {
 	tier: ModelSelectionTier;
 }
 
-/** Effective agent model patterns paired with the pre-expansion role alias behind them. */
-export interface AgentModelSelection {
-	/** Expanded model patterns to spawn with. */
-	patterns: string[];
-	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
-	role: string | undefined;
-}
-
 /**
  * Resolve an agent's model patterns together with the role identity they were
  * expanded from. Spawn paths MUST take both from this single call: the child's
