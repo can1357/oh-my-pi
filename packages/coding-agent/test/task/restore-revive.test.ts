@@ -31,13 +31,14 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
 /**
  * Writes a main session whose subagent died inside its `read` call (no tool result, no
  * exit record), restores the session, and returns the answer the parent received with
- * the `read` results and efforts each model saw when the cut-off call ran again.
+ * the `read` results and efforts each model saw when the cut-off call ran again, and
+ * the id of every job the parent received once all settled.
  * `handoff` records a prewalk handoff to `high` effort before the cut-off call;
  * `fallback` follows that handoff with a retry fallback hop back to the spawn model.
+ * `yields` gives the subagent the `yield` tool, which it answers with.
  */
-async function restoreInterruptedChild(options: { transcript?: "handoff" | "fallback" } = {}) {
+async function restoreInterruptedChild(options: { transcript?: "handoff" | "fallback"; yields?: boolean } = {}) {
 	const cwd = workspace.join("home", "work");
-
 	const notes = path.join(cwd, "notes.txt");
 	await Bun.write(notes, "the answer is 42\n");
 
@@ -62,7 +63,7 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
-		tools: ["read"],
+		tools: options.yields ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 	});
@@ -108,10 +109,15 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 				reasoning: true,
 				handler: (context, streamOptions) => {
 					const last = context.messages.at(-1);
+					if (last?.role === "toolResult" && last.toolName === "yield") return { content: ["done"] };
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
 					readEfforts[id]!.push(streamOptions?.reasoning);
-					return { content: [`restored: 42 (${id})`] };
+					const answer = `restored: 42 (${id})`;
+					if (options.yields) {
+						return { content: [{ type: "toolCall", name: "yield", arguments: { data: answer } }] };
+					}
+					return { content: [answer] };
 				},
 			}),
 			{ thinking },
@@ -137,14 +143,19 @@ async function restoreInterruptedChild(options: { transcript?: "handoff" | "fall
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
-	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (_jobId, text) => {
+	const deliveredIds: string[] = [];
+	workspace.manager.registerDeliverySink(MAIN_AGENT_ID, (jobId, text) => {
+		deliveredIds.push(jobId);
 		delivered.resolve(text);
 	});
 
 	try {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
-		return { delivered: await delivered.promise, readResults, readEfforts };
+		const text = await delivered.promise;
+		await workspace.manager.waitForAll();
+		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
+		return { delivered: text, deliveredIds, readResults, readEfforts };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -174,4 +185,13 @@ it("revives a subagent whose handoff target failed over on the spawn model, not 
 	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[HANDOFF_MODEL]).toEqual([]);
+}, 20_000);
+
+it("delivers a revived subagent's yielded answer to the parent once, as its restore job", async () => {
+	const { delivered, deliveredIds, readResults } = await restoreInterruptedChild({ yields: true });
+
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
+	expect(deliveredIds).toEqual([AGENT_ID]);
+	expect(workspace.manager.getAllJobs().map(job => job.id)).toEqual([AGENT_ID]);
 }, 20_000);
