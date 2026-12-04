@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp mv` moves a folder's Hindsight memories to its new `project:` tag under `per-project-tagged` scoping, so a renamed project keeps its memory; `--keep-memory-tags` skips it. Project-scoped retains now record `project_root` metadata to tell the folder's memories from those of another folder with the same name.
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
