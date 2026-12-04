@@ -25,6 +25,7 @@ import {
 	type AfterToolCallResult,
 	type Agent,
 	AgentBusyError,
+	type AgentContext,
 	type AgentEvent,
 	type AgentMessage,
 	type AgentPreModelCallStop,
@@ -38,6 +39,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	lastContextMessage,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -45,6 +47,7 @@ import {
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	type ThinkingLevel,
 	type ToolChoiceDirective,
+	unpairedToolCallTail,
 	wireToolsFingerprint,
 } from "@oh-my-pi/pi-agent-core";
 import {
@@ -501,6 +504,7 @@ import {
 	operatorTitleText,
 	type PythonExecutionMessage,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+	replaceLiveMessages,
 	REWIND_REPORT_MESSAGE_TYPE,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
@@ -508,7 +512,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
-import { ModelControls, type ModelControlsHost } from "./model-controls";
+import { ModelControls, type ModelControlsHost, type ThinkingStateSnapshot } from "./model-controls";
 import {
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
@@ -597,7 +601,7 @@ import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type RetryFallbackStateSnapshot, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -759,6 +763,35 @@ const sessionTransitionTurnScope = new AsyncLocalStorage<{
 	readonly turns: ReadonlyMap<object, SessionTransitionTurn>;
 	readonly body?: { readonly session: object; entered: boolean };
 }>();
+/** The values a preparation's rollback can bring back. */
+type PreparationValue = "model" | "thinking" | "retryFallback";
+/**
+ * The writes of the model, the thinking level and the retry-fallback state that a queued batch's or a wake's
+ * preparation made itself: in its handlers, its commit and its undo.
+ */
+interface PreparationWrites {
+	/** The session's write count of each value when the preparation began. */
+	readonly start: Readonly<Record<PreparationValue, number>>;
+	/**
+	 * For each value the preparation wrote: the session's write count right after its latest own write, or `false`
+	 * from the first own write that found a write of another's since the preparation's previous own write (or since it
+	 * began). A write of another's after the latest own write leaves that count behind the session's, which
+	 * `#preparationOwns` reads as not the preparation's either.
+	 */
+	readonly own: Partial<Record<PreparationValue, number | false>>;
+}
+/** What a preparation's rollback can bring back: the values from before it ran, and which of them it wrote itself. */
+interface PreparationRollback {
+	readonly model: Model | undefined;
+	readonly thinking: ThinkingStateSnapshot;
+	readonly retryFallback: RetryFallbackStateSnapshot;
+	readonly writes: PreparationWrites;
+}
+/**
+ * Carries the {@link PreparationWrites} of the preparation whose handlers, commit or undo started the current async
+ * chain: a write made there is that preparation's own, and one the user or the session makes anywhere else is not.
+ */
+const preparationWriteScope = new AsyncLocalStorage<PreparationWrites>();
 
 /** A failed preparation, not a provider failure: the ordinary input can still be restored. */
 class AgentStartPolicyChangedError extends Error {
@@ -1498,6 +1531,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * it too, so a batch that starts a later run is prepared for that run.
 	 */
 	#preparedRun: { systemPrompt: string[] | undefined } | undefined;
+	/**
+	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
+	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
+	 */
+	#continueNeedsWakePreparation = false;
+	/** The `queuedOnly` option of that `agent.continue()` run, which decides whether its first request takes follow-ups. */
+	#continueQueuedOnly: boolean | undefined;
+	/** Deferred model/history restore run before the next model call (or when the attempt ends) after a withdrawn batch's handler switched models. */
+	#pendingWithdrawnBatchRestore: (() => Promise<void>) | undefined;
+	/** How many times anyone wrote the model, the thinking level and the retry-fallback state ({@link #noteStateWrite}). */
+	readonly #stateWrites: Record<PreparationValue, number> = { model: 0, thinking: 0, retryFallback: 0 };
+	/** Model whose compaction boundary the running loop's `context.messages` currently reflects. */
+	#activeLoopHistoryModel: Model | undefined;
+	/** Messages already persisted/recorded in the active loop; anything else in `context.messages` is staged. */
+	#activeLoopBaseMessages = new Set<AgentMessage>();
 	#queueDrainPauseDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
@@ -2371,6 +2419,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// The per-turn before_agent_start override lives only for this turn.
 				if (prepared) this.#tools.clearTurnSystemPromptOverride();
+				this.#usagePreflightReadyForNextModelCall = false;
+				this.#usagePreflightReadyModel = undefined;
 				if (parkedFollowUps.length > 0) {
 					this.agent.replaceQueues(
 						[...this.agent.peekSteeringQueue()],
@@ -2858,10 +2908,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 				await this.#setModelWithProviderSessionReset(model);
 			},
-			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
+			clearActiveRetryFallback: () => {
+				this.#recovery.clearActiveRetryFallback();
+				this.#noteStateWrite("retryFallback");
+			},
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
-			emit: event => this.#emit(event),
+			emit: event => {
+				// Counted before the fan-out: a subscriber that withdraws a batch reads the count this write left.
+				if (event.type === "thinking_level_changed") this.#noteStateWrite("thinking");
+				this.#emit(event);
+			},
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
@@ -2938,8 +2995,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
+			// A withdrawn batch's model undo comes first: the check reads the model the next request goes to.
+			await this.#drainPendingWithdrawnBatchRestore();
 			if (
 				!cfgRetryUsageAwareFallback.get(this.settings) ||
+				// A run that `agent.continue()` starts is checked at step 4, on the model its first request's preparation
+				// leaves, unless nothing can switch that model: then its batch is checked here, before the dequeue.
+				(this.#continueNeedsWakePreparation && !this.#continuationKeepsModel(this.#continueQueuedOnly)) ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
@@ -2950,19 +3012,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
-		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
-			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
-			if (this.#usagePreflightReadyForNextModelCall) {
-				const checkedModel = this.#usagePreflightReadyModel;
-				this.#usagePreflightReadyForNextModelCall = false;
-				this.#usagePreflightReadyModel = undefined;
-				if (checkedModel === this.model) return;
-			}
-			if (!(await this.#runUsageAwarePreflight(signal))) {
-				signal?.throwIfAborted();
-				throw new DOMException("Usage preflight cancelled", "AbortError");
-			}
-		});
+		// The ready flag the hook sets belongs to its batch: a dequeue that ends without one leaves no flag behind.
+		this.agent.onEmptyQueuedMessageDequeue = () => {
+			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
+		};
+		// Single request admission point before each model call, in fixed order:
+		// (a) settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake);
+		// (b) run that wake preparation if needed;
+		// (c) reconcile `context.messages` with any model switch across a native-compaction boundary while
+		//     preserving messages staged for this request and not yet persisted;
+		// (d) run usage admission on the model the request goes to (reconciling again if fallback switches models).
+		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook((signal, context) =>
+			this.#admitModelCall(signal, context),
+		);
 		const statsHost: SessionStatsTrackerHost = {
 			session: this,
 			agent: this.agent,
@@ -3142,6 +3205,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} finally {
 					// The per-turn before_agent_start override lives only for this turn.
 					if (prepared) this.#tools.clearTurnSystemPromptOverride();
+					this.#usagePreflightReadyForNextModelCall = false;
+					this.#usagePreflightReadyModel = undefined;
 					this.#endInFlight(inFlightEpoch);
 					// The delivery receipt settles when injectIdle returns; waiting for
 					// owned deliveries here would wait on this very flush.
@@ -3369,7 +3434,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A guard's recovery run is a run of the session's own: what a queued batch it takes prepares ends with it.
 				const epoch = this.#beginInFlight();
 				try {
-					await this.agent.continue();
+					await this.#continueAgent();
 				} finally {
 					this.#endInFlight(epoch);
 				}
@@ -5545,6 +5610,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// What the run's preparation committed ends with it: a batch of agent messages that starts a later run is
 			// prepared for that run, with the handlers' answer of that moment.
 			this.#preparedRun = undefined;
+			this.#activeLoopHistoryModel = undefined;
+			this.#activeLoopBaseMessages.clear();
+			if (this.#pendingWithdrawnBatchRestore) {
+				const pending = this.#pendingWithdrawnBatchRestore;
+				this.#pendingWithdrawnBatchRestore = undefined;
+				await pending();
+			}
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -5562,6 +5634,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#loopEnd = undefined;
 			this.#openRun();
 			this.#runEpoch++;
+			this.#activeLoopHistoryModel = this.model;
+			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
 			this.#maintenance.noteTurnStarted();
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
@@ -5606,6 +5680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a non-thinking block, synchronously: a title fork snapshots the streaming
 		// reply before its first await.
 		if (event.type === "message_end") {
+			this.#activeLoopBaseMessages.add(event.message);
 			this.#noteTitleInput(event.message);
 			this.#noteTitleDrift(event.message);
 		} else if (event.type === "message_update" && this.#titleInput) {
@@ -6388,6 +6463,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/**
+	 * Runs `agent.continue()` under the single continuation preparation rule: if the run reaches its first model call
+	 * with no governing preparation (neither an open turn's nor a delivered batch's), the before-model-call hook applies
+	 * a wake preparation; if the attempt ends without starting a run (`agent_start`), any preparation it committed is
+	 * cleared so a later agent-only batch never reuses it.
+	 */
+	async #continueAgent(signal?: AbortSignal, options?: { queuedOnly?: boolean }): Promise<void> {
+		if (this.agent.state.isStreaming) {
+			throw new AgentBusyError();
+		}
+		const epochBefore = this.#runEpoch;
+		const preparedBefore = this.#preparedRun;
+		this.#continueNeedsWakePreparation = true;
+		this.#continueQueuedOnly = options?.queuedOnly;
+		try {
+			await this.agent.continue(signal, options);
+		} finally {
+			this.#continueNeedsWakePreparation = false;
+			if (this.#pendingWithdrawnBatchRestore) {
+				const pending = this.#pendingWithdrawnBatchRestore;
+				this.#pendingWithdrawnBatchRestore = undefined;
+				await pending();
+			}
+			// An attempt that ended without emitting `agent_start` (e.g. a queued batch whose preparation committed right
+			// before cancellation) leaves no run for its preparation to govern; drop it unless another run started.
+			if (this.#runEpoch === epochBefore && this.#preparedRun !== preparedBefore) {
+				this.#preparedRun = undefined;
+				this.#tools.clearTurnSystemPromptOverride();
+			}
+		}
+	}
+
 	async #runAgentContinue(
 		signal: AbortSignal,
 		request: ScheduledAgentContinueRequest,
@@ -6417,7 +6524,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: "post-restore-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			// A run whose first request nothing can switch the model for is checked before dispatch, so a refusal
+			// leaves no turn; any other run is checked at the admission point, on the model its preparation leaves.
+			if (
+				cfgRetryUsageAwareFallback.get(this.settings) &&
+				this.#continuationKeepsModel(request.options.queuedOnly)
+			) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -6428,7 +6540,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
-					await this.agent.continue(signal, { queuedOnly: request.options.queuedOnly });
+					await this.#continueAgent(signal, { queuedOnly: request.options.queuedOnly });
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -6463,6 +6575,181 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return { status: "failed", error };
 		}
+	}
+
+	/**
+	 * Whether nothing registered or set for a run that `agent.continue()` starts can switch its model in the
+	 * preparation of its first request, so its usage check can run before dispatch, and before the dequeue of the batch
+	 * that request takes. That request takes the next steering batch, and the next follow-up batch only where
+	 * `Agent.continue()` starts on it: a queued-only run, or a context that ends on an assistant message with no
+	 * unanswered tool calls, with no steering queued. Only these switch the model there: a withdrawn batch's model undo;
+	 * a `before_agent_start` handler that may switch the model (registered without an internal keeps-model mark, or
+	 * loaded by a pending deferred load) in a wake's or a taken batch's preparation; and the prewalk in a taken
+	 * follow-up task's (the return from an auto handoff, an `escalate` move).
+	 * Later requests are checked at step 4 of {@link #admitModelCall}.
+	 */
+	#continuationKeepsModel(queuedOnly: boolean | undefined): boolean {
+		if (this.#pendingWithdrawnBatchRestore) return false;
+		// A queued-only attempt with nothing queued starts no run, so no preparation can switch the model.
+		if (queuedOnly && !this.agent.hasQueuedMessages()) return true;
+		const steering = this.agent.peekNextQueuedBatch("steering");
+		const tail = lastContextMessage(this.agent.state.messages);
+		const startsOnFollowUps =
+			steering.length === 0 &&
+			(queuedOnly || !tail || tail.role === "assistant") &&
+			!(tail?.role === "assistant" && unpairedToolCallTail([tail]));
+		const followUps = startsOnFollowUps ? this.agent.peekNextQueuedBatch("followUp") : [];
+		const task = followUps.find(isUserAuthoredQueuedMessage);
+		if (task && followUps.some(message => this.#isUserTask(message)) && this.#prewalk.mayMoveModelFor(task)) {
+			return false;
+		}
+		if (
+			!this.hasPendingDeferredExtensions &&
+			!this.#extensionRunner?.hasHandlersThatMaySwitchModel("before_agent_start")
+		) {
+			return true;
+		}
+		// A handler runs in every preparation, so only a run with none keeps its model: the open turn's preparation
+		// governs it, and each message its first request takes is the agent's and keeps that preparation.
+		const taken = [...steering, ...followUps];
+		if (!this.#tools.turnPromptPrepared || taken.some(isUserAuthoredQueuedMessage)) return false;
+		if (taken.length === 0) return true;
+		const prepared = this.#preparedRun;
+		return !prepared || !prepared.systemPrompt || prepared.systemPrompt === this.agent.state.systemPrompt;
+	}
+
+	/**
+	 * Single request admission point executed right before each model call:
+	 * 1. Settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake).
+	 * 2. Run wake preparation when no governing preparation is active for a continued run.
+	 * 3. Reconcile `context.messages` if preparation switched models across a native-compaction boundary, keeping
+	 *    every staged message not yet persisted to the session store.
+	 * 4. Run usage admission on the model the request actually goes to (and reconcile again if fallback switches).
+	 */
+	async #admitModelCall(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
+		if (this.#pendingWithdrawnBatchRestore) {
+			const pending = this.#pendingWithdrawnBatchRestore;
+			this.#pendingWithdrawnBatchRestore = undefined;
+			await pending();
+		}
+		if (this.#isDisposed) {
+			this.agent.abort("Session disposed");
+			signal?.throwIfAborted();
+			throw new DOMException("Session disposed before model call", "AbortError");
+		}
+		if (this.#activeLoopHistoryModel === undefined) {
+			this.#activeLoopHistoryModel = this.model;
+			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
+		}
+		const needsWake = this.#continueNeedsWakePreparation;
+		this.#continueNeedsWakePreparation = false;
+		try {
+			// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
+			// (neither an open turn's preparation nor a confirmed delivered batch's).
+			if (needsWake && !this.#tools.turnPromptPrepared) {
+				const tail = context.messages.at(-1);
+				if (tail) {
+					const rollback: PreparationRollback = {
+						model: this.model,
+						thinking: this.#models.snapshotThinkingState(),
+						retryFallback: this.#recovery.snapshotRetryFallbackState(),
+						writes: { start: { ...this.#stateWrites }, own: {} },
+					};
+					try {
+						for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+							if (this.#isDisposed) {
+								this.#preparedRun = undefined;
+								this.#tools.clearTurnSystemPromptOverride();
+								this.agent.abort("Session disposed");
+								signal?.throwIfAborted();
+								throw new DOMException("Session disposed during wake preparation", "AbortError");
+							}
+							if (this.#tools.turnPromptPrepared || signal?.aborted) break;
+							const preparation = await preparationWriteScope.run(rollback.writes, () =>
+								this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake"),
+							);
+							if (this.#isDisposed) {
+								this.#preparedRun = undefined;
+								this.#tools.clearTurnSystemPromptOverride();
+								this.agent.abort("Session disposed");
+								signal?.throwIfAborted();
+								throw new DOMException("Session disposed during wake preparation", "AbortError");
+							}
+							if (this.#tools.turnPromptPrepared) break;
+							if (preparationWriteScope.run(rollback.writes, () => preparation.commit()) !== undefined) break;
+							if (signal?.aborted) {
+								signal.throwIfAborted();
+								return;
+							}
+							if (attempt === AGENT_START_POLICY_MAX_ATTEMPTS - 1) {
+								throw new AgentStartPolicyChangedError();
+							}
+						}
+					} catch (error) {
+						// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
+						// thinking level and retry-fallback change are rolled back, as for a queued batch.
+						if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
+						throw error;
+					}
+				}
+			}
+		} finally {
+			// Step 3: reconcile history after any preparation model switch (wake or queued batch), preserving staged input.
+			this.#reconcileLiveHistoryForModelSwitch(context);
+		}
+		if (this.#isDisposed) {
+			this.agent.abort("Session disposed");
+			signal?.throwIfAborted();
+			throw new DOMException("Session disposed before model call", "AbortError");
+		}
+		// Step 4: run usage admission on the model the request will actually go to, and refuse here.
+		if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
+		if (this.#usagePreflightReadyForNextModelCall) {
+			const checkedModel = this.#usagePreflightReadyModel;
+			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
+			if (checkedModel === this.model) return;
+		}
+		const generation = this.#promptGeneration;
+		let allowed: boolean;
+		try {
+			allowed = await this.#runUsageAwarePreflight(signal);
+		} catch (error) {
+			// A refusal holds the queue, as the check before dispatch does: the idle drain starts none of it.
+			if (!signal?.aborted && this.#promptGeneration === generation) {
+				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+			}
+			throw error;
+		}
+		if (!allowed) {
+			signal?.throwIfAborted();
+			throw new DOMException("Usage preflight cancelled", "AbortError");
+		}
+		if (this.#isDisposed) {
+			this.#preparedRun = undefined;
+			this.#tools.clearTurnSystemPromptOverride();
+			this.agent.abort("Session disposed");
+			signal?.throwIfAborted();
+			throw new DOMException("Session disposed during usage preflight", "AbortError");
+		}
+		this.#reconcileLiveHistoryForModelSwitch(context);
+	}
+
+	/**
+	 * Reconciles the running loop's `context.messages` after a model switch across a native-compaction boundary,
+	 * keeping every message staged for the outgoing request that is not yet persisted in the session store.
+	 */
+	#reconcileLiveHistoryForModelSwitch(context: AgentContext): void {
+		const currentModel = this.model;
+		if (
+			currentModel !== this.#activeLoopHistoryModel &&
+			this.#providerBoundary.readsOtherCompaction(this.#activeLoopHistoryModel, currentModel)
+		) {
+			const staged = context.messages.filter(message => !this.#activeLoopBaseMessages.has(message));
+			replaceLiveMessages(context.messages, [...this.agent.state.messages, ...staged]);
+			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
+		}
+		this.#activeLoopHistoryModel = currentModel;
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
@@ -7720,6 +8007,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
+		this.agent.onEmptyQueuedMessageDequeue = undefined;
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -10632,9 +10920,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. Agent messages alone
-	 * continue the run in progress under what its preparation committed. A batch of them is prepared as a wake when no
-	 * preparation set up the run it lands in (a batch that starts a run, since a run's end clears {@link #preparedRun}),
-	 * or when a base prompt replaced that run's override since.
+	 * continue an open turn or run under what its preparation committed ({@link SessionTools.turnPromptPrepared}).
+	 * A batch of them is prepared as a wake (with the same withdrawal rollback as a user batch) when no turn or run
+	 * preparation governs it, or when a base prompt replaced that run's override since.
 	 */
 	#prepareQueuedUserMessages = (
 		messages: readonly AgentMessage[],
@@ -10644,11 +10932,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
 		if (!first) {
-			const prepared = this.#preparedRun;
-			if (prepared && (!prepared.systemPrompt || prepared.systemPrompt === this.agent.state.systemPrompt)) {
+			if (
+				!this.#pendingWithdrawnBatchRestore &&
+				this.#tools.turnPromptPrepared &&
+				(!this.#preparedRun ||
+					!this.#preparedRun.systemPrompt ||
+					this.#preparedRun.systemPrompt === this.agent.state.systemPrompt)
+			) {
 				return undefined;
 			}
-			return this.#prepareAgentStart(messages[0], "", undefined, this.#promptGeneration, signal, "queued", "wake");
+			return this.#prepareAndCommitQueuedBatch(
+				() => this.#prepareAgentStart(messages[0], "", undefined, this.#promptGeneration, signal, "queued", "wake"),
+				messages,
+				"",
+				signal,
+				true,
+			);
 		}
 		const text: string[] = [];
 		const images: ImageContent[] = [];
@@ -10668,25 +10967,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const promptText = text.join("\n\n");
 		const preparationImages = images.length > 0 ? images : undefined;
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
-		const preparation =
+		const startPreparation = () =>
 			queue === "followUp" && userMessages.some(message => this.#isUserTask(message))
 				? this.#prepareQueuedUserTask(first, promptText, preparationImages, signal)
 				: this.#prepareAgentStart(first, promptText, preparationImages, this.#promptGeneration, signal, "queued");
-		return this.#commitOnDelivery(preparation, messages, promptText);
+		return this.#prepareAndCommitQueuedBatch(startPreparation, messages, promptText, signal, false);
 	};
 
 	/**
-	 * Finish a queued batch when it is delivered: apply `chillax`, so a steer relaxes the running
-	 * turn from its next request, and announce any `m<N>` agent the batch's text references
-	 * that no notice reaching the model first announces. Queued messages skip a notice queued
-	 * ahead of them; when that message was withdrawn or reordered behind this batch, the
-	 * reference is announced here instead.
+	 * Drain any withdrawn batch's deferred model undo before starting the next batch's preparation, then run
+	 * preparation and finish it on delivery: apply `chillax`, announce any `m<N>` agent the batch's text references,
+	 * and roll back what the preparation changed itself (model, retry-fallback state, thinking level) if the batch is
+	 * withdrawn or throws.
 	 */
-	async #commitOnDelivery(
-		pending: Promise<QueuedMessagePreparation>,
+	async #prepareAndCommitQueuedBatch(
+		startPreparation: () => Promise<QueuedMessagePreparation>,
 		messages: readonly AgentMessage[],
 		promptText: string,
+		signal: AbortSignal,
+		agentOnly: boolean,
 	): Promise<QueuedMessagePreparation> {
+		if (this.#pendingWithdrawnBatchRestore) {
+			const pending = this.#pendingWithdrawnBatchRestore;
+			this.#pendingWithdrawnBatchRestore = undefined;
+			await pending();
+		}
+		if (signal.aborted) return { commit: () => undefined };
+		if (
+			agentOnly &&
+			this.#tools.turnPromptPrepared &&
+			(!this.#preparedRun ||
+				!this.#preparedRun.systemPrompt ||
+				this.#preparedRun.systemPrompt === this.agent.state.systemPrompt)
+		) {
+			return { commit: () => [] };
+		}
+		const rollback: PreparationRollback = {
+			model: this.model,
+			thinking: this.#models.snapshotThinkingState(),
+			retryFallback: this.#recovery.snapshotRetryFallbackState(),
+			writes: { start: { ...this.#stateWrites }, own: {} },
+		};
 		const referenced = referencedModelAgents(promptText);
 		function collectModels(rich: RichText): void {
 			for (const part of flattenRichText(rich)) {
@@ -10703,12 +11024,51 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (args) collectModels(args);
 			}
 		}
-		const preparation = await pending;
+		let preparation: QueuedMessagePreparation;
+		try {
+			preparation = await preparationWriteScope.run(rollback.writes, startPreparation);
+		} catch (error) {
+			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
+			await this.#rollBackPreparation(rollback);
+			throw error;
+		}
+		if (signal.aborted) {
+			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
+			await this.#rollBackPreparation(rollback);
+			return { commit: () => undefined };
+		}
 		return {
 			commit: () => {
-				const additional = preparation.commit();
-				if (additional === undefined) return undefined;
-				this.#models.applyChillax(promptText);
+				const promptSnapshot = this.#tools.snapshotTurnSystemPrompt();
+				const preparedRunSnapshot = this.#preparedRun;
+				// What the commit writes here (`chillax`'s thinking level) is the batch's own, as its handlers' writes are;
+				// the prewalk's own switches run outside this scope (see #prepareQueuedUserTask).
+				const additional = preparationWriteScope.run(rollback.writes, () => {
+					const committed = preparation.commit();
+					if (committed !== undefined) this.#models.applyChillax(promptText);
+					return committed;
+				});
+				if (additional === undefined) {
+					this.#usagePreflightReadyForNextModelCall = false;
+					this.#usagePreflightReadyModel = undefined;
+					this.#undoWithdrawnBatchState(rollback);
+					return undefined;
+				}
+				// A synchronous subscriber (e.g. on `thinking_level_changed` from `chillax`) can withdraw the claimed
+				// batch before core confirms delivery; core then drops the batch. Roll back every mutation the
+				// withdrawn batch's preparation made (turn prompt, `#preparedRun`, and the thinking level, retry-fallback
+				// state and model switch whose every write since the preparation began was its own) so a continuing run
+				// or later batch sees the pre-batch state, and a no-run attempt leaves no stale state.
+				if (signal.aborted) {
+					this.#tools.restoreTurnSystemPrompt(promptSnapshot);
+					this.#preparedRun = preparedRunSnapshot;
+					this.#usagePreflightReadyForNextModelCall = false;
+					this.#usagePreflightReadyModel = undefined;
+					this.#undoWithdrawnBatchState(rollback);
+					return undefined;
+				}
 				if (referenced.size === 0) return additional;
 				const notice = this.#tools.takeSessionAgentNotice(
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
@@ -10719,11 +11079,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/** Counts a write of `value`; inside a preparation's chain ({@link preparationWriteScope}) it is that preparation's own. */
+	#noteStateWrite(value: PreparationValue): void {
+		const previous = this.#stateWrites[value];
+		const count = ++this.#stateWrites[value];
+		const writes = preparationWriteScope.getStore();
+		if (!writes) return;
+		// The value stays the preparation's only while no write since the preparation began was another's.
+		const last = writes.own[value] ?? writes.start[value];
+		writes.own[value] = last === previous ? count : false;
+	}
+
+	/** Whether the preparation wrote `value` and every write to it since the preparation began was its own. */
+	#preparationOwns(rollback: PreparationRollback, value: PreparationValue): boolean {
+		return rollback.writes.own[value] === this.#stateWrites[value];
+	}
+
+	/**
+	 * Undoes what a withdrawn or failed preparation changed itself. It writes a value back only if every write to that
+	 * value since the preparation began was the preparation's own (its handlers, its commit and its undo), checked with
+	 * no await between the check and the write.
+	 */
+	async #rollBackPreparation(rollback: PreparationRollback): Promise<void> {
+		const model = rollback.model;
+		if (model && this.model !== model && this.#preparationOwns(rollback, "model") && !this.#isDisposed) {
+			// The undo's writes are the preparation's own. Its model write follows an await of the model's metadata:
+			// `isCurrent` checks the model again after that await, with no await before the write.
+			await preparationWriteScope.run(rollback.writes, () =>
+				this.#models.setModel(model, "default", {
+					persist: false,
+					isCurrent: () => !this.#isDisposed && this.#preparationOwns(rollback, "model"),
+				}),
+			);
+		}
+		// Checked after the undo, with no await before the write.
+		if (this.#preparationOwns(rollback, "retryFallback")) {
+			this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
+		}
+		if (this.#preparationOwns(rollback, "thinking")) this.#models.restoreThinkingState(rollback.thinking);
+	}
+
+	/**
+	 * After a batch was withdrawn at its commit: what its preparation changed itself comes back at once when it kept
+	 * the model, and with the model's undo, before the next model call, when it switched it.
+	 */
+	#undoWithdrawnBatchState(rollback: PreparationRollback): void {
+		if (rollback.model && this.model !== rollback.model && this.#preparationOwns(rollback, "model")) {
+			this.#pendingWithdrawnBatchRestore ??= () => this.#rollBackPreparation(rollback);
+			return;
+		}
+		if (this.#preparationOwns(rollback, "retryFallback")) {
+			this.#recovery.restoreRetryFallbackState(rollback.retryFallback);
+		}
+		if (this.#preparationOwns(rollback, "thinking")) this.#models.restoreThinkingState(rollback.thinking);
+	}
+
+	/** Runs the model undo a withdrawn batch scheduled, if one is pending. */
+	async #drainPendingWithdrawnBatchRestore(): Promise<void> {
+		const pending = this.#pendingWithdrawnBatchRestore;
+		if (!pending) return;
+		this.#pendingWithdrawnBatchRestore = undefined;
+		await pending();
+	}
+
 	/**
 	 * A queued follow-up starts a new task: leave the previous task's auto handoff, judge this one (auto-prewalk,
 	 * and auto-parallel for a typed prompt) alongside its preparation, and apply both in the synchronous commit so
 	 * their nudges are delivered with the task they belong to. `escalate` settles first, so the preparation runs on
 	 * the planner; a retried preparation of the same message keeps that planner and its decision.
+	 *
+	 * The prewalk's own model switches (the return from the previous task's handoff, an `escalate` move) run outside
+	 * the preparation's write scope: each has its own way back (the handoff that the next task returns from), which a
+	 * withdrawn and retried preparation of this task keeps, so the batch's rollback leaves them.
 	 */
 	async #prepareQueuedUserTask(
 		message: AgentMessage,
@@ -10733,7 +11160,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const laps = new Laps();
-		await this.#prewalk.beginAutoTask(message);
+		await preparationWriteScope.exit(() => this.#prewalk.beginAutoTask(message));
 		laps.lap("beginTaskMs");
 		// Past the cap, the before-model-call gate refuses this task's first request and reports it; judging it, or
 		// moving it to an `escalate` planner, would only spend and switch for a request that is never sent.
@@ -10741,11 +11168,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const autoParallel = !capped && message.role === "user" ? this.#autoParallel.start(prompt, signal) : undefined;
 		const autoPrewalk = capped
 			? undefined
-			: await this.#prewalk.classifyAuto(
-					prompt,
-					signal,
-					message,
-					() => !signal.aborted && this.#promptGeneration === generation,
+			: await preparationWriteScope.exit(() =>
+					this.#prewalk.classifyAuto(
+						prompt,
+						signal,
+						message,
+						() => !signal.aborted && this.#promptGeneration === generation,
+					),
 				);
 		laps.lap("prewalkRouteMs");
 		const preparation = await this.#prepareAgentStart(message, prompt, images, generation, signal, "queued");
@@ -10780,8 +11209,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `signal` cancels awaited setup (MCP discovery, memory auto-recall, the handlers) for both direct and queued turns.
 	 * `origin` decides the disposal contract: a direct prompt admitted before {@link beginDispose}
 	 * still runs to a settled turn, while a queued turn never starts on a disposed session.
-	 * `reason: "wake"` prepares a run that a message starts, not a prompt: it builds no memory recall, gives the
-	 * handlers an empty `prompt` on the base system prompt, and applies their system prompt without their messages.
+	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts with no
+	 * governing preparation ({@link #continueAgent}): it builds no memory recall, gives the handlers an empty `prompt`
+	 * on the base system prompt, and applies their system prompt without their messages.
 	 */
 	async #prepareAgentStart(
 		message: AgentMessage,
@@ -10891,8 +11321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, base);
 					} else {
-						this.#tools.clearTurnSystemPromptOverride();
-						this.agent.setSystemPrompt(this.#tools.baseSystemPrompt);
+						this.#tools.setTurnBasePrompt();
 					}
 					this.#preparedRun = { systemPrompt: result?.systemPrompt };
 					return messages;
@@ -15112,6 +15541,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		this.agent.setModel(model);
+		this.#noteStateWrite("model");
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config

@@ -17,6 +17,7 @@
 - A turn-triggering custom message that arrives while another run starts is no longer lost with a busy error, and a user-attributed one no longer leaves its turn's system prompt on that run: it goes to that run as an aside ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 - `waitForIdle()` no longer returns while a turn-triggering custom message's turn is still being prepared ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 - A tool an extension registers from an event handler such as `before_agent_start`, `tool_call` or `context` is no longer cancelled for good when the turn or call is aborted during its activation; only the handler's deadline cancels it ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
+- A run that goes on with the conversation after the turn that prepared it ended (a manual retry or resume while the session is idle, an `ask` re-answer from `/tree`) now fires `before_agent_start` with `reason: "wake"` and sends the system prompt its handlers return, as a run a message starts does: after a base prompt rebuild while the session was idle (an MCP, skill or memory refresh, a model sync), it no longer sends the system prompt without an extension's blocks, which made the provider write the whole prompt to its cache again, and the next prompt write it once more ([#21222](https://github.com/can1357/oh-my-pi/pull/21222) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 
