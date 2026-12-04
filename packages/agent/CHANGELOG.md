@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A `transformContext` hook that switches the model and its thinking level together no longer sends the old model with the new thinking settings: the request keeps the settings of the model it was bound to, and the switch applies to the next request as a whole
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
