@@ -3967,20 +3967,23 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 		? supportedOpenAIParams.some(param => ["tools", "tool_choice", "functions", "function_call"].includes(param))
 		: undefined;
 	const supportsTools = reportedFunctionCalling ?? reportedToolParams ?? reference?.supportsTools;
-	// Only provider-independent effort hints come from the reference: it resolves against the global
-	// catalog, so a colliding proxy alias must not inherit another provider's transport compat (#9938).
+	// Only effort hints come from the reference: it resolves against the global catalog, so a
+	// colliding proxy alias must not inherit another provider's transport compat (#9938). The effort
+	// map travels with the inherited ladder; whether `reasoning_effort` is sent at all is a host
+	// contract, so only a same-provider reference lends that.
 	const referenceCompat = reference?.compat as OpenAICompat | undefined;
+	const sameProviderCompat = reference?.provider === options.provider ? referenceCompat : undefined;
 	const compat: OpenAICompat = {
 		supportsStore: false,
 		supportsDeveloperRole: false,
 		...(supportedOpenAIParams !== undefined
 			? { supportsReasoningEffort: supportedOpenAIParams.includes("reasoning_effort") }
-			: referenceCompat?.supportsReasoningEffort !== undefined
-				? { supportsReasoningEffort: referenceCompat.supportsReasoningEffort }
+			: sameProviderCompat?.supportsReasoningEffort !== undefined
+				? { supportsReasoningEffort: sameProviderCompat.supportsReasoningEffort }
 				: {}),
 		...(referenceCompat?.reasoningEffortMap ? { reasoningEffortMap: referenceCompat.reasoningEffortMap } : {}),
-		...(referenceCompat?.omitReasoningEffort !== undefined
-			? { omitReasoningEffort: referenceCompat.omitReasoningEffort }
+		...(sameProviderCompat?.omitReasoningEffort !== undefined
+			? { omitReasoningEffort: sameProviderCompat.omitReasoningEffort }
 			: {}),
 		// The deployment's own vision declaration outranks id-keyed text-only class guards (#11982).
 		...(supportsVision === true ? { stripImageInput: false } : {}),

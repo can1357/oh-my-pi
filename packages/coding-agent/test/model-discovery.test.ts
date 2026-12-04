@@ -2039,7 +2039,7 @@ describe("ModelRegistry runtime discovery", () => {
 
 	/** Discover `vendor/host-pinned-model` as provider "custom" against one bundled reference row. */
 	async function discoverWithReference(
-		type: "openai-models-list" | "proxy",
+		type: "openai-models-list" | "proxy" | "litellm",
 		referenceProvider: string,
 		compat: OpenAICompat,
 	): Promise<Model> {
@@ -2059,7 +2059,16 @@ describe("ModelRegistry runtime discovery", () => {
 		vi.spyOn(bundledReferences, "getBundledModelReferenceIndex").mockReturnValue(
 			buildModelReferenceIndex([reference]),
 		);
-		const [model] = await discoverRows([{ id: "vendor/host-pinned-model" }], type);
+		// A LiteLLM row whose rich metadata answers without `supported_openai_params`.
+		const [model] =
+			type === "litellm"
+				? await discoverLiteLLMModels(
+						{ provider: "custom", baseUrl: GW, api: "openai-completions", discovery: { type } },
+						noKeyCtx(
+							routes({ [`${GW}/model_group/info`]: { data: [{ model_group: "vendor/host-pinned-model" }] } }),
+						),
+					)
+				: await discoverRows([{ id: "vendor/host-pinned-model" }], type);
 		expect(model?.reasoning).toBe(true);
 		return model!;
 	}
@@ -2070,8 +2079,10 @@ describe("ModelRegistry runtime discovery", () => {
 	test.each([
 		["openai-models-list", "pinned-host", "high"],
 		["proxy", "pinned-host", "high"],
+		["litellm", "pinned-host", "high"],
 		["openai-models-list", "custom", undefined],
 		["proxy", "custom", undefined],
+		["litellm", "custom", undefined],
 	] as const)(
 		"%s discovery from a %s reference that omits reasoning_effort sends %p",
 		async (type, referenceProvider, expected) => {
