@@ -810,6 +810,43 @@ it.each([
 	else expect(bridge.requests[0]).not.toHaveProperty("title");
 });
 
+it("includes both paths in a structured native edit move permission", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "edit.mode": "patch", "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const edit = new EditTool({ ...makeToolSession(bridge), settings });
+	const wrapped = new ExtensionToolWrapper(edit as AgentTool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await Bun.write(tempDir.join("OldName.txt"), "old\n");
+	await expect(
+		wrapped.execute("structured-move", {
+			path: "OldName.txt",
+			edits: [{ op: "update", rename: "NewName.txt", diff: "@@\n-old\n+new" }],
+		}),
+	).rejects.toThrow();
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([
+		{ path: tempDir.join("OldName.txt") },
+		{ path: tempDir.join("NewName.txt") },
+	]);
+	expect(bridge.requests[0]!.title).toContain("NewName.txt");
+});
+
 it("names an internal URL edit even when it has no editor location", async () => {
 	const bridge = makeBridge(selected("reject_once"));
 	const manager = SessionManager.inMemory(tempDir.path());
@@ -1636,6 +1673,94 @@ it.each([{ closesFirst: false }, { closesFirst: true }])(
 		}
 	},
 );
+
+it("steers a parallel broker approval while its journal flush is blocked", async () => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondFlushing = Promise.withResolvers<void>();
+	const releaseFlush = Promise.withResolvers<void>();
+	const requests: string[] = [];
+	const cancelled: string[] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, _options, signal, steer) {
+			requests.push(call.toolCallId);
+			if (call.toolCallId === "read-one") firstOpened.resolve();
+			const answer = Promise.withResolvers<ClientBridgePermissionOutcome>();
+			const cancel = () => {
+				cancelled.push(call.toolCallId);
+				answer.resolve({ outcome: "cancelled" });
+			};
+			if (signal?.aborted || steer?.aborted) cancel();
+			else {
+				signal?.addEventListener("abort", cancel, { once: true });
+				steer?.addEventListener("abort", cancel, { once: true });
+			}
+			return answer.promise;
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		loopSteeringSignal: loopSteering.signal,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		responses: [
+			{
+				content: [
+					{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+					{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+				],
+			},
+			{ content: ["steer received"] },
+		],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const originalFlush = manager.flush.bind(manager);
+	let flushes = 0;
+	const flush = spyOn(manager, "flush").mockImplementation(async () => {
+		if (++flushes === 2) {
+			secondFlushing.resolve();
+			await releaseFlush.promise;
+		}
+		return originalFlush();
+	});
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission did not open");
+		await withTimeout(secondFlushing.promise, 3000, "second broker journal flush did not start");
+		await userSteer("stop reading")();
+		loopSteering.abort();
+		releaseFlush.resolve();
+		await withTimeout(prompt, 3000, "steer did not finish both tools");
+		expect(requests).toEqual(["read-one"]);
+		expect(cancelled).toContain("read-one");
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop reading")).toBeGreaterThanOrEqual(0);
+		const records = manager
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" && entry.customType.startsWith("tool_approval_") ? [entry] : []));
+		expect(records.filter(entry => entry.customType === "tool_approval_resolved")).toHaveLength(2);
+	} finally {
+		releaseFlush.resolve();
+		await session!.abort();
+		flush.mockRestore();
+	}
+});
 
 it("steers a parallel ACP gate while its approval journal flush is blocked", async () => {
 	const firstOpened = Promise.withResolvers<void>();

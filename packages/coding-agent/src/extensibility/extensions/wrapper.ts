@@ -29,6 +29,7 @@ import {
 import { EditTool } from "../../edit";
 import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
 import { isAgentCall } from "../../tools/output-meta";
+import { ToolAbortError } from "../../tools/tool-errors";
 import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
 import type { ClientBridge } from "../../session/client-bridge";
 import { getApprovalGrants } from "../../tools/approval-cache";
@@ -561,6 +562,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				resolved.source !== "restriction" &&
 				!safetyChecks;
 			const hasUI = this.runner.hasUI() || usePermission;
+			let parkedSteering: AbortSignal | undefined;
+			let brokerSignal = signal;
 			const acpUI: ApprovalUI | undefined =
 				usePermission && bridge?.requestPermission
 					? {
@@ -580,10 +583,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										: option,
 								);
 								const editTargets =
-									this.tool instanceof EditTool &&
-									typeof (observableArgs as { input?: unknown })?.input === "string"
-										? this.tool.approvalTargets(observableArgs)
-										: undefined;
+									this.tool instanceof EditTool ? this.tool.approvalTargets(observableArgs) : undefined;
 								const editLocations = editTargets?.length
 									? extractPermissionLocations(observableArgs, this.runner.cwd, [...editTargets])
 									: [];
@@ -635,10 +635,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										steeringSignal,
 									);
 								};
-								const answer = this.runner.requestAcpPermission
-									? await this.runner.requestAcpPermission(combinedSignal, context, request)
+								const answer = parkedSteering
+									? await request(parkedSteering)
 									: await this.runner.waitForUser(() => request(undefined));
-								if (answer.outcome !== "selected") return "deny";
+								if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
 								const option = options.find(candidate => candidate.optionId === answer.optionId);
 								return option?.kind === "allow_once"
 									? "once"
@@ -653,36 +653,53 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
 			try {
-				outcome = await this.runner.approvalBroker.request(
-					acpUI ?? (hasUI ? this.runner.getUIContext() : undefined),
-					() =>
-						buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
-							reason: approvalCheck.reason,
-							sanitizeText: secrets?.sanitizeText,
-							appendix: safetyChecks
-								? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText)]
-								: [],
-							sessionSubject: sessionScope?.subject,
-							grants: cacheTargets,
-						}),
-					{
-						subject: {
-							sessionId: context?.sessionManager?.getSessionId() ?? "",
-							approvalId: crypto.randomUUID(),
-							toolName: this.tool.name,
-							toolCallId,
-							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-							approvalMode,
-							safetyChecks,
+				const askBroker = () =>
+					this.runner.approvalBroker.request(
+						acpUI ?? (hasUI ? this.runner.getUIContext() : undefined),
+						() =>
+							buildApprovalPrompt(this.tool, privateApproval ? observableArgs : resolvedArgs, {
+								reason: approvalCheck.reason,
+								sanitizeText: secrets?.sanitizeText,
+								appendix: safetyChecks
+									? [
+											"Provider safety checks:",
+											...safetyCheckLines(pendingSafetyChecks, secrets?.sanitizeText),
+										]
+									: [],
+								sessionSubject: sessionScope?.subject,
+								grants: cacheTargets,
+							}),
+						{
+							subject: {
+								sessionId: context?.sessionManager?.getSessionId() ?? "",
+								approvalId: crypto.randomUUID(),
+								toolName: this.tool.name,
+								toolCallId,
+								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+								...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+								approvalMode,
+								safetyChecks,
+							},
+							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+							nonBlockingObservers: usePermission,
+							...(brokerSignal ? { signal: brokerSignal } : {}),
+							...(secrets && { sanitizeText: secrets.sanitizeText }),
+							onDialog: () => context?.onApprovalPrompt?.(),
 						},
-						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
-						nonBlockingObservers: usePermission,
-						...(signal ? { signal } : {}),
-						...(secrets && { sanitizeText: secrets.sanitizeText }),
-						onDialog: () => context?.onApprovalPrompt?.(),
-					},
-				);
+					);
+				if (usePermission && this.runner.requestAcpPermission) {
+					let brokerOutcome: ApprovalOutcome | undefined;
+					await this.runner.requestAcpPermission(signal, context, async steering => {
+						parkedSteering = steering;
+						brokerSignal = signal ? AbortSignal.any([signal, steering]) : steering;
+						brokerOutcome = await askBroker();
+						return { outcome: "selected", optionId: "broker" };
+					});
+					if (!brokerOutcome) throw new ToolAbortError("Permission request cancelled");
+					outcome = brokerOutcome;
+				} else {
+					outcome = await askBroker();
+				}
 			} catch (err) {
 				cancelPreflight();
 				throw err;
