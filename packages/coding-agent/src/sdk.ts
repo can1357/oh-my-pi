@@ -1944,26 +1944,27 @@ export function createAutoLearnCaptureRunner(
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
-		// The capture runs detached from the primary session, so its tool cards never reach the UI.
-		// Forward a successful skill mutation or read to the host so the capture's effects stay visible.
-		const readNames = new Set(readTools.map(tool => tool.name));
+		// Turn limits: read tools run for the first CAPTURE_READ_TURNS model turns, the capture for CAPTURE_MAX_TURNS.
 		let modelTurns = 0;
 		let stoppedAtTurnLimit = false;
 		captureAgent.subscribe(event => {
-			if (event.type === "turn_end") {
-				modelTurns++;
-				// Same names and schemas, so the request keeps its shape; only the calls stop running.
-				if (modelTurns === CAPTURE_READ_TURNS && readTools.length > 0) {
-					captureAgent.setTools(
-						captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)]),
-					);
-				}
-				if (modelTurns >= CAPTURE_MAX_TURNS && !stoppedAtTurnLimit) {
-					stoppedAtTurnLimit = true;
-					captureAgent.abort();
-				}
-				return;
+			if (event.type !== "turn_end") return;
+			modelTurns++;
+			// Same names and schemas, so the request keeps its shape; only the calls stop running.
+			if (modelTurns === CAPTURE_READ_TURNS && readTools.length > 0) {
+				captureAgent.setTools(
+					captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)]),
+				);
 			}
+			if (modelTurns === CAPTURE_MAX_TURNS) {
+				stoppedAtTurnLimit = true;
+				captureAgent.abort();
+			}
+		});
+		// The capture runs detached from the primary session, so its tool cards never reach the UI.
+		// Forward a successful skill mutation or read to the host so the capture's effects stay visible.
+		const readNames = new Set(readTools.map(tool => tool.name));
+		captureAgent.subscribe(event => {
 			if (event.type !== "tool_execution_end" || event.isError) return;
 			if (readNames.has(event.toolName)) {
 				options.onReadToolRan?.(event.toolName);
