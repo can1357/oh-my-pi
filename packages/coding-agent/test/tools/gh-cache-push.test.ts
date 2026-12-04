@@ -123,6 +123,13 @@ describe("bash git push cache invalidation", () => {
 		expect(cached(REPO)).toBeUndefined();
 	});
 
+	it("drops the pushed repo's rows when the push follows a here-doc body that only looks like an open quote", async () => {
+		await run("cat <<EOF\n$'\\'\nEOF\ngit push origin main");
+
+		expect(cached(REPO)).toBeUndefined();
+		expect(cached(FORK)).toBe("head A");
+	});
+
 	it.each([
 		{ command: "git push", exitCode: 1 },
 		{ command: "git push --dry-run", exitCode: 0 },
