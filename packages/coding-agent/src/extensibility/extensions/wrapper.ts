@@ -26,7 +26,6 @@ import {
 	sessionApprovalScope,
 	truncateForPrompt,
 } from "../../tools/approval";
-import { CustomToolAdapter } from "../custom-tools/wrapper";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
 import type { ClientBridge } from "../../session/client-bridge";
@@ -245,11 +244,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	) {
 		this.#agent = agent;
 		applyToolProxy(tool, this);
-	}
-
-	/** Whether this wrapper contains an extension- or SDK-provided tool. */
-	isExtensionTool(): boolean {
-		return this.tool instanceof RegisteredToolAdapter || this.tool instanceof CustomToolAdapter;
 	}
 
 	/**

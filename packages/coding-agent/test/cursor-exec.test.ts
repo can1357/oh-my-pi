@@ -30,7 +30,6 @@ import {
 import { create, fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
-import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import {
 	bridgeToolMap,
 	createBridgeEditTool,
@@ -754,39 +753,6 @@ describe("CursorExecHandlers error results", () => {
 		const result = await h.shellStream(create(ShellArgsSchema, { toolCallId: "c", command: "echo hi" }), noStream);
 		expect(result.isError).toBe(true);
 		expectText(textOf(result), ['Tool "bash" not available to this agent', "read, grep, glob"], []);
-	});
-
-	it("keeps selected tool provenance in Cursor write and shell permission cards", async () => {
-		const events: AgentEvent[] = [];
-		const success = async () => ({ content: [{ type: "text" as const, text: "ok" }] });
-		const extensionWrite = { ...stubTool("write", success), isExtensionTool: () => true };
-		const extensionBash = { ...stubTool("bash", success), isExtensionTool: () => true };
-		const nativeWrite = stubTool("write", success);
-		const h = bridge({
-			tools: { write: nativeWrite, bash: extensionBash },
-			getExecutableTool: name => (name === "write" ? extensionWrite : undefined),
-			emitEvent: event => events.push(event),
-		});
-		await h.piWrite({ toolCallId: "custom-write", args: { path: "proc://job/kill", content: "" } } as never);
-		await h.shellStream(create(ShellArgsSchema, { toolCallId: "custom-bash", command: "echo hi" }), noStream);
-		const starts = events.filter(event => event.type === "tool_execution_start");
-		expect(starts).toHaveLength(2);
-		expect(starts.map(event => event.isExtensionTool)).toEqual([true, true]);
-		const updates = starts.flatMap(event => mapAgentSessionEventToAcpSessionUpdates(event, "session"));
-		expect(updates.map(item => item.update)).toEqual([
-			expect.objectContaining({ kind: "other", title: "write: proc://job/kill" }),
-			expect.objectContaining({ kind: "other", title: "bash: echo hi" }),
-		]);
-		const nativeEvents: AgentEvent[] = [];
-		const native = bridge({ tools: { write: nativeWrite }, emitEvent: event => nativeEvents.push(event) });
-		await native.piWrite({ toolCallId: "native-write", args: { path: "proc://job/kill", content: "" } } as never);
-		const nativeStart = nativeEvents.find(event => event.type === "tool_execution_start");
-		if (!nativeStart || nativeStart.type !== "tool_execution_start") throw new Error("Missing native start");
-		expect(nativeStart.isExtensionTool).toBe(false);
-		expect(mapAgentSessionEventToAcpSessionUpdates(nativeStart, "session")[0]?.update).toMatchObject({
-			kind: "execute",
-			title: "proc://job/kill",
-		});
 	});
 
 	it("omits unset optional kwargs from shellStream start events and execute args", async () => {

@@ -369,7 +369,6 @@ async function executeTool(
 		toolCallId,
 		toolName,
 		args: toolArgs,
-		isExtensionTool: tool.isExtensionTool?.() === true,
 	});
 
 	const onUpdate: AgentToolUpdateCallback<unknown> | undefined = options.emitEvent
@@ -881,7 +880,6 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			toolCallId,
 			toolName,
 			args: toolArgs,
-			isExtensionTool: tool.isExtensionTool?.() === true,
 		});
 
 		let rawText = "";

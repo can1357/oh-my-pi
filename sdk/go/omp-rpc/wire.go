@@ -4075,11 +4075,10 @@ func (v MessageEndEvent) MarshalJSON() ([]byte, error) {
 }
 
 type ToolExecutionStartEvent struct {
-	ToolCallID      string          `json:"toolCallId"`
-	ToolName        string          `json:"toolName"`
-	Args            json.RawMessage `json:"args,omitempty"`
-	Intent          *string         `json:"intent,omitempty"`
-	IsExtensionTool *bool           `json:"isExtensionTool,omitempty"`
+	ToolCallID string          `json:"toolCallId"`
+	ToolName   string          `json:"toolName"`
+	Args       json.RawMessage `json:"args,omitempty"`
+	Intent     *string         `json:"intent,omitempty"`
 }
 
 func (v *ToolExecutionStartEvent) UnmarshalJSON(data []byte) error {
@@ -4094,7 +4093,6 @@ func (v *ToolExecutionStartEvent) decodeFrom(raw map[string]json.RawMessage) err
 	d.required("toolName", &out.ToolName)
 	d.optional("args", &out.Args)
 	d.optional("intent", &out.Intent)
-	d.optional("isExtensionTool", &out.IsExtensionTool)
 	if d.err != nil {
 		return d.err
 	}

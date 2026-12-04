@@ -27,7 +27,6 @@ export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
-	getToolIsExtension?: (toolCallId: string) => boolean;
 	resolveImageData?: (data: string, mimeType: string | undefined) => string;
 	/**
 	 * Session cwd. Tool call locations sent to ACP clients must be absolute
@@ -163,8 +162,7 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
 }
 
-export function mapToolKind(toolName: string, args?: unknown, isNative = true): ToolKind {
-	if (!isNative) return "other";
+export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 	// A write to a device-backed URL (proc:// control, out:// replies) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
@@ -215,7 +213,6 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				toolName: event.toolName,
 				args: event.args,
 				intent: event.intent,
-				isNative: event.isExtensionTool === undefined ? undefined : !event.isExtensionTool,
 				cwd: options.cwd,
 			});
 			return [toSessionNotification(sessionId, update)];
@@ -235,9 +232,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = options.getToolIsExtension?.(event.toolCallId)
-				? []
-				: extractToolLocations(event.args, options.cwd, event.toolName);
+			const locations = extractToolLocations(event.args, options.cwd, event.toolName);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -260,11 +255,9 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = options.getToolIsExtension?.(event.toolCallId)
-				? []
-				: extractToolLocationsFromResult(event.result, options.cwd).filter(
-						location => event.toolName !== "write" || safeWriteLocation(location.path, options.cwd) !== undefined,
-					);
+			const locations = extractToolLocationsFromResult(event.result, options.cwd).filter(
+				location => event.toolName !== "write" || safeWriteLocation(location.path, options.cwd) !== undefined,
+			);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -484,15 +477,14 @@ export function buildToolCallStartUpdate(input: {
 	intent?: string;
 	cwd?: string;
 	status?: "pending" | "completed";
-	isNative?: boolean;
 }): SessionUpdate {
 	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, intentLabel, input.isNative),
-		kind: mapToolKind(input.toolName, input.args, input.isNative),
+		title: buildToolTitle(input.toolName, input.args, intentLabel),
+		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
@@ -504,7 +496,7 @@ export function buildToolCallStartUpdate(input: {
 	if (content.length > 0) {
 		update.content = content;
 	}
-	const locations = input.isNative === false ? [] : extractToolLocations(input.args, input.cwd, input.toolName);
+	const locations = extractToolLocations(input.args, input.cwd, input.toolName);
 	if (locations.length > 0) {
 		update.locations = locations;
 	}
@@ -607,12 +599,12 @@ function resolveToolIntentLabel(args: unknown, intent: string | undefined): stri
 	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
 }
 
-function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined, isNative = true): string {
-	if (isNative && isCommandToolName(toolName)) {
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
+	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
 	}
-	if (isNative && toolName === "eval") {
+	if (toolName === "eval") {
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
@@ -626,7 +618,7 @@ function buildToolTitle(toolName: string, args: unknown, intentLabel: string | u
 	if (subject) {
 		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
-		if (isNative && INTERNAL_URL_SUBJECT.test(subject)) return subject;
+		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
 	}
 

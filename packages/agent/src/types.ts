@@ -1122,8 +1122,6 @@ export interface AgentTool<
 > extends Tool<TParameters> {
 	// A human-readable label for the tool to be displayed in UI
 	label: string;
-	/** True when this is an extension or SDK-provided tool, even if it shadows a built-in name. */
-	isExtensionTool?(): boolean;
 	/**
 	 * Called at `toolcall_start`, before any argument delta. Return `undefined` to opt out.
 	 */
@@ -1310,14 +1308,7 @@ export type AgentEvent =
 	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
 	| { type: "message_end"; message: AgentMessage }
 	// Tool execution lifecycle
-	| {
-			type: "tool_execution_start";
-			toolCallId: string;
-			toolName: string;
-			args: any;
-			intent?: string;
-			isExtensionTool?: boolean;
-	  }
+	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any; intent?: string }
 	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
 	| { type: "tool_stream_update"; toolCallId: string; toolName: string; update: unknown }
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError?: boolean };

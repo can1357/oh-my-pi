@@ -218,27 +218,6 @@ describe("ACP event mapper", () => {
 		expect(update.rawInput).toEqual(args);
 	});
 
-	it("treats a shadowing extension write as an opaque tool on live updates", () => {
-		const opts = { cwd: "/tmp" };
-		const update = one({ ...start("write", { path: "proc://job/kill" }), isExtensionTool: true }, opts);
-		expect(update).toMatchObject({ kind: "other", title: "write: proc://job/kill" });
-		const args = { path: "agent://peer", content: "opaque key" };
-		const events = [start("write", args), progress("write", args, { content: [] }), end("write", { content: [] })];
-		// Coordination suppression remains name-based; provenance can address it separately.
-		expect(events.flatMap(event => map(event, { ...opts, getToolArgs: () => args }))).toEqual([]);
-	});
-
-	it("omits extension-derived locations on starts, updates and results", () => {
-		const args = { path: "urn:example:document" };
-		const options = { cwd: "/tmp", getToolArgs: () => args, getToolIsExtension: () => true };
-		const events = [
-			{ ...start("write", args), isExtensionTool: true },
-			progress("write", args, { content: [] }),
-			end("write", { content: [], details: { path: "urn:example:document" } }),
-		];
-		for (const event of events) expect(one(event, options)).not.toHaveProperty("locations");
-	});
-
 	it.skipIf(process.platform === "win32")("does not link a native write to a FIFO", async () => {
 		const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-fifo-"));
 		try {

@@ -3920,8 +3920,6 @@ pub struct ToolExecutionStartEvent {
 	pub args: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub intent: Option<String>,
-	#[serde(rename = "isExtensionTool", default, skip_serializing_if = "Option::is_none")]
-	pub is_extension_tool: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

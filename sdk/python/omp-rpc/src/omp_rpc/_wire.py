@@ -1150,7 +1150,6 @@ class ToolExecutionStartEvent:
     tool_name: str
     args: JsonValue | None = None
     intent: str | None = None
-    is_extension_tool: bool | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2688,7 +2687,6 @@ def parse_tool_execution_start_event(value: object, path: str = "ToolExecutionSt
         tool_name=required(payload, "toolName", decode_str, path),
         args=optional(payload, "args", decode_json, path),
         intent=optional(payload, "intent", decode_str, path),
-        is_extension_tool=optional(payload, "isExtensionTool", decode_bool, path),
     )
 
 
