@@ -314,6 +314,9 @@ function requestTimeoutMs(operation: DaemonOp): number {
 			if (operation.proc) return (operation.proc.ready?.timeoutMs ?? 0) + DEFAULT_REQUEST_TIMEOUT_MS;
 			return MODULE_OPEN_TIMEOUT_MS;
 		case "wait":
+			// The daemon ends a wait with a launch timeout within `launchTimeoutMs` of the request;
+			// `timeoutMs` is then what is left for an older daemon, and may be less.
+			return Math.max(operation.timeoutMs, operation.launchTimeoutMs ?? 0) + TIMEOUT_SLACK_MS;
 		case "stop":
 			return operation.timeoutMs + TIMEOUT_SLACK_MS;
 		case "logs":

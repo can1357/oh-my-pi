@@ -452,30 +452,39 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
-	const opened = await request(
-		session,
-		{
-			op: "open",
-			...ref,
-			label: params.name,
-			proc,
-			policy,
-			owner: openOwner(session, params.notify),
-			replace: true,
-			awaitReady: readyInterrupt === undefined,
-			lease: !persist,
-		},
-		signal,
-	).catch(async (error: unknown) => {
-		if (!(error instanceof DaemonTimeoutError)) throw error;
-		// The daemon may have started the service anyway: say where it stands.
-		const described = await request(session, { op: "describe", unit: ref }, signal).catch(() => undefined);
-		const pid = described?.unit.pids[0];
-		const state = described
-			? `${params.name} is ${described.unit.state}${pid === undefined ? "" : ` (pid ${pid})`}; read proc://${params.name}`
-			: "the daemon did not answer a status request either";
-		throw new ToolError(`Service start request timed out; ${state}.`);
-	});
+	// The open launches the unit (`replace`): what is left of its ready timeout counts from just before
+	// it, on this process's monotonic clock, once the daemon is connected (a start or an upgrade of the
+	// daemon can take seconds).
+	let openedAt = performance.now();
+	const opened = await untilAborted(signal, daemonClient)
+		.then(() => {
+			openedAt = performance.now();
+			return request(
+				session,
+				{
+					op: "open",
+					...ref,
+					label: params.name,
+					proc,
+					policy,
+					owner: openOwner(session, params.notify),
+					replace: true,
+					awaitReady: readyInterrupt === undefined,
+					lease: !persist,
+				},
+				signal,
+			);
+		})
+		.catch(async (error: unknown) => {
+			if (!(error instanceof DaemonTimeoutError)) throw error;
+			// The daemon may have started the service anyway: say where it stands.
+			const described = await request(session, { op: "describe", unit: ref }, signal).catch(() => undefined);
+			const pid = described?.unit.pids[0];
+			const state = described
+				? `${params.name} is ${described.unit.state}${pid === undefined ? "" : ` (pid ${pid})`}; read proc://${params.name}`
+				: "the daemon did not answer a status request either";
+			throw new ToolError(`Service start request timed out; ${state}.`);
+		});
 	const launched = opened.unit;
 	track(session, launched);
 	trackUnownedLease(session, launched);
@@ -486,12 +495,13 @@ export async function startService(
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
 	// The daemon ends the wait at the launch's own deadline, on its monotonic clock, so the time this
 	// reply and the wait request spend between the processes counts too. An older daemon ignores
-	// `launchTimeoutMs` and waits `timeoutMs` from the request: the launch was moments ago.
+	// `launchTimeoutMs` and waits `timeoutMs` from the request: what is left of the timeout since the open.
 	const readyTimeoutMs = proc.ready?.timeoutMs ?? 0;
+	const timeoutMs = Math.max(0, readyTimeoutMs - (performance.now() - openedAt));
 	try {
 		const waited = await request(
 			session,
-			{ op: "wait", unit: ref, for: "ready", timeoutMs: readyTimeoutMs, launchTimeoutMs: readyTimeoutMs },
+			{ op: "wait", unit: ref, for: "ready", timeoutMs, launchTimeoutMs: readyTimeoutMs },
 			signal ? AbortSignal.any([signal, readyInterrupt]) : readyInterrupt,
 		);
 		track(session, waited.unit);

@@ -28,6 +28,7 @@ import {
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_ENV,
 	type DaemonOp,
+	type DaemonResult,
 	GLOBAL_SCOPE,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
@@ -66,6 +67,10 @@ const SMOKE_DAEMON_EXIT_MS = 10_000;
 /** When those waits see the step: after they began, long before they end (a real delay, as the waits are real). */
 const STEP_AFTER_MS = 500;
 const READY_TIMEOUT_MS = 1_000;
+/** How long a service start's reply waits before this process takes it up: a busy or descheduled client. */
+const HANDOFF_MS = 600;
+/** A launch timeout past the 5 s the client gives a wait request over its `timeoutMs`. */
+const LAUNCH_DEADLINE_MS = 6_000;
 /** `predict.ts`'s recheck of missing SmolLM weights. */
 const WEIGHTS_RECHECK_MS = 5_000;
 
@@ -402,6 +407,20 @@ describe("daemon start waits on a stepped wall clock", () => {
 	});
 });
 
+/** A session whose services this process starts on the daemon `daemonClient()` reaches. */
+async function serviceSession(): Promise<ToolSession> {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-clock-step-"));
+	cleanups.push(() => fs.rm(cwd, { recursive: true, force: true }));
+	return {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		getSessionId: () => "clock-step",
+		settings: Settings.isolated({ "launch.enabled": true }),
+	};
+}
+
 describe.skipIf(process.platform === "win32")("a service's ready wait across clocks", () => {
 	it.each([
 		["behind", -STEP_MS],
@@ -409,16 +428,7 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 	] as const)(
 		"counts the wait from the launch when this process's wall clock is %s the daemon's",
 		async (_, offsetMs) => {
-			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-clock-step-"));
-			cleanups.push(() => fs.rm(cwd, { recursive: true, force: true }));
-			const session: ToolSession = {
-				cwd,
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => null,
-				getSessionId: () => "clock-step",
-				settings: Settings.isolated({ "launch.enabled": true }),
-			};
+			const session = await serviceSession();
 			// The daemon this client starts keeps the real wall clock; only this process's is moved.
 			const client = await daemonClient();
 			harness.track(client.welcome.daemon.pid);
@@ -447,12 +457,14 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 			harness.track(...started.daemon.pids);
 			expect(started.readyTimedOut).toBe(true);
 			// The client asks the daemon to end the wait at the launch's deadline, and an older daemon to
-			// wait no longer than the timeout: never the timeout plus the clocks' difference, nor nothing.
+			// wait what is left of the timeout since the open, on this process's monotonic clock: never the
+			// timeout plus the clocks' difference, nor nothing.
 			const wait = requests.mock.calls
 				.map(([operation]) => operation)
 				.find((operation): operation is Extract<DaemonOp, { op: "wait" }> => operation.op === "wait");
 			expect(wait?.launchTimeoutMs).toBe(READY_TIMEOUT_MS);
-			expect(wait?.timeoutMs).toBe(READY_TIMEOUT_MS);
+			expect(wait?.timeoutMs).toBeGreaterThan(0);
+			expect(wait?.timeoutMs).toBeLessThanOrEqual(READY_TIMEOUT_MS);
 			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(READY_TIMEOUT_MS - TIMER_SLACK_MS);
 		},
 	);
@@ -490,6 +502,92 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 		expect(waited.matched).toBe(false);
 		// The deadline passed during the delay: the wait ends at once, not a whole timeout after the request.
 		expect(performance.now() - requestedAt).toBeLessThan(READY_TIMEOUT_MS / 2);
+	});
+
+	it("has an older daemon end the wait a timeout after the open, however late the wait request comes", async () => {
+		const session = await serviceSession();
+		const client = await daemonClient();
+		harness.track(client.welcome.daemon.pid);
+		const send = client.request.bind(client);
+		let openedAt: number | undefined;
+		let waitEndedAt: number | undefined;
+		vi.spyOn(client, "request").mockImplementation(
+			async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+				if (operation.op === "open") {
+					openedAt = performance.now();
+					const opened = await send(operation, signal);
+					// A real delay, as the daemon's timer is real: the reply waits before this process takes it up.
+					await Bun.sleep(HANDOFF_MS);
+					return opened;
+				}
+				if (operation.op !== "wait") return send(operation, signal);
+				// The daemon stands in for an older one, which knows no launch timeout.
+				const older: O = { ...operation, launchTimeoutMs: undefined };
+				const waited = await send(older, signal);
+				waitEndedAt = performance.now();
+				return waited;
+			},
+		);
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+
+		const started = await within(
+			startService(
+				session,
+				{
+					name: "never-ready",
+					command: "exec sleep 30",
+					pty: false,
+					ready: { log: "^ready$", timeout: READY_TIMEOUT_MS / 1_000 },
+				},
+				abort.signal,
+				// Never fires: it only has the client wait for readiness itself, after the launch.
+				new AbortController().signal,
+			),
+			READY_TIMEOUT_MS + HANDOFF_MS + LOAD_SLACK_MS,
+			"the ready wait",
+		);
+		harness.track(...started.daemon.pids);
+		expect(started.readyTimedOut).toBe(true);
+		// The wait got what was left of the timeout after the delay: it ends a timeout after the open,
+		// not a timeout after the late request.
+		const lasted = openedAt === undefined || waitEndedAt === undefined ? undefined : waitEndedAt - openedAt;
+		expect(lasted).toBeGreaterThanOrEqual(READY_TIMEOUT_MS - TIMER_SLACK_MS);
+		expect(lasted).toBeLessThan(READY_TIMEOUT_MS + HANDOFF_MS / 2);
+	});
+
+	it("keeps a wait request open until the launch's deadline, past the timeout left for an older daemon", async () => {
+		const client = await daemonClient();
+		harness.track(client.welcome.daemon.pid);
+		const { unit } = await client.request({
+			op: "open",
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "launch-deadline",
+			proc: {
+				application: "/bin/sh",
+				args: ["-c", "exec sleep 30"],
+				env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				cwd: harness.dir,
+				pty: false,
+				ready: { log: "^ready$", timeoutMs: LAUNCH_DEADLINE_MS },
+			},
+			policy: { hold: "persist", restart: "no", survive: "none" },
+			awaitReady: false,
+			lease: false,
+		});
+		harness.track(...unit.pids);
+		const requestedAt = performance.now();
+		// Nothing is left for an older daemon; this one ends the wait at the launch's deadline.
+		const waited = await client.request({
+			op: "wait",
+			unit: unit.id,
+			for: "ready",
+			timeoutMs: 0,
+			launchTimeoutMs: LAUNCH_DEADLINE_MS,
+		});
+		expect(waited.matched).toBe(false);
+		expect(performance.now() - requestedAt).toBeGreaterThanOrEqual(LAUNCH_DEADLINE_MS - READY_TIMEOUT_MS);
 	});
 });
 
