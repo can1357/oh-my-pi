@@ -144,6 +144,11 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 	"The operation was aborted.": true,
 };
 
+/** How a retry saga ends when its retry failed before any request: `localError`, then the retried turn's own error. */
+function retryContinuationFailedLocally(localError: string, retriedTurn: AssistantMessage): string {
+	return `Retry continuation failed locally: ${localError}. Original error: ${retriedTurn.errorMessage ?? "Unknown error"}`;
+}
+
 function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
 }
@@ -393,6 +398,12 @@ export interface TurnRecoveryOptions {
 	unexpectedStopJudgeTimeoutMs?: number;
 }
 
+/** Snapshot of active retry-fallback state for restoring after a withdrawn queued batch's model undo. */
+export interface RetryFallbackStateSnapshot {
+	activeRetryFallback: ActiveRetryFallbackState | undefined;
+	fallbackRoutedFor: string | undefined;
+}
+
 type PendingRetryError = {
 	entryId: string;
 	persistenceKey: string;
@@ -456,6 +467,11 @@ export class TurnRecovery {
 	};
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
+	/**
+	 * The failed turn whose automatic retry is scheduled or running, until the saga ends: a retry that the usage check
+	 * refuses ends on that turn's error as well as the check's.
+	 */
+	#retriedTurn: AssistantMessage | undefined;
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
 	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
 	#usageLimitResetAt = new Map<string, number>();
@@ -734,13 +750,15 @@ export class TurnRecovery {
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
+		const retriedTurn = this.#retriedTurn;
 		this.#retryAttempt = 0;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: message.errorMessage,
-		});
+		this.#retriedTurn = undefined;
+		// The usage check refused the retry before its request, as it does before dispatch: the retry failed locally.
+		const finalError =
+			retriedTurn && this.#isUsagePreflightBlocked(message)
+				? retryContinuationFailedLocally(message.errorMessage ?? "Unknown error", retriedTurn)
+				: message.errorMessage;
+		await this.#host.emitSessionEvent({ type: "auto_retry_end", success: false, attempt, finalError });
 		this.#clearPendingRetryErrors();
 	}
 
@@ -1078,6 +1096,7 @@ export class TurnRecovery {
 			} finally {
 				this.#clearPendingRetryErrors();
 				this.#retryAttempt = 0;
+				this.#retriedTurn = undefined;
 				this.resolveRetry();
 			}
 		}
@@ -2065,6 +2084,20 @@ export class TurnRecovery {
 
 	#getRetryFallbackRevertPolicy(): RetryFallbackRevertPolicy {
 		return getRetryFallbackRevertPolicy(this.#host.settings);
+	}
+
+	/** Snapshot of active retry-fallback ownership so a withdrawn queued batch's model undo can restore it. */
+	snapshotRetryFallbackState(): RetryFallbackStateSnapshot {
+		return {
+			activeRetryFallback: this.#activeRetryFallback ? { ...this.#activeRetryFallback } : undefined,
+			fallbackRoutedFor: this.#fallbackRoutedFor,
+		};
+	}
+
+	/** Restores retry-fallback ownership captured by {@link snapshotRetryFallbackState}. */
+	restoreRetryFallbackState(snapshot: RetryFallbackStateSnapshot): void {
+		this.#activeRetryFallback = snapshot.activeRetryFallback ? { ...snapshot.activeRetryFallback } : undefined;
+		this.#fallbackRoutedFor = snapshot.fallbackRoutedFor;
 	}
 
 	/** Clears fallback ownership after an explicit model change or a restore. */
@@ -3545,6 +3578,7 @@ export class TurnRecovery {
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
+		this.#retriedTurn = message;
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
@@ -3615,7 +3649,7 @@ export class TurnRecovery {
 			{
 				success: false,
 				attempt,
-				finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
+				finalError: retryContinuationFailedLocally(localError, message),
 			},
 			{ terminalTurn: message },
 		);

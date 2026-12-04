@@ -183,6 +183,14 @@ export interface SessionToolsHost {
 	waitForUser<T>(dialog: () => Promise<T>): Promise<T>;
 }
 
+/** Snapshot of the active turn-prompt override state for rolling back a withdrawn queued batch. */
+export interface TurnSystemPromptSnapshot {
+	override: string[] | undefined;
+	lastOverride: { prompt: string[]; base: string[] } | undefined;
+	prepared: boolean;
+	agentPrompt: string[];
+}
+
 /** Registry delta applied by the SDK's settings-gated tool reconcile. */
 export interface SettingsGatedToolDelta {
 	/** Newly registered names: `builtIn` marks built-in factory provenance, `activate` joins the enabled set. */
@@ -535,6 +543,12 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * Whether a run preparation committed the system prompt of the turn in progress, as an override
+	 * ({@link setTurnSystemPromptOverride}) or as the base ({@link setTurnBasePrompt}). The turn's end unsets it with the
+	 * override ({@link clearTurnSystemPromptOverride}).
+	 */
+	#turnPromptPrepared = false;
 	#lastAppliedToolSignature: string | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
@@ -731,7 +745,23 @@ export class SessionTools {
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/**
+	 * Commits the base prompt as the turn's system prompt, for a preparation whose hooks returned none: base rebuilds
+	 * during the turn apply theirs.
+	 */
+	setTurnBasePrompt(): void {
+		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = true;
+		this.#host.agent.setSystemPrompt(this.#baseSystemPrompt);
+	}
+
+	/** Whether a run preparation committed the system prompt of the turn in progress ({@link #turnPromptPrepared}). */
+	get turnPromptPrepared(): boolean {
+		return this.#turnPromptPrepared;
 	}
 
 	/**
@@ -742,9 +772,28 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
+	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = false;
+	}
+
+	/** Captures the active turn-prompt state so a withdrawn queued-batch commit can roll it back cleanly. */
+	snapshotTurnSystemPrompt(): TurnSystemPromptSnapshot {
+		return {
+			override: this.#turnSystemPromptOverride,
+			lastOverride: this.#lastTurnSystemPromptOverride,
+			prepared: this.#turnPromptPrepared,
+			agentPrompt: this.#host.agent.state.systemPrompt,
+		};
+	}
+
+	/** Restores turn-prompt state captured by {@link snapshotTurnSystemPrompt}. */
+	restoreTurnSystemPrompt(snapshot: TurnSystemPromptSnapshot): void {
+		this.#turnSystemPromptOverride = snapshot.override;
+		this.#lastTurnSystemPromptOverride = snapshot.lastOverride;
+		this.#turnPromptPrepared = snapshot.prepared;
+		this.#host.agent.setSystemPrompt(snapshot.agentPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */

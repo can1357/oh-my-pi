@@ -328,6 +328,24 @@ export class PrewalkCoordinator {
 	}
 
 	/**
+	 * Whether starting and judging the user task `task` ({@link beginAutoTask}, {@link classifyAuto}) may move the
+	 * model: back from an auto handoff the session still sits on, or to an `escalate` planner.
+	 */
+	mayMoveModelFor(task: AgentMessage): boolean {
+		const handoff = this.#handoff;
+		if (handoff?.escalation?.task === task) return false;
+		if (handoff?.auto && this.#onHandoffTarget(handoff)) {
+			const source = handoff.restoreTo.model;
+			if (!cfgOffline.get(this.#host.settings) || source.provider === this.#host.model()?.provider) return true;
+		}
+		if (this.#autoMode() !== "escalate") return false;
+		// An arm owns the task unless it is an auto arm the task's start drops.
+		if (this.#prewalk !== undefined && this.#autoArm !== this.#prewalk) return false;
+		const planner = this.#host.resolveAutoPrewalkPlanner();
+		return typeof planner !== "string" && !this.#isNoop(planner);
+	}
+
+	/**
 	 * Starts judging a new user task; undefined when auto-prewalk is off for this turn or an arm already owns it.
 	 * Resolves once the task is routed: right away, with the judgment still running alongside setup, unless `escalate`
 	 * can move the task to its planner, which settles (with any switch) before setup reads the model. Never rejects:

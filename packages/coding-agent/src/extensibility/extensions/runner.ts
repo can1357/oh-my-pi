@@ -1706,6 +1706,14 @@ export class ExtensionRunner {
 		}
 		return false;
 	}
+	/**
+	 * Whether any active extension whose handlers may switch the session's model has a handler for `eventType`.
+	 * Built-in extensions known to keep the model are skipped by {@link createAgentSession}'s internal runner
+	 * subclass; direct `ExtensionRunner` instances count every active handler.
+	 */
+	hasHandlersThatMaySwitchModel(eventType: string): boolean {
+		return this.hasHandlers(eventType);
+	}
 
 	getMessageRenderer(customType: string): MessageRenderer | undefined {
 		for (const ext of this.extensions) {
