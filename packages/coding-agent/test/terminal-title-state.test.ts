@@ -9,6 +9,7 @@ import {
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -135,6 +136,7 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitlePrefix("");
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -258,6 +260,23 @@ describe("disposeTerminalTitleState", () => {
 		// Other states are unaffected by the static spinner.
 		setTerminalTitleState("idle");
 		expect(titles()).toEqual(["π > my-project"]);
+	});
+
+	it("puts the title prefix before the live title but not before an extension's title", () => {
+		setTerminalTitlePrefix(" 🔵 ");
+		expect(titles()).toEqual(["🔵 π > my-project"]);
+		reset();
+		setTerminalTitleState("working");
+		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		expect(ticks.length).toBeGreaterThan(0);
+		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
+		reset();
+		setExtensionTerminalTitle("owned");
+		expect(titles()).toEqual(["owned"]);
+		reset();
+		setSessionTerminalTitle("next");
+		setTerminalTitlePrefix("");
+		expect(titles().at(-1)).toMatch(/^π \S next$/);
 	});
 
 	it("clears the title before popping the saved one on shutdown", () => {

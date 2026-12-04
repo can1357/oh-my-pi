@@ -239,6 +239,8 @@ export class Reconciler {
 	#layer!: Rec;
 	/** Regions the terminal's document lacks: the next frame adds them first (a fresh open, a keep-close). */
 	#missingRegions: readonly RegionId[] = REGION_IDS;
+	/** Regions the terminal holds in a state no longer known ({@link Reconciler.resync}): the next frame deletes them first. */
+	#staleRegions: readonly RegionId[] = [];
 	#layerHoists: readonly Hoist[] = NO_HOISTS;
 	#focusDirty = true;
 	#sentFocus: string | null = null;
@@ -263,7 +265,7 @@ export class Reconciler {
 	/** Whether a frame would have something to send. */
 	get dirty(): boolean {
 		for (const region of [this.#main, this.#dock, this.#layer]) if (region.dirty || region.childDirty) return true;
-		return this.#focusDirty || this.#missingRegions.length > 0;
+		return this.#focusDirty || this.#missingRegions.length > 0 || this.#staleRegions.length > 0;
 	}
 
 	/** The wire id `node` is described under, if it is. */
@@ -282,6 +284,8 @@ export class Reconciler {
 		this.#late = [];
 		this.#removed = [];
 		this.#blobs = new Set();
+		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
+		this.#staleRegions = [];
 		// A document starts as its root alone; the regions are the program's to add.
 		for (const id of this.#missingRegions) this.#ops.push(["add", id, this.#root, null, { id, k: "col" }]);
 		this.#missingRegions = [];
@@ -340,7 +344,17 @@ export class Reconciler {
 		this.#layerHoists = NO_HOISTS;
 		this.#sentFocus = null;
 		this.#missingRegions = REGION_IDS;
+		this.#staleRegions = [];
 		this.#init();
+	}
+
+	/**
+	 * Describe the whole surface again over a document the terminal still holds but that may lack
+	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
+	 */
+	resync(): void {
+		this.reset();
+		this.#staleRegions = REGION_IDS;
 	}
 
 	/**

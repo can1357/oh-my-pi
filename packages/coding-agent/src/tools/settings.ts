@@ -941,6 +941,15 @@ export const cfgLaunchPersist = register({
 	default: false,
 });
 
+// Off: services this session starts or adopts are registered without an owner, so no
+// session receives their exit or notify events (status and logs stay in proc://). A
+// service started with an explicit `notify` regex keeps its owner so the regex can fire.
+export const cfgLaunchOwnerNotifications = register({
+	id: "launch.ownerNotifications",
+	type: "boolean",
+	default: true,
+});
+
 export const cfgSpeechgenEnabled = register({
 	id: "speechgen.enabled",
 	type: "boolean",
