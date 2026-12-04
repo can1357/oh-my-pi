@@ -19,9 +19,11 @@ import { MCPManager } from "../mcp/manager";
 import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
+import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
+import type { Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createAgentSession } from "../sdk";
+import { createAgentSession, discoverSkills } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
@@ -241,6 +243,29 @@ export function createPersistedSubagentReviverFactory(
 }
 
 /**
+ * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
+ * discovery finds under the names `session_init.skills` recorded, each in `hiddenSkills` kept unlisted. A skill
+ * removed since is gone.
+ */
+async function narrowedSkills(
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+	cwd: string,
+	settings: Settings,
+): Promise<Skill[]> {
+	if (names.length === 0) return [];
+	const kept = new Set(names);
+	const unlisted = new Set(hidden);
+	const { skills } = await discoverSkills(cwd, undefined, {
+		...cfgSkills.get(settings),
+		disabledExtensions: cfgDisabledExtensions.get(settings),
+	});
+	return skills
+		.filter(skill => kept.has(skill.name))
+		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+}
+
+/**
  * Rebuild the persisted subagent of `spec` on the calling thread (main, or the pooled
  * worker that will home it) and claim `expectedRef` for it.
  */
@@ -425,8 +450,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 
 	let session: AgentSession;
 	try {
+		const cwd = spec.root.sessionManager.getCwd();
+		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
+		const skills = init.skills && (await narrowedSkills(init.skills, init.hiddenSkills, cwd, subagentSettings));
 		({ session } = await createAgentSession({
-			cwd: spec.root.sessionManager.getCwd(),
+			cwd,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability
@@ -474,6 +502,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
 			systemPrompt: () => [...init.systemPrompt],
+			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
 			preloadedPreparedExtensions: spec.preparedExtensions,

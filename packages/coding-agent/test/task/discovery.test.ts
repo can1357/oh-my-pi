@@ -15,10 +15,18 @@ import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAgentFileCache } from "@oh-my-pi/pi-coding-agent/task/discovery-cache";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-function markdown(name: string, description: string, body: string, model?: string, tools?: string): string {
+function markdown(
+	name: string,
+	description: string,
+	body: string,
+	model?: string,
+	tools?: string,
+	skills?: string,
+): string {
 	const fields = [`name: ${name}`, `description: ${description}`];
 	if (model) fields.push(`model: ${model}`);
 	if (tools) fields.push(`tools: ${tools}`);
+	if (skills) fields.push(`skills: ${skills}`);
 	return ["---", ...fields, "---", body].join("\n");
 }
 
@@ -60,11 +68,12 @@ async function writeOmpMarketplacePlugin(
 		model: string;
 		manifest: "omp" | "claude" | "both" | "none";
 		tools?: string;
+		skills?: string;
 	},
 ): Promise<void> {
 	const pluginRoot = path.join(home, "marketplace-cache", options.agentName);
-	const { agentName, manifest, model, tools } = options;
-	await writeAgent(pluginRoot, agentName, markdown(agentName, "Plugin probe.", "body", model, tools));
+	const { agentName, manifest, model, tools, skills } = options;
+	await writeAgent(pluginRoot, agentName, markdown(agentName, "Plugin probe.", "body", model, tools, skills));
 	for (const dialect of ["omp", "claude"]) {
 		if (manifest === dialect || manifest === "both") {
 			await Bun.write(
@@ -254,20 +263,24 @@ describe("discoverAgents", () => {
 	});
 
 	// omp-installed marketplace plugins use their manifest dialect, not the install origin (#12028, #12031).
+	// Claude Code's `skills` preloads skills rather than limiting them, so only the Claude dialect drops it.
 	const requestedTools = "Read, WebFetch, TodoWrite, AskUserQuestion, MultiEdit, Agent";
+	const skillsAllowlist = ["alpha", "review-*"];
 	test.each([
-		{ manifest: "none", expectedModel: ["@advisor", "@smol"] },
-		{ manifest: "both", expectedModel: ["@advisor", "@smol"] },
+		{ manifest: "none", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
+		{ manifest: "both", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
 		{
 			manifest: "claude",
 			expectedModel: undefined,
 			expectedTools: ["read", "todo", "ask", "edit", "task"],
 			spawns: "*",
+			expectedSkills: undefined,
 		},
 		{
 			manifest: "omp",
 			expectedModel: ["@advisor", "@smol"],
 			expectedTools: ["read", "WebFetch", "TodoWrite", "AskUserQuestion", "MultiEdit", "Agent"],
+			expectedSkills: skillsAllowlist,
 		},
 	] as const)("applies the marketplace agent dialect for $manifest", async row => {
 		enableProvider("claude-plugins");
@@ -276,11 +289,13 @@ describe("discoverAgents", () => {
 			manifest: row.manifest,
 			model: row.manifest === "claude" ? "sonnet" : '["@advisor", "@smol"]',
 			tools: "expectedTools" in row ? requestedTools : undefined,
+			skills: skillsAllowlist.join(", "),
 		});
 		const { agents } = await discoverAgents(projectDir, tempHome);
 		const found = agents.find(agent => agent.name === "probe");
 		if (!found) throw new Error("Expected marketplace agent");
 		expect(found.model).toEqual(row.expectedModel && [...row.expectedModel]);
+		expect(found.skills).toEqual(row.expectedSkills);
 		if (row.expectedTools) {
 			expect(found.tools).toEqual([...row.expectedTools]);
 			expect(found.spawns).toBe("spawns" in row ? row.spawns : undefined);
