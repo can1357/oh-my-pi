@@ -211,6 +211,13 @@ describe("ACP event mapper", () => {
 		expect(update.rawInput).toEqual(args);
 	});
 
+	it("keeps rejected device selectors off editor locations without failing the update", () => {
+		const args = { path: "[proc://job/kill:1-20#ABCD]", content: "" };
+		const update = one(start("write", args), { cwd: "/tmp" });
+		expect(update).not.toHaveProperty("locations");
+		expect(update.rawInput).toEqual(args);
+	});
+
 	it("treats a shadowing extension write as an opaque tool on live updates", () => {
 		const opts = { cwd: "/tmp" };
 		const update = one({ ...start("write", { path: "proc://job/kill" }), isExtensionTool: true }, opts);

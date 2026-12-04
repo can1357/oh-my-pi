@@ -145,7 +145,14 @@ function writeTargetSpec(toolName: string, args: unknown, normalize = false): Sc
 	if (toolName !== "write") return undefined;
 	const rawPath = extractStringProperty<PathContainer>(args, "path");
 	if (!rawPath) return undefined;
-	const path = normalize ? normalizeWriteTarget(rawPath).path : rawPath;
+	let path = rawPath;
+	if (normalize) {
+		try {
+			path = normalizeWriteTarget(rawPath).path;
+		} catch {
+			return undefined;
+		}
+	}
 	const router = InternalUrlRouter.instance();
 	const scheme = extractUriScheme(path);
 	return scheme && router.canHandle(path) ? router.spec(scheme) : undefined;
@@ -680,7 +687,13 @@ function readLocationBasePath(
 
 /** Only link plain local write targets whose stat is safe; ambiguous router and compound paths stay unlinked. */
 function safeWriteLocation(raw: string | undefined, cwd?: string): string | undefined {
-	if (raw) raw = normalizeWriteTarget(raw).path;
+	if (raw) {
+		try {
+			raw = normalizeWriteTarget(raw).path;
+		} catch {
+			return undefined;
+		}
+	}
 	if (!raw || !cwd || raw !== raw.trim() || raw.includes("[") || raw.includes("]") || INTERNAL_URL_SUBJECT.test(raw))
 		return undefined;
 	// Archive members, SQLite rows, selectors and opaque URI-like keys need the async write resolver.
