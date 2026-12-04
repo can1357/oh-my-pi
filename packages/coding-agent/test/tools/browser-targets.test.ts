@@ -369,7 +369,7 @@ describe("browser targets with the relay", () => {
 		);
 	});
 
-	it("says whether the relay's native host launcher can run when no relay is found", async () => {
+	it("names a native host launcher that cannot run, and every repair, when no relay is found", async () => {
 		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-absent-"));
 		spyOn(os, "homedir").mockReturnValue(home);
 		// Mirrored WSL would look for a Windows relay instead.
@@ -378,7 +378,7 @@ describe("browser targets with the relay", () => {
 			const tool = session();
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
-					/ no runnable native host launcher at ~.* `omp browser-relay install --no-chrome` to write it without touching Chrome, .* otherwise `omp browser-relay install` sets the relay up/,
+					/^No omp browser relay found: omp has no relay endpoint to use, and no runnable native host launcher at ~.*`omp browser-relay install --no-chrome` .*`omp browser-relay install` sets the relay up/,
 				),
 			});
 			const launcher = relayNativeHostLauncher();
@@ -387,7 +387,7 @@ describe("browser targets with the relay", () => {
 			await fs.chmod(launcher, 0o700);
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
-					/ the native host launcher exists\. .* run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome/,
+					/^No omp browser relay found: omp has no relay endpoint to use\. Chrome may be closed.*`omp browser-relay install --no-chrome` .*`omp browser-relay install` sets the relay up/,
 				),
 			});
 		} finally {

@@ -361,13 +361,14 @@ const RELAY_FAILURES: Partial<Record<RelayWaitOutcome, (cdpUrl: string) => strin
 
 async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
 	if (!kind.cdpUrl) {
-		// Discovery found no live relay. Whether the launcher that `omp browser-relay install` writes first can run tells
-		// a relay never set up (or a launcher Chrome cannot start) from one whose browser is closed or unlinked.
+		// Discovery found no live relay, which omp cannot tell apart from Chrome being closed, the extension missing or
+		// its native host failing; every repair stays listed. A launcher that cannot run is the one cause omp can see.
 		const launcher = relayNativeHostLauncher();
+		const noLauncher = isExecutable(launcher)
+			? ""
+			: `, and no runnable native host launcher at ${shortenPath(launcher)}`;
 		throw new ToolError(
-			isExecutable(launcher)
-				? "No omp browser relay found: omp has no relay endpoint to use, though the native host launcher exists. Chrome may be closed, the omp extension off, or its native host unregistered or failing to start. If Chrome is open with the extension on, run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome; or configure browser.relayUrl."
-				: `No omp browser relay found: omp has no relay endpoint to use, and no runnable native host launcher at ${shortenPath(launcher)}. If Chrome already has the omp extension, run \`omp browser-relay install --no-chrome\` to write it without touching Chrome, then reload the extension; otherwise \`omp browser-relay install\` sets the relay up and tries to load the extension into Chrome, which can restart it. Or configure browser.relayUrl.`,
+			`No omp browser relay found: omp has no relay endpoint to use${noLauncher}. Chrome may be closed, the omp extension not loaded, or its native host unregistered or failing to start. If Chrome is open with the omp extension, run \`omp browser-relay install --no-chrome\` to register its native host without touching Chrome, then reload the extension. Without the extension, \`omp browser-relay install\` sets the relay up and tries to load it into Chrome, which can restart Chrome. Or configure browser.relayUrl.`,
 		);
 	}
 	const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
