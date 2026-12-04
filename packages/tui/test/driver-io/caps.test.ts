@@ -37,6 +37,9 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "otty" }, "otty"],
 		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
 		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],
+		// Alacritty started from an iTerm2 shell keeps iTerm2's TERM_PROGRAM; iTerm2 started from Alacritty resets TERM.
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "alacritty", TERM_PROGRAM: "iTerm.app", ITERM_SESSION_ID: "w0" }, "alacritty"],
+		[{ ALACRITTY_WINDOW_ID: "1", TERM: "xterm-256color", TERM_PROGRAM: "iTerm.app" }, "iterm2"],
 		[{ TERM_PROGRAM: "WarpTerminal", WEZTERM_PANE: "0", VSCODE_PID: "1" }, "warp"],
 		[{ TERM: "monstar", COLORTERM: "truecolor" }, "monstar"],
 		[{ TERM: "xterm-rex", SSH_CONNECTION: "a 1 b 22" }, "rex"],
