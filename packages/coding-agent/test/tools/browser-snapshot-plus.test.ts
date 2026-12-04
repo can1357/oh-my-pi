@@ -88,6 +88,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser snapshot and readable parity", () 
 				await tab.run('return await tab.extract({ format: "text", selector: "#scope", filter: "macOS" });'),
 			);
 			expect(optionsFirst).toBe("Install macOS\n\nUse brew.\n\nSave settings");
+			const nullFormat = browserValue<string>(
+				await tab.call("extract", null, { format: "text", selector: "#scope", filter: "macOS" }),
+			);
+			expect(nullFormat).toBe(optionsFirst);
 			const unknownFormat = await rejectionOf(tab.call("extract", "outline"));
 			expect(String(unknownFormat)).toContain('format must be "markdown" or "text", got "outline"');
 		} finally {
