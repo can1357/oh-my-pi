@@ -29,6 +29,29 @@ describe("browser readable extraction", () => {
 		expect(await extractReadableFromHtml(signInPage(" hidden"), "https://example.com/login", "text")).toBeNull();
 	});
 
+	const hiddenParts = `<details><summary>More</summary><p>Closed details body.</p></details><div hidden>Hidden attribute.</div><div style="color: red; display: none !important">Display none.</div><div style="visibility:hidden">Visibility hidden.</div><div aria-hidden="true">Aria hidden.</div>`;
+	const prose = (n: number) =>
+		`<p>Paragraph ${n} explains the fare rules in enough words that Readability scores this block as article prose rather than page chrome.</p>`;
+	const hiddenLeaks = ["Closed details body", "Hidden attribute", "Display none", "Visibility hidden", "Aria hidden"];
+
+	it.each([
+		["article", `<article><h1>Fares</h1>${prose(1)}${prose(2)}${hiddenParts}${prose(3)}</article>`, {}],
+		["selector", `<main><h1>Fares</h1><p>Shown.</p>${hiddenParts}<p>Paragraph 3.</p></main>`, { selector: "main" }],
+	] as const)("drops hidden content from %s text as from its markdown", async (_path, body, options) => {
+		const html = `<!doctype html><html><head><title>Fares</title></head><body>${body}</body></html>`;
+		for (const format of ["text", "markdown"] as const) {
+			const content = (await extractReadableFromHtml(html, "https://example.com/", format, options))?.[format];
+			expect(content).toContain("More");
+			expect(content).toContain("Paragraph 3");
+			for (const leak of hiddenLeaks) expect(content).not.toContain(leak);
+		}
+	});
+
+	it.each(["text", "markdown"] as const)("finds no %s in a selection holding only hidden content", async format => {
+		const html = `<main><p>Shown.</p><section id="panel">${hiddenParts.replace("<summary>More</summary>", "")}</section></main>`;
+		expect(await extractReadableFromHtml(html, "https://example.com/", format, { selector: "#panel" })).toBeNull();
+	});
+
 	it("scopes extraction to a selector", async () => {
 		const html = `<main>
 			<section id="first"><h1>First</h1><p>Keep me.</p></section>
