@@ -314,6 +314,7 @@ function runBridgedTool(
 			name: toolName,
 			arguments: toolArgs,
 		});
+		signal?.throwIfAborted();
 		return Promise.resolve(tool.execute(toolCallId, validatedArgs, signal, onUpdate, context)).then(
 			result => ({ result, isError: result.isError === true }),
 			bridgedToolFailure,

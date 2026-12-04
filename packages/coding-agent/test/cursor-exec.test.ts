@@ -274,6 +274,28 @@ function readContent(chunk: Buffer | undefined): string {
 	return result.value.output.value;
 }
 
+describe("Cursor pre-aborted dispatch", () => {
+	it("does not run a tool that ignores cancellation after its turn has already ended", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		let executions = 0;
+		const write = stubTool(
+			"write",
+			async () => {
+				executions++;
+				return { content: [], details: {} };
+			},
+			type({ path: "string", content: "string" }),
+		);
+		const result = await bridge({ tools: { write } }).piWrite(
+			{ toolCallId: "already-aborted", args: { path: "file", content: "x" } } as never,
+			{ signal: controller.signal },
+		);
+		expect(result.isError).toBe(true);
+		expect(executions).toBe(0);
+	});
+});
+
 describe("Cursor turn cancellation", () => {
 	it.each(["write", "piWrite"] as const)("cancels the %s frame before its tool can write", async kind => {
 		const controller = new AbortController();

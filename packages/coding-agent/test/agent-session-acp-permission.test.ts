@@ -3207,6 +3207,60 @@ it.each(["steer", "hard abort"] as const)("cancels the unanswered write permissi
 	}
 });
 
+it("never executes an approved tool with an already-aborted signal", async () => {
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	let hard = new AbortController();
+	let delay = 0;
+	let invalidExecutions = 0;
+	let validExecutions = 0;
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission() {
+			const controller = hard;
+			let scheduled = Promise.resolve();
+			for (let i = 0; i < delay; i++) scheduled = scheduled.then(() => {});
+			void scheduled.then(() => controller.abort());
+			return selected("allow_once");
+		},
+	};
+	const tool = {
+		...makeFakeTool("write"),
+		async execute(_id: string, _args: unknown, signal?: AbortSignal) {
+			if (signal?.aborted) invalidExecutions++;
+			else validExecutions++;
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	};
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	for (delay = 0; delay < 32; delay++) {
+		hard = new AbortController();
+		try {
+			await run("write", { path: "test.txt" }, { signal: hard.signal });
+		} catch (error) {
+			if (!(error instanceof Error) || !/abort|cancel/i.test(error.message)) throw error;
+		}
+	}
+	expect(validExecutions).toBeGreaterThan(0);
+	expect(invalidExecutions).toBe(0);
+});
+
 it("cancels the Cursor write permission on hard turn abort", async () => {
 	const opened = Promise.withResolvers<void>();
 	const frames: AnyMessage[] = [];
