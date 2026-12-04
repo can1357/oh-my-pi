@@ -11,7 +11,14 @@ import {
 	synchronizedOutputDefault,
 	synchronizedOutputOverride,
 } from "../../src/driver/caps/env";
-import { detectTerminalId, emojiSupportFor, resolveJamoWidth, type TerminalId } from "../../src/driver/caps/identity";
+import { detectTerminal } from "../../src/driver/caps/detect";
+import {
+	detectTerminalId,
+	emojiSupportFor,
+	replaysPromptMarks,
+	resolveJamoWidth,
+	type TerminalId,
+} from "../../src/driver/caps/identity";
 import {
 	tmuxAllowsPassthrough,
 	tmuxClientNamesFromReport,
@@ -107,6 +114,15 @@ describe("terminal identity", () => {
 		const plain = { TERM: "xterm-256color", COLORTERM: "truecolor" };
 		expect(resolveJamoWidth(detectTerminalId(plain), plain)).toBe("platform");
 		expect(resolveJamoWidth("ghostty", {})).toBe(2);
+	});
+
+	it.each([
+		[{ TERM_PROGRAM: "vscode" }, false],
+		[{ VSCODE_PID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+		[{ TERM_PROGRAM: "ghostty" }, true],
+		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+	] as const)("replays prompt marks for %j: %s", (env, expected) => {
+		expect(replaysPromptMarks(detectTerminal(env, { platform: "darwin", tmux: () => null }).identity)).toBe(expected);
 	});
 });
 

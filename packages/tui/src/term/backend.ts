@@ -181,6 +181,11 @@ export interface TermBackendOptions {
 	readonly exitTranscript?: Accessor<boolean>;
 	/** Whether a transcript node starts a semantic prompt. */
 	readonly isPrompt?: (node: UiNode) => boolean;
+	/**
+	 * Mark replayed history rows again (OSC 133 prompt zones). Off where the terminal keeps the marks a
+	 * scrollback clear erased, so each replay would add another set. Default true.
+	 */
+	readonly replayHistoryMarks?: Accessor<boolean>;
 }
 
 /** A history batch offered to the driver until it acknowledges the id. */
@@ -188,6 +193,8 @@ interface PendingBatch {
 	readonly history: NonNullable<FramePlan["history"]>;
 	/** Marks offered with this batch; they are spent only when the driver acknowledges it. */
 	readonly marked?: ReadonlyMap<object, HistoryRowMark>;
+	/** A replay that marks its rows again: once written, only its own marks are spent. */
+	readonly remarked?: boolean;
 	/** Live main nodes the batch writes whole (committed on acknowledgement). */
 	readonly nodes: readonly UiNode[];
 	/** The `main` list the batch was prepared from: a block added or removed prepares it again. */
@@ -502,7 +509,8 @@ export class TermBackend {
 	#pending: PendingBatch | undefined;
 	/**
 	 * Keys of marks written to terminal history, so a repaint never writes them twice. A replay
-	 * clears that history or appends a new copy of it, so the replayed rows are marked again.
+	 * clears that history or appends a new copy of it, so it marks the replayed rows again unless
+	 * {@link TermBackendOptions.replayHistoryMarks} is off.
 	 */
 	#marked = new WeakSet<object>();
 	/** The last non-empty main block with rows in history (what the first live block is separated from). */
@@ -825,7 +833,7 @@ export class TermBackend {
 		const pending = this.#pending;
 		if (pending && written === pending.history.id) {
 			const replay = pending.history.kind === "replay";
-			if (replay) this.#marked = new WeakSet();
+			if (pending.remarked) this.#marked = new WeakSet();
 			if (pending.marked) for (const key of pending.marked.keys()) this.#marked.add(key);
 			if (replay) this.#withContent.clear();
 			for (const node of pending.content) this.#withContent.add(node);
@@ -1173,17 +1181,19 @@ export class TermBackend {
 		let ledgerLast: UiNode | undefined;
 		const ledgerContent: UiNode[] = [];
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
+		let remark = false;
 		if (this.#replay && !this.#pending) {
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
+			remark = this.#options.replayHistoryMarks?.() ?? true;
 			for (let i = 0; i < start; i++) {
 				const node = main[i]!;
 				const block = this.#paint(node, width);
 				if (block.rows.length === 0) continue;
 				if (ledgerLast) for (let n = separator(ledgerLast, node); n > 0; n--) ledger.push("");
 				const mark = block.historyMark;
-				if (mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
+				if (remark && mark && mark.row < block.rows.length && !ledgerMarks?.has(mark.key)) {
 					(ledgerMarks ??= new Map()).set(mark.key, {
 						row: ledger.length + mark.row,
 						before: mark.before,
@@ -1304,7 +1314,7 @@ export class TermBackend {
 					mark &&
 					mark.row >= from &&
 					mark.row < to &&
-					(ledger !== undefined || !this.#marked.has(mark.key)) &&
+					(remark || !this.#marked.has(mark.key)) &&
 					!marked?.has(mark.key)
 				) {
 					(marked ??= new Map()).set(mark.key, {
@@ -1389,6 +1399,7 @@ export class TermBackend {
 				};
 				this.#pending = {
 					history,
+					...(remark ? { remarked: true } : {}),
 					nodes: retired,
 					main,
 					blocks,

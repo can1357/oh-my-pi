@@ -4,6 +4,7 @@
  */
 import type { JamoWidth } from "../../text/width";
 import type { EmojiSupport } from "../../theme/contract";
+import type { TerminalIdentity } from "../io";
 import { classifyMultiplexer, type Env, insideMultiplexer, isSsh } from "../mux/detect";
 
 /** Static facts about one emulator. */
@@ -256,4 +257,13 @@ export function emojiSupportFor(id: TerminalId, env: Env): EmojiSupport {
 /** Tern names itself in `TERM_PROGRAM`; a multiplexer started in a Tern pane may leave it behind. */
 export function isTernPane(env: Env): boolean {
 	return env.TERM_PROGRAM?.toLowerCase() === "tern";
+}
+
+/**
+ * Whether replayed history may carry OSC 133 prompt marks again. VS Code keeps the commands of
+ * marks that a scrollback clear erased, so each replay would add another set to its prompt list.
+ * tmux takes the marks itself and never forwards them, so a VS Code terminal around tmux never sees them.
+ */
+export function replaysPromptMarks(identity: Pick<TerminalIdentity, "id" | "multiplexer">): boolean {
+	return identity.id !== "vscode" || identity.multiplexer === "tmux";
 }

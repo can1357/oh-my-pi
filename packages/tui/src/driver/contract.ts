@@ -83,7 +83,11 @@ export interface FramePlan {
 		readonly kind?: "append" | "replay";
 		/** Original strings at indexes where a cut image was replaced; lets the writer recognize rows a resize already pushed. */
 		readonly originalRows?: readonly (string | undefined)[];
-		/** Marks for new rows only; omitted from the portion that replays old history. */
+		/**
+		 * Marks for rows this batch writes to history. A replay may mark its copy of old rows again,
+		 * because the clear before it erased the old marks or because it appends a second copy.
+		 * A viewport repaint never carries marks.
+		 */
 		readonly marks?: readonly HistoryRowMark[];
 	};
 	/** The complete mutable screen image anchored below history (no row wider than the screen). */
