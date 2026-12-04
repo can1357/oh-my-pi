@@ -619,7 +619,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										? `edit: ${editTargets.join(", ")}`
 										: undefined;
 								const request = (steeringSignal: AbortSignal | undefined) => {
-									if (!published) permissionOnly.bridge = bridge;
 									return bridge.requestPermission!(
 										{
 											toolCallId,
@@ -633,6 +632,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										options,
 										combinedSignal,
 										steeringSignal,
+										() => {
+											if (!published) permissionOnly.bridge = bridge;
+										},
 									);
 								};
 								const answer = parkedSteering

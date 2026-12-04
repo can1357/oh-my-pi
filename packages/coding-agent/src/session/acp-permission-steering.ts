@@ -34,10 +34,12 @@ export async function requestPermissionWithSteering(
 	// `interruptMode` ("wait" spares side-effecting work — the
 	// dialog then simply waits, and the message injects at the
 	// next boundary). Racing it instead of a session-level third
-	// signal keeps the gate on the loop's own policy. Direct
-	// executors without a loop context (e.g. the Cursor bridge)
-	// fall back to the session's steering-arrival signal.
-	const steeringSignal = context?.toolCall?.steeringSignal ?? host.steeringArrivalSignal();
+	// signal keeps the primary gate on the loop's own policy. Advisor,
+	// detached and direct calls use the owning session's arrival signal:
+	// their own loop signals do not observe the primary steering queue.
+	const steeringSignal = context?.primarySessionToolCall
+		? (context.toolCall?.steeringSignal ?? host.steeringArrivalSignal())
+		: host.steeringArrivalSignal();
 	// Only a user arrival after this snapshot can supersede this dialog.
 	// Promotion is shared across open waiters to keep their user steers in order.
 	const arrivalParkSeq = host.steeringArrivalSeq();

@@ -18,6 +18,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		hasUI?: boolean;
 		toolNames?: string[];
 		toolCall?: ToolCallContext;
+		/** The tool call belongs to this session's primary agent loop. */
+		primarySessionToolCall?: boolean;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
 		/**

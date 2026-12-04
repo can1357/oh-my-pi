@@ -109,7 +109,8 @@ function makeBridge(
 	return {
 		requests,
 		capabilities: { requestPermission: true },
-		async requestPermission(toolCall) {
+		async requestPermission(toolCall, _options, _signal, _steeringSignal, onRequestOpened) {
+			onRequestOpened?.();
 			requests.push(toolCall);
 			return outcome;
 		},
@@ -183,6 +184,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 					getToolContext: ((toolCall: ToolCallContext) =>
 						({
 							toolCall: { ...toolCall, steeringSignal },
+							primarySessionToolCall: true,
 							...(options.toolContextSettings ? { settings: options.toolContextSettings } : {}),
 						}) as never) as never,
 				}
@@ -440,6 +442,165 @@ it("includes fallback metadata for an unpublished advisor-loop call", async () =
 	await advisor.prompt("Read the file");
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]).toMatchObject({ toolCallId: "advisor-read", title: "read: Advisor.txt", kind: "read" });
+});
+
+it("cancels an advisor permission when the primary session receives a user steer", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const readExecute = spyOn(read, "execute");
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const held = heldResponse({ content: ["primary done"] });
+	const primaryMock = createMockModel({
+		provider: "anthropic",
+		responses: [held.handler, { content: ["steer received"] }],
+	});
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["advisor done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		}),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	const primary = session.prompt("Primary task");
+	await withTimeout(held.started, 3000, "primary did not start");
+	const advising = advisor.prompt("Read the file");
+	try {
+		await withTimeout(opened.promise, 3000, "advisor permission did not open");
+		const request = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		if (!request || !("id" in request)) throw new Error("Missing request id");
+		expect(await session.joinActiveTurn("stop reading")).toBe(true);
+		await withTimeout(advising, 3000, "advisor permission did not cancel");
+		expect(frames).toContainEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: request.id } });
+		expect(readExecute).not.toHaveBeenCalled();
+		held.release();
+		await withTimeout(primary, 3000, "primary did not finish");
+	} finally {
+		held.release();
+		await session.abort();
+		await inbound.writable.close();
+	}
+});
+
+it("does not finalize an unpublished card when an extension answers before the wire request opens", async () => {
+	const checking = Promise.withResolvers<void>();
+	const releaseCheck = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = async () => {
+		checking.resolve();
+		await releaseCheck.promise;
+		return false;
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	await createSession([new ExtensionToolWrapper(tool, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const call = run("write", { path: "nested.txt" }, { id: "outer:cmd:0" });
+	try {
+		await withTimeout(checking.promise, 3000, "publication check did not start");
+		const pending = runner.approvalBroker.list();
+		expect(pending).toHaveLength(1);
+		await Promise.resolve();
+		expect(runner.approvalBroker.resolve(pending[0]!.approvalId, "once")).toBe(true);
+		releaseCheck.resolve();
+		await withTimeout(call, 3000, "extension approval did not finish");
+		await Bun.sleep(0);
+		expect(tool.executeCalls).toBe(1);
+		expect(
+			frames.filter(
+				frame =>
+					"method" in frame &&
+					(frame.method === "session/request_permission" || frame.method === "session/update"),
+			),
+		).toEqual([]);
+	} finally {
+		releaseCheck.resolve();
+		await inbound.writable.close();
+	}
 });
 
 it.each([

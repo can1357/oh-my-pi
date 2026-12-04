@@ -72,8 +72,8 @@ export function createAcpClientBridge(
 			createTerminalHandle(connection, sessionId, params);
 	}
 
-	bridge.requestPermission = (toolCall, options, signal, steeringSignal) =>
-		requestPermission(connection, sessionId, toolCall, options, signal, steeringSignal);
+	bridge.requestPermission = (toolCall, options, signal, steeringSignal, onRequestOpened) =>
+		requestPermission(connection, sessionId, toolCall, options, signal, steeringSignal, onRequestOpened);
 
 	return bridge;
 }
@@ -125,6 +125,7 @@ async function requestPermission(
 	options: ClientBridgePermissionOption[],
 	signal: AbortSignal | undefined,
 	steeringSignal: AbortSignal | undefined,
+	onRequestOpened: (() => void) | undefined,
 ): Promise<ClientBridgePermissionOutcome> {
 	const update: ToolCallUpdate = {
 		toolCallId: toolCall.toolCallId,
@@ -152,6 +153,7 @@ async function requestPermission(
 	const cancellationSignal =
 		signal && steeringSignal ? AbortSignal.any([signal, steeringSignal]) : (signal ?? steeringSignal);
 	const { promise, cancel } = connection.requestPermissionWithCancel(request);
+	onRequestOpened?.();
 	if (!cancellationSignal) {
 		const response = await promise;
 		return permissionOutcomeFromResponse(response, options);

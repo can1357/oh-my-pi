@@ -5373,7 +5373,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
 			...cfgSampling.get(settings),
-			getToolContext: tc => toolContextStore.getContext(tc),
+			getToolContext: tc => ({ ...toolContextStore.getContext(tc), primarySessionToolCall: true }),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;

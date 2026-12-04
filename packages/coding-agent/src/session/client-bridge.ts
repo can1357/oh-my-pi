@@ -91,5 +91,7 @@ export interface ClientBridge {
 		 * dialog and resolve cancelled instead of waiting behind the steer.
 		 */
 		steeringSignal?: AbortSignal,
+		/** Called only after the permission request is opened on the wire. */
+		onRequestOpened?: () => void,
 	): Promise<ClientBridgePermissionOutcome>;
 }

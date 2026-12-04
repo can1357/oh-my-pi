@@ -64,6 +64,13 @@ it("cancels an ACP permission request on steer and preserves the pending tool-ca
 	const sparse = { toolCallId: "write-1", status: "pending" as const, rawInput: { path: "test.txt" } };
 	await requestPermission(sparse, options);
 	expect(requests.at(-1)?.toolCall).toEqual(sparse);
+	let opened = 0;
+	const alreadyAborted = new AbortController();
+	alreadyAborted.abort();
+	await requestPermission(sparse, options, alreadyAborted.signal, undefined, () => opened++);
+	expect(opened).toBe(0);
+	await requestPermission(sparse, options, undefined, undefined, () => opened++);
+	expect(opened).toBe(1);
 });
 
 it("finishes permission-only calls without exposing their output", async () => {
