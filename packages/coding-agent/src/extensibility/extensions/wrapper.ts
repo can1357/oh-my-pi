@@ -265,7 +265,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		const permissionOnly: { bridge?: ClientBridge } = {};
+		const permissionOnly: { bridge?: ClientBridge; toolCallId?: string } = {};
 		let status: "completed" | "failed" = "failed";
 		try {
 			const secrets = context?.toolSecrets;
@@ -310,7 +310,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		} finally {
 			if (permissionOnly.bridge?.finishPermissionToolCall) {
 				try {
-					await permissionOnly.bridge.finishPermissionToolCall(toolCallId, status);
+					await permissionOnly.bridge.finishPermissionToolCall(permissionOnly.toolCallId ?? toolCallId, status);
 				} catch (error) {
 					logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
 				}
@@ -329,7 +329,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
 		context: AgentToolContext | undefined,
-		permissionOnly: { bridge?: ClientBridge },
+		permissionOnly: { bridge?: ClientBridge; toolCallId?: string },
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
@@ -594,13 +594,20 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									call?.toolCalls[call.index]?.id === toolCallId;
 								const intent =
 									isLoopCall && call?.intent ? (secrets?.sanitizeText(call.intent) ?? call.intent) : undefined;
+								const primaryCall = context?.primarySessionToolCall === true;
+								const wireToolCallId = primaryCall ? toolCallId : `omp-side:${crypto.randomUUID()}`;
 								const published =
-									(await bridge.isToolCallPublished?.(toolCallId, this.tool.name, this.tool.customWireName)) ??
-									false;
+									primaryCall &&
+									((await bridge.isToolCallPublished?.(
+										toolCallId,
+										this.tool.name,
+										this.tool.customWireName,
+									)) ??
+										false);
 								const fallback = published
 									? undefined
 									: buildToolCallStartUpdate({
-											toolCallId,
+											toolCallId: wireToolCallId,
 											toolName: this.tool.name,
 											args: observableArgs,
 											intent,
@@ -621,7 +628,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								const request = (steeringSignal: AbortSignal | undefined) => {
 									return bridge.requestPermission!(
 										{
-											toolCallId,
+											toolCallId: wireToolCallId,
 											status: "pending",
 											rawInput: observableArgs,
 											...fallbackMetadata,
@@ -633,7 +640,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										combinedSignal,
 										steeringSignal,
 										() => {
-											if (!published) permissionOnly.bridge = bridge;
+											if (!published) {
+												permissionOnly.bridge = bridge;
+												permissionOnly.toolCallId = wireToolCallId;
+											}
 										},
 									);
 								};

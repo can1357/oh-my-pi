@@ -179,16 +179,12 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const agent = new Agent({
 		getApiKey,
 		intentTracing: options.settings?.["tools.intentTracing"] === true,
-		...(steeringSignal
-			? {
-					getToolContext: ((toolCall: ToolCallContext) =>
-						({
-							toolCall: { ...toolCall, steeringSignal },
-							primarySessionToolCall: true,
-							...(options.toolContextSettings ? { settings: options.toolContextSettings } : {}),
-						}) as never) as never,
-				}
-			: {}),
+		getToolContext: ((toolCall: ToolCallContext) =>
+			({
+				toolCall: steeringSignal ? { ...toolCall, steeringSignal } : toolCall,
+				primarySessionToolCall: true,
+				settings: options.toolContextSettings ?? Settings.isolated(options.settings ?? {}),
+			}) as never) as never,
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
@@ -393,9 +389,14 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 	});
 });
 
-it("includes fallback metadata for an unpublished advisor-loop call", async () => {
+it("isolates an advisor permission whose provider ID collides with a primary call", async () => {
 	const bridge = makeBridge();
-	bridge.isToolCallPublished = () => false;
+	const primaryId = "ollama:0:read";
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.isToolCallPublished = id => id === primaryId;
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
@@ -421,7 +422,7 @@ it("includes fallback metadata for an unpublished advisor-loop call", async () =
 	if (!model) throw new Error("Missing test model");
 	const advisorMock = createMockModel({
 		provider: "anthropic",
-		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["done"] }],
+		responses: [toolCallResponse(primaryId, "read", { path: "Advisor.txt" }), { content: ["done"] }],
 	});
 	session = new AgentSession({
 		agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: [], tools: [] } }),
@@ -441,7 +442,10 @@ it("includes fallback metadata for an unpublished advisor-loop call", async () =
 	await Bun.write(tempDir.join("Advisor.txt"), "contents");
 	await advisor.prompt("Read the file");
 	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]).toMatchObject({ toolCallId: "advisor-read", title: "read: Advisor.txt", kind: "read" });
+	const permission = bridge.requests[0]!;
+	expect(permission.toolCallId).not.toBe(primaryId);
+	expect(permission).toMatchObject({ title: "read: Advisor.txt", kind: "read" });
+	expect(terminals).toEqual([{ id: permission.toolCallId, status: "completed" }]);
 });
 
 it("cancels an advisor permission when the primary session receives a user steer", async () => {
@@ -579,7 +583,18 @@ it("does not finalize an unpublished card when an extension answers before the w
 		settings: { "tools.approvalMode": "always-ask" },
 	});
 	await session!.setActiveToolsByName(["write"]);
-	const call = run("write", { path: "nested.txt" }, { id: "outer:cmd:0" });
+	const call = run(
+		"write",
+		{ path: "nested.txt" },
+		{
+			id: "outer:cmd:0",
+			ctx: {
+				settings,
+				primarySessionToolCall: true,
+				toolCall: { batchId: "batch", index: 0, total: 1, toolCalls: [{ id: "outer", name: "bash" }] },
+			} as never,
+		},
+	);
 	try {
 		await withTimeout(checking.promise, 3000, "publication check did not start");
 		const pending = runner.approvalBroker.list();
@@ -668,7 +683,10 @@ it.each([
 		else await call;
 	}
 	expect(bridge.requests).toHaveLength(1);
-	expect(updates).toEqual([{ id: kind === "coordination" ? "hidden" : "outer:cmd:0", status }]);
+	const wireId = bridge.requests[0]!.toolCallId;
+	if (kind === "nested") expect(wireId).toStartWith("omp-side:");
+	else expect(wireId).toBe("hidden");
+	expect(updates).toEqual([{ id: wireId, status }]);
 	if (kind === "coordination") expect(execute).toHaveBeenCalledTimes(decision === "allow_once" ? 1 : 0);
 	else expect(fakeWrite.executeCalls).toBe(decision === "allow_once" ? 1 : 0);
 	execute.mockRestore();
