@@ -347,6 +347,43 @@ describe.skipIf(process.platform === "win32")("a unit whose process cannot be ve
 		},
 		30_000,
 	);
+
+	it("tries a refused idle stop again after 5 s, not after a whole new idle grace", async () => {
+		const { dir, store } = freshStore();
+		const table = await startTable(store);
+		cleanups.push(() => table.shutdown());
+		const idleMs = 8_000;
+		const pid = await openSleeper(table, "idle", dir, { policy: { idleMs }, lease: false });
+		const faulty = { on: true };
+		spyOn(Process, "fromPid").mockImplementation(candidate => {
+			const pinned = realFromPid(candidate);
+			return candidate === pid && pinned && faulty.on ? withoutMark(pinned) : pinned;
+		});
+		const armed = await until(() => unitOf(table).idleAt, "the idle stop to be armed");
+
+		// The idle timer fires at `armed` or later, and its stop is refused: the grace has run out by then, so the next
+		// try waits only for the 5 s floor.
+		const retry = await until(
+			() => {
+				const { idleAt } = unitOf(table);
+				return idleAt !== undefined && idleAt !== armed ? idleAt : undefined;
+			},
+			"the refused idle stop to be scheduled again",
+			idleMs + 5_000,
+		);
+		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid] });
+		// At least the floor after the grace ran out, and well short of the grace counted again from the refusal.
+		expect(retry).toBeGreaterThan(armed + 4_000);
+		expect(retry).toBeLessThan(armed + idleMs - 1_000);
+
+		faulty.on = false;
+		await until(
+			() => (unitOf(table).state === "exited" ? true : undefined),
+			"the idle stop to stop the unit",
+			15_000,
+		);
+		await exitOf(pid);
+	}, 30_000);
 });
 
 /** Every `Process.fromPid` pin with a start mark that cannot be read, as on a host that hides the boot id. */

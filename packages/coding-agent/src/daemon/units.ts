@@ -1813,8 +1813,11 @@ export class UnitTable {
 		}
 	}
 
-	/** Arm or clear the idle timer from the unit's policy, leases, and in-flight work. */
-	#evaluateIdle(entry: UnitEntry): void {
+	/**
+	 * Arm or clear the idle timer from the unit's policy, leases, and in-flight work. `graceElapsed`: the unit has been
+	 * idle for its whole grace already (its idle stop was refused), so only the floors delay the next try.
+	 */
+	#evaluateIdle(entry: UnitEntry, graceElapsed = false): void {
 		const policy = entry.snapshot.policy;
 		const eligible =
 			!this.#shuttingDown &&
@@ -1843,7 +1846,8 @@ export class UnitTable {
 		if (entry.snapshot.idleAt !== undefined && entry.idleTimer) return;
 		clearTimeout(entry.idleTimer);
 		const now = Date.now();
-		const at = Math.max(now + Math.max(0, policy.idleMs), this.#holdIdleUntil, entry.idleNotBefore ?? 0);
+		const grace = graceElapsed ? 0 : Math.max(0, policy.idleMs);
+		const at = Math.max(now + grace, this.#holdIdleUntil, entry.idleNotBefore ?? 0);
 		entry.idleNotBefore = undefined;
 		entry.snapshot.idleAt = at;
 		entry.idleTimer = setTimeout(() => {
@@ -2396,10 +2400,11 @@ export class UnitTable {
 		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
 		const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
 		// A process that cannot be verified is reached only through the PTY's own handle: its bare pid may name another.
-		// The refused stop leaves the unit running as it was, so its idle stop is scheduled again.
+		// The refused stop leaves the unit running as it was, so its idle stop is scheduled again; a refused idle stop
+		// tries again after the floor, not after a whole new grace.
 		if (found.state === "unverified" && !runtime.pty) {
 			entry.idleNotBefore = Math.max(entry.idleNotBefore ?? 0, Date.now() + UNVERIFIED_IDLE_RETRY_MS);
-			this.#evaluateIdle(entry);
+			this.#evaluateIdle(entry, reason === "idle");
 			throw unverifiedError(entry, found.reason);
 		}
 		runtime.stopRequested = true;
