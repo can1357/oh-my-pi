@@ -32,7 +32,8 @@ const LIVE_PAID_MODEL_IDS = ["claude-opus-4-8", "gpt-5.5"] as const;
 /** Zen's System One rows, appended to every successful discovery. */
 const ZEN_SEED_IDS = seedModels("opencode-zen").map(model => model.id);
 const GO_V1 = "https://opencode.ai/inference/go/v1";
-const ZEN_V1 = "https://opencode.ai/zen/v1";
+const ZEN = "https://opencode.ai/inference";
+const ZEN_V1 = `${ZEN}/v1`;
 const GATEWAYS = { "opencode-go": opencodeGoModelManagerOptions, "opencode-zen": opencodeZenModelManagerOptions };
 
 type Gateway = keyof typeof GATEWAYS;
@@ -77,7 +78,7 @@ test.each([
 
 test.each([
 	["opencode-go", "https://opencode.ai/zen/go"],
-	["opencode-zen", "https://opencode.ai/zen"],
+	["opencode-zen", ZEN],
 ])("%s serves Claude Haiku 5.5 with Anthropic's low..max ladder and explicit Off (#19128)", (provider, baseUrl) => {
 	const model = buildModel(
 		modelSpec("claude-haiku-5-5", "anthropic-messages", provider, {
@@ -463,7 +464,7 @@ describe("OpenCode provider discovery", () => {
 			expect.objectContaining({
 				name: "Jev 1.13",
 				api: "typesafe",
-				baseUrl: "https://opencode.ai/zen",
+				baseUrl: ZEN,
 				kind: "judge",
 				cost: expect.objectContaining({ input: 0.042, output: 0 }),
 			}),
@@ -501,7 +502,7 @@ describe("OpenCode provider discovery", () => {
 			{ id: "decision-next", name: "Decision Next", type: "decision" },
 		]);
 		const models = specs.map(spec => buildModel(spec));
-		const judge = { api: "typesafe", baseUrl: "https://opencode.ai/zen", kind: "judge" };
+		const judge = { api: "typesafe", baseUrl: ZEN, kind: "judge" };
 		expect(models.filter(model => model.id === "jev-1.14")).toEqual([
 			expect.objectContaining({ ...judge, cost: expect.objectContaining({ input: 0.042 }) }),
 		]);
@@ -698,7 +699,7 @@ describe("OpenCode provider discovery", () => {
 		["opencode-zen", "muse-spark-1.4-contributor-free", "openai-responses", ZEN_V1, false],
 		// #12359, #12030
 		["opencode-go", "union-alpha", "anthropic-messages", "https://opencode.ai/inference/go", true],
-		["opencode-zen", "union-alpha", "anthropic-messages", "https://opencode.ai/zen", true],
+		["opencode-zen", "union-alpha", "anthropic-messages", ZEN, true],
 		["opencode-zen", "gpt-6-astra", "openai-responses", ZEN_V1, true],
 		["opencode-zen", "minimax-m3-free", "openai-completions", ZEN_V1, false],
 		["opencode-go", "minimax-m3", "openai-completions", GO_V1, false],
