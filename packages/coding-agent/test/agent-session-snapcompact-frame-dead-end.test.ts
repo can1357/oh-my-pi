@@ -36,9 +36,16 @@ function maintain(session: AgentSession, resume = true): Promise<void> {
 
 const harness = useSnapcompactSessions();
 
-/** An archive of 40 turns carrying assistant reasoning, or of `text`. */
-function archiveData(frameCount = SEEDED, text = defaultArchiveText()) {
-	return { snapcompact: { frames: frames(frameCount), text, totalChars: text.length, truncatedChars: 0 } };
+/** An archive of 40 turns carrying assistant reasoning, or of `text`, on `frame` (a tiny PNG by default). */
+function archiveData(frameCount = SEEDED, text = defaultArchiveText(), frame?: snapcompact.Frame) {
+	return {
+		snapcompact: {
+			frames: frame ? Array.from({ length: frameCount }, () => frame) : frames(frameCount),
+			text,
+			totalChars: text.length,
+			truncatedChars: 0,
+		},
+	};
 }
 
 function defaultArchiveText(): string {
@@ -52,6 +59,8 @@ interface Setup {
 	frameCount?: number;
 	/** The stale archive's kept source text. */
 	text?: string;
+	/** The archive's frame, repeated `frameCount` times. */
+	frame?: snapcompact.Frame;
 	model?: Model;
 	/** Seed no archive; a `session_before_compact` hook writes one (post-pass dead-end). */
 	hookArchive?: boolean;
@@ -76,7 +85,7 @@ async function setup(options: Setup = {}) {
 						summary: "compacted",
 						firstKeptEntryId: preparation.firstKeptEntryId,
 						tokensBefore: preparation.tokensBefore,
-						preserveData: archiveData(options.frameCount, options.text),
+						preserveData: archiveData(options.frameCount, options.text, options.frame),
 					},
 				}));
 			},
@@ -102,7 +111,7 @@ async function setup(options: Setup = {}) {
 	if (!options.hookArchive) {
 		const legend = "- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.";
 		sessionManager.appendCompaction(legend, "stale", userId, 150_000, {
-			preserveData: archiveData(options.frameCount, options.text),
+			preserveData: archiveData(options.frameCount, options.text, options.frame),
 		});
 	}
 	if (!kept?.beforeArchive) appendKept();
@@ -120,11 +129,13 @@ async function setup(options: Setup = {}) {
 	const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 	const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();
 	// Over the band until a rebuilt archive lands: the rescue only counts when it creates real headroom.
-	vi.spyOn(session, "getContextUsage").mockImplementation(() =>
-		!options.stuck && compactions(session).length > 1
-			? { tokens: 30000, contextWindow: 200000, percent: 15 }
-			: { tokens: 190000, contextWindow: 200000, percent: 95 },
-	);
+	const usage = vi
+		.spyOn(session, "getContextUsage")
+		.mockImplementation(() =>
+			!options.stuck && compactions(session).length > 1
+				? { tokens: 30000, contextWindow: 200000, percent: 15 }
+				: { tokens: 190000, contextWindow: 200000, percent: 95 },
+		);
 	const shake = vi
 		.spyOn(session, "shake")
 		.mockResolvedValue({ mode: "elide", toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
@@ -134,7 +145,7 @@ async function setup(options: Setup = {}) {
 		if (event.type === "notice" && event.source === "compaction") notices.push(event);
 	});
 	const noticesWith = (fragment: string) => notices.filter(notice => notice.message.includes(fragment));
-	return { session, userId, prompt, resume, shake, compact, noticesWith };
+	return { session, userId, prompt, resume, usage, shake, compact, noticesWith };
 }
 
 describe("AgentSession snapcompact frame dead-end rescue", () => {
@@ -263,7 +274,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			hookLines: 2_500,
 		},
 		// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
-		// 42.9k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
+		// 20.7k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
 		// rebuild can shrink a single frame.
 		{
 			name: "after a pre-prompt pass commits a one-frame archive",
@@ -272,6 +283,27 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			hook: true,
 			frameCount: 1,
 			declined: true,
+		},
+		// A pass inside a running turn commits an archive of 80 full-size frames holding ~190 tokens of text; session
+		// stats rebase the turn's usage onto the rebuilt messages, pricing the frames (~72k of the 48k band), but
+		// DeepSeek reads the text, so the session has headroom and nothing is re-rendered.
+		{
+			name: "after a turn in flight commits an archive whose text is small",
+			renders: 0,
+			hook: true,
+			hookLines: 500,
+			inFlight: true,
+		},
+		// The same, with usage reporting ~60k tokens of the in-flight request past the stored messages: beside the text
+		// DeepSeek reads it is over the band, so the session has no headroom; the rescue's rebuild cannot make any, and
+		// maintenance stops on the dead-end warning.
+		{
+			name: "after a turn in flight commits an archive whose text is small, beside a large request",
+			renders: 1,
+			hook: true,
+			hookLines: 500,
+			inFlight: true,
+			unstoredTokens: 60_000,
 		},
 	])(
 		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
@@ -286,6 +318,8 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			frameCount = 40,
 			declined = false,
 			hookLines = 3_000,
+			inFlight = false,
+			unstoredTokens = 0,
 		}) => {
 			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
 			const text = Array.from(
@@ -294,10 +328,26 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 					`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
 			).join("\n");
 			const model = pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash", contextWindow);
-			const { session, compact, noticesWith } = await setup({
+			// A full-size frame, priced as an image far above the text it holds.
+			const page = inFlight
+				? (
+						await snapcompact.renderMany("larger image data with representative text".repeat(200), {
+							shape: snapcompact.resolveShape(model),
+						})
+					)[0]
+				: undefined;
+			const frame = page && { ...page, variant: "bw" as const, cols: 196, rows: 71, chars: 8_000 };
+			const {
+				session,
+				prompt: agentPrompt,
+				usage,
+				compact,
+				noticesWith,
+			} = await setup({
 				model,
-				frameCount,
-				text,
+				...(frame
+					? { frameCount: 80, frame, text: "¶user: Archived question. ¶ai: Archived answer." }
+					: { frameCount, text }),
 				thresholdTokens,
 				hookArchive: hook,
 				...(hook ? {} : { kept: { text: "kept output line\n".repeat(keptLines), beforeArchive: true } }),
@@ -312,14 +362,21 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 					});
 					session.sessionManager.appendMessage(assistant(model, "reply"));
 				}
-				// Usage reported for the context as frames: under the band before the rescue.
-				vi.spyOn(session, "getContextUsage").mockImplementation(() => ({
-					tokens: compactions(session).length > 1 ? 30_000 : 40_000,
-					contextWindow,
-					percent: 0,
-				}));
+				// Real usage (counting the committed archive's frames; an in-flight request rebases onto them), plus any
+				// the row reports past the stored messages.
+				usage.mockRestore();
+				const realUsage = session.getContextUsage.bind(session);
+				vi.spyOn(session, "getContextUsage").mockImplementation(options => {
+					const reported = realUsage(options);
+					return reported && { ...reported, tokens: reported.tokens + unstoredTokens };
+				});
 			}
-			if (prompt) {
+			if (inFlight) {
+				// The threshold pass runs while the turn is still in flight.
+				session.agent.replaceMessages(session.sessionManager.buildSessionContext({ model }).messages);
+				agentPrompt.mockImplementationOnce(() => endTurn(session, assistant(model, "Done.", 199_000, 1000)));
+				await session.prompt("Continue.");
+			} else if (prompt) {
 				// A pre-prompt pass: the prompt is not in the session yet, but the request carries it.
 				session.agent.replaceMessages(session.sessionManager.buildSessionContext({ model }).messages);
 				await session.prompt(prompt);
@@ -331,9 +388,9 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			const [, rebuilt, ...rest] = compactions(session);
 			expect(rest).toHaveLength(0);
 			expect(compact).toHaveBeenCalledTimes(renders);
-			if (declined) {
-				expect(rebuilt).toBeUndefined();
-				expect(noticesWith("Compaction freed too little")).toHaveLength(1);
+			if (declined || inFlight) {
+				if (renders === 0) expect(rebuilt).toBeUndefined();
+				expect(noticesWith("Compaction freed too little")).toHaveLength(declined || unstoredTokens > 0 ? 1 : 0);
 				return;
 			}
 			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
