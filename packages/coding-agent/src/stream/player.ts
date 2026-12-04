@@ -15,6 +15,18 @@ import type { Recording } from "./recording";
 const SYNC_BEGIN = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 const OSC8_CLOSE = "\x1b]8;;\x1b\\";
+const IGNORABLE_TTY_ERRORS: Record<string, true> = {
+	EPIPE: true,
+	EIO: true,
+	EBADF: true,
+	ENXIO: true,
+	ENOTTY: true,
+};
+
+function isIgnorableTtyError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code !== undefined && code in IGNORABLE_TTY_ERRORS;
+}
 
 export interface PlayOptions {
 	/** Playback rate multiplier; 2 plays twice as fast. */
@@ -207,8 +219,7 @@ class PlaybackControl {
 		try {
 			if (this.#raw) stdin.setRawMode(false);
 		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "EIO" && code !== "EBADF" && code !== "ENXIO" && code !== "ENOTTY") throw error;
+			if (!isIgnorableTtyError(error)) throw error;
 		} finally {
 			stdin.pause();
 		}

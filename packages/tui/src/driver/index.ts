@@ -327,6 +327,25 @@ export function createTerminalDriver(
 		stopStallPoll();
 		writer.stop(emergency);
 	};
+	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
+		const slice = Promise.withResolvers<void>();
+		const timer = setTimeout(slice.resolve, ms);
+		timer.unref?.();
+		try {
+			await (pending ? Promise.race([pending, slice.promise]) : slice.promise);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+	const reemitPostStopRestore = (idempotentOnly: boolean): void => {
+		if (!idempotentOnly && pendingNativeClose) {
+			sink.write(pendingNativeClose);
+			pendingNativeClose = "";
+		}
+		writer.reemitRestore(idempotentOnly ? "idempotent" : "full");
+		const inputRestore = terminal.restoreSequence?.(idempotentOnly ? { idempotentOnly: true } : undefined) ?? "";
+		if (inputRestore) sink.write(inputRestore);
+	};
 	const release = (): void => {
 		if (released) return;
 		released = true;
@@ -370,14 +389,7 @@ export function createTerminalDriver(
 								let lastPending = stream.pending();
 								let lastProgressAt = performance.now();
 								while (!flushed && !restoredNow) {
-									const slice = Promise.withResolvers<void>();
-									const timer = setTimeout(slice.resolve, 200);
-									timer.unref?.();
-									try {
-										await (flushPromise ? Promise.race([flushPromise, slice.promise]) : slice.promise);
-									} finally {
-										clearTimeout(timer);
-									}
+									await waitBounded(200, flushPromise);
 									if (flushed || restoredNow) break;
 									const currentPending = stream.pending();
 									if (currentPending < lastPending) {
@@ -388,49 +400,17 @@ export function createTerminalDriver(
 									}
 								}
 							} else if (flushPromise) {
-								const slice = Promise.withResolvers<void>();
-								const timer = setTimeout(slice.resolve, 1000);
-								timer.unref?.();
-								try {
-									await Promise.race([flushPromise, slice.promise]);
-								} finally {
-									clearTimeout(timer);
-								}
+								await waitBounded(1000, flushPromise);
 							}
 							if (!flushed && !restoredNow) {
 								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
-								if (outcome === "dropped") {
-									if (pendingNativeClose) {
-										sink.write(pendingNativeClose);
-										pendingNativeClose = "";
-									}
-									writer.reemitRestore();
-									const idemp = terminal.idempotentRestoreSequence?.() ?? "";
-									if (idemp) sink.write(idemp);
-									const pops =
-										terminal.popRestoreSequence?.() ??
-										(terminal.idempotentRestoreSequence ? "" : (terminal.restoreSequence?.() ?? ""));
-									if (pops) sink.write(pops);
-								} else if (outcome === "in-flight") {
-									writer.reemitIdempotentRestore();
-									const idemp = terminal.idempotentRestoreSequence?.() ?? "";
-									if (idemp) sink.write(idemp);
+								if (outcome === "dropped" || outcome === "in-flight") {
+									reemitPostStopRestore(outcome === "in-flight");
 								}
 								if (outcome !== undefined && outcome !== "flushed" && stream?.dropQueued) {
-									const slice = Promise.withResolvers<void>();
-									const timer = setTimeout(slice.resolve, 250);
-									timer.unref?.();
-									try {
-										await Promise.race([sink.flush(), slice.promise]);
-									} finally {
-										clearTimeout(timer);
-									}
+									await waitBounded(250, sink.flush());
 								}
 							}
-						}
-						if (flushed) {
-							writer.clearPendingRestore();
-							pendingNativeClose = "";
 						}
 					} finally {
 						release();
@@ -536,24 +516,17 @@ export function createTerminalDriver(
 				running = false;
 				try {
 					if (handingBack) {
-						const outcome = stream?.syncWrites?.("flush");
-						if (outcome === "in-flight") {
-							writer.reemitIdempotentRestore();
-							const idemp = terminal.idempotentRestoreSequence?.() ?? "";
-							if (idemp) sink.write(idemp);
+						if (stream?.syncWrites?.("flush") === "in-flight") {
+							reemitPostStopRestore(true);
 						}
-						stopWriter(true);
-					} else {
-						const outcome = stream?.syncWrites?.("drop");
-						if (outcome === "dropped") {
-							if (pendingNativeClose) {
-								sink.write(pendingNativeClose);
-								pendingNativeClose = "";
-							}
-							writer.reemitLeaveAlt();
+					} else if (stream?.syncWrites?.("drop") === "dropped") {
+						if (pendingNativeClose) {
+							sink.write(pendingNativeClose);
+							pendingNativeClose = "";
 						}
-						stopWriter(true);
+						writer.reemitRestore("leave-alt");
 					}
+					stopWriter(true);
 				} finally {
 					release();
 				}

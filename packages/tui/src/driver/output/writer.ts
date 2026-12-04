@@ -321,9 +321,8 @@ export class FrameWriter {
 		return this.#recovery;
 	}
 
-	#pendingRestore = "";
 	#unflushedLeaveAlt = "";
-	#idempotentRestore = "";
+	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
 
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
@@ -333,9 +332,8 @@ export class FrameWriter {
 	start(cursor?: { readonly row: number; readonly col: number } | null, deferShellLine = false): void {
 		this.#epoch++;
 		this.#started = true;
-		this.#pendingRestore = "";
 		this.#unflushedLeaveAlt = "";
-		this.#idempotentRestore = "";
+		this.#stoppedRestore = null;
 		this.#shown = [];
 		this.#cursorRow = 0;
 		this.#cursorCol = 0;
@@ -549,6 +547,10 @@ export class FrameWriter {
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
+		this.#stoppedRestore = {
+			leaveAlt: pendingLeaveAlt,
+			idempotent: `${pendingLeaveAlt ? ALT_LEAVE : ""}${AUTOWRAP_ON}${CURSOR_SHOW}`,
+		};
 		if (deferred) {
 			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
 			// still on screen is blanked first, so the frame streams down from its top.
@@ -560,10 +562,7 @@ export class FrameWriter {
 		let out = deferred ? "" : leaveAlt;
 		if (this.#partialShellLine) {
 			// Nothing took the normal-screen cursor. Even CR would move the next shell output.
-			const restore = `${out}${AUTOWRAP_ON}${CURSOR_SHOW}`;
-			this.#pendingRestore = `${pendingLeaveAlt}${AUTOWRAP_ON}${CURSOR_SHOW}`;
-			this.#idempotentRestore = `${pendingLeaveAlt ? ALT_LEAVE : ""}${AUTOWRAP_ON}${CURSOR_SHOW}`;
-			this.#send(restore);
+			this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 			return;
 		}
 		const content = this.#shown.findLastIndex(row => row !== "");
@@ -579,41 +578,34 @@ export class FrameWriter {
 			pen.goto(0);
 			out += `${pen.out}\r`;
 		}
-		out += `${AUTOWRAP_ON}${CURSOR_SHOW}`;
-		this.#pendingRestore = `${pendingLeaveAlt}${AUTOWRAP_ON}${CURSOR_SHOW}`;
-		this.#idempotentRestore = `${pendingLeaveAlt ? ALT_LEAVE : ""}${AUTOWRAP_ON}${CURSOR_SHOW}`;
 		this.#visible = true;
-		this.#send(out);
+		this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 	}
 
 	/** Clear any pending restore state once the async drain has flushed. */
 	clearPendingRestore(): void {
-		this.#pendingRestore = "";
 		this.#unflushedLeaveAlt = "";
-		this.#idempotentRestore = "";
+		this.#stoppedRestore = null;
 	}
 
-	/** Re-emit the terminal restore sequence (used when an async drain times out and drops the backlog). */
-	reemitRestore(): void {
-		if (!this.#pendingRestore) return;
-		const restore = this.#pendingRestore;
-		this.#pendingRestore = "";
+	/** Re-emit pending restore bytes after a sink drop or in-flight interruption. */
+	reemitRestore(mode: "full" | "idempotent" | "leave-alt" = "full"): void {
+		if (mode === "leave-alt") {
+			if (!this.#unflushedLeaveAlt) return;
+			const leaveAlt = this.#unflushedLeaveAlt;
+			this.#unflushedLeaveAlt = "";
+			this.#sink.write(leaveAlt);
+			return;
+		}
+		const stopped = this.#stoppedRestore;
+		if (!stopped) return;
+		if (mode === "idempotent") {
+			this.#sink.write(stopped.idempotent);
+			return;
+		}
+		this.#stoppedRestore = null;
 		this.#unflushedLeaveAlt = "";
-		this.#sink.write(restore);
-	}
-
-	/** Re-emit an unflushed alternate-screen leave sequence before stopping. */
-	reemitLeaveAlt(): void {
-		if (!this.#unflushedLeaveAlt) return;
-		const leaveAlt = this.#unflushedLeaveAlt;
-		this.#unflushedLeaveAlt = "";
-		this.#sink.write(leaveAlt);
-	}
-
-	/** Re-emit only the idempotent portion of the terminal restore sequence. */
-	reemitIdempotentRestore(): void {
-		if (!this.#idempotentRestore) return;
-		this.#sink.write(this.#idempotentRestore);
+		this.#sink.write(`${stopped.leaveAlt}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 	}
 
 	/** Write to the sink; a failed write stops the writer for good (fail-stop: no retry, no acknowledgement). */

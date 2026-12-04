@@ -197,39 +197,30 @@ export async function withHostGuard<T>(fn: () => Promise<T>): Promise<T> {
 				} else if (!hostGuardStdinWasPaused && stdin.isPaused()) {
 					stdin.resume();
 				}
-			} else if (hostGuardStdinListeners && hostGuardTerminalDriver !== null && currentDriver === null) {
+			} else if (hostGuardStdinListeners) {
 				const stdin = process.stdin;
-				let removedAny = false;
-				for (const event of HOST_GUARD_STDIN_EVENTS) {
-					const before = [...hostGuardStdinListeners[event]];
-					for (const listener of stdin.rawListeners(event) as StdinGuardListener[]) {
-						const index = before.indexOf(listener);
-						if (index !== -1) {
-							before.splice(index, 1);
-						} else {
-							stdin.off(event, listener);
-							removedAny = true;
-						}
-					}
-				}
-				if (removedAny || (stdin.listenerCount("data") === 0 && stdin.listenerCount("readable") === 0)) {
-					if (!stdin.isPaused()) stdin.pause();
-				}
-			} else if (hostGuardStdinListeners && currentDriver !== null && currentDriver !== hostGuardTerminalDriver) {
-				const ownerListeners = activeTerminalStdinListeners();
-				if (ownerListeners) {
-					const stdin = process.stdin;
+				const ownerListeners = currentDriver ? activeTerminalStdinListeners() : null;
+				if (currentDriver === null || ownerListeners) {
+					let removedAny = false;
 					for (const event of HOST_GUARD_STDIN_EVENTS) {
 						const before = [...hostGuardStdinListeners[event]];
-						const ownerListener = ownerListeners[event];
+						const ownerListener = ownerListeners?.[event];
 						for (const listener of stdin.rawListeners(event) as StdinGuardListener[]) {
 							const index = before.indexOf(listener);
 							if (index !== -1) {
 								before.splice(index, 1);
 							} else if (listener !== ownerListener) {
 								stdin.off(event, listener);
+								removedAny = true;
 							}
 						}
+					}
+					if (
+						currentDriver === null &&
+						(removedAny || (stdin.listenerCount("data") === 0 && stdin.listenerCount("readable") === 0)) &&
+						!stdin.isPaused()
+					) {
+						stdin.pause();
 					}
 				}
 			}
