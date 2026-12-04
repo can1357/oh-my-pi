@@ -258,6 +258,27 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		expect(root.get("typescript-native")?.resolvedCommand).toBe(rootTsc);
 	});
 
+	test("keeps the alias tsserver fallback for a fingerprint-only provider legacy server", async () => {
+		const old = path.join(cwd, "node_modules", "@typescript", "old");
+		await Bun.write(path.join(cwd, "package.json"), "{}");
+		await writeExecutable(
+			path.join(cwd, "node_modules", ".bin", "typescript-language-server"),
+			"#!/bin/sh\nexit 0\n",
+		);
+		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), "{}");
+		await Bun.write(path.join(old, "package.json"), "{}");
+		await writeExecutable(path.join(old, "bin", "tsc"), "#!/bin/sh\nexit 0\n");
+		await Bun.write(path.join(old, "lib", "tsserver.js"), "");
+		await fs.promises.symlink("../@typescript/old/bin/tsc", path.join(cwd, "node_modules", ".bin", "tsc"));
+		await provide({ servers: { "typescript-language-server": { fingerprint: "provider-ts" } } });
+
+		const config = await loadConfigAsync(cwd);
+		expect(Object.keys(config.servers)).toEqual(["typescript-language-server"]);
+		expect(config.servers["typescript-language-server"]?.initOptions?.tsserver).toEqual({
+			fallbackPath: path.join(fs.realpathSync(cwd), "node_modules/@typescript/old/lib/tsserver.js"),
+		});
+	});
+
 	test("does not retain the native default for TypeScript 6 when the provider legacy server is nested-only", async () => {
 		await localBin(cwd, ["tsc"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');

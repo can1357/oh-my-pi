@@ -482,13 +482,40 @@ function serverCoversServer(provider: ServerConfig, target: ServerConfig): boole
 
 /** The untouched built-in wrapper, which a provider-owned native server supersedes. */
 function isDefaultLegacyTypescriptServer(server: ServerConfig | undefined): boolean {
+	return server !== undefined && !server.fingerprint && isDefaultLegacyTypescriptCommand(server);
+}
+
+/** Whether the server still runs OMP's default wrapper command, whatever its provider fingerprint. */
+function isDefaultLegacyTypescriptCommand(server: ServerConfig | undefined): boolean {
 	const defaults = DEFAULTS["typescript-language-server"];
 	return (
 		server !== undefined &&
-		!server.fingerprint &&
 		server.command === defaults.command &&
 		(server.args ?? []).join("\0") === defaults.args.join("\0")
 	);
+}
+
+/**
+ * Point the wrapper at the package behind `tsc` when the workspace TypeScript lacks
+ * `lib/tsserver.js`. typescript-language-server loads `node_modules/typescript`; alias
+ * layouts split the two (`typescript` → `@typescript/typescript6`, an API-only package
+ * without tsserver.js, while `.bin/tsc` links `@typescript/old`), and the server then
+ * exits at initialize. `fallbackPath` applies only when the workspace TypeScript is
+ * unusable, so regular layouts keep the default resolution.
+ */
+function withTsserverFallback(server: ServerConfig, tscPath: string): ServerConfig | undefined {
+	const packageDir = typescriptPackageDir(tscPath);
+	if (packageDir === null) return;
+	const tsserver = server.initOptions?.tsserver;
+	const tsserverOptions = isRecord(tsserver) ? tsserver : {};
+	if (tsserverOptions.fallbackPath !== undefined) return;
+	return {
+		...server,
+		initOptions: {
+			...server.initOptions,
+			tsserver: { ...tsserverOptions, fallbackPath: path.join(packageDir, "lib", "tsserver.js") },
+		},
+	};
 }
 
 /**
@@ -509,12 +536,17 @@ function selectTypescriptServer(
 	if (providerLegacy && providerNative) return;
 	if (providerLegacy) {
 		const legacy = servers["typescript-language-server"];
-		// No provider server in this project scope: fall back to the built-in choice below.
 		if (legacy) {
 			// A provider wrapper that misses extensions keeps the native server for them.
 			if (serverCoversServer(legacy, native)) delete servers["typescript-native"];
+			// A fingerprint-only provider still runs the default wrapper; keep the alias fallback.
+			if (isDefaultLegacyTypescriptCommand(legacy) && !typescriptSpeaksLsp(native.resolvedCommand, cwd)) {
+				const fallback = withTsserverFallback(legacy, native.resolvedCommand);
+				if (fallback) servers["typescript-language-server"] = fallback;
+			}
 			return;
 		}
+		// No provider server in this project scope: fall back to the built-in choice below.
 	}
 	if (providerNative) {
 		// Keep the provider-owned native server and drop only the built-in legacy wrapper.
@@ -530,23 +562,10 @@ function selectTypescriptServer(
 	}
 	delete servers["typescript-native"];
 	const server = servers["typescript-language-server"];
-	const packageDir = typescriptPackageDir(native.resolvedCommand);
-	if (!server || packageDir === null) return;
-	// The choice above inspected the package behind `tsc`, but typescript-language-server
-	// loads `node_modules/typescript`. Alias layouts split the two (`typescript` →
-	// `@typescript/typescript6`, an API-only package without tsserver.js, while `.bin/tsc`
-	// links `@typescript/old`), and the server then exits at initialize. `fallbackPath`
-	// applies only when the workspace TypeScript is unusable, so regular layouts keep it.
-	const tsserver = server.initOptions?.tsserver;
-	const tsserverOptions = isRecord(tsserver) ? tsserver : {};
-	if (tsserverOptions.fallbackPath !== undefined) return;
-	servers["typescript-language-server"] = {
-		...server,
-		initOptions: {
-			...server.initOptions,
-			tsserver: { ...tsserverOptions, fallbackPath: path.join(packageDir, "lib", "tsserver.js") },
-		},
-	};
+	if (server) {
+		const fallback = withTsserverFallback(server, native.resolvedCommand);
+		if (fallback) servers["typescript-language-server"] = fallback;
+	}
 }
 
 function readMarketplaceLspConfig(root: ClaudePluginRoot): NormalizedConfig | null {
