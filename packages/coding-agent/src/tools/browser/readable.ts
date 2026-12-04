@@ -199,8 +199,8 @@ export function filterMarkdownSections(markdown: string, filter: string): string
 		.trim();
 }
 
-/** An escaped character (kept as literal text), a `_` run outside a word, or an emphasis or code marker. */
-const PLAIN_TEXT_MARKUP = /\\([\\`*_[\]~])|(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])|[*`~]/gu;
+/** An escaped ASCII punctuation character (kept as literal text), a `_` run outside a word, or an emphasis or code marker. */
+const PLAIN_TEXT_MARKUP = /\\([!-/:-@[-`{-~])|(?<![\p{L}\p{N}_])_+|_+(?![\p{L}\p{N}_])|[*`~]/gu;
 
 function markdownToPlainText(markdown: string): string {
 	return markdown
