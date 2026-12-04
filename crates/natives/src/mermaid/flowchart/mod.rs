@@ -9,7 +9,7 @@
 //! heights are computed per grid line, then grid coordinates map to canvas
 //! coordinates for drawing.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::BuildHasher};
 
 use super::{
 	ParseError,
@@ -341,15 +341,15 @@ pub struct AsciiGraph {
 	pub grid:         HashMap<GridCoord, NodeId>,
 	pub column_width: HashMap<i32, i32>,
 	pub row_height:   HashMap<i32, i32>,
-	/// What the last layout added to gap columns (`true`) and rows to keep
-	/// subgraph frames clear, keyed by (is a column, index).
-	pub frame_growth: HashMap<(bool, i32), i32>,
 	pub subgraphs:    Vec<AsciiSubgraph>,
 	pub config:       AsciiConfig,
 	/// Offset applied to all drawing coords to make room for subgraph borders.
 	pub offset_x:     i32,
 	pub offset_y:     i32,
 	pub bundles:      Vec<EdgeBundle>,
+	/// What the last layout added to gap columns (`true`) and rows to keep
+	/// subgraph frames clear, keyed by (is a column, index).
+	pub frame_growth: HashMap<(bool, i32), i32>,
 }
 
 /// Render a flowchart or state diagram. `direction` overrides the source's
@@ -378,8 +378,9 @@ pub fn render(
 }
 
 impl AsciiGraph {
-	/// Column widths when `columns`, else row heights.
-	pub const fn grid_sizes(&mut self, columns: bool) -> &mut HashMap<i32, i32> {
+	/// Column widths when `columns`, else row heights. The hasher is left open
+	/// so callers keep working whichever one the maps use.
+	pub fn grid_sizes(&mut self, columns: bool) -> &mut HashMap<i32, i32, impl BuildHasher> {
 		if columns {
 			&mut self.column_width
 		} else {
