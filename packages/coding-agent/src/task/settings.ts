@@ -458,7 +458,7 @@ export const cfgTaskPerCallModelFallbacks = register({
 				value: "runtime",
 				label: "Runtime",
 				description:
-					"After a failed request, the subagent may retry on later entries of its own retry fallback chain that are approved per-call models",
+					"After a failed request, the subagent may retry on later entries of its own retry fallback chain that are approved per-call models. Usage forecasts and missing credentials never switch it",
 			},
 		],
 	},

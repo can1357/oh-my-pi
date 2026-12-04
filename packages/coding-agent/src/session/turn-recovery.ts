@@ -2146,14 +2146,14 @@ export class TurnRecovery {
 		currentModel: Model | null | undefined = this.#host.model(),
 		options?: { pinnedRole?: string; roleHint?: string },
 	): string[] {
-		// An explicitly supplied pin (even undefined) belongs to a separate owner, e.g. an advisor;
-		// never inherit the main session's active fallback role for it.
+		// A per-call worker walks only its own chain: a model-keyed, wildcard or role chain that
+		// covers its model was never approved for it.
 		if (!(options && "pinnedRole" in options)) {
-			// A per-call worker walks only its own chain: a model-keyed, wildcard or role chain that
-			// covers its model was never approved for it.
 			const exclusive = this.#host.exclusiveRetryFallbackRole?.();
 			if (exclusive) return [exclusive];
 		}
+		// An explicitly supplied pin (even undefined) belongs to a separate owner, e.g. an advisor;
+		// never inherit the main session's active fallback role for it.
 		const pinned = options && "pinnedRole" in options ? options.pinnedRole : this.#activeRetryFallback?.role;
 		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint);
 		if (!pinned) return current ? [current] : [];
@@ -2250,7 +2250,14 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		// A per-call worker leaves its model only after a failed request, never on a usage forecast.
+		if (
+			!cfgRetryModelFallback.get(this.#host.settings) ||
+			this.#host.modelFallbackDisabled?.() ||
+			this.#host.exclusiveRetryFallbackRole?.()
+		) {
+			return false;
+		}
 
 		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
 		if (!fallback) return false;
@@ -2302,7 +2309,14 @@ export class TurnRecovery {
 	 * credential returns.
 	 */
 	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		// A per-call worker with no credential for its own model fails instead of silently running elsewhere.
+		if (
+			!cfgRetryModelFallback.get(this.#host.settings) ||
+			this.#host.modelFallbackDisabled?.() ||
+			this.#host.exclusiveRetryFallbackRole?.()
+		) {
+			return false;
+		}
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());

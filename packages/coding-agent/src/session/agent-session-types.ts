@@ -242,7 +242,10 @@ export interface AgentSessionConfig {
 	disableModelFallback?: boolean;
 	/** Never promote to a larger-context model; implied by {@link disableModelFallback}. */
 	disableContextPromotion?: boolean;
-	/** The only retry fallback chain the session walks, instead of the chains its model, role or provider would select. */
+	/**
+	 * The only retry fallback chain the session walks, instead of the chains its model, role or provider would
+	 * select, and only after a failed request: usage-aware and missing-credential fallback stay off.
+	 */
 	exclusiveRetryFallbackRole?: string;
 	/** Retry chain ownership when startup selected one of its fallback entries. */
 	initialRetryFallback?: InitialRetryFallbackState;

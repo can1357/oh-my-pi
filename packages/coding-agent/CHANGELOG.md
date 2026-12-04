@@ -5,7 +5,7 @@
 ### Added
 
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
-- Added `task.perCallModelFallbacks` (default `off`): `runtime` lets a per-call `model` subagent retry a failed request on approved models from the `retry.fallbackChains` entry for its own model, never the main loop's `default` chain, and revives on the model it last ran ([#21779](https://github.com/can1357/oh-my-pi/pull/21779) by [@Xytronix](https://github.com/Xytronix))
+- Added `task.perCallModelFallbacks` (default `off`): `runtime` lets a per-call `model` subagent retry a failed request on approved models from the `retry.fallbackChains` entry for its own model, never the main loop's `default` chain; usage forecasts and missing credentials never switch it, and revival starts on its spawn model ([#21779](https://github.com/can1357/oh-my-pi/pull/21779) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 

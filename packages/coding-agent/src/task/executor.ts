@@ -44,7 +44,6 @@ import {
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
 	resolveConfiguredModelPatterns,
-	resolveExactModelIdentity,
 	resolveExplicitModelRole,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
@@ -202,7 +201,6 @@ import {
 	type RetryFallbackChains,
 	resolveRetryFallbackChainKey,
 } from "../session/retry-fallback-chains";
-import { EPHEMERAL_MODEL_CHANGE_ROLE } from "../session/session-entries";
 import {
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionThresholdPercent,
@@ -430,20 +428,6 @@ function resolvePerCallRetryFallbackChain(
 		const resolved = resolveModelOverride([entry], modelRegistry, settings);
 		return !resolved.model || !disabledProviders.has(resolved.model.provider);
 	});
-}
-
-/**
- * The exact model a per-call worker last ran: the newest model change when it is a retry
- * fallback switch (including the switch back to its primary), else the identity its spawn saved.
- */
-export function lastRunPerCallModel(session: SessionManager, savedIdentity: string): string {
-	const branch = session.getBranch();
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index];
-		if (entry.type !== "model_change") continue;
-		return entry.role === EPHEMERAL_MODEL_CHANGE_ROLE ? entry.model : savedIdentity;
-	}
-	return savedIdentity;
 }
 
 function installSubagentRetryFallbackChain(args: {
@@ -5034,31 +5018,9 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 		// A session-local switch since spawn (a prewalk handoff) owns the model and effort: the
 		// transcript restores the effort, and the spawn selection only backs the model up when it is
 		// unavailable. The spawn's prewalk stays configured; the coordinator sees it was spent.
-		// A per-call worker never prepends a session-local switch: it revives on the exact model it
-		// last ran, which only an approved runtime fallback can have moved off its spawn model.
+		// A per-call worker never prepends a session-local switch: it revives on its spawn model, and a
+		// runtime fallback, like the main loop's, lasts only for the session that took it.
 		const sessionLocalModel = capture.perCallModel ? undefined : reopened.getSessionLocalModelChange()?.model;
-		let perCallModel: Model | undefined;
-		if (capture.perCallModel && capture.spec.options.model) {
-			try {
-				const saved = formatModelStringWithRouting(capture.spec.options.model);
-				const identity = lastRunPerCallModel(reopened, saved);
-				if (identity !== saved) {
-					const modelRegistry = capture.spec.options.modelRegistry;
-					await modelRegistry?.awaitBackgroundRefresh();
-					perCallModel = modelRegistry ? resolveExactModelIdentity(identity, modelRegistry) : undefined;
-					if (!perCallModel) {
-						throw new PerCallModelError(
-							`Cannot revive subagent "${id}": its per-call model ${identity} is no longer available. A per-call worker revives only on the exact model it last ran.`,
-						);
-					}
-					capture.spec.options.assertDispatchModel?.(perCallModel);
-				}
-			} catch (error) {
-				mcpFollower?.dispose();
-				await reopened.close();
-				throw error;
-			}
-		}
 		try {
 			try {
 				const options = buildSubagentSessionOptions(
@@ -5070,12 +5032,9 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				);
 				({ session: revived } = await createAgentSession({
 					...options,
+					// The live operator setting decides, as on cold revival.
 					...(capture.perCallModel
-						? {
-								...(perCallModel ? { model: perCallModel } : {}),
-								// The live operator setting decides, as on cold revival.
-								disableModelFallback: !perCallModelFallbacksEnabled(capture.settings.parent),
-							}
+						? { disableModelFallback: !perCallModelFallbacksEnabled(capture.settings.parent) }
 						: undefined),
 					...(sessionLocalModel
 						? {

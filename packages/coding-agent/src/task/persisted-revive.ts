@@ -39,7 +39,6 @@ import {
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
-	lastRunPerCallModel,
 	MEMORY_OFF_SETTINGS,
 	recordMCPToolGrants,
 	replayRevivedAgentStart,
@@ -282,12 +281,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
-			// A runtime fallback recorded since spawn replaces the spawn's model, never a similar one.
-			const identity = lastRunPerCallModel(reopened, init.perCallModelIdentity);
-			perCallModel = resolveExactModelIdentity(identity, spec.modelRegistry);
+			// A runtime fallback lasts only for the session that took it: revival starts on the spawn's model.
+			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
 			if (!perCallModel) {
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${identity} is no longer available. A per-call worker revives only on the exact model it last ran.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
 				);
 			}
 			// File definitions follow the live parent's discovery scope; a missing parent
@@ -510,7 +508,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
 	if (init.perCallModel) {
 		try {
-			const saved = formatModelStringWithRouting(perCallModel!);
+			const saved = init.perCallModelIdentity!;
 			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
 			if (identity !== saved) {
 				throw new PerCallModelError(

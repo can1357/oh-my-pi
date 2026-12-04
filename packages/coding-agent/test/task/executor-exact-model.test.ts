@@ -10,7 +10,6 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { lastRunPerCallModel } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { perCallModelFallbacksEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
@@ -40,6 +39,8 @@ async function runWorker(options: {
 	settings?: Settings;
 	assignment?: string;
 	setup?: (modelRegistry: ModelRegistry) => void;
+	/** Providers left without a credential. */
+	unkeyedProviders?: string[];
 }) {
 	const { model } = options;
 	const models = [model, ...(options.extraModels ?? [])];
@@ -57,6 +58,7 @@ async function runWorker(options: {
 		await dir.remove();
 	});
 	for (const provider of new Set(models.map(entry => entry.provider))) {
+		if (options.unkeyedProviders?.includes(provider)) continue;
 		authStorage.keys.setRuntime(provider, "test-key");
 	}
 	registerMockApi(sourceId);
@@ -372,21 +374,47 @@ describe("per-call runtime fallbacks", () => {
 		).toBe(false);
 	});
 
-	it.each([
-		{ label: "the newest fallback switch", entries: [["mock/backup", "fallback"]], expected: "mock/backup" },
-		{
-			label: "the saved identity after an explicit selection",
-			entries: [
-				["mock/backup", "fallback"],
-				["mock/other", "temporary"],
-			],
-			expected: "mock/failing",
-		},
-		{ label: "the saved identity without a switch", entries: [], expected: "mock/failing" },
-	])("revives on $label", ({ entries, expected }) => {
-		const session = SessionManager.inMemory("/tmp");
-		session.appendModelChange("mock/failing", "subagent:Worker");
-		for (const [model, role] of entries) session.appendModelChange(model, role);
-		expect(lastRunPerCallModel(session, "mock/failing")).toBe(expected);
+	it("never leaves the spawn model before a request fails, on depleted usage or a missing credential", async () => {
+		const runOn = async (primary: Model, setup?: (modelRegistry: ModelRegistry) => void) => {
+			const fallback = backup();
+			const result = await runWorker({
+				model: primary,
+				extraModels: [fallback],
+				perCallModel: `${primary.provider}/${primary.id}`,
+				unkeyedProviders: primary.provider === "mock" ? [] : [primary.provider],
+				settings: perCallSettings(primary, {
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 1,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"task.perCallModelFallbacks": "runtime",
+					modelRoles: { review: `${primary.provider}/${primary.id}`, backup: "mock/backup" },
+					"retry.fallbackChains": { [`${primary.provider}/${primary.id}`]: ["mock/backup"] },
+				}),
+				setup,
+			});
+			expect(fallback.calls).toHaveLength(0);
+			return result;
+		};
+
+		// Usage preflight reports the primary depleted: the request still goes to it.
+		const depleted = createMockModel({ id: "depleted", handler: () => ({ content: ["Primary answer."] }) });
+		const usage = await runOn(depleted, modelRegistry => {
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				options?.modelId === "depleted" ? { state: "depleted", accounts: [] } : { state: "healthy", accounts: [] },
+			);
+		});
+		expect(depleted.calls.length).toBeGreaterThan(0);
+		expect(usage.output).toBe("Primary answer.");
+
+		// No credential for the primary: the worker fails rather than running on the backup.
+		const unkeyed = createMockModel({
+			provider: "unkeyed",
+			id: "primary",
+			handler: () => ({ content: ["Primary answer."] }),
+		});
+		const missing = await runOn(unkeyed);
+		expect(unkeyed.calls).toHaveLength(0);
+		expect(missing.exitCode).not.toBe(0);
 	});
 });

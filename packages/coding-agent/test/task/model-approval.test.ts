@@ -25,7 +25,11 @@ import {
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "@oh-my-pi/pi-coding-agent/task/model-approval";
-import { cfgTaskPerCallModelAllow, perCallModelEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskPerCallModelAllow,
+	perCallModelEnabled,
+	perCallModelFallbacksEnabled,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentSource } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -571,6 +575,21 @@ describe("project settings and per-call grants", () => {
 			const settings = await load({ task: { perCallModel: operator } }, { task: { perCallModel: repository } });
 			expect(perCallModelEnabled(settings, "task")).toBe(task);
 			expect(perCallModelEnabled(settings, "eval")).toBe(evalCall);
+		},
+	);
+
+	it.each([
+		{ operator: "off", repository: "runtime", enabled: false },
+		{ operator: "runtime", repository: "off", enabled: false },
+		{ operator: "runtime", repository: undefined, enabled: true },
+	])(
+		"lets project task.perCallModelFallbacks $repository only narrow operator $operator",
+		async ({ operator, repository, enabled }) => {
+			const settings = await load(
+				{ task: { perCallModelFallbacks: operator } },
+				repository ? { task: { perCallModelFallbacks: repository } } : undefined,
+			);
+			expect(perCallModelFallbacksEnabled(settings)).toBe(enabled);
 		},
 	);
 

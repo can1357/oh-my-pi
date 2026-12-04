@@ -754,7 +754,8 @@ export interface CreateAgentSessionOptions {
 	disableContextPromotion?: boolean;
 	/**
 	 * The only retry fallback chain the session walks, instead of the chains its model, role or
-	 * provider would select. Per-call `model` subagents pin their `subagent:<id>` chain.
+	 * provider would select, and only after a failed request: usage-aware and missing-credential
+	 * fallback stay off. Per-call `model` subagents pin their `subagent:<id>` chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
 	/** Never opt requests into a provider's optional server-side model fallback. Per-call `model` subagents set it. */
