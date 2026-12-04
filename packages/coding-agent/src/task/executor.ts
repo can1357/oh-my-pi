@@ -114,6 +114,7 @@ import {
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	type TaskEffort,
+	type ThinkingLevelCeiling,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ContextFileEntry, ToolSession } from "../tools";
@@ -4927,6 +4928,33 @@ export async function replayRevivedAgentStart(session: AgentSession): Promise<vo
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
 }
 
+/** Inputs of a spawn's {@link createDispatchModelGuard}; each field is plain data or process-wide state. */
+interface DispatchModelGuardInputs {
+	/** `models.offline`: the provider every dispatch must use; `null` when no parent provider resolved. */
+	allowedProvider: string | null | undefined;
+	perCallModelGrants: PerCallModelGrants | undefined;
+	modelRegistry: ModelRegistry;
+	effortCeiling: ThinkingLevelCeiling | undefined;
+}
+
+/**
+ * Dispatch-model guard for a spawn's {@link SubagentSessionSpec}. The spec outlives the run inside
+ * the lifecycle reviver, so the guard is built at module scope: a closure created inside the run
+ * would keep the run's scope — its monitor and the session it disposes on park — reachable.
+ */
+function createDispatchModelGuard(inputs: DispatchModelGuardInputs): (model: Model) => void {
+	const { allowedProvider, perCallModelGrants, modelRegistry, effortCeiling } = inputs;
+	return model => {
+		if (allowedProvider !== undefined && model.provider !== allowedProvider) {
+			throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
+		}
+		if (perCallModelGrants) {
+			assertPerCallModelApproved(model, perCallModelGrants, modelRegistry);
+			assertModelFitsTaskEffortCeiling(model, effortCeiling);
+		}
+	};
+}
+
 /**
  * Lifecycle reviver for a parked subagent: park closed the JSONL writer, so reopening takes the
  * single-writer lock cleanly and restores the full message history (createAgentSession →
@@ -5654,15 +5682,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
-								assertDispatchModel: (dispatchModel: Model) => {
-									if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
-										throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
-									}
-									if (perCallModelGrants) {
-										assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
-										assertModelFitsTaskEffortCeiling(dispatchModel, spawnEffortCeiling);
-									}
-								},
+								assertDispatchModel: createDispatchModelGuard({
+									allowedProvider,
+									perCallModelGrants,
+									modelRegistry,
+									effortCeiling: spawnEffortCeiling,
+								}),
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
 								disableServerSideFallback: true,
 							}
