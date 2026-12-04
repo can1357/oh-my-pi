@@ -2,12 +2,11 @@
 
 ## [Unreleased]
 
-## [19.4.4] - 2026-12-04
 ### Changed
 
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
-- `/settings` now explains that turning off Todo Reminders also turns off Mid-Run Todo Nudges ([#21649](https://github.com/can1357/oh-my-pi/pull/21649) by [@freeformz](https://github.com/freeformz))
-- `--help` lists OpenCode Zen and Umans AI Coding Plan under their new names, OpenCode Console and Umans AI
+
+## [19.4.4] - 2026-12-04
 
 ### Added
 
