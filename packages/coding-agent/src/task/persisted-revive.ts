@@ -34,6 +34,7 @@ import {
 	createSubagentSettings,
 	type ExplicitBuildModel,
 	type LegacyBuildModel,
+	MEMORY_OFF_SETTINGS,
 	perCallModelAssertion,
 	RevivedModels,
 	reopenParkedSubagent,
@@ -814,6 +815,7 @@ export function tighterLimit(stored: number | undefined, live: number): number {
 function legacySubagentSettings(id: string, init: PersistedSessionInit, parent: Settings): SpawnSpecSettings {
 	const overrides: SubagentOverlayOverrides = { ...subagentLspWritethroughSettings(parent) };
 	if (init.readSummarize === false) overrides["read.summarize.enabled"] = false;
+	if (init.memory === false) Object.assign(overrides, MEMORY_OFF_SETTINGS);
 	if (init.advisor) {
 		overrides["advisor.enabled"] = true;
 		// `"on"` = advisor-role model, anything else = the pattern stamped onto this session's

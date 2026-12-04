@@ -1431,6 +1431,12 @@ export function subagentLspWritethroughSettings(settings: Settings): Readonly<Su
 		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
 }
 
+/** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
+export const MEMORY_OFF_SETTINGS: Readonly<SubagentOverlayOverrides> = {
+	"memory.backend": "off",
+	"autolearn.enabled": false,
+};
+
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
 	overrides?: Readonly<SubagentOverlayOverrides>,
@@ -1515,6 +1521,8 @@ export const SUBAGENT_OVERLAY_SETTINGS = [
 	"tools.approvalMode",
 	"advisor.enabled",
 	"read.summarize.enabled",
+	"memory.backend",
+	"autolearn.enabled",
 	"lsp.formatOnWrite",
 	"lsp.diagnosticsOnWrite",
 	"lsp.diagnosticsOnEdit",
@@ -4745,6 +4753,8 @@ export interface SubagentPromptInputs {
 	planReference: string;
 	planReferencePath: string;
 	worktree: string;
+	/** Session cwd file tools resolve relative paths against; rendered for non-isolated runs. */
+	cwd: string;
 	/** Whether the session has a `yield` tool; selects the Completion protocol. */
 	structured: boolean;
 	outputSchema: unknown;
@@ -4962,6 +4972,8 @@ export async function createSubagentSession(input: SubagentCreateInput): Promise
 	if (live.parentArtifactManager) sessionManager.adoptArtifactManager(live.parentArtifactManager);
 	const inputs: SubagentPromptInputs = {
 		...spec.prompt,
+		// The cwd the session's file tools resolve against: the policy's, at a cold revive the live root's.
+		cwd: spec.policy.cwd ?? "",
 		outputSchema: spec.prompt.outputSchema,
 		ircRoot: {},
 		ircRenders: input.ircRenders,
@@ -5373,6 +5385,7 @@ function subagentSystemPrompt(
 			planReference: inputs.planReference,
 			planReferencePath: inputs.planReferencePath,
 			worktree: inputs.worktree,
+			cwd: inputs.cwd,
 			structured: inputs.structured,
 			outputSchema: inputs.outputSchema,
 			outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
@@ -5862,6 +5875,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		...subagentLspWritethroughSettings(settings),
 	};
 	if (agent.readSummarize === false) overrides["read.summarize.enabled"] = false;
+	if (agent.memory === false) Object.assign(overrides, MEMORY_OFF_SETTINGS);
 	// Isolated runs must not expose roots outside the worktree.
 	if (worktree !== undefined) overrides["workspace.additionalDirectories"] = [];
 	if (advisorSelection) overrides["advisor.enabled"] = true;
@@ -6589,6 +6603,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
+				memory: agent.memory,
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,

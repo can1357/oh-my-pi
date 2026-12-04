@@ -40,7 +40,7 @@ import { journalCompletion } from "../session/model-usage-journal";
 import { AUTO_THINKING, type TaskEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
@@ -623,9 +623,7 @@ export async function resolveEffectiveSubagentPolicy(
 		enableLsp: !planMode && (request.enableLsp ?? request.session.enableLsp ?? true),
 		enableIrc:
 			!planMode &&
-			(request.enableIrc ??
-				(request.session.enableIrc !== false &&
-					isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
+			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
 }
@@ -733,6 +731,7 @@ function resolveAutoloadSkills(skills: NonNullable<ExecutorOptions["skills"]>, a
  * own policy over them (a restricted contract, MCP off).
  */
 export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInputs {
+	const hidden = session.hiddenSkillNames;
 	return {
 		costGate: session.costGate,
 		getApiKey: session.getApiKey,
@@ -750,7 +749,10 @@ export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInp
 		mcpManager: session.mcpManager,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,
-		skills: [...(session.skills ?? [])],
+		// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
+		skills: (session.skills ?? []).map(skill =>
+			hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
+		),
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
 		rules: session.rules,

@@ -691,6 +691,19 @@ export const cfgTuiTitleState = register({
 	},
 });
 
+export const cfgTuiTitlePrefix = register({
+	id: "tui.titlePrefix",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Terminal Title Prefix",
+		description:
+			"Text put before omp's terminal title (e.g. an emoji per profile, '🔵 π > project'); empty for none. An extension's own title is shown as is",
+	},
+});
+
 export const cfgTuiTitleSpinner = register({
 	id: "tui.titleSpinner",
 	type: "enum",

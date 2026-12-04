@@ -91,11 +91,14 @@ export type SpawnSpecIdentity = Pick<
 	"agentId" | "agentName" | "agentDisplayName" | "parentAgentId" | "parentTaskPrefix"
 >;
 
-/** Prompt inputs that only the live process holds; the spec does not store them. */
-type ProcessLocalPromptKeys = "ircRoot" | "ircRenders";
+/**
+ * Prompt inputs the spec does not store: the roster state only the live process holds, and the cwd, which every
+ * build takes from the policy it builds with (at a cold revive the live root's).
+ */
+type UnstoredPromptKeys = "ircRoot" | "ircRenders" | "cwd";
 
 /** The inputs of the subagent's own prompt block. */
-export interface SpawnSpecPrompt extends Omit<SubagentPromptInputs, ProcessLocalPromptKeys | "outputSchema"> {
+export interface SpawnSpecPrompt extends Omit<SubagentPromptInputs, UnstoredPromptKeys | "outputSchema"> {
 	outputSchema?: JsonValue;
 }
 
@@ -212,7 +215,7 @@ type SpawnSpecOptionKeys =
 export interface SpawnSpecInputs {
 	/** The session options the spawn built, with its effort ceiling as the level the spec stores. */
 	options: Pick<CreateAgentSessionOptions, SpawnSpecOptionKeys> & { thinkingLevelCeiling?: Effort };
-	prompt: Omit<SubagentPromptInputs, ProcessLocalPromptKeys>;
+	prompt: Omit<SubagentPromptInputs, UnstoredPromptKeys>;
 	wake: IrcWakeTurnMonitorOptions;
 	/** Identity (`formatModelStringWithRouting`) of the model the session started on; null when none. */
 	model: string | null;
@@ -545,6 +548,7 @@ function isAgent(value: unknown): value is SpawnSpecAgent {
 				structured: isBoolean,
 				autoloadSkills: isStringArray,
 				readSummarize: isBoolean,
+				memory: isBoolean,
 				prewalk: isBooleanOrString,
 				advisor: isBooleanOrString,
 				filePath: isString,

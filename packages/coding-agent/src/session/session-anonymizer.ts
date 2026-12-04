@@ -107,6 +107,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"readOnly",
 		"restrictToolNames",
 		"readSummarize",
+		"memory",
 		"isolated",
 		"streamIndex",
 		"errorStatus",
