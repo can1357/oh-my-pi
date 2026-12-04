@@ -119,7 +119,8 @@ describe("terminal identity", () => {
 	it.each([
 		[{ TERM_PROGRAM: "vscode" }, false],
 		[{ KITTY_WINDOW_ID: "1", TERM_PROGRAM: "vscode", VSCODE_PID: "1" }, false],
-		[{ VSCODE_PID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
+		[{ VSCODE_PID: "1", TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, false],
+		[{ TERM_PROGRAM: "vscode", TMUX: "/tmp/t,1,0" }, false],
 		[{ TERM_PROGRAM: "ghostty" }, true],
 		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
 	] as const)("replays prompt marks for %j: %s", (env, expected) => {
