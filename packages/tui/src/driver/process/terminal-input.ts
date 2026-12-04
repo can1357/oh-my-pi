@@ -281,7 +281,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	#startup = false;
 	/** Cursor reports the emoji width probe collected; null when no probe is pending. */
 	#emojiProbe: { row: number; col: number }[] | null = null;
-	#lastRestore = "";
 	#lastIdempotentRestore = "";
 	#lastPopRestore = "";
 
@@ -375,7 +374,6 @@ export class ProcessTerminalInput implements TerminalInput {
 	async start(): Promise<void> {
 		if (this.#started) return;
 		this.#started = true;
-		this.#lastRestore = "";
 		this.#lastIdempotentRestore = "";
 		this.#lastPopRestore = "";
 		this.#enterRawMode();
@@ -485,27 +483,20 @@ export class ProcessTerminalInput implements TerminalInput {
 
 		const idempotentRestore = this.#idempotentRestoreSequence();
 		const popRestore = this.#popRestoreSequence();
-		const restore = `${idempotentRestore}${popRestore}`;
 		this.#lastIdempotentRestore = idempotentRestore;
 		this.#lastPopRestore = popRestore;
-		this.#lastRestore = restore;
-		this.#port.write(restore);
+		this.#port.write(`${idempotentRestore}${popRestore}`);
 		this.#cursorShape = undefined;
 		this.#progress = false;
 		this.#cancelProgress = null;
 		this.#rearmPaste = false;
 	}
 
-	restoreSequence(): string {
-		return this.#started ? this.#restoreSequence() : this.#lastRestore;
-	}
-
-	idempotentRestoreSequence(): string {
-		return this.#started ? this.#idempotentRestoreSequence() : this.#lastIdempotentRestore;
-	}
-
-	popRestoreSequence(): string {
-		return this.#started ? this.#popRestoreSequence() : this.#lastPopRestore;
+	restoreSequence(options?: { readonly idempotentOnly?: boolean }): string {
+		const idempotent = this.#started ? this.#idempotentRestoreSequence() : this.#lastIdempotentRestore;
+		if (options?.idempotentOnly) return idempotent;
+		const pop = this.#started ? this.#popRestoreSequence() : this.#lastPopRestore;
+		return `${idempotent}${pop}`;
 	}
 
 	stdinListeners(): TerminalStdinListenerMap {
@@ -720,10 +711,6 @@ export class ProcessTerminalInput implements TerminalInput {
 		if (this.#titlePushed) out += "\x1b[23;0t";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
-	}
-
-	#restoreSequence(): string {
-		return `${this.#idempotentRestoreSequence()}${this.#popRestoreSequence()}`;
 	}
 
 	readonly #onExit = (): void => {

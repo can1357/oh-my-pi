@@ -408,6 +408,61 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		}
 	};
 
+	const finishPendingWrites = (sync: boolean, queued: QueuedBytes): SyncWritesResult => {
+		if (retryTimer !== undefined) {
+			clearTimeout(retryTimer);
+			retryTimer = undefined;
+		}
+		const parts = writeError === undefined ? unsent() : [];
+		let unsentBytes = 0;
+		for (const part of parts) unsentBytes += part.byteLength;
+		let result: SyncWritesResult = "flushed";
+		if (!sync) {
+			if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
+			if (inFlightBytes > 0) needsSyncReset = true;
+			result = unsentBytes > 0 ? "dropped" : "in-flight";
+		} else if (queued === "flush") {
+			if (inFlightBytes > 0) {
+				if (unsentBytes > 0) {
+					const resetBuf = Buffer.from(STREAM_RESET, "utf8");
+					try {
+						writeSyncAll(fd, Buffer.concat([resetBuf, ...parts], resetBuf.byteLength + unsentBytes));
+					} catch (err) {
+						writeError = err;
+					}
+				} else {
+					needsSyncReset = true;
+				}
+				syncReplayTail = STREAM_RESET;
+				result = "in-flight";
+			} else if (unsentBytes > 0) {
+				try {
+					writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
+				} catch (err) {
+					writeError = err;
+				}
+			}
+		} else if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) {
+			if (unsentBytes > 0) {
+				try {
+					writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
+				} catch (err) {
+					writeError = err;
+				}
+			}
+		} else {
+			needsSyncReset = true;
+			if (inFlightBytes > 0) syncReplayTail = STREAM_RESET;
+			result = unsentBytes > 0 ? "dropped" : "in-flight";
+		}
+		queueGen++;
+		queue.length = 0;
+		headOffset = 0;
+		queuedBytes = 0;
+		resolveWaiters(drainWaiters);
+		if (inFlightBytes === 0) resolveWaiters(flushWaiters);
+		return result;
+	};
 	return {
 		write(data) {
 			if (writeError !== undefined) throw writeError;
@@ -418,18 +473,19 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				for (const chunk of chunks) stream.write(chunk);
 				return;
 			}
+			const takePrefix = (): string => {
+				if (!needsSyncReset) return "";
+				needsSyncReset = false;
+				return STREAM_RESET;
+			};
 			if (syncMode) {
 				try {
-					const resetPrefix = needsSyncReset ? STREAM_RESET : "";
-					needsSyncReset = false;
-					let prefixApplied = false;
 					for (const chunk of chunks) {
 						if (chunk.length === 0) continue;
-						const hadPrefix = !prefixApplied && resetPrefix.length > 0;
-						const payload = hadPrefix ? `${resetPrefix}${chunk}` : chunk;
-						prefixApplied = true;
+						const prefix = takePrefix();
+						const payload = prefix ? `${prefix}${chunk}` : chunk;
 						if (inFlightBytes > 0 && syncReplayTail.length + payload.length <= SMALL_SYNC_TAIL_BYTES) {
-							syncReplayTail += hadPrefix && syncReplayTail === STREAM_RESET ? chunk : payload;
+							syncReplayTail += prefix && syncReplayTail === STREAM_RESET ? chunk : payload;
 						}
 						writeSyncAll(fd, Buffer.from(payload, "utf8"));
 					}
@@ -439,16 +495,10 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 				}
 				return;
 			}
-			const resetPrefix = needsSyncReset ? STREAM_RESET : "";
-			let prefixApplied = false;
 			for (const chunk of chunks) {
 				if (chunk.length === 0) continue;
-				const payload = !prefixApplied && resetPrefix.length > 0 ? `${resetPrefix}${chunk}` : chunk;
-				if (!prefixApplied && resetPrefix.length > 0) {
-					needsSyncReset = false;
-					prefixApplied = true;
-				}
-				const buf = Buffer.from(payload, "utf8");
+				const prefix = takePrefix();
+				const buf = Buffer.from(prefix ? `${prefix}${chunk}` : chunk, "utf8");
 				queue.push(buf);
 				queuedBytes += buf.byteLength;
 			}
@@ -479,75 +529,11 @@ export function streamSink(stream: TtyStream = process.stdout, options: StreamSi
 		},
 		syncWrites(queued) {
 			syncMode = true;
-			if (retryTimer !== undefined) {
-				clearTimeout(retryTimer);
-				retryTimer = undefined;
-			}
-			const parts = writeError === undefined ? unsent() : [];
-			let unsentBytes = 0;
-			for (const part of parts) unsentBytes += part.byteLength;
-			let result: SyncWritesResult = "flushed";
-			if (queued === "flush") {
-				if (inFlightBytes > 0) {
-					if (unsentBytes > 0) {
-						const resetBuf = Buffer.from(STREAM_RESET, "utf8");
-						try {
-							writeSyncAll(fd, Buffer.concat([resetBuf, ...parts], resetBuf.byteLength + unsentBytes));
-						} catch (err) {
-							writeError = err;
-						}
-						syncReplayTail = STREAM_RESET;
-					} else {
-						needsSyncReset = true;
-						syncReplayTail = STREAM_RESET;
-					}
-					result = "in-flight";
-				} else if (unsentBytes > 0) {
-					try {
-						writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
-					} catch (err) {
-						writeError = err;
-					}
-				}
-			} else if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) {
-				if (unsentBytes > 0) {
-					try {
-						writeSyncAll(fd, Buffer.concat(parts, unsentBytes));
-					} catch (err) {
-						writeError = err;
-					}
-				}
-			} else {
-				needsSyncReset = true;
-				if (inFlightBytes > 0) syncReplayTail = STREAM_RESET;
-				result = unsentBytes > 0 ? "dropped" : "in-flight";
-			}
-			queueGen++;
-			queue.length = 0;
-			headOffset = 0;
-			queuedBytes = 0;
-			resolveWaiters(drainWaiters);
-			if (inFlightBytes === 0) resolveWaiters(flushWaiters);
-			return result;
+			return finishPendingWrites(true, queued);
 		},
 		dropQueued() {
 			if (!useAsyncFd) return "flushed";
-			if (retryTimer !== undefined) {
-				clearTimeout(retryTimer);
-				retryTimer = undefined;
-			}
-			const parts = writeError === undefined ? unsent() : [];
-			let unsentBytes = 0;
-			for (const part of parts) unsentBytes += part.byteLength;
-			if (inFlightBytes === 0 && unsentBytes <= SMALL_SYNC_TAIL_BYTES) return "flushed";
-			if (inFlightBytes > 0) needsSyncReset = true;
-			queueGen++;
-			queue.length = 0;
-			headOffset = 0;
-			queuedBytes = 0;
-			resolveWaiters(drainWaiters);
-			if (inFlightBytes === 0) resolveWaiters(flushWaiters);
-			return unsentBytes > 0 ? "dropped" : "in-flight";
+			return finishPendingWrites(false, "drop");
 		},
 		asyncWrites() {
 			syncMode = false;

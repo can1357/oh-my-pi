@@ -64,11 +64,7 @@ export interface TerminalInput extends Pick<
 	/** Quiesce input and consume trailing replies in raw mode before a graceful or fatal handoff. */
 	drainInput?(flush: () => Promise<void>): Promise<void>;
 	/** Restore sequence for terminal input modes (cached after stop). */
-	restoreSequence?(): string;
-	/** Idempotent mode-reset portion of {@link restoreSequence} (cached after stop). */
-	idempotentRestoreSequence?(): string;
-	/** Stack-popping portion of {@link restoreSequence} (cached after stop). */
-	popRestoreSequence?(): string;
+	restoreSequence?(options?: { readonly idempotentOnly?: boolean }): string;
 	/** Stdin listeners owned by this input half while started. */
 	stdinListeners?(): TerminalStdinListenerMap;
 	/** Relinquish stdin synchronously (also works when a drain is in progress). */
