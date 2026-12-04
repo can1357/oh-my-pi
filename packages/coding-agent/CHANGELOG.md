@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
+- Fixed secret obfuscation gaps across compaction, advisors, judges, Spotlight, eval, memory pipelines, subagent/session lifecycle, and share/debug bundles ([#21790](https://github.com/can1357/oh-my-pi/pull/21790) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.4] - 2026-12-04
 
