@@ -363,6 +363,18 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.saved()?.format).toBe("none");
 	});
 
+	it("does not learn plain requests from an overloaded host that serves the plain control", async () => {
+		await using temp = await TempDir.create("@thinking-probe-");
+		const thinkingFields = (body: Record<string, unknown>) =>
+			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
+		const overloaded = () => Response.json({ error: { message: "Service overloaded" } }, { status: 503 });
+		const test = probe(temp, body =>
+			isCapabilityProbe(body) && thinkingFields(body) ? overloaded() : chatSuccess(),
+		);
+		await test.run(Effort.High);
+		expect(test.saved()).toBeUndefined();
+	});
+
 	it("does not learn anything from 5xx answers when the plain control fails too", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
 		const test = probe(temp, body =>

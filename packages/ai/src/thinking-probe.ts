@@ -102,8 +102,10 @@ interface ProbeOutcome {
 }
 
 /**
- * `"server-error"`: the host answered 5xx. Inconclusive alone; the enable probe counts it as a
- * rejection only beside an accepted plain control, where the thinking fields are the difference.
+ * `"server-error"`: the host answered 500 or 501, a failure on the request itself; an overloaded or
+ * unreachable upstream (502-504, 529) is plain inconclusive. Inconclusive alone too; the enable probe
+ * counts it as a rejection only beside an accepted plain control, where the thinking fields are the
+ * difference.
  */
 type ProbeResult = ProbeOutcome | "server-error" | undefined;
 
@@ -159,7 +161,7 @@ async function probeRequest<TApi extends Api>(
 		}).result();
 		options.signal?.throwIfAborted();
 		if (responseStatus === 400 || responseStatus === 422) return { accepted: false, observed: false };
-		if (responseStatus !== undefined && responseStatus >= 500) return "server-error";
+		if (responseStatus === 500 || responseStatus === 501) return "server-error";
 		if (result.stopReason === "error" || result.stopReason === "aborted") return undefined;
 		const observed =
 			(result.usage.reasoningTokens ?? 0) > 0 ||
@@ -171,7 +173,7 @@ async function probeRequest<TApi extends Api>(
 		options.signal?.throwIfAborted();
 		const status = responseStatus ?? AIError.status(error);
 		if (status === 400 || status === 422) return { accepted: false, observed: false };
-		if (status !== undefined && status >= 500) return "server-error";
+		if (status === 500 || status === 501) return "server-error";
 		return undefined;
 	} finally {
 		controller.abort();
@@ -289,9 +291,9 @@ async function probe<TApi extends Api>(
 			attempts.push(result);
 			probed.get(job.format)?.push(result);
 		}
-		// With the plain control served, a format the host only ever answered with 5xx fails on its
+		// With the plain control served, a format the host only ever answered with 500/501 fails on its
 		// own fields (a relay forwarding unknown fields as SDK kwargs crashes instead of answering 400).
-		// A 5xx beside an accepted tier of the same format stays inconclusive.
+		// A 500/501 beside an accepted tier of the same format stays inconclusive.
 		if (baseline?.accepted) {
 			for (const rejected of serverErrors) {
 				if (rowsOf(rejected.format).some(attempt => attempt.accepted)) continue;
