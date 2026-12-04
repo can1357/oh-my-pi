@@ -409,7 +409,10 @@ function checkClickActionable(
 	};
 	// A label's own checkbox or radio lying over it takes the label's left click in its place.
 	const control =
-		viaLabel && throughLabel && element.control?.matches('input[type="checkbox"], input[type="radio"]')
+		viaLabel &&
+		throughLabel &&
+		element.tagName === "LABEL" &&
+		element.control?.matches('input[type="checkbox"], input[type="radio"]')
 			? element.control
 			: null;
 	const forwarded = viaLabel && Array.from(element.labels ?? []).some(forwardedBy);
@@ -774,7 +777,8 @@ export async function clickElement(
 			// label, from the control lying over its label, or past a closed shadow root that stopped them.
 			const owner = el as unknown as PageElement;
 			const checkable = 'input[type="checkbox"], input[type="radio"]';
-			const box = owner.matches(checkable) ? owner : owner.control?.matches(checkable) ? owner.control : null;
+			const control = owner.tagName === "LABEL" ? owner.control : null;
+			const box = owner.matches(checkable) ? owner : control?.matches(checkable) ? control : null;
 			const wasChecked = box?.checked;
 			const state = {
 				get detached() {
@@ -806,8 +810,10 @@ export async function clickElement(
 			};
 			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
 			// the window's sees an event a page handler stops before it reaches the target. A label's control lying
-			// over it takes its click, even one that leaves the control's state as it was, so it is listened on too.
-			const listened = box && box !== owner ? [target, box as unknown as typeof target] : [target];
+			// over it, or a hidden control's label, takes the click in its place, even one that leaves the control's
+			// state as it was, so those are listened on too.
+			const standIns = box === owner ? Array.from(owner.labels ?? []) : box ? [box] : [];
+			const listened = [target, ...standIns.map(node => node as unknown as typeof target)];
 			const onPage = (event: InputEvent) => {
 				const path = event.composedPath();
 				if (listened.some(node => path.includes(node))) record(event);
