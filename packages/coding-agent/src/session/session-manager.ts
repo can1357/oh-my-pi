@@ -3694,11 +3694,16 @@ export class SessionManager {
 	 * Refuse a caller-chosen id that this process has just claimed for a new session when a saved session carries it.
 	 * The claim refuses a process that holds the id, but not one that saved a session under it and exited after the
 	 * caller's check: that process left the lease free, and its file names another path. Gives up the claim
-	 * (`release`) before it throws.
-	 * @throws SessionIdError when a saved session in `sessionDir` or in any project's sessions carries the id.
+	 * (`release`) before it throws, also when the lookup itself fails.
+	 * @throws SessionIdError when a saved session in `sessionDir` or in any project's sessions carries the id; the
+	 *   lookup's own error when it cannot read them.
 	 */
 	async #refuseSavedSessionId(sessionId: string, sessionDir: string, release: () => void): Promise<void> {
-		if ((await findSavedSessionId(sessionId, sessionDir, this.#storage)) === undefined) return;
+		const saved = await findSavedSessionId(sessionId, sessionDir, this.#storage).catch((err: unknown) => {
+			release();
+			throw err;
+		});
+		if (saved === undefined) return;
 		release();
 		throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 	}

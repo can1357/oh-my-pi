@@ -15,10 +15,10 @@ import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-codin
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveExplicitSessionId, SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { readTerminalBreadcrumbEntry, sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
 import { getCustomSessionFilesDir, getTerminalSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
@@ -306,6 +306,47 @@ describe("caller-chosen session ids and the terminal's breadcrumb", () => {
 		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
 		await resumed.close();
 		expect({ named, resumedSession }).toEqual({ named: file, resumedSession: { sessionFile: file, entries: 1 } });
+	});
+});
+
+describe("a caller-chosen id whose saved-session lookup fails after the claim", () => {
+	/** File storage whose listing of the sessions saved under `failingId` fails, as an I/O error would. */
+	class FailingLookupStorage extends FileSessionStorage {
+		#failingId: string;
+		constructor(failingId: string) {
+			super();
+			this.#failingId = failingId;
+		}
+		override listFilesSync(dir: string, pattern: string): string[] {
+			if (pattern === `*_${this.#failingId}.jsonl`) {
+				throw Object.assign(new Error(`EIO: i/o error, scandir '${dir}'`), { code: "EIO" });
+			}
+			return super.listFilesSync(dir, pattern);
+		}
+	}
+
+	it("gives up the launch's claim, so a later launch can use the id", async () => {
+		const id = crypto.randomUUID();
+		const failure = await rejectionOf(
+			SessionManager.createWithSessionId(cwd, sessionDir, id, new FailingLookupStorage(id)),
+		);
+		expect({ failure, leaseHeld: isSessionLeaseHeld(id) }).toMatchObject({
+			failure: { code: "EIO" },
+			leaseHeld: false,
+		});
+		expect((await launch({ sessionId: id })).getSessionId()).toBe(id);
+	});
+
+	it("gives up a direct claim, so the id stays available", async () => {
+		const id = crypto.randomUUID();
+		const manager = SessionManager.create(cwd, sessionDir, new FailingLookupStorage(id));
+		opened.push(manager);
+		const failure = await rejectionOf(manager.claimSessionIdForNewSession(id, { sessionDir }));
+		expect({ failure, leaseHeld: isSessionLeaseHeld(id) }).toMatchObject({
+			failure: { code: "EIO" },
+			leaseHeld: false,
+		});
+		expect(await resolveExplicitSessionId(id, { sessionDir, resume: "never" })).toBe("create");
 	});
 });
 
