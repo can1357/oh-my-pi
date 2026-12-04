@@ -106,7 +106,14 @@ function installPromiseCombinatorTracking(): void {
 			const scope = promiseCombinatorTracking.getStore();
 			return scope ? scope.promise : descriptor.value;
 		},
-		set(value: PromiseConstructor) {
+		set(this: unknown, value: PromiseConstructor) {
+			// JavaScriptCore calls this setter without a receiver for a bare `Promise = …` and with the global for
+			// `globalThis.Promise = …`. Any other receiver inherits from the global, and the data property this
+			// accessor stands in for would have given that object its own `Promise`.
+			if (this !== undefined && this !== globalThis) {
+				Object.defineProperty(this, "Promise", { value, writable: true, enumerable: true, configurable: true });
+				return;
+			}
 			const scope = promiseCombinatorTracking.getStore();
 			if (scope) scope.promise = value;
 			else descriptor.value = value;
