@@ -191,6 +191,8 @@ export interface SettingsGatedToolDelta {
 	readonly removed: readonly string[];
 	/** Tool command state after following `tools.commands`; undefined while mounting is off. */
 	readonly toolCommands: ToolCommandState | undefined;
+	/** Reconcile-owned system-prompt inputs (e.g. `security.enabled`) whose live value changed since the last build. */
+	readonly changedPromptInputs?: readonly string[];
 }
 
 /**
@@ -2940,10 +2942,11 @@ export class SessionTools {
 	/**
 	 * Re-resolves settings-gated tools (built-in factories, image/speech generation,
 	 * tool command mounting) against live settings: registers newly allowed tools,
-	 * unregisters disallowed ones, and reapplies the enabled set. By default the
-	 * prompt is rebuilt whenever the reconciled tool set or any live tool metadata
-	 * changed (never freezing an explicit settings edit), while no-op edits that
-	 * leave the rendered tool signature identical skip the rebuild. With
+	 * unregisters disallowed ones, and reapplies the enabled set. By default, any
+	 * registry, tool-command, or reconcile-owned prompt-input delta forces a single
+	 * prompt rebuild (keeping mounted command catalogs, inactive built-in provenance,
+	 * and prompt flags in sync), while empty-delta reconciles use `"on-change"` so
+	 * live tool metadata edits still rebuild without rebuilding on true no-ops. With
 	 * `refreshPrompt: false` (judge rejections, role edits) the change is applied
 	 * as an implicit one: a no-op delta returns early, and a prefix-bound
 	 * transcript keeps its prompt while the roster change rides its notices.
@@ -2970,8 +2973,14 @@ export class SessionTools {
 				this.#toolCommands = delta.toolCommands;
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
-			if (!refreshPrompt && !toolCommandChanged && delta.added.length === 0 && delta.removed.length === 0) return;
-			await this.#applyActiveToolsByName([...enabled], refreshPrompt ? "on-change" : "implicit");
+			const hasDelta =
+				toolCommandChanged ||
+				delta.added.length > 0 ||
+				delta.removed.length > 0 ||
+				(delta.changedPromptInputs?.length ?? 0) > 0;
+			if (!refreshPrompt && !hasDelta) return;
+			const refreshMode: PromptRefreshMode = !refreshPrompt ? "implicit" : hasDelta ? "force" : "on-change";
+			await this.#applyActiveToolsByName([...enabled], refreshMode);
 		});
 	}
 

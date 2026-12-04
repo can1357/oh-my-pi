@@ -7,6 +7,7 @@ import type { AgentToolResult, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -30,7 +31,12 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
-import { cfgSecurityEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import {
+	cfgFindEnabled,
+	cfgSecurityEnabled,
+	cfgSpeechgenEnabled,
+	cfgToolsCommands,
+} from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
@@ -1356,15 +1362,85 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getActiveToolNames()).not.toContain("task");
 	});
 
-	it("refreshes security:// prompt guidance when security.enabled changes even if security_scan is excluded", async () => {
-		const settings = Settings.isolated({ "tools.commands": false });
-		cfgSecurityEnabled.override(settings, false);
-		const session = await open({ settings, toolNames: ["read"] });
-		expect(session.systemPrompt.join("\n")).not.toContain("security://");
+	it("refreshes security:// prompt guidance once per security.enabled change whether security_scan is selected or excluded", async () => {
+		const excludedSettings = Settings.isolated({ "tools.commands": false });
+		cfgSecurityEnabled.override(excludedSettings, false);
+		let excludedBuilds = 0;
+		const excluded = await open({
+			settings: excludedSettings,
+			toolNames: ["read"],
+			systemPrompt: blocks => {
+				excludedBuilds++;
+				return blocks;
+			},
+		});
+		expect(promptText(excluded)).not.toContain("security://");
+		const excludedBefore = excludedBuilds;
 
-		cfgSecurityEnabled.override(settings, true);
-		await Promise.resolve();
+		cfgSecurityEnabled.override(excludedSettings, true);
+		await excluded.reconcileBuiltinTools();
+		expect(excludedBuilds).toBe(excludedBefore + 1);
+		expect(promptText(excluded)).toContain("security://");
+
+		const selectedSettings = Settings.isolated({ "tools.commands": false });
+		cfgSecurityEnabled.override(selectedSettings, false);
+		let selectedBuilds = 0;
+		const selected = await open({
+			settings: selectedSettings,
+			systemPrompt: blocks => {
+				selectedBuilds++;
+				return blocks;
+			},
+		});
+		expect(selected.getActiveToolNames()).not.toContain("security_scan");
+		const selectedBefore = selectedBuilds;
+
+		cfgSecurityEnabled.override(selectedSettings, true);
+		await selected.reconcileBuiltinTools();
+		expect(selectedBuilds).toBe(selectedBefore + 1);
+		expect(selected.getActiveToolNames()).toContain("security_scan");
+		expect(promptText(selected)).toContain("security://");
+	});
+
+	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
+		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
+		const session = await open({ settings });
+		expect(mountedNames(session)).toContain("tts");
+		expect(promptText(session)).toContain("`tts`");
+
+		cfgSpeechgenEnabled.override(settings, false);
 		await session.reconcileBuiltinTools();
-		expect(session.systemPrompt.join("\n")).toContain("security://");
+		expect(mountedNames(session)).not.toContain("tts");
+		expect(promptText(session)).not.toContain("`tts`");
+	});
+
+	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
+		const settings = Settings.isolated({ "tools.commands": false, "autolearn.enabled": true });
+		const session = await open({ settings });
+		await session.setActiveToolsByName(["read"]);
+		expect(promptText(session)).toContain("manage_skill");
+
+		cfgAutolearnEnabled.override(settings, false);
+		await session.reconcileBuiltinTools();
+		expect(session.hasBuiltInTool("manage_skill")).toBe(false);
+		expect(session.hasBuiltInTool("learn")).toBe(false);
+		expect(promptText(session)).not.toContain("manage_skill");
+	});
+
+	it("rebuilds inline grep/glob find hints when find.enabled removes find", async () => {
+		const settings = Settings.isolated({
+			"tools.commands": true,
+			"tools.commandDocs": "builtins",
+			inlineToolDescriptors: "on",
+			"find.enabled": "on",
+		});
+		const session = await open({ settings });
+		expect(session.getAllToolNames()).toContain("find");
+		expect(promptText(session)).toContain("Behavior search → `find`.");
+
+		cfgFindEnabled.override(settings, "off");
+		await session.reconcileBuiltinTools();
+		expect(session.getAllToolNames()).not.toContain("find");
+		expect(promptText(session)).not.toContain("Behavior search → `find`.");
 	});
 });

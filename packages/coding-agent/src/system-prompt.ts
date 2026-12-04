@@ -72,7 +72,6 @@ import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import {
 	cfgAsyncEnabled,
 	cfgOutEnabled,
-	cfgSecurityEnabled,
 	cfgToolsIntentTracing,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
@@ -96,7 +95,6 @@ export const cfgSystemPromptInputs = combine({
 	toolCommandInline: cfgToolsCommandInline,
 	vaultEnabled: cfgVaultEnabled,
 	outEnabled: cfgOutEnabled,
-	securityEnabled: cfgSecurityEnabled,
 	crossInstanceAgents: cfgTaskCrossInstance,
 	renderMermaid: cfgTuiRenderMermaid,
 	renderSvg: cfgTuiRenderSvg,
