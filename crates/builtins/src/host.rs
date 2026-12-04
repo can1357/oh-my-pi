@@ -3657,7 +3657,7 @@ mod testing {
 				Some(source) => vec![
 					OsString::from("sh"),
 					OsString::from("-c"),
-					OsString::from(source.to_string_lossy().into_owned()),
+					source.to_os_string(),
 				],
 				None => command.args().to_vec(),
 			};

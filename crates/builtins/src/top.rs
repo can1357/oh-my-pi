@@ -204,7 +204,9 @@ fn normalize_top_flag(arg: OsString) -> OsString {
 	{
 		let name = rest.split('=').next().unwrap_or(rest);
 		if name.len() > 1 && TOP_LONG_OPTIONS.contains(&name) {
-			return OsString::from(format!("-{text}"));
+			let mut out = OsString::from("-");
+			out.push(&arg);
+			return out;
 		}
 	}
 	arg
