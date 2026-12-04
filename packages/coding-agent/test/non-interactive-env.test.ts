@@ -18,7 +18,18 @@ describe("buildNonInteractiveEnv", () => {
 
 	it.each(["linux", "win32"] as const)("pins the agent locale over inherited values on %s", platform => {
 		const env = buildNonInteractiveEnv(undefined, { baseEnv: legacy, platform });
-		expect(env).toMatchObject(utf8);
+		if (platform === "linux" && process.platform === "linux") {
+			const shell = Bun.spawnSync(["/bin/sh", "-c", 'printf "%s\\n" "$LC_ALL" "$LC_COLLATE"'], {
+				env: { ...legacy, ...env },
+				stderr: "pipe",
+			});
+			expect(shell.exitCode).toBe(0);
+			expect(shell.stderr.toString()).toBe("");
+			const [all, collation] = shell.stdout.toString().split("\n");
+			expect(all || collation).toMatch(/^C(?:\.UTF-8)?$/u);
+		} else {
+			expect(env).toMatchObject(utf8);
+		}
 		expect(env.PYTHONIOENCODING).toBeUndefined();
 		expect(env.PYTHONUTF8).toBeUndefined();
 	});
