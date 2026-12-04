@@ -1065,7 +1065,8 @@ function projectServers(nested: NestedServers, markerDir: string): ProjectServer
 		const serverConfig = nested.candidates[name];
 		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
 		// No local roots: `.venv/bin` or `node_modules/.bin` of an arbitrary directory never runs.
-		const resolved = resolveCommand(serverConfig.command, markerDir, { localRoots: [] });
+		// A relative provider command still means the session cwd, never the external project.
+		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [] });
 		if (resolved) project.servers[name] = { ...serverConfig, resolvedCommand: resolved };
 		else project.unresolved[name] = serverConfig;
 	}

@@ -2964,13 +2964,7 @@ export function getClientStatus(config: ServerConfig, cwd: string): LspServerSta
  * Get status of all active LSP clients.
  */
 export function getActiveClients(): LspServerStatus[] {
-	return Array.from(clients.values()).map(client => ({
-		name: client.config.command,
-		status: client.status,
-		fileTypes: client.config.fileTypes,
-		progress: describeActiveProgress(client),
-		identitySplit: client.proc.identitySplit,
-	}));
+	return Array.from(clients.values(), toClientStatus);
 }
 
 // =============================================================================

@@ -124,6 +124,22 @@ console.log(${JSON.stringify(JSON.stringify(value))});`);
 		expect((await loadConfigAsync(cwd)).servers.taplo?.resolvedCommand).toBe(executable);
 	});
 
+	test("anchors a relative provider command to the session cwd for an external file", async () => {
+		const external = dir.join("external");
+		await Bun.write(path.join(external, "custom.toml"), "");
+		await writeExecutable(path.join(external, "tools", "taplo"), "#!/bin/sh\nexit 0\n");
+		await writeExecutable(path.join(cwd, "tools", "taplo"), "#!/bin/sh\nexit 0\n");
+		await provide({
+			servers: {
+				taplo: { command: path.join("tools", "taplo"), fileTypes: [".toml"], rootMarkers: ["custom.toml"] },
+			},
+		});
+
+		const config = await loadConfigAsync(cwd);
+		const servers = new Map(getServersForFile(config, path.join(external, "main.toml")));
+		expect(servers.get("taplo")?.resolvedCommand).toBe(path.join(cwd, "tools", "taplo"));
+	});
+
 	test("forwards runtime Bun.env variables to the provider subprocess", async () => {
 		const key = "OMP_TEST_LSP_PROVIDER_RUNTIME_ENV";
 		const previous = Bun.env[key];
