@@ -13933,12 +13933,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
-			if (advisorRecordersDetached) {
-				if (sessionTransitioned) this.#advisors.resetSessionState();
-				else this.#advisors.reattachRecorderFeeds();
+			try {
+				if (advisorRecordersDetached) {
+					if (sessionTransitioned) this.#advisors.resetSessionState();
+					else this.#advisors.reattachRecorderFeeds();
+				}
+			} finally {
+				// Once the new session is committed, the session must keep answering in it, whatever failed after,
+				// the advisor reset above included. That reset still runs first, while the agent is detached, as on the
+				// normal path: it can change the agent's queues (extractQueuedAdvisorCards).
+				if (sessionTransitioned) this.#reconnectToAgent();
 			}
-			// Once the new session is committed, the session must keep answering in it, whatever failed after.
-			if (sessionTransitioned) this.#reconnectToAgent();
 		}
 	}
 
