@@ -29,7 +29,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
   `await file.doubleClick(); const doc = await computer.window({ app: "Preview", title: "report.pdf", wait: 3000 }); await doc.ax();`.
-- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods.
+- `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods. `id` is a string (`"39452"`, not `39452`).
   Python: dicts (`w["x"]`, `w.get("pid")`). Handle: `await computer.window(w["id"])`.
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
