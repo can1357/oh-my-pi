@@ -232,26 +232,45 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		);
 	});
 
-	it("cuts a reader of the archive's text back under the band when its frames hold more text than their price", async () => {
-		// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
-		const text = Array.from(
-			{ length: 300 },
-			(_, i) =>
-				`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
-		).join("\n");
-		const { session } = await setup({
-			model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"),
-			frameCount: 30,
-			text,
-			kept: { text: "kept output line\n".repeat(4_000), beforeArchive: true },
-		});
-		await maintain(session);
+	// `renders`: after a turn the dense text needs one cut-back; a pending prompt's room is planned before the first.
+	it.each([
+		["after a turn", undefined, 2],
+		// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
+		["before a prompt that shares the band", "Please keep reviewing the loop bounds.\n".repeat(1_200), 1],
+	] as const)(
+		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: %s",
+		async (_, prompt, renders) => {
+			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
+			const text = Array.from(
+				{ length: 300 },
+				(_, i) =>
+					`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
+			).join("\n");
+			const { session, compact } = await setup({
+				model: pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash"),
+				frameCount: 30,
+				text,
+				kept: { text: "kept output line\n".repeat(4_000), beforeArchive: true },
+			});
+			harness.modelRegistry.authStorage.keys.setRuntime("openrouter", "test-key");
+			if (prompt) {
+				// A pre-prompt pass: the prompt is not in the session yet, but the request carries it.
+				session.agent.replaceMessages(
+					session.sessionManager.buildSessionContext({ model: session.model }).messages,
+				);
+				await session.prompt(prompt);
+			} else await maintain(session);
 
-		const [, rebuilt, ...rest] = compactions(session);
-		expect(rest).toHaveLength(0);
-		expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
-		expect(rebuilt?.tokensAfter).toBeLessThanOrEqual(60_000 * 0.8);
-	});
+			const pending = prompt
+				? session.agent.tokenizer.countMessages([{ role: "user", content: prompt, timestamp: 0 }])
+				: 0;
+			const [, rebuilt, ...rest] = compactions(session);
+			expect(rest).toHaveLength(0);
+			expect(snapcompact.getPreservedArchive(rebuilt?.preserveData)?.frames.length).toBeGreaterThan(0);
+			expect((rebuilt?.tokensAfter ?? Number.POSITIVE_INFINITY) + pending).toBeLessThanOrEqual(60_000 * 0.8);
+			expect(compact).toHaveBeenCalledTimes(renders);
+		},
+	);
 
 	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {
 		// POST-PASS shape (seen live on 17.0.8): the archive the pass just wrote is itself the over-budget cost.
