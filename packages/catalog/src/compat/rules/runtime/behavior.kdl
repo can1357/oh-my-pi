@@ -422,6 +422,11 @@ behavior {
 	// tool-calling: Jamba, Titan Text Express, and Mistral 7B v0.
 	exclude-models provider="amazon-bedrock" prefix="ai21.jamba" prefix="amazon.titan-text-express" \
 		prefix="mistral.mistral-7b-instruct-v0"
+	// AIWave's /v1/models also lists image-generation, realtime-audio, and
+	// embedding routes whose billable units are not chat tokens (route-specific
+	// contract; aiwave.live/models, 2026-11). OMP drives only the
+	// chat-completions lane, so discovery drops the rest.
+	exclude-models provider="aiwave" substring="image" substring="audio" substring="realtime" substring="embedding"
 	model-limits provider="alibaba-token-plan" {
 		limits "qwen3.6-plus" context=1000000 max-tokens=65536
 		limits "qwen3.8-max" context=1000000 max-tokens=131072
