@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Grok and Xiaomi MiMo get their reasoning-effort handling on every host, custom gateways included: Grok models without an effort dial (grok-4, grok-4-fast, grok-4.1-fast, grok-4.20, grok-code-fast, grok-build) no longer send `reasoning_effort`, and `minimal`/`xhigh` map to the levels each model serves
+- Venice's `xiaomi-mimo-*` models are recognized as MiMo
 - Fixed LiteLLM models whose metadata does not list `supported_openai_params` sending no `reasoning_effort` when another provider's bundled row for the same model does not take it ([#21664](https://github.com/can1357/oh-my-pi/pull/21664) by [@byhow](https://github.com/byhow))
 
 ## [19.4.3] - 2026-12-04
