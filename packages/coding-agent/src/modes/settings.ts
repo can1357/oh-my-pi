@@ -391,7 +391,7 @@ export const cfgTuiMaxInlineImages = register({
 	type: "number",
 	default: 8,
 	description:
-		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit).",
+		"Maximum number of inline images kept as live terminal graphics (default 8). Older images fall back to a text placeholder via a full redraw once the limit is exceeded. Set to 0 to keep every image (no limit). Terminals using the iTerm2 image protocol always keep every image.",
 });
 
 export const cfgTuiResizeScrollback = register({
