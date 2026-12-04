@@ -6,6 +6,10 @@
 
 - Added a task tab to the Roles view of `/models`: the `task` role with its fallback chain, then the `task.perCallModelAllow` models, where you can add or remove a model, make it the task role's model, set its `task.maxEffortByModel` cap, and see when no chat role grants it ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
+### Changed
+
+- Moved the per-call model allowlist (`task.perCallModelAllow`) from the Settings panel to the task tab of `/models` Roles ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
