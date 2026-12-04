@@ -108,7 +108,7 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
  * The walk and the text are Puppeteer's (`textQuerySelectorAll`, `createTextContent`): light children, then the open
  * shadow root; form controls by value; script, style and head content skipped.
  */
-export function queryByLooseText(node: QueryNode, selector: string): QueryNode[] {
+function queryByLooseText(node: QueryNode, selector: string): QueryNode[] {
 	// Upper case maps each character alone (lower case reads a sigma's neighbours), so text folds the same in any span.
 	// Whitespace the caller put at either end stays: `text/ Sign` must not find "Resign".
 	const fold = (text: string): string => text.replace(/\s+/g, " ").toUpperCase();
@@ -117,11 +117,12 @@ export function queryByLooseText(node: QueryNode, selector: string): QueryNode[]
 	if (!wanted.trim()) return result;
 	const suitable = (element: Element): boolean =>
 		element.nodeName !== "SCRIPT" && element.nodeName !== "STYLE" && !element.ownerDocument?.head?.contains(element);
-	// `localName` is lower case in XHTML documents too, where `nodeName` keeps the source's case.
+	// HTML controls only (Puppeteer checks their classes); `localName` is lower case in XHTML pages too.
 	const controlValue = (root: QueryNode): string | undefined => {
 		if (root.nodeType !== 1) return undefined;
 		// An element; select, textarea and input carry `value`, input also `type`.
 		const control = root as Element & { value?: string; type?: string };
+		if (control.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
 		const tag = control.localName;
 		const valued =
 			tag === "select" ||
