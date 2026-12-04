@@ -167,6 +167,8 @@ interface ImagePasteSink {
 		sourcePath?: string,
 	): Promise<boolean>;
 	pasteText(text: string): void;
+	/** Aborted when the user cancels the paste (Esc or Ctrl+C while it holds input). */
+	readonly signal?: AbortSignal;
 	/** Main editor only; without it a video path lands as text. */
 	attachVideo?(path: string): Promise<void>;
 }
@@ -175,7 +177,17 @@ interface ImagePasteSink {
 interface PasteHold {
 	/** Let input through before the paste settles: its chip is in the draft. */
 	release(): void;
+	/** Aborted when the user cancels the paste; the hold is released then too. */
+	readonly signal: AbortSignal;
 }
+
+/** A hold kept until the paste settles: loading chips do not release it, cancelling the paste does. */
+function holdUntilSettled(hold: PasteHold): PasteHold {
+	return { release: () => {}, signal: hold.signal };
+}
+
+/** Longest a pasted video's probe and preview may take before its path lands as text instead. */
+const VIDEO_PASTE_TIMEOUT_MS = 30_000;
 
 /** One paste into an image-accepting prompt; `finish` delivers what it collected, in order. */
 interface PromptImagePaste {
@@ -339,6 +351,8 @@ export class InputController {
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
+	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
+	readonly #imagePasteAborts = new Set<AbortController>();
 	#secretPastes = 0;
 	#copiedRichText:
 		| { text: string; richText: readonly RichTextPart[]; images?: readonly (ImageContent | undefined)[] }
@@ -366,6 +380,7 @@ export class InputController {
 				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
 			},
 			pasteText: text => this.#pasteIntoComposer(text),
+			signal: hold?.signal,
 			attachVideo: path => this.#attachPastedVideo(path, hold),
 		};
 	}
@@ -946,6 +961,14 @@ export class InputController {
 	 */
 	readonly #holdInput = (event: InputEvent): boolean => {
 		if (event.type !== "key" && event.type !== "paste") return false;
+		if (this.#imagePasteAborts.size > 0 && event.type === "key" && event.key.kind === "press") {
+			const id = event.key.id;
+			if (id === "escape" || id === "ctrl+c") {
+				// Cancels the pastes that hold input: unloaded paths land as text, and held input resumes.
+				for (const abort of this.#imagePasteAborts) abort.abort();
+				return true;
+			}
+		}
 		const composer = this.ctx.composer;
 		if (this.#secretPastes > 0 && this.#hookDialogFocused()) return false;
 		if (
@@ -965,19 +988,25 @@ export class InputController {
 	/**
 	 * Track an image paste: keys and pastes arriving before it settles, or before it releases its
 	 * hold (its chip is in the draft), are held and replayed in order afterwards, so an Enter typed
-	 * right after the paste submits with the image attached.
+	 * right after the paste submits with the image attached. Esc or Ctrl+C while it holds input
+	 * cancels it through `hold.signal` and releases the hold.
 	 */
 	#trackImagePaste<T>(paste: (hold: PasteHold) => Promise<T>): Promise<T> {
 		this.#imagePastes++;
 		let holding = true;
+		const abort = new AbortController();
+		this.#imagePasteAborts.add(abort);
 		const hold: PasteHold = {
 			release: () => {
 				if (!holding) return;
 				holding = false;
+				this.#imagePasteAborts.delete(abort);
 				// Replayed after the rest of the paste lands in the draft (an HTML paste's text).
 				if (--this.#imagePastes === 0) queueMicrotask(() => this.#replayHeldInput());
 			},
+			signal: abort.signal,
 		};
+		abort.signal.addEventListener("abort", hold.release, { once: true });
 		const pasted = paste(hold);
 		pasted.then(hold.release, hold.release);
 		return pasted;
@@ -3042,10 +3071,12 @@ export class InputController {
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
 		hold?.release();
+		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
+		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
-			const meta = await probeVideo(absolutePath);
+			const meta = await probeVideo(absolutePath, signal);
 			load.progress(0.2);
-			const sheet = await buildVideoContactSheetPng(absolutePath, meta);
+			const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
 			load.progress(0.6);
 			const preview = await this.#normalizePastedImage(
 				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
@@ -3127,9 +3158,9 @@ export class InputController {
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
 	#pasteImageIntoFocus(
 		paste: (sink: ImagePasteSink) => Promise<unknown>,
-		{ holdUntilSettled = false } = {},
+		{ holdUntilSettled: untilSettled = false } = {},
 	): Promise<void> {
-		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, holdUntilSettled ? undefined : hold));
+		return this.#trackImagePaste(hold => this.#routeImagePaste(paste, untilSettled ? holdUntilSettled(hold) : hold));
 	}
 
 	async #routeImagePaste(paste: (sink: ImagePasteSink) => Promise<unknown>, hold?: PasteHold): Promise<void> {
@@ -3205,7 +3236,14 @@ export class InputController {
 
 	async #pasteImagePaths(paths: readonly string[], sink: ImagePasteSink): Promise<void> {
 		// The fallback for one path (a clipboard image or literal text) must land before the next path.
-		for (const path of paths) await this.#pasteImagePath(path, sink);
+		for (const [index, path] of paths.entries()) {
+			if (sink.signal?.aborted) {
+				// A cancelled paste keeps the paths it has not loaded, as text.
+				sink.pasteText(paths.slice(index).join(" "));
+				return;
+			}
+			await this.#pasteImagePath(path, sink);
+		}
 	}
 
 	async #pasteImagePath(path: string, sink: ImagePasteSink): Promise<void> {
@@ -3325,7 +3363,7 @@ export class InputController {
 					if (candidate) paths.push(candidate);
 				}
 			}
-			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? undefined : hold);
+			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
 			if (paths.length > 0) {
 				await this.#pasteImagePaths(paths, sink);
 				return true;
