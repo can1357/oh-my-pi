@@ -776,3 +776,173 @@ it("a handoff right after a run reads the run's cached prompt", async () => {
 	expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
 	expectEachContinuesWithSettings(requests);
 }, 60_000);
+
+/** `reply`, whose stream sends nothing until `released` settles: the request stays in flight until then. */
+function heldOpen(reply: Response, released: Promise<void>): Response {
+	const body = reply.arrayBuffer();
+	const stream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			await released;
+			controller.enqueue(new Uint8Array(await body));
+			controller.close();
+		},
+	});
+	return new Response(stream, { status: reply.status, headers: reply.headers });
+}
+
+/** A 429 the endpoint answers before any output, which the provider does not retry. */
+function emptyRateLimit(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
+		{ status: 429, headers: { "x-should-retry": "false" } },
+	);
+}
+
+/** A hidden notice an extension adds to a prompt's run as the agent's own words, as a workspace notice does. */
+const HIDDEN_NOTICE = "The workspace was recreated: files outside the repository are gone.";
+
+/**
+ * Runs a session whose extension adds {@link HIDDEN_NOTICE} to the first prompt's run and to no later one. `failFirst`
+ * makes the first prompt, whose reply stops or fails; `next` (the next prompt unless given) starts another run, and a
+ * process that reopens the session file prompts once more. The endpoint answers with `reply` of each request's number.
+ */
+async function promptsAfterStoppedReply(
+	reply: (turn: number) => Response,
+	failFirst: (session: AgentSession) => Promise<void>,
+	next: (session: AgentSession) => Promise<unknown> = session => session.prompt("next task"),
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prompt-cache-hidden-role-");
+	const requests = mockMessagesFetch(reply);
+	let noticed = false;
+	const options: ProcessOptions = {
+		settings: { "retry.enabled": false },
+		extensions: [
+			pi => {
+				pi.on("before_agent_start", () => {
+					if (noticed) return undefined;
+					noticed = true;
+					return {
+						message: {
+							customType: "workspace-notice",
+							content: HIDDEN_NOTICE,
+							display: false,
+							attribution: "agent",
+						},
+					};
+				});
+			},
+		],
+	};
+	const sessionFile = await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await failFirst(session);
+			await next(session);
+		},
+		options,
+	);
+	await runProcess(dir, sessionFile, session => session.prompt("task after the restart").then(() => {}), options);
+	return requests;
+}
+
+/**
+ * The first of `requests` sent {@link HIDDEN_NOTICE} last, as a mid-conversation `system` message, and each later one
+ * continues the one before it; a failure names the first byte where it stops.
+ */
+function expectNoticeKeepsRole(requests: MessagesRequest[]): void {
+	expect(requests).toHaveLength(3);
+	const [failed, next, resumed] = requests;
+	expect(failed?.messages.at(-1)).toMatchObject({ role: "system" });
+	expect(textOf(failed?.messages.at(-1)?.content)).toContain(HIDDEN_NOTICE);
+	expectContinues(failed, next);
+	expectContinues(next, resumed);
+}
+
+// The first request ends with the hidden notice, so it goes as a mid-conversation `system` message. The user stops the
+// turn before the reply sends anything, and the next prompt follows the notice: its request, and the first request of a
+// process that resumes the session, must still send the notice as `system`, as the request that cached it did.
+it("a hidden message keeps its role after an empty aborted turn", async () => {
+	const sent = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await promptsAfterStoppedReply(
+		turn => {
+			if (turn !== 1) return answer(turn);
+			sent.resolve();
+			return heldOpen(answer(turn), released.promise);
+		},
+		async session => {
+			const run = session.prompt("task");
+			await sent.promise;
+			await session.abort();
+			released.resolve();
+			await run;
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "aborted", content: [] });
+		},
+	);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+/** The first prompt's reply: a 429 before any output, an empty error turn that the live context keeps. */
+async function failsEmpty(session: AgentSession): Promise<void> {
+	await session.prompt("task");
+	expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "error", content: [] });
+}
+
+// After that empty error turn an extension starts the next run with a hidden message of its own and no user prompt.
+// The adapter must put the left-out reply's stand-in after the first notice before it places the second one: the
+// request must still send the first notice as `system`, as the request that cached it did.
+it("a hidden message keeps its role when another hidden message starts the next run", async () => {
+	const requests = await promptsAfterStoppedReply(
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn)),
+		failsEmpty,
+		session =>
+			session.sendCustomMessage(
+				{
+					customType: "index-notice",
+					content: "The code index was rebuilt.",
+					display: false,
+					attribution: "agent",
+				},
+				{ triggerTurn: true },
+			),
+	);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+// The user stops the first turn after its reply wrote text. A resumed process's rebuild leaves that reply out of the
+// conversation, but the reply was not empty: the resumed request must not stand a turn in its place that says the turn
+// wrote nothing.
+it("a reply that wrote text before the user stopped it is not described as empty after a resume", async () => {
+	const streamed = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await promptsAfterStoppedReply(
+		turn => (turn === 1 ? heldAfterBlock(answer(turn), released.promise) : answer(turn)),
+		async session => {
+			session.subscribe(event => {
+				if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+					streamed.resolve();
+				}
+			});
+			const run = session.prompt("task");
+			await streamed.promise;
+			await session.abort();
+			released.resolve();
+			await run;
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				stopReason: "aborted",
+				content: [{ type: "text", text: "seen 1" }],
+			});
+		},
+	);
+
+	expect(requests).toHaveLength(3);
+	expect(textOf(requests[2]?.messages)).not.toContain("No reply recorded");
+}, 60_000);
+
+// The same when the endpoint refuses the first request with a 429 before any output: the live context keeps the empty
+// error turn after the notice, and the resumed process's rebuild leaves it out.
+it("a hidden message keeps its role after an empty error turn", async () => {
+	const requests = await promptsAfterStoppedReply(turn => (turn === 1 ? emptyRateLimit() : answer(turn)), failsEmpty);
+	expectNoticeKeepsRole(requests);
+}, 60_000);

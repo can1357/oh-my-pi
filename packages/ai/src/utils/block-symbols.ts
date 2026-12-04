@@ -256,3 +256,30 @@ export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, inde
 export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
 	delete message[kContextHistoryIndex];
 }
+
+/**
+ * Marks a message whose request got a reply that the context leaves out: an interrupted or failed turn with no text and
+ * no tool call right after it, which a conversion drops or a session rebuild leaves out of model context.
+ *
+ * The request that got that reply ended with the message, so a provider that chooses a message's wire role by what
+ * follows it can keep the role that request sent. Symbol-keyed so the mark never persists or reaches the provider wire.
+ */
+export const kReplyLeftOut = Symbol("agent.message.replyLeftOut");
+
+/** Carries the left-out reply mark without exposing a string-keyed property. */
+export type ReplyLeftOutCarrier = object & { [kReplyLeftOut]?: true };
+
+/** Marks `message` as followed by a reply the context leaves out. */
+export function markReplyLeftOut(message: ReplyLeftOutCarrier): void {
+	message[kReplyLeftOut] = true;
+}
+
+/** Copies the left-out reply mark of `source` to its converted or projected message. */
+export function copyReplyLeftOut(target: ReplyLeftOutCarrier, source: ReplyLeftOutCarrier): void {
+	if (source[kReplyLeftOut] === true) target[kReplyLeftOut] = true;
+}
+
+/** True when a reply the context leaves out followed `message`. */
+export function isReplyLeftOut(message: ReplyLeftOutCarrier | null | undefined): boolean {
+	return message?.[kReplyLeftOut] === true;
+}
