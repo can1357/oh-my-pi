@@ -338,15 +338,21 @@ interface ClickFlags {
 	asLabel?: boolean;
 }
 
+/** What a label forwards no click from: other interactive content inside it. */
+const LABEL_INTERACTIVE_CONTENT =
+	'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
+
 /**
  * One element's hit test for {@link checkClickTarget}; `contains` is {@link composedContains}, bound in by
- * `clickActionableInPage` with `opaque`, the closed shadow root hosts a label's point may not land on.
+ * `clickActionableInPage` with `interactiveContent` ({@link LABEL_INTERACTIVE_CONTENT}) and `opaque`, the closed
+ * shadow root hosts a label's point may not land on.
  */
 function checkClickActionable(
 	el: unknown,
 	{ viaLabel, throughLabel, asLabel }: ClickFlags,
 	contains: typeof composedContains,
 	describe: typeof describeCover,
+	interactiveContent: string,
 	opaque: readonly unknown[],
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
@@ -403,8 +409,6 @@ function checkClickActionable(
 	if (!topElement) return { ok: false as const, reason: "elementFromPoint-null" };
 	// A label forwards a click to its control unless the hit is other interactive content inside it; in a control's
 	// place, any link or editable content too.
-	const interactiveContent =
-		'a[href], area[href], button, details, embed, iframe, input:not([type="hidden"]), label, select, textarea, summary, audio[controls], video[controls], [contenteditable=""], [contenteditable="true"]';
 	const hit: PageElement = topElement;
 	// A label whose point lands on the host of a closed shadow root ({@link labelPointHit}) cannot be checked there.
 	if (asLabel && opaque.includes(hit)) return { ok: false as const, reason: "label hidden" };
@@ -553,7 +557,7 @@ const clickActionableInPage = new Function(
 	"flags",
 	"...opaque",
 	`const contains = ${composedContains.toString()};
-	const check = (el, flags) => (${checkClickActionable.toString()})(el, flags, contains, ${describeCover.toString()}, opaque);
+	const check = (el, flags) => (${checkClickActionable.toString()})(el, flags, contains, ${describeCover.toString()}, ${JSON.stringify(LABEL_INTERACTIVE_CONTENT)}, opaque);
 	return (${checkClickTarget.toString()})(el, flags, check, contains);`,
 ) as (el: unknown, flags: ClickFlags, ...opaque: unknown[]) => ActionabilityResult;
 
@@ -605,7 +609,7 @@ async function labelPointHit(
 	const picked = await untilAbortedOrReleased(
 		signal,
 		handle.evaluateHandle(
-			(el, index, x, y) => {
+			(el, index, x, y, interactiveContent) => {
 				const element = el as unknown as PageElement;
 				const page = globalThis as unknown as PageGlobals;
 				const label = element.labels?.[index];
@@ -618,8 +622,12 @@ async function labelPointHit(
 					if (!nested || nested === hit) break;
 					hit = nested;
 				}
+				// The point must still be one the label forwards ({@link checkClickActionable}).
 				let current = hit;
 				while (current && current !== label) {
+					if (current.matches(interactiveContent) || current.matches(":any-link") || current.isContentEditable) {
+						return null;
+					}
 					current = current.assignedSlot ?? current.parentElement ?? current.getRootNode().host ?? null;
 				}
 				return label && current === label ? hit : null;
@@ -627,6 +635,7 @@ async function labelPointHit(
 			index,
 			x,
 			y,
+			LABEL_INTERACTIVE_CONTENT,
 		),
 		late => late.dispose(),
 	);
@@ -905,13 +914,12 @@ export async function clickElement(
 					reached: false,
 					// Read after the click: the page's handlers have run by then. A handler that replaced the element,
 					// changed the DOM, submitted a form or navigated also shows the page took the click,
-					// even when it re-rendered the target before the listeners saw it.
+					// even when it re-rendered the target before the listeners saw it. A click aimed through a label
+					// counts only by its own events: a page change may come from whatever took the click instead.
 					delivered: () =>
 						state.reached ||
 						pointerDowns.some(event => event.defaultPrevented) ||
-						state.detached ||
-						changed ||
-						page.location.href !== href,
+						(standIn.label < 0 && (state.detached || changed || page.location.href !== href)),
 					stop: () => {},
 				};
 				if (state.detached) return state;
@@ -980,9 +988,19 @@ export async function clickElement(
 		),
 	).finally(() => void point.hit?.dispose().catch(() => undefined));
 	const frame = handle.frame;
+	// A click aimed through a label is read while the press is down, before a navigation can take the page's record.
+	let reachedWhileDown = false;
+	const readWhileDown =
+		point.label === undefined
+			? undefined
+			: async () => {
+					reachedWhileDown = await untilAborted(signal, () => watch.evaluate(state => state.reached)).catch(
+						() => false,
+					);
+				};
 	// The main frame outlives any press; a child frame's record is read once while the first press is down, since
 	// the browser reports a removed frame only after it acknowledges the press.
-	const checkWhileDown =
+	const checkFrameWhileDown =
 		frame === frame.page().mainFrame()
 			? undefined
 			: async () => {
@@ -995,6 +1013,13 @@ export async function clickElement(
 						}
 					});
 				};
+	const checkWhileDown =
+		readWhileDown && checkFrameWhileDown
+			? async () => {
+					await readWhileDown();
+					await checkFrameWhileDown();
+				}
+			: (readWhileDown ?? checkFrameWhileDown);
 	try {
 		if (await untilAborted(signal, () => watch.evaluate(state => state.detached))) {
 			throw new ElementDetachedError(label);
@@ -1009,7 +1034,8 @@ export async function clickElement(
 		throw error;
 	}
 	// A click that navigated away, or whose frame the page removed after the release, took the page's record
-	// with it; it reached the page. A cancelled call still fails as cancelled.
+	// with it; it reached the page, or for a click aimed through a label, the label if it saw the press.
+	// A cancelled call still fails as cancelled.
 	const delivered = await untilAborted(signal, () =>
 		watch.evaluate(state => {
 			state.stop();
@@ -1017,7 +1043,7 @@ export async function clickElement(
 		}),
 	).catch((error: unknown) => {
 		if (signal?.aborted) throw error;
-		return true;
+		return point.label === undefined || reachedWhileDown;
 	});
 	await watch.dispose().catch(() => undefined);
 	if (!delivered) {

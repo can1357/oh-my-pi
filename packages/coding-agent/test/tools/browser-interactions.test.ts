@@ -1878,18 +1878,21 @@ foreign.textContent = "Foreign";`);
 
 	test("never confirms a click its label or a clicked label's control did not take", async () => {
 		await withPage(async page => {
-			// Hovering the pointer brings up, without touching the DOM, a link over the centre of #veiled's label, a closed
-			// shadow root's host with a link inside over #shy's, and a button that is the label `#tip`'s own control over
-			// that label: the click goes to each, and none counts.
+			// Hovering the pointer brings up, without touching the DOM, a link over the centre of #veiled's label (#bold's
+			// navigates), a closed shadow root's host with a link inside over #shy's, and a button that is the label
+			// `#tip`'s own control over that label: the click goes to each, and none counts.
 			await page.setContent(`<style>.hover { position: relative; display: inline-block } .hover > .pop { display: none; position: absolute; inset: 0 } .hover:hover > .pop { display: block }</style>
 <input type="checkbox" id="veiled" style="pointer-events:none"><label for="veiled" class="hover">Veiled label<a class="pop" href="#terms" onclick="event.preventDefault()">terms</a></label>
 <input type="checkbox" id="shy" style="pointer-events:none"><label for="shy" class="hover">Shy label<span class="pop" id="shut"></span></label>
+<input type="checkbox" id="bold" style="pointer-events:none"><label for="bold" class="hover">Bold label<a class="pop" href="#wrong">wrong</a></label>
 <span class="hover"><label id="tip" for="pop">Tip label</label><button id="pop" class="pop">Pop</button></span>`);
 			await page.evaluate(
 				`shut.attachShadow({ mode: "closed" }).innerHTML = '<a href="#terms" onclick="event.preventDefault()">the terms</a>'`,
 			);
-			const [veiled, shy, tip] = await Promise.all(["#veiled", "#shy", "#tip"].map(selector => page.$(selector)));
-			if (!veiled || !shy || !tip) throw new Error("fixture missing");
+			const [veiled, shy, bold, tip] = await Promise.all(
+				["#veiled", "#shy", "#bold", "#tip"].map(selector => page.$(selector)),
+			);
+			if (!veiled || !shy || !bold || !tip) throw new Error("fixture missing");
 			const outcome = async (handle: ElementHandle, name: string) =>
 				await clickElement(handle, name).then(
 					() => "clicked",
@@ -1898,10 +1901,17 @@ foreign.textContent = "Foreign";`);
 			expect({
 				veiled: await outcome(veiled, "veiled"),
 				shy: await outcome(shy, "shy"),
+				bold: await outcome(bold, "bold"),
 				tip: await outcome(tip, "tip"),
-				checked: await page.evaluate("[veiled.checked, shy.checked]"),
-			}).toEqual({ veiled: "unconfirmed", shy: "unconfirmed", tip: "unconfirmed", checked: [false, false] });
-			await Promise.all([veiled, shy, tip].map(handle => handle.dispose()));
+				state: await page.evaluate("[veiled.checked, shy.checked, bold.checked, location.hash]"),
+			}).toEqual({
+				veiled: "unconfirmed",
+				shy: "unconfirmed",
+				bold: "unconfirmed",
+				tip: "unconfirmed",
+				state: [false, false, false, "#wrong"],
+			});
+			await Promise.all([veiled, shy, bold, tip].map(handle => handle.dispose()));
 		});
 	}, 30_000);
 
