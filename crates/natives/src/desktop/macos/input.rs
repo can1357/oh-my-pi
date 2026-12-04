@@ -2858,6 +2858,13 @@ fn background_gesture(
 			match drag_check(&drag, !keys.is_empty(), steppable.is_some()) {
 				DragCheck::Done => Ok(()),
 				DragCheck::Confirm => {
+					// A web slider, read here when the drag held keys, publishes
+					// what the drag did only once a hit test reaches it
+					// ([`ax::drag_control::Control::publish`]): hit-test it on its
+					// track under the path's end before reading.
+					if control.steps.is_some() {
+						control.track_point(to, end.x, end.y);
+					}
 					tracked_drag_outcome(window, &drag, || control.value(), control::settle)
 				},
 				DragCheck::StepOn => {
