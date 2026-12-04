@@ -522,6 +522,17 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			throw error;
 		}
 	}
+	// The ceiling cannot clamp a model with no effort at or below it, so a marked revive onto one fails,
+	// as its spawn does, instead of sending its first request above task.maxEffort / task.maxEffortByModel.
+	if (init.taskEffortCeiling && session.model) {
+		try {
+			assertModelFitsTaskEffortCeiling(session.model, taskEffortCeiling(spec.settings));
+		} catch (error) {
+			mcpFollower?.dispose();
+			await session.dispose();
+			throw error;
+		}
+	}
 	mcpFollower?.bind(session);
 	// Clamp the active set to the persisted list: createAgentSession's
 	// `alwaysInclude` can re-add non-defaultInactive extension/custom tools
