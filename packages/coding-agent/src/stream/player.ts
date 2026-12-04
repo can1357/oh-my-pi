@@ -24,8 +24,8 @@ const IGNORABLE_TTY_ERRORS: Record<string, true> = {
 };
 
 function isIgnorableTtyError(error: unknown): boolean {
-	const code = (error as NodeJS.ErrnoException | undefined)?.code;
-	return code !== undefined && code in IGNORABLE_TTY_ERRORS;
+	if (!(error instanceof Error) || !("code" in error) || typeof error.code !== "string") return false;
+	return error.code in IGNORABLE_TTY_ERRORS;
 }
 
 export interface PlayOptions {
@@ -49,6 +49,56 @@ export async function playRecording(recording: Recording, options: PlayOptions):
 	};
 	out.write(painter.begin());
 	out.on("resize", onResize);
+	let cleaned = false;
+	let unregisterCleanup: (() => void) | undefined;
+	const cleanup = (fromPostmortem = false, reason?: postmortem.Reason): void | Promise<void> => {
+		if (cleaned) return;
+		cleaned = true;
+		unregisterCleanup?.();
+		unregisterCleanup = undefined;
+		out.off("resize", onResize);
+		control.dispose();
+		const bytes = fromPostmortem ? `${SYNC_END}${painter.end()}` : painter.end();
+		if (!fromPostmortem || reason === postmortem.Reason.EXIT) {
+			const onIgnorableError = (error: Error): void => {
+				if (!isIgnorableTtyError(error)) throw error;
+			};
+			if (reason !== postmortem.Reason.EXIT) out.once("error", onIgnorableError);
+			try {
+				out.write(bytes);
+			} catch (error) {
+				if (!isIgnorableTtyError(error)) throw error;
+			} finally {
+				if (reason !== postmortem.Reason.EXIT) {
+					setTimeout(() => out.off("error", onIgnorableError), 0).unref?.();
+				}
+			}
+			return;
+		}
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		let settled = false;
+		const finish = (err?: Error | null): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			// Writable invokes the write callback before emitting 'error' on nextTick.
+			setTimeout(() => out.off("error", onError), 0).unref?.();
+			if (err && !isIgnorableTtyError(err)) reject(err);
+			else resolve();
+		};
+		const onError = (err: Error): void => finish(err);
+		const timer = setTimeout(() => finish(), 500);
+		out.once("error", onError);
+		try {
+			out.write(bytes, finish);
+		} catch (error) {
+			finish(error as Error);
+		}
+		return promise;
+	};
+	const unregister = postmortem.register("playback-control", reason => cleanup(true, reason));
+	if (cleaned) unregister();
+	else unregisterCleanup = unregister;
 	try {
 		const idleLimit = options.idleLimitMs ?? Number.POSITIVE_INFINITY;
 		const { events } = recording;

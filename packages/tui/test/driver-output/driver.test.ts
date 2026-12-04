@@ -382,4 +382,127 @@ describe("createTerminalDriver terminal quirks", () => {
 		inline.drain();
 		await inlineStopping;
 	});
+
+	it("completes stop() and runs terminal.stop() when drainInput resolves while sink.flush() never resolves", async () => {
+		vi.useFakeTimers();
+		try {
+			const gate = Promise.withResolvers<void>();
+			let queued = "";
+			let synced = false;
+			let dropped = false;
+			let delivered = "";
+			const busySink: StreamSink = {
+				write: data => {
+					if (synced || dropped) delivered += data;
+					else queued += data;
+				},
+				flush: () => gate.promise,
+				pending: () => queued.length,
+				onDrain: callback => void gate.promise.then(callback),
+				dropQueued: () => {
+					if (queued.length > 0) {
+						queued = "";
+						dropped = true;
+						return "dropped";
+					}
+					return "flushed";
+				},
+				syncWrites: policy => {
+					synced = true;
+					if (policy === "drop" && queued.length > 0) {
+						queued = "";
+						return "dropped";
+					}
+					if (policy === "flush") delivered += queued;
+					queued = "";
+					return "flushed";
+				},
+				asyncWrites: () => {
+					synced = false;
+				},
+			};
+
+			const { driver, input } = await setup({}, busySink, {}, (_driver, fakeInput) => {
+				fakeInput.drainInput = async flush => {
+					void flush();
+				};
+				fakeInput.restoreSequence = () => "<input-restore>";
+			});
+
+			driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+			driver.present({ viewport: ["inline"], cursor: null });
+			const stopping = driver.stop();
+			for (let i = 0; i < 18; i++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			await stopping;
+			expect(input.log).toContain("stop");
+			expect(delivered).toContain(ALT_LEAVE);
+			expect(delivered).toContain(`${AUTOWRAP_ON}${CURSOR_SHOW}`);
+			expect(delivered).toContain("<input-restore>");
+			gate.resolve();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
+			const outPath = path.join(dir, "restore.bin");
+			const appendFd = fs.openSync(outPath, "a");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+				const { driver } = await setup({}, sink);
+
+				driver.writeRaw("F".repeat(100 * 1024));
+				expect(sink.pending()).toBeGreaterThan(0);
+				const stopping = driver.stop();
+				driver.restoreNow();
+
+				await sink.flush();
+				await stopping;
+
+				const text = await Bun.file(outPath).text();
+				expect(text).toContain(STREAM_RESET);
+				expect(text).toContain(CURSOR_SHOW);
+				expect(text).toContain("<restore>");
+			} finally {
+				fs.closeSync(appendFd);
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("does not re-emit <input-restore> in handBack when restoreNow() interrupts stop() during drainInput", async () => {
+		const drainGate = Promise.withResolvers<void>();
+		let delivered = "";
+		const sink: StreamSink = {
+			write: data => {
+				delivered += data;
+			},
+			flush: async () => {},
+			pending: () => 0,
+			onDrain: () => {},
+			syncWrites: () => "flushed",
+			asyncWrites: () => {},
+		};
+
+		const { driver, input } = await setup({}, sink, {}, (_driver, fakeInput) => {
+			fakeInput.drainInput = async () => drainGate.promise;
+			fakeInput.restoreSequence = () => "<input-restore>";
+		});
+
+		driver.present({ viewport: ["inline"], cursor: null });
+		const stopping = driver.stop();
+		driver.restoreNow();
+		drainGate.resolve();
+		await stopping;
+
+		expect(input.log).toContain("stop");
+		expect(delivered.split("<restore>").length - 1).toBe(1);
+		expect(delivered).not.toContain("<input-restore>");
+	});
 });

@@ -109,4 +109,51 @@ if (process.stdout.rawListeners("resize").length !== beforeListeners) {
 		expect(stdout).toContain("\x1b[?25h");
 		expect(stdout).not.toContain("frame");
 	});
+
+	it("ignores stream EIO errors emitted after write callback during postmortem cleanup", async () => {
+		const script = `
+import { Writable } from "node:stream";
+import { playRecording } from "@oh-my-pi/pi-coding-agent/stream/player";
+import { postmortem } from "@oh-my-pi/pi-utils";
+
+const stdoutDescriptor = Object.getOwnPropertyDescriptor(process, "stdout");
+const failures = [];
+process.on("uncaughtException", err => failures.push(err.code));
+const target = new Writable({
+	write(bytes, _enc, done) {
+		done(bytes.includes("\\x1b[?25h") ? Object.assign(new Error("revoked"), { code: "EIO" }) : undefined);
+	},
+});
+Object.defineProperty(process, "stdout", { configurable: true, value: target });
+const recording = {
+	header: {
+		ompcast: 1,
+		cols: 80,
+		rows: 24,
+		title: "eio-cleanup",
+		createdAt: "2026-01-01T00:00:00.000Z",
+	},
+	events: [{ at: 10_000, frame: { t: "viewport", rows: ["frame"] } }],
+};
+const p = playRecording(recording, { speed: 1 });
+await postmortem.cleanup();
+await p;
+const { promise: nextTurn, resolve: onNextTurn } = Promise.withResolvers<void>();
+setImmediate(onNextTurn);
+await nextTurn;
+Object.defineProperty(process, "stdout", stdoutDescriptor);
+if (failures.length > 0) {
+	throw new Error("unexpected uncaught errors: " + JSON.stringify(failures));
+}
+`;
+		const proc = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.resolve(import.meta.dir, "../../../.."),
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+	});
 });
