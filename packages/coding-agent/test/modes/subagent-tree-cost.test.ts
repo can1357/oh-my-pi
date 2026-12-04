@@ -222,6 +222,35 @@ describe("sumSubagentTreeCost", () => {
 		expect(cost().cost).toBeCloseTo(0.625, 10);
 	});
 
+	it("counts a main-kind helper session that names this root, and its subagents, outside the transcript tree", () => {
+		// Regression (#21715): a security scan runs as a `main` session whose tree sits in the security store.
+		const scanDir = path.resolve("security", "sessions");
+		const cost = costFor(
+			[
+				ref("Main", { kind: "main", sessionFile: root, cost: 10 }),
+				rooted("Security-scan", ROOT_SESSION_ID, {
+					kind: "main",
+					sessionFile: path.join(scanDir, "scan.jsonl"),
+					cost: 0.5,
+				}),
+				rooted("Reviewer", ROOT_SESSION_ID, {
+					parentId: "Security-scan",
+					sessionFile: path.join(scanDir, "scan", "Reviewer.jsonl"),
+					cost: 0.25,
+				}),
+				// Another session's scan stays a separate root.
+				rooted("Security-old", "previous-session", {
+					kind: "main",
+					sessionFile: path.join(scanDir, "old.jsonl"),
+					cost: 3,
+				}),
+			],
+			undefined,
+			ROOT_SESSION_ID,
+		);
+		expect(cost().cost).toBeCloseTo(0.75, 10);
+	});
+
 	it("keeps cumulative direct billing across changing tails and compaction without scanning session statistics", async () => {
 		const auth = await AuthStorage.create(":memory:");
 		const sessions: AgentSession[] = [];
