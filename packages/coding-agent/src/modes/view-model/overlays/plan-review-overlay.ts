@@ -30,3 +30,19 @@ export interface PlanReviewOverlayChoice {
 	/** Why it can't be chosen now: the option dims and is skipped. */
 	readonly disabled?: string;
 }
+
+/** How the approved plan is executed after the review. */
+export type PlanReviewExecutionMode = "standard" | "vibe" | "guided-goal";
+
+/** One destination of the review's execution selector. */
+export interface PlanReviewExecutionChoice {
+	readonly id: PlanReviewExecutionMode;
+	readonly label: string;
+}
+
+/** The execution selector: destinations beside, not instead of, the approval choice. */
+export interface PlanReviewExecutionOptions {
+	readonly options: readonly PlanReviewExecutionChoice[];
+	readonly index?: number;
+	onChange?(mode: PlanReviewExecutionMode): void;
+}

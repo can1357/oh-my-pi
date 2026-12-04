@@ -231,6 +231,8 @@ import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import {
 	type PlanReviewAnnotationState,
+	type PlanReviewExecutionChoice,
+	type PlanReviewExecutionMode,
 	type PlanReviewOverlayChoice,
 } from "./view-model/overlays/plan-review-overlay";
 import { type PlanSaveOverlayResult } from "./view-model/overlays/plan-save-overlay";
@@ -1392,8 +1394,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		| {
 				request: PlanReviewRequestedEvent;
 				remote?: { choice: PlanReviewChoice; feedback?: string };
-				/** Applies a remote tier pick; false for an unknown/disabled tier. Undefined when the slider is hidden. */
-				selectTier?: (role: string, choice: PlanReviewChoice) => boolean;
+				/** Applies a remote approval tier and switches to Standard; false for an unknown/disabled tier. */
+				selectApproval?: (choice: PlanReviewChoice, role?: string) => boolean;
 				/** A remote Save: writes the plan to its default file name; the review stays open. */
 				save: () => void;
 		  }
@@ -4757,7 +4759,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			/** Called once, with the settled choice, when the review overlay is hidden. */
 			onClose?: (choice: string | undefined) => void;
 		},
-		extra?: { slider?: HookSelectorSlider },
+		extra?: {
+			slider?: HookSelectorSlider;
+			execution?: {
+				options: readonly PlanReviewExecutionChoice[];
+				index?: number;
+				onChange?: (mode: PlanReviewExecutionMode) => void;
+			};
+		},
 	): Promise<string | undefined> {
 		this.#hidePlanReview();
 		const pending = this.#pendingPlanReview;
@@ -4792,6 +4801,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				...(dialogOptions?.helpText ? { helpText: dialogOptions.helpText } : {}),
 				...(dialogOptions?.initialIndex !== undefined ? { initialIndex: dialogOptions.initialIndex } : {}),
 				...(extra?.slider ? { slider: extra.slider } : {}),
+				...(extra?.execution ? { execution: extra.execution } : {}),
 				...(externalEditorKey
 					? { externalEditorLabel: actionKey("app.editor.external", this.keybindings), externalEditorKey }
 					: {}),
@@ -4863,10 +4873,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!option) return false;
 		const feedback = input?.feedback;
 		if (choice === "refine" && !feedback?.trim()) return false;
-		if (input?.role !== undefined) {
-			// The tier decides availability (keep-context is measured against its window).
-			const approves = choice === "execute" || choice === "compact" || choice === "keep";
-			if (!approves || !pending.selectTier?.(input.role, choice)) return false;
+		const approves = choice === "execute" || choice === "compact" || choice === "keep";
+		if (input?.role !== undefined && !approves) return false;
+		if (approves) {
+			// An extension's approval is always Standard; validate its tier against the reported options.
+			if (!pending.selectApproval?.(choice, input?.role)) return false;
 		} else if (option.disabled) {
 			return false;
 		}
@@ -4880,12 +4891,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		return false;
 	}
 
-	/** The keep-context approval, measured against `executionModel`'s window; disabled past the threshold. */
-	#planKeepContextChoice(executionModel: Model | undefined): {
+	/** The keep-context approval, measured against the executing model's window; disabled past the threshold. */
+	#planKeepContextChoice(
+		executionModel: Model | undefined,
+		executionMode: PlanReviewExecutionMode = "standard",
+	): {
 		option: PlanReviewOption;
 		choice: PlanReviewOverlayChoice;
 	} {
-		const contextWindow = executionModel?.contextWindow;
+		const contextModel =
+			executionMode === "vibe" ? (this.session.resolveRoleModel("vibe") ?? executionModel) : executionModel;
+		const contextWindow = contextModel?.contextWindow;
 		const usage =
 			typeof contextWindow === "number"
 				? this.session.getContextUsage({ contextWindow })
@@ -5154,6 +5170,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			preserveContext?: boolean;
 			compactBeforeExecute?: boolean;
 			executionModel?: ResolvedRoleModel;
+			executionMode?: PlanReviewExecutionMode;
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
@@ -5162,16 +5179,24 @@ export class InteractiveMode implements InteractiveModeContext {
 			mounted: this.session.getMountedToolCommandNames().filter(name => !isMCPToolName(name)),
 			registered: this.session.getAllToolNames(),
 		};
+		const executionMode = options.executionMode ?? "standard";
 
 		// Silence the abort the compaction transition raises; the `finally` clears the flag on every outcome.
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
 		let compactOutcome: CompactionOutcome | undefined;
+		let compactHandoffAttempted = false;
+		let compactHandoffDone = false;
 		try {
 			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
 
 			if (!options.preserveContext) {
 				const oldLocalRoot = this.#resolveLocalRoot();
+				const beforeSessionId = this.sessionManager.getSessionId();
 				await this.handleClearCommand();
+				if (executionMode !== "standard" && this.sessionManager.getSessionId() === beforeSessionId) {
+					this.showWarning("Fresh session was not created — plan handoff not started.");
+					return false;
+				}
 				const newLocalRoot = this.#resolveLocalRoot();
 				await copyLocalArtifacts(oldLocalRoot, newLocalRoot);
 				const newLocalPath = this.#resolvePlanFilePath(options.planFilePath);
@@ -5182,15 +5207,27 @@ export class InteractiveMode implements InteractiveModeContext {
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
 				});
-				// Pinned before compaction so messages queued during it see the approved plan.
-				this.session.setPlanReferencePath(options.planFilePath);
+				// Standard pins the reference before compaction so queued messages see the approved plan. A
+				// destination handoff arms it only after its kickoff is admitted.
+				if (executionMode === "standard") this.session.setPlanReferencePath(options.planFilePath);
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
 					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
-					outcome => this.#applyDeferredPlanModelTransition(outcome, options.executionModel),
+					async outcome => {
+						await this.#applyDeferredPlanModelTransition(outcome, options.executionModel);
+						if (executionMode === "standard") return;
+						compactHandoffAttempted = true;
+						if (outcome !== "ok") return;
+						compactHandoffDone = await this.#completeApprovedPlan(
+							planContent,
+							options,
+							previousPresentation,
+							outcome,
+						);
+					},
 					{ internalGuidance: compactionPrompt, readerModel },
 				);
 			}
@@ -5198,6 +5235,40 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.clearPlanInternalAbortPending();
 		}
 
+		// A destination's Compact handoff runs inside the pre-flush callback, before queued user input.
+		if (executionMode !== "standard" && options.compactBeforeExecute) {
+			if (compactHandoffAttempted) {
+				if (!compactHandoffDone) this.showWarning("Plan approved, but the handoff did not start.");
+				return compactHandoffDone;
+			}
+			if (compactOutcome !== "ok") {
+				this.showWarning("Plan approved, but compaction did not complete — handoff not started.");
+				return false;
+			}
+		}
+		return await this.#completeApprovedPlan(planContent, options, previousPresentation, compactOutcome);
+	}
+
+	/** Restore the approved-plan context, then dispatch Standard or the selected destination. */
+	async #completeApprovedPlan(
+		planContent: string,
+		options: {
+			planFilePath: string;
+			title: string;
+			preserveContext?: boolean;
+			compactBeforeExecute?: boolean;
+			executionModel?: ResolvedRoleModel;
+			executionMode?: PlanReviewExecutionMode;
+			reviewOwner: object;
+		},
+		previousPresentation: {
+			enabled: string[];
+			mounted: string[];
+			registered: string[];
+		},
+		compactOutcome?: CompactionOutcome,
+	): Promise<boolean> {
+		const executionMode = options.executionMode ?? "standard";
 		// Force-enable `read` so the durable local:// plan stays reachable.
 		const executionTools = previousPresentation.enabled.includes("read")
 			? previousPresentation.enabled
@@ -5248,10 +5319,63 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 
+		// A selected destination must not join an unrelated active turn or a follow-up queue.
+		if (executionMode !== "standard" && this.session.isStreaming) {
+			this.showWarning("Plan handoff not started: the session already has an active turn.");
+			return false;
+		}
+
 		// The synthetic prompt bypasses title generation: seed an auto-name from the plan title.
 		const seededName = humanizePlanTitle(options.title);
 		if (!$env.PI_NO_TITLE && seededName && !this.sessionManager.getSessionName()) {
 			await this.sessionManager.setSessionName(seededName, "auto");
+		}
+
+		if (executionMode === "vibe") {
+			try {
+				using _hold = this.#holdModeChanges();
+				await this.#enterVibeMode();
+			} catch (error) {
+				this.showWarning(`Vibe mode did not start: ${errorMessage(error)}`);
+				return false;
+			}
+			if (!this.vibeModeEnabled) {
+				this.showWarning("Vibe mode did not start — plan handoff not dispatched.");
+				return false;
+			}
+			this.session.markPlanReferenceSent();
+			const planModePrompt = prompt.render(planModeApprovedPrompt, {
+				planFilePath: options.planFilePath,
+				planContent,
+				contextPreserved: options.preserveContext === true,
+				vibe: true,
+			});
+			this.#hidePlanReview(options.reviewOwner);
+			try {
+				await this.session.prompt(planModePrompt, { synthetic: true });
+			} catch (error) {
+				if (this.vibeModeEnabled) await this.#exitVibeMode();
+				if (error instanceof AgentBusyError) {
+					this.showWarning("Plan handoff not started: the session became busy.");
+					return false;
+				}
+				throw error;
+			}
+			return true;
+		}
+
+		if (executionMode === "guided-goal") {
+			const dispatched = await this.handleGuidedGoalCommand(undefined, undefined, {
+				planFilePath: options.planFilePath,
+				planContent,
+				contextPreserved: options.preserveContext === true,
+				beforeDispatch: () => {
+					this.session.markPlanReferenceSent();
+					this.#hidePlanReview(options.reviewOwner);
+				},
+			});
+			if (!dispatched) this.showWarning("Guided Goal did not start — plan handoff not dispatched.");
+			return dispatched;
 		}
 
 		this.session.markPlanReferenceSent();
@@ -5259,6 +5383,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			planFilePath: options.planFilePath,
 			planContent,
 			contextPreserved: options.preserveContext === true,
+			vibe: false,
 		});
 		// Hide right before the execution turn queues (#5688): the prompt blocks for the whole run, and earlier
 		// restored focus could let keystrokes submit ahead of it. The owner-bound hide is idempotent.
@@ -5555,8 +5680,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
-	async handleGuidedGoalCommand(rest?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleGuidedGoalCommand(
+		rest?: string,
+		input?: ModePromptInput,
+		approvedPlan?: {
+			planFilePath: string;
+			planContent: string;
+			contextPreserved: boolean;
+			beforeDispatch: () => void;
+		},
+	): Promise<boolean> {
 		try {
+			if (approvedPlan && this.session.isStreaming) {
+				this.showWarning("Guided Goal not started: the session already has an active turn.");
+				return false;
+			}
 			if (this.#goalCommandBlocked()) return false;
 			if (this.goalModeEnabled) {
 				this.showStatus(GOAL_ALREADY_ACTIVE);
@@ -5581,6 +5719,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			const initial = rest?.trim();
 			const template = prompt.render(guidedGoalInterviewPrompt, {
 				initial: initialRich ? marker : initial || undefined,
+				approvedPlan: approvedPlan
+					? {
+							planFilePath: approvedPlan.planFilePath,
+							planContent: approvedPlan.planContent,
+							contextPreserved: approvedPlan.contextPreserved,
+						}
+					: undefined,
 			});
 			const at = initialRich ? template.indexOf(marker) : -1;
 			const kickoff = at < 0 ? template : template.slice(0, at) + (initial ?? "") + template.slice(at + 1);
@@ -5589,6 +5734,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					? flattenRichText([template.slice(0, at), initialRich, template.slice(at + 1)])
 					: undefined;
 			const images = input?.images?.length ? input.images : undefined;
+			approvedPlan?.beforeDispatch();
 			const options = { synthetic: true, ...(richText ? { richText } : {}) };
 			if (this.session.isStreaming) {
 				await this.session.followUp(kickoff, images, options);
@@ -5603,6 +5749,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			return true;
 		} catch (error) {
 			this.#guidedGoalInterviewActive = false;
+			if (approvedPlan) {
+				try {
+					await this.#removeGoalToolPreservingRoster();
+				} catch {
+					// A failed cleanup must not replace the admission error.
+				}
+				this.#goalToolAddedByMode = false;
+			}
 			this.showError(errorMessage(error));
 			return false;
 		}
@@ -5860,6 +6014,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const defaultTierIndex = cycle ? cycle.models.findIndex(entry => entry.role === "default") : -1;
 		const startTierIndex = defaultTierIndex >= 0 ? defaultTierIndex : (cycle?.currentIndex ?? 0);
 		let selectedTierIndex = startTierIndex;
+		let selectedExecutionMode: PlanReviewExecutionMode = "standard";
+		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
+		// stay Standard; the local rows follow the chosen destination.
+		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
 		const slider: HookSelectorSlider | undefined =
 			cycle && cycle.models.length > 1
 				? {
@@ -5871,17 +6029,36 @@ export class InteractiveMode implements InteractiveModeContext {
 						})),
 						onChange: index => {
 							selectedTierIndex = index;
-							const next = choicesAt(index);
-							request.options = next.options;
-							this.#planReview?.setChoices(next.choices);
+							const standard = choicesAt(index, "standard");
+							request.options = standard.options;
+							this.#planReview?.setChoices(choicesAt(index, selectedExecutionMode).choices);
 						},
 					}
 				: undefined;
-		// Keep-context follows the executing model: the selected tier, else the pre-plan model. Reported options
-		// keep Refine (an extension brings its own feedback).
-		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
-		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
-			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
+		const executionOptions: PlanReviewExecutionChoice[] = [{ id: "standard", label: "Standard" }];
+		if (!this.session.restrictToolNames) executionOptions.push({ id: "vibe", label: "Vibe" });
+		if (!this.session.restrictToolNames && cfgGoalEnabled.get(this.session.settings)) {
+			executionOptions.push({ id: "guided-goal", label: "Guided Goal" });
+		}
+		const execution =
+			executionOptions.length > 1
+				? {
+						options: executionOptions,
+						index: 0,
+						onChange: (mode: PlanReviewExecutionMode) => {
+							selectedExecutionMode = mode;
+							this.#planReview?.setChoices(choicesAt(selectedTierIndex, selectedExecutionMode).choices);
+						},
+					}
+				: undefined;
+		const choicesAt = (
+			tierIndex: number,
+			executionMode: PlanReviewExecutionMode = "standard",
+		): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
+			const keep = this.#planKeepContextChoice(
+				slider ? cycle!.models[tierIndex]?.model : restoredModel,
+				executionMode,
+			);
 			return {
 				options: [
 					{ id: "execute", label: "Approve and execute", disabled: false },
@@ -5901,7 +6078,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				],
 			};
 		};
-		const initialChoices = choicesAt(startTierIndex);
+		const initialChoices = choicesAt(startTierIndex, "standard");
 		const helpText = `${actionKey("tui.select.cancel", this.keybindings)} cancel`;
 		// In-overlay edits (mirrored to disk) and the annotation feedback Refine re-prompts with.
 		let editedContent: string | undefined;
@@ -5943,16 +6120,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#pendingPlanReview = {
 			request,
 			save: () => void savePlan(undefined, planSaveFileName(details.title)),
-			// The slider's onChange for remote answers; undefined when hidden (a lone tier is no selection).
-			selectTier: slider
-				? (role, choice) => {
-						const index = cycle!.models.findIndex(entry => entry.role === role);
-						if (index < 0 || choicesAt(index).options.find(option => option.id === choice)?.disabled)
-							return false;
-						this.#planReview?.setSliderIndex(index);
-						return true;
-					}
-				: undefined,
+			// Remote approvals are Standard. Validate the requested tier against the reported rows, then
+			// reset the local selector so an old extension answer cannot inherit a human's Vibe choice.
+			selectApproval: (choice, role) => {
+				if (role !== undefined && !cycle) return false;
+				const index =
+					role !== undefined ? cycle!.models.findIndex(entry => entry.role === role) : selectedTierIndex;
+				if (index < 0) return false;
+				const standard = choicesAt(index, "standard");
+				if (standard.options.find(option => option.id === choice)?.disabled) return false;
+				selectedTierIndex = index;
+				selectedExecutionMode = "standard";
+				this.#planReview?.setSliderIndex(index);
+				this.#planReview?.setExecutionMode("standard");
+				request.options = standard.options;
+				this.#planReview?.setChoices(standard.choices);
+				return true;
+			},
 		};
 		const pending = this.#pendingPlanReview;
 		const extensionRunner = this.session.extensionRunner;
@@ -5961,7 +6145,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const choicePromise = this.showPlanReview(
 			planContent,
 			"Plan mode - next step",
-			initialChoices.choices,
+			choicesAt(startTierIndex, selectedExecutionMode).choices,
 			{
 				helpText,
 				refine: { id: "refine", label: "Refine plan" },
@@ -5989,7 +6173,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					void requestDelivered.promise.then(() => extensionRunner.emit(resolved));
 				},
 			},
-			{ slider },
+			{ slider, execution },
 		);
 		options?.onOpened?.();
 		// Handlers get their own copy so mutating the event cannot re-enable a refused choice.
@@ -6035,6 +6219,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					preserveContext: choice !== "execute",
 					compactBeforeExecute: choice === "compact",
 					executionModel,
+					executionMode: selectedExecutionMode,
 					reviewOwner: pending,
 				});
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);

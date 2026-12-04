@@ -264,6 +264,14 @@ function sliderRows(model: PlanReviewModel, theme: Theme): string[] {
 	return rows;
 }
 
+function executionRows(model: PlanReviewModel, theme: Theme): string[] {
+	const execution = model.execution;
+	if (!execution) return [];
+	const active = execution.options[model.executionIndex];
+	if (!active) return [];
+	return [`${theme.fg("dim", "Execution:")} ${theme.fg("accent", active.label)}`];
+}
+
 function optionRows(model: PlanReviewModel, theme: Theme): string[] {
 	const active = model.focus === "actions";
 	return model.entries().map((entry, i) => {
@@ -287,6 +295,7 @@ function helpText(model: PlanReviewModel): string {
 	if (model.focus === "actions") {
 		parts.push(`${keys("up", "down")} select`, `${keys("confirm")} confirm`);
 		if (model.slider) parts.push(`${keys("left", "right")} model`);
+		if (model.execution) parts.push(`${keys("x")} execution`);
 	} else if (model.focus === "toc") {
 		parts.push(
 			`${keys("up", "down")} section`,
@@ -396,6 +405,7 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 
 	const committed = model.committed;
 	const slider = committed ? [] : sliderRows(model, theme);
+	const execution = committed ? [] : executionRows(model, theme);
 	const options = committed
 		? [
 				theme.style(
@@ -405,7 +415,7 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 			]
 		: optionRows(model, theme);
 	const prompt = model.promptTitle ? [theme.style("strong", theme.fg("accent", model.promptTitle))] : [];
-	const baseChrome = 4 + prompt.length + slider.length + options.length;
+	const baseChrome = 4 + prompt.length + slider.length + execution.length + options.length;
 	const footer = committed
 		? [theme.fg("dim", "Applying your selection — this can take a moment while context is prepared.")]
 		: footerRows(
@@ -448,7 +458,7 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 		rows.push(frame.split(pos < count ? tocEntry(model, pos, cursor, sidebarWidth, theme) : "", bodyLine(i)));
 	}
 	rows.push(frame.close);
-	for (const line of [...prompt, ...slider]) rows.push(frame.row(line));
+	for (const line of [...prompt, ...slider, ...execution]) rows.push(frame.row(line));
 	options.forEach((line, i) => {
 		if (!committed) optionRowsMap.set(rows.length, i);
 		rows.push(frame.row(line));

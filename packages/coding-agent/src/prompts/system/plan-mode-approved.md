@@ -5,7 +5,11 @@ Plan approved.
 
 <instruction>
 Full plan inlined below; durable copy at `{{planFilePath}}` (identical content).
+{% if vibe %}
+Act as the Vibe director: direct fast/good worker sessions, delegate file edits and commands to them, use only the director's read/todo/vibe tools, verify each delegated result, and close out the plan. Do not claim direct full tool access.
+{% else %}
 Execute plan step-by-step with full tool access; MUST verify each step before next.
+{% endif %}
 NEVER re-read `{{planFilePath}}` while the inline plan is intact; the path is for subagent handoff and recovery only.
 {% if "todo" in tools %}
 Before execution: initialize todo tracking with `todo`.

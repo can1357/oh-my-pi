@@ -21,7 +21,11 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/hook-selector";
-import type { PlanReviewAnnotationState } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
+import type {
+	PlanReviewAnnotationState,
+	PlanReviewExecutionMode,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/plan-review-overlay";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { planSaveFileName } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-autosave";
 import { cfgPlanAutosave, cfgPlanAutosaveDir } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -43,9 +47,11 @@ const SONNET_ID = "claude-sonnet-4-5";
 const OPUS_ID = "claude-opus-4-5";
 const FAILED_FINALIZE = "Failed to finalize approved plan";
 
-/** `#approvePlan` alone passes `{ synthetic: true }`, so that flag identifies the plan-approved dispatch. */
+/** `#approvePlan` passes the approved-plan developer message with `{ synthetic: true }`. */
 const isPlanApprovedCall = (args: unknown[]): boolean =>
-	typeof args[0] === "string" && (args[1] as { synthetic?: boolean } | undefined)?.synthetic === true;
+	typeof args[0] === "string" &&
+	args[0].includes("Plan approved.") &&
+	(args[1] as { synthetic?: boolean } | undefined)?.synthetic === true;
 
 function assistantWithUsage(overrides: Partial<AssistantMessage> = {}, input = 0): AssistantMessage {
 	return {
@@ -219,6 +225,7 @@ describe("InteractiveMode plan review rendering", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		VibeSessionRegistry.resetGlobalForTests();
 		mode?.stop();
 		await mode?.shell.stop();
 		term?.dispose();
@@ -339,6 +346,58 @@ describe("InteractiveMode plan review rendering", () => {
 			},
 		);
 		return seen;
+	}
+
+	/** Mocks the review to select `execution` before picking `choice`. */
+	function pickOnExecution(
+		choice: string,
+		execution: PlanReviewExecutionMode,
+	): {
+		execution?: {
+			readonly options: readonly { readonly id: string; readonly label: string }[];
+			onChange?(mode: PlanReviewExecutionMode): void;
+		};
+	} {
+		const seen: {
+			execution?: {
+				readonly options: readonly { readonly id: string; readonly label: string }[];
+				onChange?(mode: PlanReviewExecutionMode): void;
+			};
+		} = {};
+		vi.spyOn(mode, "showPlanReview").mockImplementation(
+			async (
+				_plan,
+				_title,
+				_options,
+				_dialog,
+				extra?: {
+					slider?: HookSelectorSlider;
+					execution?: {
+						readonly options: readonly { readonly id: string; readonly label: string }[];
+						onChange?(mode: PlanReviewExecutionMode): void;
+					};
+				},
+			) => {
+				seen.execution = extra?.execution;
+				extra?.execution?.onChange?.(execution);
+				return choice;
+			},
+		);
+		return seen;
+	}
+
+	/** Stub Vibe's tool swap and registry; the route/model is tested in vibe-model.test.ts. */
+	function stubVibeActivation(): void {
+		VibeSessionRegistry.resetGlobalForTests();
+		vi.spyOn(session, "activateVibeTools").mockResolvedValue();
+		vi.spyOn(session, "deactivateVibeTools").mockResolvedValue();
+		vi.spyOn(session, "setVibeModeState").mockImplementation(() => {});
+	}
+
+	/** Stub Guided Goal's tool registration; the interview leaves goal mode off until `goal create`. */
+	function stubGuidedGoal(): void {
+		vi.spyOn(session, "getEnabledToolNames").mockReturnValue([]);
+		vi.spyOn(session, "setActiveToolsByName").mockResolvedValue();
 	}
 
 	it.each([
@@ -1214,6 +1273,169 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(await promptEntered.promise).toBe(false);
 		gate.resolve(true);
 		await approval;
+	});
+
+	it.each([
+		{ choice: "execute", fresh: true },
+		{ choice: "keep", fresh: false },
+		{ choice: "compact", fresh: false },
+	] as const)("hands an approved plan to Vibe with $choice", async ({ choice, fresh }) => {
+		await planReady("# Plan\n\nShip it.");
+		contextUsage(undefined);
+		stubVibeActivation();
+		const before = session.sessionManager.getSessionId();
+		if (fresh) {
+			vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
+				await session.sessionManager.newSession();
+			});
+		}
+		if (choice === "compact") {
+			vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_custom, _mode, beforeFlush) => {
+				await beforeFlush?.("ok");
+				return "ok";
+			});
+		}
+		const prompt = stubPrompt();
+
+		pickOnExecution(choice, "vibe");
+		await approve();
+
+		expect(mode.vibeModeEnabled).toBe(true);
+		const call = prompt.mock.calls.find(isPlanApprovedCall);
+		expect(call?.[0]).toContain("Act as the Vibe director");
+		expect(call?.[0]).toContain("Ship it.");
+		expect(call?.[1]).toEqual({ synthetic: true });
+		if (fresh) expect(session.sessionManager.getSessionId()).not.toBe(before);
+		else expect(session.sessionManager.getSessionId()).toBe(before);
+	});
+
+	it.each([
+		{ choice: "execute", fresh: true },
+		{ choice: "keep", fresh: false },
+		{ choice: "compact", fresh: false },
+	] as const)("hands an approved plan to Guided Goal with $choice", async ({ choice, fresh }) => {
+		await planReady("# Plan\n\nShip it.");
+		stubGuidedGoal();
+		const before = session.sessionManager.getSessionId();
+		if (fresh) {
+			vi.spyOn(mode, "handleClearCommand").mockImplementation(async () => {
+				await session.sessionManager.newSession();
+			});
+		}
+		if (choice === "compact") {
+			vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_custom, _mode, beforeFlush) => {
+				await beforeFlush?.("ok");
+				return "ok";
+			});
+		}
+		const prompt = stubPrompt();
+
+		pickOnExecution(choice, "guided-goal");
+		await approve();
+
+		const call = prompt.mock.calls.find(isPlanApprovedCall);
+		expect(call?.[0]).toContain("Plan approved.");
+		expect(call?.[0]).toContain('<plan path="local://PLAN.md">');
+		expect(call?.[0]).toContain("Ship it.");
+		expect(call?.[0]).toContain("Interview only for gaps");
+		expect(call?.[1]).toEqual({ synthetic: true });
+		expect(mode.goalModeEnabled).toBe(false);
+		expect(session.getGoalModeState()).toBeUndefined();
+		expect(mode.isGuidedGoalInterviewActive()).toBe(true);
+		if (fresh) expect(session.sessionManager.getSessionId()).not.toBe(before);
+		else expect(session.sessionManager.getSessionId()).toBe(before);
+	});
+
+	it("keeps a remote approval Standard after a local Vibe pick", async () => {
+		await planReady();
+		contextUsage(undefined);
+		stubVibeActivation();
+		const review = catchReview();
+		onOverlayShown(() => pressKey(mode.shell, "x"));
+		const opened = await openReview();
+		expect(review.current?.executionMode).toBe("vibe");
+		const pending = mode.getPendingPlanReview();
+		expect(pending).toBeDefined();
+		const prompt = stubPrompt();
+		stubClear();
+
+		expect(mode.resolvePlanReview(pending!.reviewId, "execute")).toBe(true);
+		await opened.settled;
+
+		expect(mode.vibeModeEnabled).toBe(false);
+		const call = prompt.mock.calls.find(isPlanApprovedCall);
+		expect(call?.[0]).not.toContain("Act as the Vibe director");
+		expect(call?.[0]).toContain("full tool access");
+	});
+
+	it("measures Keep against the Vibe route and Standard for Guided Goal", async () => {
+		await enterPlanMode({
+			default: SONNET,
+			slow: "anthropic/claude-opus-4-6",
+			plan: "anthropic/claude-opus-4-6",
+			vibe: "anthropic/claude-opus-4-6",
+		});
+		contextUsage(300_000);
+		const review = catchReview();
+		onOverlayShown(() => {
+			pressKey(mode.shell, "x");
+			expect(review.current!.choices[2]!.disabled).toBeUndefined();
+			pressKey(mode.shell, "x");
+			expect(review.current!.choices[2]!.disabled).toBe("Context is over 95% full");
+			pressKey(mode.shell, "escape");
+		});
+
+		await approve();
+
+		expect(mode.planModeEnabled).toBe(true);
+	});
+
+	it("does not execute a Fresh Vibe handoff when the new session is refused", async () => {
+		await planReady();
+		contextUsage(undefined);
+		stubVibeActivation();
+		const clear = stubClear();
+		const prompt = stubPrompt();
+		pickOnExecution("execute", "vibe");
+		const warning = vi.spyOn(mode, "showWarning");
+
+		await approve();
+
+		expect(clear).toHaveBeenCalledTimes(1);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(warning).toHaveBeenCalledWith("Fresh session was not created — plan handoff not started.");
+		expect(mode.vibeModeEnabled).toBe(false);
+	});
+
+	it("does not execute a Compact Vibe handoff when compaction fails", async () => {
+		await planReady();
+		contextUsage(undefined);
+		stubVibeActivation();
+		vi.spyOn(mode, "handleCompactCommand").mockImplementation(async (_custom, _mode, beforeFlush) => {
+			await beforeFlush?.("failed");
+			return "failed";
+		});
+		const prompt = stubPrompt();
+		pickOnExecution("compact", "vibe");
+		const warning = vi.spyOn(mode, "showWarning");
+
+		await approve();
+
+		expect(prompt).not.toHaveBeenCalled();
+		expect(warning).toHaveBeenCalledWith("Plan approved, but the handoff did not start.");
+		expect(mode.vibeModeEnabled).toBe(false);
+	});
+
+	it("offers only Standard when tools are restricted", async () => {
+		await planReady();
+		Object.defineProperty(session, "restrictToolNames", { configurable: true, get: () => true });
+		const seen = pickOnExecution("keep", "vibe");
+		const prompt = stubPrompt();
+
+		await approve();
+
+		expect(seen.execution).toBeUndefined();
+		expect(prompt).toHaveBeenCalledWith(expect.stringContaining("full tool access"), { synthetic: true });
 	});
 
 	it.each([

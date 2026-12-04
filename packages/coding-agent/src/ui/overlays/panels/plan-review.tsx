@@ -158,6 +158,27 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					}}
 				/>
 			)}
+			{model.execution && model.execution.options.length >= 2 && (
+				<menu
+					key="execution"
+					role="omp.plan.execution"
+					text={() => {
+						rev();
+						return model.execution!.options[model.executionIndex]!.label;
+					}}
+					caret
+					title="How to execute the plan"
+					items={() => {
+						rev();
+						return model.execution!.options.map((option, i): TspMenuItem => ({
+							id: `exec:${option.id}`,
+							label: option.label,
+							radio: "execution",
+							checked: i === model.executionIndex,
+						}));
+					}}
+				/>
+			)}
 			<spacer grow={1} />
 			{model.callbacks.onSave && <button key="save" role="omp.btn" text="Save" actions={{ click: "save" }} />}
 			<button
@@ -174,6 +195,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 		rev();
 		const out: KeycapHint[] = [];
 		if (model.slider) out.push({ keys: [["left"], ["right"]], label: "model" });
+		if (model.execution && model.execution.options.length >= 2) out.push({ keys: [["x"]], label: "execution" });
 		if (model.sidebarShown()) {
 			out.push({ keys: UP_DOWN, label: "section" }, { keys: [["d"]], label: "delete section" });
 			if (!model.nativeDoc) out.push({ keys: [["a"]], label: "annotate" }, { keys: [["e"]], label: "edit" });

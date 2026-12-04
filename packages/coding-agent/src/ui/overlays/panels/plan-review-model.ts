@@ -16,6 +16,8 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type {
 	PlanReviewAnnotationState,
+	PlanReviewExecutionMode,
+	PlanReviewExecutionOptions,
 	PlanReviewOverlayChoice,
 } from "../../../modes/view-model/overlays/plan-review-overlay";
 import {
@@ -72,6 +74,8 @@ export interface PlanReviewOptions {
 	readonly helpText?: string;
 	readonly initialIndex?: number;
 	readonly slider?: PlanReviewSlider;
+	/** Destination selector beside the approval choice; omitted leaves the review unchanged. */
+	readonly execution?: PlanReviewExecutionOptions;
 	/** The external editor's key as the hints name it (`ctrl+e`). */
 	readonly externalEditorLabel?: string;
 	readonly annotationState?: PlanReviewAnnotationState;
@@ -158,6 +162,8 @@ export class PlanReviewModel {
 	readonly cancelKey: string;
 	readonly slider: PlanReviewSlider | undefined;
 	sliderIndex = 0;
+	readonly execution: PlanReviewExecutionOptions | undefined;
+	executionIndex = 0;
 	hasFeedback = false;
 	selected: number;
 	focus: PlanFocus = "actions";
@@ -210,6 +216,13 @@ export class PlanReviewModel {
 		if (options.slider && options.slider.segments.length > 0) {
 			this.slider = options.slider;
 			this.sliderIndex = Math.max(0, Math.min(options.slider.index, options.slider.segments.length - 1));
+		}
+		if (options.execution && options.execution.options.length > 0) {
+			this.execution = options.execution;
+			this.executionIndex = Math.max(
+				0,
+				Math.min(options.execution.index ?? 0, options.execution.options.length - 1),
+			);
 		}
 		this.selected = this.#coerce(options.initialIndex ?? 0);
 		this.#setSections(plan);
@@ -751,6 +764,32 @@ export class PlanReviewModel {
 		slider.onChange?.(next);
 	}
 
+	/** The selected destination, or undefined when this review has no execution selector. */
+	get executionMode(): PlanReviewExecutionMode | undefined {
+		return this.execution?.options[this.executionIndex]?.id;
+	}
+
+	/** Select a destination. False when the selector is absent, committed, or the mode is unknown. */
+	setExecutionMode(mode: PlanReviewExecutionMode): boolean {
+		if (this.committed || !this.execution) return false;
+		const index = this.execution.options.findIndex(option => option.id === mode);
+		if (index < 0) return false;
+		if (index === this.executionIndex) return true;
+		this.executionIndex = index;
+		this.execution.onChange?.(mode);
+		this.touch();
+		return true;
+	}
+
+	#cycleExecution(): void {
+		const execution = this.execution;
+		if (!execution || execution.options.length < 2) return;
+		const next = (this.executionIndex + 1) % execution.options.length;
+		this.executionIndex = next;
+		execution.onChange?.(execution.options[next]!.id);
+		this.touch();
+	}
+
 	/** An option's label and its dim meta. */
 	entryLabel(entry: PlanOption): { label: string; meta?: string } {
 		if (entry.kind === "approve") return { label: entry.choice.label, meta: entry.choice.meta };
@@ -916,6 +955,7 @@ export class PlanReviewModel {
 		if (id === "enter" || raw === "\n") return this.#runMain();
 		if (id === "left") return this.#moveSlider(-1);
 		if (id === "right") return this.#moveSlider(1);
+		if (text === "x") return this.#cycleExecution();
 		if (text === "u") return this.#undoLast();
 		if (!this.sidebarShown()) return;
 		this.#enterToc();
@@ -949,6 +989,7 @@ export class PlanReviewModel {
 		const right = id === "right" || (this.slider !== undefined && text === "l");
 		if (left) return this.#moveSlider(-1);
 		if (right) return this.#moveSlider(1);
+		if (text === "x") return this.#cycleExecution();
 		if (isUpKey(id, text)) {
 			if (this.selected === this.#firstEnabled()) this.#setFocus("body");
 			else this.#moveSelection(-1);
@@ -1320,6 +1361,9 @@ export class PlanReviewModel {
 		} else if (leaf === "model") {
 			const i = act.startsWith("tier:") ? Number(act.slice(5)) : -1;
 			if (Number.isInteger(i) && i >= 0) this.#moveSlider(i - this.sliderIndex);
+		} else if (leaf === "execution") {
+			const mode = act.startsWith("exec:") ? (act.slice(5) as PlanReviewExecutionMode) : undefined;
+			if (mode) this.setExecutionMode(mode);
 		} else if (act === "approve") {
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
 			if (choice) this.#commit(choice.id, choice.label);
