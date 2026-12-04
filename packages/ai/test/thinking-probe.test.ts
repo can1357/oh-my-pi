@@ -490,35 +490,58 @@ describe("unknown-model thinking negotiation", () => {
 		expect(test.sent().reasoning_effort).toBeUndefined();
 	});
 
-	it("skips thinking formats the probe already rejected when a later one did not finish", async () => {
+	it("sends a plain turn when an unverified gateway returns 500 for the reasoning object", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
-		const test = probe(temp, body => {
-			if (!isCapabilityProbe(body)) return chatSuccess();
-			if (typeof body.reasoning_effort === "string") return rejection();
-			if (typeof nested(body, "reasoning").effort === "string") return rejection();
-			if (isRecord(body.thinking)) return rejection();
-			if (body.enable_thinking || body.chat_template_kwargs) return transientFailure();
-			return chatSuccess();
-		});
-		const result = await test.run(Effort.High);
-		expect(result.stopReason).toBe("stop");
-		expect(test.saved()).toBeUndefined();
-		expect(test.sent().enable_thinking).toBe(true);
-		expect(test.sent().thinking).toBeUndefined();
-		expect(test.sent().reasoning_effort).toBeUndefined();
+		let acceptsReasoning = false;
+		const test = harness(
+			temp,
+			body => {
+				if (body.reasoning !== undefined) {
+					return acceptsReasoning
+						? chatSuccess()
+						: Response.json(
+								{
+									error: {
+										message: "AsyncCompletions.create() got an unexpected keyword argument 'reasoning'",
+									},
+								},
+								{ status: 500 },
+							);
+				}
+				if (body.reasoning_effort || body.thinking || body.enable_thinking || body.chat_template_kwargs) {
+					return rejection();
+				}
+				return chatSuccess();
+			},
+			deepseekModel({ id: "aliyun/deepseek-v4.1-flash" }),
+		);
+		expect((await test.run(Effort.High, { maxHttpAttempts: 1 })).stopReason).toBe("stop");
 		expect(test.sent().reasoning).toBeUndefined();
+		expect(test.saved()).toMatchObject({ format: "none", partial: true });
+
+		const probes = test.probes().length;
+		expect((await test.run(Effort.High)).stopReason).toBe("stop");
+		expect(test.probes()).toHaveLength(probes);
+		expect(test.sent().reasoning).toBeUndefined();
+
+		acceptsReasoning = true;
+		const clock = spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 60_000);
+		try {
+			expect((await test.run(Effort.High)).stopReason).toBe("stop");
+			expect(test.sent().reasoning).toEqual({ effort: "high" });
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
-	it("does not send an effort the probe already rejected when the rest of that ladder is inconclusive", async () => {
+	it("avoids a rejected tier when the rest of the ladder and the plain probe are inconclusive", async () => {
 		await using temp = await TempDir.create("@thinking-probe-");
 		const test = probe(temp, body => {
 			if (!isCapabilityProbe(body)) return chatSuccess();
 			if (typeof body.reasoning_effort === "string") return rejection();
 			const effort = nested(body, "reasoning").effort;
 			if (effort === "max") return rejection();
-			if (typeof effort === "string") return transientFailure();
-			if (body.thinking || body.enable_thinking || body.chat_template_kwargs) return transientFailure();
-			return chatSuccess();
+			return transientFailure();
 		});
 		const result = await test.run(Effort.Max);
 		expect(result.stopReason).toBe("stop");

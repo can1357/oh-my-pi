@@ -235,6 +235,7 @@ async function probe<TApi extends Api>(
 	// The neutral control distinguishes unsupported thinking from a model or
 	// endpoint that cannot serve even a plain request. It shares the first batch.
 	let baseline: ThinkingProbeAttempt | undefined;
+	let partial = false;
 	for (let index = 0; index < batches.length; index++) {
 		const formats = batches[index];
 		if (!formats) continue;
@@ -277,6 +278,12 @@ async function probe<TApi extends Api>(
 			}
 			if (!complete) priorComplete = false;
 		}
+		// A successful plain chat completion is safer than an extension whose probe
+		// did not finish. Cache this fallback briefly without declaring it unsupported.
+		if (!priorComplete && baseline?.accepted && isChatCompletions(model)) {
+			partial = true;
+			break;
+		}
 		// No format in this batch was accepted yet. If a format did not finish,
 		// stop before later batches and dispatch its first unrejected hypothesis.
 		for (const format of formats) {
@@ -302,6 +309,7 @@ async function probe<TApi extends Api>(
 			efforts: [],
 			observed: baseline.observed,
 			attempts,
+			...(partial && { partial }),
 		};
 		return { persist: capability, dispatch: capability };
 	}
@@ -519,8 +527,8 @@ export function withProbedThinking<TApi extends Api>(
 	) {
 		return run(model, context, options);
 	}
-	// Use a format this run accepted, or the first unrejected one; fall back to
-	// the primary hypothesis only if even the plain check was refused.
+	// Prefer a verified plain request to an inconclusive chat-completions extension.
+	// When plain did not work, unfinished probes can still supply an unrejected hypothesis.
 	return dispatchLearned(
 		async () => applyThinkingCapability(model, await learnEnable(model, options, run)),
 		context,

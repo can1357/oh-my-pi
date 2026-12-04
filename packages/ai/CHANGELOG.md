@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed custom OpenAI-compatible gateways failing the real request with an unverified thinking field after a plain probe had already succeeded ([#21656](https://github.com/can1357/oh-my-pi/issues/21656)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
