@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an RPC prompt that an `abort` drops before dispatch reporting the result of a later run; its `prompt_result` now reads `aborted`, or `error` with code `cost_cap` when the cost gate refused it ([#21681](https://github.com/can1357/oh-my-pi/pull/21681) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
