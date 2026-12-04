@@ -59,7 +59,8 @@ import {
 	cfgProvidersWebSearchTimeoutSeconds,
 } from "../../session/settings";
 
-const SEARCH_PROVIDER_IDS = Object.keys(SEARCH_PROVIDER_LABELS) as SearchProviderId[];
+const isSearchProviderId = (id: string): id is SearchProviderId => Object.hasOwn(SEARCH_PROVIDER_LABELS, id);
+const SEARCH_PROVIDER_IDS = Object.keys(SEARCH_PROVIDER_LABELS).filter(isSearchProviderId);
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -78,15 +79,28 @@ export const webSearchSchema = type({
 
 export type SearchToolParams = typeof webSearchSchema.infer;
 
-export interface SearchQueryParams extends Omit<SearchToolParams, "provider"> {
-	/** Catalog selector for one-shot CLI searches; wins over `provider` and runs even if `providers.webSearchExclude` lists it. */
+/**
+ * One-shot CLI search parameters. `provider` (from the tool schema) forces one
+ * search provider and fails instead of falling back; `providers.webSearchExclude`
+ * and `providers.webKeyless` still win over it.
+ */
+export interface SearchQueryParams extends SearchToolParams {
+	/** Catalog selector for one-shot CLI searches; wins over `provider`. `providers.webSearchExclude` still applies. */
 	model?: string;
-	/**
-	 * Per-request search provider. Explicit selection is terminal: it bypasses the
-	 * configured chain and fails instead of falling back. `providers.webSearchExclude`
-	 * still wins (an excluded provider is refused), and so does `providers.webKeyless`.
-	 */
-	provider?: SearchProviderId | "auto";
+}
+
+/** The search provider id a web-role model searches through, or `undefined` for a placeholder. */
+function searchProviderOf(model: Model<Api>): string | undefined {
+	return modelKind(model) === "search" ? model.id : model.webSearch;
+}
+
+/**
+ * Whether `--offline` lets a web-role model run: only hosted search on the
+ * session model's own provider. Search-only catalog entries use the synthetic
+ * "web" provider; their backend is not the session's model endpoint.
+ */
+function offlineEligible(model: Model<Api>, sessionModel: Model<Api> | undefined): boolean {
+	return !!sessionModel && model.provider === sessionModel.provider && modelKind(model) !== "search";
 }
 
 /**
@@ -98,9 +112,11 @@ function explicitProviderCandidates(
 	id: SearchProviderId,
 	chain: readonly RoleChainCandidate[],
 	pool: Model<Api>[],
+	eligible: (model: Model<Api>) => boolean,
 ): RoleChainCandidate[] {
+	// Eligibility (`--offline`) filters before a default is picked, so a reachable backend is never shadowed.
 	const matches = (model: Model<Api>) =>
-		!isHostedPlaceholder(model) && (modelKind(model) === "search" ? model.id : model.webSearch) === id;
+		!isHostedPlaceholder(model) && searchProviderOf(model) === id && eligible(model);
 	const listed = chain.filter(candidate => matches(candidate.model));
 	if (listed.length > 0) return listed.map(candidate => ({ ...candidate, explicit: true }));
 	const model = pickDefaultAvailableModel(pool.filter(matches));
@@ -213,6 +229,11 @@ interface ExecuteSearchOptions {
 	sessionModel?: Model<Api>;
 	settings?: Settings;
 	signal?: AbortSignal;
+	/**
+	 * One-shot CLI catalog selector (`omp q --model`); wins over `params.provider`. Kept out of the
+	 * tool arguments so a model-issued call cannot smuggle it in through an undeclared field.
+	 */
+	model?: string;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
 }
@@ -306,7 +327,7 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
 /** Execute web search */
 async function executeSearch(
 	_toolCallId: string,
-	params: SearchQueryParams,
+	params: SearchToolParams,
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
@@ -315,27 +336,40 @@ async function executeSearch(
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
 	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
+	const selector = options.model;
 	// A CLI `model` selector wins over `provider`; `auto` walks the configured chain.
-	const explicitProvider = !params.model && params.provider !== "auto" ? params.provider : undefined;
-	if (explicitProvider && cfgProvidersWebSearchExclude.get(activeSettings).includes(explicitProvider)) {
+	const explicitProvider = !selector && params.provider !== "auto" ? params.provider : undefined;
+	const excluded = cfgProvidersWebSearchExclude.get(activeSettings);
+	const excludedError = (id: string) => {
 		// Exclusion outranks an explicit override: refuse before the query leaves the process.
-		const message = `${getSearchProviderLabel(explicitProvider)} web search is excluded by providers.webSearchExclude. Remove it from that setting or omit the provider argument to use the configured chain.`;
+		const label = isSearchProviderId(id) ? getSearchProviderLabel(id) : id;
+		const message = `${label} web search is excluded by providers.webSearchExclude. Remove it from that setting or ${selector ? "pick another selector" : "omit the provider argument to use the configured chain"}.`;
 		return {
 			content: [{ type: "text" as const, text: `Error: ${message}` }],
-			details: { response: { provider: explicitProvider, sources: [] }, error: message },
+			details: {
+				response: { provider: isSearchProviderId(id) ? id : ("none" as const), sources: [] },
+				error: message,
+			},
 		};
-	}
+	};
+	if (explicitProvider && excluded.includes(explicitProvider)) return excludedError(explicitProvider);
 	// A pinned request names its backend; chain reordering and cooldowns do not apply.
-	const pinned = params.model !== undefined || explicitProvider !== undefined;
-	const candidates = params.model
+	const pinned = selector !== undefined || explicitProvider !== undefined;
+	const offline = cfgOffline.get(activeSettings);
+	const candidates = selector
 		? (() => {
-				const resolved = resolveModelRoleValue(params.model, pool, { settings: activeSettings });
+				const resolved = resolveModelRoleValue(selector, pool, { settings: activeSettings });
 				return resolved.model
 					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
 					: [];
 			})()
 		: explicitProvider
-			? explicitProviderCandidates(explicitProvider, resolveRoleChain("web", activeSettings, pool), pool)
+			? explicitProviderCandidates(
+					explicitProvider,
+					resolveRoleChain("web", activeSettings, pool),
+					pool,
+					model => !offline || offlineEligible(model, options.sessionModel),
+				)
 			: resolveRoleChain("web", activeSettings, pool);
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
@@ -350,13 +384,16 @@ async function executeSearch(
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
 	if (!pinned && hnOnly) expanded = preferHackerNews(expanded, pool);
-	// The X/HN reorders can prepend engines the configured chain omits; an excluded one never runs.
-	const excluded = cfgProvidersWebSearchExclude.get(activeSettings);
-	if (!pinned && excluded.length > 0) {
-		expanded = expanded.filter(candidate => {
-			const id = modelKind(candidate.model) === "search" ? candidate.model.id : candidate.model.webSearch;
+	// The X/HN reorders can prepend engines the configured chain omits, and a CLI selector names its
+	// backend directly (a `web/hosted` one only after expansion); an excluded engine never runs.
+	if (excluded.length > 0) {
+		const allowed = expanded.filter(candidate => {
+			const id = searchProviderOf(candidate.model);
 			return !id || !excluded.includes(id);
 		});
+		const refused = expanded.find(candidate => !allowed.includes(candidate));
+		if (pinned && allowed.length === 0 && refused) return excludedError(searchProviderOf(refused.model)!);
+		expanded = allowed;
 	}
 
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
@@ -369,9 +406,9 @@ async function executeSearch(
 		// Preserve the default for one-shot callers that do not initialize Settings.
 	}
 
-	// Only a per-request selector reaches a keyless service once the user turned them off; a
+	// Only a one-shot CLI selector reaches a keyless service once the user turned them off; a
 	// model-chosen `provider` stays behind the gate.
-	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(activeSettings);
+	const keylessAllowed = selector !== undefined || cfgProvidersWebKeyless.get(activeSettings);
 	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
@@ -386,18 +423,7 @@ async function executeSearch(
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
-		if (cfgOffline.get(activeSettings)) {
-			const activeProvider = options.sessionModel?.provider;
-			// Search-only catalog entries use the synthetic "web" provider; their
-			// backend is not the session's model endpoint, so do not infer a match.
-			if (
-				!activeProvider ||
-				candidate.model.provider !== activeProvider ||
-				modelKind(candidate.model) === "search"
-			) {
-				continue;
-			}
-		}
+		if (offline && !offlineEligible(candidate.model, options.sessionModel)) continue;
 		let provider: SearchProvider | undefined;
 		const candidateMeta = { id: candidate.model.id, label: candidate.model.name };
 		lastProvider = candidateMeta;
@@ -572,10 +598,10 @@ async function executeSearch(
 	}
 
 	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = cfgOffline.get(activeSettings)
+		const message = offline
 			? "No web search backend is available on the active model's provider under --offline."
-			: params.model
-				? `No web search model matches selector "${params.model}".`
+			: selector
+				? `No web search model matches selector "${selector}".`
 				: keylessSkipped
 					? explicitProvider
 						? `${getSearchProviderLabel(explicitProvider)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
@@ -632,9 +658,11 @@ export async function runSearchQuery(
 		throw new Error("Failed to initialize authentication storage");
 	}
 	try {
-		return await executeSearch("cli-web-search", params, {
+		const { model, ...toolParams } = params;
+		return await executeSearch("cli-web-search", toolParams, {
 			authStorage,
 			modelRegistry: options.modelRegistry,
+			model,
 			sessionId: options.sessionId,
 			sessionModel: options.sessionModel,
 			settings: options.settings,

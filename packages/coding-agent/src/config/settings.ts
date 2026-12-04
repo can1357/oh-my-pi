@@ -3985,9 +3985,14 @@ export class Settings {
 
 			// `webSearchExclude` stays live: besides filtering the migrated chain,
 			// web_search refuses an excluded engine even when a request names it.
-			const liveWebExclude = Array.isArray(legacyWebExclude)
-				? legacyWebExclude.filter((value): value is string => typeof value === "string")
-				: [];
+			// An explicit `[]` (or a runtime `null` tombstone) is kept so a higher
+			// layer can clear a lower layer's list.
+			const liveWebExclude =
+				legacyWebExclude === null
+					? null
+					: Array.isArray(legacyWebExclude)
+						? legacyWebExclude.filter((value): value is string => typeof value === "string")
+						: undefined;
 			for (const key of [
 				"webSearch",
 				"webSearchOrder",
@@ -4004,7 +4009,7 @@ export class Settings {
 			]) {
 				removeLegacy(providerSettings, key, `providers.${key}`);
 			}
-			if (liveWebExclude.length > 0) {
+			if (liveWebExclude !== undefined) {
 				const providersRoot = providerSettings ?? {};
 				providersRoot.webSearchExclude = liveWebExclude;
 				raw.providers = providersRoot;

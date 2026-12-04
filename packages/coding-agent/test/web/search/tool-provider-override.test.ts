@@ -121,6 +121,44 @@ describe("web_search provider parameter", () => {
 		expect(attempted).toEqual(["web/kagi"]);
 	});
 
+	it("ignores a model selector smuggled into tool arguments", async () => {
+		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
+		const smuggled = { query: "anything", model: "web/mojeek" } as Parameters<WebSearchTool["execute"]>[1];
+		await new WebSearchTool({ authStorage, modelRegistry, settings } as unknown as ToolSession).execute(
+			"call",
+			smuggled,
+		);
+		expect(attempted).toEqual(["web/brave"]);
+	});
+
+	it("refuses an excluded engine named by a one-shot CLI selector", async () => {
+		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
+		const result = await runSearchQuery(
+			{ query: "anything", model: "web/mojeek" },
+			{ authStorage, modelRegistry, settings },
+		);
+		expect(attempted).toEqual([]);
+		expect(result.details.error).toContain("providers.webSearchExclude");
+	});
+
+	it.each(["xai", "xai-oauth"])(
+		"grounds a forced provider on the %s session transport under --offline",
+		async sessionProvider => {
+			for (const xai of ["xai", "xai-oauth"]) authStorage.keys.setRuntime(xai, `test-${xai}-key`);
+			const offline = Settings.isolated({ "models.offline": true });
+			offline.setModelRole("web", "web/brave");
+			cfgRetryFallbackChains.set(offline, { web: ["web/kagi"] });
+			const registry = new ModelRegistry(authStorage, undefined, { settings: offline });
+			const sessionModel = registry.find(sessionProvider, "grok-4.6")!;
+			const result = await runSearchQuery(
+				{ query: "anything", provider: "xai" },
+				{ authStorage, modelRegistry: registry, settings: offline, sessionModel },
+			);
+			expect(result.details.error).toBeUndefined();
+			expect(attempted).toEqual([`${sessionProvider}/grok-4.6`]);
+		},
+	);
+
 	it("keeps a keyless provider behind providers.webKeyless", async () => {
 		cfgProvidersWebKeyless.set(settings, false);
 		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine(true, true));
