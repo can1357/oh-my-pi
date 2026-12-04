@@ -40,7 +40,7 @@ import {
 } from "@oh-my-pi/pi-wire";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
@@ -219,6 +219,7 @@ export class ToolCall {
 	readonly #shellTrace = signal<ShellTrace | undefined>(undefined);
 	/** The last directory a result said the run ran in, held as the trace is. */
 	#shellRanIn: ShellRanIn | undefined;
+	#presenterThrew = false;
 
 	readonly #shellPending = (): boolean => this.#shellFrame() === null;
 
@@ -296,16 +297,37 @@ export class ToolCall {
 			const result = this.#result();
 			// A call skipped to service steering input never ran: the generic card says so.
 			const presenter = result && !this.#partial() && isInterruptSkip(result) ? defaultPresenter : this.presenter;
-			const call = presenter.call?.(args, state);
-			let view = call;
-			if (result) {
-				// The generic card names hidden images in its output; presenters get the result as it is.
-				const shown = this.#showImages() || presenter !== defaultPresenter ? result : withImagesAsText(result);
-				const outcome = presenter.result?.(shown, state, args);
-				view = presenter.merge ? (outcome ?? call) : combineViews(call, outcome);
+			const present = (by: ToolPresenter): ToolView | undefined => {
+				const call = by.call?.(args, state);
+				let view = call;
+				if (result) {
+					// The generic card names hidden images in its output; presenters get the result as it is.
+					const shown = this.#showImages() || by !== defaultPresenter ? result : withImagesAsText(result);
+					const outcome = by.result?.(shown, state, args);
+					view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
+				}
+				if (view && !hasTextHead(view)) throw new TypeError("the view's head holds non-text values");
+				// A presenter's frameless default applies to views that do not say.
+				return view && view.inline === undefined && by.inline ? { ...view, inline: true } : view;
+			};
+			if (presenter === defaultPresenter) return present(defaultPresenter);
+			try {
+				return present(presenter);
+			} catch (error) {
+				// Args reach presenters before validation: wrong-typed ones get the generic card, not a crash.
+				this.#presenterFailed(error);
+				return present(defaultPresenter);
 			}
-			// A presenter's frameless default applies to views that do not say.
-			return view && view.inline === undefined && presenter.inline ? { ...view, inline: true } : view;
+		});
+	}
+
+	/** A presenter threw on this call's args or result; the first failure is logged. */
+	#presenterFailed(error: unknown): void {
+		if (this.#presenterThrew) return;
+		this.#presenterThrew = true;
+		logger.warn("Tool presenter failed; showing the generic card", {
+			tool: this.name,
+			error: error instanceof Error ? error.message : String(error),
 		});
 	}
 
@@ -525,7 +547,12 @@ export class ToolCall {
 	readonly activity = (): ToolActivity => {
 		const running = !this.#sealed() && (this.#result() === undefined || this.#partial());
 		const args = this.#displayArgs();
-		const summary = this.presenter.activity?.(args, this.state());
+		let summary: ToolActivity | undefined;
+		try {
+			summary = this.presenter.activity?.(args, this.state());
+		} catch (error) {
+			this.#presenterFailed(error);
+		}
 		if (summary) return summary.detail || !running ? summary : { ...summary, detail: "running" };
 		if (args !== null && typeof args === "object") {
 			for (const key of ["command", "path", "input"] as const) {
@@ -890,6 +917,24 @@ function compactBody(presentation: ToolPresentation): JSXNode {
 	return <text spans={presenterRows(rows)} wrap="none" />;
 }
 
+/** Text a view may carry: a string or spans of strings (presenters pass model args through unchecked). */
+function isText(value: unknown): boolean {
+	return (
+		typeof value === "string" ||
+		(Array.isArray(value) && value.every(span => isRecord(span) && typeof span.t === "string"))
+	);
+}
+
+/** Whether `view`'s head text is text (absent fields count), as every look paints it. */
+function hasTextHead(view: ToolView): boolean {
+	const head = view.head;
+	const optional = (value: unknown) => value === undefined || isText(value);
+	if (!optional(view.label)) return false;
+	if (!head) return true;
+	if (!optional(head.title) || !optional(head.target) || !optional(head.note)) return false;
+	if (head.command !== undefined && typeof head.command !== "string") return false;
+	return head.meta === undefined || (Array.isArray(head.meta) && head.meta.every(isText));
+}
 /** The transcript tool block of `call`. */
 export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 	const call = props.call;

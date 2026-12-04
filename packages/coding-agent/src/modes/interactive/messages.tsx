@@ -170,7 +170,7 @@ function customFace(
 		if (files.length === 0) return undefined;
 		return {
 			face: fold => (
-				<ToolActivity visible={env.activityVisible}>
+				<ToolActivity visible={env.activityVisible} chatPart="note">
 					<LateDiagnostics files={files} {...(fold ?? { expanded: env.expanded })} />
 				</ToolActivity>
 			),
