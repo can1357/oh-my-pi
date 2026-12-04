@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed model requests failing with `iterable should have an iterator symbol` while another agent was running browser code in the same process.
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
 - Fixed a saved reset the provider applied being recorded and reported as an error when omp then failed to write its reset marker
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
