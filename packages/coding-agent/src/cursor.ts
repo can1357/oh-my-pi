@@ -1149,7 +1149,8 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
-		const read = await mcp.readServerResource(server, uri);
+		const preparedUri = secrets ? String(secrets.prepareArguments({ path: uri }, "read").path) : uri;
+		const read = await mcp.readServerResource(server, preparedUri);
 		if (!read) return null;
 		// The mime type must describe the bytes actually sent, not whatever item
 		// happened to be first: an image blob followed by a text note would

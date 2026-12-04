@@ -21,6 +21,7 @@ import type { NestedRepoPatch } from "../task/task-details";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { obfuscateTextWithBoundary } from "../secrets/side-completion";
+import { mapNativeSchema } from "../secrets/message-transform";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -198,6 +199,10 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 	const obfuscator = options.session.getObfuscator?.();
 	const safePrompt = obfuscateTextWithBoundary(obfuscator, parsed.prompt);
 	const safeLabel = parsed.label === undefined ? undefined : obfuscateTextWithBoundary(obfuscator, parsed.label);
+	const safeSchema =
+		Object.hasOwn(parsed, "schema") && obfuscator?.obfuscates()
+			? mapNativeSchema(parsed.schema, text => obfuscator.obfuscate(text))
+			: parsed.schema;
 	try {
 		const policy = await resolveEffectiveSubagentPolicy({
 			session: options.session,
@@ -205,7 +210,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			assignment: safePrompt,
 			...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 			...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
-			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+			...(Object.hasOwn(parsed, "schema") ? { outputSchema: safeSchema } : {}),
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
 			...(customTools ? { customTools } : {}),
@@ -229,7 +234,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						assignment: safePrompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
-						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
+						...(Object.hasOwn(parsed, "schema") ? { outputSchema: safeSchema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: safeLabel },
 						...(isolation ? { isolation } : {}),

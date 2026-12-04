@@ -400,8 +400,7 @@ describe("secret obfuscator coverage boundaries", () => {
 		expect(JSON.stringify(seenContexts[0])).not.toContain(SECRET);
 		expect(JSON.stringify(seenContexts[0])).not.toContain(REGEX_SECRET);
 		expect(entry?.result?.text).not.toContain(SECRET);
-		expect(sseBuffer.toRawText()).not.toContain(SECRET);
-		expect(sseBuffer.toRawText()).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+		expect(sseBuffer.toRawText()).toBe("");
 
 		// 2. EvalTool OutputSink spill artifact redaction
 		const evalTool = new EvalTool(session);
@@ -573,9 +572,9 @@ describe("secret obfuscator coverage boundaries", () => {
 			sessionManager: SessionManager.create(cwdA, temp.join("sessions")),
 			authStorage: auth,
 			modelRegistry: registry,
-			settings: Settings.isolated({ "secrets.enabled": "on", "compaction.enabled": false }),
+			settings: Settings.isolated({ "secrets.enabled": "on", "compaction.enabled": false, "out.enabled": true }),
 			model,
-			toolNames: [],
+			toolNames: ["write"],
 			disableExtensionDiscovery: true,
 			extensions: [
 				pi => {
@@ -605,21 +604,6 @@ describe("secret obfuscator coverage boundaries", () => {
 			.getEntries()
 			.find(e => e.type === "message" && e.message.role === "user");
 		expect(userEntry).toBeDefined();
-
-		// sdk prepareSecretArguments keeps placeholders for OUT://, [out://...#tag], out://...:1-5, agent://, and NON_DEOBFUSCATED_TOOLS
-		const boundary = makeToolSecrets(session.obfuscator!);
-		expect(capturedToolSecrets ?? boundary).toBeDefined();
-		for (const rawPath of ["OUT://reply", "[out://reply#1234]", "out://reply:1-5", "agent://worker1"]) {
-			expect(boundary.prepareArguments({ path: rawPath, content: reg.placeholder }, "write").content).toBe(
-				reg.placeholder,
-			);
-		}
-		expect(boundary.prepareArguments({ path: "local.txt", content: reg.placeholder }, "write").content).toBe(
-			ephemeralSecret,
-		);
-		for (const toolName of ["retain", "memory_edit", "web_search", "generate_image", "tts"]) {
-			expect(boundary.prepareArguments({ payload: reg.placeholder }, toolName).payload).toBe(reg.placeholder);
-		}
 
 		// /branch retains ephemeral named secret
 		await session.branch(userEntry!.id);

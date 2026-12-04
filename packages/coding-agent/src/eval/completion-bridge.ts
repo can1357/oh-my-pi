@@ -41,7 +41,6 @@ import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { mapNativeSchema } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { obfuscateRawSseEvent } from "../secrets/provider-stream";
 import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { Semaphore } from "../task/parallel";
 import type { ToolSession } from "../tools";
@@ -537,11 +536,12 @@ async function executeCompletion(
 							// Capture this request's raw provider frames (SSE / synthesized WS
 							// frames): the local buffer backs the on-error dump; the session
 							// buffer surfaces the same frames in `/debug`.
-							onSseEvent: (event, eventModel) => {
-								const safeEvent = obfuscator?.obfuscates() ? obfuscateRawSseEvent(obfuscator, event) : event;
-								rawBuffer.recordEvent(safeEvent, eventModel);
-								session.rawSseDebugBuffer?.recordEvent(safeEvent, eventModel);
-							},
+							onSseEvent: obfuscator?.obfuscates()
+								? undefined
+								: (event, eventModel) => {
+										rawBuffer.recordEvent(event, eventModel);
+										session.rawSseDebugBuffer?.recordEvent(event, eventModel);
+									},
 						},
 						{ telemetry, oneshotKind: "eval_completion" },
 					);

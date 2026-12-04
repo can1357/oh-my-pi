@@ -4256,10 +4256,12 @@ export class SessionMaintenance {
 				);
 			} catch (error) {
 				const obfuscator = this.#host.obfuscator?.();
+				const redactError = (err: unknown) =>
+					obfuscator?.hasSecrets()
+						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, err))
+						: obfuscateProviderError(obfuscator, err);
 				const safeError =
-					error instanceof NativeCompactionError
-						? new NativeCompactionError(obfuscateProviderError(obfuscator, error.cause))
-						: obfuscateProviderError(obfuscator, error);
+					error instanceof NativeCompactionError ? new NativeCompactionError(redactError(error.cause)) : redactError(error);
 				const id = AIError.classify(
 					safeError instanceof NativeCompactionError ? safeError.cause : safeError,
 					candidate.api,
@@ -6554,10 +6556,12 @@ export class SessionMaintenance {
 							}
 
 							const obfuscator = this.#host.obfuscator?.();
+							const redactError = (err: unknown) =>
+								obfuscator?.hasSecrets()
+									? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, err))
+									: obfuscateProviderError(obfuscator, err);
 							const safeError =
-								error instanceof NativeCompactionError
-									? new NativeCompactionError(obfuscateProviderError(obfuscator, error.cause))
-									: obfuscateProviderError(obfuscator, error);
+								error instanceof NativeCompactionError ? new NativeCompactionError(redactError(error.cause)) : redactError(error);
 							const message = safeError instanceof Error ? safeError.message : String(safeError);
 							const id = AIError.classify(
 								safeError instanceof NativeCompactionError ? safeError.cause : safeError,

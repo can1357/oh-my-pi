@@ -26,8 +26,9 @@ export async function completeWithSecretBoundary(
 	run: (safeContext: Context) => Promise<AssistantMessage>,
 ): Promise<AssistantMessage> {
 	const { obfuscator, settings } = options;
+	const wasObfuscating = obfuscator?.obfuscates() === true;
 	let safeContext = context;
-	if (obfuscator?.obfuscates()) {
+	if (wasObfuscating) {
 		safeContext = obfuscator.batch(() => {
 			let nextContext = obfuscateProviderContext(obfuscator, context);
 			if (options.obfuscateSystemPrompt && nextContext.systemPrompt?.length) {
@@ -46,11 +47,11 @@ export async function completeWithSecretBoundary(
 		const message = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
 			run(safeContext),
 		);
-		return obfuscator?.obfuscates()
+		return wasObfuscating && obfuscator?.hasSecrets()
 			? obfuscator.withOutputRedaction(() => maskAssistantMessage(obfuscator, message))
 			: message;
 	} catch (error) {
-		throw obfuscator?.obfuscates()
+		throw wasObfuscating && obfuscator?.hasSecrets()
 			? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
 			: error;
 	}

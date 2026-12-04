@@ -483,7 +483,7 @@ export function maskAssistantMessage(
 				...raw,
 				providerPayload: undefined,
 				fallbackCreditHandle: undefined,
-				content: masked.fallbackCreditHandle.refusedContent,
+				content: raw.fallbackCreditHandle?.refusedContent ?? masked.fallbackCreditHandle.refusedContent,
 			},
 			canonicalize,
 		).content;

@@ -132,7 +132,19 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 					? change => recordEvalChange(change, session, options.onFileChange)
 					: undefined,
 		}).shellFilesystem(),
-		speech: sessionShellSpeech(session),
+		speech: (() => {
+			const baseSpeech = sessionShellSpeech(session);
+			if (!secrets) return baseSpeech;
+			return {
+				handler: (error, request) =>
+					baseSpeech.handler(
+						error,
+						request && typeof request.text === "string"
+							? { ...request, text: secrets.sanitizeText(request.text) }
+							: request,
+					),
+			};
+		})(),
 		commands,
 		// The sink's inline window is a bounded preview; collect the whole stream instead.
 		chunkThrottleMs: 0,

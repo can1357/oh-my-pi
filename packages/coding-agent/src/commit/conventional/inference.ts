@@ -98,32 +98,32 @@ export class OmpCommitInference implements CommitInference {
 		const target = this.#targets[request.role];
 		const modelKey = `${target.model.provider}/${target.model.id}`;
 		const reasoning = toReasoningEffort(target.thinkingLevel);
-		const key = computeCommitCacheKey({
-			operation: request.operation,
-			model: modelKey,
-			apiMode: target.model.api,
-			toolName: request.toolName,
-			systemPrompt: request.systemPrompt,
-			userPrompt: request.userPrompt,
-			reasoningEffort: reasoning,
-		});
-		if (request.cacheable !== false) {
-			const cached = this.#cache?.get(key);
-			if (cached) {
-				try {
-					const parsed = parse({ text: cached.text, stopReason: cached.stopReason });
-					this.#onProgress?.(`Cache hit: ${request.progressLabel}`);
-					return parsed;
-				} catch {}
-			}
-		}
-
 		const safeSystemPrompt = this.#obfuscator?.obfuscates()
 			? this.#obfuscator.batch(() => obfuscateTextWithBoundary(this.#obfuscator, request.systemPrompt))
 			: request.systemPrompt;
 		const safeUserPrompt = this.#obfuscator?.obfuscates()
 			? this.#obfuscator.batch(() => obfuscateTextWithBoundary(this.#obfuscator, request.userPrompt))
 			: request.userPrompt;
+		const key = computeCommitCacheKey({
+			operation: request.operation,
+			model: modelKey,
+			apiMode: target.model.api,
+			toolName: request.toolName,
+			systemPrompt: safeSystemPrompt,
+			userPrompt: safeUserPrompt,
+			reasoningEffort: reasoning,
+		});
+		if (request.cacheable !== false) {
+			const cached = this.#cache?.get(key);
+			if (cached) {
+				try {
+					const cachedText = obfuscateTextWithBoundary(this.#obfuscator, cached.text);
+					const parsed = parse({ text: cachedText, stopReason: cached.stopReason });
+					this.#onProgress?.(`Cache hit: ${request.progressLabel}`);
+					return parsed;
+				} catch {}
+			}
+		}
 		const requestJson = JSON.stringify({
 			model: modelKey,
 			system: safeSystemPrompt,

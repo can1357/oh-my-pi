@@ -2,7 +2,7 @@
 // Speech backends are catalog models selected through the speech role chain.
 
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { DEFAULT_XAI_VOICE_ID, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
@@ -157,7 +157,7 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
-			const sanitize = (ctx as AgentToolContext).toolSecrets?.sanitizeText;
+			const sanitize = ctx.toolSecrets?.sanitizeText;
 			const result = await synthesizeSpeech(
 				model,
 				{
@@ -213,7 +213,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
 					throw error;
 				}
-				failures.push(`${label}: ${error.message}`);
+				const sanitize = ctx.toolSecrets?.sanitizeText;
+				failures.push(`${label}: ${sanitize ? sanitize(error.message) : error.message}`);
 			}
 		}
 		return textResult(`Speech synthesis failed for every candidate: ${failures.join("; ")}`);

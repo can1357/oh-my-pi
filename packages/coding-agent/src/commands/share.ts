@@ -62,7 +62,7 @@ export default class Share extends Command {
 		const settings = await Settings.loadReadOnly({ cwd });
 		const obfuscator = cfgShareRedactSecrets.get(settings)
 			? await buildBranchSecretObfuscator({
-					branch: sm.getBranch(),
+					branch: sm.getEntries(),
 					cwd,
 					agentDir: getAgentDir(),
 					settings,

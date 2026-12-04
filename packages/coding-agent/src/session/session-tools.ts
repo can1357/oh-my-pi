@@ -125,6 +125,7 @@ export interface SessionToolsHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	toolContext?: { readonly toolSecrets?: CustomToolContext["toolSecrets"] };
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
 	modelRegistry: ModelRegistry;
@@ -596,6 +597,7 @@ export class SessionTools {
 		},
 		settings: this.#host.settings,
 		localProtocolOptions: this.#host.localProtocolOptions(),
+		toolSecrets: this.#host.toolContext?.toolSecrets,
 	});
 	#setActiveToolNames: SessionToolsOptions["setActiveToolNames"];
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
@@ -1558,12 +1560,18 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
+					const safeTitle =
+						target.name === "bash"
+							? (getPermissionIntent("bash", observableArgs)?.title ??
+								secrets?.sanitizeText(permissionIntent.title) ??
+								permissionIntent.title)
+							: (secrets?.sanitizeText(permissionIntent.title) ?? permissionIntent.title);
 					const settleApproval = await this.#announceAcpApproval(
 						toolCallId,
 						target.name,
 						mode,
 						acpResolved.reason,
-						permissionIntent.title,
+						safeTitle,
 						ctx,
 					);
 					try {
@@ -1574,7 +1582,7 @@ export class SessionTools {
 									{
 										toolCallId,
 										toolName: target.name,
-										title: secrets?.sanitizeText(permissionIntent.title) ?? permissionIntent.title,
+										title: safeTitle,
 										...(target.name === "bash" ? { kind: "execute" } : {}),
 										status: "pending",
 										rawInput: observableArgs,
@@ -1582,7 +1590,7 @@ export class SessionTools {
 										locations: extractPermissionLocations(
 											observableArgs,
 											this.#host.sessionManager.getCwd(),
-											permissionIntent.paths,
+											permissionIntent.paths?.map(p => secrets?.sanitizeText(p) ?? p),
 										),
 									},
 									PERMISSION_OPTIONS,

@@ -524,6 +524,7 @@ export const NON_DEOBFUSCATED_TOOLS = new Set([
 	"tts",
 	"vibe_spawn",
 	"vibe_send",
+	"learn",
 ]);
 
 export function isNonDeobfuscatedWritePath(rawPath: unknown): boolean {
@@ -1464,6 +1465,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
+		toolSecrets: ctx.toolContext?.toolSecrets,
 	};
 }
 
@@ -4176,12 +4178,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
-			if (
-				!obfuscator?.obfuscates() ||
-				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
-				(toolName === "write" && isNonDeobfuscatedWritePath(args.path))
-			)
-				return args;
+			if (!obfuscator?.obfuscates() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
+			if (toolName === "write") {
+				const resolvedPath = typeof args.path === "string" ? obfuscator.deobfuscate(args.path) : args.path;
+				if (isNonDeobfuscatedWritePath(resolvedPath)) {
+					return {
+						...args,
+						path: resolvedPath,
+						content: typeof args.content === "string" ? obfuscator.obfuscate(args.content) : args.content,
+					};
+				}
+			}
 			const prepared = deobfuscateToolArguments(obfuscator, args);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(

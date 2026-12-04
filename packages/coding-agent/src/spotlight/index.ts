@@ -173,10 +173,25 @@ export async function shapeToolBlocks(
 						text: obfuscator.obfuscate(block.text),
 						...(block.plain !== undefined ? { plain: obfuscator.obfuscate(block.plain) } : {}),
 						...(block.path !== undefined ? { path: obfuscator.obfuscate(block.path) } : {}),
+						...(block.read !== undefined
+							? {
+									read: {
+										...block.read,
+										path: obfuscator.obfuscate(block.read.path),
+										lines: block.read.lines.map(line => obfuscator.obfuscate(line)),
+										shown: block.read.shown.map(line => obfuscator.obfuscate(line)),
+									},
+								}
+							: {}),
 					})),
 				),
 			)
 		: blocks;
+	const safeLayout: ShapeLayout = obfuscator?.obfuscates()
+		? obfuscator.withOutputRedaction(() =>
+				obfuscator.batch(() => layout.map(entry => (typeof entry === "string" ? obfuscator.obfuscate(entry) : entry))),
+			)
+		: layout;
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();
 	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
@@ -233,7 +248,7 @@ export async function shapeToolBlocks(
 		failed(caught);
 	}
 	const join = (parts: readonly string[]) =>
-		layout.map(piece => (typeof piece === "number" ? parts[piece] : piece)).join("");
+		safeLayout.map(piece => (typeof piece === "number" ? parts[piece] : piece)).join("");
 	const shapedTexts = safeBlocks.map((block, i) => outcomes[i]?.text ?? block.text);
 	const capped = outcomes.map(outcome => outcome?.capped === true);
 	const cutAt = safeBlocks.map((block, i) => shapedTexts[i] !== block.text && !capped[i]);

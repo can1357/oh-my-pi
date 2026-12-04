@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
 	APP_NAME,
+	getAgentDir,
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
@@ -21,6 +22,9 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
+import { Settings } from "../config/settings";
+import { buildBranchSecretObfuscator } from "../secrets";
+import { SessionManager } from "../session/session-manager";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { readSessionHeaderId } from "../session/session-loader";
@@ -149,7 +153,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		// staying inside this session's own directory — unrelated co-located
 		// sessions in the sessions root are never touched (#8648).
 		const artifactsDir = options.sessionFile.slice(0, -6);
-		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
+		await addDirectoryToArchive(data, files, artifactsDir, "artifacts", options.obfuscator);
 	}
 
 	// Recent logs (last 1000 lines) across every same-day process. PID-qualified
@@ -193,7 +197,20 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		}
 	}
 
-	const obfuscator = options.obfuscator;
+	let obfuscator = options.obfuscator;
+	if (!obfuscator && options.sessionFile && options.settings) {
+		try {
+			const sm = await SessionManager.open(options.sessionFile);
+			obfuscator = await buildBranchSecretObfuscator({
+				branch: sm.getEntries(),
+				cwd: sm.getCwd(),
+				agentDir: getAgentDir(),
+				settings: Settings.isolated(options.settings),
+			});
+		} catch {
+			// Best-effort fallback obfuscator
+		}
+	}
 	if (obfuscator?.hasSecrets()) {
 		const textKeys = Object.keys(data).filter(
 			key =>
@@ -232,6 +249,7 @@ async function addDirectoryToArchive(
 	files: string[],
 	dirPath: string,
 	archivePrefix: string,
+	obfuscator?: SecretObfuscator,
 ): Promise<void> {
 	let entries: Dirent[];
 	try {
@@ -244,13 +262,21 @@ async function addDirectoryToArchive(
 		const entryPath = path.join(dirPath, entry.name);
 		const archivePath = `${archivePrefix}/${entry.name}`;
 		if (entry.isDirectory()) {
-			await addDirectoryToArchive(data, files, entryPath, archivePath);
+			await addDirectoryToArchive(data, files, entryPath, archivePath, obfuscator);
 			continue;
 		}
 		if (!entry.isFile()) continue;
 		try {
 			const bytes = await Bun.file(entryPath).bytes();
-			if (!bytes.includes(0)) {
+			if (entry.name.endsWith(".jsonl.gz") && obfuscator?.obfuscates()) {
+				try {
+					const rawText = new TextDecoder("utf-8", { fatal: true }).decode(Bun.gunzipSync(bytes));
+					const redactedText = obfuscator.withOutputRedaction(() => obfuscator.obfuscate(rawText));
+					data[archivePath] = Bun.gzipSync(new TextEncoder().encode(redactedText));
+				} catch {
+					data[archivePath] = bytes;
+				}
+			} else if (!bytes.includes(0)) {
 				try {
 					data[archivePath] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 				} catch {

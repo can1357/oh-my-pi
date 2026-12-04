@@ -449,15 +449,26 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		);
 		const startBackgrounded = autoBackgroundWaitMs === 0;
 
+		const sanitize = ctx?.toolSecrets?.sanitizeText ?? ((t: string) => t);
 		const rawLabel = params.title?.trim() || params.code.trim().split("\n", 1)[0] || "eval cell";
-		const label = rawLabel.length > 120 ? `${rawLabel.slice(0, 117)}...` : rawLabel;
+		const safeRawLabel = sanitize(rawLabel);
+		const label = safeRawLabel.length > 120 ? `${safeRawLabel.slice(0, 117)}...` : safeRawLabel;
+		const sanitizeDetails = <T extends EvalToolDetails | undefined>(details: T): T => {
+			if (!details?.cells?.length) return details;
+			return {
+				...details,
+				cells: details.cells.map(cell => ({
+					...cell,
+					...(cell.code !== undefined ? { code: sanitize(cell.code) } : {}),
+					...(cell.output !== undefined ? { output: sanitize(cell.output) } : {}),
+				})),
+			} as T;
+		};
 
 		let latestText = notice ?? "";
 		let latestDetails: EvalToolDetails | undefined;
 		let backgrounded = startBackgrounded;
 		const completion = Promise.withResolvers<ManagedEvalJobCompletion>();
-
-		const sanitize = ctx?.toolSecrets?.sanitizeText ?? ((t: string) => t);
 		const jobId = autoBgManager.register(
 			"eval",
 			label,
@@ -472,11 +483,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						runSignal,
 						(text, details) => {
 							const safeText = sanitize(text);
+							const safeDetails = sanitizeDetails(details);
 							latestText = safeText;
-							latestDetails = details;
+							latestDetails = safeDetails;
 							void reportProgress(safeText, { async: asyncState("running") });
-							if (backgrounded) showJobFrame(safeText, details, "running");
-							else emitToolUpdate?.(safeText, details);
+							if (backgrounded) showJobFrame(safeText, safeDetails, "running");
+							else emitToolUpdate?.(safeText, safeDetails);
 						},
 						() => !backgrounded,
 					);
@@ -484,22 +496,32 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						(result.content.find(block => block.type === "text")?.text ?? "") +
 						formatOutputNotice(result.details?.meta);
 					const safeFinalText = sanitize(finalText);
+					const safeDetails = sanitizeDetails(result.details);
 					latestText = safeFinalText;
-					latestDetails = result.details;
+					latestDetails = safeDetails;
 					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
 					// An errored cell re-enters the failure path so the job manager records it as failed.
 					if (result.isError === true) throw new ToolError(safeFinalText || "Eval cell failed");
-					showJobFrame(safeFinalText, result.details, "completed");
-					await reportProgress(safeFinalText, { ...result.details, async: asyncState("completed") });
+					showJobFrame(safeFinalText, safeDetails, "completed");
+					await reportProgress(safeFinalText, { ...safeDetails, async: asyncState("completed") });
 					return safeFinalText;
 				} catch (error) {
 					const safeMessage = sanitize(error instanceof Error ? error.message : String(error));
+					const safeError =
+						error instanceof ToolError
+							? new ToolError(safeMessage)
+							: error instanceof Error
+								? Object.assign(new Error(safeMessage), {
+										name: error.name,
+										stack: error.stack ? sanitize(error.stack) : undefined,
+									})
+								: new Error(safeMessage);
 					latestText = safeMessage;
-					completion.resolve({ kind: "failed", error });
+					completion.resolve({ kind: "failed", error: safeError });
 					showJobFrame(safeMessage, latestDetails, runSignal.aborted ? "cancelled" : "failed");
 					await reportProgress(safeMessage, { ...latestDetails, async: asyncState("failed") });
-					throw error;
+					throw safeError;
 				}
 			},
 			{

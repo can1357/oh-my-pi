@@ -488,7 +488,7 @@ export function obfuscateToolResult(
 	});
 }
 
-function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+export function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
@@ -537,7 +537,7 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 	return mapped ?? value;
 }
 
-function mapToolResultMetadata(
+export function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
@@ -570,8 +570,9 @@ function mapToolResultMetadata(
 }
 
 /**
- * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
- * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
+ * Obfuscate `text` blocks and `image` URL/providerFile metadata of a content array; image bytes
+ * and other blocks pass through. Returns `content` itself when nothing changed. Shared by
+ * outbound provider redaction and the advisor's context view.
  */
 export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
 	obfuscator: SecretObfuscator,
@@ -842,17 +843,18 @@ export function maskAssistantMessageExtras(
 			break;
 	}
 	if (fallbackCreditHandle?.refusedContent !== undefined) {
+		const preTransformedRefusedContent = transformAssistantReplayText(fallbackCreditHandle.refusedContent, redact);
 		const refusedWrapper = maskAssistantMessageExtras(
 			{
 				...result,
 				providerPayload: undefined,
 				fallbackCreditHandle: undefined,
-				content: fallbackCreditHandle.refusedContent,
+				content: preTransformedRefusedContent,
 			},
 			redact,
-			{ clearStreamingPartial },
+			{ rawContent: fallbackCreditHandle.refusedContent, clearStreamingPartial },
 		);
-		const refusedContent = transformAssistantReplayText(refusedWrapper.content, redact);
+		const refusedContent = refusedWrapper.content;
 		if (refusedContent !== fallbackCreditHandle.refusedContent) {
 			fallbackCreditHandle = { ...fallbackCreditHandle, refusedContent };
 		}

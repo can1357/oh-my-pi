@@ -238,4 +238,61 @@ describe("secrets message-transform parity", () => {
 		expect(seenSystem).not.toContain(SECRET);
 		expect(seenSystem).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
 	});
+
+	it("strips toolCall.rawBlock when JSON-escaped secret appears in replayed content and fallbackCreditHandle.refusedContent", () => {
+		const obfuscator = makeObfuscator();
+		const jsonEscapedRawBlock = `{"type":"tool_use","id":"call_1","name":"bash","input":{"cmd":"echo \\"${SECRET}\\""}}`;
+		const assistant = {
+			role: "assistant" as const,
+			api: "anthropic-messages" as const,
+			provider: "anthropic",
+			model: "claude-sonnet-4-5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse" as const,
+			timestamp: 1,
+			content: [
+				{
+					type: "toolCall" as const,
+					id: "call_1",
+					name: "bash",
+					arguments: { cmd: `echo ${SECRET}` },
+					rawBlock: jsonEscapedRawBlock,
+				},
+			],
+			fallbackCreditHandle: {
+				token: "tok",
+				params: { model: "claude-sonnet-4-5", messages: [], max_tokens: 100, stream: true as const },
+				expiresAt: 1,
+				refusedContent: [
+					{
+						type: "toolCall" as const,
+						id: "call_2",
+						name: "bash",
+						arguments: { cmd: `echo ${SECRET}` },
+						rawBlock: jsonEscapedRawBlock,
+					},
+				],
+			},
+		};
+
+		const [transformed] = obfuscateMessages(obfuscator, [assistant]);
+		expect(transformed.role).toBe("assistant");
+		if (transformed.role !== "assistant") throw new Error("expected assistant");
+		const mainToolCall = transformed.content[0];
+		expect(mainToolCall?.type).toBe("toolCall");
+		if (mainToolCall?.type !== "toolCall") throw new Error("expected toolCall");
+		expect(mainToolCall.rawBlock).not.toContain(SECRET);
+
+		const refusedToolCall = transformed.fallbackCreditHandle?.refusedContent?.[0];
+		expect(refusedToolCall?.type).toBe("toolCall");
+		if (refusedToolCall?.type !== "toolCall") throw new Error("expected refused toolCall");
+		expect(refusedToolCall.rawBlock).toBeUndefined();
+	});
 });

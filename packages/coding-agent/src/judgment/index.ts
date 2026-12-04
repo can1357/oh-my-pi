@@ -598,15 +598,16 @@ export class ChainJudge implements Judge {
 			},
 			options,
 			safeRequest,
-			requestImages.length === 0
+			(safeRequest.images?.length ?? 0) === 0
 				? undefined
 				: async (model, kind) => {
 						if (kind === "local") return undefined;
-						const fitted = kind === "native" ? await fitNativeImages(model, requestImages) : undefined;
+						const safeImages = safeRequest.images ?? [];
+						const fitted = kind === "native" ? await fitNativeImages(model, safeImages) : undefined;
 						// Judge images are not user attachments, so they keep the cap.
 						const images = fitted
 							? fitted.map(fit => fit.image)
-							: ((await normalizeModelContextImages([...requestImages], { model, autoResize: true })) ?? []);
+							: ((await normalizeModelContextImages([...safeImages], { model, autoResize: true })) ?? []);
 						return { images, fitted };
 					},
 		);
@@ -673,6 +674,7 @@ export class ChainJudge implements Judge {
 			const kind = kindOf(candidate);
 			let timeout: AbortSignal | undefined;
 			const obfuscator = this.#resolveObfuscator();
+			const wasObfuscating = obfuscator?.obfuscates() === true;
 			try {
 				// Image fitting is local work, not evidence that a provider route has stalled.
 				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
@@ -718,9 +720,10 @@ export class ChainJudge implements Judge {
 					timeouts.set(timeoutKey, Date.now() + CANDIDATE_TIMEOUT_COOLDOWN_MS);
 					timedOutBefore = true;
 				}
-				const safeError = obfuscator?.obfuscates()
-					? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
-					: error;
+				const safeError =
+					wasObfuscating && obfuscator
+						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
+						: error;
 				lastFailure = safeError instanceof Error ? safeError.message : String(safeError);
 				logger.warn("judgment candidate failed", {
 					candidate: identity,
@@ -756,8 +759,13 @@ export class ChainJudge implements Judge {
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
 	#report(attempt: JudgmentAttempt): void {
-		const { startedAt, responseModel, questions, cachedQuestions, ...rest } = attempt;
-		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest };
+		const { startedAt, responseModel, questions, cachedQuestions, errorMessage, ...rest } = attempt;
+		const obfuscator = this.#resolveObfuscator();
+		const safeErrorMessage =
+			errorMessage !== undefined && obfuscator?.obfuscates()
+				? String(obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, errorMessage)))
+				: errorMessage;
+		const usage: JudgmentUsage = { purpose: this.#deps.purpose, ...rest, errorMessage: safeErrorMessage };
 		if (questions === undefined || cachedQuestions !== questions) {
 			this.#deps.costGate?.record(usage.usage.cost.total);
 			this.#deps.onUsage?.(usage);

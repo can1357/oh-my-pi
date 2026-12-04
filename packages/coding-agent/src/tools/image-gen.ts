@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type GeneratedImage,
 	generateImage,
@@ -302,7 +302,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					}
 				}
 				const rawPrompt = assemblePrompt(params);
-				const sanitize = (ctx as AgentToolContext).toolSecrets?.sanitizeText;
+				const sanitize = ctx.toolSecrets?.sanitizeText;
 				const request: ImageGenerationRequest = {
 					prompt: sanitize ? sanitize(rawPrompt) : rawPrompt,
 					inputImages,
@@ -347,7 +347,7 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 
 			const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
 			// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
-			const sanitize = (ctx as AgentToolContext).toolSecrets?.sanitizeText;
+			const sanitize = ctx.toolSecrets?.sanitizeText;
 			const reasons = failures.map(error => {
 				const msg = sanitize ? sanitize(error.message) : error.message;
 				return truncate(msg.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, "");

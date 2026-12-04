@@ -519,7 +519,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		options: MnemopiMemoryEditOptions = {},
 	): MnemopiMemoryEditResult {
 		const parent = this.#remoteParent();
-		if (parent) return parent.editScopedMemory(op, id, options);
+		if (parent) return parent.editScopedMemory(op, id, obfuscateValueWithBoundary(this.session.obfuscator, options));
 		return withLoopPhase("mnemopi.edit", () => {
 			const scoped = this.#local();
 			const targets = dedupeScopedTargets([
@@ -696,7 +696,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		target?: MnemopiBankTarget,
 	): string {
 		const parent = this.#remoteParent();
-		if (parent) return parent.rememberScoped(memory, options, target);
+		if (parent) {
+			const obfuscator = this.session.obfuscator;
+			return parent.rememberScoped(
+				obfuscateValueWithBoundary(obfuscator, memory),
+				obfuscateValueWithBoundary(obfuscator, options),
+				target,
+			);
+		}
 		return withLoopPhase("mnemopi.retain", () => {
 			const store = this.#resolveTarget(target).memory;
 			const obfuscator = this.session.obfuscator;
@@ -908,15 +915,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
 			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
 		});
-		const recall = await this.#recallBlock(
-			obfuscateTextWithBoundary(this.session.obfuscator, truncated),
-			signal,
-			budget,
-		);
+		const safeTruncated = obfuscateTextWithBoundary(this.session.obfuscator, truncated);
+		const recall = await this.#recallBlock(safeTruncated, signal, budget);
 		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
 		// attempt per session, so the system prompt never changes mid-session. Nothing is persisted, so a
 		// resume recalls afresh.
-		const record = recall && this.#deliveredRecall(recall, budget, truncated);
+		const record = recall && this.#deliveredRecall(recall, budget, safeTruncated);
 		// The staged block and the transcript carry it as delivered; the session caches the
 		// full one, which every later prompt render cuts to the current budget.
 		return {
@@ -1083,12 +1087,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			});
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
-				const recall = await this.#recallBlock(
-					obfuscateTextWithBoundary(this.session.obfuscator, truncated),
-					undefined,
-					budget,
-				);
-				record = recall && this.#deliveredRecall(recall, budget, truncated);
+				const safeTruncated = obfuscateTextWithBoundary(this.session.obfuscator, truncated);
+				const recall = await this.#recallBlock(safeTruncated, undefined, budget);
+				record = recall && this.#deliveredRecall(recall, budget, safeTruncated);
 				context = recall?.text;
 			} catch (error) {
 				logger.warn("Mnemopi: auto-recall failed", {

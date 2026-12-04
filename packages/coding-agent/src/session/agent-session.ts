@@ -16280,7 +16280,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				await this.#secrets.load(this.sessionManager.getBranch(), [
+					...(this.#obfuscator?.getNamedSecrets() ?? []),
+					...(this.#obfuscator?.exportDynamicMappings() ?? []),
+				]);
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -16408,7 +16411,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				await this.#secrets.load(this.sessionManager.getBranch(), [
+					...(this.#obfuscator?.getNamedSecrets() ?? []),
+					...(this.#obfuscator?.exportDynamicMappings() ?? []),
+				]);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;

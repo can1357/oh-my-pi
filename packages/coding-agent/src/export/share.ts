@@ -26,7 +26,7 @@ import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-s
 import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
-import { obfuscateToolArguments } from "../secrets/message-transform";
+import { mapToolResultBlock, mapToolResultMetadata, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
@@ -389,9 +389,7 @@ function redactShareContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): string | (TextContent | ImageContent)[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
-	return content.map(block =>
-		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,
-	);
+	return content.map(block => mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues)));
 }
 
 /** Redact freeform strings in tool output metadata (source path/URL, diagnostics, minimizer filter); numeric truncation info is preserved. */
@@ -442,6 +440,9 @@ function redactShareMessage(
 			return {
 				...message,
 				details: undefined,
+				providerMetadata: message.providerMetadata
+					? mapToolResultMetadata(message.providerMetadata, text => o.obfuscate(text, sharedRegexSecretValues))
+					: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
 			};
 		case "assistant":
@@ -481,8 +482,23 @@ function redactShareMessage(
 										block.rawBlock === undefined
 											? undefined
 											: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
+									providerMetadata: block.providerMetadata
+										? {
+												...block.providerMetadata,
+												pendingSafetyChecks: block.providerMetadata.pendingSafetyChecks?.map(check => ({
+													...check,
+													message:
+														check.message == null
+															? check.message
+															: o.obfuscate(check.message, sharedRegexSecretValues),
+												})),
+											}
+										: undefined,
 								},
 							];
+						}
+						if (block.type === "image") {
+							return [mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues))];
 						}
 						return [block];
 					}),
