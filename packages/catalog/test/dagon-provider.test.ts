@@ -106,6 +106,13 @@ describe("Dagon Inference model discovery", () => {
 							reasoning: false,
 							input_modalities: ["text"],
 						},
+						{
+							// A vendor-prefixed id that also names another provider's model.
+							id: "refuseless/deepseek-v4.1-flash-abliterated-fast",
+							reasoning: false,
+							supported_reasoning_levels: [],
+							input_modalities: ["text"],
+						},
 					],
 				}),
 		});
@@ -122,13 +129,17 @@ describe("Dagon Inference model discovery", () => {
 		expect(withoutNone.thinking).toMatchObject({ mode: "effort", efforts: ["low", "high", "max"] });
 		expect(withoutNone.compat.reasoningDisableMode).toBe("lowest-effort");
 
+		// A row that states nothing gets only the provisional, unverified ladder.
 		const silent = byId.get("dagon-silent")!;
-		expect(silent.reasoning).toBe(false);
-		expect(silent.thinking).toBeUndefined();
+		expect(silent.thinking?.unverified).toBe(true);
 
 		const hy4 = byId.get("hy4")!;
 		expect(hy4.reasoning).toBe(false);
 		expect(hy4.thinking).toBeUndefined();
+
+		const prefixed = byId.get("refuseless/deepseek-v4.1-flash-abliterated-fast")!;
+		expect(prefixed).toMatchObject({ provider: "dagon", baseUrl: "https://inference.dagon.so/v1", reasoning: false });
+		expect(prefixed.thinking).toBeUndefined();
 	});
 
 	test("a live ladder outranks the bundled one for a seeded id", async () => {
@@ -162,19 +173,38 @@ describe("Dagon Inference model discovery", () => {
 		expect(kimi.compat.reasoningDisableMode).toBe("lowest-effort");
 	});
 
-	test("bundles the verified reasoning ladders", () => {
-		const expected: Record<string, { efforts: string[]; offSwitch: boolean }> = {
+	test("bundles the advertised reasoning ladders", () => {
+		const expected: Record<string, { efforts: string[]; offSwitch: boolean } | null> = {
 			"abliterated-model": { efforts: ["low", "medium", "high", "xhigh", "max"], offSwitch: true },
 			"abliterated-model-large-flash": { efforts: ["low", "high", "max"], offSwitch: true },
 			"abliterated-model-large-v2": { efforts: ["low", "high", "max"], offSwitch: false },
 			"glm-5.3-abliterated": { efforts: ["low", "high", "max"], offSwitch: false },
 			"glm-5.3-flash-abliterated": { efforts: ["low", "high", "max"], offSwitch: false },
 			"deepseek-v4.1-flash-abliterated": { efforts: ["low", "high", "max"], offSwitch: false },
+			"deepseek-v4.1-flash-fast": { efforts: ["low", "high", "max"], offSwitch: true },
+			"minimax-m3.1-flash": { efforts: ["low", "high", "max"], offSwitch: false },
+			"kimi-k3.1-pro": { efforts: ["low", "high", "max"], offSwitch: false },
+			"glm-5.3-flash": { efforts: ["high"], offSwitch: false },
 			"kimi-k3.1-pro-abliterated": { efforts: ["low", "high", "max"], offSwitch: true },
 			hy4: { efforts: ["high"], offSwitch: true },
+			"deepseek-v4.1-flash": { efforts: ["low", "high", "max"], offSwitch: true },
+			"arcium-blackthorn/qwen3.8-27b-bllm": null,
+			"lyber/deepseek-v4.1-flash-1017-abliterated": null,
+			"refuseless/deepseek-v4.1-flash-abliterated-fast": null,
+			"lyber/inkling-2-mini-abliterated": null,
+			"lyber/ling-3.1-flash-abliterated": null,
+			"lyber/ergo-abliterated": null,
+			"silk/ergo-1.0-cyber": null,
 		};
-		for (const model of getBundledModels("dagon")) {
+		const bundled = getBundledModels("dagon");
+		expect(bundled.map(model => model.id).sort()).toEqual(Object.keys(expected).sort());
+		for (const model of bundled) {
 			const want = expected[model.id];
+			if (want === null) {
+				expect(model.reasoning).toBe(false);
+				expect(model.thinking).toBeUndefined();
+				continue;
+			}
 			expect(model.reasoning).toBe(true);
 			expect(model.thinking).toMatchObject({ mode: "effort", efforts: want.efforts });
 			const compat = model.compat ?? {};

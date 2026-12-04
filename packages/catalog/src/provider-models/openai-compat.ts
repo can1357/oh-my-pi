@@ -3263,6 +3263,8 @@ export function dagonModelManagerOptions(config?: ProviderConfig): ModelManagerO
 			},
 		}),
 		dynamicInputAuthoritative: true,
+		// Rows state `reasoning` explicitly; a live `false` must not regain the seed's dial.
+		dynamicReasoningAuthoritative: true,
 		dynamicCostAuthoritative: true,
 		staticModels: seedModels<"openai-completions">("dagon"),
 	};

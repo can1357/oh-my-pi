@@ -3,7 +3,7 @@
 // the authoritative roster; prices float with the cheapest upstream route.
 
 provider "dagon" {
-	// Cheapest removed-refusal model with a 1M window (live catalog, 2026-11).
+	// Cheapest paid removed-refusal model with a 1M window (live catalog, 2026-12).
 	default-model "deepseek-v4.1-flash-abliterated"
 	env "DAGON_API_KEY"
 	allow-unauthenticated #true
@@ -11,7 +11,7 @@ provider "dagon" {
 	skip-cross-provider-reference-fills #true
 	discovery label="Dagon Inference" allow-unauthenticated=#true
 
-	// Live `/v1/models` snapshot (2026-11-08), bundled for first boot.
+	// Live `/v1/models` snapshot (2026-12-03), bundled for first boot.
 	seed api="openai-completions" base-url="https://inference.dagon.so/v1" bundle="fallback" {
 		model "abliterated-model" name="Abliterated Model" {
 			reasoning #true
@@ -34,25 +34,49 @@ provider "dagon" {
 		model "glm-5.3-abliterated" name="GLM-5.3 Abliterated" {
 			reasoning #true
 			input "text"
-			cost input=1.1 output=2.2 cache-read=0.165 cache-write=0
+			cost input=0.891 output=1.782 cache-read=0.1386 cache-write=0
 			limits context=1048576 max-tokens=65536
 		}
 		model "glm-5.3-flash-abliterated" name="GLM-5.3 Flash Abliterated" {
 			reasoning #true
 			input "text"
-			cost input=0.132 output=0.55 cache-read=0.044 cache-write=0
+			cost input=0.132 output=0.55 cache-read=0.0275 cache-write=0
 			limits context=1048576 max-tokens=65536
 		}
 		model "deepseek-v4.1-flash-abliterated" name="DeepSeek V4.1 Flash Abliterated" {
 			reasoning #true
 			input "text"
-			cost input=0.088 output=0.352 cache-read=0.0176 cache-write=0
+			cost input=0.099 output=0.396 cache-read=0.01287 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "deepseek-v4.1-flash-fast" name="DeepSeek V4.1 Flash Fast" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.011 output=0.088 cache-read=0.0022 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "minimax-m3.1-flash" name="MiniMax M3.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.022 output=0.088 cache-read=0.0022 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "kimi-k3.1-pro" name="Kimi K3.1 Pro" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.385 output=2.75 cache-read=0.165 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "glm-5.3-flash" name="GLM-5.3 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.03091 output=0.06215 cache-read=0.02805 cache-write=0
 			limits context=1048576 max-tokens=65536
 		}
 		model "kimi-k3.1-pro-abliterated" name="Kimi K3.1 Pro Abliterated" {
 			reasoning #true
 			input "text" "image"
-			cost input=5.5 output=16.5 cache-read=0.55 cache-write=0
+			cost input=1.65 output=3.3 cache-read=0.165 cache-write=0
 			limits context=1048576 max-tokens=65536
 		}
 		model "hy4" name="Hy4" {
@@ -61,9 +85,57 @@ provider "dagon" {
 			cost input=1.76 output=3.52 cache-read=0.33 cache-write=0
 			limits context=1048576 max-tokens=65536
 		}
+		model "deepseek-v4.1-flash" name="DeepSeek V4.1 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.022 output=0.176 cache-read=0.0044 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "arcium-blackthorn/qwen3.8-27b-bllm" name="Qwen3.8 27B Abliterated (Arcium Blackthorn)" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=262144 max-tokens=65536
+		}
+		model "lyber/deepseek-v4.1-flash-1017-abliterated" name="DeepSeek V4.1 Flash 1017 Abliterated (Lyber)" {
+			reasoning #false
+			input "text"
+			cost input=0.319 output=1.089 cache-read=0.0319 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "refuseless/deepseek-v4.1-flash-abliterated-fast" name="DeepSeek V4.1 Flash Abliterated Fast" {
+			reasoning #false
+			input "text"
+			cost input=0.132 output=0.495 cache-read=0.0275 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "lyber/inkling-2-mini-abliterated" name="Inkling 2 Mini Abliterated" {
+			reasoning #false
+			input "text"
+			cost input=0.319 output=1.089 cache-read=0.0319 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "lyber/ling-3.1-flash-abliterated" name="Ling 3.1 Flash Abliterated" {
+			reasoning #false
+			input "text"
+			cost input=0.319 output=1.089 cache-read=0.0319 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "lyber/ergo-abliterated" name="Ergo Abliterated" {
+			reasoning #false
+			input "text"
+			cost input=1.21 output=3.663 cache-read=0.363 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
+		model "silk/ergo-1.0-cyber" name="Ergo 1.0 Cyber" {
+			reasoning #false
+			input "text"
+			cost input=1.1 output=3.3 cache-read=0.033 cache-write=0
+			limits context=1048576 max-tokens=65536
+		}
 	}
 
-	// Probed reasoning ladders (2026-11-08), mirroring each row's
+	// Advertised reasoning ladders (2026-12-03), mirroring each row's
 	// `supported_reasoning_levels` the way discovery maps them: a listed `none`
 	// becomes the `none-effort` off-switch and `minimal` is dropped.
 	models "abliterated-model" {
@@ -92,6 +164,23 @@ provider "dagon" {
 		thinking-mode "effort"
 		thinking-efforts "low" "high" "max"
 	}
+	models "deepseek-v4.1-flash-fast" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		reasoning-disable-mode "none-effort"
+	}
+	models "minimax-m3.1-flash" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+	}
+	models "kimi-k3.1-pro" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+	}
+	models "glm-5.3-flash" {
+		thinking-mode "effort"
+		thinking-efforts "high"
+	}
 	models "kimi-k3.1-pro-abliterated" {
 		thinking-mode "effort"
 		thinking-efforts "low" "high" "max"
@@ -100,6 +189,11 @@ provider "dagon" {
 	models "hy4" {
 		thinking-mode "effort"
 		thinking-efforts "high"
+		reasoning-disable-mode "none-effort"
+	}
+	models "deepseek-v4.1-flash" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
 		reasoning-disable-mode "none-effort"
 	}
 }
