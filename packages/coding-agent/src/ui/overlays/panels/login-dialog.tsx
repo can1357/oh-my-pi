@@ -10,7 +10,8 @@
  *
  * {@link LoginDialogState} is what the OAuth flow drives (`showAuth`,
  * `showPrompt`, `showManualInput`, `showWaiting`, `showProgress`); the
- * terminal draws the flow's transcript in a titled box.
+ * terminal draws the flow's transcript in a titled box, the sign-in link
+ * under it unframed so it copies cleanly.
  */
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthPrompt } from "@oh-my-pi/pi-ai/oauth/types";
@@ -148,7 +149,7 @@ export class LoginDialogState {
 			{ kind: "url", url, ...(label ? { label } : {}) },
 			{
 				kind: "text",
-				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open`,
+				text: `${formatKeyHint(keyHintPlatform() === "darwin" ? "super" : "ctrl")}+click to open sign-in page`,
 				style: "dim",
 				href: url,
 			},

@@ -457,13 +457,13 @@ describe("thinking-related compat", () => {
 			}),
 			{ thinkingFormat: "chat-template", reasoningDisableMode: "chat-template-thinking-false" },
 		],
-		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM reads only chat_template_kwargs.
+		// Qwen 3.8 template ladder: local llama.cpp/vLLM only; vLLM keeps its engine chat-template dialect.
 		[qwenLlamaCpp, { qwenTemplateReasoningEffort: true }],
 		[
 			completions("qwen3.8-27b", "vllm", VLLM),
 			{
-				thinkingFormat: "qwen-chat-template",
-				reasoningDisableMode: "qwen-template-false",
+				thinkingFormat: "chat-template",
+				reasoningDisableMode: "chat-template-thinking-false",
 				qwenTemplateReasoningEffort: true,
 			},
 		],
