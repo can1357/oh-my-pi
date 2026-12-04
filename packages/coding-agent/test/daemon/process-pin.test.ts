@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { processStartTime, spawnManagedChild, verifyProcess } from "../../src/daemon/children";
 import * as paths from "../../src/daemon/paths";
-import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { GLOBAL_SCOPE, type UnitPolicy } from "../../src/daemon/protocol";
 import { DaemonStore } from "../../src/daemon/store";
 import { type UnitConnection, UnitTable } from "../../src/daemon/units";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
@@ -191,12 +191,15 @@ async function startTable(store: DaemonStore): Promise<UnitTable> {
 	return table;
 }
 
-/** Open `key` on `table` as a client does, a process that writes `output` and sleeps past the test; returns its pid. */
+/**
+ * Open `key` on `table` as a client does, a process that writes `output` and sleeps past the test; returns its pid.
+ * With `lease: false` no lease holds it, so a `leases` policy's idle stop is armed once it runs.
+ */
 async function openSleeper(
 	table: UnitTable,
 	key: string,
 	dir: string,
-	{ policy, output }: { policy?: typeof DETACHED; output?: string } = {},
+	{ policy, output, lease }: { policy?: Partial<UnitPolicy>; output?: string; lease?: boolean } = {},
 ): Promise<number> {
 	const client: UnitConnection = {
 		client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
@@ -209,6 +212,7 @@ async function openSleeper(
 		key,
 		proc: shProc(output === undefined ? "exec sleep 60" : `echo '${output}'; exec sleep 60`, dir),
 		policy,
+		lease,
 	});
 	const pid = opened.unit.pids[0];
 	cleanups.push(() => void realFromPid(pid)?.signal(os.constants.signals.SIGKILL));
@@ -301,6 +305,48 @@ describe.skipIf(process.platform === "win32")("a unit whose process cannot be ve
 		expect(tunnelled).toEqual([]);
 		expect(policy.survive).not.toBe("detached");
 	}, 30_000);
+
+	it.each(["a stop", "its own idle stop", "a switch to detached"] as const)(
+		"keeps a lease-less unit's idle stop scheduled when %s is refused, so the unit stops once its process can be verified",
+		async route => {
+			const { dir, store } = freshStore();
+			const table = await startTable(store);
+			cleanups.push(() => table.shutdown());
+			const pid = await openSleeper(table, "idle", dir, { policy: { idleMs: 300 }, lease: false });
+			const faulty = { on: true, checks: 0 };
+			spyOn(Process, "fromPid").mockImplementation(candidate => {
+				const pinned = realFromPid(candidate);
+				if (candidate !== pid || !pinned) return pinned;
+				// A switch to detached checks the process before it changes anything; it is unverifiable from then on.
+				const fault = route === "a switch to detached" ? unitOf(table).policy.survive === "detached" : faulty.on;
+				if (!fault) return pinned;
+				faulty.checks++;
+				return withoutMark(pinned);
+			});
+
+			const refused = `process ${pid} cannot be verified (its start mark cannot be read); it was not signalled`;
+			const refusing = Date.now();
+			if (route === "a stop") {
+				expect(await rejection(table.stop({ op: "stop", unit: "idle", timeoutMs: 200 }))).toContain(refused);
+			} else if (route === "a switch to detached") {
+				expect(await rejection(table.mode({ op: "mode", unit: "idle", mode: "detached" }))).toContain(refused);
+			} else {
+				await until(() => (faulty.checks > 0 ? true : undefined), "the idle stop to check the unit's process");
+			}
+			// Scheduled again, and not in a loop: the next try waits well past the unit's 300 ms idle grace.
+			expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid], idleAt: expect.any(Number) });
+			expect(unitOf(table).idleAt).toBeGreaterThan(refusing + 1_000);
+
+			faulty.on = false;
+			await until(
+				() => (unitOf(table).state === "exited" ? true : undefined),
+				"the idle stop to stop the unit",
+				15_000,
+			);
+			await exitOf(pid);
+		},
+		30_000,
+	);
 });
 
 /** Every `Process.fromPid` pin with a start mark that cannot be read, as on a host that hides the boot id. */

@@ -73,6 +73,12 @@ const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
 const DETACHED_POLL_MS = 250;
 /** How often an unleased unit that reports in-flight work is re-checked for idleness. */
 const BUSY_RECHECK_MS = 1_000;
+/**
+ * After a stop is refused because the unit's process cannot be verified, the idle stop tries again no sooner than
+ * this: the fault (no descriptor left) can clear unannounced, and on a host that hides marks every try is refused,
+ * so without a floor an idle grace of 0 would retry in a loop.
+ */
+const UNVERIFIED_IDLE_RETRY_MS = 5_000;
 /** Store meta key: fds the previous image kept across its re-exec, claimed by restored units or closed. */
 const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
@@ -759,10 +765,12 @@ export class UnitTable {
 				try {
 					await this.#restartEntry(entry);
 				} catch (error) {
-					// The unit keeps the command and policy it runs with: a refused stop leaves its process as it was.
+					// The unit keeps the command and policy it runs with: a refused stop leaves its process as it was,
+					// with the idle stop of that policy.
 					entry.proc = proc;
 					entry.snapshot.policy = policy;
 					this.#transition(entry);
+					this.#evaluateIdle(entry);
 					throw error;
 				}
 			}
@@ -2388,7 +2396,12 @@ export class UnitTable {
 		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
 		const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
 		// A process that cannot be verified is reached only through the PTY's own handle: its bare pid may name another.
-		if (found.state === "unverified" && !runtime.pty) throw unverifiedError(entry, found.reason);
+		// The refused stop leaves the unit running as it was, so its idle stop is scheduled again.
+		if (found.state === "unverified" && !runtime.pty) {
+			entry.idleNotBefore = Math.max(entry.idleNotBefore ?? 0, Date.now() + UNVERIFIED_IDLE_RETRY_MS);
+			this.#evaluateIdle(entry);
+			throw unverifiedError(entry, found.reason);
+		}
 		runtime.stopRequested = true;
 		runtime.stopReason = reason;
 		runtime.notify?.notifier.stop();
