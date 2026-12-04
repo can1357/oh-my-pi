@@ -18,6 +18,7 @@ import {
 	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
+import { MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import {
 	type CompactionThresholdPair,
@@ -209,8 +210,8 @@ export interface EffectiveSubagentPolicy {
 	modelOverride?: string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
-	/** Selection source that supplied {@link modelOverride}, before any `before_subagent_spawn` replacement. */
-	modelSelectionTier: ModelSelectionTier;
+	/** Selection source that supplied {@link modelOverride}, before any `before_subagent_spawn` replacement; absent when no source did. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
@@ -394,7 +395,11 @@ export function invalidModelSelectorReason(
 	if (normalizeModelSelector(model) === undefined) return undefined;
 	const disabled = perCallModelDisabledReason(gate.settings, gate.invocationKind);
 	if (disabled) return disabled;
-	const selectorBase = typeof model === "string" ? model.trim().split(":")[0]!.toLowerCase() : undefined;
+	// Only a supported `:level` is split off: a literal id such as `pi/default:preview` names a model.
+	const selectorBase =
+		typeof model === "string"
+			? splitThinkingSuffix(model.trim(), -1, MAX_THINKING_SUFFIX_OPTIONS).base.toLowerCase()
+			: undefined;
 	if (selectorBase !== undefined && Object.hasOwn(INHERIT_INTENT_SELECTORS, selectorBase)) {
 		return `${label} has an ambiguous \`model\` value ${JSON.stringify(model)}: it names no model. Omit \`model\` to run the agent's configured model, which follows the parent session's model when the agent sets none, or name the parent's model exactly.`;
 	}

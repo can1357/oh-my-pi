@@ -1318,7 +1318,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
 			const progress = spawns.map(spawn => {
 				const wake = wakeRuns.get(spawn.agentId);
-				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+				if (!wake) return { ...spawn.progress };
+				// A cold-revived agent's wake monitor has no spawn options, so the spawn's tier is kept.
+				const modelSelectionTier = wake.progress.modelSelectionTier ?? spawn.progress.modelSelectionTier;
+				return { ...wake.progress, modelSelectionTier, status: wake.state };
 			});
 			return {
 				projectAgentsDir: syncProjectAgentsDir,

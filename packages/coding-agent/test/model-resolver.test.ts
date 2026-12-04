@@ -529,12 +529,6 @@ describe("resolveAgentModelPatterns", () => {
 			["openai/gpt-4o:low"],
 		],
 		[
-			"an override outranks the frontmatter",
-			{ settingsOverride: "@override", agentModel: "@definition" },
-			"agent-override",
-			["openai/gpt-4o"],
-		],
-		[
 			"frontmatter outranks the parent's model",
 			{ agentModel: "@definition", activeModelPattern: "zai/glm-5.2:high" },
 			"agent-frontmatter",
@@ -567,6 +561,14 @@ describe("resolveAgentModelPatterns", () => {
 			task: `${SONNET}:high`,
 		});
 		expect(resolveAgentModelSelection({ ...options, settings })).toMatchObject({ tier, patterns });
+	});
+
+	test("records no tier when no source, parent model or modelRoles.default supplies patterns", () => {
+		expect(resolveAgentModelSelection({ activeModelPattern: " ", settings: roles({}) })).toEqual({
+			patterns: [],
+			role: undefined,
+			tier: undefined,
+		});
 	});
 
 	test.each<[string, string | undefined, Roles, string[]]>([

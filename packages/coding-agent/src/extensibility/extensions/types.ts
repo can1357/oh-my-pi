@@ -1340,8 +1340,8 @@ export interface BeforeSubagentSpawnEvent {
 	invocationKind: "task" | "eval";
 	/** Pre-expansion role alias the patterns came from (`@task` -> "task"); undefined for explicit selectors. */
 	modelRole?: string;
-	/** Selection source of {@link patterns}: the call's own `model`, `task.agentModelOverrides`, agent frontmatter, the parent's model, or `modelRoles.default`. */
-	modelSelectionTier: ModelSelectionTier;
+	/** Selection source of {@link patterns}: the call's own `model`, `task.agentModelOverrides`, agent frontmatter, the parent's model, or `modelRoles.default`. Absent when none supplied patterns. */
+	modelSelectionTier?: ModelSelectionTier;
 	/** Expanded model patterns core would spawn with, in attempt order. */
 	patterns: string[];
 	/** Stable per-spawn key for deterministic selection, when the caller supplies one. */

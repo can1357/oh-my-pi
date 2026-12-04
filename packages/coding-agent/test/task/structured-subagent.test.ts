@@ -776,6 +776,8 @@ describe("structured subagent artifacts and results", () => {
 describe("per-call model preflight", () => {
 	const target = createMockModel({ id: "target" });
 	const painter = { ...createMockModel({ id: "painter" }), kind: "image" as const };
+	// A custom provider named like the legacy role prefix, with a literal colon-bearing id.
+	const colonLiteral = createMockModel({ provider: "pi", id: "default:preview" });
 	interface PerCallCase {
 		config?: Config;
 		agent?: AgentDefinition;
@@ -790,8 +792,9 @@ describe("per-call model preflight", () => {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
 			modelRegistry: {
-				getAll: () => [target, painter],
-				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
+				getAll: () => [target, colonLiteral, painter],
+				getAvailable: (kind?: string) =>
+					cold ? [] : kind === "chat" ? [target, colonLiteral] : [target, colonLiteral, painter],
 				isBackgroundRefreshPending: () => refreshing === true,
 			},
 		});
@@ -826,6 +829,11 @@ describe("per-call model preflight", () => {
 			"routes an approved model above the agent's own (eval, eval)",
 			pick("mock/target:high", { agent: OWN, config: mode("eval"), call: { invocationKind: "eval" } }),
 			ROUTED,
+		],
+		[
+			"routes a literal id whose colon is not a thinking level",
+			pick("pi/default:preview", { config: { modelRoles: { review: "pi/default:preview" } } }),
+			{ modelOverride: ["pi/default:preview"], modelSelectionTier: "request" },
 		],
 		[
 			"defers an unloaded model while discovery runs",

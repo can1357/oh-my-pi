@@ -242,9 +242,9 @@ For task dispatch, model precedence is:
 2. the agent frontmatter's prioritized `model` list
 3. the parent's active model, then its configured/default model fallback
 
-A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`, except a bare `@default` (or `*`), which names step 3 itself: an agent bound to it runs the parent's active model rather than `modelRoles.default`, so it follows a parent that switched models. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
+A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. One exception applies to step 2 only: a frontmatter `model` that is a single bare `@default` (or `*`) names step 3 itself, so the agent runs the parent's active model rather than `modelRoles.default` and follows a parent that switched models. A step-1 `@default` gets no such exception: with `modelRoles.default` configured it expands to that role and wins as step 1. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
 
-Every spawn records which source won as `modelSelectionTier`, before availability, auth fallback or a `before_subagent_spawn` replacement changes the model. The tier does not change model or effort precedence:
+Every spawn records which source won as `modelSelectionTier`. It names the source of the selection before availability, auth fallback or a `before_subagent_spawn` replacement changes the model, so it can differ from the source of the model that ran. The tier does not change model or effort precedence:
 
 | Tier                | Source                                                                        |
 | ------------------- | ----------------------------------------------------------------------------- |
@@ -254,7 +254,7 @@ Every spawn records which source won as `modelSelectionTier`, before availabilit
 | `inherit-parent`    | step 3, the parent's active model, else its explicitly set model              |
 | `role-default`      | step 3 with no parent model: `modelRoles.default`                             |
 
-It is reported on task progress and results, on eval `agent()` result `details`, and on the `before_subagent_spawn` event.
+No tier is recorded when none of these sources supplies a model (no request, override or frontmatter model, no parent model and no `modelRoles.default`). The tier is reported on task progress and results, on eval `agent()` result `details`, and on the `before_subagent_spawn` event.
 
 ### Per-call `model`
 

@@ -74,8 +74,8 @@ export interface EvalAgentResult {
 		agent: string;
 		id: string;
 		model?: string | string[];
-		/** Which source chose {@link model}: the call's own `model`, an agent override, agent frontmatter, the parent's model, or `modelRoles.default`. */
-		modelSelectionTier: ModelSelectionTier;
+		/** Which source chose the pre-fallback, pre-hook selection: the call's own `model`, an agent override, agent frontmatter, the parent's model, or `modelRoles.default`. Absent when none supplied one. */
+		modelSelectionTier?: ModelSelectionTier;
 		structured: boolean;
 		schemaSource?: "caller" | "agent" | "session";
 		schemaMode?: StructuredSubagentSchemaMode;
@@ -162,7 +162,7 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 			agent: result.agent,
 			id: result.id,
 			...(model !== undefined ? { model } : {}),
-			modelSelectionTier: policy.modelSelectionTier,
+			...(policy.modelSelectionTier !== undefined ? { modelSelectionTier: policy.modelSelectionTier } : {}),
 			structured,
 			...(schemaSource !== undefined ? { schemaSource } : {}),
 			...(schemaMode !== undefined ? { schemaMode } : {}),

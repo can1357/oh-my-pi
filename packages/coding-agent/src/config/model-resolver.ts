@@ -1526,11 +1526,14 @@ export interface AgentModelPatternResolutionOptions {
  * - `inherit-parent`: the parent's active model, else its explicitly set model; also what an agent
  *   bound to bare `@default` (`*`) or an unconfigured `@task` gets.
  * - `role-default`: `modelRoles.default`, when the parent has no model to inherit.
+ *
+ * No tier is recorded when no source supplied patterns (no request, override, frontmatter, parent
+ * model or `modelRoles.default`): the child then picks its model as a fresh session would.
  */
 export type ModelSelectionTier = "request" | "agent-override" | "agent-frontmatter" | "inherit-parent" | "role-default";
 
 interface EffectiveAgentModelSelection {
-	tier: ModelSelectionTier;
+	tier: ModelSelectionTier | undefined;
 	source?: string | string[];
 	patterns: string[];
 }
@@ -1566,10 +1569,9 @@ function resolveEffectiveAgentModelSelection(
 
 	const parentModel = activeModelPattern?.trim() || fallbackModelPattern?.trim();
 	const fallback = parentModel || settings?.getModelRole("default")?.trim() || "";
-	return {
-		tier: parentModel ? "inherit-parent" : "role-default",
-		patterns: resolveConfiguredModelPatterns(fallback, settings),
-	};
+	const patterns = resolveConfiguredModelPatterns(fallback, settings);
+	if (patterns.length === 0) return { tier: undefined, patterns };
+	return { tier: parentModel ? "inherit-parent" : "role-default", patterns };
 }
 
 /** Effective agent model patterns paired with the pre-expansion role alias and the tier behind them. */
@@ -1578,8 +1580,8 @@ export interface AgentModelSelection {
 	patterns: string[];
 	/** Role alias the patterns came from (`@task` -> `task`), when the source named one. */
 	role: string | undefined;
-	/** Selection source that supplied {@link patterns}. */
-	tier: ModelSelectionTier;
+	/** Selection source that supplied {@link patterns}; `undefined` when none did. */
+	tier: ModelSelectionTier | undefined;
 }
 
 /**
