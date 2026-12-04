@@ -2284,7 +2284,7 @@ export interface ExtensionAPI {
 	 * from the block and the extension's own state only, keyed by block id rather than by run. A
 	 * block the user expanded is always drawn in full, and `display.toolActivity: hidden` still hides
 	 * tool activity; a tool call no presenter answers for draws as `display.toolActivity` says (one
-	 * activity row under `concise`). A focused subagent, a collab guest and the transcript overlays draw stock
+	 * activity row under `concise`, one row per run of calls under `grouped`). A focused subagent, a collab guest and the transcript overlays draw stock
 	 * cards. Display only: the session, exports and model context are unchanged. Returns a
 	 * disposer that removes the presenter. Presenters run synchronously while the transcript draws,
 	 * so keep them cheap. Interactive mode only, and only while the

@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { TspText } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
 	TranscriptEvent,
@@ -41,6 +41,18 @@ import { buildWireReferenceResolver, type WireReferenceResolver } from "../../at
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
+import {
+	joinsToolRun,
+	type RunItem,
+	type RunMember,
+	runSummary,
+	sameRunItem,
+	sameRuns,
+	type ToolRun,
+	toolRuns,
+	type UsageMark,
+} from "./tool-runs";
+import { UsageRow, type UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
@@ -63,6 +75,7 @@ import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/sh
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
+import { actionKey } from "../../ui/keys/hints";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -76,7 +89,7 @@ import {
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock, readBlock, type ReadResult, type ReadStatus } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
@@ -125,7 +138,7 @@ export interface PresenterHost {
 	 * Where blocks mount (`transcript`), the host whose scrollback a changed presentation replays
 	 * (none: no scrollback), and where a block opens a page of its own (a bash card's inspector).
 	 */
-	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
+	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size" | "native">;
 	readonly viewSession: AgentViewSession;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
@@ -206,8 +219,137 @@ export class TranscriptPresenter {
 		return resolver;
 	};
 
+	/** What each block is to the tool runs around it; a block without one ends a run. */
+	readonly #runItems = new WeakMap<TranscriptBlock, Accessor<RunItem>>();
+	/** Bumped when a block's item is recorded: the block is listed before its mount returns. */
+	readonly #runItemsRevision = signal(0);
+	/** Runs the user opened in Tern, by a member, until the transcript-wide expand state next changes. */
+	readonly #openedRuns = signal<ReadonlySet<RunMember>>(new Set());
+	/** A member's last drawn form: what it keeps while a staged rebuild holds its block out of the list. */
+	readonly #lastGrouped = new WeakMap<RunMember, ToolPresentation>();
+	readonly #runs: Accessor<ReadonlyMap<RunMember | UsageMark, ToolRun>>;
+	/** Read call ids currently folded into a grouped run (their assistant-attached media stays hidden until unfolded). */
+	readonly #foldedReads: Accessor<ReadonlySet<string>>;
+	/** Active read groups (for telling whether an assistant's read-image media has a read group of its own). */
+	readonly #readGroups = new Set<ReadGroup>();
+	readonly #readGroupsRevision = signal(0);
+
 	constructor(host: PresenterHost) {
 		this.#host = host;
+		this.#runs = computed(
+			(): ReadonlyMap<RunMember | UsageMark, ToolRun> => {
+				if (host.display.toolActivity() !== "grouped") return new Map();
+				this.#runItemsRevision();
+				return toolRuns(host.shell.transcript.blocks().map(block => this.#runItems.get(block)?.() ?? "break"));
+			},
+			{ equals: sameRuns },
+		);
+		this.#foldedReads = computed(
+			(): ReadonlySet<string> => {
+				const ids = new Set<string>();
+				if (host.display.toolActivity() !== "grouped" || host.display.toolOutputExpanded()) return ids;
+				const seen = new Set<ToolRun>();
+				for (const run of this.#runs().values()) {
+					if (seen.has(run)) continue;
+					seen.add(run);
+					if (!this.#folded(run)) continue;
+					for (const member of run) if (member.id !== undefined && member.tool === "read") ids.add(member.id);
+				}
+				return ids;
+			},
+			{ equals: sameStringSet },
+		);
+		// Runs opened in Tern fold again whenever the mode changes, even when the expand state does not.
+		effect(() => {
+			host.display.toolActivity();
+			untrack(() => this.#closeRuns());
+		});
+	}
+
+	/** How a call no extension presenter answered for draws in the current mode. */
+	#stockPresentation(member: RunMember): ToolPresentation {
+		const mode = this.#host.display.toolActivity();
+		if (mode !== "grouped") return mode === "concise" ? "concise" : "full";
+		const run = this.#runs().get(member);
+		// A staged rebuild lists only its own blocks: the shown ones keep their rows until it commits.
+		if (!run) return (this.#host.shell.transcript.staged ? this.#lastGrouped.get(member) : undefined) ?? "concise";
+		const shown = this.#groupedPresentation(member, run);
+		this.#lastGrouped.set(member, shown);
+		return shown;
+	}
+
+	#groupedPresentation(member: RunMember, run: ToolRun): ToolPresentation {
+		if (!this.#folded(run)) return "concise";
+		if (run[0] !== member) return "hidden";
+		const onOpen = (): void => this.#openedRuns.set(new Set([...this.#openedRuns.peek(), member]));
+		return {
+			compact: { ...runSummary(run, this.#host.shell.native() ? "" : actionKey("app.tools.expand")), onOpen },
+		};
+	}
+
+	#folded(run: ToolRun): boolean {
+		const opened = this.#openedRuns();
+		return run.length > 1 && !run.some(member => opened.has(member));
+	}
+
+	/** Ctrl+O or a mode switch: every run folds again. */
+	#closeRuns(): void {
+		if (this.#openedRuns.peek().size > 0) this.#openedRuns.set(new Set());
+	}
+
+	/** Whether read `id` belongs to a mounted read group. */
+	#hasRead(id: string): boolean {
+		this.#readGroupsRevision();
+		for (const group of this.#readGroups) {
+			if (group.entries().some(entry => entry.id === id)) return true;
+		}
+		return false;
+	}
+
+	/** A request's usage row: it folds with the run of the calls above it. */
+	presentUsage(props: UsageRowProps): TranscriptBlock {
+		const { display, shell } = this.#host;
+		const mark: UsageMark = { usage: true };
+		let last = false;
+		const block = this.#mount(() => {
+			const hidden = computed(() => {
+				if (display.toolActivity() !== "grouped" || display.toolOutputExpanded()) return false;
+				const run = this.#runs().get(mark);
+				// As for a call: a staged rebuild lists only its own blocks.
+				last = run ? this.#folded(run) : shell.transcript.staged && last;
+				return last;
+			});
+			this.#watchGrouped(() => block, hidden);
+			return (
+				<col hidden={() => hidden() || undefined}>
+					<UsageRow {...props} />
+				</col>
+			);
+		}, {});
+		this.#joinRuns(block, () => mark);
+		this.#settle(block);
+		return block;
+	}
+
+	/** Replay history when a grouped row of `block` changes after it reached scrollback. */
+	#watchGrouped(block: () => TranscriptBlock | undefined, shown: Accessor<unknown>): void {
+		const { display } = this.#host;
+		let last: string | undefined;
+		effect(() => {
+			const folded = display.toolActivity() === "grouped" && !display.toolOutputExpanded();
+			const key = folded ? JSON.stringify(shown()) : undefined;
+			if (key !== undefined && last !== undefined && key !== last) {
+				const own = untrack(block);
+				if (own && untrack(() => this.#host.shell.transcript.retired(own))) this.#oweReplay();
+			}
+			last = key;
+		});
+	}
+
+	/** Record what `block` is to the tool runs around it. */
+	#joinRuns(block: TranscriptBlock, item: Accessor<RunItem>): void {
+		this.#runItems.set(block, item);
+		this.#runItemsRevision.set(this.#runItemsRevision.peek() + 1);
 	}
 
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
@@ -343,6 +485,24 @@ export class TranscriptPresenter {
 			errorExpanded: signal(false),
 		};
 		const thinkingRate = signal(0);
+		const drawn = signal(false);
+		let lastFoldedReads: ReadonlySet<string> = new Set();
+		const visibleToolMedia = (): ReadonlyMap<string, ToolResultMedia> => {
+			const raw = signals.toolResultMedia();
+			if (raw.size === 0) return raw;
+			const current = this.#foldedReads();
+			if (!this.#host.shell.transcript.staged) lastFoldedReads = current;
+			const folded = this.#host.shell.transcript.staged && lastFoldedReads.size > 0 ? lastFoldedReads : current;
+			if (folded.size === 0) return raw;
+			let filtered: Map<string, ToolResultMedia> | undefined;
+			for (const id of raw.keys()) {
+				if (folded.has(id)) {
+					if (!filtered) filtered = new Map(raw);
+					filtered.delete(id);
+				}
+			}
+			return filtered ?? raw;
+		};
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -360,8 +520,9 @@ export class TranscriptPresenter {
 			figureRows: display.figureRows,
 			embedHost: { cwd: () => sessionManager.getCwd(), capturePage },
 			showToolResultImages: () => display.toolActivity() !== "hidden",
+			onDrawn: value => drawn.set(value),
 			tableCharts: display.tableCharts,
-			toolResultMedia: signals.toolResultMedia,
+			toolResultMedia: visibleToolMedia,
 			linkTargets: signals.linkTargets,
 			...(options?.tone ? { tone: options.tone } : {}),
 			errorExpanded: () => signals.errorExpanded() || display.toolOutputExpanded(),
@@ -420,9 +581,23 @@ export class TranscriptPresenter {
 					}
 				});
 			});
+			this.#watchGrouped(
+				() => block,
+				() => [...visibleToolMedia().keys()],
+			);
 			return <AssistantMessageBlock model={model} />;
 		};
 		const block = this.#mount(factory, { before: options?.before });
+		this.#joinRuns(block, () => {
+			if (drawn()) return "break";
+			// An image-only read replayed without a read group draws its image on the assistant block alone.
+			if (display.toolActivity() !== "hidden" && display.showImages()) {
+				for (const id of signals.toolResultMedia().keys()) {
+					if (!this.#hasRead(id)) return "break";
+				}
+			}
+			return "gap";
+		});
 		const view: AssistantView = {
 			block,
 			model,
@@ -450,10 +625,12 @@ export class TranscriptPresenter {
 		if (face.reaction) this.#reactionTarget = face.reaction;
 		const presented = face.presented;
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = presented
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
+					runItem = () => presentedRunItem(presentation());
 					this.#watchPresentation(() => block, presentation);
 					return (
 						<PresentedBlockNode
@@ -476,6 +653,7 @@ export class TranscriptPresenter {
 			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
 			...(compact ? { compact } : {}),
 		});
+		if (presented) this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.register(block, { kind: "message", message });
 		if (!options?.live) this.#settle(block);
 		return block;
@@ -493,9 +671,11 @@ export class TranscriptPresenter {
 		const id = `${untrack(event).type}:${++nextEventId}`;
 		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
 			const presentation = computed(() => this.presentationOf(presented()));
+			runItem = () => presentedRunItem(presentation());
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
 			return (
@@ -512,6 +692,7 @@ export class TranscriptPresenter {
 			);
 		};
 		const block = this.#mount(factory, { compact: packed });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.#settle(block);
 		return block;
 	}
@@ -528,7 +709,12 @@ export class TranscriptPresenter {
 		return pending;
 	}
 
-	#presentCard(spec: ToolCallSpec, builtIn: boolean, before: TranscriptBlock | undefined): PendingTool {
+	#presentCard(
+		spec: ToolCallSpec,
+		builtIn: boolean,
+		before: TranscriptBlock | undefined,
+		derived = false,
+	): PendingTool {
 		const { display } = this.#host;
 		const renderer = builtIn ? undefined : legacyRenderer(spec.tool);
 		// A same-named tool that is not the built-in (an extension's) without hooks draws the
@@ -556,6 +742,15 @@ export class TranscriptPresenter {
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
+		const member: RunMember = {
+			tool: call.name,
+			label: call.label,
+			args: call.facts.args,
+			status: call.status,
+			...(derived ? { derived } : {}),
+		};
+		// Built in the factory, so the block's owner disposes them with it.
+		let runItem: Accessor<RunItem> | undefined;
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
@@ -563,23 +758,6 @@ export class TranscriptPresenter {
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
-			if (striking) {
-				const facts = call.facts;
-				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
-				onCleanup(() => clearTimeout(strikeEnd));
-			}
-			effect(() => {
-				const value = display.toolOutputExpanded();
-				untrack(() => call.setExpanded(value));
-			});
-			effect(() => {
-				const value = display.toolActivity() !== "hidden";
-				untrack(() => call.setActivityVisible(value));
-			});
-			effect(() => {
-				const value = display.showImages();
-				untrack(() => call.setShowImages(value));
-			});
 			const answer = computed(() => {
 				const result = call.facts.result();
 				return this.presentationOf({
@@ -594,11 +772,38 @@ export class TranscriptPresenter {
 					isPartial: result === undefined || call.facts.partial(),
 				});
 			});
+			// A card opened by itself draws in full, so it ends its run (as an opened read does).
+			runItem = computed(() => (call.facts.fold() === false ? "break" : callRunItem(answer(), member)));
+			const shown = computed(() => toolPresentation(answer(), () => this.#stockPresentation(member)), {
+				equals: samePresentation,
+			});
+			if (striking) {
+				const facts = call.facts;
+				holdSettle(() => striking() && facts.activityVisible() && facts.presentation() === "full");
+				onCleanup(() => clearTimeout(strikeEnd));
+			}
 			effect(() => {
-				const presentation = toolPresentation(answer(), display.toolActivity());
+				const value = display.toolOutputExpanded();
+				display.toolActivity();
+				untrack(() => {
+					call.setExpanded(value);
+					if (value) this.#closeRuns();
+				});
+			});
+			effect(() => {
+				const value = display.toolActivity() !== "hidden";
+				untrack(() => call.setActivityVisible(value));
+			});
+			effect(() => {
+				const value = display.showImages();
+				untrack(() => call.setShowImages(value));
+			});
+			effect(() => {
+				const presentation = shown();
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);
+			this.#watchGrouped(() => block, shown);
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
@@ -607,6 +812,7 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
 			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
@@ -662,7 +868,7 @@ export class TranscriptPresenter {
 				...(at !== undefined ? { timestamp: at } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
-			const pending = this.#presentCard(spec, true, undefined);
+			const pending = this.#presentCard(spec, true, undefined, true);
 			this.register(pending.block, { kind: "tool", tool: pending });
 			pending.setExecutionStarted(change.id, at);
 			pending.updateResult(change.result, false, change.id, at);
@@ -726,6 +932,20 @@ export class TranscriptPresenter {
 		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
 		// The last answer per read: one changing while the group has rows in scrollback replays history.
 		const answers = new Map<string, string>();
+		const members = new Map<string, RunMember>();
+		const memberOf = (id: string): RunMember => {
+			const entry = () => group.entries().find(candidate => candidate.id === id);
+			const member = members.get(id) ?? {
+				id,
+				tool: "read",
+				label: "Read",
+				args: () => entry()?.args,
+				status: () => readCardStatus(entry()?.status, group.sealed()),
+			};
+			members.set(id, member);
+			return member;
+		};
+		let runItem: Accessor<RunItem> | undefined;
 		group.setPresenter(read => {
 			const answer = this.presentationOf(read);
 			const key = JSON.stringify(answer ?? null);
@@ -733,12 +953,34 @@ export class TranscriptPresenter {
 			answers.set(read.id, key);
 			if (last !== undefined && last !== key && untrack(() => this.#host.shell.transcript.retired(block)))
 				this.#oweReplay();
-			return toolPresentation(answer, display.toolActivity());
+			return toolPresentation(answer, () => this.#stockPresentation(memberOf(read.id)));
 		});
 		const factory = () => {
+			this.#readGroups.add(group);
+			this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			onCleanup(() => {
+				this.#readGroups.delete(group);
+				this.#readGroupsRevision.set(this.#readGroupsRevision.peek() + 1);
+			});
+			runItem = computed(
+				(): RunItem => {
+					// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
+					const opened = !display.toolOutputExpanded() && group.entries().some(entry => entry.expanded);
+					if (opened) return "break";
+					const items = group
+						.entries()
+						.map(entry => callRunItem(this.presentationOf(readBlock(entry)), memberOf(entry.id)));
+					return items.includes("break") ? "break" : items.flatMap(item => (Array.isArray(item) ? item : []));
+				},
+				{ equals: sameRunItem },
+			);
 			effect(() => {
 				const value = display.toolOutputExpanded();
-				untrack(() => group.setExpanded(value));
+				display.toolActivity();
+				untrack(() => {
+					group.setExpanded(value);
+					if (value) this.#closeRuns();
+				});
 			});
 			effect(() => {
 				const value = display.toolActivity() !== "hidden";
@@ -749,11 +991,16 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
+			this.#watchGrouped(
+				() => block,
+				() => group.entries().map(entry => group.presentation(entry)),
+			);
 			const notices = (): JSXNode[] =>
 				[...finals().entries()].map(([id, result]) => this.#spotlightNotice(id, result));
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		const pending: PendingTool = {
 			block,
 			group,
@@ -819,13 +1066,23 @@ export class TranscriptPresenter {
 
 	#mountRun(run: ExecRun, message: Signal<BashExecutionMessage | PythonExecutionMessage>): TranscriptBlock {
 		const packed = signal(false);
+		let runItem: Accessor<RunItem> | undefined;
 		const factory = () => {
 			effect(() => {
 				if (run.status() !== "running") this.#settleSoon(() => block);
 			});
-			return this.#runFace(run, message, () => block, packed);
+			return this.#runFace(
+				run,
+				message,
+				() => block,
+				packed,
+				presentation => {
+					runItem = () => presentedRunItem(presentation());
+				},
+			);
 		};
 		const block = this.#mount(factory, { compact: packed });
+		this.#joinRuns(block, () => runItem?.() ?? "break");
 		this.register(block, { kind: "exec", run });
 		return block;
 	}
@@ -839,6 +1096,7 @@ export class TranscriptPresenter {
 		message: Signal<BashExecutionMessage | PythonExecutionMessage>,
 		block: () => TranscriptBlock | undefined,
 		packed?: Signal<boolean>,
+		onPresentation?: (presentation: Accessor<TranscriptPresentation>) => void,
 	): JSXNode {
 		const { display } = this.#host;
 		effect(() => {
@@ -847,6 +1105,7 @@ export class TranscriptPresenter {
 		});
 		const presented = computed(() => messageBlock(message()));
 		const presentation = computed(() => this.presentationOf(presented()));
+		onPresentation?.(presentation);
 		this.#watchPresentation(block, presentation);
 		return (
 			<PresentedBlockNode
@@ -940,12 +1199,40 @@ function eventFace(
 	);
 }
 
+/** Rows compare by what they draw; a run row's `onOpen` does the same for any of its makes. */
+function samePresentation(a: ToolPresentation, b: ToolPresentation): boolean {
+	return a === b || (typeof a === "object" && JSON.stringify(a) === JSON.stringify(b));
+}
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const value of a) if (!b.has(value)) return false;
+	return true;
+}
+
+/** A presented block (a message, an event, a `!` run) between calls: nothing drawn when hidden. */
+function presentedRunItem(answer: TranscriptPresentation): RunItem {
+	return answer === "hidden" ? "gap" : "break";
+}
+
+/** What a call is to the tool runs around it, given the extension presenters' `answer`. */
+function callRunItem(answer: TranscriptPresentation, member: RunMember): RunItem {
+	if (answer === "hidden") return "gap";
+	return answer === undefined && joinsToolRun(member.tool) ? [member] : "break";
+}
+
+function readCardStatus(status: ReadStatus | undefined, sealed: boolean): TspCardStatus {
+	if (status === "error") return "error";
+	if (status !== "pending") return "done";
+	return sealed ? "cancelled" : "running";
+}
+
 /**
  * A presenters' answer as a tool card's presentation (a string label or row loses its control
- * sequences); without an answer the call draws as `display.toolActivity` says.
+ * sequences); without an answer the call draws as `display.toolActivity` says (`stock`).
  */
-function toolPresentation(answer: TranscriptPresentation, mode: ToolActivityMode): ToolPresentation {
-	if (answer === undefined) return mode === "concise" ? "concise" : "full";
+function toolPresentation(answer: TranscriptPresentation, stock: () => ToolPresentation): ToolPresentation {
+	if (answer === undefined) return stock();
 	if (answer === "full") return "full";
 	if (answer === "hidden" || answer === "compact") return answer;
 	const { label, rows } = answer.compact;

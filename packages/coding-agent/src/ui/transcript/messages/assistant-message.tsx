@@ -128,6 +128,8 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** Told whether the block draws any row, now and on each change. */
+	readonly onDrawn?: (drawn: boolean) => void;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -562,10 +564,13 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		return out;
 	});
 
-	// Grouped reads may finish after the assistant's block has settled in the native host.
+	// Grouped reads may finish, fold, or unfold after the assistant's block has settled in the native host.
 	const revise = settledRevision();
+	let hadMedia = false;
 	effect(() => {
-		if (read(model.toolResultMedia)?.size) untrack(revise);
+		const hasMedia = (read(model.toolResultMedia)?.size ?? 0) > 0;
+		if (hasMedia || hadMedia) untrack(revise);
+		hadMedia = hasMedia;
 	});
 
 	const answered = (): boolean => reply()?.answer.content.some(hasVisibleText) ?? false;
@@ -573,6 +578,24 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
+	// A text renderer can turn a reply into nothing: such a part draws no row.
+	// Read-result media belongs to the read call below it, not the reply's own prose.
+	const drawn = (): boolean =>
+		[...parts().values()].some(
+			part =>
+				part.kind !== "reads" &&
+				!(part.kind === "image" && part.tool) &&
+				(part.kind !== "text" || part.source !== "" || part.native.trim() !== ""),
+		) ||
+		[model.servedModelMismatch, model.cacheInvalidation, model.turnUsage, model.rewound].some(
+			marker => marker !== undefined && Boolean(read<unknown>(marker)),
+		);
+	const onDrawn = model.onDrawn;
+	if (onDrawn)
+		effect(() => {
+			const value = drawn();
+			untrack(() => onDrawn(value));
+		});
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
 		const current = reply();
 		if (!current || !flag(model.hideThinking, false) || flag(model.finalized, false)) return undefined;

@@ -994,4 +994,172 @@ describe("extension transcript presenters", () => {
 		expect(Bun.stripANSI(rows)).toContain("echo hi there");
 		expect(Bun.stripANSI(rows)).not.toContain("OUT");
 	});
+
+	describe("grouped tool activity in terminal history", () => {
+		const command = (id: string) => ({
+			name: "bash",
+			args: { command: `echo ${id}` },
+			tool: undefined,
+			id,
+			cwd: tempDir.path(),
+		});
+		const run = (id: string): void => {
+			const card = mode.presentToolCall(command(id));
+			card.setExecutionStarted(id);
+			card.updateResult({ content: [{ type: "text", text: `OUTPUT-${id}` }], isError: false }, false, id);
+		};
+		const summaries = () => buffer().match(/Ran \d+ commands/g) ?? [];
+
+		it("keeps a long run on one row without replaying history as calls join it", async () => {
+			// Regression guard: the run's row retiring once many calls are live, so every later call
+			// replayed the whole transcript (or left a stale count in scrollback).
+			for (let index = 0; index < 20; index++) appendReply(`Filler paragraph ${index}.`, 100 + index);
+			term.resize(120, 12);
+			await startRendered();
+			mode.toolActivity = "grouped";
+			await term.waitFor(() => buffer().includes("Filler paragraph 0."));
+			const resets = replays();
+			for (let index = 1; index <= 300; index++) {
+				run(`call${index}`);
+				if (index % 20 === 0) await term.settle();
+			}
+			await term.waitFor(() => screen().includes("Ran 300 commands"));
+			expect(summaries()).toEqual(["Ran 300 commands"]);
+			expect(resets).not.toHaveBeenCalled();
+			expectText(buffer(), ["Filler paragraph 0."], ["OUTPUT-call1", "echo call1 "]);
+		});
+
+		it("replays a run's row in history when a late result changes it", async () => {
+			// Regression guard: a run's row left in scrollback as still running.
+			term.resize(120, 12);
+			await startRendered();
+			mode.toolActivity = "grouped";
+			run("call1");
+			run("call2");
+			const late = mode.presentToolCall(command("call3"));
+			late.setExecutionStarted("call3");
+			for (let index = 0; index < 20; index++)
+				mode.presentAssistant(
+					assistant([{ type: "text", text: `Filler paragraph ${index}.` }], "stop", 100 + index),
+				);
+			await term.waitFor(() => screen().includes("Filler paragraph 19."));
+			late.updateResult({ content: [{ type: "text", text: "boom" }], isError: true }, false, "call3");
+			await term.waitFor(() => buffer().includes("1 failed"));
+			expect(summaries()).toEqual(["Ran 3 commands"]);
+		});
+
+		it("retires a run's row into history once text follows it", async () => {
+			// Regression guard: an ended run staying live, pinning every later block out of scrollback.
+			term.resize(120, 12);
+			await startRendered();
+			mode.toolActivity = "grouped";
+			run("call1");
+			run("call2");
+			for (let index = 0; index < 20; index++)
+				mode.presentAssistant(
+					assistant([{ type: "text", text: `Filler paragraph ${index}.` }], "stop", 100 + index),
+				);
+			await term.waitFor(() => screen().includes("Filler paragraph 19.") && !screen().includes("Ran 2 commands"));
+			expect(summaries()).toEqual(["Ran 2 commands"]);
+		});
+
+		it("draws a resumed session's runs as their rows", async () => {
+			for (let index = 1; index <= 4; index++) appendToolCall(`call${index}`, index * 10);
+			appendReply("Answer here.", 100);
+			await start();
+			mode.toolActivity = "grouped";
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("Answer here."));
+			expect(summaries()).toEqual(["Ran 4 commands"]);
+			expectText(buffer(), ["echo call3 · echo call4"], ["OUTPUT-call1"]);
+		});
+
+		it("ends a run at a call an extension presenter draws", async () => {
+			await installExtensions(
+				presenter(block =>
+					block.type === "toolCall" && block.id === "call3" ? { compact: { label: "ROW-call3" } } : undefined,
+				),
+			);
+			await start();
+			mode.toolActivity = "grouped";
+			for (let index = 1; index <= 5; index++) appendToolCall(`call${index}`, index * 10);
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("ROW-call3"));
+			expect(summaries()).toEqual(["Ran 2 commands", "Ran 2 commands"]);
+		});
+
+		it("keeps one run over a message an extension presenter hides", async () => {
+			await installExtensions(
+				presenter(block => (block.type === "message" && block.message.role === "custom" ? "hidden" : undefined)),
+			);
+			await start();
+			mode.toolActivity = "grouped";
+			appendToolCall("call1", 10);
+			appendToolCall("call2", 20);
+			appendCustom("advisor", { notes: [] }, 30);
+			appendToolCall("call3", 40);
+			appendReply("Answer here.", 100);
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("Answer here."));
+			expect(summaries()).toEqual(["Ran 3 commands"]);
+		});
+
+		it("restores read image media when a presenter draws a read in full under grouped mode", async () => {
+			const PNG_1X1 =
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+			let fullRead = false;
+			const { runner } = await installExtensions(
+				presenter(block => (block.type === "toolCall" && block.id === "r1" && fullRead ? "full" : undefined)),
+			);
+			session.sessionManager.appendMessage(
+				assistant([{ type: "toolCall", id: "r1", name: "read", arguments: { path: "shot.png" } }], "toolUse", 10),
+			);
+			session.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "r1",
+				toolName: "read",
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+				],
+				isError: false,
+				timestamp: 11,
+			});
+			appendToolCall("b1", 20);
+			await start();
+			mode.toolActivity = "grouped";
+			await mode.renderInitialMessages();
+			await term.waitFor(() => screen().includes("2 tool calls"));
+			expect(buffer()).not.toContain("image/png");
+
+			fullRead = true;
+			runner.getUIContext().refreshTranscript(["r1"]);
+			await term.waitFor(() => screen().includes("shot.png"));
+			expect(chat()).toContain("image/png");
+		});
+
+		it("skips hidden grouped members in TranscriptReplica visibility until expanded", async () => {
+			session.sessionManager.appendMessage({ role: "user", content: "Check files", timestamp: 5 });
+			appendToolCall("call1", 10);
+			appendToolCall("call2", 20);
+			appendReply("Done.", 30);
+			await start();
+			mode.toolActivity = "grouped";
+			const entries = session.sessionManager.getEntries().filter(entry => entry.type === "message");
+			const replica = mode.createTranscriptReplica(entries, false);
+			try {
+				expect(replica.turns).toHaveLength(4);
+				// User prompt, run head (call1), hidden run member (call2), final reply.
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
+
+				replica.expanded.set(true);
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, true, true]);
+
+				replica.expanded.set(false);
+				expect(replica.turns.map(turn => replica.visible(turn))).toEqual([true, true, false, true]);
+			} finally {
+				replica.dispose();
+			}
+		});
+	});
 });
