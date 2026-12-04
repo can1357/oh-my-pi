@@ -29,7 +29,8 @@ import {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgSecurityEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
@@ -1321,5 +1322,46 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const { write, target } = await advisorWriteTool("allow", ["read"]);
 		expect((await write()).isError).toBeUndefined();
 		expect(fs.readFileSync(target, "utf8")).toBe("written\n");
+	});
+
+	it("skips system prompt rebuild when task.maxRecursionDepth changes without affecting this depth", async () => {
+		const settings = Settings.isolated({ "tools.commands": false });
+		cfgTaskMaxRecursionDepth.override(settings, 1);
+		let promptBuilds = 0;
+		const session = await open({
+			settings,
+			systemPrompt: blocks => {
+				promptBuilds++;
+				return blocks;
+			},
+		});
+		expect(session.getActiveToolNames()).toContain("task");
+		const buildsAfterStart = promptBuilds;
+		const promptAfterStart = session.systemPrompt;
+
+		// At taskDepth 0, raising maxRecursionDepth from 1 to 2 changes no tools or descriptions.
+		cfgTaskMaxRecursionDepth.override(settings, 2);
+		await session.reconcileBuiltinTools();
+		expect(promptBuilds).toBe(buildsAfterStart);
+		expect(session.systemPrompt).toBe(promptAfterStart);
+		expect(session.getActiveToolNames()).toContain("task");
+
+		// Lowering to 0 disables `task` at depth 0, which must remove it and rebuild the prompt.
+		cfgTaskMaxRecursionDepth.override(settings, 0);
+		await session.reconcileBuiltinTools();
+		expect(promptBuilds).toBeGreaterThan(buildsAfterStart);
+		expect(session.getActiveToolNames()).not.toContain("task");
+	});
+
+	it("refreshes security:// prompt guidance when security.enabled changes even if security_scan is excluded", async () => {
+		const settings = Settings.isolated({ "tools.commands": false });
+		cfgSecurityEnabled.override(settings, false);
+		const session = await open({ settings, toolNames: ["read"] });
+		expect(session.systemPrompt.join("\n")).not.toContain("security://");
+
+		cfgSecurityEnabled.override(settings, true);
+		await Promise.resolve();
+		await session.reconcileBuiltinTools();
+		expect(session.systemPrompt.join("\n")).toContain("security://");
 	});
 });
