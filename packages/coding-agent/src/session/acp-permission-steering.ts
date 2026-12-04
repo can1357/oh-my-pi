@@ -49,6 +49,8 @@ export async function requestPermissionWithSteering(
 	// untouched: a queued non-user steer still injects at
 	// the next batch boundary once the call this dialog
 	// guards finishes normally.
+	const userSteeringInterruptible =
+		!context?.primarySessionToolCall || context.toolCall?.userSteeringInterruptible !== false;
 	const userSteering = new AbortController();
 	let superseded = false;
 	const finishSteer = (): void => {
@@ -58,19 +60,12 @@ export async function requestPermissionWithSteering(
 		superseded = true;
 	};
 	const onLoopSteer = () => {
-		if (superseded) return;
+		if (superseded || !userSteeringInterruptible) return;
 		// Only queued user arrivals supersede; promote every one in admission order.
 		if ((host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer();
 	};
-	// The arrival channel re-arms on every user-steering
-	// admission, so it also covers the case where an
-	// agent-authored steer already spent the loop's single
-	// soft abort: the loop signal being aborted is the proof
-	// the interruptMode policy allowed an interrupt this
-	// batch, so a user steer admitted afterwards still
-	// supersedes. In "wait" mode the loop signal never
-	// aborts and this listener stays inert, preserving the
-	// policy.
+	// User arrivals also wake an already-aborted cooperative signal. IRC can
+	// abort that signal in wait mode, so onLoopSteer checks the batch policy.
 	const arrivalSignal = host.steeringArrivalSignal();
 	const onArrival = () => {
 		if (superseded) return;

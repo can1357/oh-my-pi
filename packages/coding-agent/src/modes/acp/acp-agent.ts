@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { ExtensionToolWrapper, RegisteredToolAdapter } from "../../extensibility/extensions/wrapper";
+import { CustomToolAdapter } from "../../extensibility/custom-tools/wrapper";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -2167,6 +2169,12 @@ export class AcpAgent implements Agent {
 			getMessageId: message => this.#getLiveMessageId(record, message),
 			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
+			isNativeTool: name => {
+				const tool = record.session.getToolByName?.(name);
+				return tool instanceof ExtensionToolWrapper
+					? !tool.isExtensionTool()
+					: !(tool instanceof RegisteredToolAdapter || tool instanceof CustomToolAdapter);
+			},
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {

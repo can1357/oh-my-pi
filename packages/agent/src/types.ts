@@ -772,6 +772,8 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/** Whether user steering may interrupt this tool batch. IRC can still abort the signal in wait mode. */
+	userSteeringInterruptible?: boolean;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected

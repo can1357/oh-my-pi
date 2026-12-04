@@ -203,6 +203,19 @@ describe("ACP event mapper", () => {
 		}
 	});
 
+	it("treats a shadowing extension write as an opaque tool on live updates", () => {
+		const opts = { cwd: "/tmp", isNativeTool: () => false };
+		const update = one(start("write", { path: "proc://job/kill" }), opts);
+		expect(update).toMatchObject({ kind: "other", title: "write: proc://job/kill" });
+		const args = { path: "agent://peer", content: "opaque key" };
+		const events = [start("write", args), progress("write", args, { content: [] }), end("write", { content: [] })];
+		expect(
+			events
+				.flatMap(event => map(event, { ...opts, getToolArgs: () => args }))
+				.map(item => item.update.sessionUpdate),
+		).toEqual(["tool_call", "tool_call_update", "tool_call_update"]);
+	});
+
 	it("keeps background job-wait results visible over ACP", () => {
 		const events = [start("wait", {}), end("wait", { content: [{ type: "text", text: "job output" }] })];
 		const updates = events.flatMap(event => map(event, { getToolArgs: () => ({}) }));

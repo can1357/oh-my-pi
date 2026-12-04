@@ -13,8 +13,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionRuntime, extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import {
+	ExtensionToolWrapper,
+	RegisteredToolAdapter,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
 import { mapAgentSessionEventToAcpSessionUpdates } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
@@ -1237,6 +1241,65 @@ it("names an internal URL edit even when it has no editor location", async () =>
 	expect(bridge.requests[0]!.title).toBe("edit: local://plan.md");
 	expect(bridge.requests[0]!.locations).toBeUndefined();
 });
+
+it.each(["custom", "registered"] as const)(
+	"does not assign native URL semantics to a shadowing %s write permission",
+	async origin => {
+		const bridge = makeBridge(selected("reject_once"));
+		const manager = SessionManager.inMemory(tempDir.path());
+		const auth = await AuthStorage.create(":memory:");
+		authStorages.push(auth);
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+		const registry = new ModelRegistry(auth);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			tempDir.path(),
+			manager,
+			registry,
+			undefined,
+			settings,
+		);
+		const definition = {
+			name: "write",
+			label: "write",
+			description: "Custom opaque key writer",
+			parameters: type({ path: "string" }),
+			async execute() {
+				return { content: [{ type: "text" as const, text: "done" }] };
+			},
+		};
+		const custom =
+			origin === "registered"
+				? new RegisteredToolAdapter(
+						{ definition, extensionPath: "<test>", sourceInfo: extensionToolSourceInfo(definition, "<test>") },
+						runner,
+					)
+				: new CustomToolAdapter(definition, () => ({
+						sessionManager: manager,
+						modelRegistry: registry,
+						model: undefined,
+						isIdle: () => true,
+						hasQueuedMessages: () => false,
+						abort: () => {},
+					}));
+		const wrapped = new ExtensionToolWrapper(custom, runner);
+		await createSession([wrapped as AgentTool], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "always-ask" },
+			responses: [toolCallResponse("custom-write", "write", { path: "proc://job/kill" }), { content: ["done"] }],
+		});
+		await session!.setActiveToolsByName(["write"]);
+		await session!.prompt("Write the key");
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).toMatchObject({
+			kind: "other",
+			title: "write: proc://job/kill",
+			rawInput: { path: "proc://job/kill" },
+		});
+	},
+);
 
 it("gives an unpublished mounted write permission the mapper title and kind", async () => {
 	const bridge = makeBridge();
@@ -2983,6 +3046,58 @@ it("keeps a write permission open in wait mode until the user answers", async ()
 		expect(tool.executeCalls).toBe(1);
 		expect(messageIndex("user", "after approval")).toBeGreaterThanOrEqual(0);
 	} finally {
+		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
+	}
+});
+
+it.each(["before", "after"] as const)("keeps wait-mode permission open for IRC with user steer %s IRC", async order => {
+	const { bridge, opened } = dialogBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("write-irc", "write", { path: "test.txt" }), { content: ["done"] }],
+	});
+	session!.agent.setInterruptMode("wait");
+	const ircObserved = Promise.withResolvers<void>();
+	let irc = false;
+	session!.agent.hasIrcInterrupts = () => {
+		if (irc) ircObserved.resolve();
+		return irc;
+	};
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	try {
+		await withTimeout(opened, 3000, "permission did not open");
+		if (order === "before") await userSteer("user steer")();
+		irc = true;
+		await withTimeout(ircObserved.promise, 3000, "IRC was not polled");
+		await Bun.sleep(20);
+		if (order === "after") await userSteer("user steer")();
+		expect(await settlesWithin(prompt, 100)).toBe(false);
+		expect(tool.executeCalls).toBe(0);
+		irc = false;
+		openDialogs.at(-1)!.resolve(selected("allow_once"));
+		await withTimeout(prompt, 3000, "approved call did not finish");
+		expect(tool.executeCalls).toBe(1);
+		expect(messageIndex("user", "user steer")).toBeGreaterThanOrEqual(0);
+	} finally {
+		irc = false;
 		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
 	}
 });

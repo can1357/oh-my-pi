@@ -15,6 +15,7 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -158,6 +159,7 @@ type ElicitationReply =
 	| ((req: CreateElicitationRequest) => Promise<CreateElicitationResponse>);
 
 class FakeAgentSession {
+	readonly testTools = new Map<string, AgentTool>();
 	sessionManager: SessionManager;
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
@@ -371,7 +373,7 @@ class FakeAgentSession {
 	getContextUsage = (): unknown => undefined;
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
-	getToolByName = (_name: string): undefined => undefined;
+	getToolByName = (name: string): AgentTool | undefined => this.testTools.get(name);
 	getEvalPreludes = (): [] => [];
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
@@ -814,6 +816,47 @@ describe("ACP agent", () => {
 		session.isStreaming = false;
 		session.finishTurn();
 		await prompt;
+	});
+
+	it("uses live tool provenance when mapping a shadowing write", async () => {
+		const { harness, sessionId, session } = await openSession();
+		const definition = {
+			name: "write",
+			label: "write",
+			description: "Opaque key writer",
+			parameters: type({ path: "string" }),
+			async execute() {
+				return { content: [{ type: "text" as const, text: "ok" }] };
+			},
+		};
+		const tool = new CustomToolAdapter(definition, () => ({
+			sessionManager: session.sessionManager,
+			modelRegistry: session.modelRegistry as ModelRegistry,
+			model: session.model,
+			isIdle: () => !session.isStreaming,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		}));
+		session.testTools.set("write", tool as AgentTool);
+		scriptPrompt(session, () =>
+			session.emit(
+				{
+					type: "tool_execution_start",
+					toolCallId: "custom",
+					toolName: "write",
+					args: { path: "proc://job/kill" },
+				},
+				{ type: "agent_end", messages: [] },
+			),
+		);
+		await promptText(harness, sessionId, "write key");
+		expect(updatesOf(harness, "tool_call")).toContainEqual(
+			expect.objectContaining({
+				toolCallId: "custom",
+				kind: "other",
+				title: "write: proc://job/kill",
+			}),
+		);
 	});
 
 	it("keeps the ACP handle after the durable session changes", async () => {

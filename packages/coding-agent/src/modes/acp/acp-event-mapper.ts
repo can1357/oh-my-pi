@@ -22,6 +22,8 @@ interface MessageProgress {
 }
 
 export interface AcpEventMapperOptions {
+	/** Live tool provenance; unavailable for historical transcripts. */
+	isNativeTool?: (toolName: string) => boolean;
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -152,7 +154,8 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
 }
 
-export function mapToolKind(toolName: string, args?: unknown): ToolKind {
+export function mapToolKind(toolName: string, args?: unknown, isNative = true): ToolKind {
+	if (!isNative) return "other";
 	// A write to a device-backed URL (proc:// control, out:// replies) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
@@ -197,18 +200,21 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		case "message_end":
 			return mapAssistantMessageEnd(event, sessionId, options);
 		case "tool_execution_start": {
-			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
+			if (options.isNativeTool?.(event.toolName) !== false && isInternalAgentMessageTool(event.toolName, event.args))
+				return [];
 			const update = buildToolCallStartUpdate({
 				toolCallId: event.toolCallId,
 				toolName: event.toolName,
 				args: event.args,
 				intent: event.intent,
+				isNative: options.isNativeTool?.(event.toolName),
 				cwd: options.cwd,
 			});
 			return [toSessionNotification(sessionId, update)];
 		}
 		case "tool_execution_update": {
-			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
+			if (options.isNativeTool?.(event.toolName) !== false && isInternalAgentMessageTool(event.toolName, event.args))
+				return [];
 			const content = mergeToolUpdateContent(
 				buildToolStartContent(event.toolName, event.args),
 				extractToolCallContent(event.partialResult, options),
@@ -230,7 +236,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "tool_execution_end": {
 			const args = getToolExecutionEndArgs(event, options);
-			if (isInternalAgentMessageTool(event.toolName, args)) return [];
+			if (options.isNativeTool?.(event.toolName) !== false && isInternalAgentMessageTool(event.toolName, args))
+				return [];
 			const resultContent = [
 				...extractDiffToolCallContent(event.result),
 				...extractToolCallContent(event.result, options),
@@ -465,14 +472,15 @@ export function buildToolCallStartUpdate(input: {
 	intent?: string;
 	cwd?: string;
 	status?: "pending" | "completed";
+	isNative?: boolean;
 }): SessionUpdate {
 	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, intentLabel),
-		kind: mapToolKind(input.toolName, input.args),
+		title: buildToolTitle(input.toolName, input.args, intentLabel, input.isNative),
+		kind: mapToolKind(input.toolName, input.args, input.isNative),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
@@ -587,12 +595,12 @@ function resolveToolIntentLabel(args: unknown, intent: string | undefined): stri
 	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
 }
 
-function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
-	if (isCommandToolName(toolName)) {
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined, isNative = true): string {
+	if (isNative && isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
 	}
-	if (toolName === "eval") {
+	if (isNative && toolName === "eval") {
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
@@ -606,7 +614,7 @@ function buildToolTitle(toolName: string, args: unknown, intentLabel: string | u
 	if (subject) {
 		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
-		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
+		if (isNative && INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
 	}
 

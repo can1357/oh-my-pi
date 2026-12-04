@@ -3834,6 +3834,7 @@ async function executeToolCalls(
 					...(toolCall.intent ? { intent: toolCall.intent } : {}),
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
+					userSteeringInterruptible: softInterrupts,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
 						if (isNonBlankContext(context)) record.reportedContext.push(context);

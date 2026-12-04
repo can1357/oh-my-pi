@@ -27,6 +27,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { EditTool } from "../../edit";
+import { CustomToolAdapter } from "../custom-tools/wrapper";
 import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
 import { isAgentCall } from "../../tools/output-meta";
 import { ToolAbortError } from "../../tools/tool-errors";
@@ -247,6 +248,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	) {
 		this.#agent = agent;
 		applyToolProxy(tool, this);
+	}
+
+	/** Whether this wrapper contains an extension- or SDK-provided tool. */
+	isExtensionTool(): boolean {
+		return this.tool instanceof RegisteredToolAdapter || this.tool instanceof CustomToolAdapter;
 	}
 
 	/**
@@ -612,6 +618,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 											toolName: this.tool.name,
 											args: observableArgs,
 											intent,
+											isNative: !(
+												this.tool instanceof RegisteredToolAdapter || this.tool instanceof CustomToolAdapter
+											),
 											cwd: this.runner.cwd,
 										});
 								const fallbackMetadata =
