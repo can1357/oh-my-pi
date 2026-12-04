@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Dagon Inference (`dagon`) as a built-in OpenAI-compatible provider (`DAGON_API_KEY`, `/login`), with keyless, authoritative model discovery from its public `/v1/models` roster, including live limits, input modalities, floating per-model prices, and per-model reasoning levels (`reasoning` / `supported_reasoning_levels`, where a listed `none` is the thinking-off switch) ([#18528](https://github.com/can1357/oh-my-pi/pull/18528) by [@lmvdz](https://github.com/lmvdz)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
