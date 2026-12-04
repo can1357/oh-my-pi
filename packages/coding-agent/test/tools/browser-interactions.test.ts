@@ -1587,8 +1587,8 @@ return await tab.evaluate(() => ({
 		// Design-system inputs the page keeps from the pointer, whose labels draw the control. #zero's and #decoy's labels
 		// share #pe's text. #terms's first label is a link, #nap's is inert, #veil's is covered, #shade's is under its
 		// wrapper's ::after and #mapped's holds an image map, so each hint names the second; #agreed's label id would
-		// need an escape the tool reads as Playwright syntax. The frame's #pe would
-		// resolve to the top one by a bare selector, so it gets no hint.
+		// read as Playwright syntax (`:visible`), so its hint falls back to `for`; React's `:r0:`/`:r1:` ids go in quoted.
+		// The frame's #pe would resolve to the top one by a bare selector, so it gets no hint.
 		const hiddenHtml = `<!doctype html><style>
 .pe { pointer-events: none }
 .off { position: absolute; left: -999em }
@@ -1605,6 +1605,8 @@ return await tab.evaluate(() => ({
 <div><input type="checkbox" class="pe" id="nap"><div inert><label id="nap-inert" for="nap">Nap</label></div><label id="nap-live" for="nap">Nap now</label></div>
 <div><input type="checkbox" class="pe" id="veil"><span style="position: relative; display: inline-block"><label id="veil-under" for="veil">Veil</label><span style="position: absolute; inset: 0"></span></span> <label id="veil-open" for="veil">Veil open</label></div>
 <div><input type="checkbox" class="pe" id="agreed"><label id="form:visible" for="agreed">Agreed</label></div>
+<div><input type="checkbox" class="pe" id=":r0:"><label for=":r0:">React for</label></div>
+<div><label><input type="checkbox" class="zero" id=":r1:">React wrap</label></div>
 <div><input type="checkbox" class="pe" id="shade"><span class="shade"><label id="shade-under" for="shade">Shade</label></span> <label id="shade-open" for="shade">Shade open</label></div>
 <div><input type="checkbox" class="pe" id="mapped"><label id="mapped-map" for="mapped"><img usemap="#spots" width="60" height="20" alt="Map"></label> <label id="mapped-open" for="mapped">Mapped</label></div>
 <map name="spots"><area href="#spot" shape="default" alt="Spot"></map>
@@ -1617,7 +1619,7 @@ document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) 
 		await withTab(hiddenHtml, async tab => {
 			// A 4 s cell gives each click a 3 s deadline; they run out together.
 			const named = await tab.run<string[]>(
-				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed", "#shade", "#mapped"].map(selector =>
+				`return await Promise.all(["#pe", "#off", "#zero", "[value=post]", "#terms", "#nap", "#veil", "#agreed", "#shade", "#mapped", '[id=":r0:"]', '[id=":r1:"]'].map(selector =>
 	tab.click(selector).then(() => "clicked", ${hint}),
 ));`,
 				4,
@@ -1633,6 +1635,8 @@ document.addEventListener("change", ({ isTrusted, target }) => { if (isTrusted) 
 				'label[for="agreed"]',
 				'label[id="shade-open"]',
 				'label[id="mapped-open"]',
+				'label[for=":r0:"]',
+				'label:has([id=":r1:"])',
 			]);
 			const framed = await tab.run(
 				`const frame = await tab.frame("#frame");
@@ -1653,6 +1657,8 @@ return await tab.evaluate(() => window.changes);`);
 				agreed: 1,
 				shade: 1,
 				mapped: 1,
+				":r0:": 1,
+				":r1:": 1,
 			});
 		});
 	}, 40_000);

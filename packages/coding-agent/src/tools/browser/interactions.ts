@@ -21,6 +21,7 @@ import { untilAbortedOrReleased } from "./op-timeouts";
 import { CANCELLED_RELEASE_POINT, OVERLAY_HOST_TAG } from "./relay/protocol";
 import { checkSubmittedValues, readSubmittedState } from "./forms";
 import type { SelectOptionChoice, SelectOptionInput, SelectResult } from "./select-options";
+import { PLAYWRIGHT_ONLY_SELECTOR_RE } from "./aria/aria-snapshot";
 import {
 	createFilePicker,
 	openUploadSources,
@@ -440,12 +441,14 @@ const HIDDEN_CONTROL_REASONS = ["pointer-events:none", "zero-size", "off-viewpor
  * document, which takes the clicks the control's own style refuses; null when there is none. `aim` is the click's own
  * hit test, so a label it refuses at the point a click would use (covered, hidden, zero-size) is passed over, as is one
  * holding other interactive content or a custom element (which may hide some): a click on it may land there instead.
- * A frame's selector would resolve against the top document, so frames get none.
+ * A frame's selector would resolve against the top document, so frames get none. `refused` is the tool's check for
+ * Playwright-only syntax, which a suggestion must pass to be clickable.
  */
 function labelToClick(
 	el: unknown,
 	interactiveContent: string,
 	aim: (label: PageElement) => ActionabilityResult,
+	refused: RegExp,
 ): string | null {
 	const element = el as PageElement;
 	const page = globalThis as unknown as PageGlobals;
@@ -457,11 +460,12 @@ function labelToClick(
 	) {
 		return null;
 	}
-	// Ids, names and values a selector carries unescaped: an escape such as `\:` reads as Playwright syntax to the tool.
-	const plain = (text: string | null | undefined): string => (text && /^[\w-]+$/.test(text) ? text : "");
-	const id = plain(element.id);
-	const name = plain(element.getAttribute("name"));
-	const value = plain(element.getAttribute("value"));
+	// Ids, names and values go into a selector as quoted attribute values, so punctuated ones (React's `:r0:`) need
+	// only their quotes and backslashes escaped.
+	const quoted = (text: string | null | undefined): string => (text ? `"${text.replace(/["\\]/g, "\\$&")}"` : "");
+	const id = quoted(element.id);
+	const name = quoted(element.getAttribute("name"));
+	const value = quoted(element.getAttribute("value"));
 	for (const label of Array.from(element.labels ?? [])) {
 		const aimed = aim(label);
 		// The hit test also passes a point on an ancestor of the label; only one on the label forwards to the control.
@@ -477,14 +481,15 @@ function labelToClick(
 			continue;
 		}
 		const selectors = [
-			plain(label.id) && `label[id="${label.id}"]`,
-			id && label.htmlFor === id && `label[for="${id}"]`,
-			id && `label:has([id="${id}"])`,
-			name && value && `label:has(input[name="${name}"][value="${value}"])`,
+			label.id && `label[id=${quoted(label.id)}]`,
+			id && label.htmlFor === element.id && `label[for=${id}]`,
+			id && `label:has([id=${id}])`,
+			name && value && `label:has(input[name=${name}][value=${value}])`,
 		];
 		for (const selector of selectors) {
-			const matches = selector ? page.document.querySelectorAll(selector) : [];
-			if (matches.length === 1 && matches[0] === label) return selector || null;
+			if (!selector || refused.test(selector)) continue;
+			const matches = page.document.querySelectorAll(selector);
+			if (matches.length === 1 && matches[0] === label) return selector;
 		}
 	}
 	return null;
@@ -507,7 +512,7 @@ const result = check(el, flags, contains, describe, interactive);
 if (flags.labelHint && !result.ok) {
 	try {
 		if (${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
-			result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive));
+			result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive), ${PLAYWRIGHT_ONLY_SELECTOR_RE.toString()});
 		}
 	} catch {}
 }
