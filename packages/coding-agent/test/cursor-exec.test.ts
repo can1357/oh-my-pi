@@ -22,7 +22,6 @@ import {
 	type ExecServerMessage,
 	ExecServerMessageSchema,
 	McpArgsSchema,
-	PiWriteExecArgsSchema,
 	ReadArgsSchema,
 	ShellArgsSchema,
 	WriteArgsSchema,
@@ -220,7 +219,7 @@ function newBlockState(): BlockState {
 }
 
 /** Drives the real provider dispatch, capturing wire frames and tool results. */
-function dispatcher(handlers: CursorExecHandlers | undefined, signal?: AbortSignal) {
+function dispatcher(handlers: CursorExecHandlers | undefined) {
 	const state = newBlockState();
 	const written: Buffer[] = [];
 	const results: ToolResultMessage[] = [];
@@ -244,10 +243,6 @@ function dispatcher(handlers: CursorExecHandlers | undefined, signal?: AbortSign
 			},
 			{ sawTokenDelta: false },
 			[],
-			[],
-			undefined,
-			false,
-			signal,
 		);
 	const resultText = (toolCallId: string): string => {
 		const result = results.find(entry => entry.toolCallId === toolCallId);
@@ -272,67 +267,6 @@ function readContent(chunk: Buffer | undefined): string {
 	if (result.case !== "success" || result.value.output.case !== "content") throw new Error("expected read content");
 	return result.value.output.value;
 }
-
-describe("Cursor pre-aborted dispatch", () => {
-	it("does not run a tool that ignores cancellation after its turn has already ended", async () => {
-		const controller = new AbortController();
-		controller.abort();
-		let executions = 0;
-		const write = stubTool(
-			"write",
-			async () => {
-				executions++;
-				return { content: [], details: {} };
-			},
-			type({ path: "string", content: "string" }),
-		);
-		const result = await bridge({ tools: { write } }).piWrite(
-			{ toolCallId: "already-aborted", args: { path: "file", content: "x" } } as never,
-			{ signal: controller.signal },
-		);
-		expect(result.isError).toBe(true);
-		expect(executions).toBe(0);
-	});
-});
-
-describe("Cursor turn cancellation", () => {
-	it.each(["write", "piWrite"] as const)("cancels the %s frame before its tool can write", async kind => {
-		const controller = new AbortController();
-		const opened = Promise.withResolvers<void>();
-		let written = false;
-		const write = stubTool(
-			"write",
-			async (_id, _args, signal) => {
-				opened.resolve();
-				if (!signal) throw new Error("missing cancellation signal");
-				if (!signal.aborted) {
-					const stopped = Promise.withResolvers<void>();
-					signal.addEventListener("abort", () => stopped.resolve(), { once: true });
-					await stopped.promise;
-				}
-				if (!signal.aborted) written = true;
-				return { content: [], details: {} };
-			},
-			type({ path: "string", content: "string" }),
-		);
-		const { dispatch } = dispatcher(bridge({ tools: { write } }), controller.signal);
-		const message =
-			kind === "write"
-				? execFrame("write", {
-						case: "writeArgs",
-						value: create(WriteArgsSchema, { toolCallId: "write", path: "file", fileText: "x" }),
-					})
-				: execFrame("pi-write", {
-						case: "piWriteArgs",
-						value: create(PiWriteExecArgsSchema, { path: "file", content: "x" }),
-					});
-		const running = dispatch(message);
-		await opened.promise;
-		controller.abort();
-		await running;
-		expect(written).toBe(false);
-	});
-});
 
 describe("grep bridges against real files", () => {
 	const matchCount = (result: ToolResultMessage) =>

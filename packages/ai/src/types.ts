@@ -1744,21 +1744,17 @@ export interface CursorExecFrameContext {
 
 export interface CursorExecHandlers {
 	read?: (args: ReadArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<ReadResult>>;
-	ls?: (args: LsArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<LsResult>>;
-	grep?: (args: GrepArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<GrepResult>>;
+	ls?: (args: LsArgs) => Promise<CursorExecHandlerResult<LsResult>>;
+	grep?: (args: GrepArgs) => Promise<CursorExecHandlerResult<GrepResult>>;
 	write?: (args: WriteArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<WriteResult>>;
 	delete?: (args: DeleteArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<DeleteResult>>;
-	shell?: (args: ShellArgs, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<ShellResult>>;
+	shell?: (args: ShellArgs) => Promise<CursorExecHandlerResult<ShellResult>>;
 	shellStream?: (
 		args: ShellArgs,
 		callbacks: CursorShellStreamCallbacks,
-		frame?: CursorExecFrameContext,
 	) => Promise<CursorExecHandlerResult<ShellResult>>;
-	diagnostics?: (
-		args: DiagnosticsArgs,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<DiagnosticsResult>>;
-	mcp?: (call: CursorMcpCall, frame?: CursorExecFrameContext) => Promise<CursorExecHandlerResult<McpResult>>;
+	diagnostics?: (args: DiagnosticsArgs) => Promise<CursorExecHandlerResult<DiagnosticsResult>>;
+	mcp?: (call: CursorMcpCall) => Promise<CursorExecHandlerResult<McpResult>>;
 	/**
 	 * Answers "would this MCP call be permitted", without running it.
 	 *
@@ -1787,34 +1783,13 @@ export interface CursorExecHandlers {
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not
 	 * an alias: different args, different result oneofs, and no `tool_call_id`.
 	 */
-	piRead?: (
-		call: CursorPiCall<PiReadExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiReadExecResult>>;
-	piBash?: (
-		call: CursorPiCall<PiBashExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiBashExecResult>>;
-	piEdit?: (
-		call: CursorPiCall<PiEditExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiEditExecResult>>;
-	piWrite?: (
-		call: CursorPiCall<PiWriteExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiWriteExecResult>>;
-	piGrep?: (
-		call: CursorPiCall<PiGrepExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiGrepExecResult>>;
-	piFind?: (
-		call: CursorPiCall<PiFindExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiFindExecResult>>;
-	piLs?: (
-		call: CursorPiCall<PiLsExecArgs>,
-		frame?: CursorExecFrameContext,
-	) => Promise<CursorExecHandlerResult<PiLsExecResult>>;
+	piRead?: (call: CursorPiCall<PiReadExecArgs>) => Promise<CursorExecHandlerResult<PiReadExecResult>>;
+	piBash?: (call: CursorPiCall<PiBashExecArgs>) => Promise<CursorExecHandlerResult<PiBashExecResult>>;
+	piEdit?: (call: CursorPiCall<PiEditExecArgs>) => Promise<CursorExecHandlerResult<PiEditExecResult>>;
+	piWrite?: (call: CursorPiCall<PiWriteExecArgs>) => Promise<CursorExecHandlerResult<PiWriteExecResult>>;
+	piGrep?: (call: CursorPiCall<PiGrepExecArgs>) => Promise<CursorExecHandlerResult<PiGrepExecResult>>;
+	piFind?: (call: CursorPiCall<PiFindExecArgs>) => Promise<CursorExecHandlerResult<PiFindExecResult>>;
+	piLs?: (call: CursorPiCall<PiLsExecArgs>) => Promise<CursorExecHandlerResult<PiLsExecResult>>;
 	/**
 	 * The resources the host's MCP servers advertise, optionally filtered to one
 	 * server. Without a handler the provider answers an empty catalog, which
