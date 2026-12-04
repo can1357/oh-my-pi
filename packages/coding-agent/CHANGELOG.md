@@ -5,6 +5,7 @@
 ### Fixed
 
 - Typing while `/loop` is active sends a one-off steer and keeps the recurring loop prompt; set `loop.activeInput` to `replace` to make typed input the new loop prompt ([#7348](https://github.com/can1357/oh-my-pi/issues/7348), [#21570](https://github.com/can1357/oh-my-pi/pull/21570) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
