@@ -952,6 +952,23 @@ describe("persisted subagent revival", () => {
 		expect(created.options?.skills).toBeUndefined();
 	});
 
+	// If this regresses, a narrowed child whose skills come from the owner's explicit or configured extension packages
+	// revives without them: the restoring discovery runs outside createAgentSession's extension-root scope.
+	it("restores narrowed skills from the live owner's extension roots", async () => {
+		const created = stubCreate();
+		const cwd = makeTempDir();
+		const extension = path.join(cwd, "owner-extension");
+		await Bun.write(
+			path.join(extension, "skills", "revive-extension", "SKILL.md"),
+			"---\nname: revive-extension\ndescription: revive-extension skill\n---\nrevive-extension body\n",
+		);
+		const ref = createRef(await createPersistedSession(cwd, { skills: ["revive-extension"] }));
+		await (
+			await reviverFor(cwd, ref, { extensionRoots: () => ({ ...MERGE_ROOTS, explicit: [extension] }) })
+		)(ref);
+		expect(created.options?.skills?.map(skill => skill.name)).toEqual(["revive-extension"]);
+	});
+
 	it.each([
 		// A custom role re-resolves with the persisted model as fallback; the default role pins it.
 		{ modelRole: "review-fast", pattern: ["@review-fast", "anthropic/claude-sonnet-4-5"] },
