@@ -1296,6 +1296,19 @@ export class Settings {
 	}
 
 	/**
+	 * Like {@link getProvenance} for one entry `key` of a record setting: the layer whose value for that
+	 * entry wins. A `null` entry counts as set, since it removes the entry from the merged record.
+	 */
+	getEntryProvenance(setting: AnySetting, key: string): SettingProvenance {
+		const segments = [...setting.segments, key];
+		if (getByPath(this.#overrides, segments) !== undefined) return "runtime";
+		if (getByPath(this.#configOverlay, segments) !== undefined) return "overlay";
+		if (getByPath(projectLayerForMerge(this.#project), segments) !== undefined) return "project";
+		if (getByPath(this.#global, segments) !== undefined) return "global";
+		return this.#parent?.getEntryProvenance(setting, key) ?? "default";
+	}
+
+	/**
 	 * Whether a runtime override — a CLI flag, a session-only write, an SDK override — sets `setting`
 	 * here or on an overlay parent. Such an override outranks the setting's environment variable; a
 	 * soft-pinned protocol default does not.

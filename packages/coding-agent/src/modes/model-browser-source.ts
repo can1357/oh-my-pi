@@ -105,6 +105,16 @@ export function createModelBrowserSource(
 			get maxEffortByModel() {
 				return cfgTaskMaxEffortByModel.get(settings);
 			},
+			capShadowedBy: key => {
+				// Dispatch matches keys case-insensitively, so any spelling of `key` set above Global can win.
+				const needle = key.toLowerCase();
+				for (const candidate of Object.keys(cfgTaskMaxEffortByModel.get(settings))) {
+					if (candidate.toLowerCase() !== needle) continue;
+					const provenance = settings.getEntryProvenance(cfgTaskMaxEffortByModel, candidate);
+					if (provenance === "project" || provenance === "overlay" || provenance === "runtime") return provenance;
+				}
+				return undefined;
+			},
 			get maxEffort() {
 				return cfgTaskMaxEffort.get(settings);
 			},

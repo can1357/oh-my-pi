@@ -33,6 +33,11 @@ export interface TaskModelsSource {
 	readonly allowShadowedBy: "overlay" | "runtime" | undefined;
 	/** `task.maxEffortByModel` as configured: model substring → effort. */
 	readonly maxEffortByModel: Readonly<Record<string, string>>;
+	/**
+	 * The layer above Global whose `task.maxEffortByModel[key]` overrides the Global entry the hub
+	 * writes; undefined when Global's entry (or none) applies, so the cap is editable.
+	 */
+	capShadowedBy(key: string): "project" | "overlay" | "runtime" | undefined;
 	/** `task.maxEffort`. */
 	readonly maxEffort: Effort;
 	/** The effort ceiling a task spawn on `model` runs under (`task.maxEffort` lowered by `task.maxEffortByModel`). */

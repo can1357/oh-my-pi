@@ -24,6 +24,7 @@ import {
 	NAME_INPUT_HINT,
 	type SidebarEntry,
 	type StripState,
+	TASK_CAP_LAYER_LABELS,
 	TASK_MODEL_STATUS_NOTES,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
@@ -416,8 +417,12 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 			return `${upDown} rows · ${enter} replace · f add another · x remove${thinking}${compaction} · [/] reorder · ${left} providers`;
 		}
 		if (row?.kind === "taskModel") {
-			const exact = hub.taskModelInfo(row.entry).model !== undefined;
-			const edits = exact ? `${enter} task default · t effort cap · ` : "";
+			const info = hub.taskModelInfo(row.entry);
+			const exact = info.model !== undefined;
+			const cap = info.capShadowedBy
+				? `cap set by ${TASK_CAP_LAYER_LABELS[info.capShadowedBy]} · `
+				: "t effort cap · ";
+			const edits = exact ? `${enter} task default · ${cap}` : "";
 			const list = hub.taskAllowEditable() ? "x remove · n add model" : "list is read-only";
 			return `${upDown} rows · ${edits}${list}${compaction} · ${kind} tabs`;
 		}

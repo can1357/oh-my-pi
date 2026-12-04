@@ -100,7 +100,19 @@ export interface TaskModelInfo {
 	 * configured value, which a lower `task.maxEffort` overrides here.
 	 */
 	readonly cap: { readonly effort: Effort; readonly own: boolean } | undefined;
+	/**
+	 * The layer above Global whose entry under this model's {@link taskCapKey} overrides the Global one
+	 * `t` writes; the cap is read-only here while it is set.
+	 */
+	readonly capShadowedBy: "project" | "overlay" | "runtime" | undefined;
 }
+
+/** How the task tab names a settings layer that overrides the Global entry it edits. */
+export const TASK_CAP_LAYER_LABELS: Readonly<Record<NonNullable<TaskModelInfo["capShadowedBy"]>, string>> = {
+	project: "the project",
+	overlay: "--config",
+	runtime: "a runtime override",
+};
 
 /** Warning text for a task model that admits no per-call pick: short for a row's detail column, long for full rows and the preview. */
 export const TASK_MODEL_STATUS_NOTES: Readonly<
@@ -673,7 +685,8 @@ export class ModelHubState {
 							: grantedBy.length === 0
 								? "notGranted"
 								: "granted";
-		return { kind, model, isDefault, grantedBy, status, cap };
+		const capShadowedBy = model ? taskModels?.capShadowedBy(taskCapKey(model)) : undefined;
+		return { kind, model, isDefault, grantedBy, status, cap, capShadowedBy };
 	}
 
 	/**
@@ -1687,8 +1700,9 @@ export class ModelHubState {
 
 	/** `t` on a task model: pick its `task.maxEffortByModel` cap among the efforts it supports. */
 	#openCapStrip(entry: string): void {
-		const model = this.taskModelInfo(entry).model;
-		if (!model) return;
+		const { model, capShadowedBy } = this.taskModelInfo(entry);
+		// A cap set above Global wins over the Global entry this strip writes, so it is not editable here.
+		if (!model || capShadowedBy) return;
 		const efforts = getSupportedEfforts(model);
 		if (efforts.length === 0) return;
 		const key = taskCapKey(model);

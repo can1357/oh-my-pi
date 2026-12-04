@@ -46,6 +46,7 @@ import {
 	type RolesRow,
 	rolesRowKey,
 	type StripState,
+	TASK_CAP_LAYER_LABELS,
 	TASK_MODEL_STATUS_NOTES,
 } from "./model-hub-state";
 import { closeAction, pickerAction } from "./select-sheet";
@@ -251,10 +252,11 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				actions.push(action("pick", "New role", "enter", true));
 				break;
 			case "taskModel": {
-				const exact = hub.taskModelInfo(row.entry).model !== undefined;
+				const info = hub.taskModelInfo(row.entry);
+				const exact = info.model !== undefined;
 				actions.push(
 					exact ? action("pick", "Task default", "enter", true) : undefined,
-					exact ? action("thinking", "Effort cap", "t") : undefined,
+					exact && !info.capShadowedBy ? action("thinking", "Effort cap", "t") : undefined,
 					hub.taskAllowEditable() ? action("clear", "Remove", "x") : undefined,
 					compaction,
 					hub.taskAllowEditable() ? action("new", "Add model", "n") : undefined,
@@ -560,9 +562,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 								]),
 						{
 							k: [{ s: "muted", t: "Effort cap" }],
-							v: info.cap
-								? `${info.cap.effort}${info.cap.own ? "" : " (from task.maxEffort or a pattern)"}`
-								: "none",
+							v: `${info.cap ? `${info.cap.effort}${info.cap.own ? "" : " (from task.maxEffort or a pattern)"}` : "none"}${info.capShadowedBy ? ` · set by ${TASK_CAP_LAYER_LABELS[info.capShadowedBy]}, read-only here` : ""}`,
 						},
 						...(hub.strip?.kind === "cap" && hub.strip.alsoCaps.length > 0
 							? [{ k: [{ s: "muted" as const, t: "Cap also applies to" }], v: hub.strip.alsoCaps.join(", ") }]

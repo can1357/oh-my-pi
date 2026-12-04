@@ -1413,6 +1413,43 @@ describe("ModelHub", () => {
 			});
 		});
 
+		test("a cap a project sets under the same key is read-only: t opens no strip and writes nothing", async () => {
+			await using root = await TempDir.create("@omp-model-hub-");
+			await Bun.write(
+				root.join("agent", "config.yml"),
+				"task:\n  perCallModel: on\n  perCallModelAllow:\n    - openai/gpt-5.6\n  maxEffortByModel:\n    openai/gpt-5.6: high\n",
+			);
+			await Bun.write(
+				root.join("project", ".omp", "config.yml"),
+				"task:\n  maxEffortByModel:\n    openai/gpt-5.6: low\n",
+			);
+			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
+			withTaskState(settings, [GPT_55, GPT_56], state => {
+				expect(state.taskModelInfo("openai/gpt-5.6").capShadowedBy).toBe("project");
+			});
+			const { hub, onTaskEffortCeilingChange } = taskHub(settings, [GPT_55, GPT_56]);
+			press(hub, DOWN, "t");
+			expect(footer(hub)).not.toContain("effort cap →");
+			press(hub, ENTER);
+			expect(onTaskEffortCeilingChange).not.toHaveBeenCalled();
+		});
+
+		test("a project cap key spelled in another case still shadows, as dispatch matches keys case-insensitively", async () => {
+			await using root = await TempDir.create("@omp-model-hub-");
+			await Bun.write(
+				root.join("agent", "config.yml"),
+				"task:\n  perCallModel: on\n  perCallModelAllow:\n    - openai/gpt-5.6\n  maxEffortByModel:\n    openai/gpt-5.6: high\n",
+			);
+			await Bun.write(
+				root.join("project", ".omp", "config.yml"),
+				"task:\n  maxEffortByModel:\n    OpenAI/GPT-5.6: low\n",
+			);
+			const settings = await Settings.loadIsolated({ cwd: root.join("project"), agentDir: root.join("agent") });
+			withTaskState(settings, [GPT_55, GPT_56], state => {
+				expect(state.taskModelInfo("openai/gpt-5.6").capShadowedBy).toBe("project");
+			});
+		});
+
 		test("removing the last Global entry under a project list reports the project restriction", async () => {
 			await using ui = await nativeShell();
 			const { root, settings } = await withProjectList(["openai/gpt-5.5"], ["openai/gpt-5.6"]);
