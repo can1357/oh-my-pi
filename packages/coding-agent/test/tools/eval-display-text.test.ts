@@ -139,16 +139,20 @@ describe("EvalTool printed views", () => {
 			event: { op: "log", message: `line ${i}` },
 		}));
 		const lines = resultText(await execute("", logged)).split("\n");
-		expect(lines).toContain("… 3 earlier log() lines dropped");
+		expect(lines).toContain("… 3 log() lines not shown; print() to read them");
 		expect(lines).not.toContain("line 2");
 		expect(lines.at(-1)).toBe(`line ${MAX_STATUS_EVENTS + 2}`);
 	});
 
-	it("holds log() text to the inline output budget", async () => {
-		const huge = "x".repeat(DEFAULT_MAX_BYTES * 4);
-		const text = resultText(await execute("", [{ type: "status", event: { op: "log", message: huge } }]));
+	it("keeps the newest log() lines that fit the inline budget the printed text left", async () => {
+		const printed = `${"p".repeat(DEFAULT_MAX_BYTES - 2048)}\n`;
+		const logged: EvalDisplayOutput[] = [
+			{ type: "status", event: { op: "log", message: "x".repeat(DEFAULT_MAX_BYTES) } },
+			{ type: "status", event: { op: "log", message: "newest" } },
+		];
+		const text = resultText(await execute(printed, logged));
 		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-		expect(text).toContain("elided");
+		expect(text).toMatch(/log\(\):\n… 1 log\(\) line not shown; print\(\) to read them\nnewest$/);
 	});
 
 	it("still answers (no output) for a cell whose only events are not log() lines", async () => {

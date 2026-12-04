@@ -27,15 +27,7 @@ import {
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
-import {
-	DEFAULT_MAX_BYTES,
-	enforceInlineByteCap,
-	findColumnCapped,
-	OutputSink,
-	type OutputSummary,
-	saveOutputArtifact,
-	TailBuffer,
-} from "./streaming-output";
+import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -732,8 +724,15 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			// The log block shares the printed text's inline budget, so the composed result stays within one.
 			const logText =
-				loggedLines > 0 ? await formatLogLines(session, cellStatus.statusEvents ?? [], loggedLines) : "";
+				loggedLines > 0
+					? formatLogLines(
+							cellStatus.statusEvents ?? [],
+							loggedLines,
+							DEFAULT_MAX_BYTES - Buffer.byteLength(cellOutput || result.output, "utf-8"),
+						)
+					: "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
@@ -831,16 +830,26 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 	};
 }
 
+/** Bytes kept for the header and the omission line of {@link formatLogLines}. */
+const LOG_BLOCK_OVERHEAD_BYTES = 96;
+
 /**
- * The cell's `log()` lines as its status display keeps them, so the model reads what the user sees. That log holds
- * a bounded number of events ({@link recordStatusEvent}), so the lines it dropped are counted; the text is held to
- * the inline output budget, with the whole block in an artifact when cut.
+ * The newest of the cell's `log()` lines that fit `budgetBytes`, so the model reads what the user's status display
+ * shows without the result outgrowing the inline output budget the printed text already used. Lines the bounded
+ * status log ({@link recordStatusEvent}) or the budget left out are counted, with `print()` as the way to read them.
  */
-function formatLogLines(session: ToolSession, events: readonly EvalStatusEvent[], logged: number): Promise<string> {
+function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
 	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
-	const dropped = logged - lines.length;
-	if (dropped > 0) lines.unshift(`… ${dropped} earlier log() line${dropped === 1 ? "" : "s"} dropped`);
-	return enforceInlineByteCap(`log():\n${lines.join("\n")}`, {
-		saveArtifact: full => saveOutputArtifact(session, full),
-	});
+	let room = budgetBytes - LOG_BLOCK_OVERHEAD_BYTES;
+	let first = lines.length;
+	while (first > 0) {
+		const bytes = Buffer.byteLength(lines[first - 1]!, "utf-8") + 1;
+		if (bytes > room) break;
+		room -= bytes;
+		first--;
+	}
+	const kept = lines.slice(first);
+	const omitted = logged - kept.length;
+	if (omitted > 0) kept.unshift(`… ${omitted} log() line${omitted === 1 ? "" : "s"} not shown; print() to read them`);
+	return `log():\n${kept.join("\n")}`;
 }
