@@ -81,7 +81,7 @@ import {
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "./readable";
+import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
 	type ExtractOptions,
 	extractArgs,
@@ -453,10 +453,10 @@ interface TabApi {
 	diffScreenshot(baselinePath: string, opts?: DiffScreenshotOptions): Promise<DiffScreenshotResult>;
 	pdf(opts?: PdfOptions): Promise<string>;
 	/**
-	 * `format` null (Python `extract(None, selector=…)`) means the default, like an omitted one; an options object in
-	 * its place (`extract({format: "text"})`, Python keywords) is the options.
+	 * `format` null (Python `extract(None, selector=…)`) means the options' `format` or the default, like an omitted
+	 * one; an options object in its place (`extract({format: "text"})`, Python keywords) is the options.
 	 */
-	extract(format?: ReadableFormat | ExtractOptions | null, opts?: ReadableExtractOptions): Promise<string>;
+	extract(format?: ReadableFormat | ExtractOptions | null, opts?: ExtractOptions): Promise<string>;
 	click(
 		selector: string,
 		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },

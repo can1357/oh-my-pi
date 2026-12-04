@@ -59,24 +59,23 @@ export function optionalSelectorArgs<O extends object>(
 	return { selector: selector ?? undefined, opts };
 }
 
-/** `tab.extract({format?, …})`: options passed alone carry the format. */
+/** `tab.extract` options; `format` names the format when no positional one is given. */
 export interface ExtractOptions extends ReadableExtractOptions {
 	format?: ReadableFormat;
 }
 
 /**
- * Split the arguments of `tab.extract(format?, opts?)`: a plain object alone is the options and names the format, as
- * Python keyword arguments pass it. A format other than `"markdown"` (the default) or `"text"` is refused.
+ * Split the arguments of `tab.extract(format?, opts?)` the way {@link optionalSelectorArgs} splits a selector: a plain
+ * object alone is the options, as Python keyword arguments pass it. A positional format wins over the options'
+ * `format`; a format other than `"markdown"` (the default) or `"text"` is refused.
  */
 export function extractArgs(
 	formatArg: unknown,
-	optsArg: ReadableExtractOptions | undefined,
-): { format: ReadableFormat; opts: ReadableExtractOptions | undefined } {
-	let format = formatArg ?? "markdown";
-	let opts = optsArg;
-	if (optsArg === undefined && isPlainOptions(formatArg)) {
-		({ format = "markdown", ...opts } = formatArg as ExtractOptions);
-	}
+	optsArg: ExtractOptions | undefined,
+): { format: ReadableFormat; opts: ReadableExtractOptions } {
+	const { selector, opts: options } = optionalSelectorArgs(formatArg, optsArg);
+	const { format: optionsFormat, ...opts } = options ?? {};
+	const format = selector ?? optionsFormat ?? "markdown";
 	if (format !== "markdown" && format !== "text") {
 		const got = typeof format === "string" ? JSON.stringify(format) : typeof format;
 		throw new ToolError(
