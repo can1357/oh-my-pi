@@ -1658,25 +1658,43 @@ return await tab.evaluate(refusals => ({
 		});
 	}, 30_000);
 
-	test("never aims a click at the label of a disabled or inert hidden checkbox", async () => {
+	test("never aims a click at a label that cannot reach its hidden checkbox", async () => {
 		await withPage(async page => {
+			// #boxed and its label sit in the shadow root of a zero-size host, which clips them: the label's centre is
+			// the body's.
 			await page.setContent(`<input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
 <div inert><input type="checkbox" id="asleep" style="pointer-events:none"></div><label for="asleep">Asleep</label>
+<div style="interactivity: inert"><input type="checkbox" id="styled" style="pointer-events:none"></div><label for="styled">Styled</label>
+<div id="tiny" style="width: 0; height: 0; overflow: hidden"></div>
 <input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>`);
+			const boxed = await page.evaluateHandle(`(() => {
+	const root = document.getElementById("tiny").attachShadow({ mode: "open" });
+	root.innerHTML = '<input type="checkbox" id="boxed" style="pointer-events:none"><label for="boxed">Boxed</label>';
+	return root.getElementById("boxed");
+})()`);
 			const reasons: Record<string, unknown> = {};
-			for (const id of ["off", "asleep", "live"]) {
-				const handle = await page.$(`#${id}`);
+			for (const id of ["off", "asleep", "styled", "boxed", "live"]) {
+				const handle = id === "boxed" ? boxed.asElement() : await page.$(`#${id}`);
 				if (!handle) throw new Error(`#${id} missing`);
-				const result = await isClickActionable(handle, undefined, { throughLabel: true });
+				const result = await isClickActionable(handle as ElementHandle, undefined, { throughLabel: true });
 				reasons[id] = result.ok ? "ok" : result.reason;
 				await handle.dispose();
 			}
-			expect(reasons).toEqual({ off: "pointer-events:none", asleep: "pointer-events:none", live: "ok" });
+			expect(reasons).toEqual({
+				off: "pointer-events:none",
+				asleep: "pointer-events:none",
+				styled: "pointer-events:none",
+				boxed: "covered",
+				live: "ok",
+			});
 		});
 	}, 30_000);
 
-	test("confirms a click its own checkbox takes over a label in a closed shadow root", async () => {
+	test("confirms a click a label or its own checkbox takes in the other's place", async () => {
 		await withPage(async page => {
+			// #managed's label cancels its click and sets the box itself, so no click reaches the input.
+			await page.setContent(`<input type="checkbox" id="managed" style="pointer-events:none">
+<label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>`);
 			const label = (
 				await page.evaluateHandle(`(() => {
 	const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "closed" });
@@ -1685,12 +1703,14 @@ return await tab.evaluate(refusals => ({
 	return root.querySelector("label");
 })()`)
 			).asElement();
-			if (!label) throw new Error("label missing");
+			const managed = await page.$("#managed");
+			if (!label || !managed) throw new Error("fixture missing");
 			// The input, not the label, takes the press, and the window only sees the host: nothing but the control's
 			// own listener can confirm the click.
 			await clickElement(label as ElementHandle, "label");
-			expect(await page.evaluate("window.overBox.checked")).toBe(true);
-			await label.dispose();
+			await clickElement(managed, "managed");
+			expect(await page.evaluate("[window.overBox.checked, managed.checked]")).toEqual([true, true]);
+			await Promise.all([label.dispose(), managed.dispose()]);
 		});
 	}, 30_000);
 

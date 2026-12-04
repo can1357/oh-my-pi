@@ -185,6 +185,7 @@ interface PageGlobals {
 		visibility: string;
 		pointerEvents: string;
 		opacity: string;
+		getPropertyValue(name: string): string;
 	};
 	Event: new (type: string, options: { bubbles: boolean; composed?: boolean }) => unknown;
 	File: new (parts: Uint8Array[], name: string, options: { type: string; lastModified?: number }) => unknown;
@@ -409,8 +410,12 @@ function checkClickActionable(
 			? element.control
 			: null;
 	const forwarded = viaLabel && Array.from(element.labels ?? []).some(forwardedBy);
-	// A hit on the host of a closed shadow root holding the element hides where the point lands inside it.
-	const closedHost = contains(topElement, element) && !topElement.contains(element);
+	// A hit on the host of a shadow root holding the element (a closed one, which the descent above cannot enter)
+	// hides where the point lands inside it.
+	let closedHost = false;
+	for (let host = element.getRootNode().host; host && !closedHost; host = host.getRootNode().host) {
+		closedHost = host === topElement;
+	}
 	const onTarget = asLabel
 		? forwardedBy(element) || closedHost || (control !== null && contains(control, topElement))
 		: contains(element, topElement) ||
@@ -472,6 +477,7 @@ function checkClickTarget(
 		!element.matches('input[type="checkbox"], input[type="radio"]') ||
 		element.matches(":disabled") ||
 		element.closest("[inert]") !== null ||
+		page.getComputedStyle(element).getPropertyValue("interactivity") === "inert" ||
 		page.getComputedStyle(element).display === "none"
 	) {
 		return result;
@@ -795,12 +801,15 @@ export async function clickElement(
 			};
 			// The target's own listener sees events inside a closed shadow root, which the window's path hides;
 			// the window's sees an event a page handler stops before it reaches the target. A label's own checkbox or
-			// radio lying over it takes the label's click in its place, so it is listened on too.
-			const labelled = (el as unknown as PageElement).control;
-			const control = labelled?.matches('input[type="checkbox"], input[type="radio"]')
-				? (labelled as unknown as typeof target)
-				: null;
-			const listened = control ? [target, control] : [target];
+			// radio lying over it takes the label's click in its place, and a hidden checkbox or radio takes its click
+			// through a label (`checkClickTarget`), so those are listened on too.
+			const owner = el as unknown as PageElement;
+			const checkable = 'input[type="checkbox"], input[type="radio"]';
+			const standIns = [
+				...(owner.control?.matches(checkable) ? [owner.control] : []),
+				...(owner.matches(checkable) ? Array.from(owner.labels ?? []) : []),
+			];
+			const listened = [target, ...standIns.map(node => node as unknown as typeof target)];
 			const onPage = (event: InputEvent) => {
 				const path = event.composedPath();
 				if (listened.some(node => path.includes(node))) record(event);
