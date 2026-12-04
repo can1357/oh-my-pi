@@ -10,6 +10,7 @@ import type {
 	ToolKind,
 } from "@oh-my-pi/pi-utils/acp";
 import { InternalUrlRouter } from "../../internal-urls/router";
+import { normalizeWriteTarget } from "../../tools/write-target";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
@@ -140,10 +141,11 @@ interface TextMessageLike {
 const ACP_TEXT_LIMIT = 4_000;
 
 /** Declared spec of the registered scheme a `write` call targets; undefined for file paths and other tools. */
-function writeTargetSpec(toolName: string, args: unknown): SchemeSpec | undefined {
+function writeTargetSpec(toolName: string, args: unknown, normalize = false): SchemeSpec | undefined {
 	if (toolName !== "write") return undefined;
-	const path = extractStringProperty<PathContainer>(args, "path");
-	if (!path) return undefined;
+	const rawPath = extractStringProperty<PathContainer>(args, "path");
+	if (!rawPath) return undefined;
+	const path = normalize ? normalizeWriteTarget(rawPath).path : rawPath;
 	const router = InternalUrlRouter.instance();
 	const scheme = extractUriScheme(path);
 	return scheme && router.canHandle(path) ? router.spec(scheme) : undefined;
@@ -160,7 +162,7 @@ export function mapToolKind(toolName: string, args?: unknown, isNative = true): 
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
 	// stay "read": fetching a URL's content is discovery.
-	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
+	if (writeTargetSpec(toolName, args, true)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
 			return "read";
@@ -678,6 +680,7 @@ function readLocationBasePath(
 
 /** Only link plain local write targets whose stat is safe; ambiguous router and compound paths stay unlinked. */
 function safeWriteLocation(raw: string | undefined, cwd?: string): string | undefined {
+	if (raw) raw = normalizeWriteTarget(raw).path;
 	if (!raw || !cwd || raw !== raw.trim() || raw.includes("[") || raw.includes("]") || INTERNAL_URL_SUBJECT.test(raw))
 		return undefined;
 	// Archive members, SQLite rows, selectors and opaque URI-like keys need the async write resolver.

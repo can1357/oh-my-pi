@@ -203,6 +203,14 @@ describe("ACP event mapper", () => {
 		}
 	});
 
+	it("classifies a hashline-wrapped write by its executed target without changing raw input", () => {
+		const args = { path: "[proc://job/kill#ABCD]", content: "" };
+		const update = one(start("write", args), { cwd: "/tmp" });
+		expect(update.kind).toBe("execute");
+		expect(update).not.toHaveProperty("locations");
+		expect(update.rawInput).toEqual(args);
+	});
+
 	it("treats a shadowing extension write as an opaque tool on live updates", () => {
 		const opts = { cwd: "/tmp" };
 		const update = one({ ...start("write", { path: "proc://job/kill" }), isExtensionTool: true }, opts);

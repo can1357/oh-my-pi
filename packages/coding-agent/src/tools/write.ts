@@ -53,7 +53,7 @@ import { truncateForPrompt } from "./approval";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
-import { recoverConflictUriPrefix } from "./conflict-detect";
+import { normalizeWriteTarget } from "./write-target";
 import { splitPathAndSel } from "./details/read";
 import type { WriteToolDetails } from "./details/write";
 import { docTopicsReadable } from "./doc-topics";
@@ -607,7 +607,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
 		// and normalize `<file>:conflict://N` to its URL.
 		const router = InternalUrlRouter.instance();
-		const recovered = recoverConflictUriPrefix(router.peelWriteSelector(unwrapHashlineHeaderPath(rawPath), "write"));
+		const recovered = normalizeWriteTarget(rawPath);
 		const path = recovered.path;
 		const target = router.writeTarget(path);
 		const policy = target?.spec.write;
