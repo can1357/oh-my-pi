@@ -532,8 +532,8 @@ export interface SessionMaintenanceHost {
 	model(): Model | undefined;
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
-	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
-	modelFallbackDisabled?(): boolean;
+	/** Context promotion is disabled (a per-call `model` subagent). */
+	contextPromotionDisabled?(): boolean;
 	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
 	retryFallbackPrimary?(): Model | undefined;
 	isStreaming(): boolean;
@@ -4022,7 +4022,7 @@ export class SessionMaintenance {
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
 	async #promoteContextModel(): Promise<boolean> {
-		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.contextPromotionDisabled?.()) return false;
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;

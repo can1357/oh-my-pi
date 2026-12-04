@@ -10,6 +10,8 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { lastRunPerCallModel } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { perCallModelFallbacksEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -28,9 +30,10 @@ const perCallSettings = (model: Model, extra: Record<string, unknown> = {}) =>
 const cleanups: (() => Promise<void>)[] = [];
 let runs = 0;
 
-/** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` as the only registry entry. */
+/** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` and `extraModels` as the registry. */
 async function runWorker(options: {
 	model: Model;
+	extraModels?: Model[];
 	perCallModel: string;
 	effort?: TaskEffort;
 	spawnHookModel?: string;
@@ -39,6 +42,7 @@ async function runWorker(options: {
 	setup?: (modelRegistry: ModelRegistry) => void;
 }) {
 	const { model } = options;
+	const models = [model, ...(options.extraModels ?? [])];
 	const run = ++runs;
 	const sourceId = `executor-exact-model-${run}`;
 	const agentId = `ExactModel${run}`;
@@ -56,11 +60,11 @@ async function runWorker(options: {
 	registerMockApi(sourceId);
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const find = modelRegistry.find.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
-		provider === "mock" && id === model.id ? model : find(provider, id),
+	vi.spyOn(modelRegistry, "find").mockImplementation(
+		(provider, id) => models.find(entry => entry.provider === provider && entry.id === id) ?? find(provider, id),
 	);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
-	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
 	options.setup?.(modelRegistry);
 	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
 	const session = taskSession(undefined, {
@@ -233,5 +237,119 @@ describe("per-call exact selection after background discovery", () => {
 			perCallModelIdentity: identity,
 			perCallThinkingLevel: level,
 		});
+	});
+});
+
+describe("per-call runtime fallbacks", () => {
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const cleanup of cleanups.splice(0)) await cleanup();
+	});
+
+	const OVERLOADED = "overloaded_error: provider returned error 503";
+	const failing = () => createMockModel({ id: "failing", handler: () => ({ throw: OVERLOADED }) });
+	const backup = () => createMockModel({ id: "backup", handler: () => ({ content: ["Backup answer."] }) });
+	const unapproved = () => createMockModel({ id: "unapproved", handler: () => ({ content: ["Unapproved answer."] }) });
+	const fallbackSettings = (primary: Model, extra: Record<string, unknown>) =>
+		perCallSettings(primary, {
+			"retry.baseDelayMs": 1,
+			"retry.maxRetries": 1,
+			modelRoles: { review: "mock/failing", backup: "mock/backup" },
+			...extra,
+		});
+
+	it.each(["off", "runtime"] as const)("walks the worker's own chain only when set to %s", async mode => {
+		const primary = failing();
+		const fallback = backup();
+		const result = await runWorker({
+			model: primary,
+			extraModels: [fallback],
+			perCallModel: "mock/failing",
+			settings: fallbackSettings(primary, {
+				"task.perCallModelFallbacks": mode,
+				"retry.fallbackChains": { "mock/failing": ["mock/backup"] },
+			}),
+		});
+		expect(primary.calls.length).toBeGreaterThan(0);
+		if (mode === "runtime") {
+			expect(result.exitCode).toBe(0);
+			expect(result.output).toBe("Backup answer.");
+			expect(result.resolvedModelIsFallback).toBe(true);
+		} else {
+			expect(fallback.calls).toHaveLength(0);
+			expect(result.exitCode).not.toBe(0);
+			expect(failure(result)).toContain(OVERLOADED);
+		}
+	});
+
+	it("skips chain entries the per-call grants do not approve", async () => {
+		const primary = failing();
+		const blocked = unapproved();
+		const fallback = backup();
+		const modelChanges = vi.spyOn(SessionManager.prototype, "appendModelChange");
+		const result = await runWorker({
+			model: primary,
+			extraModels: [blocked, fallback],
+			perCallModel: "mock/failing",
+			settings: fallbackSettings(primary, {
+				"task.perCallModelFallbacks": "runtime",
+				"retry.fallbackChains": { "mock/failing": ["mock/unapproved", "mock/backup"] },
+			}),
+		});
+		expect(blocked.calls).toHaveLength(0);
+		// Revival restores the last recorded switch, so the transcript must never name the refused model.
+		expect(modelChanges.mock.calls.map(([model]) => model)).not.toContain("mock/unapproved");
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe("Backup answer.");
+	});
+
+	it("never adopts the main loop's default chain", async () => {
+		const primary = failing();
+		const fallback = backup();
+		const result = await runWorker({
+			model: primary,
+			extraModels: [fallback],
+			perCallModel: "mock/failing",
+			settings: fallbackSettings(primary, {
+				"task.perCallModelFallbacks": "runtime",
+				// `backup` is approved, but only the main loop's catch-all chain names it.
+				"retry.fallbackChains": { default: ["mock/backup"] },
+			}),
+		});
+		expect(fallback.calls).toHaveLength(0);
+		expect(result.exitCode).not.toBe(0);
+		expect(failure(result)).toContain(OVERLOADED);
+	});
+
+	it("lets subagent-injected settings turn runtime fallbacks off but never on", () => {
+		const operatorOff = Settings.isolated({});
+		expect(
+			perCallModelFallbacksEnabled(
+				operatorOff.overlay({ "task.perCallModelFallbacks": "runtime" }, { derived: true }),
+			),
+		).toBe(false);
+		const operatorOn = Settings.isolated({ "task.perCallModelFallbacks": "runtime" });
+		expect(perCallModelFallbacksEnabled(operatorOn)).toBe(true);
+		expect(
+			perCallModelFallbacksEnabled(operatorOn.overlay({ "task.perCallModelFallbacks": "off" }, { derived: true })),
+		).toBe(false);
+	});
+
+	it.each([
+		{ label: "the newest fallback switch", entries: [["mock/backup", "fallback"]], expected: "mock/backup" },
+		{
+			label: "the saved identity after an explicit selection",
+			entries: [
+				["mock/backup", "fallback"],
+				["mock/other", "temporary"],
+			],
+			expected: "mock/failing",
+		},
+		{ label: "the saved identity without a switch", entries: [], expected: "mock/failing" },
+	])("revives on $label", ({ entries, expected }) => {
+		const session = SessionManager.inMemory("/tmp");
+		session.appendModelChange("mock/failing", "subagent:Worker");
+		for (const [model, role] of entries) session.appendModelChange(model, role);
+		expect(lastRunPerCallModel(session, "mock/failing")).toBe(expected);
 	});
 });
