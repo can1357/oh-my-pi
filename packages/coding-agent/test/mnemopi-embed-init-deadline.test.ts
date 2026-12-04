@@ -22,3 +22,23 @@ it("fails a model load whose worker never reports ready instead of waiting forev
 
 	expect(error).toBe("mnemopi embed worker did not finish init within 50ms");
 });
+
+it("retries a timed-out model load on a fresh daemon connection instead of the wedged one", async () => {
+	const daemonClient = spyOn(daemonClientModule, "daemonClient").mockReturnValue(new Promise(() => {}));
+	stalls.push(daemonClient);
+	const client = new MnemopiEmbedClient();
+	try {
+		expect(await client.load("fast-bge-base-en-v1.5", undefined, 50)).toBe(
+			"mnemopi embed worker did not finish init within 50ms",
+		);
+		expect(daemonClient).toHaveBeenCalledTimes(1);
+
+		// The retry must not queue behind the wedged init: it opens its own unit connection.
+		expect(await client.load("fast-bge-base-en-v1.5", undefined, 50)).toBe(
+			"mnemopi embed worker did not finish init within 50ms",
+		);
+		expect(daemonClient).toHaveBeenCalledTimes(2);
+	} finally {
+		await client.terminate();
+	}
+});
