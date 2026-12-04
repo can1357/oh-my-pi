@@ -661,7 +661,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
-							nonBlockingObservers: usePermission,
 							...(brokerSignal ? { signal: brokerSignal } : {}),
 							...(secrets && { sanitizeText: secrets.sanitizeText }),
 							onDialog: () => context?.onApprovalPrompt?.(),

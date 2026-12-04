@@ -6,7 +6,7 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, logger, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -991,8 +991,6 @@ export interface ApprovalRequestOptions {
 	signal?: AbortSignal;
 	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
 	sanitizeText?: (text: string) => string;
-	/** Let ACP dialogs and approved calls proceed without waiting for observers. */
-	nonBlockingObservers?: boolean;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
 }
@@ -1069,7 +1067,7 @@ export class ApprovalBroker {
 			if (!resolvedHandlers || !announced) return;
 			// Handlers are awaited, but an aborted call does not wait on them: they finish in the background
 			// while the call takes its abort path.
-			const resolution = untilAborted(
+			await untilAborted(
 				signal,
 				reporting.emit({
 					type: "tool_approval_resolved",
@@ -1084,11 +1082,6 @@ export class ApprovalBroker {
 			).catch(error => {
 				if (!signal?.aborted) throw error;
 			});
-			if (options.nonBlockingObservers)
-				void resolution.catch(error =>
-					logger.warn("Failed to emit ACP approval resolution", { error: String(error) }),
-				);
-			else await resolution;
 		};
 		let outcome: ApprovalOutcome;
 		try {
@@ -1155,14 +1148,7 @@ export class ApprovalBroker {
 			// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work never holds
 			// an aborted call. Handlers get their own copy of the prompt: editing it (to redact, say) changes
 			// neither what the host shows nor which answers it accepts.
-			if (requestedHandlers) {
-				const requested = this.reporting.emit(openEvent(subject, prompt, answerable, signal));
-				if (options.nonBlockingObservers)
-					void requested.catch(error =>
-						logger.warn("Failed to emit ACP approval request", { error: String(error) }),
-					);
-				else await requested;
-			}
+			if (requestedHandlers) await this.reporting.emit(openEvent(subject, prompt, answerable, signal));
 			if (settled) return;
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
