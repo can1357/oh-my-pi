@@ -121,6 +121,10 @@
 
 - Added `readBoundedBody` and `readBoundedJson` for reading HTTP response bodies with a size limit, with an optional signal so a stalled peer cannot outlive the caller's deadline ([#18955](https://github.com/can1357/oh-my-pi/pull/18955) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Fixed runtime installs being trusted as complete when only the first dependency exists: a `bun install` that failed partway (e.g. a trusted postinstall erroring) is now detected and retried on the next use (#21731), and concurrent waiters re-probe under the install lock instead of rerunning `bun install` on an already-complete tree ([#21740](https://github.com/can1357/oh-my-pi/pull/21740) by [@koeria](https://github.com/koeria)).
+
 ## [18.21.0] - 2026-11-16
 
 ### Fixed
