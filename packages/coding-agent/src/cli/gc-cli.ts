@@ -31,12 +31,7 @@ import type { Setting } from "../config/registry";
 
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
-import {
-	collectBreadcrumbSessionFiles,
-	collectRegisteredSessionPaths,
-	parseTerminalBreadcrumb,
-	readTextIfPresent,
-} from "../session/session-paths";
+import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
 	deleteHistoryRowsForSessions,
 	sessionArtifactsPath,
@@ -421,6 +416,16 @@ async function statIfPresent(target: string) {
 	}
 }
 
+/** Small registry/breadcrumb marker files; a missing file reads as empty. */
+async function readTextIfPresent(file: string): Promise<string> {
+	try {
+		return await Bun.file(file).text();
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return "";
+		throw error;
+	}
+}
+
 async function scanSessionLinesIfPresent(file: string, onLine: (line: Uint8Array) => void): Promise<void> {
 	// readLines buffers at most the largest record, including malformed records.
 	const scan = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
@@ -491,6 +496,56 @@ async function collectReferencedBlobHashes(
 		});
 	}
 	return hashes;
+}
+
+/**
+ * Paths recorded in the persistent registry (`<agentDir>/custom-session-files/*`).
+ * A first save may leave only its staging temp, so the target need not exist
+ * when reclaiming crash leftovers.
+ */
+async function collectRegisteredSessionPaths(registryDir: string): Promise<string[]> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(registryDir);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return [];
+		throw error;
+	}
+	const files = new Map<string, string>();
+	for (const entry of entries) {
+		const recorded = (await readTextIfPresent(path.join(registryDir, entry))).trim();
+		if (!recorded) continue;
+		const sessionFile = path.resolve(recorded);
+		files.set(normalizePathForComparison(sessionFile), sessionFile);
+	}
+	return [...files.values()];
+}
+
+/**
+ * Exact session files recorded in terminal breadcrumbs. Supplements
+ * {@link collectRegisteredSessionFiles}: a breadcrumb holds only that
+ * terminal's last session, but catches the current transcript even if its
+ * persistent marker write failed.
+ */
+async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<string[]> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(breadcrumbDir);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return [];
+		throw error;
+	}
+	const files = new Map<string, string>();
+	for (const entry of entries) {
+		const text = await readTextIfPresent(path.join(breadcrumbDir, entry));
+		const lines = text.split("\n");
+		const breadcrumbCwd = lines[0]?.trim();
+		const recordedSessionFile = lines[1]?.trim();
+		if (!breadcrumbCwd || !recordedSessionFile) continue;
+		const sessionFile = path.resolve(breadcrumbCwd, recordedSessionFile);
+		files.set(normalizePathForComparison(sessionFile), sessionFile);
+	}
+	return [...files.values()];
 }
 
 async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {
