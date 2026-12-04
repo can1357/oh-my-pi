@@ -466,7 +466,9 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
 	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
 	const probePackages =
-		options.probePackage === undefined ? Object.keys(install.dependencies).slice(0, 1) : [options.probePackage].flat();
+		options.probePackage === undefined
+			? Object.keys(install.dependencies).slice(0, 1)
+			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
 	const probeManifests = probePackages.map(probePackage =>
 		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),

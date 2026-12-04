@@ -355,7 +355,8 @@ describe("unknown-model thinking negotiation", () => {
 		await using temp = await TempDir.create("@thinking-probe-");
 		const thinkingFields = (body: Record<string, unknown>) =>
 			/reasoning|thinking|chat_template/.test(JSON.stringify({ ...body, messages: undefined }));
-		const crash = () => Response.json({ error: { message: "unexpected keyword argument 'reasoning'" } }, { status: 500 });
+		const crash = () =>
+			Response.json({ error: { message: "unexpected keyword argument 'reasoning'" } }, { status: 500 });
 		const test = probe(temp, body => (thinkingFields(body) ? crash() : chatSuccess()));
 		expect((await test.run(Effort.High)).stopReason).toBe("stop");
 		expect(thinkingFields(test.sent())).toBe(false);
