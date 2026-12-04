@@ -20,11 +20,11 @@ import {
 	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import { isAdvisorTranscriptName, JSONL_SUFFIX } from "../advisor/transcript-names";
+import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 import { readSessionHeaderId } from "../session/session-loader";
-import { collectSubSessions } from "../session/sub-sessions";
+import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
 
@@ -487,7 +487,9 @@ interface SessionWalk {
 }
 
 /**
- * The session folder and child directories with regular non-advisor sibling transcripts are spill roots.
+ * The session folder is a spill root, and so is each child directory beside a regular transcript that subagent
+ * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
+ * whose name holds `.bak` makes no spill root.
  * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
  * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
@@ -539,7 +541,7 @@ async function* sessionSpillDirs(
 	if (isSpillRoot) {
 		for (const entry of entries) {
 			if (!entry.isFile() || !entry.name.endsWith(JSONL_SUFFIX)) continue;
-			if (!isAdvisorTranscriptName(entry.name)) {
+			if (isSubSessionTranscriptName(entry.name)) {
 				(transcriptStems ??= new Set()).add(entry.name.slice(0, -JSONL_SUFFIX.length));
 			}
 			const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;

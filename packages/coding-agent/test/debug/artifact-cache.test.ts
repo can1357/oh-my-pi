@@ -482,6 +482,53 @@ describe("artifact cache", () => {
 		expect(await Bun.file(advisorOutput).text()).toBe(advisorContent);
 	});
 
+	/** Clearing a stale session leaves files in the folder beside a `.bak` transcript untouched. */
+	it("does not take a .bak transcript's folder for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const local = path.join(stale, "local");
+		const spill = path.join(local, "2.log");
+		const subagentTranscript = path.join(stale, "Explore.jsonl");
+		const subagentDir = path.join(stale, "Explore");
+		const subagentLocal = path.join(subagentDir, "local");
+		const subagentSpill = path.join(subagentLocal, "3.log");
+		const backupTranscript = path.join(stale, "draft.bak.jsonl");
+		const backupDir = path.join(stale, "draft.bak");
+		const backupLocal = path.join(backupDir, "local");
+		const backupOutput = path.join(backupLocal, "1.log");
+		const backupContent = "backup draft";
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(spill, "session");
+		await Bun.write(subagentTranscript, "{}\n");
+		await Bun.write(subagentSpill, "subagent");
+		await Bun.write(backupTranscript, "{}\n");
+		await Bun.write(backupOutput, backupContent);
+		for (const target of [
+			spill,
+			subagentTranscript,
+			subagentSpill,
+			backupTranscript,
+			backupOutput,
+			local,
+			subagentLocal,
+			subagentDir,
+			backupLocal,
+			backupDir,
+			transcript,
+			stale,
+		]) {
+			await age(target, 60);
+		}
+
+		expect(await getArtifactCacheStats(root)).toMatchObject({ count: 2, totalSize: 15 });
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 2 });
+		expect(await exists(spill)).toBe(false);
+		expect(await exists(subagentSpill)).toBe(false);
+		expect(await Bun.file(backupOutput).text()).toBe(backupContent);
+	});
+
 	/**
 	 * A folder named `local`, in any case, is never a clone's spill root. A clone or subagent with the id
 	 * `local` writes `local.jsonl` beside the session's `local/`, and on a case-insensitive volume the
