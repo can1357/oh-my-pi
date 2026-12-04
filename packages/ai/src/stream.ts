@@ -1438,6 +1438,7 @@ function mapOptionsForApi<TApi extends Api>(
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
+		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
 		userProfileId: options?.userProfileId,
 		prewarm: options?.prewarm,
 		...simpleProviderOptions,
@@ -1445,6 +1446,12 @@ function mapOptionsForApi<TApi extends Api>(
 
 	switch (model.api) {
 		case "anthropic-messages": {
+			// Omitted summaries win; progress updates replace them where the model writes them.
+			const thinkingDisplay = options?.hideThinkingSummary
+				? "omitted"
+				: options?.thinkingProgressUpdates
+					? "updates"
+					: undefined;
 			// Explicitly disable thinking when reasoning is not specified, the caller
 			// disabled it, an external scratchpad replaces it, or the model doesn't
 			// support it. These SimpleStreamOptions flags never reach AnthropicOptions
@@ -1457,7 +1464,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1469,7 +1476,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1499,7 +1506,7 @@ function mapOptionsForApi<TApi extends Api>(
 					thinkingEnabled: true,
 					effort,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}
@@ -1521,7 +1528,7 @@ function mapOptionsForApi<TApi extends Api>(
 						thinkingBudgetTokens: thinkingBudget,
 						effort,
 						toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-						thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+						thinkingDisplay,
 						serviceTier: options?.serviceTier,
 					});
 				}
@@ -1543,7 +1550,7 @@ function mapOptionsForApi<TApi extends Api>(
 					requestModelId: resolveWireModelId(model, undefined),
 					thinkingEnabled: false,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			} else {
@@ -1555,7 +1562,7 @@ function mapOptionsForApi<TApi extends Api>(
 					thinkingBudgetTokens: thinkingBudget,
 					effort,
 					toolChoice: mapAnthropicToolChoice(options?.toolChoice),
-					thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
+					thinkingDisplay,
 					serviceTier: options?.serviceTier,
 				});
 			}

@@ -85,9 +85,11 @@ import type { KeyId } from "../../config/keybindings/key-id";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+import type { VimMode } from "../../ui/composer/vim";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "../custom-commands/bundled/annotate/annotation-types";
 export type { ComposerDecoration, ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
+export type { VimMode } from "../../ui/composer/vim";
 export type {
 	ComposerChromeContext,
 	ComposerRowContext,
@@ -158,6 +160,7 @@ import type {
 	TurnStartEvent,
 } from "../shared-events";
 import type { SessionControlContext } from "../session-handler-types";
+import type { Skill } from "../skills";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -328,6 +331,16 @@ export type ExtensionCustomFactory<T> = (
 /** A key handler on the built-in composer: true takes the key before the composer's own bindings. */
 export type ExtensionComposerKeyHandler = (key: KeyEvent) => boolean;
 
+/** The composer's Vim state, the inputs of the built-in `vim` status-line segment. */
+export interface ExtensionComposerVimState {
+	/** The Vim mode; null when Vim is off (`tui.vimMode`). */
+	mode: VimMode | null;
+	/** The half-typed Vim command (`2d`, `"a`); empty when none or without Vim. */
+	pending: string;
+	/** Lines the Visual selection spans; 0 outside Visual modes. */
+	selectedLines: number;
+}
+
 /**
  * Hooks on the built-in composer (the prompt editor). They replace the old custom editor
  * components: extensions shape, decorate and intercept the one composer instead of replacing it.
@@ -344,6 +357,13 @@ export interface ExtensionComposerHooks {
 	 * `undefined` restores the user's configured shape.
 	 */
 	setShape(id: string | undefined, paddingX?: number): void;
+	/** The current Vim state (mode null when Vim is off). */
+	vimState(): ExtensionComposerVimState;
+	/**
+	 * Call `listener` with the new state whenever the Vim mode, pending command or Visual selection
+	 * changes (Vim toggled off reports mode null); not called for the current state. Returns its removal.
+	 */
+	onVimChange(listener: (state: ExtensionComposerVimState) => void): () => void;
 }
 
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
@@ -955,6 +975,21 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
+	/**
+	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
+	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
+	 */
+	readonly skills: readonly Readonly<Skill>[];
+	/**
+	 * Hide skill `name` (exact name) from the system prompt's `<skills>` listing and the skill notices,
+	 * for this session only (not persisted). The skill stays loadable: `/skill:<name>` and
+	 * `skill://<name>` still work. Subagents spawned afterwards inherit it as hidden. Before the
+	 * first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable
+	 * (cache-safe) and the change shows from its next rebuild.
+	 */
+	hideSkill(name: string): Promise<void>;
+	/** Undo {@link hideSkill}; mid-session the skill notice announces the skill again. */
+	unhideSkill(name: string): Promise<void>;
 
 	/** Run a /btw-style side turn without appending to history or executing tool calls.
 	 * Pass tools: false to omit tool definitions; existing context/provider hooks still run.
@@ -2661,6 +2696,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (instructionsOrOptions?: string | CompactOptions) => Promise<void>;
 	getSystemPrompt: () => string[];
+	getSkills: () => readonly Skill[];
+	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;
 }

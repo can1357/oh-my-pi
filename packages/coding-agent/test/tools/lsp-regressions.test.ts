@@ -1420,6 +1420,34 @@ describe("lsp regressions", () => {
 		expect((await write(importer, await Bun.file(importer).text())).diagnostics?.summary).toBe("OK");
 	}, 30_000);
 
+	it("reports a server still importing its project instead of OK, and shows the import in status", async () => {
+		const target = path.join(cwd, "Main.kt");
+		await Bun.write(target, "fun main() {}\n");
+		fakeServer({}, (message, server) => {
+			if (message.method === "initialize") {
+				server.reply(message, { capabilities: {} });
+				const token = "import";
+				server.send({
+					method: "$/progress",
+					params: { token, value: { kind: "begin", title: "Importing Gradle project" } },
+				});
+				server.send({ method: "$/progress", params: { token, value: { kind: "report", percentage: 45 } } });
+				return true;
+			}
+			// The server answers every open with an empty placeholder report while it imports.
+			const doc = synced(message);
+			if (doc) publish(server, documentUri(message.params)!, [], doc.version);
+		});
+		useServers({ "kotlin-lsp": { command: "kotlin-lsp", fileTypes: [".kt"], rootMarkers: [] } });
+
+		const result = await runLsp({ action: "diagnostics", file: target, timeout: 5 });
+		expect(result).not.toBe("OK");
+		expect(result).toContain(
+			"kotlin-lsp is still indexing (Importing Gradle project (45%)); diagnostics not available yet",
+		);
+		expect(await runLsp({ action: "status" })).toContain("kotlin-lsp (indexing: Importing Gradle project (45%))");
+	});
+
 	it("refreshes an open document after a watched module is created", async () => {
 		const source = path.join(cwd, "UsesMissing.ts");
 		const modulePath = path.join(cwd, "MissingClass.ts");

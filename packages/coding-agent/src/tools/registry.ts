@@ -66,7 +66,7 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -221,6 +221,8 @@ export interface ToolSession {
 	workspaceTree?: WorkspaceTree;
 	/** Pre-loaded skills */
 	skills?: readonly Skill[];
+	/** Skill names an extension hid from the session's `<skills>` listing; subagents inherit them as hidden. */
+	hiddenSkillNames?: ReadonlySet<string>;
 	/**
 	 * Frozen skill-URI hint visibility: snapshot taken at the last system-prompt
 	 * rebuild. Tools with a provider-side `skill://` hint read this instead of
@@ -325,6 +327,8 @@ export interface ToolSession {
 	 * from back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
+	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */
+	advisor?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
@@ -730,6 +734,7 @@ async function buildBuiltinToolPlan(
 				checkPythonKernelAvailability,
 				session.cwd,
 				cfgPythonInterpreter.get(session.settings)?.trim() || undefined,
+				{ settings: session.settings },
 			);
 			pythonAvailable = availability.ok;
 			if (!availability.ok) {
@@ -851,7 +856,7 @@ async function buildBuiltinToolPlan(
 		if (name === "wait") {
 			return (
 				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0)) ||
+				(session.enableIrc !== false && isSessionIrcEnabled(session)) ||
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}
