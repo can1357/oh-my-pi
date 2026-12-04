@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
+
+### Changed
+
+- Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+
 ### Fixed
 
 - Fixed `bun run dev` on Windows failing with `ENOENT … Could not change directory to "packages/coding-agent"`
