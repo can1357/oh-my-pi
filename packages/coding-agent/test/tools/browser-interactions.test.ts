@@ -417,6 +417,48 @@ return {
 		});
 	}, 40_000);
 
+	test("refuses typing into an inert field while another field already holds focus", async () => {
+		// Focus another field held before the target was focused is no picker handoff: the target never took it.
+		const html = `<!doctype html><input id="other"><div inert><input id="name"></div>
+<script>document.querySelector("#other").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), other: await tab.value("#other") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			name: "",
+			other: "",
+		});
+	}, 40_000);
+
+	test("refuses typing when a field's focus handler opens a modal dialog in its shadow root", async () => {
+		// The page-level modal check cannot see into a shadow root; a modal's field is still no picker handoff.
+		const html = `<!doctype html><div id="host"></div>
+<script>
+const root = document.querySelector("#host").attachShadow({ mode: "open" });
+root.innerHTML = '<input id="name"><dialog id="modal"><input id="code"></dialog>';
+root.querySelector("#name").addEventListener("focus", () => { root.querySelector("#modal").showModal(); root.querySelector("#code").focus(); });
+</script>`;
+		const code = `const refused = await tab.type("#host >>> #name", "abc").then(() => "", error => error.message);
+return { refused, code: await tab.evaluate(() => document.querySelector("#host").shadowRoot.querySelector("#code").value) };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			code: "",
+		});
+	}, 40_000);
+
+	test("refuses typing into a field behind a modal dialog whose own field holds focus", async () => {
+		// Focus leaving for another text field is a picker handing it on only when no modal dialog covers the target.
+		const html = `<!doctype html><input id="name"><dialog id="modal"><input id="code"></dialog>
+<script>document.querySelector("#modal").showModal(); document.querySelector("#code").focus();</script>`;
+		const code = `const refused = await tab.type("#name", "abc").then(() => "", error => error.message);
+return { refused, name: await tab.value("#name"), code: await tab.value("#code") };`;
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("covered by <dialog#modal>"),
+			name: "",
+			code: "",
+		});
+	}, 40_000);
+
 	test("refuses keys and drags aimed at a control a modal dialog covers, on puppeteer and Tern", async () => {
 		// The dialog's button takes focus when it opens; a key meant for the field behind it activated that button.
 		// Without a modal dialog keys keep going where focus goes: a field under a banner, a board under a HUD, a

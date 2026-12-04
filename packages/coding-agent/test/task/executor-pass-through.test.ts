@@ -34,6 +34,7 @@ import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-cod
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
+import { effortCeilingFor } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { manyToolName } from "../fixtures/many-tools-mcp";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -245,6 +246,34 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
 		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
 		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
+	});
+
+	it("task.maxEffortByModel lowers the effort ceiling only for matching models", async () => {
+		const spawn = async (model: Model, config: Record<string, unknown>) => {
+			const settings = Settings.isolated(config);
+			settings.setModelRole("task", selectorOf(model));
+			const { forwarded } = await spawnWith({
+				agent: { ...taskAgent, model: ["@task"] },
+				settings,
+				modelRegistry: fakeModelRegistry(model),
+				effort: "hi",
+			});
+			return forwarded;
+		};
+		const byModel = { "task.maxEffortByModel": { "GPT-5.6-SOL": "low" } };
+
+		const capped = await spawn(sol(), byModel);
+		expect(capped?.thinkingLevel).toBe(ThinkingLevel.Low);
+		// The session keeps a per-model ceiling, so a retry fallback onto another model gets that model's own cap.
+		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sol())).toBe(Effort.Low);
+		expect(effortCeilingFor(capped?.thinkingLevelCeiling, sonnet())).toBe(Effort.Max);
+		// Non-matching models keep the global ceiling.
+		expect((await spawn(sonnet(), byModel))?.thinkingLevel).toBe((await spawn(sonnet(), {}))?.thinkingLevel);
+		// A per-model entry never raises task.maxEffort.
+		expect(
+			(await spawn(sol(), { "task.maxEffort": "low", "task.maxEffortByModel": { "gpt-5.6-sol": "max" } }))
+				?.thinkingLevel,
+		).toBe(ThinkingLevel.Low);
 	});
 
 	it("rejects a spawn when task.maxEffort is below the model floor", async () => {

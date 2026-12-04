@@ -959,6 +959,13 @@ describe("loopGuardLevel", () => {
 		["custom", "openai/gemini-pro", "semantic"],
 		["custom", "openai/deepseek-r1", "semantic"],
 		["custom", "openai/grok-4.6", "semantic"],
+		["minimax", "MiniMax-M3.1-Flash", "semantic"],
+		["minimax-cn", "MiniMax-M4", "semantic"],
+		["minimax-code", "MiniMax-M4", "semantic"],
+		["minimax-code-cn", "MiniMax-M4", "semantic"],
+		// Third-party MiniMax gateways keep exact-cycle detection until verified there.
+		["commandcode", "minimax/minimax-m4", "exact"],
+		["openrouter", "minimax/minimax-m4", "exact"],
 		["deepseek", "opaque-model", "exact"],
 		["openai", "gpt-4o", "exact"],
 		// Claude's summarized thinking repeats one status line verbatim, so the guard is off on every host.
@@ -975,6 +982,7 @@ describe("loopGuardLevel", () => {
 			["openrouter", "google/gemini-3.5-flash"],
 			["deepseek", "deepseek-reasoner"],
 			["cursor", "cursor-grok-4.5-high"],
+			["minimax-code", "MiniMax-M4"],
 		]) {
 			expect(level(provider, id, { enabled: false })).toBe("off");
 		}

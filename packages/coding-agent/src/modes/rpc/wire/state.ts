@@ -160,6 +160,10 @@ export const stateDefs = {
 		"exitCode?": "number.integer",
 		cancelled: "boolean",
 		"timedOut?": "boolean",
+		"outputIncomplete?": doc(
+			"boolean",
+			"The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.",
+		),
 		truncated: "boolean",
 		totalLines: "number.integer",
 		totalBytes: "number.integer",

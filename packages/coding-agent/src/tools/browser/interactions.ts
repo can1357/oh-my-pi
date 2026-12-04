@@ -939,8 +939,17 @@ async function focusTextEntryTarget(
 					focus?: () => void;
 					matches(selector: string): boolean;
 					contains(other: unknown): boolean;
+					addEventListener?(type: "focus", listener: () => void): void;
+					removeEventListener?(type: "focus", listener: () => void): void;
 					getRootNode(): {
-						activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+						activeElement?: {
+							isContentEditable?: boolean;
+							namespaceURI?: string;
+							localName?: string;
+							type?: string;
+							contains(other: unknown): boolean;
+							closest?(selector: string): unknown;
+						} | null;
 					};
 					ownerDocument: {
 						createRange(): { selectNodeContents(node: unknown): void };
@@ -957,7 +966,14 @@ async function focusTextEntryTarget(
 					selection?.removeAllRanges();
 					selection?.addRange(range);
 				}
+				// Whether the field itself took focus, even if its focus handler then moved it on.
+				let tookFocus = false;
+				const onFocus = () => {
+					tookFocus = true;
+				};
+				node.addEventListener?.("focus", onFocus);
 				node.focus?.();
+				node.removeEventListener?.("focus", onFocus);
 				if (node.isConnected === false) return { refusal: "detached" as const };
 				if (node.matches(":disabled")) return { refusal: "disabled" as const };
 				if (node.readOnly) return { refusal: "read-only" as const };
@@ -976,7 +992,25 @@ async function focusTextEntryTarget(
 					(!kind &&
 						!!active &&
 						(node.contains(active) || (active.isContentEditable === true && active.contains(node))));
-				if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				if (!focused) {
+					// A field whose focus handler moves focus on to another text field (a picker opening its own
+					// input over it) takes typed keys there, the way a user's keys go: nothing to verify on this one.
+					// Focus some other field already held while this one never took it is no handoff.
+					const handedOff =
+						kind &&
+						!replacing &&
+						tookFocus &&
+						!!active &&
+						!active.contains(node) &&
+						// A modal dialog is no picker field: it makes the target inert. Its root is the active
+						// element's own, which the page-level modal check cannot see into when it is a shadow root.
+						!active.closest?.("dialog:modal") &&
+						active.namespaceURI === namespace &&
+						(active.localName === "textarea" ||
+							(active.localName === "input" && !!active.type && textTypes.includes(active.type)));
+					if (handedOff) return { customHost: false, handedOff: true };
+					return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				}
 				// A control inside a custom element (a date picker) may show text its host never submits; the caller
 				// then compares the form's submitted values around the input. Walks out of shadow roots to their hosts.
 				let customHost = false;
@@ -1004,6 +1038,8 @@ async function focusTextEntryTarget(
 			HTML_NAMESPACE,
 		),
 	);
+	// A modal dialog makes the field behind it inert and may hold focus in its own field: that is no handoff.
+	if (state.handedOff) await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
 		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 		if (state.refusal === "field-unfocused") throw new ToolError(`${label}: the field did not take focus`);

@@ -749,8 +749,14 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const waitForDownload = async () =>
 				(await run(name, "return await tab.waitForDownload({ timeout: 10000 });", 20_000))
 					.returnValue as BrowserDownload;
-			// Clicked before any wait: the tab tracks downloads from the moment it opens.
+			// Clicked before any wait: the tab tracks downloads from the moment it opens. The download finishes before
+			// the wait starts, the way it does on a fast machine.
 			await run(name, "await tab.click('#report');", 20_000);
+			const finishedBy = Date.now() + 10_000;
+			while (((await run(name, "return (await tab.downloads()).length;")).returnValue as number) === 0) {
+				if (Date.now() > finishedBy) throw new Error("the download did not finish");
+				await Bun.sleep(20);
+			}
 			const download = await waitForDownload();
 			expect(download).toEqual({
 				path: path.join(fixture.downloads, "report.csv"),

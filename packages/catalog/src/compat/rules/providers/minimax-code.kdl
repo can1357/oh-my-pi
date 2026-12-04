@@ -1,11 +1,32 @@
 // Provider-wire compat for "minimax-code"; regenerated from the frozen census using deployment contract selectors.
 
 provider "minimax-code" priority=1 {
-	default-model "MiniMax-M3"
+	default-model "MiniMax-M4"
 	env "MINIMAX_CODE_API_KEY"
+
+	// MiniMax-M4 (2026-12-03): included on Token Plan and M Plan; seeded at
+	// $0 so `pricing-peer` mirrors `minimax`'s PAYG list price at build time.
+	seed api="anthropic-messages" base-url="https://api.minimax.io/anthropic" bundle="always" {
+		model "MiniMax-M4" name="MiniMax-M4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=262144
+		}
+	}
 
 	// Replaces the provider-id regex in both OpenAI baselines.
 	reasoning-deltas-may-be-cumulative #true
+	supports-context-management #false
+	max-image-payload-bytes 10485760
+	catalog-endpoint-budgets #true
+	on-api "anthropic-messages" {
+		inline-image-byte-budget 120000000
+		request-body-byte-limit 128000000
+		official-image-count-budget 200
+		supports-forced-tool-choice #false
+		supports-none-tool-choice #false
+	}
 	// residue: the legacy lightning SKUs survive only as previous-snapshot rows
 	// on the OpenAI-compatible route (models.dev and both live model lists omit
 	// them), so they keep that route's effort-mode thinking instead of the

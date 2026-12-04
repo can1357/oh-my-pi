@@ -1,3 +1,4 @@
+import type { CursorHistoryPayload } from "@oh-my-pi/pi-ai";
 import { isAnthropicServerToolHistoryBlock } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { countNewlines, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
@@ -128,13 +129,56 @@ function externalizeImagePayloadSync(
 	return ref;
 }
 
+interface ExternalizedCursorHistory {
+	/** The records array the persisted copy was built from; a payload given new records is externalized afresh. */
+	readonly records: readonly string[];
+	readonly persisted: CursorHistoryPayload;
+}
+
+/** Persisted copies of live Cursor history payloads, per blob store; see {@link externalizedImageRefs}. */
+const externalizedCursorHistories = new WeakMap<BlobStore, WeakMap<CursorHistoryPayload, ExternalizedCursorHistory>>();
+
 /**
- * Drop every image ref remembered for `blobStore`, so the next persist checks
+ * Move a Cursor turn's large server records into the blob store, keeping their refs in the line.
+ *
+ * Every assistant message of a turn carries all the records written since the turn's user message, so the same
+ * records (tool results, signed reasoning) repeat across messages and the inline copies grow the session file by
+ * megabytes per turn. Content-addressed blobs store each record once; the loader restores the strings.
+ */
+function externalizeCursorHistoryRecords(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (entry.type !== "message" || entry.message.role !== "assistant") return entry;
+	const message = entry.message;
+	const payload = message.providerPayload;
+	if (payload?.type !== "cursorHistory" || !Array.isArray(payload.records)) return entry;
+	let memo = externalizedCursorHistories.get(blobStore);
+	const cached = memo?.get(payload);
+	let persisted = cached?.records === payload.records ? cached.persisted : undefined;
+	if (!persisted) {
+		let changed = false;
+		const records = payload.records.map(record => {
+			if (record.length < BLOB_EXTERNALIZE_THRESHOLD || isBlobRef(record)) return record;
+			changed = true;
+			return blobStore.putSync(Buffer.from(record, "utf8")).ref;
+		});
+		persisted = changed ? { ...payload, records } : payload;
+		if (!memo) {
+			memo = new WeakMap();
+			externalizedCursorHistories.set(blobStore, memo);
+		}
+		memo.set(payload, { records: payload.records, persisted });
+	}
+	if (persisted === payload) return entry;
+	return { ...entry, message: { ...message, providerPayload: persisted } };
+}
+
+/**
+ * Drop every blob ref remembered for `blobStore`, so the next persist checks
  * each blob on disk again. Call when a session write failed: a ref whose line
  * never reached a session file is unreferenced, so `omp gc` may collect its blob.
  */
-export function forgetExternalizedImages(blobStore: BlobStore): void {
+export function forgetExternalizedBlobs(blobStore: BlobStore): void {
 	externalizedImageRefs.delete(blobStore);
+	externalizedCursorHistories.delete(blobStore);
 }
 
 /** True for the snapcompact archive slot, `preserveData[PRESERVE_KEY]`. */
@@ -567,7 +611,10 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 }
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
-	const projected = stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry));
+	const projected = externalizeCursorHistoryRecords(
+		stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry)),
+		blobStore,
+	);
 	try {
 		return truncateForPersistence(projected, blobStore) as FileEntry;
 	} catch (error) {

@@ -285,6 +285,8 @@ export class FakeTern implements TerminalDriver {
 	readonly blobs = new Map<string, Uint8Array>();
 	/** Raw APC strings written. */
 	readonly apc: string[] = [];
+	/** Frames still to lose in transit: each reaches the terminal corrupted, which reports it as Tern does and drops it. */
+	lose = 0;
 	#listeners = new Set<(event: InputEvent) => void>();
 	#inbox: InputEvent[] = [];
 	#chunks = new Map<string, { verb: string; params: Record<string, string>; body: string; count: number }>();
@@ -457,6 +459,11 @@ export class FakeTern implements TerminalDriver {
 				return;
 			}
 			case "f": {
+				if (this.lose > 0) {
+					this.lose--;
+					this.event({ ev: "error", msg: "malformed f body: control character (\\u0000-\\u001F) found" });
+					return;
+				}
 				const frame = JSON.parse(message.body) as TspFrame;
 				this.frames.push(frame);
 				const doc = this.docs.get(frame.sf);

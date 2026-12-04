@@ -23,6 +23,7 @@ import {
 import { AnthropicMessagesClient, type AnthropicMessagesClientLike } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { CacheControlEphemeral, MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AssistantMessage, Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
 
@@ -98,11 +99,9 @@ const newStates = () => new Map<string, ProviderSessionState>();
 /** Records each request's body and beta header, then answers via `respond`. */
 function capturingFetch(capture: Capture, respond: (body: MessageCreateParams) => Response): FetchImpl {
 	return async (input, init) => {
-		const raw = init?.body;
-		const text = raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw ?? "{}");
-		const body = JSON.parse(text) as MessageCreateParams;
-		capture.bodies.push(body);
 		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+		const body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
+		capture.bodies.push(body);
 		capture.betaHeaders.push(headers.get("anthropic-beta") ?? "");
 		return respond(body);
 	};

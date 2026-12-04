@@ -63,6 +63,11 @@ export interface ApprovalDialogOptions {
 		handleInput(key: KeyEvent): void;
 		handlePaste(paste: PasteEvent): void;
 	};
+	/**
+	 * Only a click, the approve keys and cancel answer (`tools.approvalKeys: strict`):
+	 * Enter does nothing, not even send a draft, and the arrows stay the draft's.
+	 */
+	readonly strictKeys?: boolean;
 	/** Deny after this many ms without input (every key restarts the countdown). */
 	readonly timeout?: number;
 	/** The countdown ran out; the dialog denies right after. */
@@ -131,7 +136,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	];
 	const selected = signal("once");
 	const drafting = () => options.draft?.hasDraft() ?? false;
-	const current = () => (drafting() ? "deny" : selected());
+	const strict = options.strictKeys === true;
+	// Enter sends a draft, denying: the highlight shows it, unless Enter cannot send.
+	const current = () => (drafting() && !strict ? "deny" : selected());
 	const onceLabel = grants.length > 0 ? "Approve Once" : "Approve";
 	const expandKey = actionKeyId("app.tools.expand", "ctrl+o");
 	const labelOf = (id: string): string => {
@@ -205,6 +212,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
 				drafting: drafting(),
 				draftHost: options.draft !== undefined,
+				strict,
 				expandable: full !== undefined,
 				expanded: expanded(),
 				offset: offset(),
@@ -229,26 +237,33 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					return true;
 				}
 				if (draft && editing) {
-					draft.handleInput(key);
+					// Strict: Enter never sends the draft, which would deny this call.
+					if (!(strict && bindings.matches(key, "tui.input.submit"))) draft.handleInput(key);
 					return true;
 				}
-				switch (selectKeyId(key)) {
-					case "up":
-						move(-1);
-						return true;
-					case "down":
-						move(1);
-						return true;
+				const id = selectKeyId(key);
+				switch (id) {
 					case "pageUp":
 						scrollBy("page-up");
 						return true;
 					case "pageDown":
 						scrollBy("page-down");
 						return true;
-					case "enter":
-						if (armed()) choose(untrack(selected));
-						return true;
 				}
+				if (strict) {
+					if (id === "enter" || bindings.matches(key, "tui.input.submit")) return true;
+				} else
+					switch (id) {
+						case "up":
+							move(-1);
+							return true;
+						case "down":
+							move(1);
+							return true;
+						case "enter":
+							if (armed()) choose(untrack(selected));
+							return true;
+					}
 				if (draft && !bindings.matches(key, "tui.input.submit")) {
 					draft.handleInput(key);
 					return true;

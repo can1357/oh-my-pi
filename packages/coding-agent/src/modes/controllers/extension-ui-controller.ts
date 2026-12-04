@@ -1,10 +1,19 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	onCleanup,
+	type Signal,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import type {
@@ -16,6 +25,7 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionAskDialogResultItem,
 	ExtensionCommandContextActions,
+	ExtensionComposerVimState,
 	ExtensionContextActions,
 	ExtensionCustomFactory,
 	ExtensionCustomOptions,
@@ -36,6 +46,7 @@ import { extensionLinkClicksAvailable } from "../../extensibility/extensions/lin
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
+import { cfgToolsApprovalKeys } from "../../tools/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -291,6 +302,35 @@ export class ExtensionUiController {
 					if (id === undefined) this.ctx.syncComposerShape();
 					else this.ctx.composer.setShape(id, paddingX);
 				},
+				vimState: () => this.#vimState(),
+				onVimChange: listener => {
+					const dispose = createRoot(disposeRoot => {
+						let initial = true;
+						effect(() => {
+							const state = this.#vimState();
+							if (initial) {
+								initial = false;
+								return;
+							}
+							// A throwing extension listener must never abort the keystroke that changed the state.
+							untrack(() => {
+								try {
+									listener(state);
+								} catch (error) {
+									logger.warn("Extension Vim listener failed", { error: String(error) });
+								}
+							});
+						});
+						return disposeRoot;
+					});
+					// Torn down with the extension input listeners (session switch, shutdown), or by the caller.
+					const unsubscribe = (): void => {
+						this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+						dispose();
+					};
+					this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
+					return unsubscribe;
+				},
 			},
 			get theme() {
 				return extensionTheme(currentTheme());
@@ -377,6 +417,8 @@ export class ExtensionUiController {
 			getContextUsage: () => session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
 			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
@@ -628,6 +670,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
@@ -807,6 +850,16 @@ export class ExtensionUiController {
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
 		this.ctx.shell.focus(this.ctx.composer.field);
+	}
+
+	/** The composer's Vim state (reactive: reads its signals). */
+	#vimState(): ExtensionComposerVimState {
+		const composer = this.ctx.composer;
+		return {
+			mode: composer.vimMode(),
+			pending: composer.vimPendingText(),
+			selectedLines: composer.vimSelectedLines(),
+		};
 	}
 
 	#composerFocused(): boolean {
@@ -1390,7 +1443,7 @@ export class ExtensionUiController {
 					host,
 					{
 						kind: "editor",
-						title: boundPromptTitle("Custom answer: ", displayQuestion),
+						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
 					},
 					signal,
 				);

@@ -28,12 +28,17 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
-import { executeSend, isIrcEnabled } from "../irc/messaging";
+import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
-import { cfgTaskAgentModelOverrides, cfgTaskCrossInstance, cfgTaskDisabledAgents } from "../task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskCrossInstance,
+	cfgTaskDisabledAgents,
+	cfgTaskPeerMessaging,
+} from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { parseCliThinkingLevel } from "../thinking/levels";
@@ -75,23 +80,56 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
 }
 
-/** One roster line per instance: `- agent://<pid> (<status>): <title>`. */
-function peerLines(peers: MeshPeer[]): string {
-	return peers.map(peer => `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`).join("\n");
+/**
+ * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
+ * what that instance advertises of its cwd, session and last activity.
+ */
+function peerLines(peers: MeshPeer[], now: number): string {
+	return peers
+		.map(peer => {
+			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
+			const details: string[] = [];
+			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
+			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
+			else if (peer.sessionId) details.push(`session ${peer.sessionId} (not persisted)`);
+			if (peer.lastActivity !== undefined) {
+				details.push(`last activity ${formatDuration(Math.max(0, now - peer.lastActivity))} ago`);
+			}
+			return details.length > 0 ? `${head}\n  ${details.join(" · ")}` : head;
+		})
+		.join("\n");
+}
+
+/** {@link MeshPeer} as `agent://peers?json` lists it: a stable shape for external tools. */
+function peerJson(peer: MeshPeer) {
+	return {
+		pid: peer.pid,
+		project: peer.project,
+		cwd: peer.cwd ?? null,
+		sessionId: peer.sessionId ?? null,
+		sessionFile: peer.sessionFile,
+		status: peer.status,
+		lastActivity: peer.lastActivity ?? null,
+		title: peer.title ?? null,
+		agents: peer.agents,
+	};
 }
 
 /** {@link peerLines} under one heading per project, `own` first. */
-function peersByProject(peers: MeshPeer[], own: string | undefined): string {
+function peersByProject(peers: MeshPeer[], own: string | undefined, now: number): string {
 	const groups = [...Map.groupBy(peers, peer => peer.project)];
 	groups.sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b));
 	return groups
-		.map(([project, group]) => `## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group)}`)
+		.map(([project, group]) => `## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group, now)}`)
 		.join("\n\n");
 }
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
-	const settings = context?.session?.settings ?? context?.settings;
-	return settings !== undefined && cfgTaskCrossInstance.get(settings);
+	const session = context?.session;
+	const settings = session?.settings ?? context?.settings;
+	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
+	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
+	return session === undefined || !isSubagentToolSession(session) || cfgTaskPeerMessaging.get(settings);
 }
 
 function decodeSegment(segment: string): string {
@@ -315,6 +353,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			.render(agentPromptDoc, {
 				subagent: host.subagent,
 				crossInstanceAgents: host.crossInstanceAgents,
+				messaging: host.agentMessaging !== false,
 			})
 			.trim();
 	}
@@ -382,7 +421,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			const { model, effort } = await target.applyAgentModelChange(change);
 			return { content: [{ type: "text", text: `${to}: ${model} (effort: ${effort ?? "default"}).` }] };
 		}
-		if (!isIrcEnabled(session.settings, session.taskDepth ?? 0)) {
+		if (!isSessionIrcEnabled(session)) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
 		if (pid ? segments.length > 0 : hasPathExtraction(url)) {
@@ -443,18 +482,33 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		});
 	}
 
-	/** Roster of the other omp instances: this project's, or every project's with `?all`. */
+	/**
+	 * Roster of the other omp instances: this project's, or every project's with
+	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
+	 */
 	#resolvePeers(url: InternalUrl): InternalResource {
 		const mesh = agentMesh();
 		const all = url.searchParams.has("all");
 		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		if (url.searchParams.has("json")) {
+			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			return {
+				url: url.href,
+				content,
+				contentType: "application/json",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [`This instance: ${process.pid}`],
+				shape: "value",
+			};
+		}
 		const allHint = "agent://peers?all lists every project's.";
 		let content: string;
 		if (peers.length === 0) {
 			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
 		} else {
-			const list = all ? peersByProject(peers, mesh?.project) : peerLines(peers);
-			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent.${all ? "" : ` ${allHint}`}\n`;
+			const now = Date.now();
+			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
+			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
 		}
 		return {
 			url: url.href,

@@ -42,7 +42,7 @@ function save(content: string, context?: string) {
 }
 
 function sessionWithFile(sessionFile: string) {
-	return { sessionManager: { getSessionFile: () => sessionFile } };
+	return { sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [], appendCustomEntry: () => "" } };
 }
 
 function prompt(session?: Parameters<typeof buildMemoryToolDeveloperInstructions>[3]) {
@@ -180,7 +180,11 @@ describe("learned-lesson read-back", () => {
 
 	it("keeps the active session snapshot when startup writes a new summary after the first prompt went out", async () => {
 		const session = {
-			sessionManager: { getSessionFile: () => "session-active-startup.jsonl" },
+			sessionManager: {
+				getSessionFile: () => "session-active-startup.jsonl",
+				getBranch: () => [],
+				appendCustomEntry: () => "",
+			},
 			agent: { state: { messages: [{ role: "user" }] } },
 		};
 		await Bun.write(summaryFile, "Original guidance");
