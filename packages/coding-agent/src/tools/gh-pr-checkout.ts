@@ -493,7 +493,8 @@ const HOOK_MARKER = "omp-post-checkout-hook";
  * Hook phases this process has not finished, by the real path of the worktree they run in. Registered
  * under the repository lock as the worktree is added, so a concurrent checkout that reuses it waits for
  * the hook instead of reporting it unfinished. Removed when the call that added the worktree ends its
- * hook phase, after the marker is written; if that call is aborted mid-hook, waiters read `running`.
+ * hook phase, after the marker is written, or as soon as that call is aborted; waiters then read the
+ * marker as it stands.
  */
 const unsettledHooks = new Map<string, PromiseWithResolvers<void>>();
 
@@ -504,10 +505,10 @@ function settleHook(worktreePath: string, phase: PromiseWithResolvers<void> | un
 }
 
 /**
- * `running` from just after the worktree is added until the hook starts, `started` from then until
- * it settles; an abort before the hook starts or an omp exit leaves one of them. An abort mid-hook
- * does not: the hook runs on and settles the marker. Marker data that does not parse as one of these
- * reads as `running`.
+ * `running` from just after the worktree is added until a hook file is found and the call is not
+ * aborted, `started` from then until the hook settles. An abort before that leaves `running`; an omp
+ * exit leaves either. An abort later (even during the `started` write) does not: the hook starts or runs
+ * on and settles the marker. Marker data that does not parse as one of these reads as `running`.
  */
 type HookMarker = { state: "running" } | { state: "started" } | { state: "failed"; reason: string };
 
@@ -638,9 +639,9 @@ async function runHookWithMarker(
 			await setHookMarker(worktreePath, undefined);
 			return [];
 		}
-		// Aborted before the hook starts: the marker stays `running` or `started`.
-		await setHookMarker(worktreePath, { state: "started" });
+		// Aborted before the hook starts: the marker stays `running`, so reuse re-checks whether one is owed.
 		signal?.throwIfAborted();
+		await setHookMarker(worktreePath, { state: "started" });
 		const settled = runNewWorktreeHook(worktreePath, head, hooksDir).then(async failure => {
 			await setHookMarker(worktreePath, failure ? { state: "failed", reason: failure } : undefined);
 			return failure;

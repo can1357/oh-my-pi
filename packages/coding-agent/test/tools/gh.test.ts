@@ -1370,6 +1370,28 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(textOf(again)).not.toContain("Warning:");
 		}, 30_000);
 
+		it("leaves a hook aborted before it started owed only while a hook would still run", async () => {
+			await installGitDirHook(`echo ran >> "${hookLog}"`);
+			const abort = new AbortController();
+			const resolveHooksDir = vcs.resolveHooksDir;
+			vi.spyOn(vcs, "resolveHooksDir").mockImplementationOnce(async worktreeRoot => {
+				const resolved = await resolveHooksDir(worktreeRoot);
+				abort.abort();
+				return resolved;
+			});
+			await expect(checkout(325, undefined, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+			vi.restoreAllMocks();
+
+			// The hook was found but never started; once none would run, nothing is owed.
+			const hooksDir = path.join(fixture.baseDir, "no-hooks");
+			await fs.mkdir(hooksDir, { recursive: true });
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", hooksDir]);
+			const again = await checkout(325);
+			expect(reusedOf(again)).toBe(true);
+			expect(textOf(again)).not.toContain("Warning:");
+			expect(await readHookLines()).toEqual([]);
+		}, 30_000);
+
 		it("keeps warning about a hook that failed after pointing core.hooksPath into the worktree", async () => {
 			await installGitDirHook("git config core.hooksPath .husky\nexit 3");
 			expect(textOf(await checkout(322))).toContain("Warning: post-checkout hook exited with 3");
