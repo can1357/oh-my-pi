@@ -766,6 +766,56 @@ describe("ACP agent", () => {
 		expect(await check("call-1", "write")).toBe(false);
 	});
 
+	it("expires published starts when a response-local ID is reused within a prompt", async () => {
+		const endStarted = Promise.withResolvers<void>();
+		const releaseEnd = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const id = "ollama:0:write";
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call_update" && notification.update.toolCallId === id) {
+					endStarted.resolve();
+					await releaseEnd.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			started.resolve();
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write twice");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const start = (path: string) =>
+			session.emit({ type: "tool_execution_start", toolCallId: id, toolName: "write", args: { path } });
+		start("first.txt");
+		expect(await check(id, "write")).toBe(true);
+		session.emit({
+			type: "tool_execution_end",
+			toolCallId: id,
+			toolName: "write",
+			isError: false,
+			result: { content: [], details: {} },
+		});
+		await endStarted.promise;
+		expect(await check(id, "write")).toBe(false);
+		start("another.txt");
+		expect(await check(id, "write")).toBe(true);
+		// A suppressed start must also replace any stale start, even without an intervening end.
+		start("agent://peer");
+		expect(await check(id, "write")).toBe(false);
+		// A late delivery of the old end must not erase a newer published start.
+		start("later.txt");
+		expect(await check(id, "write")).toBe(true);
+		releaseEnd.resolve();
+		await Bun.sleep(0);
+		expect(await check(id, "write")).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];

@@ -2140,6 +2140,11 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
+		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
+		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
+			promptTurn.publishedToolCalls.delete(event.toolCallId);
+		}
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}

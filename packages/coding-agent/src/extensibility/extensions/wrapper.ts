@@ -595,7 +595,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								const intent =
 									isLoopCall && call?.intent ? (secrets?.sanitizeText(call.intent) ?? call.intent) : undefined;
 								const primaryCall = context?.primarySessionToolCall === true;
-								const wireToolCallId = primaryCall ? toolCallId : `omp-side:${crypto.randomUUID()}`;
 								const published =
 									primaryCall &&
 									((await bridge.isToolCallPublished?.(
@@ -604,6 +603,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										this.tool.customWireName,
 									)) ??
 										false);
+								// An unpublished call may reuse an ID from an earlier, completed card.
+								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
 								const fallback = published
 									? undefined
 									: buildToolCallStartUpdate({

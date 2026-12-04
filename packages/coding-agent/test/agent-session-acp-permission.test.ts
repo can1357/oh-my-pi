@@ -343,6 +343,12 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 
 it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
 	const bridge = makeBridge(selected("reject_once"));
+	let published = false;
+	bridge.isToolCallPublished = () => published;
+	const terminals: Array<{ id: string; status: string }> = [];
+	bridge.finishPermissionToolCall = async (id, status) => {
+		terminals.push({ id, status });
+	};
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
@@ -368,25 +374,35 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 		loopSteeringSignal: new AbortController().signal,
 		toolContextSettings: settings,
 		responses: [
-			toolCallResponse("peer-write", "write", { path: "agent://peer", content: "hello", i: "Ask peer for help" }),
+			toolCallResponse("ollama:0:write", "write", { path: "first.txt", content: "hello" }),
+			toolCallResponse("ollama:0:write", "write", {
+				path: "agent://peer",
+				content: "hello",
+				i: "Ask peer for help",
+			}),
 			{ content: ["done"] },
 		],
 	});
 	await session!.setActiveToolsByName(["write"]);
 	const forwarded: unknown[] = [];
 	session!.subscribe(event => {
-		if (event.type === "tool_execution_start")
-			forwarded.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session"));
+		if (event.type === "tool_execution_start") {
+			const updates = mapAgentSessionEventToAcpSessionUpdates(event, "session");
+			forwarded.push(...updates);
+			published = updates.some(update => update.update.sessionUpdate === "tool_call");
+		} else if (event.type === "tool_execution_end") published = false;
 	});
 	await session!.prompt("Write to peer");
-	expect(forwarded).toEqual([]);
-	expect(bridge.requests).toHaveLength(1);
-	expect(bridge.requests[0]).toMatchObject({
-		toolCallId: "peer-write",
+	expect(forwarded).toHaveLength(1);
+	expect(bridge.requests).toHaveLength(2);
+	expect(bridge.requests[0]!.toolCallId).toBe("ollama:0:write");
+	expect(bridge.requests[1]).toMatchObject({
+		toolCallId: expect.stringMatching(/^omp-side:/),
 		title: "Ask peer for help",
 		kind: "edit",
 		rawInput: { path: "agent://peer", content: "hello" },
 	});
+	expect(terminals).toEqual([{ id: bridge.requests[1]!.toolCallId, status: "failed" }]);
 });
 
 it("isolates an advisor permission whose provider ID collides with a primary call", async () => {
@@ -684,8 +700,7 @@ it.each([
 	}
 	expect(bridge.requests).toHaveLength(1);
 	const wireId = bridge.requests[0]!.toolCallId;
-	if (kind === "nested") expect(wireId).toStartWith("omp-side:");
-	else expect(wireId).toBe("hidden");
+	expect(wireId).toStartWith("omp-side:");
 	expect(updates).toEqual([{ id: wireId, status }]);
 	if (kind === "coordination") expect(execute).toHaveBeenCalledTimes(decision === "allow_once" ? 1 : 0);
 	else expect(fakeWrite.executeCalls).toBe(decision === "allow_once" ? 1 : 0);
@@ -1108,7 +1123,7 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 	await session!.prompt("Run a mounted write");
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]).toMatchObject({
-		toolCallId: "outer:cmd:0",
+		toolCallId: expect.stringMatching(/^omp-side:/),
 		title: "write: Nested.txt",
 		kind: "edit",
 		locations: [{ path: tempDir.join("Nested.txt") }],
@@ -1160,7 +1175,7 @@ it("shows the edit card when bash dispatches apply_patch with its own call ID", 
 		await session!.prompt("Apply a patch");
 		expect(bridge.requests).toHaveLength(1);
 		expect(bridge.requests[0]).toMatchObject({
-			toolCallId: "bash-patch",
+			toolCallId: expect.stringMatching(/^omp-side:/),
 			title: "edit: FallbackEdit.txt",
 			kind: "edit",
 			locations: [{ path: target }],
@@ -1861,6 +1876,7 @@ it("steers a parallel broker approval while its journal flush is blocked", async
 	const cancelled: string[] = [];
 	const bridge: ClientBridge = {
 		capabilities: { requestPermission: true },
+		isToolCallPublished: () => true,
 		async requestPermission(call, _options, signal, steer) {
 			requests.push(call.toolCallId);
 			if (call.toolCallId === "read-one") firstOpened.resolve();
@@ -2040,6 +2056,7 @@ it("cancels every concurrent read permission on a single user steer", async () =
 		{ readable: inbound.readable, writable: outbound },
 	);
 	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = () => true;
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
@@ -2184,6 +2201,7 @@ it.each(["steer", "hard abort"] as const)("cancels the unanswered write permissi
 		{ readable: inbound.readable, writable: outbound },
 	);
 	const bridge = createAcpClientBridge(connection, "session-1", {});
+	bridge.isToolCallPublished = () => true;
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
