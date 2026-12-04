@@ -14,6 +14,8 @@ describe("fastembed runtime", () => {
 			overrides: { "@anush008/tokenizers": "0.6.0" },
 		});
 		expect(install.overrides?.["onnxruntime-node"]).toBeUndefined();
+		// #21731: skip the CUDA EP postinstall download for CPU-only hosts.
+		expect(install.env).toEqual({ ONNXRUNTIME_NODE_INSTALL_CUDA: "skip" });
 		expect(versionKey).toContain("transitive-ort");
 		expect(versionKey).toContain("tokenizers-0.6.0");
 	});
