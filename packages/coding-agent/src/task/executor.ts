@@ -1408,6 +1408,12 @@ export function subagentLspWritethroughSettings(settings: Settings): Readonly<Re
 		: { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false };
 }
 
+/** Overrides for an agent with `memory: false`: no recall, memory tools, or autolearn writes into the bank. */
+export const MEMORY_OFF_SETTINGS: Readonly<Record<string, unknown>> = {
+	"memory.backend": "off",
+	"autolearn.enabled": false,
+};
+
 export function createSubagentSettings(
 	baseSettings: SubagentChainSettings,
 	overrides?: Readonly<Record<string, unknown>>,
@@ -4684,6 +4690,8 @@ interface SubagentPromptInputs {
 	planReference: string;
 	planReferencePath: string;
 	worktree: string;
+	/** Session cwd file tools resolve relative paths against; rendered for non-isolated runs. */
+	cwd: string;
 	/** Whether the session has a `yield` tool; selects the Completion protocol. */
 	structured: boolean;
 	outputSchema: unknown;
@@ -4773,6 +4781,7 @@ function buildSubagentSessionOptions(
 				planReference: inputs.planReference,
 				planReferencePath: inputs.planReferencePath,
 				worktree: inputs.worktree,
+				cwd: inputs.cwd,
 				structured: inputs.structured,
 				outputSchema: inputs.outputSchema,
 				outputSchemaOverridesAgent: inputs.outputSchemaOverridesAgent,
@@ -5152,6 +5161,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...subagentLspWritethroughSettings(settings),
 			...(agent.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
+			...(agent.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 			// Isolated runs must not expose roots outside the worktree.
 			...(worktree !== undefined ? { "workspace.additionalDirectories": [] } : undefined),
 			...(advisorSelection ? { "advisor.enabled": true } : undefined),
@@ -5716,6 +5726,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					planReference: options.planReference?.content ?? "",
 					planReferencePath: options.planReference?.path ?? "",
 					worktree: worktree ?? "",
+					cwd: effectiveCwd,
 					structured,
 					outputSchema: normalizedOutputSchema,
 					outputSchemaOverridesAgent: options.outputSchemaOverridesAgent === true,
@@ -5913,6 +5924,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
+				memory: agent.memory,
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
 				outputSchema,

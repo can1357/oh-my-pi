@@ -954,6 +954,7 @@ function resolveAnthropicPolicy(
 		supportsTurnScopedSystem: false,
 		supportsMidConversationToolChanges: false,
 		supportsPerMessageEffort: false,
+		supportsThinkingDisplayUpdates: false,
 		supportsThinkingBindingControls: false,
 		supportsBetweenToolsThinking: false,
 		supportsForcedToolChoice: !requiresThinkingEnabled && !facts.family("fable", "mythos"),
@@ -976,6 +977,7 @@ function resolveAnthropicPolicy(
 		fastMode: undefined,
 		additiveSessionHeader: undefined,
 		disabledThinking: undefined,
+		supportsNoneToolChoice: undefined,
 		streamIdleTimeoutMs: spec.compat?.streamIdleTimeoutMs,
 	};
 	applyWireAxes(compat, axes.wire, "anthropic-messages");
