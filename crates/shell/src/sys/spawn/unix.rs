@@ -321,6 +321,9 @@ pub struct Escalation {
 	pub running:   bool,
 	/// When the `ExtProc` was dropped.
 	pub abandoned: Instant,
+	/// When the KILL step began: after the deadline, before the scope is read
+	/// and signalled. While it is `None`, the escalation has sent no KILL.
+	pub kill_step: Option<Instant>,
 	/// The KILL step, once it ran.
 	pub fired:     Option<Fired>,
 }
@@ -420,8 +423,13 @@ impl Journal {
 	fn open(state: &State, scope: Scope, running: bool, abandoned: Instant) -> Self {
 		#[cfg(test)]
 		{
-			let entry =
-				Arc::new(Mutex::new(Escalation { scope: scope.id(), running, abandoned, fired: None }));
+			let entry = Arc::new(Mutex::new(Escalation {
+				scope: scope.id(),
+				running,
+				abandoned,
+				kill_step: None,
+				fired: None,
+			}));
 			state.escalations.lock().push(Arc::clone(&entry));
 			Self(entry)
 		}
@@ -432,18 +440,21 @@ impl Journal {
 		}
 	}
 
-	/// Snapshot `scope` just before `tracker.lock()` in [`escalate`], so test
-	/// builds do not hold the lifecycle lock during `proc::list()`.
+	/// Mark the KILL step begun, then snapshot `scope`, just before
+	/// `tracker.lock()` in [`escalate`]: the mark is published before any
+	/// KILL, and test builds do not hold the lifecycle lock during
+	/// `proc::list()`.
 	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
-	fn before_kill(scope: Scope, due: Instant) -> BeforeKill {
+	fn before_kill(&self, scope: Scope, due: Instant) -> BeforeKill {
 		#[cfg(test)]
 		{
+			self.0.lock().kill_step = Some(Instant::now());
 			let alive = scope.members().map_err(|e| e.to_string());
 			BeforeKill { due, alive }
 		}
 		#[cfg(not(test))]
 		{
-			let _ = (scope, due);
+			let _ = (self, scope, due);
 			BeforeKill
 		}
 	}
@@ -2140,7 +2151,7 @@ fn escalate(
 	if kill_at > now {
 		thread::sleep(kill_at - now);
 	}
-	let snap = Journal::before_kill(scope, kill_at);
+	let snap = journal.before_kill(scope, kill_at);
 	let (at, killed) = {
 		let mut life = tracker.lock();
 		let at = Instant::now();

@@ -25,12 +25,12 @@
 //! ran, against the drop, by the spawner's own clock; which processes (pid
 //! and start) were still alive then; whether KILL went to the scope; how
 //! many processes the sweep after it killed. A group that honours TERM is
-//! also seen gone, by the test, before its KILL step was due: the
-//! escalation reads the scope only when it wakes, which a loaded host can
-//! delay past the deadline. Apart from that deadline, which is the contract
-//! the case is named for, no case asserts how long a process took to go,
-//! which a loaded host stretches past any fixed bound. Each wait still has
-//! a deadline ([`LONG`]), one that only catches a hang.
+//! seen gone, by the test, while its escalation has not begun its KILL step
+//! (`Escalation::kill_step`, marked before any KILL), under a grace of a
+//! minute: so TERM, not KILL, ended it, and only a test thread held up for
+//! that minute could see otherwise. No case asserts how long a process took
+//! to go, which a loaded host stretches past any fixed bound. Each wait still
+//! has a deadline ([`LONG`]), one that only catches a hang.
 //!
 //! Run: `cango test -p omp-shell --lib sys::suites::cancel_externals --
 //! --nocapture --test-threads 1`. Each test prints what the escalation took.
@@ -58,6 +58,10 @@ use crate::{
 };
 
 const LONG: Duration = Duration::from_secs(20);
+
+/// The grace of the case that TERM ends: far past [`LONG`], so its KILL step
+/// cannot begin before the test has seen the group gone.
+const TERM_GRACE: Duration = Duration::from_secs(60);
 
 /// Poll `cond` until it holds; the elapsed time.
 fn until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
@@ -111,7 +115,18 @@ impl Case {
 	/// shell is blocked on the external and the spawner's scopes hold
 	/// `procs` processes, `sleeps` of them already `sleep`.
 	fn start(sessions: Sessions, src: &str, procs: usize, sleeps: usize) -> Self {
-		let spawner = NativeSpawner::new(SpawnConfig { sessions, ..SpawnConfig::default() });
+		Self::start_with_grace(sessions, SpawnConfig::DEFAULT_GRACE, src, procs, sleeps)
+	}
+
+	/// [`Case::start`] with the abandon escalation's `grace`.
+	fn start_with_grace(
+		sessions: Sessions,
+		grace: Duration,
+		src: &str,
+		procs: usize,
+		sleeps: usize,
+	) -> Self {
+		let spawner = NativeSpawner::new(SpawnConfig { sessions, grace, ..SpawnConfig::default() });
 		let hook = spawner.clone();
 		let mut host =
 			FakeHost::new().with_spawner(Box::new(move |spec: SpawnSpec<'_>| hook.spawn(spec)));
@@ -192,28 +207,28 @@ fn assert_killed_after_the_grace(case: &Case, sid: i32, group: &[ProcInfo]) -> D
 fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	// `sh` does not forward TERM to its children: they die only if the
 	// signal goes to the group.
-	let mut case =
-		Case::start(Sessions::Detach, "/bin/sh -c '/bin/sleep 30 & /bin/sleep 30; wait'", 3, 2);
+	let mut case = Case::start_with_grace(
+		Sessions::Detach,
+		TERM_GRACE,
+		"/bin/sh -c '/bin/sleep 30 & /bin/sleep 30; wait'",
+		3,
+		2,
+	);
 	let sid = case.leader();
 	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
-	// Seen gone by this thread, not by the escalation, whose late wake-up
-	// on a loaded host would read the session only after a slow exit.
 	until("the group terminated", || live_session(sid).is_empty());
-	let gone = Instant::now();
-	// TERM left nothing for KILL: no live process of the session remained
-	// when KILL was due and the sweep found nothing. Whether `killed` fired
-	// is not asserted: on a loaded host the waiter may record the leader's
-	// exit after the grace deadline.
-	let e = case.cleanup.spawner.settled_escalation(LONG);
-	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(&[]), None, Some(0));
-	let due = e.fired.as_ref().expect("the KILL step ran").due;
-	assert!(
-		gone < due,
-		"the group outlived the grace: gone {:?} after the drop",
-		gone - e.abandoned
-	);
-	eprintln!("detach, TERM honoured: cancel→Done {done:?}, KILL step {after:?} after the drop");
+	// TERM left nothing for KILL: the escalation, due a minute after the
+	// drop, had not begun its KILL step when the group was gone. It marks
+	// that step begun before it signals, so this holds however late the
+	// scan above saw the session empty, short of that minute.
+	// Whether the external still ran when the cancel dropped it is not
+	// asserted: the leader may already have exited from TERM before the
+	// drop (without the engine collecting it), so `abandon` takes the
+	// orphaned path and the escalation only sweeps, after the same grace.
+	let all = case.cleanup.spawner.escalations();
+	assert!(all.len() == 1 && all[0].scope == sid && all[0].kill_step.is_none(), "{all:?}");
+	eprintln!("detach, TERM honoured: cancel→Done {done:?}, group gone before the KILL step");
 	case.assert_clean(sid);
 }
 

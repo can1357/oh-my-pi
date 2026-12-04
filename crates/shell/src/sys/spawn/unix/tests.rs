@@ -766,9 +766,10 @@ fn abandon_ends_the_whole_group_before_kill_is_due() {
 	drop(p);
 	until("group terminated", || live_group(group).is_empty());
 	// TERM ended the whole group: the escalation's KILL step, due a minute
-	// after the drop, had not run when it was gone.
+	// after the drop, had not begun when it was gone. The step is marked
+	// begun before it signals, so an early KILL cannot hide in between.
 	let all = s.escalations();
-	assert!(all.len() == 1 && all[0].running && all[0].fired.is_none(), "{all:?}");
+	assert!(all.len() == 1 && all[0].running && all[0].kill_step.is_none(), "{all:?}");
 }
 
 #[test]
