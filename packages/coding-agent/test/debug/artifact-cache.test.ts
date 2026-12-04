@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { clearArtifactCache, getArtifactCacheStats } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
@@ -13,13 +14,15 @@ async function age(target: string, days: number): Promise<void> {
 	await fs.utimes(target, when, when);
 }
 
-/** `<root>/<project>/<session>.jsonl` plus its artifact dir holding one 5-byte file; every entry backdated by `days`. */
+/** `<root>/<project>/<session>.jsonl` plus one 5-byte spill in `local/`, all backdated by `days`. */
 async function session(root: string, project: string, name: string, days: number): Promise<string> {
 	const artifacts = path.join(root, project, name);
-	await fs.mkdir(artifacts, { recursive: true });
+	const local = path.join(artifacts, "local");
+	const spill = path.join(local, "1.log");
 	await Bun.write(`${artifacts}.jsonl`, "{}\n");
-	await Bun.write(path.join(artifacts, "bash-1.log"), "hello");
-	await age(path.join(artifacts, "bash-1.log"), days);
+	await Bun.write(spill, "hello");
+	await age(spill, days);
+	await age(local, days);
 	await age(`${artifacts}.jsonl`, days);
 	await age(artifacts, days);
 	return artifacts;
@@ -32,7 +35,7 @@ const exists = (target: string) =>
 	);
 
 describe("artifact cache", () => {
-	it("removes stale artifact dirs but keeps transcripts and project folders", async () => {
+	it("removes a stale session's spills and the folders they leave empty, but keeps transcripts and project folders", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const stale = await session(root, "-old-project", "stale", 60);
 		const fresh = await session(root, "-old-project", "fresh", 1);
@@ -51,10 +54,10 @@ describe("artifact cache", () => {
 		await age(`${resumed}.jsonl`, 0);
 
 		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
-		expect(await exists(path.join(resumed, "bash-1.log"))).toBe(true);
+		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(true);
 	});
 
-	it("reports artifact dirs, not transcripts, in the stats", async () => {
+	it("reports spills, not transcripts, in the stats", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		await session(root, "-a", "one", 40);
 		await session(root, "-b", "two", 2);
@@ -64,5 +67,489 @@ describe("artifact cache", () => {
 		expect(stats.count).toBe(2);
 		expect(stats.totalSize).toBe(10);
 		expect(Date.now() - (stats.oldestDate?.getTime() ?? 0)).toBeGreaterThan(39 * DAY_MS);
+	});
+
+	/**
+	 * Clearing a stale session removes current and legacy tool-output spills, a staging file,
+	 * and a clone's spill. It prunes the emptied clone directories and keeps transcripts,
+	 * non-spill files, spill names outside spill roots, and symlinks.
+	 */
+	it("removes only current and legacy tool-output spills from a stale session", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcriptName = "stale.jsonl";
+		const transcript = path.join(project, transcriptName);
+		const transcriptContent = '{"id":"stale"}\n';
+		const local = path.join(stale, "local");
+		const clone = path.join(stale, "Clone");
+		const cloneLocal = path.join(clone, "local");
+		const symlink = path.join(local, "4.log");
+		const spills = Object.entries({
+			"local/1.log": "Current tool output",
+			"2.bash.log": "Legacy tool output",
+			"local/1.log.tmp-0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c": "Staged tool output",
+			"Clone/local/3.log": "Cloned session tool output",
+		});
+		const keptFiles = Object.entries({
+			"Explore.jsonl": '{"id":"Explore"}\n',
+			"Explore/Explore.Helper.jsonl": '{"id":"Explore.Helper"}\n',
+			"Explore/Explore.Helper.md": "Nested subagent output\n",
+			"draft.txt": "Unsent prompt",
+			"btw-history/entry-1.json": '{"question":"Side question"}',
+			"local/PLAN.md": "Session plan\n",
+			"local/paste-1.md": "Pasted text\n",
+			"handoff-2026-10-01T10-00-00-000Z.md": "Saved handoff\n",
+			"local/notes.log": "Session notes\n",
+			"Clone.jsonl": '{"id":"Clone"}\n',
+			"notes/local/3.log": "Notes outside a spill root\n",
+		});
+		const files = [...keptFiles, ...spills];
+		await Bun.write(transcript, transcriptContent);
+		for (const [name, content] of files) {
+			await Bun.write(path.join(stale, name), content);
+		}
+		await fs.symlink("../draft.txt", symlink);
+
+		for (const [name] of files) {
+			await age(path.join(stale, name), 60);
+		}
+		await age(cloneLocal, 60);
+		await age(path.join(stale, "notes/local"), 60);
+		await age(path.join(stale, "btw-history"), 60);
+		await age(path.join(stale, "Explore"), 60);
+		await age(clone, 60);
+		await age(local, 60);
+		await age(path.join(stale, "notes"), 60);
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		expect(await exists(transcript), transcriptName).toBe(true);
+		expect(await Bun.file(transcript).text(), transcriptName).toBe(transcriptContent);
+		expect((await fs.lstat(symlink)).isSymbolicLink()).toBe(true);
+		for (const [name] of spills) {
+			expect(await exists(path.join(stale, name)), name).toBe(false);
+		}
+		expect(await exists(cloneLocal)).toBe(false);
+		expect(await exists(clone)).toBe(false);
+		expect(await exists(local)).toBe(true);
+		expect(await exists(stale)).toBe(true);
+		expect(result).toEqual({ removed: 4 });
+	});
+
+	it("counts only spills and agrees with the clear", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const fixtures: { name: string; days: number; spills: Record<string, string> }[] = [
+			{ name: "stale", days: 60, spills: { "local/1.log": "a", "local/2.log": "bb", "3.bash.log": "ccc" } },
+			{ name: "fresh", days: 1, spills: { "local/1.log": "dddd" } },
+			{ name: "older", days: 90, spills: {} },
+		];
+		const keptFiles = {
+			"draft.txt": "Unsent prompt",
+			"local/notes.log": "Session notes\n",
+		};
+		for (const { name, days, spills } of fixtures) {
+			const dir = path.join(project, name);
+			const transcript = `${dir}.jsonl`;
+			const when = new Date(now - days * DAY_MS);
+			await Bun.write(transcript, "{}\n");
+			for (const [file, content] of Object.entries({ ...keptFiles, ...spills })) {
+				const target = path.join(dir, file);
+				await Bun.write(target, content);
+				await fs.utimes(target, when, when);
+			}
+			await fs.utimes(path.join(dir, "local"), when, when);
+			await fs.utimes(transcript, when, when);
+			await fs.utimes(dir, when, when);
+		}
+
+		expect(await getArtifactCacheStats(root)).toEqual({
+			count: 4,
+			totalSize: 10,
+			oldestDate: new Date(now - 60 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 3 });
+		for (const { name } of fixtures) {
+			const transcript = `${path.join(project, name)}.jsonl`;
+			expect(await Bun.file(transcript).text()).toBe("{}\n");
+			for (const [file, content] of Object.entries(keptFiles)) {
+				expect(await Bun.file(path.join(project, name, file)).text(), `${name}/${file}`).toBe(content);
+			}
+		}
+	});
+
+	/** Clearing a stale session removes spill backups without touching files in symlinked folders. */
+	it("removes a spill's replacement backup and does not follow a symlinked folder", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const outside = await tempDir("omp-artifact-cache-outside-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const local = path.join(stale, "local");
+		const backup = path.join(local, "1.log.4242.0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c.bak");
+		const draft = path.join(stale, "draft.txt");
+		const linked = path.join(stale, "Linked");
+		const linkedTranscript = `${linked}.jsonl`;
+		const outsideLocal = path.join(outside, "local");
+		const outsideSpill = path.join(outsideLocal, "5.log");
+		const outsideContent = "Tool output outside the sessions root";
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		await Bun.write(backup, "Spill replacement backup");
+		await Bun.write(draft, "Unsent prompt");
+		await Bun.write(linkedTranscript, '{"id":"Linked"}\n');
+		await Bun.write(outsideSpill, outsideContent);
+		await fs.symlink(outside, linked, "dir");
+
+		for (const target of [backup, draft, linkedTranscript, local, transcript, stale, project, root]) {
+			await age(target, 60);
+		}
+		for (const target of [outsideSpill, outsideLocal, outside]) {
+			await age(target, 60);
+		}
+
+		const result = await clearArtifactCache(root, 30);
+
+		expect(await exists(backup), path.basename(backup)).toBe(false);
+		expect(result).toEqual({ removed: 1 });
+		expect(await Bun.file(outsideSpill).text()).toBe(outsideContent);
+		expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
+		expect(await exists(draft)).toBe(true);
+		expect(await exists(linkedTranscript)).toBe(true);
+	});
+
+	/** Clearing a stale session keeps user files outside spill roots even when they resemble a nested session. */
+	it("does not take a folder beside a .jsonl file outside a spill root for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const spill = path.join(stale, "local/1.log");
+		const keptFiles = Object.entries({
+			"local/report.jsonl": '{"report":"local"}\n',
+			"local/report/local/1.log": "Local report log",
+			"notes/report.jsonl": '{"report":"notes"}\n',
+			"notes/report/2.bash.log": "Notes report log",
+		});
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		await Bun.write(spill, "Tool output");
+		for (const [name, content] of keptFiles) {
+			await Bun.write(path.join(stale, name), content);
+		}
+
+		await age(spill, 60);
+		for (const [name] of keptFiles) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const directory of ["local/report/local", "local/report", "notes/report", "local", "notes"]) {
+			await age(path.join(stale, directory), 60);
+		}
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		expect(await exists(spill)).toBe(false);
+		expect(result).toEqual({ removed: 1 });
+	});
+
+	/**
+	 * A folder is the root's `local/` only by its exact name. A clone folder named `Local` beside
+	 * `Local.jsonl` is no spill root either, because no folder named `local`, in any case, is one.
+	 */
+	it("matches local/ by its exact name and keeps a clone folder named Local", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const spills = ["local/1.log"];
+		const keptFiles = Object.entries({
+			"local/2.bash.log": "Agent-written log",
+			"Local.jsonl": '{"id":"Local"}\n',
+			"Local/local/3.log": "Tool output",
+		});
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		for (const name of spills) {
+			await Bun.write(path.join(stale, name), "Tool output");
+		}
+		for (const [name, content] of keptFiles) {
+			await Bun.write(path.join(stale, name), content);
+		}
+
+		for (const name of spills) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const [name] of keptFiles) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const directory of ["Local/local", "Local", "local"]) {
+			await age(path.join(stale, directory), 60);
+		}
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		for (const name of spills) {
+			expect(await exists(path.join(stale, name)), name).toBe(false);
+		}
+		expect(result).toEqual({ removed: 1 });
+	});
+
+	/** Count an in-tree spill once and prune its empty local directory without removing notes. */
+	it("treats a spill root named ..child as inside the session folder", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const child = path.join(stale, "..child");
+		const childTranscript = `${child}.jsonl`;
+		const local = path.join(child, "local");
+		const spill = path.join(local, "1.log");
+		const notes = path.join(child, "notes.txt");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(childTranscript, '{"type":"session","id":"dotdot-child"}\n');
+		await Bun.write(spill, "hello");
+		await Bun.write(notes, "Session notes");
+		for (const target of [spill, notes, childTranscript, local, child, project, root, transcript, stale]) {
+			await age(target, 60);
+		}
+
+		expect(await getArtifactCacheStats(root)).toMatchObject({ count: 1, totalSize: 5 });
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(local)).toBe(false);
+		expect(await exists(child)).toBe(true);
+		expect(await Bun.file(notes).text()).toBe("Session notes");
+	});
+
+	/** A recent subagent transcript keeps the whole session fresh for clearing and stats. */
+	it("keeps a session whose resumed subagent wrote its transcript recently", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const spill = path.join(stale, "local", "1.log");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(spill, "hello");
+		await Bun.write(path.join(stale, "Explore.jsonl"), '{"id":"Explore"}\n');
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
+		expect(await exists(spill)).toBe(true);
+		const stats = await getArtifactCacheStats(root);
+		expect(stats.count).toBe(1);
+		expect(stats.oldestDate?.getTime() ?? 0).toBeGreaterThan(Date.now() - DAY_MS);
+	});
+
+	/** Clearing a stale session leaves files in the folder beside an advisor transcript untouched. */
+	it("does not take an advisor transcript's folder for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const advisorTranscript = path.join(stale, "__advisor.jsonl");
+		const advisorDir = path.join(stale, "__advisor");
+		const advisorLocal = path.join(advisorDir, "local");
+		const advisorOutput = path.join(advisorLocal, "1.log");
+		const advisorContent = "Advisor notes";
+		const local = path.join(stale, "local");
+		const spill = path.join(local, "2.log");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(advisorTranscript, "{}\n");
+		await Bun.write(advisorOutput, advisorContent);
+		await Bun.write(spill, "Tool output");
+		for (const target of [
+			advisorTranscript,
+			advisorOutput,
+			spill,
+			advisorLocal,
+			advisorDir,
+			local,
+			transcript,
+			stale,
+		]) {
+			await age(target, 60);
+		}
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(spill)).toBe(false);
+		expect(await exists(advisorOutput)).toBe(true);
+		expect(await Bun.file(advisorOutput).text()).toBe(advisorContent);
+	});
+
+	/** Clearing a stale session leaves files in the folder beside a `.bak` transcript untouched. */
+	it("does not take a .bak transcript's folder for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const local = path.join(stale, "local");
+		const spill = path.join(local, "2.log");
+		const subagentTranscript = path.join(stale, "Explore.jsonl");
+		const subagentDir = path.join(stale, "Explore");
+		const subagentLocal = path.join(subagentDir, "local");
+		const subagentSpill = path.join(subagentLocal, "3.log");
+		const backupTranscript = path.join(stale, "draft.bak.jsonl");
+		const backupDir = path.join(stale, "draft.bak");
+		const backupLocal = path.join(backupDir, "local");
+		const backupOutput = path.join(backupLocal, "1.log");
+		const backupContent = "backup draft";
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(spill, "session");
+		await Bun.write(subagentTranscript, "{}\n");
+		await Bun.write(subagentSpill, "subagent");
+		await Bun.write(backupTranscript, "{}\n");
+		await Bun.write(backupOutput, backupContent);
+		for (const target of [
+			spill,
+			subagentTranscript,
+			subagentSpill,
+			backupTranscript,
+			backupOutput,
+			local,
+			subagentLocal,
+			subagentDir,
+			backupLocal,
+			backupDir,
+			transcript,
+			stale,
+		]) {
+			await age(target, 60);
+		}
+
+		expect(await getArtifactCacheStats(root)).toMatchObject({ count: 2, totalSize: 15 });
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 2 });
+		expect(await exists(spill)).toBe(false);
+		expect(await exists(subagentSpill)).toBe(false);
+		expect(await Bun.file(backupOutput).text()).toBe(backupContent);
+	});
+
+	/**
+	 * A folder named `local`, in any case, is never a clone's spill root. A clone or subagent with the id
+	 * `local` writes `local.jsonl` beside the session's `local/`, and on a case-insensitive volume the
+	 * session's `local/` keeps the stored name of a clone folder titled `Local` that was made first.
+	 */
+	it("never takes a folder named local for a clone's spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const sessions = {
+			"clone-id": {
+				spills: ["local/1.log"],
+				kept: {
+					"local.jsonl": '{"id":"local"}\n',
+					"local/2.bash.log": "Agent-written log",
+					"local/report.jsonl": '{"id":"report"}\n',
+					"local/report/3.bash.log": "Agent-written log",
+				},
+			},
+			"clone-title": {
+				spills: [],
+				kept: {
+					"Local.jsonl": '{"id":"Local"}\n',
+					"Local/1.log": "Tool output",
+					"Local/2.bash.log": "Agent-written log",
+				},
+			},
+		};
+
+		for (const [name, { spills, kept }] of Object.entries(sessions)) {
+			const session = path.join(project, name);
+			await Bun.write(`${session}.jsonl`, `{"id":"${name}"}\n`);
+			for (const file of spills) {
+				await Bun.write(path.join(session, file), "Tool output");
+			}
+			for (const [file, content] of Object.entries(kept)) {
+				await Bun.write(path.join(session, file), content);
+			}
+		}
+		for (const entry of await fs.readdir(root, { recursive: true })) {
+			await age(path.join(root, entry), 60);
+		}
+		await age(root, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, { spills, kept }] of Object.entries(sessions)) {
+			const session = path.join(project, name);
+			for (const [file, content] of Object.entries(kept)) {
+				const target = path.join(session, file);
+				expect(await exists(target), `${name}/${file}`).toBe(true);
+				expect(await Bun.file(target).text(), `${name}/${file}`).toBe(content);
+			}
+			for (const file of spills) {
+				expect(await exists(path.join(session, file)), `${name}/${file}`).toBe(false);
+			}
+		}
+		expect(result).toEqual({ removed: 1 });
+	});
+
+	/**
+	 * On Windows a session whose `<session>/local` reaches 180 characters spills into `%TEMP%/omp-local/<session id>`.
+	 * The stats and the clear read only the sessions folder, so they leave those spills alone.
+	 */
+	it("keeps spills in a temporary local root out of the stats and the clear", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const id = crypto.randomUUID();
+		const dir = path.join(root, "-project", `long-${"x".repeat(140)}`);
+		const transcript = `${dir}.jsonl`;
+		const legacySpill = path.join(dir, "2.bash.log");
+		const external = path.join(os.tmpdir(), "omp-local", id);
+		const externalSpill = path.join(external, "1.log");
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platformDescriptor) throw new Error("process.platform descriptor is unavailable");
+		try {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(transcript, `${JSON.stringify({ type: "session", id })}\n`);
+			await Bun.write(legacySpill, "bb");
+			await Bun.write(externalSpill, "a");
+			const when = new Date(now - 60 * DAY_MS);
+			for (const target of [externalSpill, external, legacySpill, transcript, dir]) {
+				await fs.utimes(target, when, when);
+			}
+			Object.defineProperty(process, "platform", { ...platformDescriptor, value: "win32" });
+
+			expect(await getArtifactCacheStats(root)).toEqual({
+				count: 1,
+				totalSize: 2,
+				oldestDate: new Date(now - 60 * DAY_MS),
+			});
+			expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+			expect(await exists(legacySpill)).toBe(false);
+			expect(await exists(externalSpill)).toBe(true);
+			expect(await Bun.file(externalSpill).text()).toBe("a");
+		} finally {
+			Object.defineProperty(process, "platform", platformDescriptor);
+			await fs.rm(external, { recursive: true, force: true });
+		}
 	});
 });
