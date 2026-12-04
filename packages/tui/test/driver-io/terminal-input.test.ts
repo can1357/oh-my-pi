@@ -147,6 +147,12 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(() => live.input.stop()).toThrow("boom");
 	});
 
+	it("ignores Bun's plain setRawMode errno error (no .code) on a closed terminal", async () => {
+		const h = await started();
+		h.stdin.rawError = new Error("setRawMode failed with errno: 9");
+		await h.input.stop();
+	});
+
 	it("restores the terminal, DEC 2027 included, on process exit while running", () => {
 		const h = begin();
 		h.feed("\x1b[?2027;2$y");
