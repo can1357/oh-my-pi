@@ -20,10 +20,10 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import type { Skill } from "../extensibility/skills";
+import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createAgentSession, discoverSkills } from "../sdk";
+import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
@@ -245,20 +245,22 @@ export function createPersistedSubagentReviverFactory(
 /**
  * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
  * discovery finds under the names `session_init.skills` recorded, each in `hiddenSkills` kept unlisted. A skill
- * removed since is gone.
+ * removed since is gone. The discovery runs outside createAgentSession's extension-root scope, so it takes the live
+ * owner's roots, as `rediscoverHostSkills` does, to find skills of explicit and configured extension packages.
  */
 async function narrowedSkills(
 	names: readonly string[],
 	hidden: readonly string[] | undefined,
-	cwd: string,
-	settings: Settings,
+	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
 	const kept = new Set(names);
 	const unlisted = new Set(hidden);
-	const { skills } = await discoverSkills(cwd, undefined, {
-		...cfgSkills.get(settings),
-		disabledExtensions: cfgDisabledExtensions.get(settings),
+	const { skills } = await loadSkills({
+		...cfgSkills.get(discovery.settings),
+		cwd: discovery.cwd,
+		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
+		extensionRoots: discovery.extensionRoots,
 	});
 	return skills
 		.filter(skill => kept.has(skill.name))
@@ -452,7 +454,13 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
-		const skills = init.skills && (await narrowedSkills(init.skills, init.hiddenSkills, cwd, subagentSettings));
+		const skills =
+			init.skills &&
+			(await narrowedSkills(init.skills, init.hiddenSkills, {
+				cwd,
+				settings: subagentSettings,
+				extensionRoots: spec.extensionRoots(),
+			}));
 		({ session } = await createAgentSession({
 			cwd,
 			costGate: spec.costGate,

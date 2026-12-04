@@ -222,6 +222,29 @@ describe("discoverAgents", () => {
 		expect(collide?.filePath).toBe(path.join(cliExt, "agents", "collide.md"));
 	});
 
+	// An extension package keeps the OMP dialect, but Claude Code's `skills` preloads skills rather than limiting them,
+	// so a package whose manifest declares the Claude format drops it as a Claude plugin root does.
+	test.each([
+		{ manifest: "none", expectedSkills: ["alpha", "review-*"] },
+		{ manifest: "claude", expectedSkills: undefined },
+	] as const)("an extension package's agent keeps `skills` unless its manifest is Claude's ($manifest)", async row => {
+		const ext = path.join(tempHome, "skills-ext");
+		await writeAgent(
+			ext,
+			"ext-probe",
+			markdown("ext-probe", "Extension probe.", "body", undefined, undefined, "alpha, review-*"),
+		);
+		if (row.manifest === "claude") {
+			await Bun.write(path.join(ext, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "skills-ext" }));
+		}
+		injectOmpExtensionCliRoots([ext], tempHome, projectDir);
+
+		const { agents } = await discoverAgents(projectDir, tempHome);
+		const found = agents.find(agent => agent.name === "ext-probe");
+		if (!found) throw new Error("Expected extension package agent");
+		expect(found.skills).toEqual(row.expectedSkills && [...row.expectedSkills]);
+	});
+
 	test("explicit-only CLI roots expose only explicitly named package agents", async () => {
 		const staleExt = path.join(tempHome, "stale-ext");
 		const explicitExt = path.join(tempHome, "explicit-ext");
