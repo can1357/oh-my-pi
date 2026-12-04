@@ -1,6 +1,8 @@
-import { truncate, untilAborted } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
 import { markHandled } from "../run-scope";
+import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { truncateToWidth } from "../../utils/text-width";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
 	type AriaSnapshotOptions,
@@ -154,10 +156,8 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** The most frames, and the longest URL and name, a `tab.frame()` refusal lists; `tab.frames()` returns them in full. */
+/** The most frames a `tab.frame()` refusal lists; `tab.frames()` returns them all in full. */
 const LISTED_FRAMES = 10;
-const LISTED_URL_CHARS = 200;
-const LISTED_NAME_CHARS = 80;
 
 /**
  * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
@@ -191,14 +191,14 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 			label = `${parsed.origin}${parsed.pathname}${cut}`;
 		} else if (parsed?.protocol === "about:") label = `about:${parsed.pathname}${cut}`;
 		else label = parsed ? `${parsed.protocol}…` : "";
-		if (label !== frame.url || label.length > LISTED_URL_CHARS || frame.name.length > LISTED_NAME_CHARS) {
-			shortened = true;
-		}
-		const name = frame.name ? `name ${JSON.stringify(truncate(frame.name, LISTED_NAME_CHARS))}, ` : "";
-		return `- ${name}${truncate(label, LISTED_URL_CHARS)}`;
+		const quotedName = frame.name ? JSON.stringify(frame.name) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.CONTENT);
+		const url = truncateToWidth(label, TRUNCATE_LENGTHS.LONG);
+		if (url !== frame.url || name !== quotedName) shortened = true;
+		return `- ${name ? `name ${name}, ` : ""}${url}`;
 	});
 	if (frames.length > LISTED_FRAMES) lines.push(`- and ${frames.length - LISTED_FRAMES} more`);
-	if (shortened) lines.push("tab.frames() lists every frame with its full URL.");
+	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
 	return lines.join("\n");
 }
 
