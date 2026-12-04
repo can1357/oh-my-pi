@@ -1,7 +1,8 @@
 /**
- * A saved session whose file is removed just before it opens, on `--continue` (the newest session, and a moved
- * project's re-root) and RPC `switch_session`: the resume fails with the resume error, and no new session starts in
- * the removed `<timestamp>_<id>.jsonl` file.
+ * A saved session whose file is removed just before it opens. `--continue` (the newest session, and a moved
+ * project's re-root) picked that session itself, so it passes it over, as it passes over one open in another
+ * process: it resumes the next session, or starts a new session at its own path. RPC `switch_session` names its
+ * session, so it fails with the resume error. No new session starts in the removed `<timestamp>_<id>.jsonl` file.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -10,11 +11,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import {
+	type OpenOutcome,
 	openWithFileRemoved,
 	outcomeOf,
 	sessionFilesUnder,
@@ -33,9 +35,19 @@ const args = (overrides: Partial<Args>): Args => ({
 	...overrides,
 });
 
-const notFound = (file: string, name = SessionResolutionError.name) => ({
-	error: `${name}: Session "${file}" not found.`,
+const notFound = (file: string) => ({
+	error: `SessionFileNotFoundError: Session "${file}" not found.`,
 });
+
+/** Whether `outcome` is a new session, with an id other than `removedId`, in a file named by its own id. */
+function newSessionOf(outcome: OpenOutcome, removedId: string) {
+	const match = "resolved" in outcome ? /^session (\S+) in (\S+)$/.exec(outcome.resolved) : null;
+	return {
+		error: "error" in outcome ? outcome.error : undefined,
+		newId: !!match && match[1] !== removedId,
+		nameCarriesId: !!match && match[2].endsWith(`_${match[1]}.jsonl`),
+	};
+}
 
 describe("--continue", () => {
 	let temp: TempDir;
@@ -57,14 +69,31 @@ describe("--continue", () => {
 		expect(outcome).toEqual({ resolved: `session ${stored.id} in ${path.basename(stored.file)}` });
 	});
 
-	it("fails when the newest session's file is removed before it opens", async () => {
+	it("resumes the next session when the newest session's file is removed before it opens", async () => {
+		const older = await storeSession(cwd, sessionDir);
+		const past = new Date(Date.now() - 60_000);
+		fs.utimesSync(older.file, past, past);
+		const newest = await storeSession(cwd, sessionDir);
+		const { removed, outcome } = await openWithFileRemoved(newest.file, "setSessionFile", () =>
+			createSessionManager(args({ continue: true, sessionDir }), cwd, stubSettings),
+		);
+		expect({ removed, outcome, sessionFiles: sessionFilesUnder(sessionDir) }).toEqual({
+			removed: [path.basename(newest.file)],
+			outcome: { resolved: `session ${older.id} in ${path.basename(older.file)}` },
+			sessionFiles: [path.basename(older.file)],
+		});
+	});
+
+	it("starts a new session at its own path when the only session's file is removed before it opens", async () => {
 		const stored = await storeSession(cwd, sessionDir);
 		const { removed, outcome } = await openWithFileRemoved(stored.file, "setSessionFile", () =>
 			createSessionManager(args({ continue: true, sessionDir }), cwd, stubSettings),
 		);
-		expect({ removed, outcome, sessionFiles: sessionFilesUnder(sessionDir) }).toEqual({
+		expect({ removed, ...newSessionOf(outcome, stored.id), sessionFiles: sessionFilesUnder(sessionDir) }).toEqual({
 			removed: [path.basename(stored.file)],
-			outcome: notFound(stored.file),
+			error: undefined,
+			newId: true,
+			nameCarriesId: true,
 			sessionFiles: [],
 		});
 	});
@@ -108,14 +137,16 @@ describe("--continue after the project directory moved", () => {
 		expect(outcome).toEqual({ resolved: `session ${stored.id} in ${path.basename(stored.file)}` });
 	});
 
-	it("fails when the moved session's file is removed before it opens", async () => {
+	it("starts a new session when the moved session's file is removed before it opens", async () => {
 		const stored = await storeAndMove();
 		const { removed, outcome } = await openWithFileRemoved(stored.file, "open", () =>
 			createSessionManager(args({ continue: true }), cwdB, stubSettings),
 		);
-		expect({ removed, outcome, sessionFiles: sessionFilesUnder(root) }).toEqual({
+		expect({ removed, ...newSessionOf(outcome, stored.id), sessionFiles: sessionFilesUnder(root) }).toEqual({
 			removed: [path.basename(stored.file)],
-			outcome: notFound(stored.file),
+			error: undefined,
+			newId: true,
+			nameCarriesId: true,
 			sessionFiles: [],
 		});
 	});
@@ -162,7 +193,7 @@ describe("RPC switch_session", () => {
 			modelRequests: live.modelRequests(),
 		}).toEqual({
 			removed: [path.basename(stored.file)],
-			outcome: notFound(stored.file, "SessionFileNotFoundError"),
+			outcome: notFound(stored.file),
 			sessionFile: current,
 			sessionFiles: [],
 			modelRequests: 0,

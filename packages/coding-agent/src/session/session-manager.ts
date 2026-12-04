@@ -5064,6 +5064,8 @@ export class SessionManager {
 	 * ({@link SessionStorage.isSessionOwnedElsewhere}) is passed over for the
 	 * newest one in the directory nobody else writes; resuming it would
 	 * duplicate the running conversation into a sibling on the first write.
+	 * A session whose file is removed between the pick and the open is passed
+	 * over the same way; none is ever started in the removed file.
 	 *
 	 * When the chosen session's conversation went on in another file (it moved
 	 * off its file; see `findSessionContinuation`), this opens the copy to
@@ -5074,9 +5076,6 @@ export class SessionManager {
 	 * file time, and a process writes its exit record or an idle cache refresh
 	 * long after its last turn, so the pick can be any copy
 	 * ({@link findRecentSessionContinuation}).
-	 *
-	 * @throws SessionFileNotFoundError when the session it picked is removed before it opens, instead of
-	 *   starting a new session in the removed file.
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -5159,30 +5158,34 @@ export class SessionManager {
 					// The breadcrumb names this session, as a file named to `--resume` is named.
 					const continuation = await findSessionContinuation(breadcrumb.sessionFile, storage);
 					const moved = continuation?.session.path ?? breadcrumb.sessionFile;
-					let manager: SessionManager;
+					let manager: SessionManager | undefined;
 					try {
 						manager = await SessionManager.open(moved, undefined, storage, {
 							initialCwd: breadcrumbCwd,
 							throwIfMissing: true,
 						});
 					} catch (err) {
-						if (isEnoent(err) || isEnotdir(err)) throw new SessionFileNotFoundError(moved);
-						throw err;
+						if (!isEnoent(err) && !isEnotdir(err)) throw err;
+						// Removed before it opened: there is nothing to move, so
+						// continue as if no move were possible.
+						logger.warn("Not re-rooting moved session: its file is gone", { sessionFile: moved });
 					}
-					try {
-						await manager.moveTo(cwd, sessionDir);
-						if (continuation) options.onSessionContinuation?.(continuation);
-						return manager;
-					} catch (err) {
-						if (!(err instanceof SessionMoveRefusedError)) throw err;
-						// Another live omp process still writes the session (the
-						// project was renamed under it): leave it there and continue
-						// as if no move were possible.
-						logger.warn("Not re-rooting moved session: it is open in another omp process", {
-							from: breadcrumbCwd,
-							to: resolvedCwd,
-						});
-						await manager.close();
+					if (manager) {
+						try {
+							await manager.moveTo(cwd, sessionDir);
+							if (continuation) options.onSessionContinuation?.(continuation);
+							return manager;
+						} catch (err) {
+							if (!(err instanceof SessionMoveRefusedError)) throw err;
+							// Another live omp process still writes the session (the
+							// project was renamed under it): leave it there and continue
+							// as if no move were possible.
+							logger.warn("Not re-rooting moved session: it is open in another omp process", {
+								from: breadcrumbCwd,
+								to: resolvedCwd,
+							});
+							await manager.close();
+						}
 					}
 				} else if (candidateForMove) {
 					logger.warn(
@@ -5195,8 +5198,8 @@ export class SessionManager {
 			}
 		}
 
-		/** The copy of `picked` to resume, or undefined while another omp process writes it. */
-		const resumableCopy = async (picked: string): Promise<string | undefined> => {
+		/** The copy of `picked` to resume and its continuation, or undefined while another omp process writes it. */
+		const resumableCopy = async (picked: string) => {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(picked) === path.resolve(breadcrumb.sessionFile);
 			const continuation = fromBreadcrumb
 				? await findSessionContinuation(picked, storage)
@@ -5206,25 +5209,37 @@ export class SessionManager {
 				logger.debug("Not continuing a session another omp process writes", { sessionFile: resumable });
 				return undefined;
 			}
-			if (continuation) options.onSessionContinuation?.(continuation);
-			return resumable;
+			return { resumable, continuation };
 		};
 
-		let resumed = chosenSession ? await resumableCopy(chosenSession) : undefined;
-		// Nothing picked yet, or another process writes the pick: the newest
-		// session nobody else writes. `null` means the directory holds none.
-		if (resumed === undefined && chosenSession !== null) {
+		const manager = new SessionManager(cwd, dir, true, storage);
+		/** Opens the copy of `picked`; false when another omp process writes it or its file is gone. */
+		const resume = async (picked: string): Promise<boolean> => {
+			const copy = await resumableCopy(picked);
+			if (!copy) return false;
+			try {
+				await manager.setSessionFile(copy.resumable);
+			} catch (err) {
+				if (!(err instanceof SessionFileNotFoundError)) throw err;
+				// Removed after the pick: passed over, as a session removed before the listing is.
+				logger.debug("Not continuing a session whose file is gone", { sessionFile: copy.resumable });
+				return false;
+			}
+			if (copy.continuation) options.onSessionContinuation?.(copy.continuation);
+			return true;
+		};
+
+		if (chosenSession && (await resume(chosenSession))) return manager;
+		// Nothing picked yet, or the pick is written by another process or gone:
+		// the newest session left. `null` means the directory holds none.
+		if (chosenSession !== null) {
 			const skipped = chosenSession ? path.resolve(chosenSession) : undefined;
 			for (const session of await listSessions(dir, storage)) {
 				if (isEmptySession(session) || path.resolve(session.path) === skipped) continue;
-				resumed = await resumableCopy(session.path);
-				if (resumed !== undefined) break;
+				if (await resume(session.path)) return manager;
 			}
 		}
-
-		const manager = new SessionManager(cwd, dir, true, storage);
-		if (resumed) await manager.setSessionFile(resumed);
-		else manager.#resetToNewSession();
+		manager.#resetToNewSession();
 		return manager;
 	}
 
