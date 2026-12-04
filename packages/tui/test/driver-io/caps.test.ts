@@ -124,7 +124,7 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "tmux", TMUX: "/tmp/t,1,0" }, true],
 	] as const)("replays prompt marks for %j: %s", (env, expected) => {
 		const { identity } = detectTerminal(env, { platform: "darwin", tmux: () => null });
-		expect(replaysPromptMarks(identity, env)).toBe(expected);
+		expect(replaysPromptMarks(identity)).toBe(expected);
 	});
 });
 
