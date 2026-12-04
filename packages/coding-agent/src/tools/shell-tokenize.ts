@@ -48,12 +48,30 @@ export interface ShellLexOptions {
  * only trusted one reading could be hidden behind a construct that another shell, or another
  * option, parses differently; trying all of them can only add matches, never remove one.
  */
-export const CONSERVATIVE_SHELL_LEX_VARIANTS: readonly ShellLexOptions[] = [
+const CONSERVATIVE_SHELL_LEX_VARIANTS: readonly ShellLexOptions[] = [
 	{},
 	{ ansiC: false },
 	{ comments: false },
 	{ ansiC: false, comments: false },
 ];
+
+/**
+ * The segments of every reading of `command`, for callers that must not miss a command an approval
+ * rule or a cache invalidation cares about: each dialect reading is tried, and so is every line on
+ * its own when a here-doc may be present. The tokenizer cannot see a here-doc body, and a quote
+ * inside one would otherwise swallow the commands after it. Extra readings only add segments (each
+ * distinct one once), so over-matching costs a prompt or a refetch and never hides a command.
+ */
+export function tokenizeConservativeShellSegments(command: string): string[][] {
+	const texts = command.includes("<<") ? [command, ...command.split("\n")] : [command];
+	const segments = new Map<string, string[]>();
+	for (const text of texts) {
+		for (const variant of CONSERVATIVE_SHELL_LEX_VARIANTS) {
+			for (const words of tokenizeShellSegments(text, variant)) segments.set(JSON.stringify(words), words);
+		}
+	}
+	return [...segments.values()];
+}
 
 /** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
 export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
