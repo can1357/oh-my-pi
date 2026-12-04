@@ -1621,7 +1621,7 @@ customElements.define("x-closed", class extends HTMLElement {
 	constructor() {
 		super();
 		const root = this.attachShadow({ mode: "closed" });
-		root.innerHTML = '<label><input type="checkbox">closed around</label> <input type="checkbox" id="in" style="pointer-events:none"><label for="in">closed hidden for</label>';
+		root.innerHTML = '<label><input type="checkbox">closed around</label> <input type="checkbox" id="in" style="pointer-events:none"><label for="in">closed hidden for</label> <div style="position:relative;height:20px"><input type="checkbox" id="cut" style="position:absolute;left:10px;top:10px;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0"></div><label for="cut">closed clipped for</label>';
 		window.closedInputs = root.querySelectorAll("input");
 	}
 });
@@ -1649,7 +1649,7 @@ return await tab.evaluate(refusals => ({
 			checked: [true, true, true, true, true, true, true, true, true, false, false, true],
 			// One trusted change per click: each one really reached its input.
 			changes: 10,
-			closed: [true, true],
+			closed: [true, true, true],
 			links: 0,
 			notesFocused: false,
 			veiled: expect.stringContaining("blocked: covered by <div#veil>"),
@@ -1695,22 +1695,37 @@ return await tab.evaluate(refusals => ({
 			// #managed's label cancels its click and sets the box itself, so no click reaches the input.
 			await page.setContent(`<input type="checkbox" id="managed" style="pointer-events:none">
 <label for="managed" onclick="event.preventDefault(); managed.checked = !managed.checked">Managed</label>`);
-			const label = (
-				await page.evaluateHandle(`(() => {
+			// In closed shadow roots, where the window's event path names only the host: a label its own checkbox lies
+			// over, and a hidden checkbox whose root stops every pointer event before it reaches the label or the box.
+			const [label, stopped] = await Promise.all(
+				[
+					`<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>`,
+					`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Stopped</label>`,
+				].map(async (html, index) =>
+					(
+						await page.evaluateHandle(
+							`(() => {
 	const root = document.body.appendChild(document.createElement("div")).attachShadow({ mode: "closed" });
-	root.innerHTML = '<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>';
-	window.overBox = root.querySelector("input");
-	return root.querySelector("label");
-})()`)
-			).asElement();
+	root.innerHTML = ${JSON.stringify(html)};
+	for (const type of ["pointerdown", "mousedown", "click"]) root.addEventListener(type, event => ${index} && event.stopPropagation(), true);
+	(window.boxes ??= []).push(root.querySelector("input"));
+	return root.querySelector(${index} ? "input" : "label");
+})()`,
+						)
+					).asElement(),
+				),
+			);
 			const managed = await page.$("#managed");
-			if (!label || !managed) throw new Error("fixture missing");
-			// The input, not the label, takes the press, and the window only sees the host: nothing but the control's
-			// own listener can confirm the click.
+			if (!label || !stopped || !managed) throw new Error("fixture missing");
 			await clickElement(label as ElementHandle, "label");
+			await clickElement(stopped as ElementHandle, "stopped");
 			await clickElement(managed, "managed");
-			expect(await page.evaluate("[window.overBox.checked, managed.checked]")).toEqual([true, true]);
-			await Promise.all([label.dispose(), managed.dispose()]);
+			expect(await page.evaluate("[...window.boxes.map(box => box.checked), managed.checked]")).toEqual([
+				true,
+				true,
+				true,
+			]);
+			await Promise.all([label.dispose(), stopped.dispose(), managed.dispose()]);
 		});
 	}, 30_000);
 
