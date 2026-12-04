@@ -2984,15 +2984,16 @@ export class WorkerCore {
 		const opTimeout = capped ? AbortSignal.timeout(perOpTimeoutMs) : undefined;
 		const opSignal = opTimeout ? AbortSignal.any([cellSignal, opTimeout]) : cellSignal;
 		const selector = opts?.selector;
-		const watchdog =
-			selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
-				? { selector, afterMs: opts.zeroMatchAfterMs }
-				: undefined;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
 		// the finally (stops the watchdog's polling once the op settles either way).
 		const earlyAc = new AbortController();
 		const dialogs = opts?.dialog ? this.#dialogs : undefined;
 		try {
+			// Inside the try, so a selector `parseAriaRefSelector` refuses still leaves the in-flight list.
+			const watchdog =
+				selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
+					? { selector, afterMs: opts.zeroMatchAfterMs }
+					: undefined;
 			const openDialog = dialogs?.state();
 			if (openDialog?.open) throw dialogBlocksPageError(label, openDialog, "is open");
 			// A download this op starts before a pending `waitForDownload()` has enabled
@@ -3069,9 +3070,9 @@ export class WorkerCore {
 		const resolved = normalizeSelector(selector);
 		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
 		// A handler's query would only repeat the wait's own work, in the top document rather than the wait's frame.
-		if (parseOnly && QUERY_HANDLER_SELECTOR_RE.test(resolved)) return await new Promise<never>(() => {});
+		const probes = !parseOnly || !QUERY_HANDLER_SELECTOR_RE.test(resolved);
 		const deadline = Date.now() + afterMs;
-		while (!signal.aborted) {
+		while (probes && !signal.aborted) {
 			let count: number | null = null;
 			try {
 				if (parseOnly) {
