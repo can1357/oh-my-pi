@@ -364,9 +364,13 @@ describe("browser targets with the relay", () => {
 	});
 
 	it("rejects a configured relay URL that names no address", async () => {
-		await expect(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })).rejects.toThrow(
-			/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
-		);
+		expect(
+			await rejectionOf(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })),
+		).toMatchObject({
+			message: expect.stringMatching(
+				/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
+			),
+		});
 	});
 
 	it("names a native host launcher that cannot run, and every repair, when no relay is found", async () => {
@@ -384,6 +388,13 @@ describe("browser targets with the relay", () => {
 			const launcher = relayNativeHostLauncher();
 			await fs.mkdir(path.dirname(launcher), { recursive: true });
 			await Bun.write(launcher, "");
+			if (process.platform !== "win32") {
+				// The shell reads the script, so an execute-only launcher cannot run either.
+				await fs.chmod(launcher, 0o100);
+				expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+					message: expect.stringMatching(/ no runnable native host launcher at ~/),
+				});
+			}
 			await fs.chmod(launcher, 0o700);
 			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
 				message: expect.stringMatching(
