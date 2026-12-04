@@ -62,7 +62,8 @@ export function fastembedRuntimeInstallPlan(): FastembedRuntimeInstallPlan {
 			// onnxruntime-node's postinstall downloads the CUDA EP from GitHub even without a GPU, and a missing
 			// release asset fails the whole install. The CPU binaries ship in the npm package, so skip the CUDA
 			// download unless the user set the variable themselves (#21731).
-			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: $env.ONNXRUNTIME_NODE_INSTALL_CUDA ?? "skip" },
+			// onnxruntime-node's install script treats an empty value as unset and downloads CUDA.
+			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: $env.ONNXRUNTIME_NODE_INSTALL_CUDA || "skip" },
 		},
 	};
 }
