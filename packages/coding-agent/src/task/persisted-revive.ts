@@ -39,6 +39,7 @@ import {
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
+	MEMORY_OFF_SETTINGS,
 	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	softRequestBudgetFor,
@@ -364,6 +365,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const subagentSettings = createSubagentSettings(spec.settings, {
 		...subagentLspWritethroughSettings(spec.settings),
 		...(init.readSummarize === false ? { "read.summarize.enabled": false } : undefined),
+		...(init.memory === false ? MEMORY_OFF_SETTINGS : undefined),
 		...(init.advisor
 			? {
 					"advisor.enabled": true,

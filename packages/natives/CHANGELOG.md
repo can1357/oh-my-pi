@@ -5,13 +5,26 @@
 ### Added
 
 - Added `vcs.resolveHooksDir`, `vcs.findPostCheckoutHook` and, on `vcs.runPostCheckoutHook`, a `{ hooksDir }` option that runs the hook in exactly that directory and an `outputTailBytes` option that keeps only the end of each output stream ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
-- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
 
 ### Fixed
 
 - On git older than 2.36, `vcs.runPostCheckoutHook` runs a hook without a `#!` line through `sh`, as git does, joins `PATH` with the platform separator, and keeps leading and trailing spaces in `core.hooksPath` ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 - When `vcs.runPostCheckoutHook` runs the hook file itself, a relative `GIT_EXEC_PATH` is anchored on `PATH` and a built-in exec path that is not UTF-8 is left inherited, as commit hooks do ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
+
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
+
+### Added
+
+- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
+
+### Fixed
+
 - Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
+- Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
 
 ## [19.4.2] - 2026-12-03
 
