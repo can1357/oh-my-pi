@@ -20,15 +20,8 @@ function safeSessionId(options: LocalProtocolOptions): string {
 	return safe && safe !== "." && safe !== ".." ? safe : "session";
 }
 
-/**
- * Resolve the session-scoped `local://` root. Without an artifact directory or when its Windows
- * `local/` path reaches 180 characters, use `omp-local/<session id>` under `tmpDir`.
- */
-export function resolveLocalRoot(
-	options: LocalProtocolOptions,
-	platform: NodeJS.Platform = process.platform,
-	tmpDir: string = os.tmpdir(),
-): string {
+/** Resolve the session-scoped local:// root, shortening long Windows artifact paths before writes hit MAX_PATH. */
+export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
 	const artifactsDir = options.getArtifactsDir?.();
 	if (artifactsDir) {
 		const candidate = path.resolve(artifactsDir, LOCAL_ROOT_DIR);
@@ -36,5 +29,5 @@ export function resolveLocalRoot(
 	}
 
 	// Key long Windows paths by session ID so spills remain accessible after a session moves.
-	return path.join(tmpDir, "omp-local", safeSessionId(options));
+	return path.join(os.tmpdir(), "omp-local", safeSessionId(options));
 }
