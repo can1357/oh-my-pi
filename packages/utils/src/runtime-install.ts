@@ -463,33 +463,16 @@ async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec
  */
 export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOptions): Promise<string> {
 	const { runtimeDir, install, onPhase, lockAttempts = 240, lockSleepMs = 250 } = options;
-	// Every probe package's manifest must exist for the install to count as
-	// complete: a `bun install` that failed partway can leave the first
-	// dependency extracted while a trusted-lifecycle package (e.g.
-	// onnxruntime-node, whose postinstall downloads the CUDA EP and 404s) never
-	// lands — probing only the first would skip reinstalling forever (#21731).
-	const probePackages: string[] =
-		options.probePackage === undefined
-			? []
-			: typeof options.probePackage === "string"
-				? [options.probePackage]
-				: [...options.probePackage];
-	if (probePackages.length === 0) {
-		for (const name in install.dependencies) {
-			probePackages.push(name);
-			break;
-		}
-	}
+	// A `bun install` that failed partway can leave the first dependency extracted while a later one never
+	// landed, so every probe package's manifest must exist for the install to count as complete (#21731).
+	const probePackages =
+		options.probePackage === undefined ? Object.keys(install.dependencies).slice(0, 1) : [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
 	const probeManifests = probePackages.map(probePackage =>
 		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
 	);
-	// Probe freshly on every check: results captured before acquiring the lock go
-	// stale while a concurrent waiter waits on the lock holder's install (#21740).
-	const allInstalled = async (): Promise<boolean> => {
-		const results = await Promise.all(probeManifests.map(manifest => manifest.exists()));
-		return results.every(exists => exists);
-	};
+	const allInstalled = async (): Promise<boolean> =>
+		(await Promise.all(probeManifests.map(manifest => manifest.exists()))).every(Boolean);
 	if (await allInstalled()) return runtimeDir;
 
 	onPhase?.("initiate");
