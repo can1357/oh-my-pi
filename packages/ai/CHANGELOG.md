@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.4.4] - 2026-12-04
 
 ### Changed
@@ -14,8 +19,6 @@
 - Classify `EPROTO` and TLS handshake failures as transient transport errors so provider streams and OAuth refreshes retry instead of failing immediately ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
 - `/login openai-codex` no longer fails when port 1455 is in use: it binds the second callback port OpenAI registers for this client, 1457, the same fallback the Codex CLI uses. `auth-broker login --via` stays on the one port it tunnels. Auth rules declare such a port with `fallback-port` on `callback` ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
 - Claude Code-mode requests to a custom Anthropic `baseUrl` no longer send the top-level `diagnostics` field that strict gateways reject with 400 "Extra inputs are not permitted" ([#21756](https://github.com/can1357/oh-my-pi/issues/21756))
-- Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
-- Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.3] - 2026-12-04
 
