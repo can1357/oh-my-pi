@@ -195,6 +195,11 @@ expand_path() {
 realpath.dirname() {
   REPLY=.
   ! [[ $1 =~ /+[^/]+/*$|^//$ ]] || REPLY="${1%"${BASH_REMATCH[0]}"}"
+  if [[ $__direnv_path_sep == ';' && $1 == [a-zA-Z]:/* ]]; then
+    # Keep the slash in a drive root; C: alone is drive-relative.
+    [[ $1 != [a-zA-Z]:/ ]] || REPLY=$1
+    [[ $REPLY != [a-zA-Z]: ]] || REPLY+=/
+  fi
   REPLY=${REPLY:-/}
 }
 realpath.basename() {
@@ -204,16 +209,32 @@ realpath.basename() {
 
 realpath.absolute() {
   REPLY=$PWD
-  local eg=extglob
+  local eg=extglob drive_path
+  if [[ $__direnv_path_sep == ';' ]]; then
+    REPLY=${REPLY//\\//}
+  fi
   ! shopt -q $eg || eg=
   ${eg:+shopt -s $eg}
-  while (($#)); do case $1 in
+  while (($#)); do
+    if [[ $__direnv_path_sep == ';' ]]; then
+      set -- "${1//\\//}" "${@:2}"
+      if [[ $1 == [a-zA-Z]:/* ]]; then
+        REPLY=${1:0:3}
+        drive_path=${1:2}
+        set -- "${drive_path##+(/)}" "${@:2}"
+      fi
+    fi
+    case $1 in
     // | //[^/]*)
       REPLY=//
       set -- "${1:2}" "${@:2}"
       ;;
     /*)
-      REPLY=/
+      if [[ $__direnv_path_sep == ';' && $REPLY == [a-zA-Z]:/* ]]; then
+        REPLY=${REPLY:0:3}
+      else
+        REPLY=/
+      fi
       set -- "${1##+(/)}" "${@:2}"
       ;;
     */*) set -- "${1%%/*}" "${1##"${1%%/*}"+(/)}" "${@:2}" ;;
@@ -226,7 +247,8 @@ realpath.absolute() {
       REPLY="${REPLY%/}/$1"
       shift
       ;;
-    esac done
+    esac
+  done
   ${eg:+shopt -u $eg}
 }
 # ---
@@ -616,7 +638,7 @@ direnv_apply_dump() {
 #
 # Prepends the expanded <path> to the PATH environment variable, in order.
 # It prevents a common mistake where PATH is replaced by only the new <path>,
-# or where a trailing colon is left in PATH, resulting in the current directory
+# or where a trailing separator is left in PATH, resulting in the current directory
 # being considered in the PATH.  Supports adding multiple directories at once.
 #
 # Example:
@@ -641,17 +663,21 @@ path_add() {
   local path i var_name="$1"
   # split existing paths into an array
   declare -a path_array
-  IFS=: read -ra path_array <<<"${!1-}"
+  IFS=$__direnv_path_sep read -ra path_array <<<"${!1-}"
   shift
 
   # prepend the passed paths in the right order
   for ((i = $#; i > 0; i--)); do
-    path_array=("$(expand_path "${!i}")" ${path_array[@]+"${path_array[@]}"})
+    path=$(expand_path "${!i}")
+    if [[ $__direnv_path_sep == ';' ]]; then
+      path=${path//\//\\}
+    fi
+    path_array=("$path" ${path_array[@]+"${path_array[@]}"})
   done
 
   # join back all the paths
   path=$(
-    IFS=:
+    IFS=$__direnv_path_sep
     echo "${path_array[*]}"
   )
 
@@ -672,7 +698,10 @@ MANPATH_add() {
   local old_paths="${MANPATH:-$(man -w)}"
   local dir
   dir=$(expand_path "$1")
-  export "MANPATH=$dir:$old_paths"
+  if [[ $__direnv_path_sep == ';' ]]; then
+    dir=${dir//\//\\}
+  fi
+  export "MANPATH=$dir$__direnv_path_sep$old_paths"
 }
 
 # Usage: PATH_rm <pattern> [<pattern> ...]
@@ -702,7 +731,7 @@ path_rm() {
   local path i discard var_name="$1"
   # split existing paths into an array
   declare -a path_array
-  IFS=: read -ra path_array <<<"${!1}"
+  IFS=$__direnv_path_sep read -ra path_array <<<"${!1}"
   shift
 
   patterns=("$@")
@@ -726,7 +755,7 @@ path_rm() {
 
   # join the result paths
   result=$(
-    IFS=:
+    IFS=$__direnv_path_sep
     echo "${results[*]}"
   )
 
