@@ -1,9 +1,17 @@
 import * as path from "node:path";
-import { errorMessage, isCompiledBinary, logger, postmortem, untilAborted, workerHostEntry } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	isCompiledBinary,
+	isEnoent,
+	logger,
+	postmortem,
+	untilAborted,
+	workerHostEntry,
+} from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import type { Browser, ConnectOptions } from "puppeteer-core";
 import { ToolAbortError, ToolError } from "../tool-errors";
-import { shortenPath } from "../../utils/render-utils";
+import { shortenEmbeddedPaths, shortenPath } from "../../utils/render-utils";
 import {
 	buildSpawnArgs,
 	findFreeCdpPort,
@@ -353,13 +361,22 @@ const RELAY_FAILURES: Partial<Record<RelayWaitOutcome, (cdpUrl: string) => strin
 
 async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
 	if (!kind.cdpUrl) {
-		// No relay endpoint to use: discovery found no live one, or a configured URL was empty. The launcher that
-		// `omp browser-relay install` writes first tells a relay never set up from one whose browser is closed or unlinked.
+		// Discovery found no live relay. The launcher that `omp browser-relay install` writes first tells a relay never
+		// set up from one whose browser is closed or unlinked.
 		const launcher = relayNativeHostLauncher();
+		const shown = shortenPath(launcher);
+		const launcherError = await Bun.file(launcher)
+			.stat()
+			.then(
+				() => null,
+				(error: unknown) => error,
+			);
 		throw new ToolError(
-			(await Bun.file(launcher).exists())
+			launcherError === null
 				? "No omp browser relay found: omp has no relay endpoint to use, though the native host launcher exists. Chrome may be closed, the omp extension off, or its native host unregistered or failing to start. If Chrome is open with the extension on, run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome; or configure browser.relayUrl."
-				: `No omp browser relay found: omp has no relay endpoint to use, and there is no native host launcher at ${shortenPath(launcher)}. If Chrome already has the omp extension, run \`omp browser-relay install --no-chrome\` to register the native host without touching Chrome, then reload the extension; otherwise \`omp browser-relay install\` sets the relay up and tries to load the extension into Chrome, which can restart it. Or configure browser.relayUrl.`,
+				: isEnoent(launcherError)
+					? `No omp browser relay found: omp has no relay endpoint to use, and there is no native host launcher at ${shown}. If Chrome already has the omp extension, run \`omp browser-relay install --no-chrome\` to register the native host without touching Chrome, then reload the extension; otherwise \`omp browser-relay install\` sets the relay up and tries to load the extension into Chrome, which can restart it. Or configure browser.relayUrl.`
+					: `No omp browser relay found: omp has no relay endpoint to use, and could not read the native host launcher at ${shown} (${shortenEmbeddedPaths(errorMessage(launcherError))}); check that folder's permissions, or configure browser.relayUrl.`,
 		);
 	}
 	const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);

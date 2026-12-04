@@ -354,10 +354,12 @@ describe("browser targets with the relay", () => {
 			}
 			expect(methods).toEqual(["GET"]);
 			await expect(invoke(session({ "browser.relayUrl": "///" }), { action: "open", app: "relay" })).rejects.toThrow(
-				/configure browser\.relayUrl/,
+				/configured relay URL \(browser\.relayUrl or PI_PANEL_RELAY_URL\) names no address/,
 			);
 			mode.mockReturnValue("nat");
-			await expect(invoke(tool, { action: "targets", app: "relay" })).rejects.toThrow(/No omp browser relay found/);
+			expect(await rejectionOf(invoke(tool, { action: "targets", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(/^No omp browser relay found/),
+			});
 			expect(windows).toHaveBeenCalledTimes(2);
 		} finally {
 			for (const host of hosts) host.stop();
