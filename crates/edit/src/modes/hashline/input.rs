@@ -511,6 +511,16 @@ fn merge_same_path_sections(sections: Vec<RawSection>) -> Result<Vec<RawSection>
 			if previous.as_deref() != Some(&section.path) {
 				existing.interleaved = true;
 			}
+			// Merging drops this section's header, so a malformed op header at its
+			// top would read as body text of the previous section's last hunk.
+			if let Some(first) = section.diff.lines().find(|line| !line.trim().is_empty())
+				&& super::parser::is_header_shaped(first)
+				&& !super::tokenizer::is_hunk_header_text(first)
+			{
+				return Err(EditError::parse(super::messages::malformed_header_row_message(
+					first, false,
+				)));
+			}
 			existing.diff.push('\n');
 			existing.diff.push_str(&section.diff);
 			previous = Some(section.path);

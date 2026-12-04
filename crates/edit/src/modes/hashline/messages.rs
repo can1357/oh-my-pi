@@ -225,13 +225,19 @@ pub const BARE_BODY_AUTO_PIPED_WARNING: &str =
 /// A bare row shaped like a hunk or file header that did not parse as one.
 ///
 /// Auto-prefixing it would write a mistyped op (`PUT 789*=821:`) or a
-/// malformed second-file header into the file as text.
-pub fn malformed_header_row_message(text: &str) -> String {
+/// malformed second-file header into the file as text. `in_hunk` is whether
+/// the row sits in a hunk's body, where it could be meant as file content.
+pub fn malformed_header_row_message(text: &str, in_hunk: bool) -> String {
+	let literal = if in_hunk {
+		" If the row is literal file content, prefix it with `+`."
+	} else {
+		""
+	};
 	format!(
 		"{} looks like a hunk or file header but does not parse as one, so it was neither run nor \
 		 written. Ops: `PUT N.=M:`, `PUT N*:`, `PUT <N:`, `PUT >N:`, `CUT N.=M`, `CUT N*`, `REM`, \
-		 `MV DEST`; a file header is `[PATH#TAG]` alone at the start of a line. If the row is \
-		 literal file content, prefix it with `+`.",
+		 `MV DEST`; a file header is `{HL_FILE_PREFIX}PATH{HL_FILE_HASH_SEP}TAG{HL_FILE_SUFFIX}` \
+		 alone at the start of a line.{literal}",
 		json_quote(text)
 	)
 }
@@ -1000,9 +1006,9 @@ pub fn unseen_lines_message(
 	);
 	if reveal.lines.is_empty() {
 		return format!(
-			"{header} Re-read them in full first with a ranged read like `{section_path}:{selector}` \
-			 — it skips summarization and mints a fresh tag (a plain re-read just re-folds them) — \
-			 then re-issue the edit."
+			"{header} Read the exact range you will anchor with a ranged read, at least \
+			 `{section_path}:{selector}` (`:raw` if truncation cut a line), then re-issue the edit; \
+			 a plain re-read re-folds them."
 		);
 	}
 	let preview = reveal
@@ -1014,8 +1020,9 @@ pub fn unseen_lines_message(
 	if reveal.truncated {
 		return format!(
 			"{header} Preview of the actual file content at the first {} unseen \
-			 line(s):\n{preview}\nThe range exceeds the inline preview cap — re-read the remainder \
-			 with `{section_path}:{selector}` before re-issuing the edit.",
+			 line(s):\n{preview}\nThe range exceeds the inline preview cap: read the exact range you \
+			 will anchor with a ranged read, at least `{section_path}:{selector}` (`:raw` if \
+			 truncation cut a line), then re-issue the edit.",
 			reveal.lines.len()
 		);
 	}
@@ -1052,8 +1059,8 @@ pub fn stale_unseen_lines_message(
 		"This edit anchors to lines {ranges} of {section_path} that \
 		 {HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX} never displayed in \
 		 full. The file has changed since that tag: those lines are now lines {live_ranges}, under \
-		 {live_header}. Read `{section_path}:{selector}{raw}` for their full content, then re-issue \
-		 the edit under {live_header} with current line numbers."
+		 {live_header}. Read the exact range you will anchor at its current line numbers, at least \
+		 `{section_path}:{selector}{raw}`, then re-issue the edit under {live_header}."
 	)
 }
 
@@ -1197,9 +1204,9 @@ mod tests {
 		assert_eq!(
 			msg_empty,
 			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). Re-read them in full \
-			 first with a ranged read like `src/foo.ts:5-7,10` — it skips summarization and mints a \
-			 fresh tag (a plain re-read just re-folds them) — then re-issue the edit."
+			 (it showed a partial range, a search hit, or a folded summary). Read the exact range \
+			 you will anchor with a ranged read, at least `src/foo.ts:5-7,10` (`:raw` if truncation \
+			 cut a line), then re-issue the edit; a plain re-read re-folds them."
 		);
 
 		// Non-empty reveal, not truncated
@@ -1228,7 +1235,8 @@ mod tests {
 			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
 			 showed a partial range, a search hit, or a folded summary). Preview of the actual file \
 			 content at the first 1 unseen line(s):\n  5:let x = 1;\nThe range exceeds the inline \
-			 preview cap — re-read the remainder with `src/foo.ts:5-6` before re-issuing the edit."
+			 preview cap: read the exact range you will anchor with a ranged read, at least \
+			 `src/foo.ts:5-6` (`:raw` if truncation cut a line), then re-issue the edit."
 		);
 	}
 

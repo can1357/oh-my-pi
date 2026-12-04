@@ -845,3 +845,20 @@ fn recognizes_operations_and_emits_canonical_labels() {
 		"MV"
 	]);
 }
+
+#[test]
+fn malformed_op_header_at_section_top_is_reported_as_one() {
+	let err = parse_patch("PUT 184*=192:\n+x").unwrap_err().to_string();
+	assert!(err.contains("looks like a hunk or file header but does not parse as one"), "{err}");
+	assert!(err.contains("`PUT N*:`"), "{err}");
+	assert!(!err.contains("prefix it with `+`"), "{err}");
+}
+
+#[test]
+fn malformed_op_header_atop_a_repeated_section_is_reported_as_one() {
+	let err = Patch::parse("[a.ts]\nPUT 1.=1:\n+x\n[a.ts]\nPUT 184*=192:\n+y", &options())
+		.unwrap_err()
+		.to_string();
+	assert!(err.contains("looks like a hunk or file header but does not parse as one"), "{err}");
+	assert!(!err.contains("prefix it with `+`"), "{err}");
+}
