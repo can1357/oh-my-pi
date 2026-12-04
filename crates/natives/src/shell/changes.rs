@@ -7,8 +7,9 @@
 //! and calls the host only when a new one exceeds it, so a run costs at most
 //! three calls however many files it touches. Change tracking covers small
 //! host text files inside Git worktrees, respecting destination ignore
-//! rules and privacy boundaries, and skips files left exactly as HEAD records
-//! them (Git's own checkouts). [`TouchSession`] applies the same policy.
+//! rules and privacy boundaries, and skips files changed exactly as HEAD's
+//! latest move changed them (Git's own checkouts). [`TouchSession`] applies
+//! the same policy.
 
 use std::{
 	collections::HashMap,
@@ -240,10 +241,9 @@ impl Policy {
 		!self.checked_out(path, before, after)
 	}
 
-	/// Whether the change left `path` as its worktree's HEAD records it: content
-	/// Git materialized or removed (`worktree add`, clone, checkout, switch,
-	/// reset, merge), not an edit, and with nothing to commit. A failed probe
-	/// counts as an edit.
+	/// Whether the change is exactly what HEAD's latest move (`worktree add`,
+	/// clone, checkout, switch, reset, merge, pull) did to `path`; see
+	/// [`GitRepo::checked_out`]. A failed probe counts as an edit.
 	fn checked_out(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
 		// A deletion may have taken the directory with it; discovery walks up.
 		let Some(Ok(Some(found))) = path.parent().map(GitRepo::discover) else {
