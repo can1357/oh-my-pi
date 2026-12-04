@@ -144,6 +144,7 @@ export function createSessionStub(
 		isTtsrAbortPending: false,
 		retryAttempt: 0,
 		messages: [],
+		modelMentions: [],
 		model: undefined,
 		sessionFile: undefined,
 		skills: [],

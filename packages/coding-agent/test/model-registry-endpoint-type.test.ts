@@ -75,7 +75,9 @@ describe("provider endpoint type (models.yml `type`)", () => {
 
 	test("modelOverrides keep the provider's endpoint type", async () => {
 		const registry = await open({
-			"hosted-deepseek": sglangProvider({ modelOverrides: { [DEEPSEEK]: { name: "Renamed", contextWindow: 64_000 } } }),
+			"hosted-deepseek": sglangProvider({
+				modelOverrides: { [DEEPSEEK]: { name: "Renamed", contextWindow: 64_000 } },
+			}),
 		});
 		expect(registry.find("hosted-deepseek", DEEPSEEK)).toMatchObject({
 			name: "Renamed",

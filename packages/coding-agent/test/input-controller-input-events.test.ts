@@ -412,7 +412,9 @@ describe("interactive native input ingress", () => {
 				h.editor.setRichText(draftParts(h.editor, "newer [Image #1]"));
 			});
 
-			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', [originalImage]);
+			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', [
+				originalImage,
+			]);
 			expect(h.draft()).toEqual({ images: [newerImage], links: ["local://newer.jpg"] });
 			await h.pressSubmit(ENTER);
 			expect(h.prompt).toHaveBeenCalledWith('newer <IMG id="1" path="local://newer.jpg"/>', {

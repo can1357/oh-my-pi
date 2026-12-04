@@ -33,7 +33,7 @@ describe("InputController submit while streaming", () => {
 		const t = await submit("[Image #1]", false, true);
 		expect(t.session.abort).not.toHaveBeenCalled();
 		expect(t.ctx.showError).toHaveBeenCalledWith("queue rejected");
-		expect(t.editor.expandedText()).toBe("[Image #1]");
+		expect(t.editor.expandedText()).toBe(`<IMG id="1" path="local://draft.png"/>`);
 		expect(t.editor.pendingImages).toEqual([image]);
 		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
 	});

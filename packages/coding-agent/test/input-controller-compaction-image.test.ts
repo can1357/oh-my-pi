@@ -163,7 +163,9 @@ describe("restoreQueuedMessagesToEditor image marker alignment", () => {
 				{ text: "second [Image #1] and [Image #2]", images: [q2a, q2b] },
 			],
 		);
-		expect(composer.expandedText()).toBe('first <IMG id="2"/>\n\nsecond <IMG id="3"/> and <IMG id="4"/>\n\nsee [Image #1]');
+		expect(composer.expandedText()).toBe(
+			'first <IMG id="2"/>\n\nsecond <IMG id="3"/> and <IMG id="4"/>\n\nsee [Image #1]',
+		);
 		expect(composer.pendingImages).toEqual([draftImg, q1, q2a, q2b]);
 	});
 

@@ -69,6 +69,8 @@ async function createFixture(overrides?: Record<string, unknown>) {
 			getSessionDir: () => sessionDir,
 			getSessionId: () => "current-thread",
 			getCwd: () => agentDir,
+			getBranch: () => [],
+			appendCustomEntry: () => "",
 		},
 		settings,
 		model,
