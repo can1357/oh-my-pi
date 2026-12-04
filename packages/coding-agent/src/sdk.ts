@@ -4859,17 +4859,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				activeRepoContext,
 			});
 
-			const builtPrompt = memoryRecallBlock
-				? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
-				: defaultPrompt;
 			if (typeof options.systemPrompt !== "function") {
-				return builtPrompt;
+				return memoryRecallBlock
+					? { ...defaultPrompt, systemPrompt: [...defaultPrompt.systemPrompt, memoryRecallBlock] }
+					: defaultPrompt;
 			}
-			const customPrompt = options.systemPrompt(builtPrompt.systemPrompt);
+			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
+			const customBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
 			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
+				systemPrompt: memoryRecallBlock ? [...customBlocks, memoryRecallBlock] : customBlocks,
 				// The viewer attributes only default blocks the callback left unchanged.
-				sources: builtPrompt.sources,
+				sources: defaultPrompt.sources,
 			};
 		};
 

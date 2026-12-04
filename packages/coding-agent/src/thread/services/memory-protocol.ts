@@ -43,6 +43,7 @@ import type {
 	MnemopiMemoryEditOperation,
 	MnemopiMemoryEditOptions,
 	MnemopiMemoryEditResult,
+	MnemopiRecallOrigin,
 	MnemopiRememberInput,
 	MnemopiRememberOptions,
 	MnemopiScopedMemoryHit,
@@ -106,6 +107,7 @@ export type MnemopiSessionStateProtocol = {
 	config: RpcMethod<[], MnemopiBackendConfig>;
 	hasRecalledForFirstTurn: RpcMethod<[], boolean>;
 	lastRecallSnippet: RpcMethod<[], string | undefined>;
+	lastRecallOrigin: RpcMethod<[], MnemopiRecallOrigin | undefined>;
 	aliasOf: RpcMethod<[], MnemopiSessionStateApi | undefined>;
 	getScopedRetainTarget: RpcMethod<[], MnemopiBankTarget>;
 	getScopedRecallTargets: RpcMethod<[], MnemopiBankTarget[]>;
