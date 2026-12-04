@@ -341,4 +341,72 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		// The kwargs twin must not keep the stale rejected value.
 		expect(bodies[1]?.chat_template_kwargs).toEqual({ preserve_thinking: true, reasoning_effort: "high" });
 	});
+
+	// A vLLM/SGLang-class backend that forwards unknown top-level fields into the
+	// template call renders `chat_template_kwargs.reasoning_effort` twice and
+	// answers a deterministic 500. The request is structurally valid, so the
+	// spelling must be recovered rather than replayed through the transient budget.
+	const templateRenderRejection = () =>
+		jsonResponse(500, {
+			error: {
+				message:
+					"Internal server error: apply_chat_template error: transformers.tokenization_utils_base.PreTrainedTokenizerBase.apply_chat_template() got multiple values for keyword argument 'reasoning_effort'",
+				type: "server_error",
+			},
+		});
+
+	it("recovers a 5xx chat-template render failure of the effort kwarg by stripping it", async () => {
+		const { fetch, bodies } = bodyFetch((_body, attempt) => (attempt === 1 ? templateRenderRejection() : chatSse()));
+		const options = {
+			reasoning: "high",
+			maxHttpAttempts: 1,
+			providerSessionState: new Map<string, ProviderSessionState>(),
+		} as const;
+		const m = qwen("vllm", "http://127.0.0.1:8000/v1");
+
+		expect((await chat(m, fetch, options)).stopReason).toBe("stop");
+		// Remembered per session: later turns pre-strip without paying the 500.
+		expect((await chat(m, fetch, options)).stopReason).toBe("stop");
+
+		// The transport resends the rejected payload up to its own attempt budget before
+		// the fallback sees the terminal error; the strip then applies to every retry and
+		// to subsequent turns through the remembered fallback.
+		expect(bodies[0]).toEqual({
+			model: "qwen3.8-27b",
+			messages: [{ role: "user", content: "hello" }],
+			stream: true,
+			stream_options: { include_usage: true },
+			chat_template_kwargs: {
+				preserve_thinking: true,
+				thinking: true,
+				enable_thinking: true,
+				reasoning_effort: "high",
+			},
+		});
+		const recovered = bodies.filter(
+			body => (body.chat_template_kwargs as { reasoning_effort?: string } | undefined)?.reasoning_effort === undefined,
+		);
+		expect(recovered.length).toBeGreaterThan(0);
+		for (const body of recovered) {
+			expect(body.reasoning_effort).toBe("high");
+			expect(body.chat_template_kwargs).toEqual({ preserve_thinking: true, thinking: true, enable_thinking: true });
+		}
+		expect(recovered.at(-1)?.messages).toEqual([{ role: "user", content: "hello" }]);
+	});
+
+	it("does not strip an unrelated 5xx, which stays on the transient retry path", async () => {
+		const { fetch, bodies } = bodyFetch(() =>
+			jsonResponse(500, { error: { message: "upstream overloaded", type: "server_error" } }),
+		);
+		const options = { reasoning: "high", maxHttpAttempts: 1 } as const;
+
+		expect((await chat(qwen("vllm", "http://127.0.0.1:8000/v1"), fetch, options)).stopReason).toBe("error");
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]?.chat_template_kwargs).toEqual({
+			preserve_thinking: true,
+			thinking: true,
+			enable_thinking: true,
+			reasoning_effort: "high",
+		});
+	});
 });
