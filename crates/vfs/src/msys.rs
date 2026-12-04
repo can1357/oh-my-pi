@@ -16,31 +16,37 @@ use std::{
 
 use crate::path::msys_drive;
 
-/// A Git for Windows installation: its root and the top-level directories
-/// (`usr`, `bin`, `etc`, `mingw64`, …) the POSIX root `/` stands for,
-/// lowercased.
+/// The MSYS2 top-level directories a Git for Windows root holds, which its
+/// bash serves at `/`. Only these are mapped: a directory beside them in the
+/// install (or a drive root mistaken for one) keeps its drive meaning.
+const MOUNTS: [&str; 10] =
+	["bin", "clang64", "clangarm64", "cmd", "etc", "mingw32", "mingw64", "ucrt64", "usr", "var"];
+
+/// A Git for Windows installation: its root and which of [`MOUNTS`] it has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRoot {
 	pub path: PathBuf,
-	dirs:     Vec<String>,
+	dirs:     Vec<&'static str>,
 }
 
 impl GitRoot {
-	/// `path` with the top-level directories it holds now.
-	pub fn read(path: PathBuf) -> Self {
-		let dirs = std::fs::read_dir(&path)
+	/// The installation at `path`, or `None` when it is no MSYS root (no
+	/// `usr\bin`): a `git.exe` shim (Scoop, winget) or a bare `git.exe` in a
+	/// drive's `bin` leads elsewhere.
+	pub fn read(path: PathBuf) -> Option<Self> {
+		if !path.join("usr").join("bin").is_dir() {
+			return None;
+		}
+		let dirs = MOUNTS
 			.into_iter()
-			.flatten()
-			.flatten()
-			.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-			.filter_map(|entry| entry.file_name().to_str().map(str::to_ascii_lowercase))
+			.filter(|dir| path.join(dir).is_dir())
 			.collect();
-		Self { path, dirs }
+		Some(Self { path, dirs })
 	}
 
 	#[cfg(test)]
-	fn with_dirs(path: &str, dirs: &[&str]) -> Self {
-		Self { path: PathBuf::from(path), dirs: dirs.iter().map(|dir| dir.to_string()).collect() }
+	fn with_dirs(path: &str, dirs: &[&'static str]) -> Self {
+		Self { path: PathBuf::from(path), dirs: dirs.to_vec() }
 	}
 
 	fn has_dir(&self, name: &str) -> bool {
@@ -55,10 +61,16 @@ impl GitRoot {
 /// - `/c/x`, `/mnt/c/x` → `C:\x`;
 /// - `/tmp/x` → `x` under `temp`, `.` and `..` resolved as POSIX would;
 /// - `/<dir>/x` → `<root>\<dir>\x` for the first Git installation in `git` that
-///   has the top-level directory `<dir>`.
-pub fn native_in(path: &[u8], temp: &Path, git: &[GitRoot]) -> Option<PathBuf> {
+///   has the MSYS top-level directory `<dir>` ([`MOUNTS`]).
+///
+/// A `//host/…` path is a UNC path, never an alias. `temp` is asked only for a
+/// `/tmp` path.
+pub fn native_in(path: &[u8], temp: impl FnOnce() -> PathBuf, git: &[GitRoot]) -> Option<PathBuf> {
 	if path == b"/dev/null" {
 		return Some(PathBuf::from("NUL"));
+	}
+	if path.starts_with(b"//") {
+		return None;
 	}
 	let text = std::str::from_utf8(path).ok()?;
 	if let Some((letter, tail)) = msys_drive(path) {
@@ -73,7 +85,7 @@ pub fn native_in(path: &[u8], temp: &Path, git: &[GitRoot]) -> Option<PathBuf> {
 	let names = posix_names(rest)?;
 	let (&first, inner) = names.split_first()?;
 	if first == "tmp" {
-		return Some(windows_path(temp.to_path_buf(), inner.iter().copied()));
+		return Some(windows_path(temp(), inner.iter().copied()));
 	}
 	let root = git.iter().find(|root| root.has_dir(first))?;
 	Some(windows_path(root.path.clone(), names.iter().copied()))
@@ -87,7 +99,7 @@ pub fn native(path: &[u8]) -> Option<PathBuf> {
 	if path.first() != Some(&b'/') {
 		return None;
 	}
-	native_in(path, &std::env::temp_dir(), git_roots())
+	native_in(path, std::env::temp_dir, git_roots())
 }
 
 /// The names of `rest` (a path after its leading `/`), `.` and `..` resolved
@@ -146,24 +158,28 @@ fn exe_fallback<T>(
 	op(Path::new(&exe)).map_err(|_| error)
 }
 
-/// This process's Git for Windows installations, discovered once
-/// ([`discover_git_roots`]).
+/// This process's Git for Windows installations that are MSYS roots
+/// ([`GitRoot::read`]), from [`discovered_git_roots`].
 #[cfg(windows)]
 pub fn git_roots() -> &'static [GitRoot] {
 	static ROOTS: std::sync::LazyLock<Vec<GitRoot>> = std::sync::LazyLock::new(|| {
-		discover_git_roots()
-			.into_iter()
-			.map(GitRoot::read)
+		discovered_git_roots()
+			.iter()
+			.cloned()
+			.filter_map(GitRoot::read)
 			.collect()
 	});
 	&ROOTS
 }
 
 /// The Git for Windows installation roots the registry and `where git`
-/// report, in that order, without duplicates. Not cached.
+/// report, in that order, without duplicates; discovered once per process.
 #[cfg(windows)]
-pub fn discover_git_roots() -> Vec<PathBuf> {
-	discover_git_roots_with(registry_install_path, where_install_path)
+pub fn discovered_git_roots() -> &'static [PathBuf] {
+	static ROOTS: std::sync::LazyLock<Vec<PathBuf>> = std::sync::LazyLock::new(|| {
+		discover_git_roots_with(registry_install_path, where_install_path)
+	});
+	&ROOTS
 }
 
 /// [`discover_git_roots`] over the given sources (each queried once).
@@ -239,7 +255,7 @@ mod tests {
 	use super::*;
 
 	fn translate(path: &str) -> Option<PathBuf> {
-		native_in(path.as_bytes(), Path::new("T"), &[
+		native_in(path.as_bytes(), || PathBuf::from("T"), &[
 			GitRoot::with_dirs("G1", &["cmd", "mingw64"]),
 			GitRoot::with_dirs("G2", &["usr", "bin", "etc", "mingw64"]),
 		])
@@ -278,6 +294,28 @@ mod tests {
 		// Not under a mapped root: left to the caller (the current drive's root).
 		assert_eq!(translate("/opt/x"), None);
 		assert_eq!(translate("/"), None);
+		// `//host/share` is UNC, even when the host is named like a mount.
+		assert_eq!(translate("//usr/share"), None);
+	}
+
+	#[test]
+	fn only_an_msys_root_maps_and_only_its_msys_directories() {
+		let base = std::env::temp_dir().join(format!("omp-vfs-msys-{}", std::process::id()));
+		let scoop = base.join("scoop");
+		let git = base.join("git");
+		for dir in
+			[scoop.join("apps"), scoop.join("shims"), git.join("usr").join("bin"), git.join("apps")]
+		{
+			std::fs::create_dir_all(dir).unwrap();
+		}
+		// A shim directory's parent (Scoop, winget) has no `usr\bin`: no root.
+		assert_eq!(GitRoot::read(scoop), None);
+		let roots = [GitRoot::read(git.clone()).unwrap()];
+		let map = |path: &str| native_in(path.as_bytes(), || PathBuf::from("T"), &roots);
+		assert_eq!(map("/usr/bin"), Some(git.join("usr").join("bin")));
+		// A directory beside the MSYS ones keeps its drive meaning.
+		assert_eq!(map("/apps/x"), None);
+		std::fs::remove_dir_all(base).unwrap();
 	}
 
 	#[test]
