@@ -195,18 +195,19 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const registry = new AgentRegistry();
 		const keys = new Map<string, string>();
 		const register = (id: string, parentId: string, parentSessionKey: string | undefined) => {
-			const { session } = harness.createTestSession();
+			const { session } = harness.createTestSession(id === "Lister" ? { sessionManager: "persisted" } : {});
 			keys.set(id, session.instanceKey);
 			registry.register({ id, displayName: id, kind: "sub", parentId, parentSessionKey, session });
+			return session;
 		};
-		register("Lister", "Main", "key-Main");
+		const listerFile = register("Lister", "Main", "key-Main").sessionFile!;
 		register("Packer", "Main", "key-Main");
 		register("Checker", "Lister", keys.get("Lister"));
 		register("Restored", "Lister", undefined);
 		register("Orphan", "Lister", "key-earlier-Lister");
 		const transcripts: Record<string, string> = {
 			Packer: "/tmp/omp-tabs/Main/Packer.jsonl",
-			Restored: "/tmp/omp-tabs/Main/Lister/Restored.jsonl",
+			Restored: `${listerFile.slice(0, -".jsonl".length)}/Restored.jsonl`,
 			Orphan: "/tmp/omp-tabs/Main/Earlier/Orphan.jsonl",
 		};
 		const browser = await acquireBrowser(makeKind("other-kind"), { cwd: "/tmp" });
@@ -215,7 +216,6 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 			ownerSessionId: "kernel-Lister",
 			ownerAgentId: "Lister",
 			ownerAgentKey: keys.get("Lister"),
-			ownerSessionFile: "/tmp/omp-tabs/Main/Lister.jsonl",
 		});
 		const { invoke } = browserHarness(
 			browserSession(
