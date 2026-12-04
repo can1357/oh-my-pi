@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -2368,6 +2369,105 @@ describe("ModelRegistry runtime discovery", () => {
 		);
 		await registry.refresh();
 		expect(registry.find("opper", "opper-full-a")?.baseUrl).toBe("https://api.opper.ai/v3/compat");
+	});
+
+	test("native Gemini discovery keeps unadvertised thinking unknown but respects explicit false", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const [unknown, disabled] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [
+							{ name: "models/custom-chat", supportedGenerationMethods: ["generateContent"] },
+							{ name: "models/other-chat", supportedGenerationMethods: ["generateContent"], thinking: false },
+						],
+					},
+				}),
+			),
+		);
+		expect(unknown).toMatchObject({ reasoning: true, thinking: { unverified: true } });
+		expect(disabled).toMatchObject({ reasoning: false });
+		expect(disabled?.thinking).toBeUndefined();
+	});
+
+	test("native Gemini discovery honors the advertised reasoning opt-out", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list", advertisedReasoning: false },
+		};
+		const [unknown, bundled] = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [
+							{ name: "models/custom-chat", supportedGenerationMethods: ["generateContent"], thinking: true },
+							{
+								name: "models/gemini-2.5-flash",
+								supportedGenerationMethods: ["generateContent"],
+								thinking: false,
+							},
+						],
+					},
+				}),
+			),
+		);
+		expect(unknown).toMatchObject({ reasoning: true, thinking: { unverified: true } });
+		expect(bundled).toMatchObject({ reasoning: true });
+		expect(bundled?.thinking?.unverified).not.toBe(true);
+	});
+
+	test("native Gemini discovery only allows top-k for rows with a positive topK", async () => {
+		const config: DiscoveryProviderConfig = {
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			baseUrl: CUSTOM,
+			discovery: { type: "openai-models-list" },
+		};
+		const models = await discoverOpenAIModelsList(
+			config,
+			noKeyCtx(
+				routes({
+					[`${CUSTOM}/models`]: {
+						models: [undefined, 0, 40].map((topK, index) => ({
+							name: `models/custom-chat-${index}`,
+							supportedGenerationMethods: ["generateContent"],
+							topK,
+						})),
+					},
+				}),
+			),
+		);
+		for (const [index, topK] of [undefined, undefined, 40].entries()) {
+			const model = models[index];
+			expect(model?.id).toBe(`custom-chat-${index}`);
+			if (model?.api !== "google-generative-ai") throw new Error("Missing discovered Gemini model");
+			let generationConfig: { temperature?: number; topK?: number } | undefined;
+			const fetch: FetchImpl = async (_url, init) => {
+				generationConfig = JSON.parse(String(init?.body)).generationConfig;
+				const chunk = { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+				return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			};
+			const context = { messages: [{ role: "user" as const, content: "Hi", timestamp: 1 }] };
+			await streamGoogle(model as Model<"google-generative-ai">, context, {
+				apiKey: "test",
+				fetch,
+				temperature: 0.5,
+				topK: 40,
+			}).result();
+			expect(generationConfig?.temperature).toBe(0.5);
+			expect(generationConfig?.topK).toBe(topK);
+		}
 	});
 
 	test("openai-models-list discovers native Gemini chat models at the configured gateway URL", async () => {

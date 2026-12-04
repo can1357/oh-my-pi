@@ -11,7 +11,7 @@ import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
-import { collectGeminiModelPages } from "@oh-my-pi/pi-catalog/discovery/gemini";
+import { collectGeminiModelPages, geminiSamplingParameters } from "@oh-my-pi/pi-catalog/discovery/gemini";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -1327,13 +1327,15 @@ export async function discoverOpenAIModelsList(
 		baseHeaders,
 		attempt,
 	);
-	if (payload.gemini) {
+	if ("gemini" in payload) {
 		const models: Model<Api>[] = [];
-		for (const { advertisedThinking, topK: _, ...spec } of payload.gemini) {
+		const trustAdvertisedReasoning = advertisedReasoningEnabled(providerConfig);
+		for (const { advertisedThinking, topK, ...spec } of payload.gemini) {
 			const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
 				buildProviderModel(providerConfig, {
 					...spec,
-					reasoning: advertisedThinking ?? spec.reasoning,
+					reasoning: (trustAdvertisedReasoning ? advertisedThinking : undefined) ?? spec.reasoning,
+					compat: { samplingParameters: geminiSamplingParameters(topK) },
 					api: "google-generative-ai",
 					provider: providerConfig.provider,
 					baseUrl,

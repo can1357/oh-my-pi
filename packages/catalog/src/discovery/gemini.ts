@@ -62,6 +62,11 @@ type GeminiModelMetadata = Pick<
 	"id" | "name" | "contextWindow" | "maxTokens" | "reasoning" | "input" | "supportsTools"
 > & { advertisedThinking?: boolean; topK?: number };
 
+/** Gemini ListModels omits the top-k default when overrides are unsupported. */
+export function geminiSamplingParameters(topK: number | undefined) {
+	return topK !== undefined && topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS;
+}
+
 /** Collect normalized Gemini chat metadata using the caller's discovery transport. */
 export async function collectGeminiModelPages(
 	fetchPage: (pageToken?: string) => Promise<unknown>,
@@ -145,12 +150,11 @@ export async function fetchGeminiModels(
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				}),
 				...model,
+				reasoning: reference ? model.reasoning : inferReasoningFromIdentity(model.id),
 				baseUrl,
 				compat: {
 					...referenceSpec?.compat,
-					// The ListModels contract disallows a top-k override when the model has no topK default.
-					samplingParameters:
-						topK !== undefined && topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS,
+					samplingParameters: geminiSamplingParameters(topK),
 				},
 			};
 		})
@@ -206,11 +210,8 @@ function normalizeModel(item: GeminiModelListItem): GeminiModelMetadata | null {
 	return {
 		id,
 		name: normalizeModelName(item.displayName, reference?.name ?? id),
-		reasoning: reference
-			? reference.thinking?.unverified
-				? undefined
-				: reference.reasoning
-			: inferReasoningFromIdentity(id),
+		// Native gateway aliases without a trusted reference need capability probing.
+		reasoning: reference?.thinking?.unverified ? undefined : reference?.reasoning,
 		input: reference?.input ?? inferInputFromIdentity(id),
 		...(reference?.supportsTools !== undefined ? { supportsTools: reference.supportsTools } : {}),
 		contextWindow: normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null),
