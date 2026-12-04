@@ -40,6 +40,7 @@
 ### Changed
 
 - Unlabeled edges in Mermaid flowcharts and state diagrams now take a straighter route when one is available at the same length ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
+- The Parallel reader backend posts to the GA `/v1/extract` endpoint without the `parallel-beta` header, instead of `/v1beta/extract` ([#21443](https://github.com/can1357/oh-my-pi/pull/21443) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

@@ -137,6 +137,7 @@
 - The all-projects `/resume` view ranks sessions by recency or search relevance rather than grouping them by folder. Each result still names its folder, and compatible Tern clients can scroll large session lists more quickly.
 - Bash `pgrep`, `pkill` and `pidwait` treat unquoted pattern words as a single phrase rather than matching each word separately.
 - Grouped providers in `/login` now show whether any of their sign-in methods is connected.
+- Parallel web search with an API key and the Parallel URL reader call the GA `/v1/search` and `/v1/extract` endpoints instead of the beta ones; search stays in `fast` mode, and the 10,000-character per-result excerpt cap becomes a 100,000-character total over the default 10 results ([#21443](https://github.com/can1357/oh-my-pi/pull/21443) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

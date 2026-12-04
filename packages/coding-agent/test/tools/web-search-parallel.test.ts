@@ -13,7 +13,7 @@ const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
 afterAll(() => anonymous.close());
 
-const endpoint = "https://api.parallel.ai/v1beta/search";
+const endpoint = "https://api.parallel.ai/v1/search";
 const article = {
 	title: "Parallel result",
 	url: "https://example.com/article",
@@ -27,7 +27,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", excerpts: { max_chars_per_result: 10_000 } };
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 
 function rpc(result: object, sse = false) {
 	return (request: { id?: string }) => {
@@ -81,9 +81,10 @@ describe("Parallel REST", () => {
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
-		expect(f.request()).toMatchObject({
+		expect(f.request()).toEqual({
 			url: endpoint,
-			headers: { "x-api-key": "parallel-key", "parallel-beta": "search-extract-2025-10-10" },
+			headers: { Accept: "application/json", "Content-Type": "application/json", "x-api-key": "parallel-key" },
+			body: { objective: "query", search_queries: ["query"], ...defaults },
 		});
 	});
 
@@ -115,7 +116,7 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				source_policy: policy,
+				advanced_settings: { source_policy: policy },
 			});
 		},
 	);
