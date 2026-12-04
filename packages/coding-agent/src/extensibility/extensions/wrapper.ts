@@ -265,14 +265,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		const arrivalStartSeq = this.runner.acpSteeringArrivalCursor?.();
 		const permissionOnly: { bridge?: ClientBridge; toolCallId?: string } = {};
 		let status: "completed" | "failed" = "failed";
 		try {
 			const secrets = context?.toolSecrets;
 			if (!secrets) {
 				const result = await withToolApprovalScope(() =>
-					this.#execute(toolCallId, params, signal, onUpdate, context, permissionOnly, arrivalStartSeq),
+					this.#execute(toolCallId, params, signal, onUpdate, context, permissionOnly),
 				);
 				status = result.isError ? "failed" : "completed";
 				return result;
@@ -286,7 +285,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
 						context,
 						permissionOnly,
-						arrivalStartSeq,
 					),
 				);
 				status = result.isError ? "failed" : "completed";
@@ -332,7 +330,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
 		context: AgentToolContext | undefined,
 		permissionOnly: { bridge?: ClientBridge; toolCallId?: string },
-		arrivalStartSeq: number | undefined,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before access
@@ -705,17 +702,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					);
 				if (usePermission && this.runner.requestAcpPermission) {
 					let brokerOutcome: ApprovalOutcome | undefined;
-					await this.runner.requestAcpPermission(
-						signal,
-						context,
-						async steering => {
-							parkedSteering = steering;
-							brokerSignal = signal ? AbortSignal.any([signal, steering]) : steering;
-							brokerOutcome = await askBroker();
-							return { outcome: "selected", optionId: "broker" };
-						},
-						arrivalStartSeq,
-					);
+					await this.runner.requestAcpPermission(signal, context, async steering => {
+						parkedSteering = steering;
+						brokerSignal = signal ? AbortSignal.any([signal, steering]) : steering;
+						brokerOutcome = await askBroker();
+						return { outcome: "selected", optionId: "broker" };
+					});
 					if (!brokerOutcome) throw new ToolAbortError("Permission request cancelled");
 					outcome = brokerOutcome;
 				} else {

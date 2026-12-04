@@ -140,25 +140,10 @@ export interface SessionToolsHost {
 	 * races it against its elicit so a steer supersedes an open dialog.
 	 */
 	steeringArrivalSignal(): AbortSignal;
-	/** User-steer sequence before tool preflight, without registering a waiter. */
-	steeringArrivalCursor(): number;
-	/**
-	 * Monotonic count of steering arrivals fired so far. The permission gate
-	 * snapshots it when it parks, so its read of
-	 * {@link steeringArrivalAdmitted} covers exactly the arrivals inside its
-	 * own wait window — never a group that fired before the dialog opened.
-	 */
-	steeringArrivalSeq(): number;
-	/** Promote user steers after the snapshot, retaining the already-promoted prefix. */
-	steeringArrivalPromote(since: number): void;
-	/**
-	 * User arrivals after `since`, flattened in admission order, or undefined when none.
-	 * Without a snapshot, or with `queuedOnly`, only still-queued user messages are
-	 * returned. Agent-authored steers never fire this signal.
-	 */
-	steeringArrivalAdmitted(since?: number, queuedOnly?: boolean): readonly AgentMessage[] | undefined;
-	/** Release a snapshot from {@link steeringArrivalSeq} when its dialog finishes. */
-	steeringArrivalRelease(seq: number): void;
+	/** Promote all still-queued user steers in admission order. */
+	steeringArrivalPromote(): void;
+	/** User-authored steering messages still queued, in admission order. */
+	steeringArrivalAdmitted(): readonly AgentMessage[] | undefined;
 	queuedMessageCount(): number;
 	planModeEnabled(): boolean;
 	model(): Model | undefined;
@@ -1334,7 +1319,6 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const arrivalStartSeq = this.#host.steeringArrivalCursor();
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
@@ -1453,7 +1437,6 @@ export class SessionTools {
 									ctx,
 								);
 							},
-							arrivalStartSeq,
 						);
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 						if (!selectedOption) {

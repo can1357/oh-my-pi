@@ -5,12 +5,7 @@ import type { SessionToolsHost } from "./session-tools";
 
 type PermissionHost = Pick<
 	SessionToolsHost,
-	| "steeringArrivalSignal"
-	| "steeringArrivalSeq"
-	| "steeringArrivalAdmitted"
-	| "steeringArrivalPromote"
-	| "steeringArrivalRelease"
-	| "waitForUser"
+	"steeringArrivalSignal" | "steeringArrivalAdmitted" | "steeringArrivalPromote" | "waitForUser"
 >;
 
 /** Runs an ACP permission wait with the owning turn's user-steering and abort semantics. */
@@ -20,7 +15,6 @@ export async function requestPermissionWithSteering(
 	context: AgentToolContext | undefined,
 	request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
 	beforeWait?: () => void | Promise<void>,
-	arrivalStartSeq?: number,
 ): Promise<Extract<ClientBridgePermissionOutcome, { outcome: "selected" }>> {
 	if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
 	type PermissionRaceResult =
@@ -41,9 +35,6 @@ export async function requestPermissionWithSteering(
 	const steeringSignal = context?.primarySessionToolCall
 		? (context.toolCall?.steeringSignal ?? host.steeringArrivalSignal())
 		: host.steeringArrivalSignal();
-	// Only a user arrival after this snapshot can supersede this dialog.
-	// Promotion is shared across open waiters to keep their user steers in order.
-	const arrivalParkSeq = host.steeringArrivalSeq();
 	// The shared promotion includes user-arrival groups only; agent-authored
 	// steering stays in its original queue position. Identity avoids matching
 	// an older, equal-looking message.
@@ -60,27 +51,16 @@ export async function requestPermissionWithSteering(
 	// guards finishes normally.
 	const userSteering = new AbortController();
 	let superseded = false;
-	const finishSteer = (since = arrivalParkSeq): void => {
-		host.steeringArrivalPromote(since);
+	const finishSteer = (): void => {
+		host.steeringArrivalPromote();
 		userSteering.abort();
 		resolveSteer({ kind: "steered" });
 		superseded = true;
 	};
 	const onLoopSteer = () => {
 		if (superseded) return;
-		const arrived = host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-		// Empty window: agent-authored or IRC steering. Keep
-		// waiting — the arrival listener below still catches a
-		// user steer admitted later.
-		if (arrived.length > 0) {
-			finishSteer();
-		} else if (
-			arrivalStartSeq !== undefined &&
-			(host.steeringArrivalAdmitted(arrivalStartSeq, true)?.length ?? 0) > 0
-		) {
-			// The user may have steered during preflight, before this waiter parked.
-			finishSteer(arrivalStartSeq);
-		}
+		// Only queued user arrivals supersede; promote every one in admission order.
+		if ((host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer();
 	};
 	// The arrival channel re-arms on every user-steering
 	// admission, so it also covers the case where an
@@ -95,14 +75,12 @@ export async function requestPermissionWithSteering(
 	const onArrival = () => {
 		if (superseded) return;
 		if (!steeringSignal.aborted) return;
-		const arrived = host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
-		if (arrived.length === 0) return;
-		finishSteer();
+		onLoopSteer();
 	};
 	// Side loops observe the session queue directly; primary calls must also satisfy
 	// the loop's interrupt policy, signalled by its batch steering signal.
 	const canInterrupt = !context?.primarySessionToolCall || steeringSignal.aborted;
-	if (canInterrupt && (host.steeringArrivalAdmitted()?.length ?? 0) > 0) finishSteer(0);
+	if (canInterrupt) onLoopSteer();
 	if (steeringSignal.aborted) {
 		onLoopSteer();
 	} else {
@@ -134,6 +112,5 @@ export async function requestPermissionWithSteering(
 		signal?.removeEventListener("abort", onAbort);
 		steeringSignal.removeEventListener("abort", onLoopSteer);
 		arrivalSignal.removeEventListener("abort", onArrival);
-		host.steeringArrivalRelease(arrivalParkSeq);
 	}
 }

@@ -3079,11 +3079,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			mcpStartupMount: toolName => this.#mcpStartupMount?.(toolName) === true,
 			isStreaming: () => this.isStreaming,
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
-			steeringArrivalCursor: () => this.#steeringArrivalFireCount,
-			steeringArrivalSeq: () => this.#steeringArrivalSeq(),
-			steeringArrivalAdmitted: (since, queuedOnly) => this.#steeringArrivalAdmitted(since, queuedOnly),
-			steeringArrivalPromote: since => this.#steeringArrivalPromote(since),
-			steeringArrivalRelease: seq => this.#steeringArrivalRelease(seq),
+			steeringArrivalAdmitted: () => this.#steeringArrivalAdmitted(),
+			steeringArrivalPromote: () => this.#steeringArrivalPromote(),
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			model: () => this.model,
@@ -3123,9 +3120,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillsReloadable: config.skillsReloadable,
 		});
 		if (this.#extensionRunner) {
-			this.#extensionRunner.acpSteeringArrivalCursor = () => this.#steeringArrivalFireCount;
-			this.#extensionRunner.requestAcpPermission = (signal, context, request, arrivalStartSeq) =>
-				requestPermissionWithSteering(sessionToolsHost, signal, context, request, undefined, arrivalStartSeq);
+			this.#extensionRunner.requestAcpPermission = (signal, context, request) =>
+				requestPermissionWithSteering(sessionToolsHost, signal, context, request);
 		}
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
@@ -11763,71 +11759,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#steeringArrivalController = new AbortController();
 
-	/** User arrivals retained for active waiters and already-promoted queued groups. */
-	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
-	#steeringArrivalFireCount = 0;
-	/** Promoted groups remain in the prefix until their queued messages are drained. */
-	#steeringArrivalPromoted = new Set<number>();
-	/** Several concurrent permission requests can park at the same sequence. */
-	#steeringArrivalParkSnapshots = new Map<number, number>();
+	/** User arrival groups retained in admission order while queued. */
+	#steeringArrivalPendingGroups: { group: readonly AgentMessage[] }[] = [];
 
 	#steeringArrivalSignal(): AbortSignal {
 		return this.#steeringArrivalController.signal;
 	}
 
-	#steeringArrivalSeq(): number {
-		const seq = this.#steeringArrivalFireCount;
-		this.#steeringArrivalParkSnapshots.set(seq, (this.#steeringArrivalParkSnapshots.get(seq) ?? 0) + 1);
-		return seq;
-	}
-
 	#pruneSteeringArrivals(): void {
 		const queued = new Set(this.agent.peekSteeringQueue());
-		let oldest = Infinity;
-		for (const snapshot of this.#steeringArrivalParkSnapshots.keys()) oldest = Math.min(oldest, snapshot);
-		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => {
-			if (entry.group.some(message => queued.has(message))) return true;
-			this.#steeringArrivalPromoted.delete(entry.seq);
-			return entry.seq > oldest;
-		});
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry =>
+			entry.group.some(message => queued.has(message)),
+		);
 	}
 
-	#steeringArrivalRelease(seq: number): void {
-		const count = this.#steeringArrivalParkSnapshots.get(seq);
-		if (count === undefined) return;
-		if (count === 1) this.#steeringArrivalParkSnapshots.delete(seq);
-		else this.#steeringArrivalParkSnapshots.set(seq, count - 1);
-		this.#pruneSteeringArrivals();
-	}
-
-	/** A window sees its arrivals; without a window, return only user messages still queued. */
-	#steeringArrivalAdmitted(since?: number, queuedOnly = false): readonly AgentMessage[] | undefined {
-		const queued = since === undefined || queuedOnly ? new Set(this.agent.peekSteeringQueue()) : undefined;
+	/** User messages still queued, in admission order. */
+	#steeringArrivalAdmitted(): readonly AgentMessage[] | undefined {
+		const queued = new Set(this.agent.peekSteeringQueue());
 		const messages = this.#steeringArrivalPendingGroups
-			.filter(entry => entry.seq > (since ?? 0))
 			.flatMap(entry => entry.group)
-			.filter(message => !queued || queued.has(message));
+			.filter(message => queued.has(message));
 		return messages.length > 0 ? messages : undefined;
 	}
 
-	/** Promote one shared admission-ordered prefix for all permission waiters in the batch. */
-	#steeringArrivalPromote(since: number): void {
-		const queued = new Set(this.agent.peekSteeringQueue());
-		const promotable: AgentMessage[] = [];
-		for (const entry of this.#steeringArrivalPendingGroups) {
-			if (entry.seq <= since && !this.#steeringArrivalPromoted.has(entry.seq)) continue;
-			const pending = entry.group.filter(message => queued.has(message));
-			if (pending.length === 0) continue;
-			this.#steeringArrivalPromoted.add(entry.seq);
-			promotable.push(...pending);
-		}
-		if (promotable.length > 0) this.agent.prioritizeSteering(promotable);
+	/** Promote all queued user arrivals in admission order. */
+	#steeringArrivalPromote(): void {
+		const messages = this.#steeringArrivalAdmitted();
+		if (messages) this.agent.prioritizeSteering(messages);
 	}
 
 	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
 		const previous = this.#steeringArrivalController;
 		this.#pruneSteeringArrivals();
-		this.#steeringArrivalPendingGroups.push({ seq: ++this.#steeringArrivalFireCount, group: admitted });
+		this.#steeringArrivalPendingGroups.push({ group: admitted });
 		this.#steeringArrivalController = new AbortController();
 		previous.abort();
 	}
