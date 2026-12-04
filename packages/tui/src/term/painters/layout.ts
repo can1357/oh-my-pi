@@ -7,6 +7,7 @@
 import type { TspSpace, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { CanvasProps, UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
+import type { MarkdownCopyRow } from "../../text/markdown/render";
 import { padTo, replaceTabs, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, type Cell, definePainter, EMPTY_BLOCK, type Hit, type PaintContext } from "../paint";
 import { defineWidget } from "../widgets";
@@ -42,6 +43,11 @@ export function offsetBlock(block: Block, rows: number, cols: number): { cursor?
 	return { cursor, hits };
 }
 
+/** Shift selectable cells under a decorative left inset. */
+export function insetCopyRow(info: MarkdownCopyRow | undefined, cols: number): MarkdownCopyRow {
+	return { ...info, skip: (info?.skip ?? 0) + cols };
+}
+
 /**
  * Stack child blocks vertically with `gap` blank rows between non-empty ones.
  * The stack's stable head runs through every leading child that is wholly
@@ -50,6 +56,7 @@ export function offsetBlock(block: Block, rows: number, cols: number): { cursor?
  */
 export function stack(blocks: readonly Block[], gap: number): Block {
 	const rows: string[] = [];
+	let copyRows: (MarkdownCopyRow | undefined)[] | undefined;
 	let cursor: Cell | undefined;
 	let hits: Hit[] | undefined;
 	let stable = 0;
@@ -63,6 +70,13 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 		const shifted = offsetBlock(block, top, 0);
 		cursor ??= shifted.cursor;
 		if (shifted.hits) (hits ??= []).push(...shifted.hits);
+		if (block.copyRows) {
+			copyRows ??= [];
+			for (let row = 0; row < block.copyRows.length; row++) {
+				const info = block.copyRows[row];
+				if (info) copyRows[top + row] = info;
+			}
+		}
 		rows.push(...block.rows);
 		if (open) {
 			const head = Math.min(block.stable ?? 0, block.rows.length);
@@ -73,6 +87,7 @@ export function stack(blocks: readonly Block[], gap: number): Block {
 	if (rows.length === 0) return EMPTY_BLOCK;
 	return {
 		rows,
+		...(copyRows && { copyRows }),
 		...(stable > 0 ? { stable } : {}),
 		...(covering > 0 ? { covering } : {}),
 		...(cursor ? { cursor } : {}),

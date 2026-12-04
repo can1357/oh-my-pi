@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fullscreen selection in user messages skips visual padding and preserves logical line breaks when copied ([#21687](https://github.com/can1357/oh-my-pi/pull/21687) by [@posander](https://github.com/posander)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

@@ -16,6 +16,7 @@ import type { CellSize } from "../driver/images/fit";
 import type { ImageRequest, ImageRows, ImageSource } from "../driver/images/store";
 import type { UiKind, UiNode } from "../node";
 import { type Accessor, computed, createRoot, signal } from "../reactive";
+import type { MarkdownCopyRow } from "../text/markdown/render";
 import type { Theme } from "../theme/contract";
 
 /** A cell position inside a block. */
@@ -41,6 +42,8 @@ export interface Hit {
 /** What a painter returns: rows (none wider than the width it got), plus cursor and hit regions. */
 export interface Block {
 	readonly rows: readonly string[];
+	/** Logical copy information indexed by painted row, when the painter has it. */
+	readonly copyRows?: readonly (MarkdownCopyRow | undefined)[];
 	/** A one-shot mark on a top-level main block, written only when its row enters history. */
 	readonly historyMark?: HistoryRowMark & { readonly key: object };
 	/** Hardware cursor (the focused editor's caret), in this block's coordinates. */
@@ -93,6 +96,14 @@ function sameBlock(a: Block, b: Block): boolean {
 		return false;
 	if (a.rows !== b.rows) {
 		for (let i = 0; i < a.rows.length; i++) if (a.rows[i] !== b.rows[i]) return false;
+	}
+	if (a.copyRows !== b.copyRows) {
+		if (a.copyRows?.length !== b.copyRows?.length) return false;
+		for (let i = 0; i < (a.copyRows?.length ?? 0); i++) {
+			const x = a.copyRows?.[i];
+			const y = b.copyRows?.[i];
+			if (x?.skip !== y?.skip || x?.join !== y?.join || x?.omit !== y?.omit) return false;
+		}
 	}
 	if (a.hits !== b.hits) {
 		if (!a.hits || !b.hits || a.hits.length !== b.hits.length) return false;

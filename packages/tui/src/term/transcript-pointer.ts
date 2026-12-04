@@ -156,11 +156,14 @@ export class TranscriptPointer {
 				row++
 			) {
 				const y = row - view.top;
+				const info = view.doc.copyRow(row);
+				if (info?.omit) continue;
 				rows[y] = styleTranscriptCells(
 					rows[y]!,
-					row === bounds.first ? bounds.start : 0,
+					Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0),
 					row === bounds.last ? bounds.end : view.width,
 					inverse,
+					info !== undefined,
 				);
 			}
 		}
@@ -213,20 +216,34 @@ export class TranscriptPointer {
 		const doc = this.host.document();
 		const bounds = this.#bounds(doc);
 		if (!bounds) return false;
-		const lines: string[] = [];
+		const parts: string[] = [];
+		let started = false;
 		for (let row = bounds.first; row <= bounds.last; row++) {
+			const info = doc.copyRow(row);
+			if (info?.omit) continue;
 			const raw = doc.line(row);
-			if (row !== bounds.first && row !== bounds.last) {
-				lines.push(plainTranscriptText(raw).trimEnd());
-				continue;
+			const start = Math.max(row === bounds.first ? bounds.start : 0, info?.skip ?? 0);
+			const end = row === bounds.last ? bounds.end : Infinity;
+			let selected = "";
+			if (start === 0 && end === Infinity) {
+				selected = plainTranscriptText(raw).trimEnd();
+			} else if (start < end) {
+				const { text, cells } = transcriptLine(raw);
+				const left = cells.find(cell => cell.col + cell.width > start)?.start ?? text.length;
+				const right = cells.findLast(cell => cell.col < end)?.end ?? 0;
+				selected = text.slice(left, right).trimEnd();
 			}
-			const { text, cells } = transcriptLine(raw);
-			const left =
-				row === bounds.first ? (cells.find(cell => cell.col + cell.width > bounds.start)?.start ?? text.length) : 0;
-			const right = row === bounds.last ? (cells.findLast(cell => cell.col < bounds.end)?.end ?? 0) : text.length;
-			lines.push(text.slice(left, right).trimEnd());
+			if (
+				!selected &&
+				((row === bounds.first && doc.copyRow(row + 1)?.join !== undefined) ||
+					(row === bounds.last && info?.join !== undefined))
+			)
+				continue;
+			if (started) parts.push(info?.join ?? "\n");
+			parts.push(selected);
+			started = true;
 		}
-		const text = lines.join("\n");
+		const text = parts.join("");
 		if (!text) return false;
 		this.host.copy(text);
 		return true;

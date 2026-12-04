@@ -1,6 +1,7 @@
 /** Cumulative row positions for the app-owned fullscreen transcript (separators belong to the block below). */
 import type { UiNode } from "../node";
 import { type Accessor, computed, createRoot, onCleanup, signal, untrack } from "../reactive";
+import type { MarkdownCopyRow } from "../text/markdown/render";
 
 export interface TranscriptEntry {
 	readonly node: UiNode;
@@ -20,6 +21,7 @@ export class TranscriptDocument {
 		readonly lines: (node: UiNode) => readonly string[],
 		entries: readonly TranscriptEntry[],
 		readonly rows: number,
+		readonly copyRows?: (node: UiNode) => readonly (MarkdownCopyRow | undefined)[] | undefined,
 	) {
 		this.#entries = entries;
 	}
@@ -48,6 +50,12 @@ export class TranscriptDocument {
 	line(row: number): string {
 		const entry = this.at(row);
 		return entry ? (this.lines(entry.node)[row - entry.top - entry.lead] ?? "") : "";
+	}
+
+	copyRow(row: number): MarkdownCopyRow | undefined {
+		const entry = this.at(row);
+		const index = entry ? row - entry.top - entry.lead : -1;
+		return entry && index >= 0 ? this.copyRows?.(entry.node)?.[index] : undefined;
 	}
 }
 
@@ -85,6 +93,7 @@ export function transcriptIndex(
 	main: Accessor<readonly UiNode[]>,
 	lines: (node: UiNode) => readonly string[],
 	separator: (above: UiNode, below: UiNode) => number,
+	copyRows?: (node: UiNode) => readonly (MarkdownCopyRow | undefined)[] | undefined,
 ): TranscriptIndex {
 	return createRoot(dispose => {
 		// The live layout; every `read` that changed it hands out a copy, so a painted snapshot never moves.
@@ -269,7 +278,7 @@ export function transcriptIndex(
 						}
 					}
 				}
-				return new TranscriptDocument(lines, entries.slice(), rows);
+				return new TranscriptDocument(lines, entries.slice(), rows, copyRows);
 			},
 			{ equals: false },
 		);

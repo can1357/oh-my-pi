@@ -1,9 +1,10 @@
 /** Collaboration blocks: the collab user bubble (`omp.user.collab`) and the join QR code (`omp.collab.qrcode`). */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { CollabPromptTerm, CollabQrTerm } from "../../transcript/figures/collab";
-import { bubbleRows } from "../messages/user";
+import { bubbleBlock } from "../messages/user";
 import { termOf } from "../messages/fill";
 
 function paintCollabPrompt(node: UiNode, cx: PaintContext): Block {
@@ -11,7 +12,8 @@ function paintCollabPrompt(node: UiNode, cx: PaintContext): Block {
 	const sender = termOf<CollabPromptTerm>(node).sender ?? "guest";
 	const head = ` ${theme.fg("accent", `\x1b[1m«${sender}»\x1b[22m ›`)}`;
 	const prompt = node.children().find(child => child.kind === "md");
-	return { rows: [truncate(head, cx.width), ...(prompt ? bubbleRows(cx, prompt, cx.width) : [])] };
+	const header = { rows: [truncate(head, cx.width)], copyRows: [{ skip: 1 }] };
+	return prompt ? stack([header, bubbleBlock(cx, prompt, cx.width)], 0) : header;
 }
 
 const QR_OPEN = "\x1b[47m\x1b[30m";
