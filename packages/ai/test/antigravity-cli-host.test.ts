@@ -1,0 +1,183 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	AgyHost,
+	type AgyConnection,
+	type AgyTransport,
+	type AgyTransportOptions,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
+import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import type { Context, Message, Model, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { testModel } from "./helpers/uai2";
+
+interface FakeTimer {
+	delayMs: number;
+	callback(): void;
+	cancelled: boolean;
+	cancel(): void;
+}
+
+class FakeTransport implements AgyTransport {
+	readonly connection: AgyConnection;
+	readonly exited: Promise<number>;
+	closed = false;
+
+	constructor(connection: AgyConnection) {
+		this.connection = connection;
+		this.exited = new Promise<number>(() => undefined);
+	}
+
+	close(): void {
+		this.closed = true;
+	}
+}
+
+class Harness {
+	readonly model: Model<"antigravity-acp"> = testModel("antigravity-acp", "antigravity-cli", "agy-test");
+	readonly timers: FakeTimer[] = [];
+	readonly transports: FakeTransport[] = [];
+	readonly loadSessions: string[] = [];
+	readonly sessions: string[] = [];
+	readonly geminiDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-host-test-"));
+
+	schedule = (delayMs: number, callback: () => void): FakeTimer => {
+		const timer: FakeTimer = { delayMs, callback, cancelled: false, cancel: () => (timer.cancelled = true) };
+		this.timers.push(timer);
+		return timer;
+	};
+
+	/** A connection whose first prompt emits text, then ends the turn. */
+	startTransport = (options: AgyTransportOptions): Promise<AgyTransport> => {
+		const controller = new AbortController();
+		const connection = {
+			signal: controller.signal,
+			initialize: async () => ({}),
+			newSession: async () => {
+				const sessionId = crypto.randomUUID();
+				this.sessions.push(sessionId);
+				return { sessionId, configOptions: [] };
+			},
+			loadSession: async (params: { sessionId: string }) => {
+				this.loadSessions.push(params.sessionId);
+				return { configOptions: [] };
+			},
+			closeSession: async () => ({}),
+			setSessionConfigOption: async () => ({ configOptions: [] }),
+			prompt: async (params: { sessionId: string }) => {
+				this.emitText(options, params.sessionId, "ok");
+				return { stopReason: "end_turn" };
+			},
+			cancel: async () => ({}),
+		} as unknown as AgyConnection;
+		const transport = new FakeTransport(connection);
+		this.transports.push(transport);
+		return Promise.resolve(transport);
+	};
+
+	emitText(options: AgyTransportOptions, sessionId: string, text: string): void {
+		options.onUpdate({
+			sessionId,
+			update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+		});
+	}
+
+	writer(): StepWriter {
+		return new StepWriter(this.model, new AssistantMessageEventStream());
+	}
+
+	step(messages: readonly Message[], host: AgyHost, tools?: Context["tools"]): Promise<StepWriter> {
+		const context = { messages, ...(tools ? { tools } : {}) } as Context;
+		const writer = this.writer();
+		return host.step(this.model, context, {}, writer).then(() => writer);
+	}
+
+	armedIdleStop(idleStopMs: number): FakeTimer | undefined {
+		return this.timers.find(timer => timer.delayMs === idleStopMs && !timer.cancelled);
+	}
+}
+
+function user(text: string): UserMessage {
+	return { role: "user", content: text, timestamp: 0 };
+}
+
+describe("AgyHost idle stop", () => {
+	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
+		const harness = new Harness();
+		const idleStopMs = 1_000;
+		const host = new AgyHost(harness.geminiDir, {
+			idleStopMs,
+			schedule: harness.schedule,
+			startTransport: harness.startTransport,
+		});
+		const messages = [user("first")];
+		const first = await harness.step(messages, host);
+
+		expect(host.conversationId).toBe(harness.sessions[0]);
+		expect(harness.transports[0].closed).toBe(false);
+		const idle = harness.armedIdleStop(idleStopMs);
+		expect(idle).toBeDefined();
+
+		idle!.callback();
+		expect(harness.transports[0].closed).toBe(true);
+
+		const next = user("second");
+		await harness.step([...messages, first.output, next], host);
+		expect(harness.transports.length).toBe(2);
+		expect(harness.transports[1].closed).toBe(false);
+		expect(harness.loadSessions).toEqual([harness.sessions[0]]);
+		expect(host.conversationId).toBe(harness.sessions[0]);
+	});
+
+	it("does not arm the idle timer while a tool call is parked", async () => {
+		const harness = new Harness();
+		const idleStopMs = 1_000;
+		const host = new AgyHost(harness.geminiDir, {
+			idleStopMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				const controller = new AbortController();
+				const connection = {
+					signal: controller.signal,
+					initialize: async () => ({}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async (params: { sessionId: string }) => {
+						harness.loadSessions.push(params.sessionId);
+						return { configOptions: [] };
+					},
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string }) => {
+						harness.emitText(options, params.sessionId, "reading");
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+						});
+						// Park the host at the unresolved tool call; the result never arrives.
+						await options.onCall("read", { path: "foo" }, params.sessionId);
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		const read = {
+			name: "read",
+			description: "Read a file",
+			parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+		};
+		await harness.step([user("read the file")], host, [read]);
+
+		expect(harness.transports[0].closed).toBe(false);
+		expect(harness.armedIdleStop(idleStopMs)).toBeUndefined();
+	});
+});

@@ -416,12 +416,12 @@ export class AgyHost implements ProviderSessionState {
 		return this.#process;
 	}
 
-	/** Park an idle, turn-free ACP process briefly before stopping it; the next turn reloads the disk history. */
 	#cancelIdleStop(): void {
 		this.#idleStop?.cancel();
 		this.#idleStop = undefined;
 	}
 
+	/** Park an idle, turn-free ACP process briefly before stopping it; the next turn reloads the disk history. */
 	#armIdleStop(): void {
 		this.#cancelIdleStop();
 		if (!this.#process || this.hasPendingTurn) return;
