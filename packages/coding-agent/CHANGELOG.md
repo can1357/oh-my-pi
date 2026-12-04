@@ -5,12 +5,12 @@
 ### Added
 
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
-- Subagent results and the `before_subagent_spawn` event report `modelSelectionTier`, naming which setting chose the model
+- Subagent results and the `before_subagent_spawn` event report `modelSelectionTier`, naming which setting chose the model ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
-- A per-call `model` that names no model (`default`, `inherit`, `@default`, `*`, `pi/default`) is refused as ambiguous, with an error that says to omit `model`
+- A per-call `model` that names no model (`default`, `inherit`, `@default`, `*`, `pi/default`) is refused as ambiguous, with an error that says to omit `model` ([#21773](https://github.com/can1357/oh-my-pi/pull/21773) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
