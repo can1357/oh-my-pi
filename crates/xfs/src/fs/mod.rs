@@ -570,6 +570,18 @@ impl Session {
 		Ok(Dir { repr })
 	}
 
+	/// Opens the directory that holds `dir` now, through its `..`, which looks
+	/// no path up. Host directories on Unix only: elsewhere it fails with
+	/// [`io::ErrorKind::Unsupported`].
+	pub(crate) fn open_parent(&self, dir: &Dir) -> io::Result<Dir> {
+		let repr = match (&self.imp, &dir.repr) {
+			(Imp::Native(_), DirRepr::Native(h)) => DirRepr::Native(native::open_parent(h)?),
+			(Imp::Provider(_), DirRepr::Provider(_)) => return Err(io::ErrorKind::Unsupported.into()),
+			_ => return Err(foreign_dir()),
+		};
+		Ok(Dir { repr })
+	}
+
 	/// Lists every entry of `dir` except `.` and `..`, skipping special files
 	/// and entries that vanish between listing and their metadata lookup.
 	/// `children` is the entry count from the parent's listing (0 when

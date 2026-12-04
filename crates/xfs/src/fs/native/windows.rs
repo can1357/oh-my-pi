@@ -222,6 +222,12 @@ pub(crate) fn open_child(s: &mut Scratch, parent: &Handle, name: &[u8]) -> io::R
 	nt_open(s, parent, name, DIR_ACCESS, FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT)
 }
 
+/// A relative `NtCreateFile` name cannot climb: `..` is refused, so this
+/// always fails with [`io::ErrorKind::Unsupported`].
+pub(crate) fn open_parent(_dir: &Handle) -> io::Result<Handle> {
+	Err(io::ErrorKind::Unsupported.into())
+}
+
 const fn is_dot_or_dot_dot_utf16(name: &[u8]) -> bool {
 	matches!(name, [b'.', 0] | [b'.', 0, b'.', 0])
 }

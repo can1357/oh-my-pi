@@ -6,6 +6,7 @@
 
 - Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal no longer describes the text ([#21671](https://github.com/can1357/oh-my-pi/pull/21671) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed the shell's `find`, `listWorkspace` and `grep()` with a match limit slowing down with depth below 64 levels of a tree, where they looked each directory's whole path up again, and walking a directory there that was replaced during the walk as the one they had listed ([#<PART5>](https://github.com/can1357/oh-my-pi/pull/<PART5>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.3] - 2026-12-04
 

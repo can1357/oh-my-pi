@@ -107,6 +107,11 @@ pub(crate) fn open_child(s: &mut Scratch, parent: &Handle, name: &[u8]) -> io::R
 	sys::openat(parent.as_raw_fd(), name, DIR_FLAGS | libc::O_NOFOLLOW)
 }
 
+/// Opens the directory holding `dir` now, through its `..`: no path lookup.
+pub(crate) fn open_parent(dir: &Handle) -> io::Result<Handle> {
+	sys::openat(dir.as_raw_fd(), c"..".as_ptr(), DIR_FLAGS)
+}
+
 pub(crate) fn list(
 	s: &mut Scratch,
 	dir: &Handle,
