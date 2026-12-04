@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
+	bunEnvFiles,
 	deleteEnvName,
 	dotenvDefinesKey,
 	dotenvFileNames,
@@ -90,9 +91,8 @@ describe("readLaunchEnv", () => {
 		expect(readLaunchEnv({ procfs: false, snapshot: false, execArgv: ["--no-env-file"] })).toBeUndefined();
 	});
 
-	it("has no snapshot when a --env-file flag loads a file despite --no-env-file", () => {
-		expect(readLaunchEnv({ procfs: false, execArgv: ["--no-env-file", "--env-file=a.env"] })).toBeUndefined();
-		expect(readLaunchEnv({ procfs: false, execArgv: ["--no-env-file"] })).toBeInstanceOf(Map);
+	it("keeps the --no-env-file snapshot when a --env-file flag is present too", () => {
+		expect(readLaunchEnv({ procfs: false, execArgv: ["--no-env-file", "--env-file=a.env"] })).toBeInstanceOf(Map);
 	});
 
 	it("folds snapshot keys on Windows, so a lower-case launcher name is found by its folded name", () => {
@@ -105,6 +105,21 @@ describe("readLaunchEnv", () => {
 		} finally {
 			delete Bun.env[name];
 		}
+	});
+});
+
+describe("bunEnvFiles", () => {
+	it("is undefined without a --env-file flag and lists comma-separated files with one, even an empty one", () => {
+		expect(bunEnvFiles(["--no-env-file"])).toBeUndefined();
+		expect(bunEnvFiles(["--env-file="])).toEqual([]);
+		expect(bunEnvFiles(["--env-file", "a.env,b.env", "--env-file=c.env"])).toEqual(["a.env", "b.env", "c.env"]);
+	});
+
+	it("makes an empty --env-file flag skip the autoloaded files, as Bun does", async () => {
+		using dir = TempDir.createSync("@omp-launch-env-empty-");
+		await Bun.write(path.join(dir.path(), ".env"), "WANTED=1\n");
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", [])).toBe(true);
+		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", ["--env-file="])).toBe(false);
 	});
 });
 

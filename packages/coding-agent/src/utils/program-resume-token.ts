@@ -1,7 +1,7 @@
 // Import only side-effect-free modules here: `cli.ts` loads this file before `--profile` is applied, and
 // `@oh-my-pi/pi-utils` (barrel) or `pi-utils/env` would load the default profile's `.env` first.
 import * as path from "node:path";
-import { deleteEnvName, dotenvDefinesKey, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
+import { bunEnvFiles, deleteEnvName, dotenvDefinesKey, readLaunchEnv } from "@oh-my-pi/pi-utils/launch-env";
 import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 
 /** Environment variable carrying the per-terminal OSC 7577 token. */
@@ -56,12 +56,14 @@ function parseResumePrefix(raw: string): string[] | undefined {
  * Capture `OMP_RESUME_PREFIX` once and remove it from `process.env` and the OS environment. Later calls
  * do nothing. A value a project dotenv file supplied is rejected, since the
  * terminal would run it on restore: it must be in the environment omp was
- * exec'd with. `readLaunch` supplies that environment (a seam for tests); when it
- * returns undefined, the value is accepted only if no dotenv file Bun loaded (the cwd's, or the
- * files `--env-file` names) defines it.
+ * exec'd with. `readLaunch` supplies that environment and `execArgv` Bun's flags (seams for
+ * tests). A launch snapshot match is refused when a file a `--env-file` flag names defines the
+ * value, since Bun loads those even under `--no-env-file`; without a launch environment the value
+ * is accepted only if no dotenv file Bun loaded (the cwd's, or the files `--env-file` names) defines it.
  */
 export function captureProgramResumePrefix(
 	readLaunch: () => ReadonlyMap<string, string> | undefined = readLaunchEnv,
+	execArgv: readonly string[] = process.execArgv,
 ): void {
 	if (prefixCaptured) return;
 	prefixCaptured = true;
@@ -70,9 +72,11 @@ export function captureProgramResumePrefix(
 	// Read the launch environment before deleting: without procfs it is a snapshot of this very env.
 	const launched = readLaunch();
 	unsetEnv([RESUME_PREFIX_ENV]);
+	const fileDefines = () =>
+		dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV, process.platform, execArgv);
 	const fromLauncher = launched
-		? launched.get(RESUME_PREFIX_ENV) === raw
-		: !dotenvDefinesKey(process.cwd(), RESUME_PREFIX_ENV, process.env.NODE_ENV);
+		? launched.get(RESUME_PREFIX_ENV) === raw && !(bunEnvFiles(execArgv) && fileDefines())
+		: !fileDefines();
 	prefix = fromLauncher ? parseResumePrefix(raw) : undefined;
 }
 

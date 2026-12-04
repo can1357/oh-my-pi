@@ -7,11 +7,11 @@ import { parseEnv } from "node:util";
 /**
  * Bun autoloads the project's dotenv files into `process.env` before user code
  * runs — including inside `bun build --compile` binaries — so a snapshot of
- * `Bun.env` is only pre-dotenv when autoloading was explicitly disabled and no
- * `--env-file` flag loaded a file anyway. Linux keeps the original exec
- * environment in procfs, which is authoritative. Returns `undefined` when no
- * pre-dotenv snapshot is available. Keys are folded with {@link foldEnvName},
- * so look names up folded too.
+ * `Bun.env` is only pre-dotenv when autoloading was explicitly disabled (files
+ * a `--env-file` flag names are loaded into it all the same; see
+ * {@link bunEnvFiles}). Linux keeps the original exec environment in procfs,
+ * which is authoritative. Returns `undefined` when no pre-dotenv snapshot is
+ * available. Keys are folded with {@link foldEnvName}, so look names up folded too.
  */
 export function readLaunchEnv(options?: {
 	/** Read procfs on Linux (default true); tests turn it off to run the snapshot branch. */
@@ -32,8 +32,7 @@ export function readLaunchEnv(options?: {
 			return values;
 		} catch {}
 	}
-	const execArgv = options?.execArgv ?? process.execArgv;
-	if (options?.snapshot === false || !execArgv.includes("--no-env-file") || bunEnvFiles(execArgv).length > 0)
+	if (options?.snapshot === false || !(options?.execArgv ?? process.execArgv).includes("--no-env-file"))
 		return undefined;
 	const values = new Map<string, string>();
 	for (const key in Bun.env) {
@@ -115,23 +114,25 @@ export function dotenvFileNames(
 
 /**
  * Files Bun's `--env-file` flags name (`--env-file <files>`, `--env-file=<files>`, also via
- * `BUN_OPTIONS`), each value a comma-separated list as Bun reads it.
+ * `BUN_OPTIONS`), each value a comma-separated list as Bun reads it; `undefined` without such a
+ * flag. Any such flag, even an empty one, stops Bun's autoload, and Bun loads the named files even
+ * under `--no-env-file`.
  */
-function bunEnvFiles(execArgv: readonly string[]): string[] {
-	const values: string[] = [];
+export function bunEnvFiles(execArgv: readonly string[] = process.execArgv): string[] | undefined {
+	let values: string[] | undefined;
 	for (let i = 0; i < execArgv.length; i++) {
 		const arg = execArgv[i];
-		if (arg === "--env-file" && i + 1 < execArgv.length) values.push(execArgv[++i]);
-		else if (arg.startsWith("--env-file=")) values.push(arg.slice("--env-file=".length));
+		if (arg === "--env-file" && i + 1 < execArgv.length) (values ??= []).push(execArgv[++i]);
+		else if (arg.startsWith("--env-file=")) (values ??= []).push(arg.slice("--env-file=".length));
 	}
-	return values.flatMap(value => value.split(",")).filter(Boolean);
+	return values?.flatMap(value => value.split(",")).filter(Boolean);
 }
 
 /**
  * Whether a dotenv file Bun may have loaded defines `key`: the files `--env-file` flags in
- * `execArgv` name when there are any (Bun then skips its autoload), else the files it autoloads
- * from `cwd`. Without a launch snapshot `NODE_ENV` may itself come from dotenv, so the default
- * `development` mode files are checked as well.
+ * `execArgv` name when there is such a flag (Bun then skips its autoload), else the files it
+ * autoloads from `cwd`. Without a launch snapshot `NODE_ENV` may itself come from dotenv, so the
+ * default `development` mode files are checked as well.
  */
 export function dotenvDefinesKey(
 	cwd: string,
@@ -142,8 +143,7 @@ export function dotenvDefinesKey(
 ): boolean {
 	// On Windows `omp_resume_prefix` in a dotenv file sets `OMP_RESUME_PREFIX`.
 	const wanted = foldEnvName(key, platform);
-	const named = bunEnvFiles(execArgv);
-	const files = named.length > 0 ? named : new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
+	const files = bunEnvFiles(execArgv) ?? new Set([...dotenvFileNames(nodeEnv), ...dotenvFileNames(undefined)]);
 	for (const file of files) {
 		if (Object.keys(parseEnvFile(path.resolve(cwd, file))).some(k => foldEnvName(k, platform) === wanted))
 			return true;

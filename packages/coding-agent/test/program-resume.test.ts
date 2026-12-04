@@ -341,6 +341,29 @@ describe("OSC 7577 program resume reporting", () => {
 				start("/tmp/sessions/abc.jsonl");
 				expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
 			});
+
+			it("refuses a snapshot match a --env-file file supplied under --no-env-file", async () => {
+				await Bun.write(path.join(dir.path(), "custom.env"), `${RESUME_PREFIX_ENV}=${raw}\n`);
+				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+				process.env[RESUME_PREFIX_ENV] = raw;
+				const snapshot = new Map([[RESUME_PREFIX_ENV, raw]]);
+				captureProgramResumePrefix(() => snapshot, ["--no-env-file", "--env-file=custom.env"]);
+				start("/tmp/sessions/abc.jsonl");
+				expect(decodeArgv(latest(1).argv)).toEqual(OMP_ONLY);
+			});
+
+			it("keeps a snapshot match when the --env-file files do not define it", async () => {
+				await Bun.write(path.join(dir.path(), "custom.env"), "OTHER=1\n");
+				await Bun.write(path.join(dir.path(), ".env"), `${RESUME_PREFIX_ENV}=x\n`);
+				process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+				process.env[RESUME_PREFIX_ENV] = raw;
+				captureProgramResumePrefix(
+					() => new Map([[RESUME_PREFIX_ENV, raw]]),
+					["--no-env-file", "--env-file=custom.env"],
+				);
+				start("/tmp/sessions/abc.jsonl");
+				expect(decodeArgv(latest(1).argv).slice(0, 2)).toEqual(["tern-kata", "--"]);
+			});
 		});
 
 		describe("provenance in a real process", () => {
