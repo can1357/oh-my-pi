@@ -1363,21 +1363,31 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const excludedSettings = Settings.isolated({ "tools.commands": false });
 		cfgSecurityEnabled.override(excludedSettings, false);
 		let excludedBuilds = 0;
+		let failExcludedBuilds = false;
 		const excluded = await open({
 			settings: excludedSettings,
 			toolNames: ["read"],
 			systemPrompt: blocks => {
 				excludedBuilds++;
+				if (failExcludedBuilds) throw new Error("transient prompt callback failure");
 				return blocks;
 			},
 		});
 		expect(promptText(excluded)).not.toContain("security://");
 		const excludedBefore = excludedBuilds;
 
+		// A failed rebuild must not commit the new security.enabled surface, so retrying succeeds.
+		failExcludedBuilds = true;
 		cfgSecurityEnabled.override(excludedSettings, true);
+		await expect(excluded.reconcileBuiltinTools()).rejects.toThrow("transient prompt callback failure");
+		expect(promptText(excluded)).not.toContain("security://");
+
+		failExcludedBuilds = false;
+		const buildsBeforeRetry = excludedBuilds;
 		await excluded.reconcileBuiltinTools();
-		expect(excludedBuilds).toBe(excludedBefore + 1);
+		expect(excludedBuilds).toBe(buildsBeforeRetry + 1);
 		expect(promptText(excluded)).toContain("security://");
+		expect(excludedBefore).toBeGreaterThan(0);
 
 		const selectedSettings = Settings.isolated({ "tools.commands": false });
 		cfgSecurityEnabled.override(selectedSettings, false);

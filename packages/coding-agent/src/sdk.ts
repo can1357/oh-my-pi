@@ -4417,11 +4417,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Built-ins re-run the shared `createTools` plan, so explicit lists, restricted
 		// sessions and task depth are honored exactly as at construction; a same-named
 		// extension tool keeps its registry slot and only its native backing changes.
-		// Tracks the last `security.enabled` value rendered into the base prompt so
-		// `reconcileSettingsGatedTools` forces a single rebuild when `security.enabled`
-		// flips (including when `security_scan` is excluded from the active roster)
-		// without adding a second listener on `cfgSystemPromptInputs`.
-		let lastPromptSecurityEnabled = cfgSecurityEnabled.get(settings);
 		const reconcileSettingsGatedTools = async (
 			isBuiltIn: (name: string) => boolean,
 		): Promise<SettingsGatedToolDelta> => {
@@ -4464,9 +4459,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true });
 			}
 			syncToolCommandState();
-			const changedPromptInputs =
-				cfgSecurityEnabled.get(settings) !== lastPromptSecurityEnabled ? ["security.enabled"] : [];
-			return { added, removed, toolCommands: toolSession.toolCommands, changedPromptInputs };
+			return { added, removed, toolCommands: toolSession.toolCommands };
 		};
 
 		// oxlint-disable-next-line prefer-const -- captured by tool command closures before assignment
@@ -4897,7 +4890,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				workspaceTree: workspaceTreePromise ?? emptyWorkspaceTree,
 				includeWorkspaceTree,
 				memoryBackend: memoryBackend?.id,
-				securityEnabled: (lastPromptSecurityEnabled = cfgSecurityEnabled.get(settings)),
+				securityEnabled: cfgSecurityEnabled.get(settings),
 				settingsApproval: toolSession.settingsApproval === true,
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
