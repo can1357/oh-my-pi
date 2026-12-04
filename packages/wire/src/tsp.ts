@@ -236,10 +236,18 @@ export interface TspCommonProps {
 	 * same one so it resizes instead of swapping.
 	 */
 	motionKey?: string;
+	/**
+	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * block before it: it folds into that block's work run without counting as a step.
+	 */
+	chatPart?: TspChatPart;
 }
 
 /** A {@link TspCommonProps.mark}. */
 export type TspMark = "pick" | "drop";
+
+/** A {@link TspCommonProps.chatPart}. */
+export type TspChatPart = "prompt" | "reply" | "thought" | "note" | "working" | "hud" | "queue" | "welcome" | "notice";
 
 export type TspWrap = "word" | "char" | "none";
 export type TspTruncate = "end" | "start" | "middle";
