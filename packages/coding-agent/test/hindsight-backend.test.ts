@@ -303,17 +303,24 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt")).toBeUndefined();
 	});
 
-	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {
+	it("keeps <mental_models> in developer instructions and returns <memories> as a separate recall prompt block", async () => {
 		const settings = hsSettings({ "hindsight.mentalModelsEnabled": true });
 		const session = await startSession(settings, { sessionId: "s-order" });
 		state(session).mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
 		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
-		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
+		const instructions = await hindsightBackend.buildDeveloperInstructions(
+			"/tmp",
+			"/tmp",
+			settings,
+			session as never,
+		);
 		// The static instructions mention the tags too; match the injected block opener (tag + newline).
-		const mmIdx = prompt!.indexOf("<mental_models>\n");
-		expect(mmIdx).toBeGreaterThanOrEqual(0);
-		expect(mmIdx).toBeLessThan(prompt!.indexOf("<memories>\n"));
+		expect(instructions).toContain("<mental_models>\n");
+		expect(instructions).not.toContain("<memories>\n");
+		expect(hindsightBackend.buildRecallPromptBlock?.(settings, session as never)).toBe(
+			"<memories>\nrecalled fact\n</memories>",
+		);
 	});
 
 	it("reloadMentalModelsForSession refreshes the cached snippet and base prompt", async () => {
