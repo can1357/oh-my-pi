@@ -1391,6 +1391,19 @@ describe("ModelHub", () => {
 			});
 		});
 
+		test("an entry dispatch's literal match can't admit is not an exact id, even when a role grants its model", () => {
+			const settings = Settings.isolated({});
+			settings.setModelRole("smol", "openai/gpt-5.6");
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, ["openai/gpt-5.6:high", "OpenAI/GPT-5.6", " openai/gpt-5.6 "]);
+			withTaskState(settings, [GPT_56], state => {
+				expect(state.taskModelInfo("openai/gpt-5.6:high").status).toBe("notExact");
+				expect(state.taskModelInfo("OpenAI/GPT-5.6").status).toBe("notExact");
+				// Dispatch trims entries, so surrounding whitespace still names the canonical id.
+				expect(state.taskModelInfo(" openai/gpt-5.6 ").status).toBe("granted");
+			});
+		});
+
 		test("an entry with tabs or newlines shows one line in the native picker and status; x removes the raw value", async () => {
 			await using ui = await nativeShell();
 			const raw = "test/bad\tname\nrow";

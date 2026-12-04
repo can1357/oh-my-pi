@@ -89,8 +89,9 @@ export interface TaskModelInfo {
 	readonly grantedBy: readonly string[];
 	/**
 	 * Whether dispatch can admit a per-call pick through this entry. The allowlist matches entries
-	 * literally, so a `@role` or glob entry (`notExact`) admits nothing; an entry the live (project)
-	 * list leaves out is `excluded`; otherwise `notGranted` when no chat role names the model.
+	 * literally against the model's canonical `provider/id[@upstream]`, so a `@role`, a glob or any
+	 * other spelling (case, `:level`, alias) is `notExact` and admits nothing; an entry the live
+	 * (project) list leaves out is `excluded`; otherwise `notGranted` when no chat role names the model.
 	 */
 	readonly status: "granted" | "notGranted" | "notExact" | "missing" | "excluded";
 	/**
@@ -658,16 +659,20 @@ export class ModelHubState {
 		const isDefault =
 			identity !== undefined && taskValue !== undefined && this.#grantIdentity(taskValue) === identity;
 		const liveAllow = taskModels?.liveAllow ?? [];
+		// Dispatch compares each trimmed entry to the model's canonical `provider/id[@upstream]`
+		// literally, so an entry naming its model any other way (case, `:level`, alias) admits nothing.
 		const status =
 			kind !== "exact"
 				? "notExact"
 				: !model
 					? "missing"
-					: liveAllow.length > 0 && !liveAllow.some(allowed => allowed.trim() === entry.trim())
-						? "excluded"
-						: grantedBy.length === 0
-							? "notGranted"
-							: "granted";
+					: identity !== entry.trim()
+						? "notExact"
+						: liveAllow.length > 0 && !liveAllow.some(allowed => allowed.trim() === entry.trim())
+							? "excluded"
+							: grantedBy.length === 0
+								? "notGranted"
+								: "granted";
 		return { kind, model, isDefault, grantedBy, status, cap };
 	}
 
