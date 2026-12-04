@@ -88,6 +88,10 @@ export interface ListDocumentsResponse {
 	[key: string]: unknown;
 }
 
+export interface ListOperationsResponse {
+	[key: string]: unknown;
+}
+
 /** Mirrors the shape accepted by `POST /v1/default/banks/{bank_id}/memories`. */
 export interface MemoryItemInput {
 	content: string;
@@ -152,10 +156,15 @@ export interface ListMemoriesOptions extends HindsightRequestOptions {
 export interface ListDocumentsOptions extends HindsightRequestOptions {
 	limit?: number;
 	offset?: number;
+	tags?: string[];
+	tagsMatch?: TagsMatch;
 }
 
+/** `tags` replaces the document's tags; `addTags`/`removeTags` change only those (removals first). */
 export interface UpdateDocumentOptions extends HindsightRequestOptions {
 	tags?: string[];
+	addTags?: string[];
+	removeTags?: string[];
 }
 
 export type MentalModelDetail = "metadata" | "content" | "full";
@@ -440,7 +449,28 @@ export class HindsightApi implements HindsightClientApi {
 			"GET",
 			`/v1/default/banks/${encodeURIComponent(bankId)}/documents`,
 			"listDocuments",
-			{ query: { limit: options?.limit, offset: options?.offset }, signal: options?.signal },
+			{
+				query: {
+					limit: options?.limit,
+					offset: options?.offset,
+					tags: options?.tags,
+					tags_match: options?.tagsMatch,
+				},
+				signal: options?.signal,
+			},
+		);
+	}
+
+	/**
+	 * List a bank's background operations with one status (`pending`, `processing`, …); one page
+	 * of at most 100. Not part of {@link HindsightClientApi}: only `omp mv --memories` reads it.
+	 */
+	async listOperations(bankId: string, status: string): Promise<ListOperationsResponse> {
+		return this.#request<ListOperationsResponse>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/operations`,
+			"listOperations",
+			{ query: { status, limit: 100 } },
 		);
 	}
 
@@ -454,13 +484,16 @@ export class HindsightApi implements HindsightClientApi {
 		);
 	}
 
-	/** Update a document's mutable fields (currently just tags). */
+	/** Update a document's tags; Hindsight carries them to the document's memories. */
 	async updateDocument(bankId: string, documentId: string, options: UpdateDocumentOptions): Promise<DocumentResponse> {
 		return this.#request<DocumentResponse>(
 			"PATCH",
 			`/v1/default/banks/${encodeURIComponent(bankId)}/documents/${encodeURIComponent(documentId)}`,
 			"updateDocument",
-			{ body: { tags: options.tags }, signal: options.signal },
+			{
+				body: { tags: options.tags, add_tags: options.addTags, remove_tags: options.removeTags },
+				signal: options.signal,
+			},
 		);
 	}
 

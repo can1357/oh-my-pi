@@ -4,7 +4,7 @@ import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { type HindsightClientApi, HindsightError } from "./client";
+import { type HindsightClientApi, HindsightError, type MemoryItemInput } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
 /** Undelivered events older than this are quarantined, so a destination no session drains anymore cannot keep them forever. */
@@ -42,6 +42,8 @@ export interface OutboxEvent {
 	content: string;
 	context: string;
 	sessionId: string;
+	/** A project-scoped event's project identity (`BankScope.projectKey`); events an older release published have none. */
+	projectKey?: string;
 }
 
 export interface RetainCall {
@@ -51,6 +53,8 @@ export interface RetainCall {
 	context: string;
 	/** Tags of project-scoped items; global items are retained untagged. */
 	tags: string[] | undefined;
+	/** The project identity (`BankScope.projectKey`) recorded on project-scoped items. */
+	projectKey?: string;
 }
 
 export interface DrainResult {
@@ -208,6 +212,7 @@ export class HindsightOutbox {
 			content,
 			context,
 			sessionId: this.#clean(call.sessionId),
+			...(scope === "project" && call.projectKey ? { projectKey: call.projectKey } : {}),
 		};
 	}
 
@@ -290,15 +295,19 @@ export class HindsightOutbox {
 		try {
 			await this.#options.client.retainBatch(
 				this.#options.bankId,
-				batch.map(({ event }) => ({
-					content: event.content,
-					context: event.context,
-					timestamp: new Date(event.timestamp),
-					metadata: { session_id: event.sessionId },
-					tags: event.tags.length > 0 ? event.tags : undefined,
-					documentId: event.id,
-					updateMode: "replace",
-				})),
+				batch.map(({ event }): MemoryItemInput => {
+					const metadata: Record<string, string> = { session_id: event.sessionId };
+					if (event.projectKey) metadata.project_key = event.projectKey;
+					return {
+						content: event.content,
+						context: event.context,
+						timestamp: new Date(event.timestamp),
+						metadata,
+						tags: event.tags.length > 0 ? event.tags : undefined,
+						documentId: event.id,
+						updateMode: "replace",
+					};
+				}),
 				{ async: true },
 			);
 			return "accepted";
@@ -413,7 +422,7 @@ function byPublication(a: Pending, b: Pending): number {
 }
 
 /** Credential-free: query, fragment, and userinfo never reach the directory name. */
-function destinationKey(apiUrl: string, bankId: string): string {
+export function destinationKey(apiUrl: string, bankId: string): string {
 	const url = new URL(apiUrl);
 	const identity = `${url.origin}${url.pathname.replace(/\/+$/, "")}\0${bankId}`;
 	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 16);
@@ -435,6 +444,7 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 			typeof event.content === "string" &&
 			typeof event.context === "string" &&
 			typeof event.sessionId === "string" &&
+			(event.projectKey === undefined || typeof event.projectKey === "string") &&
 			(event.sequence === undefined || isSequence(event.sequence));
 		return valid ? { file, event, published } : undefined;
 	} catch {
