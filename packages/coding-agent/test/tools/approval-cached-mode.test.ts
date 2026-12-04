@@ -377,6 +377,36 @@ describe("always-ask-cached wrapper cycle", () => {
 		expect(select).toHaveBeenCalledTimes(3);
 	});
 
+	it.each([
+		{ mode: "yolo", maxLookups: 0 },
+		{ mode: "always-ask-cached", maxLookups: 2 },
+	])("does not look up targets again after $mode allows the call", async ({ mode, maxLookups }) => {
+		const cwd = path.join(agentDir, "work");
+		const session = SessionManager.inMemory(cwd);
+		const select = picking("Deny");
+		const runner = runnerWith(session, select);
+		const settings = Settings.isolated({ "tools.approvalMode": mode });
+		const target = approvalTargetKey(cwd, "a.txt")!;
+		const lookup = vi.fn(() => [target]);
+		const tool = { ...pathTool("write", "write", cwd), approvalCacheTargets: lookup };
+		if (mode === "always-ask-cached") {
+			getApprovalGrants(settings.getAgentDir(), runner.sessionId).record(
+				approvalGrantKey("write", target),
+				"write",
+				"session",
+			);
+		}
+		const wrapper = new ExtensionToolWrapper(tool, runner);
+		const result = await wrapper.execute("allowed", { path: "a.txt" }, undefined, undefined, {
+			...context(session),
+			settings,
+		});
+		expect(result.content).toEqual([{ type: "text", text: "executed" }]);
+		expect(select).not.toHaveBeenCalled();
+		// The cached mode may look up the target in its preflight and final policy checks, but not after them.
+		expect(lookup.mock.calls.length).toBeLessThanOrEqual(maxLookups);
+	});
+
 	it("only offers per-call approval when any target is unresolvable, even with a session grant", async () => {
 		const cwd = path.join(agentDir, "work");
 		const session = SessionManager.inMemory(cwd);
