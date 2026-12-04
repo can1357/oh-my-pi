@@ -6,8 +6,9 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -16,7 +17,12 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { WorkPool } from "@oh-my-pi/pi-coding-agent/task/workpool";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -126,7 +132,12 @@ it.each([
 
 const readNotes: MockResponse = { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
 
-async function runModelCallCappedSubagent(responses: MockResponse[], asyncJobManager?: AsyncJobManager) {
+async function runModelCallCappedSubagent(
+	responses: MockHandler[],
+	asyncJobManager?: AsyncJobManager,
+	settings: Record<string, unknown> = {},
+	followUp?: () => Promise<SingleResult>,
+) {
 	const cwd = path.join(root, "home", "work");
 	await fs.mkdir(cwd, { recursive: true });
 	await Bun.write(path.join(cwd, "notes.txt"), "notes\n");
@@ -138,7 +149,7 @@ async function runModelCallCappedSubagent(responses: MockResponse[], asyncJobMan
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
 
 	try {
-		const result = await runSubprocess({
+		const first = await runSubprocess({
 			cwd,
 			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
 			task: "Read notes.txt and report.",
@@ -159,12 +170,14 @@ async function runModelCallCappedSubagent(responses: MockResponse[], asyncJobMan
 				"advisor.enabled": false,
 				"session.maxModelCalls": 1,
 				modelRoles: { default: "mock/mock-model" },
+				...settings,
 			}),
 			outputSchema: {},
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
 		});
+		const result = followUp ? await followUp() : first;
 		return { result, requests: mock.calls.length };
 	} finally {
 		authStorage.close();
@@ -208,4 +221,190 @@ it("fails without a yield when the model call cap refuses the next tool round", 
 	expect(result.exitCode).toBe(1);
 	expect(result.error).toContain("Model call limit reached");
 	expect(result.structuredOutput).toBeUndefined();
+}, 30_000);
+
+it("keeps the completed workpool batch when the model call cap refuses a follow-up", async () => {
+	const cwd = path.join(root, "home", "work");
+	await fs.mkdir(cwd, { recursive: true });
+	await Bun.write(path.join(cwd, "notes.txt"), "notes\n");
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("mock", "test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	const manager = new AsyncJobManager({});
+	const data = { report: "Build still running" };
+	let workpool: WorkPool | undefined;
+	// The worker submits its only item while a job it owns runs; the pending-job notice then calls `read`.
+	const submitItem: MockHandler = () => {
+		manager.register(
+			"bash",
+			"background build",
+			async ({ signal }) => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+				return "Build stopped";
+			},
+			{ ownerId: workpool?.agents[0]?.id },
+		);
+		return { content: [{ type: "toolCall", name: "yield", arguments: { key: 1, data } }] };
+	};
+	const mock = createMockModel({ responses: [submitItem, readNotes], handler: { content: ["No more work."] } });
+	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+	const agent: AgentDefinition = {
+		name: "task",
+		description: "test",
+		systemPrompt: "test",
+		source: "bundled",
+		model: ["mock/mock-model"],
+	};
+	const session = {
+		cwd,
+		hasUI: false,
+		settings: Settings.isolated({
+			"task.agentIdleTtlMs": 0,
+			"task.maxRuntimeMs": 0,
+			"async.enabled": true,
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			"todo.reminders": false,
+			"advisor.enabled": false,
+			"launch.enabled": false,
+			"session.maxModelCalls": 1,
+			modelRoles: { default: "mock/mock-model" },
+		}),
+		authStorage,
+		modelRegistry,
+		asyncJobManager: manager,
+		enableLsp: false,
+		enableMCP: false,
+		enableIrc: false,
+		getAgentId: () => MAIN_AGENT_ID,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getArtifactsDir: () => null,
+		getSessionAgents: () => [agent],
+	} satisfies ToolSession;
+	try {
+		const policy = await resolveEffectiveSubagentPolicy({
+			session,
+			invocationKind: "eval",
+			assignment: "Create workpool capped",
+			agent: agent.name,
+		});
+		workpool = new WorkPool(session, { name: "capped", policy });
+		workpool.push(["Read notes.txt and report."]);
+		await manager.getJob(workpool.name)?.promise;
+		expect(mock.calls).toHaveLength(2);
+		// A batch completes only when its turn exits 0 without an error; its output is the accepted payload.
+		expect(workpool.batches).toEqual([
+			expect.objectContaining({ status: "completed", output: expect.stringContaining(data.report) }),
+		]);
+		expect(workpool.items.map(item => item.status)).toEqual(["completed"]);
+	} finally {
+		await manager.dispose({ timeoutMs: 1_000 });
+		authStorage.close();
+	}
+}, 30_000);
+
+it("reports the model call limit, not the retried stream error, after a yield", async () => {
+	const manager = new AsyncJobManager({});
+	manager.register(
+		"bash",
+		"background build",
+		async ({ signal }) => {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => resolve(), { once: true });
+			await promise;
+			return "Build stopped";
+		},
+		{ ownerId: "Capped" },
+	);
+	const data = { report: "Build still running" };
+	try {
+		// The notice's request ends in a retryable stream error after a complete tool call; recovery keeps that
+		// turn, and the cap refuses its retry while the job still runs.
+		const { result, requests } = await runModelCallCappedSubagent(
+			[
+				{ content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] },
+				{ ...readNotes, stopReason: "error", errorMessage: "503 service unavailable: overloaded_error" },
+			],
+			manager,
+			{ "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
+		);
+		expect(requests).toBe(2);
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("Model call limit reached");
+		expect(result.error).not.toContain("overloaded_error");
+		expect(result.structuredOutput?.data).toEqual(data);
+	} finally {
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 30_000);
+
+it("keeps a yield whose job was acknowledged after an earlier wake was refused", async () => {
+	const manager = new AsyncJobManager({});
+	const data = { report: "Notes read" };
+	let jobId = "";
+	// The follow-up starts a job it owns, then yields while it runs.
+	const startJobAndYield: MockHandler = () => {
+		jobId = manager.register(
+			"bash",
+			"background build",
+			async ({ signal }) => {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+				return "Build stopped";
+			},
+			{ ownerId: "Capped" },
+		);
+		return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }] };
+	};
+	try {
+		const { result, requests } = await runModelCallCappedSubagent(
+			[
+				{
+					content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: { report: "First" } } }],
+				},
+				readNotes,
+				startJobAndYield,
+			],
+			manager,
+			{},
+			async () => {
+				const session = AgentRegistry.global().get("Capped")?.session;
+				if (!session) throw new Error("Capped has no live session");
+				const prompt = session.prompt.bind(session);
+				let prompts = 0;
+				vi.spyOn(session, "prompt").mockImplementation(async (text, options) => {
+					if (++prompts === 1) {
+						// A wake owns the session when the follow-up first dispatches; the limit refuses its read follow-up.
+						await prompt("A peer asks you to read notes.txt.");
+						throw new AgentBusyError();
+					}
+					// Subscribed after the follow-up's monitor: the job is acknowledged once its yield has parked.
+					session.subscribe(event => {
+						if (event.type === "tool_execution_end" && event.toolName === "yield") {
+							manager.acknowledgeDeliveries([jobId]);
+						}
+					});
+					return prompt(text, options);
+				});
+				return runSubagentFollowUpTurn({
+					id: "Capped",
+					agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+					message: "Read notes.txt again and report.",
+					outputSchema: {},
+				});
+			},
+		);
+		expect(requests).toBe(3);
+		expect(result.exitCode).toBe(0);
+		expect(result.error).toBeUndefined();
+		expect(result.structuredOutput?.data).toEqual(data);
+	} finally {
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
 }, 30_000);

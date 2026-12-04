@@ -3157,8 +3157,14 @@ async function driveSessionToResult(
 			}
 		};
 
-		// A yield the cap stops the run behind may predate the work the refused call was for.
+		// A model-call refusal can stop the run behind a yield before owner work that would supersede it is
+		// delivered; that yield is stale. A suppressed (acknowledged or `wait`-watched) job never delivers, and
+		// a completed workpool item is final: `yield` refuses to take it again.
 		let modelCallCapRefusedAfterYield = false;
+		const yieldSupersedable = (): boolean =>
+			monitor.yieldCalled() &&
+			session.getWorkPoolYieldItems().length === 0 &&
+			((session.wakeSources?.jobs.length ?? 0) > 0 || session.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE));
 
 		// Yield ladder + quiescence barrier (structured concurrency), one
 		// loop: a turn without a yield first waits for its run to end, then
@@ -3190,13 +3196,13 @@ async function driveSessionToResult(
 			let asyncPendingNoticeSent = false;
 			while (!abortSignal.aborted) {
 				if (modelCallCapReached()) {
-					modelCallCapRefusedAfterYield = monitor.yieldCalled();
+					modelCallCapRefusedAfterYield = yieldSupersedable();
 					break;
 				}
 				if (!monitor.yieldCalled()) {
 					await runYieldLadder();
 					if (modelCallCapReached()) {
-						modelCallCapRefusedAfterYield = monitor.yieldCalled();
+						modelCallCapRefusedAfterYield = yieldSupersedable();
 						break;
 					}
 					if (
@@ -3314,12 +3320,17 @@ async function driveSessionToResult(
 		}
 
 		// A cap refused a request mid-run (the loop stops before the model call
-		// without throwing): its message is why the run produced no result, or
-		// why a yield made before the refusal is kept only as failed-run salvage.
+		// without throwing): its message is why the run produced no result.
 		const refusal = requestCapRefusal();
-		if (refusal && !aborted && (!delivered || modelCallCapRefusedAfterYield)) {
+		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;
+		}
+		// The refusal, not an earlier provider error the retry it refused was for, is why the yield is only
+		// failed-run salvage.
+		if (modelCallCapRefusedAfterYield && refusal && !aborted) {
+			exitCode = 1;
+			error = refusal.message;
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
