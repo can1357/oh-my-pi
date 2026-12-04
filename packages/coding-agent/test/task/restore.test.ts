@@ -355,6 +355,7 @@ describe("restoreSession (omp --restore)", () => {
 		if (!targetFile) throw new Error("Expected a persisted target session");
 		setSystemTime(new Date("2026-10-10T00:00:00Z"));
 		await writeSubagent(targetFile, cwd, "Cut", cutOff);
+		await target.rewriteEntries();
 		await target.close();
 
 		const current = SessionManager.create(cwd, path.join(cwd, "sessions"));

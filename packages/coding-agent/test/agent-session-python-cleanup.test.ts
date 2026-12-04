@@ -453,7 +453,7 @@ describe("AgentSession python cleanup", () => {
 		mockKernelStart(originalKernel, targetKernel);
 		const targetManager = SessionManager.create(cwd, tempDir.join("sessions"));
 		targetManager.appendMessage({ role: "user", content: "target", timestamp: 1 });
-		await targetManager.flush();
+		await targetManager.rewriteEntries();
 		const targetSessionFile = targetManager.getSessionFile()!;
 		await targetManager.close();
 		const session = await createSession({ persisted: true, switchHookCode: "print('target')" });

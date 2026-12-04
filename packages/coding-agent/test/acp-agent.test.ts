@@ -68,6 +68,7 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { openWithFileRemoved } from "./helpers/removed-session-file";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -2305,6 +2306,23 @@ describe("ACP agent", () => {
 				answer,
 			);
 			expect(messages).toEqual([...asked]);
+		},
+	);
+
+	it.each(["loadSession", "resumeSession", "unstable_forkSession"] as const)(
+		"%s fails when the stored session's file is removed before it opens",
+		async method => {
+			const harness = await createHarness();
+			const stored = await storeSession(harness, [userMessage("hello")]);
+			const file = stored.sessionManager.getSessionFile()!;
+			const { removed, outcome } = await openWithFileRemoved(file, "setSessionFile", () =>
+				harness.agent[method]({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] }),
+			);
+			expect({ removed, outcome, fileAtRemovedPath: fs.existsSync(file) }).toEqual({
+				removed: [path.basename(file)],
+				outcome: { error: `Error: ACP session not found: ${stored.sessionId}` },
+				fileAtRemovedPath: false,
+			});
 		},
 	);
 });

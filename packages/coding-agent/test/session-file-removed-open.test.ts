@@ -1,0 +1,171 @@
+/**
+ * A saved session whose file is removed just before it opens, on `--continue` (the newest session, and a moved
+ * project's re-root) and RPC `switch_session`: the resume fails with the resume error, and no new session starts in
+ * the removed `<timestamp>_<id>.jsonl` file.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
+import type { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { writeTerminalBreadcrumb } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	openWithFileRemoved,
+	outcomeOf,
+	sessionFilesUnder,
+	storeSession,
+	useLiveSessions,
+} from "./helpers/removed-session-file";
+
+const stubSettings = { get: () => undefined } as unknown as Settings;
+
+const args = (overrides: Partial<Args>): Args => ({
+	messages: [],
+	fileArgs: [],
+	unknownFlags: new Map(),
+	unrecognizedFlags: [],
+	invalidFlagValues: [],
+	...overrides,
+});
+
+const notFound = (file: string, name = SessionResolutionError.name) => ({
+	error: `${name}: Session "${file}" not found.`,
+});
+
+describe("--continue", () => {
+	let temp: TempDir;
+	let cwd: string;
+	let sessionDir: string;
+
+	beforeEach(() => {
+		temp = TempDir.createSync("@omp-continue-removed-file-");
+		cwd = temp.path();
+		sessionDir = path.join(cwd, "sessions");
+	});
+	afterEach(() => temp.removeSync());
+
+	it("resumes the newest session", async () => {
+		const stored = await storeSession(cwd, sessionDir);
+		const outcome = await outcomeOf(() =>
+			createSessionManager(args({ continue: true, sessionDir }), cwd, stubSettings),
+		);
+		expect(outcome).toEqual({ resolved: `session ${stored.id} in ${path.basename(stored.file)}` });
+	});
+
+	it("fails when the newest session's file is removed before it opens", async () => {
+		const stored = await storeSession(cwd, sessionDir);
+		const { removed, outcome } = await openWithFileRemoved(stored.file, "setSessionFile", () =>
+			createSessionManager(args({ continue: true, sessionDir }), cwd, stubSettings),
+		);
+		expect({ removed, outcome, sessionFiles: sessionFilesUnder(sessionDir) }).toEqual({
+			removed: [path.basename(stored.file)],
+			outcome: notFound(stored.file),
+			sessionFiles: [],
+		});
+	});
+});
+
+describe("--continue after the project directory moved", () => {
+	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const originalTmuxPane = process.env.TMUX_PANE;
+	let root: string;
+	let cwdA: string;
+	let cwdB: string;
+
+	beforeEach(async () => {
+		// A deterministic, non-TTY terminal id, so the breadcrumb is read back.
+		process.env.TMUX_PANE = "%removed-file-test";
+		root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-continue-moved-removed-"));
+		setAgentDir(root);
+		cwdA = path.join(root, "project-old");
+		cwdB = path.join(root, "project-new");
+		fs.mkdirSync(cwdA, { recursive: true });
+	});
+	afterEach(async () => {
+		if (originalTmuxPane === undefined) delete process.env.TMUX_PANE;
+		else process.env.TMUX_PANE = originalTmuxPane;
+		setAgentDir(originalAgentDir ?? path.join(getConfigRootDir(), "agent"));
+		if (!originalAgentDir) delete process.env.PI_CODING_AGENT_DIR;
+		await fsp.rm(root, { recursive: true, force: true });
+	});
+
+	/** This terminal's session was in `cwdA`, which then moved to `cwdB` (`mv`: same inode). */
+	async function storeAndMove(): Promise<{ file: string; id: string }> {
+		const stored = await storeSession(cwdA);
+		writeTerminalBreadcrumb(cwdA, stored.file);
+		await fsp.rename(cwdA, cwdB);
+		return stored;
+	}
+
+	it("re-roots the moved session", async () => {
+		const stored = await storeAndMove();
+		const outcome = await outcomeOf(() => createSessionManager(args({ continue: true }), cwdB, stubSettings));
+		expect(outcome).toEqual({ resolved: `session ${stored.id} in ${path.basename(stored.file)}` });
+	});
+
+	it("fails when the moved session's file is removed before it opens", async () => {
+		const stored = await storeAndMove();
+		const { removed, outcome } = await openWithFileRemoved(stored.file, "open", () =>
+			createSessionManager(args({ continue: true }), cwdB, stubSettings),
+		);
+		expect({ removed, outcome, sessionFiles: sessionFilesUnder(root) }).toEqual({
+			removed: [path.basename(stored.file)],
+			outcome: notFound(stored.file),
+			sessionFiles: [],
+		});
+	});
+});
+
+describe("RPC switch_session", () => {
+	const live = useLiveSessions();
+	let temp: TempDir;
+	let cwd: string;
+	let sessionDir: string;
+
+	beforeEach(() => {
+		temp = TempDir.createSync("@omp-switch-removed-file-");
+		cwd = temp.path();
+		sessionDir = path.join(cwd, "sessions");
+	});
+	afterEach(() => temp.removeSync());
+
+	it("switches to the saved session", async () => {
+		const stored = await storeSession(cwd, sessionDir);
+		const session = live.create(cwd);
+		const outcome = await outcomeOf(() =>
+			handleRpcSessionChange(session, { type: "switch_session", sessionPath: stored.file }),
+		);
+		expect({ outcome, sessionId: session.sessionId, modelRequests: live.modelRequests() }).toEqual({
+			outcome: { resolved: JSON.stringify({ type: "switch_session", data: { cancelled: false } }) },
+			sessionId: stored.id,
+			modelRequests: 0,
+		});
+	});
+
+	it("fails and keeps the current session when the file is removed before it opens", async () => {
+		const stored = await storeSession(cwd, sessionDir);
+		const session = live.create(cwd);
+		const current = session.sessionFile;
+		const { removed, outcome } = await openWithFileRemoved(stored.file, "setSessionFile", () =>
+			handleRpcSessionChange(session, { type: "switch_session", sessionPath: stored.file }),
+		);
+		expect({
+			removed,
+			outcome,
+			sessionFile: session.sessionFile,
+			sessionFiles: sessionFilesUnder(sessionDir),
+			modelRequests: live.modelRequests(),
+		}).toEqual({
+			removed: [path.basename(stored.file)],
+			outcome: notFound(stored.file, "SessionFileNotFoundError"),
+			sessionFile: current,
+			sessionFiles: [],
+			modelRequests: 0,
+		});
+	});
+});

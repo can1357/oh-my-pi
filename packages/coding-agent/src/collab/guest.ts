@@ -993,7 +993,8 @@ export class CollabGuestLink {
 		this.#clearTransientUi();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
-		if (this.#returnSessionFile) {
+		// A local session that was never written (/join from a fresh session) has no file to resume: start a new one.
+		if (this.#returnSessionFile && (await Bun.file(this.#returnSessionFile).exists())) {
 			await this.#ctx.handleResumeSession(this.#returnSessionFile);
 			// The TUI resume wrapper returns void even when a hook or settings
 			// flush cancels it. Only the actual local file can release ownership.

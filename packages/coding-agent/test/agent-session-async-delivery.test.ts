@@ -5,6 +5,7 @@
  * THAT session, and `wakeSources` reports what can still wake it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -665,7 +666,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			await sessionManager.flush();
 			const target = SessionManager.create(tempDir.path(), tempDir.path());
 			target.appendMessage({ role: "user", content: "resumed session", timestamp: 2 });
-			await target.flush();
+			await target.rewriteEntries();
 			const targetSessionFile = target.getSessionFile()!;
 			await target.close();
 			const started = await startSession({ agentId: "Main", jobs: "owned", sessionManager, extension });
@@ -717,10 +718,14 @@ describe("AgentSession owner-routed async delivery", () => {
 
 		it("keeps background jobs across a same-session reload and a resume whose cwd is rejected", async () => {
 			using tempDir = TempDir.createSync("@pi-resume-cwd-reject-");
-			const { manager, targetSessionFile } = await startResumableSession(tempDir);
-			const target = await SessionManager.open(targetSessionFile);
-			target.setCwdWithoutRelocation(tempDir.join("other-project"));
-			await target.flush();
+			const { manager } = await startResumableSession(tempDir);
+			// A saved session whose recorded cwd is another project.
+			const otherProject = tempDir.join("other-project");
+			await fs.mkdir(otherProject, { recursive: true });
+			const target = SessionManager.create(otherProject, tempDir.path());
+			target.appendMessage({ role: "user", content: "other project session", timestamp: 3 });
+			await target.rewriteEntries();
+			const targetSessionFile = target.getSessionFile()!;
 			await target.close();
 			const { gate, run } = gatedJob("done");
 			manager.register("bash", "outgoing session job", run, { id: "kept-job", ownerId: "Main" });
@@ -751,6 +756,69 @@ describe("AgentSession owner-routed async delivery", () => {
 			await settleOwnedJobs(manager);
 
 			expect(sessionEntriesContain("RESUMED SESSION RESULT")).toBe(true);
+		});
+
+		/** The id of the session header written at `file`. */
+		async function headerIdAt(file: string): Promise<string | undefined> {
+			for (const line of (await Bun.file(file).text()).split("\n")) {
+				if (!line.includes('"type":"session"')) continue;
+				const header: { id?: string } = JSON.parse(line);
+				return header.id;
+			}
+			return undefined;
+		}
+
+		it("keeps a session that was never written across a reload, and runs its hooks", async () => {
+			using tempDir = TempDir.createSync("@pi-reload-unwritten-");
+			const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+			const hooks: string[] = [];
+			await startSession({
+				agentId: "Main",
+				sessionManager,
+				extension: pi => {
+					pi.on("session_before_switch", () => {
+						hooks.push("session_before_switch");
+					});
+					pi.on("session_switch", () => {
+						hooks.push("session_switch");
+					});
+				},
+			});
+			const before = { id: session.sessionId, file: session.sessionFile! };
+
+			await session.reload();
+			sessionManager.appendMessage({ role: "user", content: "after reload", timestamp: 1 });
+			await sessionManager.rewriteEntries();
+
+			expect({
+				id: session.sessionId,
+				file: session.sessionFile,
+				hooks,
+				headerId: await headerIdAt(before.file),
+			}).toEqual({
+				id: before.id,
+				file: before.file,
+				hooks: ["session_before_switch", "session_switch"],
+				headerId: before.id,
+			});
+		});
+
+		it("fails a reload whose written session file was removed, and keeps the session", async () => {
+			using tempDir = TempDir.createSync("@pi-reload-removed-");
+			const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+			sessionManager.appendMessage({ role: "user", content: "written", timestamp: 1 });
+			await sessionManager.ensureOnDisk();
+			await sessionManager.flush();
+			await startSession({ agentId: "Main", sessionManager });
+			const before = { id: session.sessionId, file: session.sessionFile! };
+			await fs.rm(before.file);
+
+			await expect(session.reload()).rejects.toThrow(`Session "${before.file}" not found.`);
+			expect({
+				id: session.sessionId,
+				file: session.sessionFile,
+				written: await Bun.file(before.file).exists(),
+			}).toEqual({ id: before.id, file: before.file, written: false });
 		});
 	});
 });

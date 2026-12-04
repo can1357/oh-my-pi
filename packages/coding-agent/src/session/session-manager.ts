@@ -1101,6 +1101,18 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
+ * Thrown by {@link SessionManager.setSessionFile} when the session file to resume is gone, so the resume fails
+ * instead of starting a new session in the removed file. The CLI maps this to its session-resolution failure, as it
+ * does {@link ForkSourceNotFoundError}; ACP to its session-not-found error.
+ */
+export class SessionFileNotFoundError extends Error {
+	constructor(readonly sessionFile: string) {
+		super(`Session "${sessionFile}" not found.`);
+		this.name = "SessionFileNotFoundError";
+	}
+}
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -2738,8 +2750,14 @@ export class SessionManager {
 			await this.#rewriteAtomically();
 		}
 	}
-	/** Switch to a different session file (resume / branch). */
+	/**
+	 * Switch to a different session file (resume / branch). A missing file throws {@link SessionFileNotFoundError}, so
+	 * a resume never starts a new session in a removed file; an empty file starts a new session at that path. The
+	 * current session's own file before its first write (a reload of a fresh session) keeps the session as it is.
+	 */
 	async setSessionFile(sessionFile: string): Promise<void> {
+		const current = this.#sessionFile;
+		if (current && path.resolve(sessionFile) === path.resolve(current) && !this.#shouldHaveSessionFile()) return;
 		await this.#setSessionFile(sessionFile);
 	}
 
@@ -2757,7 +2775,15 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
-		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
+		let loaded = loadedSession;
+		if (!loaded) {
+			try {
+				loaded = await loadSessionFile(resolvedSessionFile, this.#storage, { throwIfMissing: true });
+			} catch (err) {
+				if (isEnoent(err) || isEnotdir(err)) throw new SessionFileNotFoundError(sessionFile);
+				throw err;
+			}
+		}
 		const sourceSize =
 			loaded.sourceSize !== undefined
 				? loaded.sourceSize
@@ -5048,6 +5074,9 @@ export class SessionManager {
 	 * file time, and a process writes its exit record or an idle cache refresh
 	 * long after its last turn, so the pick can be any copy
 	 * ({@link findRecentSessionContinuation}).
+	 *
+	 * @throws SessionFileNotFoundError when the session it picked is removed before it opens, instead of
+	 *   starting a new session in the removed file.
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -5129,12 +5158,17 @@ export class SessionManager {
 					// recorded cwd, which would no-op moveTo when it equals `cwd`.
 					// The breadcrumb names this session, as a file named to `--resume` is named.
 					const continuation = await findSessionContinuation(breadcrumb.sessionFile, storage);
-					const manager = await SessionManager.open(
-						continuation?.session.path ?? breadcrumb.sessionFile,
-						undefined,
-						storage,
-						{ initialCwd: breadcrumbCwd },
-					);
+					const moved = continuation?.session.path ?? breadcrumb.sessionFile;
+					let manager: SessionManager;
+					try {
+						manager = await SessionManager.open(moved, undefined, storage, {
+							initialCwd: breadcrumbCwd,
+							throwIfMissing: true,
+						});
+					} catch (err) {
+						if (isEnoent(err) || isEnotdir(err)) throw new SessionFileNotFoundError(moved);
+						throw err;
+					}
 					try {
 						await manager.moveTo(cwd, sessionDir);
 						if (continuation) options.onSessionContinuation?.(continuation);

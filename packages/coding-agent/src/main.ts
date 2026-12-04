@@ -133,7 +133,12 @@ import {
 	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import {
+	ForkSourceNotFoundError,
+	SessionFileNotFoundError,
+	SessionManager,
+	SessionMoveRefusedError,
+} from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
@@ -1360,13 +1365,19 @@ export async function createSessionManager(
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
 		return manager && (await forkIfMovedAway(manager, sessionDir));
 	}
-	const continueRecent = async () =>
-		forkIfMovedAway(
-			await SessionManager.continueRecent(cwd, sessionDir, undefined, {
+	const continueRecent = async () => {
+		let manager: SessionManager;
+		try {
+			manager = await SessionManager.continueRecent(cwd, sessionDir, undefined, {
 				onSessionContinuation: options.onSessionContinuation,
-			}),
-			sessionDir,
-		);
+			});
+		} catch (err) {
+			// The session picked to resume was removed before it opened.
+			if (err instanceof SessionFileNotFoundError) throw sessionNotFound(err.sessionFile);
+			throw err;
+		}
+		return forkIfMovedAway(manager, sessionDir);
+	};
 	if (parsed.continue) {
 		const manager = await continueRecent();
 		// Nothing to resume (none left, or all open elsewhere): start up as a plain launch would.

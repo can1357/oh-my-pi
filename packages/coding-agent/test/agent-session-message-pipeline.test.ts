@@ -1482,7 +1482,9 @@ describe("AgentSession message pipeline", () => {
 		async transition => {
 			using tempDir = TempDir.createSync("@pi-injected-memory-switch-");
 			const manager = await persistedSessionManager(tempDir);
-			const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
+			const next = await persistedSessionManager(tempDir);
+			await next.ensureOnDisk();
+			const nextSessionFile = next.getSessionFile()!;
 			const { session, contexts, injected, memory } = promotedMemorySession(manager);
 
 			await session.sendUserMessage("first");

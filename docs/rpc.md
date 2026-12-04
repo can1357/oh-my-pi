@@ -403,6 +403,8 @@ A successful `open_session` also marks still-open RPC prompt tickets aborted, ev
 
 A resumed session restores its saved model, as `--continue` does. When none of its saved models can be restored (for example, after a model id rename or with no credentials for the provider), `open_session` fails with `Could not restore model <provider/id>` rather than send the transcript to another model. The previous session stays active, and the process keeps serving, but a turn that was running in it has been aborted, as with any session switch. `switch_session` fails the same way.
 
+When the session file to open is missing (a `sessionPath` with no file, or a session removed after it was found), `switch_session` and `open_session` fail with `Session "<path>" not found.` instead of starting a new session in that file. The previous session stays active, as when its model cannot be restored.
+
 To bind with a specific model instead, pass `provider` and `modelId` together, as in `set_model`. Like `--model` at startup, they replace the saved model and skip its check. An unknown pair fails with `Model not found: <provider>/<modelId>` before any session change. A resumed session records the model when it differs from the saved one, and an already-open or fresh session selects it as `set_model` does. `switch_session` accepts the same pair.
 
 ```json

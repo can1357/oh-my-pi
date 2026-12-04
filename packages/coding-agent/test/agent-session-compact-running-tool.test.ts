@@ -90,7 +90,7 @@ it("keeps the interrupted tool's result in the old session on /new and on a sess
 
 	const target = SessionManager.create(h.dir.path(), h.dir.join("sessions"));
 	target.appendMessage({ role: "user", content: "other session", timestamp: Date.now() });
-	await target.flush();
+	await target.rewriteEntries();
 	const switched = await startAbortableTool();
 	await switched.session.switchSession(target.getSessionFile()!);
 	expect(await switched.persisted()).toEqual(["assistant", "toolResult"]);

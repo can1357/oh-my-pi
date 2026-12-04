@@ -347,7 +347,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		await init();
 		expect(session.peekPlanProposalHandler()).toBeDefined();
 		const target = SessionManager.create(harness!.dir, path.join(harness!.dir, "target-sessions"));
-		await target.flush();
+		await target.ensureOnDisk();
 		const targetFile = target.getSessionFile()!;
 		await target.close();
 		const callsBeforeSwitch = rebuild.calls;
