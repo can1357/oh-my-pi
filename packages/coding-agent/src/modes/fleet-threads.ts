@@ -18,6 +18,7 @@ import type { TspSpan, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import { magicKeywordRanges } from "../session/magic-keywords";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
@@ -123,32 +124,38 @@ function cardJobId(call: ToolCall): string | undefined {
 	return typeof async.jobId === "string" ? async.jobId : undefined;
 }
 
-/** The whole-word occurrence test of `name` in prose. */
-function mentions(text: string, name: string): boolean {
-	let at = text.indexOf(name);
-	while (at !== -1) {
-		const before = at > 0 ? text[at - 1]! : " ";
-		const after = text[at + name.length] ?? " ";
-		if (!/[\w-]/.test(before) && !/[\w-]/.test(after)) return true;
-		at = text.indexOf(name, at + 1);
-	}
-	return false;
-}
+/** A Markdown link or image, its text and destination together. */
+const MARKDOWN_LINK = /!?\[[^\]\n]*\]\([^)\n]*\)/g;
 
 /**
- * The fleet marks of prose `text`: one `agent://<id>` or `job://<id>` span with its state per
- * known item whose id `text` mentions as a whole word (Main and ids under three characters,
- * which read as words, never); undefined when it mentions none.
+ * The fleet marks of Markdown `text`: one `agent://<id>` or `job://<id>` span with its state and
+ * exact range per standalone prose mention of a known item's id (Main and ids under three
+ * characters, which read as words, never), in text order; undefined when it mentions none.
+ * Mentions inside a word, a path or URL, code, HTML, a Markdown link or a `taken` mark's range
+ * stay unmarked, and where ids overlap the longest earliest one wins. The range keeps the renderer
+ * from re-finding the id inside a longer word (`run` in "running").
  */
 export function fleetMarks(
 	text: string,
 	known: ReadonlyMap<string, { readonly kind: "agent" | "job"; readonly status: TspTrayStatus }>,
+	taken: readonly TspSpan[] = [],
 ): TspSpan[] | undefined {
 	if (known.size === 0 || text === "") return undefined;
+	const refs = [...known.keys()].filter(ref => ref !== MAIN_AGENT_ID && ref.length >= MENTION_MIN_LENGTH);
+	if (refs.length === 0) return undefined;
+	// Standalone prose words, as magic keywords are found: never in code, HTML or a path.
+	const ranges = magicKeywordRanges(text, refs);
+	if (ranges.length === 0) return undefined;
+	const links = text.includes("](") ? [...text.matchAll(MARKDOWN_LINK)] : [];
 	let out: TspSpan[] | undefined;
-	for (const [ref, item] of known) {
-		if (ref === MAIN_AGENT_ID || ref.length < MENTION_MIN_LENGTH || !mentions(text, ref)) continue;
-		(out ??= []).push({ t: ref, href: `${item.kind}://${ref}`, status: item.status });
+	let end = 0;
+	for (const { from, to, word } of ranges.sort((a, b) => a.from - b.from || b.to - a.to)) {
+		if (from < end || links.some(link => from < link.index + link[0].length && to > link.index)) continue;
+		if (taken.some(mark => mark.from !== undefined && mark.to !== undefined && from < mark.to && to > mark.from))
+			continue;
+		const item = known.get(word)!;
+		(out ??= []).push({ t: word, from, to, href: `${item.kind}://${word}`, status: item.status });
+		end = to;
 	}
 	return out;
 }
@@ -234,8 +241,8 @@ export class FleetThreads implements FleetView {
 		};
 	}
 
-	marks(text: string): readonly TspSpan[] | undefined {
-		return fleetMarks(text, this.#known());
+	marks(text: string, taken?: readonly TspSpan[]): readonly TspSpan[] | undefined {
+		return fleetMarks(text, this.#known(), taken);
 	}
 
 	openMention(ref: string): void {

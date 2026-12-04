@@ -414,7 +414,10 @@ export interface TspMarkdownProps {
 	text?: string;
 	/** The tail is still arriving. */
 	stream?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
+	/**
+	 * Inline marks (a sent prompt's chip tokens, fleet mentions): each drawn over its `from`/`to` range
+	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
+	 */
 	marks?: readonly TspSpan[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */
