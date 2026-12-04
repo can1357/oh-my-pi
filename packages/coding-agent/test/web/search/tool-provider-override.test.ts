@@ -16,7 +16,12 @@ import {
 	cfgRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { runSearchQuery, type SearchToolParams, webSearchSchema, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
+import {
+	runSearchQuery,
+	type SearchToolParams,
+	webSearchSchema,
+	WebSearchTool,
+} from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
