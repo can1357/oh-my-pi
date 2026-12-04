@@ -17,9 +17,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { readTerminalBreadcrumbEntry, sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
+import { getCustomSessionFilesDir, getTerminalSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
@@ -68,6 +69,35 @@ async function launch(overrides: Partial<Args>): Promise<SessionManager> {
 	if (!manager) throw new Error("expected a session manager");
 	opened.push(manager);
 	return manager;
+}
+
+/**
+ * Launches with `--session-id` {@link ID}, and `--fork <fork>` when given, while another launch saves a session under
+ * the id once this launch's last check passed, just before this launch claims it, and exits: the id's lease is free
+ * again, and the file it wrote names another path. Returns this launch's refusal and the other launch's file.
+ */
+async function launchRacedBySavedSession(fork: string | undefined): Promise<{ refusal: unknown; winnerFile: string }> {
+	const winnerFile = path.join(sessionDir, `2026-12-04T00-00-00-000Z_${ID}.jsonl`);
+	const saveWinner = () => {
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const header = { type: "session", version: 3, id: ID, timestamp: new Date().toISOString(), cwd };
+		fs.writeFileSync(winnerFile, `${JSON.stringify(header)}\n`);
+	};
+	const createWithSessionId = SessionManager.createWithSessionId.bind(SessionManager);
+	const forkFrom = SessionManager.forkFrom.bind(SessionManager);
+	vi.spyOn(SessionManager, "createWithSessionId").mockImplementation((createCwd, dir, id, storage) => {
+		if (id === ID) saveWinner();
+		return createWithSessionId(createCwd, dir, id, storage);
+	});
+	vi.spyOn(SessionManager, "forkFrom").mockImplementation((sourcePath, forkCwd, dir, storage, options) => {
+		if (options?.sessionId === ID) saveWinner();
+		return forkFrom(sourcePath, forkCwd, dir, storage, options);
+	});
+	try {
+		return { refusal: await rejectionOf(launch({ sessionId: ID, fork })), winnerFile };
+	} finally {
+		vi.restoreAllMocks();
+	}
 }
 
 describe("--session-id", () => {
@@ -157,30 +187,7 @@ describe("--session-id", () => {
 	])("refuses $label under an id another launch saved a session under after the check", async ({ fork }) => {
 		const source = fork ? await saveUnder(OTHER_ID) : undefined;
 		const before = await fsp.readdir(sessionDir).catch(() => []);
-		// Another launch saves a session under the id once this launch's last check passed, just before this launch
-		// claims it, and exits: the id's lease is free again, and the file it wrote names another path.
-		const winnerFile = path.join(sessionDir, `2026-12-04T00-00-00-000Z_${ID}.jsonl`);
-		const saveWinner = () => {
-			fs.mkdirSync(sessionDir, { recursive: true });
-			const header = { type: "session", version: 3, id: ID, timestamp: new Date().toISOString(), cwd };
-			fs.writeFileSync(winnerFile, `${JSON.stringify(header)}\n`);
-		};
-		const create = SessionManager.create.bind(SessionManager);
-		const forkFrom = SessionManager.forkFrom.bind(SessionManager);
-		vi.spyOn(SessionManager, "create").mockImplementation((createCwd, dir, storage, options) => {
-			if (options?.sessionId === ID) saveWinner();
-			return create(createCwd, dir, storage, options);
-		});
-		vi.spyOn(SessionManager, "forkFrom").mockImplementation((sourcePath, forkCwd, dir, storage, options) => {
-			if (options?.sessionId === ID) saveWinner();
-			return forkFrom(sourcePath, forkCwd, dir, storage, options);
-		});
-		let refusal: unknown;
-		try {
-			refusal = await rejectionOf(launch({ sessionId: ID, fork: source }));
-		} finally {
-			vi.restoreAllMocks();
-		}
+		const { refusal, winnerFile } = await launchRacedBySavedSession(source);
 		expect(refusal).toBeInstanceOf(SessionResolutionError);
 		// Nothing of this launch is left: only the other launch's file carries the id, and the id's lease is free.
 		expect({
@@ -226,6 +233,73 @@ describe("--session-id project lookup", () => {
 		await expect(launch({ sessionId: ID })).rejects.toThrow(`Session id ${ID} is already in use.`);
 		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
 		expect(reopened.getSessionFile()).toBe(file);
+	});
+});
+
+describe("caller-chosen session ids and the terminal's breadcrumb", () => {
+	useTempAgentDir("omp-explicit-id-crumb-");
+	const paneBefore = process.env.ZELLIJ_PANE_ID;
+	beforeEach(() => {
+		// A test process has no terminal of its own, and without one no breadcrumb is written.
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
+	});
+	afterEach(() => {
+		if (paneBefore === undefined) delete process.env.ZELLIJ_PANE_ID;
+		else process.env.ZELLIJ_PANE_ID = paneBefore;
+	});
+
+	/** The custom-files registry: each record's name and the session file it names. */
+	const customRecords = async () => {
+		const dir = getCustomSessionFilesDir();
+		const names = (await fsp.readdir(dir).catch(() => [])).sort();
+		return Promise.all(names.map(async name => [name, await Bun.file(path.join(dir, name)).text()]));
+	};
+
+	it.each([
+		{ label: "a new session", fork: false },
+		{ label: "a --fork", fork: true },
+	])("refuses $label and leaves the terminal's --continue on its last session", async ({ fork }) => {
+		const terminalId = getTerminalId();
+		expect(terminalId).not.toBeNull();
+		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId!);
+		// The terminal's last session, outside the managed root, so it also has a custom-file record.
+		const last = await persistAndClose(SessionManager.create(cwd, sessionDir));
+		const before = { breadcrumb: await Bun.file(breadcrumbFile).text(), records: await customRecords() };
+		expect(before.breadcrumb).toContain(last);
+		expect(before.records).toEqual([[expect.any(String), last]]);
+
+		const { refusal } = await launchRacedBySavedSession(fork ? last : undefined);
+		expect(refusal).toBeInstanceOf(SessionResolutionError);
+		// The refused launch wrote no breadcrumb and no custom-file record, so --continue still resumes the last session.
+		const after = {
+			breadcrumb: await Bun.file(breadcrumbFile).text(),
+			records: await customRecords(),
+			breadcrumbSession: (await readTerminalBreadcrumbEntry())?.sessionFile,
+		};
+		const resumed = await SessionManager.continueRecent(cwd, sessionDir);
+		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
+		await resumed.close();
+		expect({ ...after, resumedSession }).toEqual({
+			...before,
+			breadcrumbSession: last,
+			resumedSession: { sessionFile: last, entries: 1 },
+		});
+	});
+
+	it("writes the breadcrumb of a session created under a caller-chosen id, so --continue in its terminal resumes it", async () => {
+		expect(getTerminalId()).not.toBeNull();
+		const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID });
+		const file = manager.getSessionFile();
+		const named = (await readTerminalBreadcrumbEntry())?.sessionFile;
+		await persistAndClose(manager);
+		// A newer session saved in another terminal: without this terminal's breadcrumb, --continue would resume it.
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb-other";
+		await persistAndClose(SessionManager.create(cwd, sessionDir));
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
+		const resumed = await SessionManager.continueRecent(cwd, sessionDir);
+		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
+		await resumed.close();
+		expect({ named, resumedSession }).toEqual({ named: file, resumedSession: { sessionFile: file, entries: 1 } });
 	});
 });
 

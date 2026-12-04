@@ -2,9 +2,9 @@
  * Preload for the RPC session-change race in `session-explicit-id-rpc-race.test.ts`: it pauses a process between its
  * check and its claim of `OMP_RACE_SESSION_ID`, so that another process can act in between. With
  * `OMP_RACE_ROLE=loser` (an RPC process) it pauses just after the RPC handler's check of the id. With
- * `OMP_RACE_ROLE=winner` (a CLI launch) it pauses just after `SessionManager.create` claimed the id, before anything is
- * written. On pausing it writes the file `<OMP_RACE_SIGNALS>/<role>-paused` (not stdout, which carries the RPC
- * protocol); it goes on when the file `<OMP_RACE_SIGNALS>/<role>-go` exists.
+ * `OMP_RACE_ROLE=winner` (a CLI launch) it pauses just after `SessionManager.createWithSessionId` claimed the id, before
+ * its session file is written. On pausing it writes the file `<OMP_RACE_SIGNALS>/<role>-paused` (not stdout, which
+ * carries the RPC protocol); it goes on when the file `<OMP_RACE_SIGNALS>/<role>-go` exists.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -41,10 +41,10 @@ if (role === "loser") {
 		pause();
 	};
 } else {
-	const create = SessionManager.create.bind(SessionManager);
-	SessionManager.create = (cwd, sessionDir, storage, options) => {
-		const manager = create(cwd, sessionDir, storage, options);
-		if (options?.sessionId === sessionId) pause();
+	const createWithSessionId = SessionManager.createWithSessionId.bind(SessionManager);
+	SessionManager.createWithSessionId = async (cwd, sessionDir, id, storage) => {
+		const manager = await createWithSessionId(cwd, sessionDir, id, storage);
+		if (id === sessionId) pause();
 		return manager;
 	};
 }

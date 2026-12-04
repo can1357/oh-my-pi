@@ -1,9 +1,9 @@
 /**
  * Preload for the `--session-id` race in `session-explicit-id-launch.test.ts`: it pauses a CLI launch at the claim of
  * `OMP_RACE_SESSION_ID`, so that another launch can act in between. With `OMP_RACE_ROLE=loser` the launch pauses just
- * before `SessionManager.create` or `SessionManager.forkFrom` claims the id. With `OMP_RACE_ROLE=winner` it pauses just
- * after `SessionManager.create` claimed the id, before anything is written. On pausing it prints `<role> paused` on
- * stdout; it goes on when the file `<OMP_RACE_SIGNALS>/<role>-go` exists.
+ * before `SessionManager.createWithSessionId` or `SessionManager.forkFrom` claims the id. With `OMP_RACE_ROLE=winner`
+ * it pauses just after `SessionManager.createWithSessionId` claimed the id, before its session file is written. On
+ * pausing it prints `<role> paused` on stdout; it goes on when the file `<OMP_RACE_SIGNALS>/<role>-go` exists.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -25,11 +25,11 @@ const pause = (): void => {
 	}
 };
 
-const create = SessionManager.create.bind(SessionManager);
-SessionManager.create = (cwd, sessionDir, storage, options) => {
-	if (options?.sessionId !== sessionId) return create(cwd, sessionDir, storage, options);
+const createWithSessionId = SessionManager.createWithSessionId.bind(SessionManager);
+SessionManager.createWithSessionId = async (cwd, sessionDir, id, storage) => {
+	if (id !== sessionId) return createWithSessionId(cwd, sessionDir, id, storage);
 	if (role === "loser") pause();
-	const manager = create(cwd, sessionDir, storage, options);
+	const manager = await createWithSessionId(cwd, sessionDir, id, storage);
 	if (role === "winner") pause();
 	return manager;
 };

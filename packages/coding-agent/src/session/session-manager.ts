@@ -2392,7 +2392,9 @@ export class SessionManager {
 
 	/**
 	 * Start a new, empty session. `refuseHeldId` is for the constructors that take a caller-chosen
-	 * `options.sessionId`: the caller checked the id, but another process may have claimed it since.
+	 * `options.sessionId`: the caller checked the id, but another process may have claimed it since. `deferBreadcrumb`
+	 * is for those that also refuse an id a saved session carries once it is claimed: it leaves the terminal breadcrumb
+	 * unwritten, and {@link #settleNewSessionId} writes it after that check.
 	 * @throws SessionIdError when `refuseHeldId` is set and another live process holds the id, before anything is
 	 *   written.
 	 */
@@ -2400,6 +2402,7 @@ export class SessionManager {
 		options?: NewSessionOptions,
 		forcedSessionFile?: string,
 		refuseHeldId = false,
+		deferBreadcrumb = false,
 	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -2463,7 +2466,7 @@ export class SessionManager {
 			if (refuseHeldId && this.#sessionClaim && !this.#sessionClaim.release) {
 				throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
 			}
-			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
+			if (!deferBreadcrumb) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
 		}
@@ -3700,10 +3703,19 @@ export class SessionManager {
 		throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 	}
 
-	/** Gives up the claim of a new session refused before anything was written. */
-	#releaseRefusedSessionClaim(): void {
-		this.#sessionClaim?.release?.();
-		this.#sessionClaim = undefined;
+	/**
+	 * Settle the caller-chosen id of the new session that {@link #resetToNewSession} started with `deferBreadcrumb`:
+	 * refuse it when a saved session carries it, giving up the claim, and only then write the terminal breadcrumb (and the
+	 * custom-file record) that start left unwritten, so a refused id leaves neither behind.
+	 * @throws SessionIdError when a saved session in this manager's session dir or in any project's sessions carries
+	 *   the id.
+	 */
+	async #settleNewSessionId(sessionId: string): Promise<void> {
+		await this.#refuseSavedSessionId(sessionId, this.#sessionDir, () => {
+			this.#sessionClaim?.release?.();
+			this.#sessionClaim = undefined;
+		});
+		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 	}
 
 	getSessionFile(): string | undefined {
@@ -4784,8 +4796,8 @@ export class SessionManager {
 	 * {@link create} under a caller-chosen id that the caller checked (see {@link resolveExplicitSessionId}). Besides an
 	 * id another live process holds, it refuses one that another process saved a session under and exited since the
 	 * check.
-	 * @throws SessionIdError before anything is written, when another live process holds `sessionId` or a saved session
-	 *   in `sessionDir` or in any project's sessions carries it.
+	 * @throws SessionIdError before anything is written (the terminal breadcrumb included), when another live process
+	 *   holds `sessionId` or a saved session in `sessionDir` or in any project's sessions carries it.
 	 */
 	static async createWithSessionId(
 		cwd: string,
@@ -4793,8 +4805,10 @@ export class SessionManager {
 		sessionId: string,
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<SessionManager> {
-		const manager = SessionManager.create(cwd, sessionDir, storage, { sessionId });
-		await manager.#refuseSavedSessionId(sessionId, manager.#sessionDir, () => manager.#releaseRefusedSessionClaim());
+		const manager = new SessionManager(cwd, sessionDir, true, storage);
+		// Refuse a held id now; the breadcrumb waits for the saved-session check.
+		manager.#resetToNewSession({ sessionId }, undefined, true, true);
+		await manager.#settleNewSessionId(sessionId);
 		return manager;
 	}
 
@@ -4875,12 +4889,9 @@ export class SessionManager {
 			},
 			options?.sessionFile,
 			options?.sessionId !== undefined,
+			options?.sessionId !== undefined,
 		);
-		if (options?.sessionId !== undefined) {
-			await manager.#refuseSavedSessionId(options.sessionId, manager.#sessionDir, () =>
-				manager.#releaseRefusedSessionClaim(),
-			);
-		}
+		if (options?.sessionId !== undefined) await manager.#settleNewSessionId(options.sessionId);
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;
 		// A reset makes everything copied the parent's; a plain copy keeps the source's own inherited prefix.
