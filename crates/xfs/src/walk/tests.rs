@@ -1339,6 +1339,170 @@ async fn tree_walks_trees_deeper_than_the_thread_stack() {
 	}
 }
 
+/// Every directory opens relative to its parent's handle however deep the
+/// walk goes, and so does each parent it returns to, with at most
+/// [`tree::MAX_OPEN_DIRS`] handles open: 100 levels, each with a sibling `z`
+/// that the walk reaches only after the whole chain below it, listed inline
+/// and read ahead. Opening the directories below the 64 shallowest by their
+/// full path looked every component up again, a walk quadratic in its
+/// depth. Windows takes a parent back by path: a relative open there cannot
+/// name `..`.
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_walks_open_every_directory_relative_to_its_parent() {
+	const DEPTH: usize = 100;
+	let tmp = TempDir::new("tree-relative");
+	let mut dir = tmp.path().to_path_buf();
+	let (mut want, mut rel) = (Vec::new(), String::new());
+	for _ in 0..DEPTH {
+		std::fs::create_dir(dir.join("z")).expect("sibling");
+		dir.push("d");
+		std::fs::create_dir(&dir).expect("level");
+		want.push(format!("{rel}d"));
+		want.push(format!("{rel}z"));
+		rel.push_str("d/");
+	}
+	want.sort_unstable();
+	for workers in [1, 4] {
+		let opts = TreeOptions { workers: Some(workers), ..Default::default() };
+		let mut cursor = Tree::new(&Fs::native(), tmp.path(), &opts)
+			.await
+			.expect("tree");
+		let (mut seen, mut errors, mut most_open) = (Vec::new(), Vec::new(), 0);
+		while let Some(event) = cursor.next().await {
+			match event {
+				Event::Entry(entry) => seen.push(String::from_utf8_lossy(entry.path).into_owned()),
+				Event::Error(error) => errors.push(error.error.to_string()),
+			}
+			most_open = most_open.max(cursor.open_handles());
+		}
+		seen.sort_unstable();
+		assert!(errors.is_empty(), "{workers} workers: {errors:?}");
+		assert_eq!(seen, want, "{workers} workers");
+		assert!(most_open <= tree::MAX_OPEN_DIRS, "{workers} workers: {most_open} handles open");
+		if cfg!(unix) {
+			assert_eq!(cursor.opened_by_path(), 0, "{workers} workers: directories opened by path");
+		}
+	}
+}
+
+/// Below 64 levels of `c` from the root, past the handles a walk once kept
+/// open for its shallowest directories, `q` holds `p` and then `r/kept`.
+/// `p` holds `a`, 70 levels deep with `leaf` at the bottom, so that `p`
+/// gives its handle up to the window while the walk is there, and `z/kept`.
+/// Returns the tree, which also holds an empty `o`, and `q`'s walk-relative
+/// path.
+#[cfg(unix)]
+fn parent_below_the_window(name: &str) -> (TempDir, String) {
+	let q = ["c"; 64].join("/");
+	let leaf = format!("{q}/p/a/{}/leaf", ["d"; 70].join("/"));
+	let (kept, after) = (format!("{q}/p/z/kept"), format!("{q}/r/kept"));
+	let tmp = make_tree(name, &[&leaf, &kept, &after, "o/"]);
+	(tmp, q)
+}
+
+/// Walks the tree of [`parent_below_the_window`] with no read-ahead under
+/// `follow`, calling `at_leaf` when the walk reports `p/a`'s `leaf` and
+/// `at_error` at each error, with `q`'s absolute path: the entries and
+/// errors below `q`, relative to it, without those below `p/a`.
+#[cfg(unix)]
+async fn walk_below_q(
+	tmp: &TempDir,
+	q: &str,
+	follow: Follow,
+	mut at_leaf: impl FnMut(&Path),
+	mut at_error: impl FnMut(&Path),
+) -> (Vec<String>, Vec<(String, String)>) {
+	let (q_abs, prefix) = (tmp.path().join(q), format!("{q}/"));
+	let opts = TreeOptions { follow, workers: Some(1), ..Default::default() };
+	let mut cursor = Tree::new(&Fs::native(), tmp.path(), &opts)
+		.await
+		.expect("tree");
+	let (mut seen, mut errors) = (Vec::new(), Vec::new());
+	while let Some(event) = cursor.next().await {
+		match event {
+			Event::Entry(entry) => {
+				let path = String::from_utf8_lossy(entry.path).into_owned();
+				let Some(below) = path.strip_prefix(prefix.as_str()) else {
+					continue;
+				};
+				if !below.starts_with("p/a/") {
+					seen.push(below.to_owned());
+				} else if below.ends_with("/leaf") {
+					at_leaf(&q_abs);
+				}
+			},
+			Event::Error(error) => {
+				at_error(&q_abs);
+				let below = error.path.strip_prefix(&q_abs).expect("an error below q");
+				errors.push((below.to_string_lossy().into_owned(), error.error.to_string()));
+			},
+		}
+	}
+	(seen, errors)
+}
+
+/// A parent that gave its handle up to the window, and is replaced while the
+/// walk is below it, is not taken back when the walk returns: its remaining
+/// subdirectories are reported as moved or replaced, not entered, a link
+/// followed under [`Follow::Always`] included, and the walk goes on past it.
+/// Here `p/a` is moved out, so its `..` is no longer `p`, and `p` is replaced
+/// by a directory whose `z` and `l` lead elsewhere. Opening `p`'s
+/// subdirectories by their full path walked the new `z/impostor`, and `l`'s
+/// new target, as `p`'s.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_replaced_while_the_walk_is_below_it_fails_only_its_own_subdirectories() {
+	let (tmp, q) = parent_below_the_window("tree-replaced");
+	let (o, t, u) = (tmp.path().join("o"), tmp.path().join("t"), tmp.path().join("u"));
+	std::fs::create_dir_all(t.join("listed")).expect("t");
+	std::fs::create_dir_all(u.join("other")).expect("u");
+	symlink(t.to_str().expect("UTF-8 temp dir"), &tmp.path().join(&q).join("p/l"));
+	let (seen, errors) = walk_below_q(
+		&tmp,
+		&q,
+		Follow::Always,
+		|q| {
+			std::fs::rename(q.join("p/a"), o.join("a")).expect("a moves out");
+			std::fs::rename(q.join("p"), q.join("p-old")).expect("p moves away");
+			std::fs::create_dir_all(q.join("p/z/impostor")).expect("p is replaced");
+			symlink(u.to_str().expect("UTF-8 temp dir"), &q.join("p/l"));
+		},
+		|_| {},
+	)
+	.await;
+	let moved = "the directory was moved or replaced during the walk".to_owned();
+	assert_eq!(seen, ["p", "p/a", "p/l", "p/z", "r", "r/kept"]);
+	assert_eq!(errors, [("p/l".to_owned(), moved.clone()), ("p/z".to_owned(), moved)]);
+}
+
+/// A parent that gave its handle up to the window, and that the walk cannot
+/// open again when it returns, keeps its place: the subdirectory being
+/// entered is reported with the open's own error, and the next one, opened
+/// once the failure ends, is walked. Here `p/a` is moved out, so its `..`
+/// is no longer `p`, and `p` is away from its path until the walk reports
+/// the error.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_the_walk_cannot_open_again_fails_only_the_subdirectory_entered() {
+	let (tmp, q) = parent_below_the_window("tree-reopen-fails");
+	std::fs::create_dir(tmp.path().join(&q).join("p/y")).expect("y");
+	let o = tmp.path().join("o");
+	let (seen, errors) = walk_below_q(
+		&tmp,
+		&q,
+		Follow::Roots,
+		|q| {
+			std::fs::rename(q.join("p/a"), o.join("a")).expect("a moves out");
+			std::fs::rename(q.join("p"), q.join("p-away")).expect("p moves away");
+		},
+		|q| std::fs::rename(q.join("p-away"), q.join("p")).expect("p moves back"),
+	)
+	.await;
+	let missing = std::io::Error::from_raw_os_error(libc::ENOENT).to_string();
+	assert_eq!(seen, ["p", "p/a", "p/y", "p/z", "p/z/kept", "r", "r/kept"]);
+	assert_eq!(errors, [("p/y".to_owned(), missing)]);
+}
+
 /// Stopping at the leaf of an ignore chain as deep as path syscalls reach
 /// must return rather than overflow the stack while each level's ignore
 /// frame is released.

@@ -213,9 +213,15 @@ struct Frame {
 	/// Depth of this directory; its entries sit one level deeper.
 	depth:    usize,
 	ignore:   Option<Arc<IgnoreFrame>>,
-	/// The open directory, for relative child opens (`None` past
-	/// [`MAX_OPEN_DIRS`]).
+	/// The open directory, for relative child opens; `None` while the window
+	/// of [`MAX_OPEN_DIRS`] keeps it closed, and once it is lost.
 	dir:      Option<Arc<Dir>>,
+	/// Identity of `dir`, recorded when the window closed it, to check the
+	/// handle the walk takes back ([`Cx::reopen`], [`Cx::hold`]).
+	id:       Option<FileId>,
+	/// Another directory stood at this one's path when the walk took its
+	/// handle back: no subdirectory of it is opened again.
+	lost:     bool,
 	/// Lengths of this directory's own paths in [`Cx::rel`] and [`Cx::abs`].
 	own_rel:  usize,
 	own_abs:  usize,
@@ -263,10 +269,10 @@ enum Open<'a> {
 }
 
 /// An owned [`Open`], for a listing read ahead: the directory's native path,
-/// opened relative to its open parent when there is one (its name is the
-/// last `name_len` bytes of `path`).
+/// opened relative to its open parent (its name is the last `name_len` bytes
+/// of `path`).
 struct Target {
-	parent:   Option<Arc<Dir>>,
+	parent:   Arc<Dir>,
 	path:     PathBuf,
 	name_len: usize,
 }
@@ -287,13 +293,8 @@ fn child_path(parent: &[u8], name: &[u8]) -> PathBuf {
 impl Target {
 	/// How [`list`] reaches the directory.
 	fn open(&self) -> Open<'_> {
-		match &self.parent {
-			Some(parent) => {
-				let path = self.path.as_os_str().as_encoded_bytes();
-				Open::Child(parent, &path[path.len() - self.name_len..])
-			},
-			None => Open::Path(&self.path),
-		}
+		let path = self.path.as_os_str().as_encoded_bytes();
+		Open::Child(&self.parent, &path[path.len() - self.name_len..])
 	}
 }
 
@@ -308,6 +309,9 @@ struct ListSpec {
 	device:   Option<FileId>,
 	/// Identify the directory, for loop detection.
 	identify: bool,
+	/// Counts the traversal's directory opens by path.
+	#[cfg(test)]
+	by_path:  Arc<AtomicUsize>,
 }
 
 /// Opens and lists one directory (at absolute `abs`) into `listing`
@@ -323,7 +327,11 @@ async fn list(
 	let dir = match open {
 		Open::Opened(dir) => dir,
 		Open::Child(parent, name) => session.open_child(parent, name).await?,
-		Open::Path(path) => session.open_dir(path).await?,
+		Open::Path(path) => {
+			#[cfg(test)]
+			spec.by_path.fetch_add(1, Ordering::Relaxed);
+			session.open_dir(path).await?
+		},
 	};
 	if let Some(device) = spec.device {
 		let id = session.identify_dir(&dir).await.ok();
@@ -579,10 +587,15 @@ impl Drop for Stack {
 	}
 }
 
-/// Directory handles kept open down the stack for relative child opens;
-/// deeper directories open by path, so deep trees cannot exhaust
-/// descriptors.
-const MAX_OPEN_DIRS: usize = 64;
+/// Directory handles the stack keeps open for relative child opens: the
+/// root's and the deepest directories'. Past it the shallowest directory
+/// below the root closes its handle and records its identity (device and
+/// inode, or volume and file index). The walk takes the handle back when it
+/// returns there, through its child's `..` ([`Cx::reopen`]), else by path
+/// before it opens a subdirectory there ([`Cx::hold`]), each time only with
+/// the recorded identity. So every directory opens relative to its parent
+/// however deep the tree, and deep trees cannot exhaust descriptors.
+pub(crate) const MAX_OPEN_DIRS: usize = 64;
 
 /// Where a [`Tree`] is in its traversal.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -733,6 +746,8 @@ impl Tree {
 				held: 0,
 				exhausted: false,
 				scratch: Vec::new(),
+				#[cfg(test)]
+				by_path: Arc::default(),
 			},
 		})
 	}
@@ -759,6 +774,23 @@ impl Tree {
 		}
 	}
 
+	/// Directories the traversal opened by path so far.
+	#[cfg(test)]
+	pub(crate) fn opened_by_path(&self) -> usize {
+		self.cx.by_path.load(Ordering::Relaxed)
+	}
+
+	/// Directory handles the stack holds open.
+	#[cfg(test)]
+	pub(crate) fn open_handles(&self) -> usize {
+		self
+			.stack
+			.0
+			.iter()
+			.filter(|frame| frame.dir.is_some())
+			.count()
+	}
+
 	/// Runs the traversal to the next report.
 	async fn advance(&mut self) -> Option<Emit> {
 		loop {
@@ -776,25 +808,21 @@ impl Tree {
 						.last_mut()
 						.expect("a reported directory has a parent");
 					let ahead = self.cx.take_ahead(parent, descent.index);
-					let parent = &*parent;
-					let record = parent.listing.records()[descent.index];
-					let name = parent.listing.name(&record);
 					let listed = self
 						.cx
 						.list_child(
 							parent,
 							ahead,
 							descent.followed,
-							name,
+							descent.index,
 							descent.target,
 							descent.depth,
-							record.children,
 							None,
 							descent.saved,
 						)
 						.await;
 					match listed {
-						Ok(Some(frame)) => self.stack.0.push(frame),
+						Ok(Some(frame)) => self.push(frame).await,
 						Ok(None) => self.cx.restore(descent.saved.0, descent.saved.1),
 						Err(error) => return Some(self.cx.error(error, None, descent.saved)),
 					}
@@ -817,7 +845,7 @@ impl Tree {
 					if self.root.file_type == FileType::Dir && self.cx.opts.max_depth != Some(0) {
 						match self.cx.open_root().await {
 							Ok(frame) => {
-								self.stack.0.push(frame);
+								self.push(frame).await;
 								self.phase = Phase::Walk;
 							},
 							Err(error) => {
@@ -837,6 +865,9 @@ impl Tree {
 					};
 					if frame.next == frame.listing.len() {
 						let frame = self.stack.0.pop().expect("the loop holds a frame");
+						if let Some(parent) = self.stack.0.last_mut() {
+							self.cx.reopen(parent, &frame).await;
+						}
 						if let Some(emit) = self.cx.close(frame) {
 							return Some(emit);
 						}
@@ -852,7 +883,7 @@ impl Tree {
 					match self.cx.enter(parent, index).await {
 						Entered::Next => {},
 						Entered::Emit(emit) => return Some(emit),
-						Entered::Push(frame) => self.stack.0.push(frame),
+						Entered::Push(frame) => self.push(frame).await,
 					}
 				},
 				Phase::Tail => {
@@ -865,6 +896,31 @@ impl Tree {
 					}
 				},
 			}
+		}
+	}
+
+	/// Pushes `frame`, the new deepest directory. Past [`MAX_OPEN_DIRS`] open
+	/// handles the shallowest directory below the root that keeps one closes
+	/// it, recording its identity to check the handle the walk takes back. A
+	/// handle whose identity cannot be read stays open: nothing could check
+	/// the directory the walk would get back.
+	async fn push(&mut self, frame: Frame) {
+		let stack = &mut self.stack.0;
+		stack.push(frame);
+		if self.cx.open_dirs <= MAX_OPEN_DIRS || !self.cx.fs.is_native() {
+			return;
+		}
+		// The frames without a handle are the shallowest below the root: they
+		// give it up shallowest first and take it back deepest first.
+		let index = 1 + stack[1..].partition_point(|frame| frame.dir.is_none());
+		let frame = &mut stack[index];
+		let Some(dir) = frame.dir.as_deref() else {
+			return;
+		};
+		if let Ok(id) = self.cx.session.identify_dir(dir).await {
+			frame.dir = None;
+			frame.id = Some(id);
+			self.cx.open_dirs -= 1;
 		}
 	}
 }
@@ -915,6 +971,9 @@ struct Cx {
 	exhausted: bool,
 	/// Walk-relative path of a subdirectory considered for reading ahead.
 	scratch:   Vec<u8>,
+	/// Counts directory opens by path.
+	#[cfg(test)]
+	by_path:   Arc<AtomicUsize>,
 }
 
 /// `bytes` (built from encoded `OsStr` pieces) as a path.
@@ -922,6 +981,11 @@ fn as_path(bytes: &[u8]) -> &Path {
 	// SAFETY: every byte string passed here concatenates encoded `OsStr`
 	// data, ASCII separators, and raw listed names.
 	Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(bytes) })
+}
+
+/// What opening a subdirectory of a lost directory fails with.
+fn moved() -> io::Error {
+	io::Error::other("the directory was moved or replaced during the walk")
 }
 
 fn record_name<'n>(names: &'n [u8], record: &Record) -> &'n [u8] {
@@ -1010,6 +1074,58 @@ impl Cx {
 		None
 	}
 
+	/// Gives `parent`, which the walk returns to from `child`, back the handle
+	/// the window closed, through `child`'s `..` when that has the identity
+	/// `parent` recorded. Otherwise [`Cx::hold`] opens it by path, should the
+	/// walk open one of its subdirectories.
+	async fn reopen(&mut self, parent: &mut Frame, child: &Frame) {
+		if parent.dir.is_some() || parent.lost {
+			return;
+		}
+		let (Some(id), Some(dir)) = (parent.id, child.dir.as_deref()) else {
+			return;
+		};
+		let Ok(up) = self.session.open_parent(dir) else {
+			return;
+		};
+		if self.session.identify_dir(&up).await.ok() == Some(id) {
+			parent.dir = Some(Arc::new(up));
+			self.open_dirs += 1;
+			self.exhausted = false;
+		}
+	}
+
+	/// Gives `parent` back the handle the window closed, when
+	/// [`Cx::reopen`] did not, before the walk opens one of its
+	/// subdirectories: by path, and taken only with the identity `parent`
+	/// recorded. An open that fails fails only the subdirectory being
+	/// entered, and the next one tries again. Another directory there means
+	/// `parent` was moved or replaced while the walk was below it: it is
+	/// lost, and no subdirectory of it is opened, a link followed under
+	/// [`Follow::Always`] included.
+	async fn hold(&mut self, parent: &mut Frame) -> io::Result<()> {
+		if parent.lost {
+			return Err(moved());
+		}
+		let (None, Some(id)) = (&parent.dir, parent.id) else {
+			return Ok(());
+		};
+		#[cfg(test)]
+		self.by_path.fetch_add(1, Ordering::Relaxed);
+		let dir = self
+			.session
+			.open_dir(as_path(&self.abs[..parent.own_abs]))
+			.await?;
+		if self.session.identify_dir(&dir).await? != id {
+			parent.lost = true;
+			return Err(moved());
+		}
+		parent.dir = Some(Arc::new(dir));
+		self.open_dirs += 1;
+		self.exhausted = false;
+		Ok(())
+	}
+
 	/// Accounts for `count` [`Ahead`]s leaving the stack.
 	const fn release(&mut self, count: usize) {
 		self.held -= count;
@@ -1038,9 +1154,13 @@ impl Cx {
 
 	/// Starts listing the subdirectories the traversal will descend into
 	/// next while there is [`Cx::room`]: the deepest directory's first, each
-	/// directory's in record order.
+	/// directory's in record order, relative to its handle. A directory that
+	/// gave its handle up to the window lists none ahead.
 	fn read_ahead(&mut self, stack: &mut [Frame]) {
 		for frame in stack.iter_mut().rev() {
+			let Some(dir) = &frame.dir else {
+				continue;
+			};
 			let depth = frame.depth + 1;
 			let mut index = if self.opts.max_depth.is_some_and(|max| depth >= max) {
 				frame.listing.len()
@@ -1059,7 +1179,7 @@ impl Cx {
 					continue;
 				}
 				let listed =
-					self.list_ahead(frame.dir.clone(), frame.own_abs, name, depth, record.children);
+					self.list_ahead(Arc::clone(dir), frame.own_abs, name, depth, record.children);
 				frame.ahead.push_back(Ahead { index: index - 1, listed });
 				self.held += 1;
 			}
@@ -1086,12 +1206,12 @@ impl Cx {
 			})
 	}
 
-	/// Lists the subdirectory `name` at `depth` of `parent` (open, else by
-	/// path from its absolute path, the first `own_abs` bytes of
-	/// [`Cx::abs`]) on the read-ahead [`Crew`].
+	/// Lists the subdirectory `name` at `depth` of the open `parent` (whose
+	/// absolute path is the first `own_abs` bytes of [`Cx::abs`]) on the
+	/// read-ahead [`Crew`].
 	fn list_ahead(
 		&mut self,
-		parent: Option<Arc<Dir>>,
+		parent: Arc<Dir>,
 		own_abs: usize,
 		name: &[u8],
 		depth: usize,
@@ -1127,6 +1247,8 @@ impl Cx {
 			ignores: self.ignorer.as_ref().map(Ignorer::sources),
 			device,
 			identify: self.opts.follow == Follow::Always,
+			#[cfg(test)]
+			by_path: Arc::clone(&self.by_path),
 		}
 	}
 
@@ -1148,8 +1270,7 @@ impl Cx {
 		if let Some(id) = id {
 			self.ancestors.push(id);
 		}
-		let dir = (self.open_dirs < MAX_OPEN_DIRS).then(|| Arc::new(dir));
-		self.open_dirs += usize::from(dir.is_some());
+		self.open_dirs += 1;
 		self.exhausted = false;
 		Frame {
 			listing,
@@ -1158,7 +1279,9 @@ impl Cx {
 			ahead: VecDeque::new(),
 			depth,
 			ignore,
-			dir,
+			dir: Some(Arc::new(dir)),
+			id: None,
+			lost: false,
 			own_rel: self.rel.len(),
 			own_abs: self.abs.len(),
 			rel_len: saved.0,
@@ -1243,10 +1366,8 @@ impl Cx {
 		let post = (reported && self.opts.contents_first).then_some(report);
 		if descend {
 			let ahead = self.take_ahead(parent, index);
-			let parent = &*parent;
-			let name = parent.listing.name(&record);
 			let listed = self
-				.list_child(parent, ahead, followed, name, target, depth, record.children, post, saved)
+				.list_child(parent, ahead, followed, index, target, depth, post, saved)
 				.await;
 			match listed {
 				Ok(Some(frame)) => return Entered::Push(frame),
@@ -1263,19 +1384,20 @@ impl Cx {
 		}
 	}
 
-	/// Opens and lists the directory `name` of `parent` (by path when
-	/// `followed`), or takes its read-ahead; `None` when it lies on another
-	/// filesystem than the root.
+	/// Opens and lists the directory at record `index` of `parent`, relative
+	/// to `parent`'s handle (by path when `followed`), or takes its
+	/// read-ahead; `None` when it lies on another filesystem than the root. A
+	/// `parent` that gave its handle up to the window first takes it back
+	/// ([`Cx::hold`]), or fails with the reason it could not.
 	#[expect(clippy::too_many_arguments, reason = "everything one entry decided")]
 	async fn list_child(
 		&mut self,
-		parent: &Frame,
+		parent: &mut Frame,
 		ahead: Option<Ahead>,
 		followed: bool,
-		name: &[u8],
+		index: usize,
 		target: Option<FileId>,
 		depth: usize,
-		children: u32,
 		post: Option<Post>,
 		saved: (usize, usize),
 	) -> io::Result<Option<Frame>> {
@@ -1295,10 +1417,12 @@ impl Cx {
 				(root, None) => root,
 				(_, Some(_)) => None,
 			};
-			let spec = self.spec(depth, children, device);
+			self.hold(parent).await?;
+			let record = parent.listing.records()[index];
+			let spec = self.spec(depth, record.children, device);
 			let listing = self.pool.pop().unwrap_or_default();
 			let open = match (&parent.dir, followed) {
-				(Some(dir), false) => Open::Child(dir, name),
+				(Some(dir), false) => Open::Child(dir, parent.listing.name(&record)),
 				_ => Open::Path(as_path(&self.abs)),
 			};
 			list(&mut self.session, open, as_path(&self.abs), &spec, listing).await?
