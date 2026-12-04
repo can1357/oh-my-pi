@@ -95,19 +95,14 @@ pub(crate) const fn execvp_fatal(_err: &std::io::Error) -> Option<i32> {
 /// What `execvp` fails with when no `PATH` candidate runs, as glibc ends
 /// its search: `EACCES` once a candidate was `denied`, else the `last`
 /// candidate's error (one it passed over, such as `ENOTDIR`), else `ENOENT`,
-/// as when nothing has the name. The caller says how it writes each of the
-/// three: `eacces`, `error(last)` and `enoent`.
-pub(crate) fn execvp_end<T>(
-	denied: bool,
-	last: Option<i32>,
-	eacces: T,
-	error: impl FnOnce(i32) -> T,
-	enoent: T,
-) -> T {
+/// as when nothing has the name. `EACCES` and `ENOENT` come as their kinds
+/// alone ([`PermissionDenied`](std::io::ErrorKind::PermissionDenied),
+/// [`NotFound`](std::io::ErrorKind::NotFound)), with no OS error number.
+pub(crate) fn execvp_end(denied: bool, last: Option<i32>) -> std::io::Error {
 	match (denied, last) {
-		(true, _) => eacces,
-		(false, Some(errno)) => error(errno),
-		(false, None) => enoent,
+		(true, _) => std::io::ErrorKind::PermissionDenied.into(),
+		(false, Some(errno)) => std::io::Error::from_raw_os_error(errno),
+		(false, None) => std::io::ErrorKind::NotFound.into(),
 	}
 }
 
