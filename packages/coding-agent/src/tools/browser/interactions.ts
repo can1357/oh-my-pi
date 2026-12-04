@@ -436,12 +436,17 @@ function checkClickActionable(
 const HIDDEN_CONTROL_REASONS = ["pointer-events:none", "zero-size", "off-viewport"];
 
 /**
- * Page function: a selector matching exactly one visible, non-inert label of an enabled, non-inert checkbox or radio
- * in the top document, which takes the clicks the control's own style refuses; null when there is none. A label
- * holding other interactive content or a custom element (which may hide some) is passed over: a click on it may land
- * there instead. A frame's selector would resolve against the top document, so frames get none.
+ * Page function: a selector matching exactly one non-inert label of an enabled, non-inert checkbox or radio in the top
+ * document, which takes the clicks the control's own style refuses; null when there is none. `aim` is the click's own
+ * hit test, so a label it refuses at the point a click would use (covered, hidden, zero-size) is passed over, as is one
+ * holding other interactive content or a custom element (which may hide some): a click on it may land there instead.
+ * A frame's selector would resolve against the top document, so frames get none.
  */
-function labelToClick(el: unknown, interactiveContent: string): string | null {
+function labelToClick(
+	el: unknown,
+	interactiveContent: string,
+	aim: (label: PageElement) => ActionabilityResult,
+): string | null {
 	const element = el as PageElement;
 	const page = globalThis as unknown as PageGlobals;
 	if (
@@ -458,19 +463,10 @@ function labelToClick(el: unknown, interactiveContent: string): string | null {
 	const name = plain(element.getAttribute("name"));
 	const value = plain(element.getAttribute("value"));
 	for (const label of Array.from(element.labels ?? [])) {
-		const style = page.getComputedStyle(label);
-		const box = label.getBoundingClientRect();
-		const x = box.left + box.width / 2;
-		const y = box.top + box.height / 2;
-		const inView = x >= 0 && y >= 0 && x < page.innerWidth && y < page.innerHeight;
-		const hit = inView ? page.document.elementFromPoint(x, y) : null;
+		const aimed = aim(label);
 		if (
-			box.width < 1 ||
-			box.height < 1 ||
-			(inView && !(hit && label.contains(hit))) ||
+			!(aimed.ok || aimed.reason === "off-viewport") ||
 			label.closest("[inert]") ||
-			style.pointerEvents === "none" ||
-			style.visibility !== "visible" ||
 			Array.from(label.querySelectorAll("*")).some(
 				node => node !== element && (node.matches(interactiveContent) || node.tagName.includes("-")),
 			)
@@ -501,10 +497,13 @@ const clickActionableInPage = new Function(
 	"el",
 	"flags",
 	`const interactive = ${JSON.stringify(LABEL_INTERACTIVE_CONTENT)};
-const result = (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()}, interactive);
+const check = ${checkClickActionable.toString()};
+const contains = ${composedContains.toString()};
+const describe = ${describeCover.toString()};
+const result = check(el, flags, contains, describe, interactive);
 if (flags.labelHint && !result.ok && ${JSON.stringify(HIDDEN_CONTROL_REASONS)}.includes(result.reason)) {
 	try {
-		result.label = (${labelToClick.toString()})(el, interactive);
+		result.label = (${labelToClick.toString()})(el, interactive, label => check(label, { viaLabel: false }, contains, describe, interactive));
 	} catch {}
 }
 return result;`,
