@@ -66,9 +66,9 @@ const openaiModel = completionsModel({
 const noWait = async () => {};
 
 describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET handling", () => {
-	it("retries Cloudflare 524 HTML pages in streamGoogle and recovers on attempt 3", async () => {
+	it("retries Cloudflare 524 HTML pages in streamGoogle and recovers on attempt 2", async () => {
 		const fetch = makeFetch(index => {
-			if (index < 2) {
+			if (index === 0) {
 				return new Response(CF_524_HTML, { status: 524, headers: { "content-type": "text/html; charset=utf-8" } });
 			}
 			return googleSse(googleChunk("Recovered after 524"));
@@ -82,7 +82,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		const { starts } = await drain(stream);
 		const result = await stream.result();
 
-		expect(fetch.calls()).toBe(3);
+		expect(fetch.calls()).toBe(2);
 		expect(starts).toBe(1);
 		expect(result.stopReason).toBe("stop");
 		expect(textOf(result)).toBe("Recovered after 524");
@@ -99,7 +99,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 			providerRetryWait: noWait,
 		}).result();
 
-		expect(fetch.calls()).toBe(3);
+		expect(fetch.calls()).toBe(2);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(524);
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
@@ -109,7 +109,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		expect(result.errorMessage).not.toContain("<script>");
 	});
 
-	it("does not replay Google 524 responses carrying x-should-retry: false", async () => {
+	it("does not replay Google 524 with x-should-retry: false or 429 rate-limit responses", async () => {
 		const fetch = makeFetch(
 			() =>
 				new Response(CF_524_HTML, {
@@ -127,6 +127,15 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 		expect(fetch.calls()).toBe(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(524);
+
+		const fetch429 = makeFetch(() => new Response("rate limited", { status: 429 }));
+		const result429 = await streamGoogle(googleModel, googleContext, {
+			apiKey: "k",
+			fetch: fetch429,
+			providerRetryWait: noWait,
+		}).result();
+		expect(fetch429.calls()).toBe(1);
+		expect(result429.errorStatus).toBe(429);
 	});
 
 	it("strips mismatched closing tags inside script/style blocks and honors RetriesExhausted veto", () => {
@@ -198,7 +207,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 			providerRetryWait: noWait,
 		}).result();
 
-		expect(fetch.calls()).toBe(3);
+		expect(fetch.calls()).toBe(2);
 		expect(result.stopReason).toBe("error");
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
 	});
@@ -206,7 +215,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 	it("retries code-only ECONNRESET fetch failures in streamGoogle and surfaces Flag.Transient on exhaustion", async () => {
 		const resetError = () => Object.assign(new Error("socket dropped"), { code: "ECONNRESET" });
 		const recoveringFetch = makeFetch(index => {
-			if (index < 2) throw resetError();
+			if (index === 0) throw resetError();
 			return googleSse(googleChunk("After reset"));
 		});
 
@@ -215,7 +224,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 			fetch: recoveringFetch,
 			providerRetryWait: noWait,
 		}).result();
-		expect(recoveringFetch.calls()).toBe(3);
+		expect(recoveringFetch.calls()).toBe(2);
 		expect(recovered.stopReason).toBe("stop");
 		expect(textOf(recovered)).toBe("After reset");
 
@@ -227,7 +236,7 @@ describe("HTTP 524, HTML error stripping, MALFORMED_RESPONSE, and ECONNRESET han
 			fetch: failingFetch,
 			providerRetryWait: noWait,
 		}).result();
-		expect(failingFetch.calls()).toBe(3);
+		expect(failingFetch.calls()).toBe(2);
 		expect(exhausted.stopReason).toBe("error");
 		expect(AIError.is(exhausted.errorId, AIError.Flag.Transient)).toBe(true);
 	});
