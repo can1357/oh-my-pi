@@ -1,6 +1,7 @@
 /**
  * An effort-hint subagent spawned under `task.maxEffort` keeps that ceiling on a later effort change,
- * before any revive, after a revive in memory, and after a revive from its stored session.
+ * before any revive, after a revive in memory, and after a revive from its stored session. A revive from
+ * the stored session onto a model with no effort at or below the live ceiling fails, as the spawn does.
  */
 import { expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -13,6 +14,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { TaskEffort } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
@@ -123,6 +125,7 @@ async function spawnSubagent(id: string, effort: TaskEffort | undefined, overrid
 		alt,
 		live,
 		sessionFile: ref.sessionFile,
+		settings,
 		fail: () => {
 			failing = true;
 		},
@@ -216,6 +219,22 @@ it.each(REVIVES)(
 	},
 	30_000,
 );
+
+it("refuses a revive from the stored session onto a model with no effort at or below a lowered task.maxEffort", async () => {
+	const run = await spawnSubagent("Hinted", "hi");
+	try {
+		await run.park();
+		// Before the restart the operator lowers the ceiling below the model's lowest effort, low.
+		cfgTaskMaxEffort.override(run.settings, Effort.Minimal);
+
+		// Nothing at or below `minimal` exists to clamp to, so a revive would send its first request at low.
+		await expect(run.reviveFromStoredSession()).rejects.toThrow(
+			"mock/mock-model has no supported thinking effort at or below task.maxEffort=minimal",
+		);
+	} finally {
+		await run.close();
+	}
+}, 30_000);
 
 it("lets a raised level through after a revive from the stored session of a record written before the ceiling was kept", async () => {
 	const run = await spawnSubagent("Hinted", "hi");
