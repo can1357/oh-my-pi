@@ -856,8 +856,10 @@ function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budg
 	const body = messages.join("\n");
 	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
 	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;
-	const room = budgetBytes - Buffer.byteLength(`${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}\n`, "utf-8");
-	if (room < 0) return "";
-	const { content } = truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER });
-	return [LOG_BLOCK_HEADER, LOG_BLOCK_OMITTED, content].filter(Boolean).join("\n");
+	const marked = `${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}`;
+	// Room for kept lines after the newline that would precede them.
+	const room = budgetBytes - Buffer.byteLength(marked, "utf-8") - 1;
+	if (room < -1) return "";
+	const content = room > 0 ? truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER }).content : "";
+	return content ? `${marked}\n${content}` : marked;
 }
