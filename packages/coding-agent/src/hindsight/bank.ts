@@ -22,7 +22,7 @@
 
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getInstallId, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import type { HindsightClientApi } from "./client";
 import type { HindsightConfig } from "./config";
 
@@ -54,11 +54,13 @@ export interface BankScope {
 	/** Match mode for `recallTags`. Defaults to `any` so untagged ("global") memories surface too. */
 	recallTagsMatch?: RecallTagsMatch;
 	/**
-	 * The folder whose name is the project tag: the primary checkout root, else the
-	 * directory itself. Set only for `per-project-tagged`. Retains record it as
-	 * `project_root` metadata so `omp mv` can find the memories a move renames.
+	 * The project's identity on this install: a hash of the install id and the real path of the
+	 * folder whose name is the tag. Set only for `per-project-tagged`. Retains record it as
+	 * `project_key` metadata, so `omp mv --memories` can tell this folder's memories from
+	 * those of any other folder with the same name, here or on another machine, without
+	 * sending the path.
 	 */
-	projectRoot?: string;
+	projectKey?: string;
 }
 
 /** Compose the prefixed base bank id (no project segment). */
@@ -106,6 +108,12 @@ export function projectTagOf(directory: string): { tag: string; root: string } {
 	return { tag: `${PROJECT_TAG_PREFIX}${projectLabel(root)}`, root };
 }
 
+/** `BankScope.projectKey` of a project root; the root must exist so its real path resolves. */
+export function projectKeyOf(root: string): string {
+	const identity = `${getInstallId()}\0${resolveEquivalentPath(root, { throughMissing: true })}`;
+	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32);
+}
+
 /**
  * Resolve the active bank target plus optional tag scoping.
  *
@@ -129,7 +137,7 @@ export function computeBankScope(config: HindsightConfig, directory: string): Ba
 				// `any` keeps untagged "global" memories visible alongside the
 				// project-tagged ones; flip to `*_strict` to harden isolation.
 				recallTagsMatch: "any",
-				...(root ? { projectRoot: root } : {}),
+				...(root ? { projectKey: projectKeyOf(root) } : {}),
 			};
 		}
 	}
