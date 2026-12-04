@@ -4,8 +4,8 @@
 
 ### Added
 
-- `--skill <path>` loads a skill file or directory outside the discovery roots; it is repeatable and still loads under `--no-skills` ([#8766](https://github.com/can1357/oh-my-pi/issues/8766), [#21563](https://github.com/can1357/oh-my-pi/pull/21563) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - The model hub (Alt+M) shows the price vs intelligence chart atop the All models screen's side column when the terminal is wide enough
+- `--skill <path>` loads a skill file or directory outside the discovery roots; it is repeatable and still loads under `--no-skills` ([#8766](https://github.com/can1357/oh-my-pi/issues/8766), [#21563](https://github.com/can1357/oh-my-pi/pull/21563) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Changed
 
