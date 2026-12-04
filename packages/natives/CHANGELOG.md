@@ -11,6 +11,7 @@
 
 - On git older than 2.36, `vcs.runPostCheckoutHook` runs a hook without a `#!` line through `sh`, as git does, and joins `PATH` with the platform separator ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 - When `vcs.runPostCheckoutHook` runs the hook file itself, a relative `GIT_EXEC_PATH` is anchored on `PATH` and a built-in exec path that is not UTF-8 is left inherited, as commit hooks do ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
+- `vcs.runPostCheckoutHook` keeps only the last 64 KiB of each of the hook's output streams instead of buffering all of it ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 - Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
 
 ## [19.4.2] - 2026-12-03

@@ -215,24 +215,18 @@ export async function findPostCheckoutHook(hooksDir) {
  * do not run and the hook's own git commands do not inherit a pinned
  * `core.hooksPath`. On Windows, which cannot start a `#!/bin/sh` hook directly,
  * Git runs it as `git -c core.hooksPath=<dir> hook run`, and that pin is visible
- * to the hook's own git commands.
+ * to the hook's own git commands. Only the last {@link HOOK_OUTPUT_TAIL_BYTES} of
+ * each output stream are kept.
  */
 export async function runPostCheckoutHook(worktreeRoot, head, options = {}) {
 	const nullOid = "0".repeat(head.length);
 	if ((options.hooksDir && process.platform !== "win32") || (await gitPredatesHookRun())) {
 		return runPostCheckoutHookFile(worktreeRoot, nullOid, head, options.hooksDir);
 	}
-	const result = options.hooksDir
-		? await $`git -c ${`core.hooksPath=${options.hooksDir}`} hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-				.cwd(worktreeRoot)
-				.env(envWithoutGitLocation())
-				.quiet()
-				.nothrow()
-		: await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-				.cwd(worktreeRoot)
-				.quiet()
-				.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	const hookRun = ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"];
+	return options.hooksDir
+		? spawnCaptured(["git", "-c", `core.hooksPath=${options.hooksDir}`, ...hookRun], worktreeRoot, envWithoutGitLocation())
+		: spawnCaptured(["git", ...hookRun], worktreeRoot, process.env);
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
@@ -278,10 +272,10 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head, givenHooksDi
 	};
 	const args = [nullOid, head, "1"];
 	try {
-		return await spawnHook([file, ...args], worktreeRoot, env);
+		return await spawnCaptured([file, ...args], worktreeRoot, env);
 	} catch (error) {
 		// Like Git, run an executable without a `#!` line through `sh`.
-		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnHook(["sh", file, ...args], worktreeRoot, env);
+		if (error?.code === "ENOEXEC" && process.platform !== "win32") return spawnCaptured(["sh", file, ...args], worktreeRoot, env);
 		throw error;
 	}
 }
@@ -297,15 +291,34 @@ async function gitExecPath() {
 	return builtIn && !builtIn.includes("\uFFFD") ? builtIn : undefined;
 }
 
-/** Spawn a hook with no stdin and collect its exit status and output. */
-async function spawnHook(argv, cwd, env) {
+/** Bytes kept from the end of each output stream of a hook run: where its failure is reported. */
+const HOOK_OUTPUT_TAIL_BYTES = 64 * 1024;
+
+/**
+ * Spawn `argv` with no stdin and collect its exit status and the last {@link HOOK_OUTPUT_TAIL_BYTES}
+ * of stdout and stderr, so a hook that writes without end cannot grow memory without bound.
+ */
+async function spawnCaptured(argv, cwd, env) {
 	const proc = Bun.spawn(argv, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(proc.stdout).bytes(),
-		new Response(proc.stderr).bytes(),
+		readTail(proc.stdout, HOOK_OUTPUT_TAIL_BYTES),
+		readTail(proc.stderr, HOOK_OUTPUT_TAIL_BYTES),
 		proc.exited,
 	]);
 	return { exitCode, stdout, stderr };
+}
+
+/** Read `stream` to its end, holding at most `limit` bytes plus one chunk, and return its last `limit` bytes. */
+async function readTail(stream, limit) {
+	const chunks = [];
+	let size = 0;
+	for await (const chunk of stream) {
+		chunks.push(chunk);
+		size += chunk.byteLength;
+		while (size - chunks[0].byteLength >= limit) size -= chunks.shift().byteLength;
+	}
+	const bytes = Buffer.concat(chunks);
+	return bytes.subarray(Math.max(0, bytes.byteLength - limit));
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */

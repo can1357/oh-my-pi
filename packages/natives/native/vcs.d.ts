@@ -98,6 +98,7 @@ export declare function findPostCheckoutHook(hooksDir: string): Promise<string |
  * is not directly executable), so config-defined hooks (`hook.<name>.event`) do not run and the
  * hook's git commands do not inherit a pinned `core.hooksPath`. On Windows Git runs it as
  * `git -c core.hooksPath=<dir> hook run`, and that pin is visible to the hook's git commands.
+ * `stdout` and `stderr` hold the last 64 KiB of each stream.
  */
 export declare function runPostCheckoutHook(
 	worktreeRoot: string,

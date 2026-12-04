@@ -475,4 +475,31 @@ describe.skipIf(process.platform === "win32")("post-checkout hook directory", ()
 		expect(result.exitCode).toBe(4);
 		expect((await Bun.file(path.join(wt.path, "ran")).text()).trim()).toBe("plain");
 	});
+
+	const noisy =
+		'#!/bin/sh\nhead -c 200000 /dev/zero | tr "\\0" x\necho END\nhead -c 100000 /dev/zero | tr "\\0" y >&2\necho ERR >&2\n';
+	const tailLimit = 64 * 1024;
+	const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+
+	test("runPostCheckoutHook keeps only the end of each output stream of a hook it runs from the file", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "noisy-file");
+		const result = await vcs.runPostCheckoutHook(wt.path, wt.head, { hooksDir: await hooksDirWith(noisy) });
+		expect(result.stdout.byteLength).toBe(tailLimit);
+		expect(decode(result.stdout).endsWith("xEND\n")).toBe(true);
+		expect(result.stderr.byteLength).toBe(tailLimit);
+		expect(decode(result.stderr).endsWith("yERR\n")).toBe(true);
+	});
+
+	test("runPostCheckoutHook keeps only the end of the output of a hook git runs", async () => {
+		const root = await repository();
+		const wt = await worktree(root, "noisy-git");
+		await git(root, "config", "core.hooksPath", path.join(root, ".git", "hooks"));
+		await Bun.write(path.join(root, ".git", "hooks", "post-checkout"), noisy);
+		await fs.chmod(path.join(root, ".git", "hooks", "post-checkout"), 0o755);
+		const result = await vcs.runPostCheckoutHook(wt.path, wt.head);
+		// `git hook run` sends the hook's stdout to stderr.
+		expect(result.stdout.byteLength + result.stderr.byteLength).toBeLessThanOrEqual(2 * tailLimit);
+		expect(decode(result.stderr).endsWith("ERR\n")).toBe(true);
+	});
 });

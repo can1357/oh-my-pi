@@ -24,6 +24,7 @@ import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checko
 import { getCached, putCached, resetForTests as resetGithubCache } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
 import { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -1195,6 +1196,8 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			const third = await checkout(305);
 			expect(reusedOf(third)).toBe(true);
 			expect(textOf(third)).toContain("Warning: post-checkout hook did not finish");
+			// Its own warning line, so the display cap on the state warning cannot cut the path.
+			expect(textOf(third)).toContain(`Warning: delete ${shortenPath(hookMarkerOf(worktreeOf(first)))}`);
 		}, 30_000);
 
 		it("hands a concurrent checkout of the same PR the unfinished marker, and the first call the failure", async () => {

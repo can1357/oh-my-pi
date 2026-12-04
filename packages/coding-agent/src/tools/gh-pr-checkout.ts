@@ -30,7 +30,7 @@ import {
 	resolveOriginRepo,
 	tryResolveCurrentRepoFresh,
 } from "./gh-common";
-import { sanitizeDisplayWarnings } from "../utils/render-utils";
+import { sanitizeDisplayWarnings, shortenPath } from "../utils/render-utils";
 import { pushLine } from "./gh-format";
 import { formatShortSha } from "./gh-format";
 import type { GhPrViewData, GhRepoViewData, GithubInput } from "./gh-types";
@@ -513,16 +513,21 @@ async function markHookOwedAfterFailedAdd(repository: VcsGitRepo, localBranch: s
 	if (entry) await setHookMarker(entry.path, { state: "running" });
 }
 
-/** Warns when the hook of a reused worktree failed or never finished when the worktree was created. */
+/**
+ * Warns when the hook of a reused worktree failed or never finished when the worktree was created.
+ * How to clear the marker is its own warning, so the display cap on the first cannot cut its path.
+ */
 async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
+	let markerPath: string;
 	let text: string;
 	try {
-		text = await Bun.file(hookMarkerPath(worktreePath)).text();
+		markerPath = hookMarkerPath(worktreePath);
+		text = await Bun.file(markerPath).text();
 	} catch (error) {
 		if (isEnoent(error)) return [];
 		return [`post-checkout hook state could not be read: ${error instanceof Error ? error.message : String(error)}`];
 	}
-	const clear = `; delete ${hookMarkerPath(worktreePath)} once the hook has been run to stop this warning`;
+	const clear = `delete ${shortenPath(markerPath)} once the hook has run to stop this warning`;
 	let marker: unknown;
 	try {
 		marker = JSON.parse(text);
@@ -531,9 +536,9 @@ async function earlierHookWarnings(worktreePath: string): Promise<string[]> {
 	}
 	if (typeof marker === "object" && marker !== null && "state" in marker && marker.state === "failed") {
 		const reason = "reason" in marker && typeof marker.reason === "string" ? marker.reason : "unknown reason";
-		return [`post-checkout hook failed when this worktree was created: ${reason}${clear}`];
+		return [`post-checkout hook failed when this worktree was created: ${reason}`, clear];
 	}
-	return [`post-checkout hook did not finish when this worktree was created (still running or interrupted)${clear}`];
+	return ["post-checkout hook did not finish when this worktree was created (still running or interrupted)", clear];
 }
 
 /**
