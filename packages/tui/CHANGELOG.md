@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.3] - 2026-12-04
+
 ### Fixed
 
 - Fixed resizes in Herdr desktop app terminals erasing their scrollback and replaying the whole transcript; they now repaint in place ([#21099](https://github.com/can1357/oh-my-pi/issues/21099), [#21569](https://github.com/can1357/oh-my-pi/pull/21569) by [@JamieJ5926](https://github.com/JamieJ5926))
