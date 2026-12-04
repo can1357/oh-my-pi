@@ -330,7 +330,9 @@ export type ToNativeHost =
 	| { t: "open"; cwd: string; extensionId: string; resume?: string }
 	| { t: "link"; extensionId: string }
 	| { t: "rpc"; line: string }
-	| { t: "relay"; line: string };
+	| { t: "relay"; line: string }
+	/** Extension → host heartbeat; the host consumes it and never forwards it. */
+	| { t: "ping" };
 
 /**
  * Native host → extension. Chat ports get `ready`, `rpc` and `exit`; link ports get `linked`, `relay` ({@link
