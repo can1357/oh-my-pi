@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `ModelControls.restoreThinkingSnapshot()` takes the `ThinkingSnapshot` that `ModelControls.thinkingSnapshot()` returns, in place of the level, the `auto` flag and the resolved effort, so a failed session switch also restores the level the last ordinary `auto` prompt resolved
+- `SessionHandoffHost.baseSystemPrompt()` and `SessionHandoffHost.thinkingLevel()` are removed: `SessionHandoff` now reads the system prompt and thinking settings from `agent.state`
 
 ### Fixed
 
@@ -14,6 +15,7 @@
 - At thinking level `auto`, a prompt whose classification fails after an `ultrathink` prompt no longer keeps the `ultrathink` effort: it falls back to the level the last ordinary prompt resolved
 - A side turn (`/btw`, `/omfg`, `runEphemeralTurn`) and a compaction request now send the main loop's thinking level, and every side request outside the agent loop (side turns, the handoff, a manual compaction) sends its `thinkingBudgets.*` budgets and Kimi Code API format, so they read the main conversation's cached prompt instead of writing it again
 - `/force` on an Anthropic Messages model that takes no forced tool choice (such as Claude Fable and Mythos 5, Opus and Sonnet 5.5, and MiniMax), which still gets no forced choice, the turn after a forced turn, and a prompt sent with `toolChoice: "none"` no longer make the provider write the whole cached conversation again; a turn that takes no tool call keeps `tool_choice: none` while the request as sent, an extension's `before_provider_request` changes included, declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool (a server tool or a typed client tool), and on an endpoint that cannot honour `none` (MiniMax) it still goes out with neither tools nor `tool_choice`
+- A handoff (`/handoff`, or a handoff-method compaction) right after a run now sends what that run's requests sent (its system prompt, an extension's `before_agent_start` blocks included, and its thinking settings) and, on Anthropic Messages models that honour `tool_choice: none`, no `tool_choice` unless the request as sent declares the gateway's own `web_search` while its header is on, an MCP server, or any typed tool (a server tool or a typed client tool), so it reads the run's cached prompt instead of writing the whole conversation again
 
 ## [19.4.5] - 2026-12-05
 
