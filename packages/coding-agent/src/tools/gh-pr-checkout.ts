@@ -633,7 +633,8 @@ async function runHookWithMarker(
 			return [`post-checkout hook skipped: ${reason}`];
 		}
 		const head = await repository.resolveRef(toLocalBranchRef(localBranch));
-		if (!head) {
+		// No head or no hook file: nothing to run, so nothing is owed.
+		if (!head || !(await vcs.findPostCheckoutHook(hooksDir))) {
 			await setHookMarker(worktreePath, undefined);
 			return [];
 		}

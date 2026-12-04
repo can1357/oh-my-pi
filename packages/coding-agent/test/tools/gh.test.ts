@@ -1348,6 +1348,28 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(await pathExists(hookMarkerOf(worktreeOf(again)))).toBe(false);
 		}, 30_000);
 
+		it("owes no hook on reuse when the call is aborted just before a hook would start and there is none", async () => {
+			const hooksDir = path.join(fixture.baseDir, "no-hooks");
+			await fs.mkdir(hooksDir, { recursive: true });
+			runGit(fixture.repoRoot, ["config", "core.hooksPath", hooksDir]);
+			const abort = new AbortController();
+			const resolveHooksDir = vcs.resolveHooksDir;
+			vi.spyOn(vcs, "resolveHooksDir").mockImplementationOnce(async worktreeRoot => {
+				const resolved = await resolveHooksDir(worktreeRoot);
+				abort.abort();
+				return resolved;
+			});
+			await expect(checkout(324, undefined, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+			vi.restoreAllMocks();
+			// The abandoned call runs on; with no hook to run it leaves no marker.
+			const marker = hookMarkerOf(await expectedWorktreePath(fixture, 324));
+			await waitUntil(async () => !(await pathExists(marker)), "the abandoned call to drop the marker");
+
+			const again = await checkout(324);
+			expect(reusedOf(again)).toBe(true);
+			expect(textOf(again)).not.toContain("Warning:");
+		}, 30_000);
+
 		it("keeps warning about a hook that failed after pointing core.hooksPath into the worktree", async () => {
 			await installGitDirHook("git config core.hooksPath .husky\nexit 3");
 			expect(textOf(await checkout(322))).toContain("Warning: post-checkout hook exited with 3");
