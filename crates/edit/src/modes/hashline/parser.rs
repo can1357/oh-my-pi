@@ -53,7 +53,7 @@ fn strip_unified_hunk_range(range: &str) -> Option<&str> {
 }
 
 /// Whether a bare row looks like an operation or a tagged file header.
-fn is_header_shaped(line: &str) -> bool {
+pub(crate) fn is_header_shaped(line: &str) -> bool {
 	let line = line.trim_start();
 	if let Some(body) = line.strip_prefix('[') {
 		return body
@@ -375,7 +375,7 @@ impl Executor {
 				return fail_at(line_num, message);
 			}
 			if is_header_shaped(text) {
-				return fail_at(line_num, &messages::malformed_header_row_message(text));
+				return fail_at(line_num, &messages::malformed_header_row_message(text, true));
 			}
 			let minus = text.trim_start().starts_with('-');
 			if !minus {
@@ -413,10 +413,13 @@ impl Executor {
 			self.warn_once(SNAPSHOT_ROWS_AUTO_PUT_WARNING);
 			return Ok(());
 		}
+		if is_header_shaped(text) {
+			return fail_at(line_num, &messages::malformed_header_row_message(text, false));
+		}
 		fail_at(
 			line_num,
 			&format!(
-				"payload line has no preceding hunk header. Use `PUT N.=M:`, `CUT N.=M`, or `PUT \
+				"payload line has no preceding hunk header. Use `PUT N.=M:`, `PUT N*:`, or `PUT \
 				 <N:`/`PUT >N:` above the body. Got {}.",
 				messages::json_quote(text)
 			),
