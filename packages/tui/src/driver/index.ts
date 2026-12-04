@@ -345,7 +345,6 @@ export function createTerminalDriver(
 				if (terminal.drainInput) {
 					try {
 						await terminal.drainInput(() => sink.flush());
-						await sink.flush();
 					} finally {
 						release();
 					}

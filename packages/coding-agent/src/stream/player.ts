@@ -7,6 +7,7 @@
  * stays inspectable after playback ends.
  */
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import type { StreamRow } from "@oh-my-pi/pi-wire";
 import { applyScreenFrame, type StreamScreen, type StreamScreenFrame } from "./protocol";
 import type { Recording } from "./recording";
@@ -158,6 +159,8 @@ class PlaybackControl {
 	#quit = false;
 	#wake = Promise.withResolvers<void>();
 	readonly #raw: boolean;
+	#disposed = false;
+	readonly #unregisterCleanup: () => void;
 
 	constructor() {
 		const stdin = process.stdin;
@@ -165,6 +168,7 @@ class PlaybackControl {
 		if (this.#raw) stdin.setRawMode(true);
 		stdin.on("data", this.#onData);
 		stdin.resume();
+		this.#unregisterCleanup = postmortem.register("playback-control", () => this.dispose());
 	}
 
 	readonly #onData = (data: Buffer): void => {
@@ -198,6 +202,9 @@ class PlaybackControl {
 	}
 
 	dispose(): void {
+		if (this.#disposed) return;
+		this.#disposed = true;
+		this.#unregisterCleanup();
 		const stdin = process.stdin;
 		stdin.off("data", this.#onData);
 		if (this.#raw) stdin.setRawMode(false);
