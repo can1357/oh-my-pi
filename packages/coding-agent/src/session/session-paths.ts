@@ -91,8 +91,20 @@ function* migrateSessionDirPath(oldPath: string, newPath: string): DirectoryScan
 	fs.renameSync(oldPath, newPath);
 }
 
+/**
+ * Strip the Windows extended-length (`\\?\`) and device-path (`\\?\UNC\`)
+ * prefixes so prefixed and plain spellings of the same cwd resolve and encode
+ * identically. Windows forbids `?` in file names, so a prefix surviving into a
+ * session directory name makes `mkdir` fail (issue #21783).
+ */
+export function stripWindowsExtendedLengthPrefix(input: string): string {
+	if (!input.startsWith("\\\\?\\")) return input;
+	if (input.startsWith("\\\\?\\UNC\\")) return `\\\\${input.slice(8)}`;
+	return input.slice(4);
+}
+
 function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
-	const resolvedCwd = path.resolve(cwd);
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
 	return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
@@ -134,8 +146,8 @@ interface DefaultSessionDirNames {
 }
 
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
-	const resolvedCwd = path.resolve(cwd);
-	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
+	const resolvedCwd = path.resolve(stripWindowsExtendedLengthPrefix(cwd));
+	const canonicalCwd = stripWindowsExtendedLengthPrefix(resolveEquivalentPath(resolvedCwd));
 	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
 	const canonicalHome = resolveEquivalentPath(os.homedir());
 	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());

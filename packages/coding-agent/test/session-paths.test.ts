@@ -7,6 +7,8 @@ import {
 	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
 	readCwdIdentity,
+	sessionDirForCwd,
+	stripWindowsExtendedLengthPrefix,
 	writeTerminalBreadcrumb,
 } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -139,6 +141,23 @@ describe("legacy session directory migration", () => {
 			}
 		},
 	);
+
+	test("treats a Windows extended-length cwd prefix as the plain path", () => {
+		const sessionsRoot = makeTempDir("omp-session-extlen-");
+		// On non-Windows both spellings resolve through the same stripped form;
+		// on Windows both resolve to `B:\Temp\x`.
+		const prefixed = "\\\\?\\B:\\Temp\\x";
+		const plain = "B:\\Temp\\x";
+		expect(sessionDirForCwd(prefixed, sessionsRoot)).toBe(sessionDirForCwd(plain, sessionsRoot));
+		expect(path.basename(sessionDirForCwd(prefixed, sessionsRoot))).not.toContain("?");
+	});
+
+	test("strips Windows extended-length and UNC device prefixes", () => {
+		expect(stripWindowsExtendedLengthPrefix("\\\\?\\B:\\Temp\\x")).toBe("B:\\Temp\\x");
+		expect(stripWindowsExtendedLengthPrefix("\\\\?\\UNC\\server\\share\\x")).toBe("\\\\server\\share\\x");
+		expect(stripWindowsExtendedLengthPrefix("B:\\Temp\\x")).toBe("B:\\Temp\\x");
+		expect(stripWindowsExtendedLengthPrefix("/tmp/x")).toBe("/tmp/x");
+	});
 
 	test("keeps normal home and temp session directory names", () => {
 		const root = makeTempDir("omp-session-scopes-");
