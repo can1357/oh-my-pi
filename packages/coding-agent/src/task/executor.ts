@@ -137,7 +137,6 @@ import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
 import { attributeSubagentError } from "./error-attribution";
-import { forcedFinalYieldSessions } from "./forced-final-yield";
 import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
@@ -2170,7 +2169,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			// forever: take the section as the final report it was asked for.
 			yieldCalled =
 				!incremental ||
-				(activeSession !== null && forcedFinalYieldSessions.has(activeSession)) ||
+				(activeSession !== null && activeSession.forcedFinalYield) ||
 				item?.complete === true ||
 				item?.status === "aborted";
 			yieldFailed = item?.status === "aborted";
@@ -2411,10 +2410,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							isError: event.isError,
 						}) === true;
 					const forcedFinalYield =
-						event.toolName === "yield" &&
-						yieldCalled &&
-						activeSession !== null &&
-						forcedFinalYieldSessions.has(activeSession);
+						event.toolName === "yield" && yieldCalled && activeSession !== null && activeSession.forcedFinalYield;
 					endsRun = wantsTerminate || forcedFinalYield;
 					if (
 						endsRun &&
@@ -3018,7 +3014,7 @@ async function driveSessionToResult(
 		{ forceFinalYield = false }: { forceFinalYield?: boolean } = {},
 	): Promise<void> => {
 		for (let attempt = 1; attempt <= MAX_PROMPT_DISPATCH_ATTEMPTS; attempt++) {
-			if (forceFinalYield) forcedFinalYieldSessions.add(session);
+			if (forceFinalYield) session.forcedFinalYield = true;
 			try {
 				await awaitAbortable(session.prompt(text, { ...promptOptions, runCommands: false, throwOnDrop: true }));
 				return;
@@ -3027,7 +3023,7 @@ async function driveSessionToResult(
 			}
 			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
-			if (forceFinalYield) forcedFinalYieldSessions.delete(session);
+			if (forceFinalYield) session.forcedFinalYield = false;
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
 			}
@@ -3156,7 +3152,7 @@ async function driveSessionToResult(
 				} finally {
 					if (retriesForced) {
 						retriesForced = false;
-						forcedFinalYieldSessions.delete(session);
+						session.forcedFinalYield = false;
 					}
 				}
 			}

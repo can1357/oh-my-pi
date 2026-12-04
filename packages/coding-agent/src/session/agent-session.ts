@@ -1159,6 +1159,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Entries of tools mounted as bash commands; empty when none are mounted. */
 	getToolCommandEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
+	/** The subagent's final reminder treats an accepted incremental yield as terminal. Home-thread only. */
+	forcedFinalYield = false;
 	editStore?: EditStore;
 
 	/** Materializes this session's live extension-root policy per discovery call. */
