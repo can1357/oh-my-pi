@@ -464,8 +464,11 @@ function labelToClick(
 	const value = plain(element.getAttribute("value"));
 	for (const label of Array.from(element.labels ?? [])) {
 		const aimed = aim(label);
+		// The hit test also passes a point on an ancestor of the label; only one on the label forwards to the control.
+		const box = label.getBoundingClientRect();
+		const hit = aimed.ok ? page.document.elementFromPoint(box.left + aimed.x, box.top + aimed.y) : null;
 		if (
-			!(aimed.ok || aimed.reason === "off-viewport") ||
+			!(aimed.ok ? hit && label.contains(hit) : aimed.reason === "off-viewport") ||
 			label.closest("[inert]") ||
 			Array.from(label.querySelectorAll("*")).some(
 				node => node !== element && (node.matches(interactiveContent) || node.tagName.includes("-")),
