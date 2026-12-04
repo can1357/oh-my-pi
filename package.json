@@ -190,6 +190,7 @@
 	},
 	"packageManager": "bun@>=1.4.4",
 	"patchedDependencies": {
+		"pe-library@2.0.3": "patches/pe-library@2.0.3.patch",
 		"puppeteer-core@25.18.1": "patches/puppeteer-core@25.18.1.patch"
 	}
 }
