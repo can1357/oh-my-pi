@@ -170,8 +170,11 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
 }
 
 /**
- * Detect the emulator from `env`. Kitty's marker wins, since Kitty sets no
- * `TERM_PROGRAM` of its own. Then a known `TERM_PROGRAM`, set by the emulator
+ * Detect the emulator from `env`. Kitty and Alacritty set no `TERM_PROGRAM` of
+ * their own, so one started from another emulator's shell still carries that
+ * emulator's: Kitty's marker wins, and so does Alacritty's when its own `TERM`
+ * (`alacritty`, which an emulator started from Alacritty overwrites) is set
+ * beside it. Then a known `TERM_PROGRAM`, set by the emulator
  * that owns the PTY, outranks the other emulator markers, which leak into apps
  * launched from that emulator's shell. Then those markers, the iTerm2 marker
  * forwarded over SSH (`LC_TERMINAL`), the attached tmux client
@@ -180,6 +183,7 @@ export function terminalIdFromProgram(program: string | undefined): TerminalId |
  */
 export function detectTerminalId(env: Env, tmuxClientNames: readonly string[] = []): TerminalId {
 	if (env.KITTY_WINDOW_ID) return "kitty";
+	if (env.ALACRITTY_WINDOW_ID && env.TERM === "alacritty") return "alacritty";
 	const program = terminalIdFromProgram(env.TERM_PROGRAM);
 	if (program) return program;
 	if (env.GHOSTTY_RESOURCES_DIR) return "ghostty";
