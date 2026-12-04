@@ -227,13 +227,17 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 			bodyText = undefined;
 		}
 	} catch {}
+	const sanitizedBodyText =
+		bodyJson === undefined && bodyText !== undefined
+			? (AIError.summarizeHtmlErrorBody(bodyText, response.status, response.headers.get("content-type")) ?? bodyText)
+			: bodyText;
 	const captured: CapturedHttpErrorResponse = {
 		status: response.status,
 		headers: response.headers,
-		bodyText,
+		bodyText: sanitizedBodyText,
 		bodyJson,
 	};
-	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, bodyText);
+	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, sanitizedBodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
 	// `finalizeErrorMessage` keys a repair path on that exact wording.
 	let message = detail
