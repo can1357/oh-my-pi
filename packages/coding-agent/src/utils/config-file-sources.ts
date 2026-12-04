@@ -32,6 +32,8 @@ export interface ConfigFileSourcesOptions<T> {
 	providerSource?: ConfigFileSource<T>;
 	/** Extra source emitted right after each plugin root's config files (e.g. its marketplace catalog). */
 	pluginRootSource?: (root: ClaudePluginRoot) => ConfigFileSource<T>;
+	/** Include project sources: cwd files, project config dirs and project-scoped plugin roots. Default true. */
+	project?: boolean;
 }
 
 /**
@@ -54,15 +56,18 @@ export function configFileSources<T>(
 		}
 	};
 
-	addDir(cwd);
-
-	for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);
+	const project = options.project ?? true;
+	if (project) {
+		addDir(cwd);
+		for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);
+	}
 
 	for (const dir of getConfigDirPaths("", { user: true, project: false })) addDir(dir);
 
 	if (options.providerSource) sources.push(options.providerSource);
 
 	for (const root of getPreloadedPluginRoots()) {
+		if (!project && root.scope === "project") continue;
 		addDir(root.path);
 		const extra = options.pluginRootSource?.(root);
 		if (extra) sources.push(extra);

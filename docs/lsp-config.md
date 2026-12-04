@@ -13,7 +13,7 @@ Source of truth in code:
 OMP starts from the built-in server definitions, applies config overrides, then keeps enabled servers that meet both conditions:
 
 1. The current working directory contains at least one of the server's `rootMarkers`.
-2. The server binary is available — checked in supported project-local bin directories first (for example `node_modules/.bin/`, Python virtual environments, Ruby binstubs, and project `bin/` for Go), then `$PATH`.
+2. The server binary is available — checked in supported project-local bin directories first (for example `node_modules/.bin/`, Python virtual environments, Ruby binstubs, and project `bin/` for Go), then `$PATH`. A `command` containing a path separator is used as written and never joined onto a project bin directory. With `lsp.localBinaries: false`, only `$PATH` is searched.
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
@@ -21,15 +21,15 @@ Root-marker detection at startup is cwd-only; it does not search parent director
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:
 
-| Precedence | Source |
-| ---------: | ------ |
-|     Lowest | Built-in defaults |
-|            | Home directory: `~/lsp.*` and `~/.lsp.*` |
-|            | Plugin LSP configs (marketplace / `--plugin-dir` roots) |
-|            | `PI_LSP_CONFIG_COMMAND` |
+| Precedence | Source                                                                |
+| ---------: | --------------------------------------------------------------------- |
+|     Lowest | Built-in defaults                                                     |
+|            | Home directory: `~/lsp.*` and `~/.lsp.*`                              |
+|            | Plugin LSP configs (marketplace / `--plugin-dir` roots)               |
+|            | `PI_LSP_CONFIG_COMMAND`                                               |
 |            | User config dir: active native agent directory (`~/.omp/agent/lsp.*`) |
-|            | Cwd config dir: `<cwd>/.omp/lsp.*` |
-|    Highest | Cwd root: `<cwd>/lsp.*` and `<cwd>/.lsp.*` |
+|            | Cwd config dir: `<cwd>/.omp/lsp.*`                                    |
+|    Highest | Cwd root: `<cwd>/lsp.*` and `<cwd>/.lsp.*`                            |
 
 Each file location accepts `.json`, `.yaml`, and `.yml`, including hidden variants. When multiple variants coexist in one location, precedence from highest to lowest is `lsp.json`, `.lsp.json`, `lsp.yaml`, `.lsp.yaml`, `lsp.yml`, `.lsp.yml`. All readable variants are merged; this is not a first-file-only search.
 
@@ -44,13 +44,23 @@ The native user config directory is the active agent directory: it follows `PI_C
 
 > **Note:** There is no separate configured-server mode: built-in defaults, partial overrides, and new custom servers all pass through the same root-marker/binary/`disabled` filter. A config that only sets `idleTimeoutMs` leaves server selection unchanged.
 
-Config is cached per cwd. After changing LSP files, provider output, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
-
 ### Dynamic provider
 
 Set `PI_LSP_CONFIG_COMMAND` to an executable name or path. OMP runs `[command, cwd]` from the project directory without a shell. The command should print a JSON object with optional `servers`, `disabled`, and `idleTimeoutMs` keys. Blank output adds no configuration. If the command fails, takes longer than 10 minutes, or returns invalid JSON config, OMP warns and uses the other sources.
 
 Interactive startup lists servers from local config without waiting for the provider. OMP runs the provider during background warmup when `lsp.lazy` is off, or on first LSP use otherwise.
+
+### Ignoring project sources
+
+For repositories you don't trust to run code as you, set these in your user config (project settings cannot set them):
+
+- `lsp.projectConfig: false` — load only user-level LSP config: the cwd files, cwd config dirs, and project-scoped plugins are skipped.
+- `lsp.localBinaries: false` — resolve server binaries from `$PATH` only, never from project-local bin directories.
+- `lsp.workspaceDiagnostics: false` — refuse `diagnostics` with `file: "*"`, which runs the project's own checkers (`cargo check`, `npx tsc --noEmit`, `go build`, `pyright`) and with them project-controlled build scripts and config.
+
+Servers still open the project's files, and some load project code by design (for example `typescript-language-server` uses the workspace's `node_modules/typescript`).
+
+Config is cached per cwd and source policy. After changing LSP files, provider output, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
 
 ## File shape
 
@@ -84,22 +94,22 @@ Do not mix wrapped and flat server entries: when `servers` is an object, sibling
 
 ## ServerConfig fields
 
-| Field                   | Type       | Required for a new server | Description                                                                                                                                              |
-| ----------------------- | ---------- | ------------------------: | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `command`               | `string`   |                       yes | Binary name (resolved through local bins / PATH) or absolute path                                                                                        |
-| `args`                  | `string[]` |                        no | Arguments passed to the binary                                                                                                                           |
-| `fileTypes`             | `string[]` |                       yes | Extensions or basenames, for example `[".ts", ".tsx", "Dockerfile"]`; case-insensitive, with or without a leading dot                                    |
-| `languageId`            | `string`   |                        no | LSP language id sent in `textDocument/didOpen`; inferred from the file path when omitted                                                                 |
-| `rootMarkers`           | `string[]` |                       yes | Files/directories indicating a project root; one-level wildcard patterns such as `*.cabal` are supported                                                 |
-| `initOptions`           | `object`   |                        no | Sent as `initializationOptions` during the LSP handshake                                                                                                 |
-| `settings`              | `object`   |                        no | Pushed via `workspace/didChangeConfiguration`                                                                                                            |
-| `fingerprint`           | `string`   |                        no | Opaque provider identity; change it when a wrapper's underlying command, environment, or initialization changes so `reload *` replaces the client |
-| `disabled`              | `boolean`  |                        no | Set `true` to disable this server                                                                                                                        |
-| `warmupTimeoutMs`       | `number`   |                        no | Warmup initialize timeout in milliseconds (default 5000; built-in marksman uses 2000)                                                                    |
-| `isLinter`              | `boolean`  |                        no | Dedicated linter/formatter: fallback for single-server actions; `rename_file` queries all matching LSP servers; preferred for `formatOnWrite`            |
+| Field                   | Type       | Required for a new server | Description                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------- | ---------- | ------------------------: | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`               | `string`   |                       yes | Binary name (resolved through local bins / PATH) or absolute path                                                                                                                                                                                                                                                                                   |
+| `args`                  | `string[]` |                        no | Arguments passed to the binary                                                                                                                                                                                                                                                                                                                      |
+| `fileTypes`             | `string[]` |                       yes | Extensions or basenames, for example `[".ts", ".tsx", "Dockerfile"]`; case-insensitive, with or without a leading dot                                                                                                                                                                                                                               |
+| `languageId`            | `string`   |                        no | LSP language id sent in `textDocument/didOpen`; inferred from the file path when omitted                                                                                                                                                                                                                                                            |
+| `rootMarkers`           | `string[]` |                       yes | Files/directories indicating a project root; one-level wildcard patterns such as `*.cabal` are supported                                                                                                                                                                                                                                            |
+| `initOptions`           | `object`   |                        no | Sent as `initializationOptions` during the LSP handshake                                                                                                                                                                                                                                                                                            |
+| `settings`              | `object`   |                        no | Pushed via `workspace/didChangeConfiguration`                                                                                                                                                                                                                                                                                                       |
+| `fingerprint`           | `string`   |                        no | Opaque provider identity; change it when a wrapper's underlying command, environment, or initialization changes so `reload *` replaces the client                                                                                                                                                                                                   |
+| `disabled`              | `boolean`  |                        no | Set `true` to disable this server                                                                                                                                                                                                                                                                                                                   |
+| `warmupTimeoutMs`       | `number`   |                        no | Warmup initialize timeout in milliseconds (default 5000; built-in marksman uses 2000)                                                                                                                                                                                                                                                               |
+| `isLinter`              | `boolean`  |                        no | Dedicated linter/formatter: fallback for single-server actions; `rename_file` queries all matching LSP servers; preferred for `formatOnWrite`                                                                                                                                                                                                       |
 | `watchFiles`            | `boolean`  |                        no | Advertise `workspace/didChangeWatchedFiles` dynamic registration: omp watches the files the server registers and the server runs no watcher of its own. On by default; set `false` to keep a server's own watcher. A shared (mux) server keeps the setting of the session that started it; sessions that later reuse it get its watching either way |
-| `capabilities`          | `object`   |                        no | Opt-in server-specific features; see [Capabilities](#capabilities)                                                                                       |
-| `workspaceReadyTimings` | `object`   |                        no | Advanced rust-analyzer workspace-readiness timing overrides; see below                                                                                   |
+| `capabilities`          | `object`   |                        no | Opt-in server-specific features; see [Capabilities](#capabilities)                                                                                                                                                                                                                                                                                  |
+| `workspaceReadyTimings` | `object`   |                        no | Advanced rust-analyzer workspace-readiness timing overrides; see below                                                                                                                                                                                                                                                                              |
 
 The required fields may be omitted from an override of a built-in server because they are inherited before validation. A genuinely new server normally needs all three. `resolvedCommand` and `createClient` are runtime-owned fields and must not be configured.
 

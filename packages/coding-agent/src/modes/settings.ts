@@ -1,7 +1,6 @@
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
-import { cfgReadToolResultPreview } from "../tools/settings";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
 import {
@@ -344,15 +343,16 @@ export const cfgTerminalShowImages = register({
 	},
 });
 
-export const cfgImagesAutoResize = register({
-	id: "images.autoResize",
+export const cfgImagesNoAutoResize = register({
+	id: "images.noAutoResize",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Auto-Resize Images",
-		description: "Resize large images to 2000x2000 max for better model compatibility",
+		label: "Keep Original Image Size",
+		description:
+			"Stop resizing large images to 1568px max for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
 	},
 });
 
@@ -691,6 +691,19 @@ export const cfgTuiTitleState = register({
 	},
 });
 
+export const cfgTuiTitlePrefix = register({
+	id: "tui.titlePrefix",
+	type: "string",
+	default: "",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Terminal Title Prefix",
+		description:
+			"Text put before omp's terminal title (e.g. an emoji per profile, '🔵 π > project'); empty for none. An extension's own title is shown as is",
+	},
+});
+
 export const cfgTuiTitleSpinner = register({
 	id: "tui.titleSpinner",
 	type: "enum",
@@ -1023,17 +1036,6 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 		],
 	},
 });
-/** Transcript display preferences the shell applies to its tool, message and image blocks. */
-export const cfgTranscriptDisplay = combine({
-	toolActivity: cfgDisplayToolActivity,
-	shellVisualization: cfgDisplayShellVisualization,
-	readToolResultPreview: cfgReadToolResultPreview,
-	showImages: cfgTerminalShowImages,
-	cacheMissMarker: cfgDisplayCacheMissMarker,
-	showTokenUsage: cfgDisplayShowTokenUsage,
-	showTurnTime: cfgDisplayShowTurnTime,
-	advisorCollapsedLines: cfgDisplayAdvisorCollapsedLines,
-});
 
 export const cfgDisplayCollapseCompacted = register({
 	id: "display.collapseCompacted",
@@ -1300,6 +1302,50 @@ export const cfgBareExitOnEmptySession = register({
 		label: "Bare Exit on Empty Session",
 		description:
 			"Submitting exactly `exit`, `quit`, or `q` (any case) before the first message quits instead of prompting the model",
+	},
+});
+
+export const cfgConfirmExit = register({
+	id: "input.confirmExit",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Exit Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+d")} on an empty editor does before quitting: nothing (quit at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmClear = register({
+	id: "input.confirmClear",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Clear Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+c")} on a non-empty prompt does before clearing it: nothing (clear at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmInterrupt = register({
+	id: "input.confirmInterrupt",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Confirm Stopping a Turn",
+		get description() {
+			return `${formatKeyHint("escape")} on a running main-agent turn asks before stopping it; the stop control still stops at once`;
+		},
 	},
 });
 

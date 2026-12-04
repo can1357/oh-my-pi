@@ -221,6 +221,13 @@ describe("/fork terminal placement", () => {
 		expect(session.fork).not.toHaveBeenCalled();
 	});
 
+	it("places a fork from a Herdr desktop terminal through the Herdr provider", async () => {
+		const { controller, launchTerminal, ctx } = createContext({ environment: () => ({ HC_TERMINAL_ID: "t3" }) });
+		await controller.handleForkCommand("window");
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "herdr", placement: "window" });
+	});
+
 	it("reports a launcher warning instead of claiming a visible placement", async () => {
 		const { controller, ctx } = createContext({ launchWarning: "it started in the background." });
 		await controller.handleForkCommand("pane");

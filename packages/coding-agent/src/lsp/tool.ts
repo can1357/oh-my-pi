@@ -9,6 +9,7 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { earlierCalls, OBSERVED_BY } from "../tools/earlier-calls";
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -22,6 +23,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	describeActiveProgress,
 	ensureWorkspaceFolders,
 	getActiveOrPendingClient,
 	getClientStatus,
@@ -100,6 +102,7 @@ import {
 	type TextEdit,
 	type WorkspaceEdit,
 } from "./types";
+import type { LspIdentitySplit } from "./mux/protocol";
 import { type LspParams, type LspToolDetails } from "../tools/details/lsp";
 import {
 	applyCodeAction,
@@ -127,7 +130,7 @@ import { fileToUri, uriToFile } from "./uri";
 import { runWorkspaceDiagnostics } from "./workspace-diagnostics";
 
 import { cfgToolsMaxTimeout } from "../tools/settings";
-import { cfgLspRequestTimeout } from "./settings";
+import { cfgLspRequestTimeout, cfgOperatorLspSources, cfgOperatorLspWorkspaceDiagnostics } from "./settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type Theme } from "@oh-my-pi/pi-tui/theme/contract";
 
@@ -191,6 +194,17 @@ function formatRenameStatError(error: unknown): string {
 	if (!isFsError(error)) return "unknown filesystem error";
 	const syscall = error.syscall ? ` during ${replaceTabs(error.syscall)}` : "";
 	return `${replaceTabs(error.code)}${syscall}`;
+}
+
+/**
+ * `shared server split from sha256:afc2…: initializationOptions.tsserver.maxTsServerMemory`:
+ * the identity inputs that kept this daemon-shared server from joining one of the same command.
+ */
+function describeIdentitySplit(split: LspIdentitySplit): string {
+	const fieldsWithKeys = new Set(split.keys.map(key => key.slice(0, key.indexOf("."))));
+	const inputs = [...split.fields.filter(field => !fieldsWithKeys.has(field)), ...split.keys];
+	const from = split.differsFrom.length > 15 ? `${split.differsFrom.slice(0, 15)}…` : split.differsFrom;
+	return `shared server split from ${from}: ${inputs.join(", ")}`;
 }
 
 /**
@@ -392,8 +406,11 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		params: LspParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<LspToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<LspToolDetails>> {
+		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
@@ -426,9 +443,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			throw new ToolAbortError();
 		};
 
+		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
 		const reloadWorkspace = action === "reload" && (!file || file === "*");
 		if (reloadWorkspace) invalidateConfigCache(this.session.cwd);
-		const config = await getConfigAsync(this.session.cwd, signal).catch(error => {
+		const config = await getConfigAsync(this.session.cwd, signal, sourcePolicy).catch(error => {
 			rethrowAbort(error);
 			throw error;
 		});
@@ -457,8 +475,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const labelled = await Promise.all(
 					configuredNames.map(async name => {
 						const serverConfig = config.servers[name]!;
+						// Identity-aware: same command with other args or in another cwd is not this server.
 						const status = getClientStatus(serverConfig, this.session.cwd);
-						if (status) return `${name} (${status.status})`;
+						if (status) {
+							const state =
+								status.status === "ready" && status.progress ? `indexing: ${status.progress}` : status.status;
+							const split = status.identitySplit ? `; ${describeIdentitySplit(status.identitySplit)}` : "";
+							return `${name} (${state}${split})`;
+						}
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
 						const proxyError = await probeRustupProxy(command, signal);
 						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
@@ -466,7 +490,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				);
 				lines.push(`Language servers: ${labelled.join(", ")}`);
 				lines.push(
-					"  note: 'configured, not started' means the binary resolves on PATH but no request has spawned it yet; 'ready' means a client process is live for this cwd.",
+					"  note: 'configured, not started' means the binary resolves on PATH but no request has spawned it yet; 'ready' means a client process is live for this cwd; 'indexing' means it is live but still importing or indexing the project, so its diagnostics may be missing.",
 				);
 			}
 			if (lspmuxStatus) lines.push(lspmuxStatus);
@@ -480,6 +504,17 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// Diagnostics can be batch or single-file - queries all applicable servers
 		if (action === "diagnostics") {
 			if (file === "*") {
+				if (!cfgOperatorLspWorkspaceDiagnostics.get(this.session.settings)) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: 'Workspace diagnostics are disabled (lsp.workspaceDiagnostics). Pass a file path or glob instead of "*".',
+							},
+						],
+						details: { action, success: false, request: params },
+					};
+				}
 				// `*` => run workspace diagnostics across all configured servers
 				const result = await runWorkspaceDiagnostics(this.session.cwd, signal).catch(err => {
 					rethrowAbort(err);
@@ -555,6 +590,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				let succeededServers = 0;
 				// Servers with no fresh report within the wait: the file is unverified, not clean.
 				const unreportedServers: string[] = [];
+				// Servers still importing/indexing the project when they answered, with their progress.
+				const indexingServers = new Map<string, string>();
 
 				// Query all applicable servers for this file
 				for (const [index, [serverName, serverConfig]] of servers.entries()) {
@@ -623,6 +660,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							unreportedServers.push(serverName);
 							continue;
 						}
+						// A server mid-import has not analyzed the file yet: an empty report is
+						// unverified, not clean, and a non-empty one may be incomplete.
+						const progress = describeActiveProgress(client);
+						if (progress !== undefined) {
+							indexingServers.set(serverName, progress);
+							if (diagnostics.length === 0) {
+								unreportedServers.push(serverName);
+								continue;
+							}
+						}
 						allDiagnostics.push(...diagnostics);
 						succeededServers++;
 						reportedServers.push(serverName);
@@ -646,10 +693,19 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 
 				const notes: string[] = [];
-				if (unreportedServers.length > 0) {
+				const silentServers = unreportedServers.filter(name => !indexingServers.has(name));
+				if (silentServers.length > 0) {
 					const hint = "retry once it finishes analyzing";
 					notes.push(
-						`${statusSymbol("warning")} ${relPath}: no diagnostics report yet from ${unreportedServers.join(", ")}; ${hint}`,
+						`${statusSymbol("warning")} ${relPath}: no diagnostics report yet from ${silentServers.join(", ")}; ${hint}`,
+					);
+				}
+				for (const [name, progress] of indexingServers) {
+					const effect = unreportedServers.includes(name)
+						? "diagnostics not available yet"
+						: "diagnostics may be incomplete";
+					notes.push(
+						`${statusSymbol("warning")} ${relPath}: ${name} is still indexing (${progress}); ${effect}, retry once it finishes`,
 					);
 				}
 				if (failedServers.length > 0 && (succeededServers > 0 || unreportedServers.length > 0)) {
@@ -1371,6 +1427,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		}
 
 		if (reloadWorkspace) {
+			// The config loaded above already dropped the per-cwd cache entry and
+			// re-read every source, including the provider (#3546).
 			reconcileIdleChecker();
 			const servers = getLspServers(config);
 			const nestedServers = getReloadNestedServers(config);

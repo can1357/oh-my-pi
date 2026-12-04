@@ -13,7 +13,14 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { configCache, getConfigAsync, getServersForFile, type LspConfig } from "./config";
+import {
+	DEFAULT_LSP_SOURCE_POLICY,
+	getCachedConfig,
+	getConfigAsync,
+	getServersForFile,
+	type LspConfig,
+	type LspSourcePolicy,
+} from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -113,6 +120,8 @@ export interface WritethroughOptions {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** `lsp.requestTimeout` in seconds; raises the late-diagnostics wait for slow (cold-starting) servers. */
 	requestTimeoutSec?: number;
+	/** The writing session's operator LSP source policy (`cfgOperatorLspSources`); defaults to the settings' defaults. */
+	sourcePolicy?: LspSourcePolicy;
 }
 
 /** Internal resolved form of {@link WritethroughOptions} that the writethrough machinery operates on. */
@@ -122,6 +131,7 @@ type ResolvedWritethroughOptions = {
 	transformDiagnostics?: (absPath: string, result: FileDiagnosticsResult) => FileDiagnosticsResult;
 	/** Per-server wait budget (ms) for diagnostics delivered late through the deferred channel. */
 	deferredWaitMs: number;
+	sourcePolicy: LspSourcePolicy;
 };
 
 /** Per-file deferred LSP diagnostics wiring for {@link WritethroughCallback}. */
@@ -518,11 +528,11 @@ async function runLspWritethrough(
 	};
 	if (!enableFormat && !enableDiagnostics) return commitWithoutLsp();
 
-	let config = runOptions?.preloadedConfig ?? configCache.get(cwd);
+	let config = runOptions?.preloadedConfig ?? getCachedConfig(cwd, options.sourcePolicy);
 	if (!config) {
 		if (budgetExpired()) return commitWithoutLsp();
 		try {
-			config = await getConfigAsync(cwd, budget.signal);
+			config = await getConfigAsync(cwd, budget.signal, options.sourcePolicy);
 		} catch (error) {
 			throwIfAborted(signal);
 			if (!budget.timeout.aborted) throw error;
@@ -752,11 +762,11 @@ async function flushWritethroughBatch(
 	let preloadedConfig: LspConfig | undefined;
 	let discoveryBudget: WritethroughBudget | undefined;
 	if (options.enableFormat || options.enableDiagnostics) {
-		preloadedConfig = configCache.get(cwd);
+		preloadedConfig = getCachedConfig(cwd, options.sourcePolicy);
 		if (!preloadedConfig) {
 			discoveryBudget = createWritethroughBudget(signal);
 			try {
-				preloadedConfig = await getConfigAsync(cwd, discoveryBudget.signal);
+				preloadedConfig = await getConfigAsync(cwd, discoveryBudget.signal, options.sourcePolicy);
 			} catch (error) {
 				throwIfAborted(signal);
 				if (!discoveryBudget.timeout.aborted) throw error;
@@ -830,6 +840,7 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 		enableDiagnostics: options?.enableDiagnostics ?? false,
 		transformDiagnostics: options?.transformDiagnostics,
 		deferredWaitMs: deferredDiagnosticsWaitMs(options?.requestTimeoutSec),
+		sourcePolicy: options?.sourcePolicy ?? DEFAULT_LSP_SOURCE_POLICY,
 	};
 	return async (
 		dst: string,

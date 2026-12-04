@@ -6,9 +6,13 @@ import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import { SwiftLintClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/swiftlint-client";
 import {
+	abortInFlightConfigLoads,
 	configCache,
+	DEFAULT_LSP_SOURCE_POLICY,
+	getCachedConfig,
 	getConfig,
 	getConfigAsync,
+	getReloadNestedServers,
 	getServersForFile,
 	invalidateConfigCache,
 	loadConfig,
@@ -527,7 +531,9 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 await Bun.write(${JSON.stringify(invoked)}, "");
 console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`);
 
-		expect(discoverStartupLspServers(cwd).some(server => server.name === "taplo")).toBe(false);
+		expect(discoverStartupLspServers(cwd, DEFAULT_LSP_SOURCE_POLICY).some(server => server.name === "taplo")).toBe(
+			false,
+		);
 		expect(loadConfig(cwd).servers.taplo).toBeUndefined();
 		expect(await Bun.file(invoked).exists()).toBe(false);
 		const config = await getConfigAsync(cwd);
@@ -541,7 +547,7 @@ console.log(${JSON.stringify(JSON.stringify({ servers: { taplo: TAPLO } }))});`)
 		await Bun.write(path.join(cwd, "taplo.toml"), "");
 		await provide({ servers: { taplo: { ...TAPLO, args: ["run", FIXTURE] } } });
 		try {
-			const result = await warmupLspServers(cwd);
+			const result = await warmupLspServers(cwd, DEFAULT_LSP_SOURCE_POLICY);
 			expect(result.servers).toContainEqual({ name: "taplo", status: "ready", fileTypes: TAPLO.fileTypes });
 			await provide({ disabled: true });
 			expect((await getConfigAsync(cwd)).servers.taplo).toMatchObject(TAPLO);
@@ -565,7 +571,10 @@ console.log(${JSON.stringify(JSON.stringify({ disabled: true, servers: { taplo: 
 		const warmupAbort = new AbortController();
 		const onConnecting = mock(() => {});
 		const createSpy = spyOn(lspClient, "getOrCreateClient");
-		const warmup = warmupLspServers(cwd, { onConnecting, signal: warmupAbort.signal });
+		const warmup = warmupLspServers(cwd, DEFAULT_LSP_SOURCE_POLICY, {
+			onConnecting,
+			signal: warmupAbort.signal,
+		});
 		const waiter = getConfigAsync(cwd, AbortSignal.timeout(3_000));
 		try {
 			await ready;
@@ -706,8 +715,53 @@ console.log('{"disabled":true}');`);
 		await Bun.write(path.join(cwd, "release"), "");
 		const config = await second;
 		expect(config.servers).toEqual({});
-		expect(configCache.get(cwd)).toBe(config);
+		expect(getCachedConfig(cwd)).toBe(config);
 		expect(await Bun.file(path.join(cwd, "started")).text()).toBe("run\n");
+	});
+
+	test("shutdown rejects live waiters instead of retrying discovery", async () => {
+		await Bun.write(path.join(cwd, "taplo.toml"), "");
+		await providerScript(`
+import * as fs from "node:fs";
+const { promise, resolve } = Promise.withResolvers();
+const watcher = fs.watch(".", (_, filename) => { if (filename === "release") resolve(); });
+await Bun.write("started", "");
+if (!(await Bun.file("release").exists())) await promise;
+watcher.close();
+console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
+
+		const ready = waitForFile("started");
+		const live = getConfigAsync(cwd, AbortSignal.timeout(5_000));
+		await ready;
+		abortInFlightConfigLoads();
+		await expect(live).rejects.toBeInstanceOf(ToolAbortError);
+		expect(configCache.has(cwd)).toBe(false);
+	});
+
+	test("reload only keeps nested identities whose marker scope still exists", async () => {
+		const app = path.join(cwd, "app");
+		await Bun.write(path.join(app, "taplo.toml"), "");
+		await provide({
+			servers: { taplo: { command: process.execPath, fileTypes: [".toml"], rootMarkers: ["taplo.toml"] } },
+		});
+
+		const config = await loadConfigAsync(cwd);
+		// Discovered but never opened: no marker scope was activated.
+		expect(getReloadNestedServers(config)).toEqual([]);
+		expect(getServersForFile(config, path.join(app, "main.toml")).map(([name]) => name)).toEqual(["taplo"]);
+		expect(getReloadNestedServers(config).map(([name]) => name)).toEqual(["taplo"]);
+
+		await fs.promises.rm(path.join(app, "taplo.toml"));
+		expect(getReloadNestedServers(config)).toEqual([]);
+	});
+
+	test("a provider-owned native TypeScript server keeps its server and drops the untouched legacy default", async () => {
+		await localBin(cwd, ["tsc"]);
+		await provide({ servers: { "typescript-native": { fingerprint: "provider-ts" } } });
+
+		const config = await loadConfigAsync(cwd);
+		expect(config.servers["typescript-native"]?.resolvedCommand).toBe(path.join(cwd, "node_modules", ".bin", "tsc"));
+		expect(config.servers["typescript-language-server"]).toBeUndefined();
 	});
 
 	test("live waiters join the new epoch while a cancelled waiter still aborts", async () => {
@@ -729,7 +783,7 @@ console.log('{"disabled":true}');`);
 		const config = await newLoad;
 		expect(config.servers.taplo).toMatchObject(TAPLO);
 		expect(await live).toBe(config);
-		expect(configCache.get(cwd)).toBe(config);
+		expect(getCachedConfig(cwd)).toBe(config);
 	});
 
 	test("keeps slow discovery alive after a writethrough timeout so a later write reuses the cached result", async () => {

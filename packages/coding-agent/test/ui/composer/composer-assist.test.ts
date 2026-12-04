@@ -11,7 +11,6 @@ import { MacOSSpellingProvider, type SpellingBackend } from "../../../src/modes/
 import { Composer, ComposerChips } from "../../../src/ui/composer";
 import { chipHref } from "../../../src/ui/composer/composer";
 import { enabledMagicKeywords, magicKeywordDecorator } from "../../../src/ui/composer/magic-keywords";
-import { skillAtomizer } from "../../../src/ui/composer/skill-chips";
 import { attachSpelling } from "../../../src/ui/composer/spelling";
 import { inTerminal, useTruecolorTheme } from "../../helpers/tcodingagen30-composer";
 import { settle } from "./harness";
@@ -65,6 +64,13 @@ describe("macOS spelling", () => {
 		});
 		return composer;
 	};
+	/** `composer` with a skill called `skill`. */
+	const withSkill = (composer: Composer, skill: string) => {
+		composer.setRichTextParser({
+			resolveSkill: name => (name === skill ? `/tmp/skills/${skill}/SKILL.md` : undefined),
+		});
+		return composer;
+	};
 
 	test("underlines a misspelled word once the caret has left it", () =>
 		inTerminal(async mount => {
@@ -76,6 +82,26 @@ describe("macOS spelling", () => {
 			expect(inputRow(term)).toMatch(/\x1b\[4m(?:\x1b\[[\d;]*m)*teh/);
 		}));
 
+	test("marks no typo inside a skill chip while the same word as prose keeps its mark", () =>
+		inTerminal(async () => {
+			const composer = withSkill(spelled(true, false), "teh");
+			// The first read asks the backend; its answer lands after the next settle.
+			const typos = async () => {
+				const decor = () => {
+					const props = composer.field.props();
+					return ("decor" in props ? (props.decor ?? []) : []).filter(d => d.s === "typo");
+				};
+				decor();
+				await settle();
+				return decor();
+			};
+			composer.setDraft("/skill:teh now");
+			expect(await typos()).toEqual([]);
+			composer.setDraft("/skill:teh teh now");
+			const [chip] = composer.chipRanges();
+			expect(await typos()).toEqual([{ from: chip!.to + 1, to: chip!.to + 4, s: "typo" }]);
+		}));
+
 	test("autocorrects a word a space completes", () =>
 		inTerminal(async mount => {
 			const composer = spelled(false, true);
@@ -83,6 +109,27 @@ describe("macOS spelling", () => {
 			await settle();
 			expect(composer.text()).toBe("the ");
 			expect(composer.cursor()).toBe(4);
+		}));
+
+	test("leaves a skill chip a space completes as it is", () =>
+		inTerminal(async mount => {
+			const composer = withSkill(spelled(false, true), "teh");
+			mount(composer).type("/skill:teh ");
+			await settle();
+			const [chip] = composer.chipRanges();
+			expect(composer.text().slice(chip!.from, chip!.to)).toEndWith("teh");
+			expect(composer.text()).toHaveLength(chip!.to + 1);
+		}));
+
+	test("leaves a word that starts inside a skill chip as it is", () =>
+		inTerminal(async mount => {
+			const composer = withSkill(spelled(false, true), "te");
+			const term = mount(composer);
+			composer.setDraft("/skill:te");
+			const label = composer.text();
+			term.type("h ");
+			await settle();
+			expect(composer.text()).toBe(`${label}h `);
 		}));
 
 	test("lists replacements for the word at the caret; accepting one replaces it", () =>
@@ -98,6 +145,22 @@ describe("macOS spelling", () => {
 			term.press("enter");
 			expect(composer.text()).toBe("say tea");
 		}));
+
+	test.each([
+		["at the end of the chip", 0],
+		["one space past the chip", 1],
+	])("the suggestions key lists nothing for a skill chip with the caret %s", (_where, past) =>
+		inTerminal(async mount => {
+			const composer = withSkill(spelled(true, false), "teh");
+			const term = mount(composer);
+			composer.setDraft("/skill:teh ");
+			composer.setCursor(composer.chipRanges()[0]!.to + past);
+			await settle();
+			term.press("ctrl+.");
+			await settle();
+			expect(composer.completing()).toBe(false);
+		}),
+	);
 
 	test("autocorrect judges a candidate on the whole logical line the typo pass checks", async () => {
 		const autocorrectWord = mock(async () => "received");
@@ -119,11 +182,7 @@ describe("chip links where the terminal draws links", () => {
 	test("an image chip links to its file in the draft and on its card", () =>
 		inTerminal(mount => {
 			const composer = new Composer();
-			composer.insertAtom("[Image #1]", "[Image #1]", {
-				kind: "image",
-				image: { type: "image", data: "aGk=", mimeType: "image/png" },
-				link: "/tmp/shot.png",
-			});
+			composer.attachImage({ type: "image", data: "aGk=", mimeType: "image/png" }, { link: "/tmp/shot.png" });
 			const term = mount(composer, {
 				main: [ComposerChips({ composer }), composer.node],
 				rows: 12,
@@ -135,15 +194,10 @@ describe("chip links where the terminal draws links", () => {
 
 	test("a skill chip links to its SKILL.md", () =>
 		inTerminal(mount => {
-			const composer = new Composer();
+			const composer = new Composer({ symbol: () => "✦" });
 			const skill = "/tmp/skills/review/SKILL.md";
-			composer.setAtomizer(
-				skillAtomizer(
-					name => (name === "review" ? skill : undefined),
-					() => "✦",
-				),
-			);
-			composer.setCollapsedText("/skill:review now");
+			composer.setRichTextParser({ resolveSkill: name => (name === "review" ? skill : undefined) });
+			composer.setDraft("/skill:review now");
 			const href = RegExp.escape(chipHref(skill)!);
 			const term = mount(composer, { rows: 6, capabilities: { hyperlinks: true } });
 			expect(inputRow(term)).toMatch(

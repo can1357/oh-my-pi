@@ -10,6 +10,7 @@
  */
 import { OmpTypeError } from "../errors";
 import { parseLocalRefPointer } from "../local-ref";
+import { subschemaKind } from "./subschema-keywords";
 
 /** Keyword semantics: draft 2020-12, 2019-09 (array `items`, no `$dynamicRef`), or 7 (also 4/6). */
 export type Draft = "2020-12" | "2019-09" | "7";
@@ -45,38 +46,6 @@ export interface Target {
 
 /** Base URI for documents without an absolute `$id`. */
 const DEFAULT_BASE = "omptype:/schema.json";
-
-const SCHEMAS = 1;
-const SCHEMA_MAP = 2;
-
-/**
- * Keywords holding subschemas: a schema or array of schemas, or a map of names
- * to schemas. A `Map`, so `then` is no thenable key and `constructor` no hit.
- */
-const SUBSCHEMA_KEYWORDS = new Map<string, typeof SCHEMAS | typeof SCHEMA_MAP>([
-	["items", SCHEMAS],
-	["additionalItems", SCHEMAS],
-	["prefixItems", SCHEMAS],
-	["contains", SCHEMAS],
-	["additionalProperties", SCHEMAS],
-	["propertyNames", SCHEMAS],
-	["unevaluatedItems", SCHEMAS],
-	["unevaluatedProperties", SCHEMAS],
-	["not", SCHEMAS],
-	["if", SCHEMAS],
-	["then", SCHEMAS],
-	["else", SCHEMAS],
-	["allOf", SCHEMAS],
-	["anyOf", SCHEMAS],
-	["oneOf", SCHEMAS],
-	["contentSchema", SCHEMAS],
-	["properties", SCHEMA_MAP],
-	["patternProperties", SCHEMA_MAP],
-	["$defs", SCHEMA_MAP],
-	["definitions", SCHEMA_MAP],
-	["dependentSchemas", SCHEMA_MAP],
-	["dependencies", SCHEMA_MAP],
-]);
 
 const VOCABULARIES: Record<string, number> = {
 	applicator: VOCAB_APPLICATOR,
@@ -295,10 +264,10 @@ export class Registry {
 			}
 		}
 		for (const keyword in schema) {
-			const kind = SUBSCHEMA_KEYWORDS.get(keyword);
+			const kind = subschemaKind(keyword);
 			if (kind === undefined) continue;
 			const value = schema[keyword];
-			if (kind === SCHEMAS) {
+			if (kind === "schemas") {
 				if (Array.isArray(value)) for (const item of value) this.#index(item, location);
 				else this.#index(value, location);
 			} else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
