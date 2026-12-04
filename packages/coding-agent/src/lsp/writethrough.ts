@@ -107,6 +107,20 @@ async function reloadTypeScriptProjectsAfterCreate(
 	);
 }
 
+/** Reconcile every open overlay on the active-or-pending clients before a write's diagnostics. */
+async function reconcileOpenOverlays(
+	cwd: string,
+	servers: Array<[string, ServerConfig]>,
+	signal?: AbortSignal,
+): Promise<void> {
+	await Promise.all(
+		servers.map(async ([, serverConfig]) => {
+			const client = await getActiveOrPendingClient(serverConfig, cwd, signal);
+			if (client) await reconcileOpenFilesFromDisk(client, signal);
+		}),
+	);
+}
+
 /** Options for creating the LSP writethrough callback */
 export interface WritethroughOptions {
 	/** Whether to format the file using LSP after writing */
@@ -546,12 +560,7 @@ async function runLspWritethrough(
 					}
 					// Other overlays may hold dependencies changed on disk by another tool;
 					// reconcile them before the saved document is synced and read.
-					await Promise.all(
-						lspServers.map(async ([, serverConfig]) => {
-							const client = await getActiveOrPendingClient(serverConfig, cwd, signal);
-							if (client) await reconcileOpenFilesFromDisk(client, signal);
-						}),
-					);
+					await reconcileOpenOverlays(cwd, lspServers, signal);
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, signal, enableDiagnostics);
 					const versions = await captureOpenFileVersions(documentPath, cwd, lspServers, signal);
 					await notifyFileSaved(documentPath, cwd, lspServers, signal, enableDiagnostics);
@@ -615,12 +624,7 @@ async function runLspWritethrough(
 			if (enableDiagnostics) {
 				// The target overlay leads disk until commit; reconcile only other
 				// open documents before computing diagnostics for the new content.
-				await Promise.all(
-					lspServers.map(async ([, serverConfig]) => {
-						const client = await getActiveOrPendingClient(serverConfig, cwd, operationSignal);
-						if (client) await reconcileOpenFilesFromDisk(client, operationSignal);
-					}),
-				);
+				await reconcileOpenOverlays(cwd, lspServers, operationSignal);
 			}
 			operationSignal.throwIfAborted();
 			if (useCustomFormatter) {

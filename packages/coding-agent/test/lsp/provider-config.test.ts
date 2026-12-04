@@ -1158,6 +1158,26 @@ console.log('{"servers":{"taplo":{"command":"bun"}}}');`);
 		expect(forFile(path.join(cwd, "index.js"))).toEqual(["typescript-language-server"]);
 	});
 
+	test("probes a PATH TypeScript version once per nested scope", async () => {
+		const app = path.join(cwd, "app");
+		await localBin(app, ["typescript-language-server"]);
+		await writeExecutable(path.join(app, "node_modules", ".bin", "tsc"), "#!/bin/sh\nprintf 'Version 7.0.0\\n'\n");
+		const spawn = spyOn(Bun, "spawnSync");
+		try {
+			const config = await loadConfigAsync(cwd);
+			const file = path.join(app, "main.ts");
+			for (let index = 0; index < 3; index++) {
+				expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["typescript-native"]);
+			}
+			const versionProbes = spawn.mock.calls.filter(
+				([command]) => Array.isArray(command) && command[1] === "--version",
+			);
+			expect(versionProbes).toHaveLength(1);
+		} finally {
+			spawn.mockRestore();
+		}
+	});
+
 	test("keeps a root TypeScript 6 wrapper ahead of a nested native server on root files", async () => {
 		await localBin(cwd, ["tsc", "typescript-language-server"]);
 		await Bun.write(path.join(cwd, "node_modules", "typescript", "package.json"), '{"version":"5.9.0"}');

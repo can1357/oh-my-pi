@@ -1053,9 +1053,7 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 		projectDir ??= markerDir;
 	}
 	const tsScope = nested.skipDefaultTypescriptSelection ? null : typescriptScopeDir(nested, filePath);
-	const activatedTs =
-		activated["typescript-language-server"] !== undefined || activated["typescript-native"] !== undefined;
-	if (tsScope !== null && (activatedTs || !nested.typescriptSelections?.has(tsScope))) {
+	if (tsScope !== null && !nested.typescriptSelections?.has(tsScope)) {
 		// Both candidates decide which TypeScript server serves a marker scope. Servers
 		// activated there earlier or at the workspace root still take part; a sibling
 		// scope's selection never does. This also covers a scope whose names all
@@ -1103,6 +1101,13 @@ function activateNestedServers(config: LspConfig, filePath: string): ReadonlySet
 			delete nested.servers[name];
 		}
 		if (chosen.size > 0) (nested.typescriptSelections ??= new Map()).set(tsScope, chosen);
+	} else if (tsScope !== null) {
+		// Reuse the cached choice; a pruned candidate that resolved again stays pending
+		// instead of activating until a lookup in a scope that still needs it.
+		const chosen = nested.typescriptSelections?.get(tsScope);
+		for (const name of ["typescript-language-server", "typescript-native"] as const) {
+			if (!nested.providerOwned?.has(name) && !chosen?.has(name)) delete activated[name];
+		}
 	}
 	if (projectDir !== undefined) {
 		// A server this scope pruned (a provider-native server covers it here) stays pending
