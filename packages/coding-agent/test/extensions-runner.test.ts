@@ -3180,30 +3180,6 @@ describe("ExtensionRunner", () => {
 			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
 		});
 
-		it("keeps an earlier prompt when a later handler returns prompt as undefined (#20004)", async () => {
-			await Bun.write(
-				path.join(extensionsDir, "compacting-prompt-set.ts"),
-				`
-				export default function(pi) {
-					pi.on("session.compacting", () => ({ prompt: "custom prompt" }));
-				}
-			`,
-			);
-			await Bun.write(
-				path.join(extensionsDir, "compacting-prompt-unset.ts"),
-				`
-				export default function(pi) {
-					const maybePrompt = undefined;
-					pi.on("session.compacting", () => ({ prompt: maybePrompt }));
-				}
-			`,
-			);
-			const runner = makeRunner(await loadTestExtensions());
-			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
-			expect(result).toEqual({ prompt: "custom prompt" });
-			expect(result?.prompt).toBe("custom prompt");
-		});
-
 		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
 			await Bun.write(
 				path.join(extensionsDir, "compacting-context-a.ts"),

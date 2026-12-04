@@ -5,6 +5,7 @@ import {
 	ensureRuntimeInstalled,
 	getFastembedRuntimeDir,
 	installRuntimeModuleResolver,
+	$env,
 	logger,
 	type RuntimeInstallSpec,
 	resolveRuntimeModule,
@@ -58,12 +59,10 @@ export function fastembedRuntimeInstallPlan(): FastembedRuntimeInstallPlan {
 			dependencies: { fastembed: FASTEMBED_SPEC },
 			overrides: { "@anush008/tokenizers": TOKENIZERS_SPEC },
 			trustedDependencies: ["onnxruntime-node"],
-			// onnxruntime-node's postinstall downloads the CUDA EP archive from GitHub
-			// even on hosts without a GPU, and the download 404s when the upstream
-			// release assets are unavailable — failing the whole install for a CPU-only
-			// embedding runtime. CPU binaries ship in the npm package, so skip the CUDA
-			// download unless the caller explicitly opted into it (#21731).
-			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: "skip" },
+			// onnxruntime-node's postinstall downloads the CUDA EP from GitHub even without a GPU, and a missing
+			// release asset fails the whole install. The CPU binaries ship in the npm package, so skip the CUDA
+			// download unless the user set the variable themselves (#21731).
+			env: { ONNXRUNTIME_NODE_INSTALL_CUDA: $env.ONNXRUNTIME_NODE_INSTALL_CUDA ?? "skip" },
 		},
 	};
 }
