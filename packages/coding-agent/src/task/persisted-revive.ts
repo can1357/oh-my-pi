@@ -39,6 +39,7 @@ import {
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
+	lastRunPerCallModel,
 	MEMORY_OFF_SETTINGS,
 	recordMCPToolGrants,
 	replayRevivedAgentStart,
@@ -56,7 +57,7 @@ import {
 	PerCallModelUnavailableError,
 	type PerCallModelGrants,
 } from "./model-approval";
-import { cfgTaskAgentAccountPools, taskEffortCeiling } from "./settings";
+import { cfgTaskAgentAccountPools, perCallModelFallbacksEnabled, taskEffortCeiling } from "./settings";
 import type { AgentDefinition } from "./types";
 
 /**
@@ -281,10 +282,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				);
 			}
 			await spec.modelRegistry.awaitBackgroundRefresh();
-			perCallModel = resolveExactModelIdentity(init.perCallModelIdentity, spec.modelRegistry);
+			// A runtime fallback recorded since spawn replaces the spawn's model, never a similar one.
+			const identity = lastRunPerCallModel(reopened, init.perCallModelIdentity);
+			perCallModel = resolveExactModelIdentity(identity, spec.modelRegistry);
 			if (!perCallModel) {
 				throw new PerCallModelError(
-					`Cannot revive subagent "${ref.id}": its per-call model ${init.perCallModelIdentity} is no longer available. A per-call worker revives only on its exact saved model.`,
+					`Cannot revive subagent "${ref.id}": its per-call model ${identity} is no longer available. A per-call worker revives only on the exact model it last ran.`,
 				);
 			}
 			// File definitions follow the live parent's discovery scope; a missing parent
@@ -448,11 +451,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			rootSessionId: spec.rootSessionId,
 			oauthAccountPools,
 			// A per-call model is held to the operator's current grants, not the transcript's,
-			// never switches models, and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
+			// switches models only through its own approved runtime fallbacks, never promotes context,
+			// and keeps the live task.maxEffort / task.maxEffortByModel ceiling the spawn ran under.
 			...(assertApprovedModel
 				? {
 						thinkingLevelCeiling: taskEffortCeiling(spec.settings),
-						disableModelFallback: true,
+						disableModelFallback: !perCallModelFallbacksEnabled(spec.settings),
+						disableContextPromotion: true,
+						exclusiveRetryFallbackRole: subagentRetryFallbackRole(ref.id),
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {
 							assertApprovedModel(model);
@@ -504,7 +510,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// A per-call worker runs only on its exact saved model, never a similarly named survivor.
 	if (init.perCallModel) {
 		try {
-			const saved = init.perCallModelIdentity!;
+			const saved = formatModelStringWithRouting(perCallModel!);
 			const identity = session.model ? formatModelStringWithRouting(session.model) : undefined;
 			if (identity !== saved) {
 				throw new PerCallModelError(

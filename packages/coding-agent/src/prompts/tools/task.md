@@ -75,7 +75,7 @@ Run one agent synchronously.
   - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with `model`.
   - Omit unless needed.
   - Requested model unavailable → stop and report; NEVER substitute another.
-  - Every request requires an approved model; retry fallback, context promotion and prewalk are off.
+  - Every request requires an approved model; context promotion and prewalk are off, and retry fallback only reaches approved models the operator chained to it.
 {% endif %}
 {% if structured %}
 - `schemaMode`: default permissive warns after retries; strict fails.
