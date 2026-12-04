@@ -2871,6 +2871,10 @@
 				"timedOut": {
 					"type": "boolean"
 				},
+				"outputIncomplete": {
+					"type": "boolean",
+					"description": "The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own."
+				},
 				"artifactId": {
 					"type": "string"
 				},
@@ -3228,6 +3232,7 @@
 				"text": {
 					"type": "string"
 				},
+				"richText": {},
 				"images": {
 					"type": "array",
 					"items": {
@@ -5295,6 +5300,10 @@
 				},
 				"record": {
 					"$ref": "#/$defs/BtwHistoryRecord"
+				},
+				"inject": {
+					"type": "string",
+					"description": "Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it."
 				}
 			},
 			"required": [
@@ -7572,6 +7581,10 @@
 				},
 				"recordId": {
 					"type": "string"
+				},
+				"inject": {
+					"type": "boolean",
+					"description": "Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn."
 				}
 			},
 			"required": [

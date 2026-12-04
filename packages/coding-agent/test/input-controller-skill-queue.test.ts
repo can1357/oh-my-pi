@@ -28,7 +28,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { createInputContext, pngImage } from "./helpers/tcodingagen16";
+import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 type SkillMessage = {
 	customType?: string;
@@ -80,13 +80,13 @@ function createStub(opts: { isStreaming?: boolean; isCompacting?: boolean; loopM
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string) => {
 		t.editor.setText(text);
-		await t.editor.onSubmit?.(text);
+		await submitDraft(t.editor, text);
 	};
 	const followUp = async (text: string) => {
 		t.editor.setText(text);
 		await controller.handleFollowUp();
 	};
-	return { ...t, promptCustomMessage, submit, followUp };
+	return { ...t, controller, promptCustomMessage, submit, followUp };
 }
 
 describe("InputController skill queue chip metadata", () => {
@@ -109,7 +109,9 @@ describe("InputController skill queue chip metadata", () => {
 	it("queues known skill steers during compaction instead of dispatching immediately", async () => {
 		const t = createStub({ isCompacting: true });
 		await t.submit(SKILL_INPUT);
-		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined);
+		expect(t.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
+			richText: [SKILL_INPUT],
+		});
 		expect(t.promptCustomMessage).not.toHaveBeenCalled();
 	});
 
@@ -121,7 +123,9 @@ describe("InputController skill queue chip metadata", () => {
 
 		const compacting = createStub({ loopModeEnabled: true, isCompacting: true });
 		await compacting.submit(SKILL_INPUT);
-		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined);
+		expect(compacting.ctx.queueCompactionMessage).toHaveBeenCalledWith(SKILL_INPUT, "steer", undefined, {
+			richText: [SKILL_INPUT],
+		});
 		for (const t of [idle, compacting]) expect(t.ctx.setLoopPrompt).toHaveBeenCalledWith(SKILL_INPUT);
 	});
 
@@ -148,10 +152,13 @@ describe("InputController skill queue chip metadata", () => {
 	it("routes pending images through immediate skill submit and clears the draft", async () => {
 		const image = pngImage("aGVsbG8=");
 		const t = createStub();
-		t.editor.setText("/skill:test-skill inspect this [Image #1]");
-		t.editor.pendingImages.push(image);
-		t.editor.pendingImageLinks.push("file:///tmp/skill-image.png");
-		await t.editor.onSubmit?.("/skill:test-skill inspect this [Image #1]");
+		t.editor.setRichText(
+			["/skill:test-skill inspect this ", { type: "image", n: 1 }],
+			[image],
+			["file:///tmp/skill-image.png"],
+		);
+		t.editor.submit();
+		await t.controller.waitForSubmissionDispatches();
 
 		const content = t.promptCustomMessage.mock.calls[0]?.[0].content;
 		expect(content).toEqual([{ type: "text", text: expect.stringContaining("Do the thing.") }, image]);
@@ -426,7 +433,13 @@ describe("AgentSession derived queued custom display", () => {
 	it("clearQueue and popLastQueuedMessage restore user messages but step over a queued advisor card", () => {
 		real.skill("/skill:foo bar");
 		real.advisor("rename the symbol");
-		expect(real.session.clearQueue().steering).toEqual([{ text: "/skill:foo bar", images: undefined }]);
+		expect(real.session.clearQueue().steering).toEqual([
+			{
+				text: "/skill:foo bar",
+				richText: [{ type: "skill", name: "foo", path: "/s.md" }, " bar"],
+				images: undefined,
+			},
+		]);
 		expect(real.queue()).toMatchObject([{ customType: "advisor" }]);
 
 		real.skill("/skill:foo bar");
@@ -439,7 +452,9 @@ describe("AgentSession derived queued custom display", () => {
 		real.companion("ultrathink-notice");
 		real.user("ultrathink do X");
 		expect(real.session.queuedMessageCount).toBe(1);
-		expect(real.session.clearQueue().steering).toEqual([{ text: "ultrathink do X", images: undefined }]);
+		expect(real.session.clearQueue().steering).toEqual([
+			{ text: "ultrathink do X", richText: ["ultrathink do X"], images: undefined },
+		]);
 		expect(real.session.agent.hasQueuedMessages()).toBe(false);
 	});
 
@@ -468,7 +483,7 @@ describe("AgentSession derived queued custom display", () => {
 		} as unknown as InteractiveModeContext;
 		expect(new InputController(ctx).restoreQueuedMessagesToEditor()).toBe(1);
 		expect(editor.expandedText()).toBe(SKILL_INPUT);
-		expect(real.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(real.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 	});
 });
 

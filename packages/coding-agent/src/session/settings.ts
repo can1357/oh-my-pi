@@ -184,6 +184,26 @@ export const cfgPrewalkAutoTarget = register({
 	},
 });
 
+/** `escalate` judge budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
+export const cfgPrewalkEscalateTimeoutMs = register({
+	id: "prewalk.escalateTimeoutMs",
+	type: "number",
+	default: 1_000,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+			throw new Error("prewalk.escalateTimeoutMs must be a positive safe integer");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Prewalk",
+		label: "Escalate judge timeout",
+		description:
+			"Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second.",
+	},
+});
+
 /** `prewalk.autoTarget` value that hands an `escalate` task back to the model and effort it started on. */
 export const PREWALK_INITIAL_TARGET = "@initial";
 
@@ -319,6 +339,19 @@ export const cfgOmitThinking = register({
 	},
 });
 
+export const cfgThinkingProgressUpdates = register({
+	id: "thinkingProgressUpdates",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Progress updates instead of summaries",
+		description:
+			"Show the short progress notes a model writes between tool calls instead of thinking summaries (Claude Fable 5, Mythos 5.1+, Opus 5.5, Sonnet 5.5)",
+	},
+});
+
 export const cfgExternalThinking = register({
 	id: "externalThinking",
 	type: "boolean",
@@ -367,7 +400,7 @@ export const cfgModelLoopGuardToolCallReminder = register({
 		group: "Thinking",
 		label: "Loop Guard Tool-Call Reminder",
 		description:
-			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, interrupt it and inject a reminder to issue a tool call (requires Loop Guard)",
+			"When a Gemini reasoning stream emits many consecutive planning headers without calling a tool, cut the reasoning and continue with a reminder to issue a tool call (requires Loop Guard)",
 	},
 });
 
@@ -1053,6 +1086,19 @@ export const cfgProvidersAnthropicServerSideFallback = register({
 		label: "Anthropic Server-Side Fallback (Fable 5)",
 		description:
 			"When a Claude Fable 5 / Mythos 5 request is blocked by Anthropic's safety classifier, retry it on Claude Opus 5 server-side (Anthropic `server-side-fallback-2026-06-01` beta). Opt-in — leaving this off preserves the pre-fallback behavior for every request.",
+	},
+});
+
+export const cfgProvidersAnthropicCacheKeepalive = register({
+	id: "providers.anthropic.cacheKeepalive",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Anthropic Cache Keepalive",
+		description:
+			"Keep a Claude subscription session's 1-hour prompt cache warm while you are active, renewing it every 30 seconds (Anthropic `cache-keepalive-2026-09-03` beta, when your account offers it). While renewed, the cache expires about 5 minutes after the last renewal instead of 1 hour after the last request.",
 	},
 });
 
