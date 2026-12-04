@@ -1661,31 +1661,55 @@ return await tab.evaluate(refusals => ({
 	test("never aims a click at a label that cannot reach its hidden checkbox", async () => {
 		await withPage(async page => {
 			// #boxed and its label sit in the shadow root of a zero-size host, which clips them: the label's centre is
-			// the body's.
-			await page.setContent(`<input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
+			// the body's. #nested's label centre is a link in a shadow root of its own. #veiled is visible under its
+			// parent's ::after, not clipped. #gone has no box, its label a page below. #inside sits in a modal dialog
+			// under an inert shell, which the dialog escapes; #outside is outside it, with its label inside.
+			await page.setContent(`<style>.veil { position: relative; display: inline-block } .veil::after { content: ""; position: absolute; inset: -4px }</style>
+<input type="checkbox" id="off" disabled style="pointer-events:none"><label for="off">Off</label>
 <div inert><input type="checkbox" id="asleep" style="pointer-events:none"></div><label for="asleep">Asleep</label>
 <div style="interactivity: inert"><input type="checkbox" id="styled" style="pointer-events:none"></div><label for="styled">Styled</label>
-<div id="tiny" style="width: 0; height: 0; overflow: hidden"></div>
-<input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>`);
-			const boxed = await page.evaluateHandle(`(() => {
-	const root = document.getElementById("tiny").attachShadow({ mode: "open" });
-	root.innerHTML = '<input type="checkbox" id="boxed" style="pointer-events:none"><label for="boxed">Boxed</label>';
-	return root.getElementById("boxed");
+<div id="tiny" style="width: 0; height: 0; overflow: hidden"></div><div id="nest"></div>
+<div class="veil"><input type="checkbox" id="veiled"></div><label for="veiled">Veiled</label>
+<div style="display: none"><input type="checkbox" id="gone"></div>
+<input type="checkbox" id="live" style="pointer-events:none"><label for="live">Live</label>
+<div inert><dialog id="modal"><input type="checkbox" id="inside" style="pointer-events:none"><label for="inside">Inside</label></dialog></div>
+<input type="checkbox" id="outside" style="pointer-events:none"><label for="outside">Outside</label>
+<div style="height: 3000px"></div><label for="gone">Gone</label>`);
+			const shadowed = await page.evaluateHandle(`(() => {
+	const tiny = document.getElementById("tiny").attachShadow({ mode: "open" });
+	tiny.innerHTML = '<input type="checkbox" id="boxed" style="pointer-events:none"><label for="boxed">Boxed</label>';
+	const nest = document.getElementById("nest").attachShadow({ mode: "open" });
+	nest.innerHTML = '<input type="checkbox" id="nested" style="pointer-events:none"><label for="nested"><span id="link"></span></label>';
+	nest.getElementById("link").attachShadow({ mode: "open" }).innerHTML = '<a href="#terms">the terms and conditions</a>';
+	return { boxed: tiny.getElementById("boxed"), nested: nest.getElementById("nested") };
 })()`);
-			const reasons: Record<string, unknown> = {};
-			for (const id of ["off", "asleep", "styled", "boxed", "live"]) {
-				const handle = id === "boxed" ? boxed.asElement() : await page.$(`#${id}`);
+			const aims: Record<string, unknown> = {};
+			const aim = async (id: string) => {
+				const handle =
+					id === "boxed" || id === "nested"
+						? (await shadowed.getProperty(id)).asElement()
+						: await page.$(`#${id}`);
 				if (!handle) throw new Error(`#${id} missing`);
 				const result = await isClickActionable(handle as ElementHandle, undefined, { throughLabel: true });
-				reasons[id] = result.ok ? "ok" : result.reason;
+				aims[id] = result.ok ? (result.throughLabel ? "label" : "point") : result.reason;
 				await handle.dispose();
-			}
-			expect(reasons).toEqual({
+			};
+			for (const id of ["off", "asleep", "styled", "boxed", "nested", "veiled", "gone", "live"]) await aim(id);
+			aims.scrolled = await page.evaluate("scrollY");
+			await page.evaluate(`modal.showModal(); modal.append(document.querySelector('label[for="outside"]'))`);
+			for (const id of ["inside", "outside"]) await aim(id);
+			expect(aims).toEqual({
 				off: "pointer-events:none",
 				asleep: "pointer-events:none",
 				styled: "pointer-events:none",
 				boxed: "covered",
-				live: "ok",
+				nested: "covered",
+				veiled: "point",
+				gone: "zero-size",
+				live: "label",
+				scrolled: 0,
+				inside: "label",
+				outside: "pointer-events:none",
 			});
 		});
 	}, 30_000);
@@ -1702,11 +1726,13 @@ return await tab.evaluate(refusals => ({
 <button id="ctl" onclick="this.dataset.clicked = 'yes'">Ctl</button>`);
 			await page.evaluate(`ctl.control = "not an element"`);
 			// In closed shadow roots, where the window's event path names only the host: a label its own checkbox lies
-			// over, and a hidden checkbox whose root stops every pointer event before it reaches the label or the box.
-			const [label, stopped] = await Promise.all(
+			// over, and a hidden checkbox and an already-selected hidden radio whose root stops every pointer event
+			// before it reaches the label or the control.
+			const [label, stopped, selected] = await Promise.all(
 				[
 					`<div style="position:relative"><input type="checkbox" style="position:absolute;left:0;top:0;width:160px;height:34px;margin:0;opacity:0;z-index:1" id="box"><label for="box" style="display:inline-block;padding:8px 40px">Over</label></div>`,
 					`<input type="checkbox" id="box" style="pointer-events:none"><label for="box">Stopped</label>`,
+					`<input type="radio" checked id="box" style="pointer-events:none"><label for="box">Selected</label>`,
 				].map(async (html, index) =>
 					(
 						await page.evaluateHandle(
@@ -1725,9 +1751,12 @@ return await tab.evaluate(refusals => ({
 			const picked = await page.$('label[for="picked"]');
 			const kept = await page.$("#kept");
 			const ctl = await page.$("#ctl");
-			if (!label || !stopped || !managed || !picked || !kept || !ctl) throw new Error("fixture missing");
+			if (!label || !stopped || !selected || !managed || !picked || !kept || !ctl) {
+				throw new Error("fixture missing");
+			}
 			await clickElement(label as ElementHandle, "label");
 			await clickElement(stopped as ElementHandle, "stopped");
+			await clickElement(selected as ElementHandle, "selected");
 			await clickElement(managed, "managed");
 			await clickElement(picked, "picked");
 			await clickElement(kept, "kept");
@@ -1736,9 +1765,10 @@ return await tab.evaluate(refusals => ({
 				true,
 				true,
 				true,
+				true,
 			]);
 			expect(await page.evaluate("ctl.dataset.clicked")).toBe("yes");
-			await Promise.all([label, stopped, managed, picked, kept, ctl].map(handle => handle.dispose()));
+			await Promise.all([label, stopped, selected, managed, picked, kept, ctl].map(handle => handle.dispose()));
 		});
 	}, 30_000);
 
