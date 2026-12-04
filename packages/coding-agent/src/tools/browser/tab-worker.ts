@@ -3311,9 +3311,9 @@ export class WorkerCore {
 			},
 			screenshot: opts =>
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
-			extract: (formatArg, optsArg) => {
+			extract: async (formatArg, optsArg) => {
 				const { format, opts } = extractArgs(formatArg, optsArg);
-				return read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
+				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
 					const html = (await untilAborted(sig, () => page.content())) as string;
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {

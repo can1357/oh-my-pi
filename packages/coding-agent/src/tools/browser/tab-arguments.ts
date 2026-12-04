@@ -72,10 +72,9 @@ export interface ExtractOptions extends ReadableExtractOptions {
 export function extractArgs(
 	formatArg: unknown,
 	optsArg: ExtractOptions | undefined,
-): { format: ReadableFormat; opts: ReadableExtractOptions } {
-	const { selector, opts: options } = optionalSelectorArgs(formatArg, optsArg);
-	const { format: optionsFormat, ...opts } = options ?? {};
-	const format = selector ?? optionsFormat ?? "markdown";
+): { format: ReadableFormat; opts: ReadableExtractOptions | undefined } {
+	const { selector, opts } = optionalSelectorArgs(formatArg, optsArg);
+	const format = selector ?? opts?.format ?? "markdown";
 	if (format !== "markdown" && format !== "text") {
 		const got = typeof format === "string" ? JSON.stringify(format) : typeof format;
 		throw new ToolError(
