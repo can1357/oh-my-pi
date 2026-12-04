@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
+import type { ExecutorBackendResult } from "@oh-my-pi/pi-coding-agent/eval/backend";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { MAX_STATUS_EVENTS } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, OutputSink } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import { evalResult, resultText, toolSession } from "../helpers/ucodingagen7";
 
-async function execute(output: string, displayOutputs: EvalDisplayOutput[] = []) {
-	vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue(evalResult(output, { displayOutputs }));
+async function execute(
+	output: string,
+	displayOutputs: EvalDisplayOutput[] = [],
+	overrides: Partial<ExecutorBackendResult> = {},
+) {
+	vi.spyOn(evalIndex.jsBackend, "execute").mockResolvedValue(evalResult(output, { displayOutputs, ...overrides }));
 	return new EvalTool(toolSession("/tmp/eval-test")).execute("display", { language: "js", code: "print(value)" });
 }
 
@@ -106,5 +112,47 @@ describe("EvalTool printed views", () => {
 		const text = resultText(result);
 		expect(text).toContain("original 2400x1200");
 		expect(text).not.toContain(base64);
+	});
+
+	it("gives the model a cell's log() lines after its printed text", async () => {
+		const logged: EvalDisplayOutput[] = [
+			{ type: "status", event: { op: "log", message: "rows: 7" } },
+			{ type: "status", event: { op: "phase", title: "Scan" } },
+			{ type: "status", event: { op: "log", message: "done" } },
+		];
+		const silent = resultText(await execute("", logged));
+		expect(silent).toMatch(/rows: 7\ndone$/);
+		expect(silent).not.toContain("Scan");
+
+		const printed = resultText(await execute("visible\n", logged));
+		expect(printed.startsWith("visible\n")).toBe(true);
+		expect(printed).toMatch(/rows: 7\ndone$/);
+
+		const cancelled = resultText(await execute("", logged, { cancelled: true, exitCode: undefined }));
+		expect(cancelled.startsWith("[aborted]\n")).toBe(true);
+		expect(cancelled).toMatch(/rows: 7\ndone$/);
+	});
+
+	it("counts the log() lines the cell's bounded status log dropped", async () => {
+		const logged: EvalDisplayOutput[] = Array.from({ length: MAX_STATUS_EVENTS + 3 }, (_, i) => ({
+			type: "status",
+			event: { op: "log", message: `line ${i}` },
+		}));
+		const lines = resultText(await execute("", logged)).split("\n");
+		expect(lines).toContain("… 3 earlier log() lines dropped");
+		expect(lines).not.toContain("line 2");
+		expect(lines.at(-1)).toBe(`line ${MAX_STATUS_EVENTS + 2}`);
+	});
+
+	it("holds log() text to the inline output budget", async () => {
+		const huge = "x".repeat(DEFAULT_MAX_BYTES * 4);
+		const text = resultText(await execute("", [{ type: "status", event: { op: "log", message: huge } }]));
+		expect(Buffer.byteLength(text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+		expect(text).toContain("elided");
+	});
+
+	it("still answers (no output) for a cell whose only events are not log() lines", async () => {
+		const result = await execute("", [{ type: "status", event: { op: "phase", title: "Scan" } }]);
+		expect(resultText(result)).toBe("(no output)");
 	});
 });
