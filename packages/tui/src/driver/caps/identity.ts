@@ -262,8 +262,9 @@ export function isTernPane(env: Env): boolean {
 /**
  * Whether replayed history may carry OSC 133 prompt marks again. VS Code keeps the commands of
  * marks that a scrollback clear erased, so each replay would add another set to its prompt list.
- * tmux takes the marks itself and never forwards them, so a VS Code terminal around tmux never sees them.
+ * VS Code is excluded even with a tmux session marker, since `TMUX` can be inherited from the shell
+ * that started VS Code while no tmux sits between omp and VS Code.
  */
-export function replaysPromptMarks(identity: Pick<TerminalIdentity, "id" | "multiplexer">): boolean {
-	return identity.id !== "vscode" || identity.multiplexer === "tmux";
+export function replaysPromptMarks(identity: Pick<TerminalIdentity, "id">): boolean {
+	return identity.id !== "vscode";
 }
