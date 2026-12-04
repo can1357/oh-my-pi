@@ -18,12 +18,19 @@ export interface ModelHubSource extends ModelBrowserSource {
 	readonly taskModels?: TaskModelsSource;
 }
 
-/** `task.*` settings behind the hub's Task models scope, read from the operator's layers. */
+/** `task.*` settings behind the hub's Task models tab, read from the operator's layers. */
 export interface TaskModelsSource {
-	/** `task.perCallModel`: whether a subagent call may pick its model. */
+	/** Where per-call picks are accepted, as dispatch gates them (operator layers and live settings). */
 	readonly perCallModel: "off" | "eval" | "on";
 	/** `task.perCallModelAllow`: exact models, `@role`s or scoped globs a per-call pick must match. */
 	readonly allow: readonly string[];
+	/** The live (merged, project included) `task.perCallModelAllow` that also narrows dispatch. */
+	readonly liveAllow: readonly string[];
+	/**
+	 * Set when `--config` (`overlay`) or a runtime override supplies the list: edits save to the
+	 * Global config, which that layer shadows, so the hub shows the list read-only.
+	 */
+	readonly allowShadowedBy: "overlay" | "runtime" | undefined;
 	/** `task.maxEffortByModel` as configured: model substring → effort. */
 	readonly maxEffortByModel: Readonly<Record<string, string>>;
 	/** `task.maxEffort`. */

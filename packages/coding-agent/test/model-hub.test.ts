@@ -6,7 +6,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
+import { cfgCycleOrder, cfgModelPresets, cfgModelRoleStorage } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelHubCallbacks } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -15,6 +15,7 @@ import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
+	cfgTaskMaxEffort,
 	cfgTaskMaxEffortByModel,
 	cfgTaskPerCallModel,
 	cfgTaskPerCallModelAllow,
@@ -35,7 +36,11 @@ import {
 } from "../src/modes/view-model/overlays/model-browser";
 import { isSeparator } from "../src/ui/overlays/pickers/model-browser-state";
 import { ModelHub } from "../src/ui/overlays/pickers/model-hub";
-import { ModelHubState, resetProviderAutoRefreshGuard } from "../src/ui/overlays/pickers/model-hub-state";
+import {
+	ModelHubState,
+	resetProviderAutoRefreshGuard,
+	TASK_MODEL_STATUS_NOTES,
+} from "../src/ui/overlays/pickers/model-hub-state";
 import { prewarmModelPicker } from "../src/ui/overlays/pickers/model-picker";
 import { fuzzyRank } from "../src/utils/fuzzy";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
@@ -1130,95 +1135,144 @@ describe("ModelHub", () => {
 	});
 
 	describe("Task models", () => {
-		const TASK_CONFIG = {
-			modelRoles: { task: "openai/gpt-5.5", smol: "openai/gpt-5.6" },
-			task: {
-				perCallModel: "on",
-				perCallModelAllow: ["openai/gpt-5.5", "openai/gpt-5.6", "@smol", "test/*", "test/model-a", "openai/gone"],
-				maxEffortByModel: { "openai/gpt-5.6": "low" },
-			},
-			retry: { fallbackChains: { "openai/gpt-5.5": ["openai/gpt-5.6"] } },
-		};
+		const ALLOW = ["openai/gpt-5.5", "openai/gpt-5.6", "@smol", "test/*", "test/model-a", "openai/gone"];
 
-		/** TASK_CONFIG written to the Global layer, where the hub's writes land. */
+		/** The task tab's config written to the Global layer, where the hub's writes land. */
 		function globalSettings(): Settings {
 			const settings = Settings.isolated({});
 			settings.setModelRole("task", "openai/gpt-5.5");
 			settings.setModelRole("smol", "openai/gpt-5.6");
 			cfgTaskPerCallModel.set(settings, "on");
-			cfgTaskPerCallModelAllow.set(settings, [...TASK_CONFIG.task.perCallModelAllow]);
-			cfgTaskMaxEffortByModel.set(settings, { ...TASK_CONFIG.task.maxEffortByModel });
-			cfgRetryFallbackChains.set(settings, structuredClone(TASK_CONFIG.retry.fallbackChains));
+			cfgTaskPerCallModelAllow.set(settings, [...ALLOW]);
+			cfgTaskMaxEffortByModel.set(settings, { "openai/gpt-5.6": "low" });
+			// The task role's own chain shows; a model-keyed chain does nothing for per-call picks and stays out.
+			cfgRetryFallbackChains.set(settings, { task: ["openai/gpt-5.6"], "openai/gpt-5.5": ["test/model-a"] });
 			return settings;
 		}
 
-		/** A hub on the Task models rows; its write callbacks persist like the controller's. */
-		function taskHub(settings: Settings = globalSettings()) {
+		/** The hub state on the task tab, for asserting rows and per-entry associations as data. */
+		function withTaskState(settings: Settings, models: Model[], check: (state: ModelHubState) => void): void {
+			const state = new ModelHubState(
+				createModelBrowserSource(settings),
+				makeRegistry(() => models),
+				models.map(model => ({ model })),
+				{ onAssign: vi.fn(), onUnassign: vi.fn(), onCancel: vi.fn() },
+			);
+			try {
+				state.setRoleTab("task");
+				check(state);
+			} finally {
+				state.dispose();
+			}
+		}
+
+		/** All models → Roles, into its rows, then its `task` tab (after all, chat, kinds). */
+		const OPEN_TASK_TAB = [UP, ENTER, ALT_RIGHT, ALT_RIGHT, ALT_RIGHT];
+
+		/** A hub on the task tab; its write callbacks persist like the controller's. */
+		function taskHub(settings: Settings = globalSettings(), models: Model[] = [GPT_55, GPT_56, MODEL_A]) {
 			const onTaskModelChange = vi.fn((entry: string, member: boolean) =>
 				cfgTaskPerCallModelAllow.setMember(settings, entry, { member }),
 			);
 			const onTaskEffortCeilingChange = vi.fn((key: string, effort: Effort | undefined) =>
 				cfgTaskMaxEffortByModel.setEntry(settings, key, effort),
 			);
-			const created = createHub([GPT_55, GPT_56, MODEL_A], {
+			const created = createHub(models, {
 				scoped: true,
 				settings,
 				callbacks: { onTaskModelChange, onTaskEffortCeilingChange },
 			});
-			press(created.hub, UP, UP, ENTER); // All models → Roles → Task models, into its rows.
+			press(created.hub, ...OPEN_TASK_TAB);
 			return { ...created, settings, onTaskModelChange, onTaskEffortCeilingChange };
 		}
 
-		/** The pane under the status row, cut at its first blank line, whitespace collapsed. */
-		function taskRows(hub: LayerTerminal): string[] {
-			const frame = lines(hub);
-			const status = frame.findIndex(line => line.includes(" Task models · "));
-			const column = frame[status]!.indexOf(" Task models · ");
-			const rows: string[] = [];
-			for (const line of frame.slice(status + 1)) {
-				const text = line.slice(column).replace(/│\s*$/, "").replace(/\s+/g, " ").trim();
-				if (!text) break;
-				rows.push(text);
-			}
-			return rows;
-		}
+		test("the tab is the task role with its own chain, then the per-call models with no chains", () => {
+			withTaskState(globalSettings(), [GPT_55, GPT_56, MODEL_A], state => {
+				expect(state.rolesRows).toEqual([
+					{ kind: "role", role: "task" },
+					{ kind: "fallback", role: "task", chainIndex: 0, selector: "openai/gpt-5.6" },
+					{ kind: "separator" },
+					...ALLOW.map(entry => ({ kind: "taskModel" as const, entry })),
+					{ kind: "newTaskModel" },
+				]);
+			});
+		});
 
-		test("lists each allowlist entry with its task default, granting roles, chain and effort cap", () => {
-			const { hub } = taskHub(Settings.isolated(structuredClone(TASK_CONFIG)));
-			expect(screen(hub)).toContain(
-				"Task models · Per-call model picks on for task items and eval · edits save to Global",
+		test("each per-call model carries whether dispatch can admit it, its default and its effective cap", () => {
+			withTaskState(globalSettings(), [GPT_55, GPT_56, MODEL_A], state => {
+				const info = (entry: string) => {
+					const { status, isDefault, cap } = state.taskModelInfo(entry);
+					return { status, isDefault, cap: cap?.effort };
+				};
+				expect(info("openai/gpt-5.5")).toEqual({ status: "granted", isDefault: true, cap: undefined });
+				expect(info("openai/gpt-5.6")).toEqual({ status: "granted", isDefault: false, cap: Effort.Low });
+				expect(info("test/model-a")).toMatchObject({ status: "notGranted" });
+				expect(info("openai/gone")).toMatchObject({ status: "missing" });
+				// The allowlist matches entries literally, so a role alias or glob entry admits nothing.
+				expect(info("@smol")).toMatchObject({ status: "notExact" });
+				expect(info("test/*")).toMatchObject({ status: "notExact" });
+			});
+		});
+
+		test("a model a role grants but the project list leaves out is excluded, not ungranted", () => {
+			const settings = globalSettings().overlay(
+				{ task: { perCallModelAllow: ["openai/gpt-5.6"] } },
+				{ derived: true },
 			);
-			expect(taskRows(hub)).toEqual([
-				"A per-call pick needs a listed model that a chat role grants",
-				"❯ ● openai/gpt-5.5 task default · via task",
-				"↳ openai/gpt-5.6",
-				"○ openai/gpt-5.6 via smol cap low",
-				"○ @smol via smol",
-				"○ test/* glob",
-				"○ test/model-a no chat role grants it",
-				"○ openai/gone not in catalog",
-				"+ Add task model…",
-			]);
+			withTaskState(settings, [GPT_55, GPT_56, MODEL_A], state => {
+				expect(state.taskModelInfo("openai/gpt-5.5").status).toBe("excluded");
+				expect(state.taskModelInfo("openai/gpt-5.6").status).toBe("granted");
+			});
 		});
 
-		test("an empty allowlist says per-call picks are not narrowed", () => {
-			const { hub } = taskHub(Settings.isolated({ task: { perCallModel: "eval" } }));
-			expect(screen(hub)).toContain("Task models · Per-call model picks on for eval only");
-			expect(taskRows(hub)).toEqual([
-				"Empty list: a per-call pick may use any model a chat role grants; add models to narrow it",
-				"❯ + Add task model…",
-			]);
+		test("the terminal row of an ungranted model says only how to grant it, under a no-fallback note", () => {
+			const { hub } = taskHub();
+			expect(rowWith(hub, "model-a")).toContain(TASK_MODEL_STATUS_NOTES.notGranted.long);
+			expect(rowWith(hub, "gpt-5.6 ")).not.toContain("low");
 		});
 
-		test("Enter makes a task model the task role's default", () => {
+		test("an empty allowlist leaves only the task role and the add row", () => {
+			withTaskState(Settings.isolated({ task: { perCallModel: "eval" } }), [GPT_55, GPT_56], state => {
+				expect(state.rolesRows).toEqual([
+					{ kind: "role", role: "task" },
+					{ kind: "separator" },
+					{ kind: "newTaskModel" },
+				]);
+			});
+		});
+
+		test("the mode follows dispatch: live settings that turn picks off win over the operator's on", () => {
+			const operator = Settings.isolated({ task: { perCallModel: "on" } });
+			const live = operator.overlay({ task: { perCallModel: "off" } }, { derived: true });
+			expect(createModelBrowserSource(live).taskModels?.perCallModel).toBe("off");
+			expect(createModelBrowserSource(operator).taskModels?.perCallModel).toBe("on");
+		});
+
+		test("Enter on a per-call model makes it the task role's model", () => {
 			const { hub, onAssign } = taskHub();
-			press(hub, DOWN, DOWN, ENTER); // gpt-5.5, its fallback, gpt-5.6.
-			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "task" });
+			press(hub, DOWN, DOWN, DOWN, ENTER); // The task role, its fallback, gpt-5.5, gpt-5.6.
+			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "task", selector: "openai/gpt-5.6" });
+		});
+
+		test("Enter on a routed entry keeps its @upstream pin, and only that entry is the default", () => {
+			const routed = bundled("openrouter", "anthropic/claude-sonnet-4.5");
+			const pinned = "openrouter/anthropic/claude-sonnet-4.5@anthropic";
+			const settings = Settings.isolated({});
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, ["openrouter/anthropic/claude-sonnet-4.5", pinned]);
+			const { hub, onAssign } = taskHub(settings, [GPT_55, routed]);
+			press(hub, DOWN, DOWN, ENTER); // The task role, then both entries.
+			expect(assignment(onAssign)).toMatchObject({ model: routed, role: "task", selector: pinned });
+			settings.setModelRole("task", pinned);
+			withTaskState(settings, [GPT_55, routed], state => {
+				expect(state.taskModelInfo(pinned).isDefault).toBe(true);
+				expect(state.taskModelInfo("openrouter/anthropic/claude-sonnet-4.5").isDefault).toBe(false);
+			});
 		});
 
 		test("t sets and clears a model's effort cap among the efforts it supports", () => {
 			const { hub, settings, onTaskEffortCeilingChange } = taskHub();
-			press(hub, DOWN, DOWN, "t");
+			press(hub, DOWN, DOWN, DOWN, "t");
 			expect(footer(hub)).toContain("openai/gpt-5.6 effort cap →");
 			expectText(footer(hub), ["[ low ]", "no cap", "max"]);
 			press(hub, ENTER); // The preselected cap is confirmation.
@@ -1226,10 +1280,22 @@ describe("ModelHub", () => {
 			press(hub, "t", RIGHT, ENTER);
 			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", "medium");
 			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual({ "openai/gpt-5.6": "medium" });
-			expect(rowWith(hub, "via smol")).toContain("cap medium");
 			press(hub, "t", LEFT, LEFT, ENTER);
 			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", undefined);
-			expect(rowWith(hub, "via smol")).not.toContain("cap");
+			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual({});
+		});
+
+		test("the cap shown is the one dispatch applies while t still edits the configured entry", () => {
+			const settings = globalSettings();
+			cfgTaskMaxEffort.set(settings, Effort.Low);
+			cfgTaskMaxEffortByModel.set(settings, { "openai/gpt-5.6": "high" });
+			expect(effortCeilingFor(taskEffortCeiling(settings), GPT_56)).toBe(Effort.Low);
+			withTaskState(settings, [GPT_55, GPT_56, MODEL_A], state => {
+				expect(state.taskModelInfo("openai/gpt-5.6").cap).toEqual({ effort: Effort.Low, own: true });
+			});
+			const { hub } = taskHub(settings);
+			press(hub, DOWN, DOWN, DOWN, "t");
+			expectText(footer(hub), ["[ high ]"]);
 		});
 
 		test("t caps a routed entry under its model's provider/id, the key a spawn's ceiling matches", () => {
@@ -1237,28 +1303,20 @@ describe("ModelHub", () => {
 				task: { perCallModel: "on", perCallModelAllow: ["openai/gpt-5.6@azure"] },
 			});
 			const { hub, onTaskEffortCeilingChange } = taskHub(settings);
-			press(hub, "t");
+			press(hub, DOWN, "t");
 			expect(footer(hub)).toContain("openai/gpt-5.6 effort cap →");
 			press(hub, RIGHT, ENTER);
 			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("openai/gpt-5.6", "low");
 			expect(effortCeilingFor(taskEffortCeiling(settings), GPT_56)).toBe(Effort.Low);
-			expect(rowWith(hub, "gpt-5.6@azure")).toContain("cap low");
 			press(hub, "t");
 			expectText(footer(hub), ["[ low ]"]);
 		});
 
-		test("t names the other catalog models its substring key also caps", () => {
+		test("t counts the other catalog models its substring key also caps", () => {
 			const settings = Settings.isolated({ task: { perCallModel: "on", perCallModelAllow: ["openai/gpt-5.5"] } });
-			const onTaskEffortCeilingChange = vi.fn((key: string, effort: Effort | undefined) =>
-				cfgTaskMaxEffortByModel.setEntry(settings, key, effort),
-			);
-			const { hub } = createHub([GPT_55, GPT_55_PRO, GPT_56, MODEL_A], {
-				scoped: true,
-				settings,
-				callbacks: { onTaskEffortCeilingChange },
-			});
-			press(hub, UP, UP, ENTER, "t");
-			expect(footer(hub)).toContain("openai/gpt-5.5 effort cap (also applies to openai/gpt-5.5-pro) →");
+			const { hub } = taskHub(settings, [GPT_55, GPT_55_PRO, GPT_56, MODEL_A]);
+			press(hub, DOWN, "t");
+			expect(footer(hub)).toContain("openai/gpt-5.5 effort cap (also caps 1 other model) →");
 			press(hub, ESC);
 			// A longer key of its own keeps gpt-5.5-pro out of gpt-5.5's reach.
 			cfgTaskMaxEffortByModel.setEntry(settings, "openai/gpt-5.5-pro", "high");
@@ -1266,24 +1324,42 @@ describe("ModelHub", () => {
 			expect(footer(hub)).toContain("openai/gpt-5.5 effort cap →");
 		});
 
-		test("x drops the entry from the allowlist and keeps its fallback chain", () => {
-			const { hub, settings, onTaskModelChange, onFallbackChainChange } = taskHub();
-			press(hub, "x");
-			expect(onTaskModelChange).toHaveBeenCalledWith("openai/gpt-5.5", false);
-			expect(cfgTaskPerCallModelAllow.get(settings)).not.toContain("openai/gpt-5.5");
-			expect(taskRows(hub)[1]).toBe("❯ ○ openai/gpt-5.6 via smol cap low");
-			expect(onFallbackChainChange).not.toHaveBeenCalled();
+		test("on a narrow terminal the reach notice gives way so the selected cap chip stays visible", () => {
+			const settings = Settings.isolated({ task: { perCallModel: "on", perCallModelAllow: ["openai/gpt-5"] } });
+			const models = [bundled("openai", "gpt-5"), bundled("openai", "gpt-5-mini"), bundled("openai", "gpt-5-pro")];
+			const { hub } = taskHub(settings, models);
+			press(hub, DOWN, "t");
+			expect(footer(hub)).toContain("also caps 2 other models");
+			const selected = /\[ [^\]]+ \]/;
+			expect(footer(hub, 80)).toMatch(selected);
+			press(hub, RIGHT, RIGHT);
+			expect(footer(hub, 80)).toMatch(selected);
 		});
 
-		test("f adds to the chain keyed by the model and lands back on Task models", () => {
+		test("x drops the entry from the allowlist", () => {
+			const { hub, settings, onTaskModelChange } = taskHub();
+			press(hub, DOWN, DOWN, "x");
+			expect(onTaskModelChange).toHaveBeenCalledWith("openai/gpt-5.5", false);
+			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(ALLOW.slice(1));
+		});
+
+		test("a list supplied above Global (a runtime override) shows read-only: x and n never claim an edit", () => {
+			const settings = globalSettings();
+			cfgTaskPerCallModelAllow.override(settings, ["openai/gpt-5.6"]);
+			const { hub, onTaskModelChange } = taskHub(settings);
+			expect(screen(hub)).toContain("read-only here");
+			press(hub, DOWN, DOWN, "x", "n");
+			expect(onTaskModelChange).not.toHaveBeenCalled();
+			expect(screen(hub)).not.toContain("Add task model");
+		});
+
+		test("f edits the task role's chain; a per-call model has no chain to edit", () => {
 			const { hub, onFallbackChainChange } = taskHub();
-			press(hub, "f", ..."model-a", ENTER);
-			expect(onFallbackChainChange).toHaveBeenCalledWith("openai/gpt-5.5", ["openai/gpt-5.6", "test/model-a"]);
-			expect(taskRows(hub).slice(1, 4)).toEqual([
-				"● openai/gpt-5.5 task default · via task",
-				"↳ openai/gpt-5.6",
-				"❯ ↳ test/model-a",
-			]);
+			press(hub, DOWN, DOWN, "f");
+			expect(screen(hub)).not.toContain("Adding fallback");
+			press(hub, UP, UP, "f", ..."model-a", ENTER);
+			expect(onFallbackChainChange).toHaveBeenCalledTimes(1);
+			expect(onFallbackChainChange).toHaveBeenCalledWith("task", ["openai/gpt-5.6", "test/model-a"]);
 		});
 
 		test("n adds the picked chat model to the allowlist", () => {
@@ -1291,18 +1367,83 @@ describe("ModelHub", () => {
 			press(hub, "n", ..."model-a", ENTER);
 			expect(onTaskModelChange).toHaveBeenCalledWith("test/model-a", true);
 			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(["test/model-a"]);
-			expect(taskRows(hub).slice(1)).toEqual(["❯ ○ test/model-a no chat role grants it", "+ Add task model…"]);
 		});
 
-		test("opening and browsing Task models leaves an existing config as it was", () => {
-			const { hub, settings, onAssign, onTaskModelChange, onTaskEffortCeilingChange, onFallbackChainChange } =
-				taskHub(Settings.isolated(structuredClone(TASK_CONFIG)));
+		test("a project default role never credits a grant: only operator-owned roles grant per-call picks", () => {
+			const settings = globalSettings();
+			cfgModelRoleStorage.set(settings, "project");
+			settings.setProjectModelRole("default", "test/model-a");
+			withTaskState(settings, [GPT_55, GPT_56, MODEL_A], state => {
+				expect(state.taskModelInfo("test/model-a").grantedBy).toEqual([]);
+			});
+		});
+
+		test("a literal provider/id:level catalog model grants only its own entry, not its base model's", () => {
+			const worker = makeModel("test", "worker");
+			const workerHigh = makeModel("test", "worker:high");
+			const settings = Settings.isolated({});
+			settings.setModelRole("smol", "test/worker:high");
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, ["test/worker", "test/worker:high"]);
+			withTaskState(settings, [worker, workerHigh], state => {
+				expect(state.taskModelInfo("test/worker:high").grantedBy).toEqual(["smol"]);
+				expect(state.taskModelInfo("test/worker").grantedBy).toEqual([]);
+			});
+		});
+
+		test("an entry with tabs or newlines shows one line in the native picker and status; x removes the raw value", async () => {
+			await using ui = await nativeShell();
+			const raw = "test/bad\tname\nrow";
+			const settings = Settings.isolated({});
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, [raw]);
+			const model = makeModel("ollama", "local");
+			const statuses: string[] = [];
+			const ctx = {
+				shell: ui.shell,
+				session: {
+					model,
+					modelRegistry: makeRegistry(() => [model]),
+					scopedModels: [{ model }],
+					effectiveServiceTier: () => undefined,
+					refreshScopedModels: async () => {},
+				},
+				settings,
+				showStatus: (message: string) => statuses.push(message),
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showModelSelector();
+			const picker = ui.node("picker");
+			const shown = (): TspPickerProps => ui.node("picker").p;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "scope", value: "roles" });
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tab", value: "task" });
+			const item = shown().items!.find(candidate => String(candidate.label ?? "").startsWith("test/bad"))!;
+			// Tabs expand to spaces and the newline folds into one; the row stays a single line.
+			expect(String(item.label)).toMatch(/^test\/bad +name row$/);
+			ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: item.id });
+			const remove = shown().actions!.find(action => action.label === "Remove")!;
+			ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: remove.id });
+			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual([]);
+			expect(statuses.at(-1)).toMatch(/^Task models: removed test\/bad +name row;[^\n\t]*$/);
+		});
+
+		test("opening and browsing the task tab leaves an existing config as it was", () => {
+			const settings = globalSettings();
+			const before = {
+				allow: [...cfgTaskPerCallModelAllow.get(settings)],
+				caps: { ...cfgTaskMaxEffortByModel.get(settings) },
+				chains: structuredClone(cfgRetryFallbackChains.get(settings)),
+			};
+			const { hub, onAssign, onTaskModelChange, onTaskEffortCeilingChange, onFallbackChainChange } =
+				taskHub(settings);
 			press(hub, DOWN, DOWN, DOWN, UP, LEFT, DOWN, UP);
 			for (const write of [onAssign, onTaskModelChange, onTaskEffortCeilingChange, onFallbackChainChange])
 				expect(write).not.toHaveBeenCalled();
-			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(TASK_CONFIG.task.perCallModelAllow);
-			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual(TASK_CONFIG.task.maxEffortByModel);
-			expect(cfgRetryFallbackChains.get(settings)).toEqual(TASK_CONFIG.retry.fallbackChains);
+			expect(cfgTaskPerCallModelAllow.get(settings)).toEqual(before.allow);
+			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual(before.caps);
+			expect(cfgRetryFallbackChains.get(settings)).toEqual(before.chains);
 			expect(settings.getModelRole("task")).toBe("openai/gpt-5.5");
 		});
 	});

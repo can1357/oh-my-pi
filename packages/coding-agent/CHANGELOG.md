@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added a Task models scope to `/models` that edits `task.perCallModelAllow`, the `task` role's model, model-keyed `retry.fallbackChains` and `task.maxEffortByModel` caps, and shows which chat roles grant each listed model ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
+- Added a task tab to the Roles view of `/models`: the `task` role with its fallback chain, then the `task.perCallModelAllow` models, where you can add or remove a model, make it the task role's model, set its `task.maxEffortByModel` cap, and see when no chat role grants it ([#21686](https://github.com/can1357/oh-my-pi/pull/21686) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.3] - 2026-12-04
 

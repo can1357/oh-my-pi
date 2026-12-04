@@ -22,9 +22,9 @@ import {
 	MODEL_KIND_TABS,
 	type ModelHubState,
 	NAME_INPUT_HINT,
-	ROLE_TABS,
 	type SidebarEntry,
 	type StripState,
+	TASK_MODEL_STATUS_NOTES,
 } from "../../overlays/pickers/model-hub-state";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { keyLabel } from "../../keys/hints";
@@ -39,6 +39,7 @@ import {
 	hubSidebarRows,
 } from "./hub-frame";
 import { modelBrowserRows, segmentTrack, themeThinkingGlyph } from "./model-browser";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 
 /** What the hub's picker carries in `term`. */
 export type ModelHubTerm = {
@@ -67,18 +68,15 @@ function sidebarStyle(theme: Theme, hub: ModelHubState, entry: SidebarEntry, ind
 		else if (entry.kind === "all") matches = hub.searchTotal;
 	}
 	// Entries a search cannot reach dim but keep their place.
-	const muted =
-		entry.locked === true || matches === 0 || (counts !== null && (entry.kind === "roles" || entry.kind === "task"));
+	const muted = entry.locked === true || matches === 0 || (counts !== null && entry.kind === "roles");
 	const icon =
 		entry.kind === "recent"
 			? symbol("icon.time")
 			: entry.kind === "roles"
 				? symbol("icon.extensionSkill")
-				: entry.kind === "task"
-					? symbol("icon.agents")
-					: entry.kind === "all"
-						? symbol("icon.model")
-						: symbol(muted ? "status.shadowed" : "status.enabled");
+				: entry.kind === "all"
+					? symbol("icon.model")
+					: symbol(muted ? "status.shadowed" : "status.enabled");
 	const frames = theme.symbols.spinnerFrames;
 	const annotation = hub.isRefreshing(entry.providerId)
 		? theme.style("warning", frames[Math.floor(now / 80) % frames.length] ?? "")
@@ -126,10 +124,9 @@ function statusRow(theme: Theme, hub: ModelHubState, width: number): string {
 			text = `Recently used models${scoped}`;
 			break;
 		case "roles":
-			text = "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
-			break;
-		case "task":
-			text = `Task models · ${hub.taskSummary()}`;
+			text = hub.taskView()
+				? `Task models · ${hub.taskSummary()}`
+				: "Model roles — f adds a retry fallback, cleared roles fall back to auto-selection";
 			break;
 		case "provider":
 			text = entry.locked
@@ -163,17 +160,16 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		names.length > 0
 			? `   ${theme.style("dim", "Preset:")} ${active ? theme.style("accent", active) : theme.style("muted", "custom")}  ${theme.style("dim", presetKeys)}`
 			: "";
+	const tabIds = hub.roleTabs();
 	const tabs = segmentTrack(
 		theme,
-		ROLE_TABS.map(tab => (tab === "kind" ? "kinds" : tab)),
-		Math.max(0, ROLE_TABS.indexOf(hub.roleTab)),
+		tabIds.map(tab => (tab === "kind" ? "kinds" : tab)),
+		Math.max(0, tabIds.indexOf(hub.roleTab)),
 	);
 	const taskView = hub.taskView();
 	const lines = [
 		cut(
-			taskView
-				? theme.style("dim", ` ${hub.taskFootnote()}`)
-				: `${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${preset}`,
+			`${theme.style("dim", " Roles:")} ${tabs}  ${theme.style("dim", keyLabels(theme, ["alt+left", "alt+right"]))}${taskView ? "" : preset}`,
 		),
 	];
 	let tagWidth = 0;
@@ -193,7 +189,15 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		const cursor = selected && listFocused ? theme.style("accent", symbol("nav.cursor")) : " ";
 		switch (row.kind) {
 			case "separator":
-				lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
+				if (taskView) {
+					// The task tab's one separator heads the per-call models.
+					const head = " Per-call models · per-call picks don't fall back ";
+					lines.push(
+						cut(
+							`   ${theme.style("dim", head)}${theme.style("border", "─".repeat(Math.max(1, width - 6 - head.length)))}`,
+						),
+					);
+				} else lines.push(`   ${theme.style("border", "─".repeat(Math.max(1, width - 6)))}`);
 				continue;
 			case "newRole":
 			case "newFallback":
@@ -211,30 +215,15 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 			}
 			case "taskModel": {
 				const info = hub.taskModelInfo(row.entry);
-				const missing = info.kind === "exact" && !info.model;
-				const refused = info.kind !== "glob" && info.grantedBy.length === 0;
-				const slash = info.kind === "exact" ? row.entry.lastIndexOf("/") : -1;
-				const tail = row.entry.slice(slash + 1);
-				const name = `${theme.style("dim", row.entry.slice(0, slash + 1))}${selected ? theme.style("accent", tail) : tail}`;
-				const dot = info.isDefault
-					? theme.style("accent", symbol("status.enabled"))
-					: theme.style(missing || refused ? "warning" : "dim", symbol("status.shadowed"));
-				const note = missing
-					? theme.style("warning", "not in catalog")
-					: refused
-						? theme.style("warning", "no chat role grants it")
-						: info.kind === "glob"
-							? theme.style("dim", "glob")
-							: theme.style("dim", `via ${info.grantedBy.join(", ")}`);
-				const notes = info.isDefault
-					? `${theme.style("accent", "task default")}${theme.style("dim", " · ")}${note}`
-					: note;
-				const right = info.cap ? theme.style(info.cap.own ? "accent" : "dim", `cap ${info.cap.effort}`) : "";
-				let line = ` ${cursor} ${dot} ${name}  ${notes}`;
-				const lineWidth = visibleWidth(line);
-				if (right && lineWidth + visibleWidth(right) + 2 <= width)
-					line = `${line}${" ".repeat(width - lineWidth - visibleWidth(right) - 1)}${right}`;
-				lines.push(finishRow(theme, line, width, hovered));
+				const warning = info.status === "granted" ? undefined : TASK_MODEL_STATUS_NOTES[info.status].long;
+				// The raw entry stays the key for removal; only its label is cleaned for the terminal.
+				const entryLabel = sanitizeDisplaySingleLine(row.entry);
+				const slash = info.kind === "exact" ? entryLabel.lastIndexOf("/") : -1;
+				const tail = entryLabel.slice(slash + 1);
+				const value = `${theme.style("dim", entryLabel.slice(0, slash + 1))}${selected ? theme.style("accent", tail) : tail}`;
+				const note = warning ? theme.style("warning", `  ${warning}`) : "";
+				const dot = theme.style(warning ? "warning" : "dim", symbol("status.shadowed"));
+				lines.push(finishRow(theme, ` ${cursor} ${dot} ${value}${note}`, width, hovered));
 				continue;
 			}
 			case "chainKey": {
@@ -296,7 +285,8 @@ function rolesView(theme: Theme, hub: ModelHubState, width: number, rows: number
 		lines.push(cut(theme.style("dim", `   ${parts.join("   ")}`)));
 	}
 	while (lines.length < rows - 1) lines.push("");
-	if (rows >= 2 && !taskView) {
+	if (rows >= 2 && taskView) lines[rows - 1] = cut(theme.style("dim", `  ${hub.taskFootnote()}`));
+	else if (rows >= 2) {
 		const cycleKey = keyLabel(theme, "ctrl+p");
 		if (cycle.length > 0) {
 			const selectedRow = hub.rolesRows[hub.roleIndex];
@@ -412,9 +402,7 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		return `${enter} ${pick} · ${browse}`;
 	}
 	const entry = hub.activeEntry();
-	if (entry.kind === "task" && hub.focus !== "list")
-		return `${upDown} providers · ${enterRight} task models · ${cancel} close`;
-	if (entry.kind === "roles" || entry.kind === "task") {
+	if (entry.kind === "roles") {
 		const presets = hub.presets().names.length > 0;
 		if (hub.focus !== "list")
 			return `${upDown} providers · ${enterRight} roles · ${kind} tabs${presets ? ` · ${keyLabels(theme, ["ctrl+left", "ctrl+right"])} preset` : ""} · ${cancel} close`;
@@ -429,8 +417,9 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		}
 		if (row?.kind === "taskModel") {
 			const exact = hub.taskModelInfo(row.entry).model !== undefined;
-			const edits = exact ? `${enter} task default · t effort cap · f add fallback · ` : "";
-			return `${upDown} rows · ${edits}x remove · n add model${compaction} · ${left} providers`;
+			const edits = exact ? `${enter} task default · t effort cap · ` : "";
+			const list = hub.taskAllowEditable() ? "x remove · n add model" : "list is read-only";
+			return `${upDown} rows · ${edits}${list}${compaction} · ${kind} tabs`;
 		}
 		if (row?.kind === "newTaskModel") return `${upDown} rows · ${enter} add a task model · ${left} providers`;
 		if (row?.kind === "chainKey")
@@ -488,11 +477,13 @@ export function stripRow(
 	}
 	const symbol = (key: string): string => theme.symbols.symbol(key);
 	const chips = strip.chips.map(chip => spansText(theme, hub.chipSpans(chip, symbol)));
-	const start = hubChipWindowStart(
-		chips.map(chip => visibleWidth(` ${chip} `)),
-		strip.index,
-		Math.max(1, width - visibleWidth(prefix)),
-	);
+	const widths = chips.map(chip => visibleWidth(` ${chip} `));
+	// The prefix (a long key plus its reach notice) never crowds out the selected chip: keep room for
+	// the widest chip in brackets behind a `… ` marker, so the chip Enter saves stays visible.
+	const reserve = Math.max(0, ...widths) + 2 + 3;
+	if (visibleWidth(prefix) > width - reserve)
+		prefix = `${truncate(prefix, Math.max(1, width - reserve - 1), theme.symbols.ellipsis)} `;
+	const start = hubChipWindowStart(widths, strip.index, Math.max(1, width - visibleWidth(prefix)));
 	return hubChipRow(theme, width, prefix, chips, strip.index, start);
 }
 

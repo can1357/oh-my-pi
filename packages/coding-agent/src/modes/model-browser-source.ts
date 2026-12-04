@@ -15,8 +15,8 @@ import { getPerCallModelAdvertisement } from "../task/model-approval";
 import {
 	cfgTaskMaxEffort,
 	cfgTaskMaxEffortByModel,
-	cfgTaskPerCallModel,
 	cfgTaskPerCallModelAllow,
+	perCallModelEnabled,
 	taskEffortCeiling,
 } from "../task/settings";
 import { effortCeilingFor } from "../thinking/levels";
@@ -85,10 +85,22 @@ export function createModelBrowserSource(
 		// Grants come from the operator's layers: project settings can only narrow them.
 		taskModels: {
 			get perCallModel() {
-				return cfgTaskPerCallModel.get(settings.grantAuthority());
+				return perCallModelEnabled(settings, "task")
+					? "on"
+					: perCallModelEnabled(settings, "eval")
+						? "eval"
+						: "off";
 			},
 			get allow() {
 				return cfgTaskPerCallModelAllow.get(settings.grantAuthority());
+			},
+			get liveAllow() {
+				return cfgTaskPerCallModelAllow.get(settings);
+			},
+			get allowShadowedBy() {
+				// Runtime and `--config` layers rank above project and Global, so the live provenance names them.
+				const provenance = settings.getProvenance(cfgTaskPerCallModelAllow);
+				return provenance === "overlay" || provenance === "runtime" ? provenance : undefined;
 			},
 			get maxEffortByModel() {
 				return cfgTaskMaxEffortByModel.get(settings);
