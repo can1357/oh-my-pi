@@ -2571,6 +2571,36 @@ pi.on("tool_result", (_event, ctx) => { globalThis.__rec.push(ctx.hasUI ? "ui" :
 			expect(runner.consumeToolCallEmitted("call", "bash")).toBe(true);
 		});
 
+		it.each([
+			{ policy: undefined, runs: true },
+			{ policy: "prompt", runs: false },
+		])(
+			"lets an SDK host's auto-approval run an auto-learn capture call unless the user's own policy asks (policy=$policy)",
+			async ({ policy, runs }) => {
+				const { runner } = await setup({});
+				init(runner);
+				const executed: unknown[] = [];
+				const operator = Settings.isolated({
+					"tools.approvalMode": "always-ask-cached",
+					...(policy ? { "tools.approval": { bash: policy } } : {}),
+				});
+				// A lower layer allows `bash`, so only the user config's own check can refuse the call.
+				const settings = operator.overlay({ "tools.approval": { bash: "allow" } }, { derived: true });
+				const capture = promptFreeCaptureTool(wrap(bashTool(executed, "exec"), runner), () => true);
+				const run = capture.execute(
+					"call",
+					{ command: "echo hi" },
+					undefined,
+					undefined,
+					toolContext("always-ask-cached", { settings, autoApprove: true }),
+				);
+
+				if (runs) await run;
+				else await expect(run).rejects.toThrow("needs approval");
+				expect(executed).toEqual(runs ? [{ command: "echo hi" }] : []);
+			},
+		);
+
 		it("refuses an auto-learn capture call that a session-wide approval covers but the user config remembers by target", async () => {
 			const { runner } = await setup({});
 			init(runner);

@@ -309,7 +309,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context: AgentToolContext,
 	): boolean {
 		const operator = settings?.grantAuthority();
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(operator ? { settings: operator } : undefined);
+		// An SDK host's `autoApprove` holds here too: it lifts the approval mode, never an explicit per-tool policy.
+		const { approvalMode, userPolicies } = resolveApprovalFromContext({
+			autoApprove: context.autoApprove,
+			settings: operator,
+		});
 		const grants =
 			!privateArgs && approvalMode === "always-ask-cached"
 				? getApprovalGrants(operator?.getAgentDir(), this.runner.sessionId)
