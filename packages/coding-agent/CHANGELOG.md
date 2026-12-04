@@ -13,7 +13,7 @@
 
 ### Fixed
 
-- Fixed terminal prompt navigation (OSC 133) losing every earlier prompt after a display reset: Alt+L, Ctrl+T, Ctrl+Shift+O, a theme change or compaction cleared the scrollback and wrote it back without the prompt marks. VS Code is unchanged, since it keeps the prompts a clear erased ([#21752](https://github.com/can1357/oh-my-pi/pull/21752) by [@rafi](https://github.com/rafi))
+- Fixed terminal prompt navigation (OSC 133) losing earlier prompts after a display reset (Alt+L, Ctrl+T, Ctrl+Shift+O, theme change, compaction); VS Code is unchanged ([#21752](https://github.com/can1357/oh-my-pi/pull/21752) by [@rafi](https://github.com/rafi))
 - Fixed pasting a Chinese or other non-Latin sentence with an English word in it (`为什么我的Docker容器启动之后马上就退出了`) opening the "Secret detected" dialog as a high-entropy token ([#21845](https://github.com/can1357/oh-my-pi/issues/21845))
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
