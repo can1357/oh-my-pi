@@ -7,6 +7,8 @@
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -50,8 +52,14 @@ interface MessagesRequest {
 	tool_choice?: unknown;
 }
 
-/** A streamed reply of one content block, the endpoint's `turn`th. */
-function streamedAnswer(turn: number, block: Record<string, unknown>, deltas: unknown[], stopReason: string): Response {
+/** A streamed reply of one content block, the endpoint's `turn`th, to a request of `inputTokens` uncached tokens. */
+function streamedAnswer(
+	turn: number,
+	block: Record<string, unknown>,
+	deltas: unknown[],
+	stopReason: string,
+	inputTokens = 10,
+): Response {
 	const events = [
 		{
 			type: "message_start",
@@ -63,7 +71,12 @@ function streamedAnswer(turn: number, block: Record<string, unknown>, deltas: un
 				model: "claude",
 				stop_reason: null,
 				stop_sequence: null,
-				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+				usage: {
+					input_tokens: inputTokens,
+					output_tokens: 0,
+					cache_read_input_tokens: 0,
+					cache_creation_input_tokens: 100,
+				},
 			},
 		},
 		{ type: "content_block_start", index: 0, content_block: block },
@@ -170,6 +183,8 @@ function expectEachContinuesWithSettings(requests: MessagesRequest[]): void {
 interface ProcessOptions extends Omit<Partial<CreateAgentSessionOptions>, "settings"> {
 	/** The gateway's model the session runs on; claude-opus-5-5 unless given. */
 	modelId?: string;
+	/** Compat flags over the gateway model's own. */
+	compat?: Partial<Model<"anthropic-messages">["compat"]>;
 	settings?: Record<string, unknown>;
 }
 
@@ -181,7 +196,7 @@ async function runProcess(
 	dir: TempDir,
 	sessionFile: string | undefined,
 	steps: (session: AgentSession) => Promise<void>,
-	{ modelId = "claude-opus-5-5", settings, ...options }: ProcessOptions = {},
+	{ modelId = "claude-opus-5-5", compat, settings, ...options }: ProcessOptions = {},
 ): Promise<string> {
 	await Bun.write(dir.join("models.yml"), MODELS_YML);
 	const authStorage = createInMemoryAuthStorage();
@@ -189,6 +204,10 @@ async function runProcess(
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const model = modelRegistry.find("anthropic", modelId);
 	if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+	if (compat) {
+		if (!isAnthropicMessagesModel(model)) throw new Error(`Expected the gateway's Anthropic ${modelId}`);
+		model.compat = { ...model.compat, ...compat };
+	}
 	const sessionManager = sessionFile
 		? await SessionManager.open(sessionFile)
 		: SessionManager.create(dir.path(), dir.join("sessions"));
@@ -945,4 +964,97 @@ it("a reply that wrote text before the user stopped it is not described as empty
 it("a hidden message keeps its role after an empty error turn", async () => {
 	const requests = await promptsAfterStoppedReply(turn => (turn === 1 ? emptyRateLimit() : answer(turn)), failsEmpty);
 	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+/**
+ * Process options under which a run whose reply goes over 20,000 tokens makes the session compact on its own after the
+ * run, through the provider-native lane on Anthropic's Messages route (as on Bedrock) rather than `session.compact()`.
+ */
+const AUTOMATIC_NATIVE_COMPACTION: ProcessOptions = {
+	compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+	settings: {
+		"compaction.enabled": true,
+		"compaction.asyncEnabled": false,
+		"compaction.autoContinue": false,
+		"compaction.methodOrder": ["remote"],
+		"compaction.keepRecentTokens": 1,
+		"compaction.thresholdTokens": 20_000,
+		"contextPromotion.enabled": false,
+	},
+};
+
+// A run on claude-haiku-5-5, which takes per-message effort, thinks at `high`, and the next run thinks with thinking off.
+// Its reply makes the session compact on its own over a prefix whose effort control still holds `high`: the
+// compaction request must send thinking off, as the request before it did, not the effort that control left in force.
+it("an automatic native compaction after a run with thinking off sends thinking off", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-compaction-off-");
+	const requests = mockMessagesFetch(turn =>
+		turn === 3
+			? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+			: streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: `seen ${turn}` }],
+					"end_turn",
+					turn === 2 ? 24_000 : 10,
+				),
+	);
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("task");
+			session.setThinkingLevel(ThinkingLevel.Off);
+			await session.prompt("next task");
+			await session.waitForIdle();
+		},
+		{ modelId: "claude-haiku-5-5", ...AUTOMATIC_NATIVE_COMPACTION },
+	);
+
+	expect(requests).toHaveLength(3);
+	const [, prompted, compaction] = requests;
+	// Preconditions: the second run sends thinking off, and the third request is the compaction the session started on
+	// its own.
+	expect(prompted?.thinking).toEqual({ type: "disabled" });
+	expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+	expect(compaction?.thinking).toEqual(prompted?.thinking);
+}, 60_000);
+
+// A run whose reply puts the session over its compaction threshold compacts on its own after the run, through the
+// automatic path rather than `session.compact()`. On claude-sonnet-4-5, standing in for a budget-thinking model that
+// compacts on Anthropic's Messages route (as Bedrock's Sonnet does), the compaction request sends the summarized prefix
+// as the run sent it, so it reads the run's cached prompt only with the run's `thinkingBudgets.low` budget.
+it("an automatic compaction on a budget-thinking model sends the main loop's thinking budget", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-auto-compaction-budget-");
+	const requests = mockMessagesFetch(turn =>
+		turn === 1
+			? streamedAnswer(
+					turn,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: "seen 1" }],
+					"end_turn",
+					24_000,
+				)
+			: streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction"),
+	);
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("task");
+			await session.waitForIdle();
+		},
+		{ modelId: "claude-sonnet-4-5", ...AUTOMATIC_NATIVE_COMPACTION },
+	);
+
+	expect(requests).toHaveLength(2);
+	const [prompted, compaction] = requests;
+	// Preconditions: the run thinks on the `thinkingBudgets.low` budget, and the second request is the compaction the
+	// session started on its own.
+	expect(prompted?.thinking).toMatchObject({ budget_tokens: 2048 });
+	expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+	expectContinues(prompted, compaction);
+	expect(compaction?.thinking).toEqual(prompted?.thinking);
 }, 60_000);
