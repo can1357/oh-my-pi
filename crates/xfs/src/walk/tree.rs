@@ -217,7 +217,10 @@ struct Frame {
 	/// of [`MAX_OPEN_DIRS`] keeps it closed, and once it is lost.
 	dir:      Option<Arc<Dir>>,
 	/// Identity of `dir`, recorded when the window closed it, to check the
-	/// handle the walk takes back ([`Cx::reopen`], [`Cx::hold`]).
+	/// handle the walk takes back ([`Cx::reopen`], [`Cx::hold`]). `None` when
+	/// it could not be read, and for a provider directory: the walk then opens
+	/// the directory again by path without that check before it opens a
+	/// subdirectory.
 	id:       Option<FileId>,
 	/// Another directory stood at this one's path when the walk took its
 	/// handle back: no subdirectory of it is opened again.
@@ -594,7 +597,10 @@ impl Drop for Stack {
 /// returns there, through its child's `..` ([`Cx::reopen`]), else by path
 /// before it opens a subdirectory there ([`Cx::hold`]), each time only with
 /// the recorded identity. So every directory opens relative to its parent
-/// however deep the tree, and deep trees cannot exhaust descriptors.
+/// however deep the tree, and deep trees cannot exhaust descriptors. A
+/// directory whose identity cannot be read closes all the same, and the walk
+/// opens it again by path without the check; provider directories, which are
+/// paths, keep only this many the same way.
 pub(crate) const MAX_OPEN_DIRS: usize = 64;
 
 /// Where a [`Tree`] is in its traversal.
@@ -900,27 +906,27 @@ impl Tree {
 	}
 
 	/// Pushes `frame`, the new deepest directory. Past [`MAX_OPEN_DIRS`] open
-	/// handles the shallowest directory below the root that keeps one closes
-	/// it, recording its identity to check the handle the walk takes back. A
-	/// handle whose identity cannot be read stays open: nothing could check
-	/// the directory the walk would get back.
+	/// directories the shallowest one below the root that keeps one closes
+	/// it. A host directory records its identity first, to check the handle
+	/// the walk takes back; one whose identity cannot be read, and a provider
+	/// directory, record none, and [`Cx::hold`] opens them again by path
+	/// without the check.
 	async fn push(&mut self, frame: Frame) {
 		let stack = &mut self.stack.0;
 		stack.push(frame);
-		if self.cx.open_dirs <= MAX_OPEN_DIRS || !self.cx.fs.is_native() {
+		if self.cx.open_dirs <= MAX_OPEN_DIRS {
 			return;
 		}
 		// The frames without a handle are the shallowest below the root: they
 		// give it up shallowest first and take it back deepest first.
 		let index = 1 + stack[1..].partition_point(|frame| frame.dir.is_none());
 		let frame = &mut stack[index];
-		let Some(dir) = frame.dir.as_deref() else {
+		let Some(dir) = frame.dir.take() else {
 			return;
 		};
-		if let Ok(id) = self.cx.session.identify_dir(dir).await {
-			frame.dir = None;
-			frame.id = Some(id);
-			self.cx.open_dirs -= 1;
+		self.cx.open_dirs -= 1;
+		if self.cx.fs.is_native() {
+			frame.id = self.cx.session.identify_dir(&dir).await.ok();
 		}
 	}
 }
@@ -1098,25 +1104,28 @@ impl Cx {
 	/// Gives `parent` back the handle the window closed, when
 	/// [`Cx::reopen`] did not, before the walk opens one of its
 	/// subdirectories: by path, and taken only with the identity `parent`
-	/// recorded. An open that fails fails only the subdirectory being
-	/// entered, and the next one tries again. Another directory there means
-	/// `parent` was moved or replaced while the walk was below it: it is
-	/// lost, and no subdirectory of it is opened, a link followed under
-	/// [`Follow::Always`] included.
+	/// recorded. A directory with no recorded identity is opened again by
+	/// path without the check. An open that fails fails only the
+	/// subdirectory being entered, and the next one tries again. Another
+	/// directory there means `parent` was moved or replaced while the walk
+	/// was below it: it is lost, and no subdirectory of it is opened, a link
+	/// followed under [`Follow::Always`] included.
 	async fn hold(&mut self, parent: &mut Frame) -> io::Result<()> {
 		if parent.lost {
 			return Err(moved());
 		}
-		let (None, Some(id)) = (&parent.dir, parent.id) else {
+		if parent.dir.is_some() {
 			return Ok(());
-		};
+		}
 		#[cfg(test)]
 		self.by_path.fetch_add(1, Ordering::Relaxed);
 		let dir = self
 			.session
 			.open_dir(as_path(&self.abs[..parent.own_abs]))
 			.await?;
-		if self.session.identify_dir(&dir).await? != id {
+		if let Some(id) = parent.id
+			&& self.session.identify_dir(&dir).await? != id
+		{
 			parent.lost = true;
 			return Err(moved());
 		}
