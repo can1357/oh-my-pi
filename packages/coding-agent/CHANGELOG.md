@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With symlinked ancestors, LSP rename reports that the link itself moved rather than its target, and a dangling final symlink is moved instead of being reported missing.
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
