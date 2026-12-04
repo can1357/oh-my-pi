@@ -2830,18 +2830,28 @@ fn background_gesture(
 			let Some((control, before)) = tracked else {
 				return Ok(());
 			};
+			// The value under `at` on a native control's straight-line scale; a
+			// vertical scroll bar runs from the top.
+			let scale = |at: CGPoint| {
+				control.frame.zip(control.range).map(|(frame, range)| {
+					let value = slider_value_at(frame, range, control.vertical, at);
+					if control.vertical && control.role == "AXScrollBar" {
+						range.0 + range.1 - value
+					} else {
+						value
+					}
+				})
+			};
 			let drag = TrackedDrag {
 				role: &control.role,
 				before,
 				range: control.range,
-				target: control.frame.zip(control.range).map(|(frame, range)| {
-					let target = slider_value_at(frame, range, control.vertical, end);
-					if control.vertical && control.role == "AXScrollBar" {
-						range.0 + range.1 - target
-					} else {
-						target
-					}
-				}),
+				tolerance: control
+					.frame
+					.zip(control.range)
+					.map_or(0.0, |(frame, range)| value_tolerance(frame, range, control.vertical)),
+				pressed: scale(start),
+				target: scale(end),
 				moved: control.movement(end.x - start.x, end.y - start.y) >= 1.0,
 			};
 			let steppable = control.steps.zip(control.range);
@@ -2856,13 +2866,7 @@ fn background_gesture(
 					};
 					let target = slider_value_at(frame, range, control.vertical, end);
 					let pressed = slider_value_at(frame, range, control.vertical, start);
-					// `SLIDER_POSITION_TOLERANCE` pixels, in the slider's values.
-					let tolerance = (range.1 - range.0) * SLIDER_POSITION_TOLERANCE
-						/ if control.vertical {
-							frame.height
-						} else {
-							frame.width
-						};
+					let tolerance = value_tolerance(frame, range, control.vertical);
 					// A slider with no thumb position: the point on its track under
 					// the path's end. Hit-testing it makes Chromium publish what the
 					// drag did to the value
@@ -3439,15 +3443,20 @@ fn drag_session_outcome(
 /// ([`ax::drag_control::Control`]), as [`drag_check`] and
 /// [`tracked_drag_outcome`] judge it.
 struct TrackedDrag<'a> {
-	role:   &'a str,
+	role:      &'a str,
 	/// The control's value before the press.
-	before: f64,
+	before:    f64,
 	/// Its `AXMinValue` and `AXMaxValue`, when it publishes both.
-	range:  Option<(f64, f64)>,
-	/// The value under the release on the control's straight-line scale.
-	target: Option<f64>,
+	range:     Option<(f64, f64)>,
+	/// `SLIDER_POSITION_TOLERANCE` pixels along its track, in its values
+	/// ([`value_tolerance`]); 0 without `target`.
+	tolerance: f64,
+	/// The value under the press on a native control's straight-line scale.
+	pressed:   Option<f64>,
+	/// The value under the release on a native control's straight-line scale.
+	target:    Option<f64>,
 	/// The path ends at least a pixel along its track from where it started.
-	moved:  bool,
+	moved:     bool,
 }
 
 /// What a left drag that started on a control publishing its position does
@@ -3467,21 +3476,45 @@ enum DragCheck {
 }
 
 fn drag_check(drag: &TrackedDrag<'_>, keys_held: bool, steppable: bool) -> DragCheck {
-	// A track press can move a slider even when it starts at its maximum.
-	// Web sliders may run the other way: their thumb is checked after release.
-	let pinned = !steppable
+	// A native control pushed against the end it sat at need not change.
+	let at_limit = drag
+		.range
+		.zip(drag.target)
+		.is_some_and(|((min, max), target)| {
+			(drag.before >= max && target >= max) || (drag.before <= min && target <= min)
+		});
+	// Nor need a native slider whose release lies within a few pixels of its
+	// value and of its press: it ends near `before` whether the press set it
+	// (a track press) or dragged its knob from where it was grabbed. A scroll
+	// bar's track press pages instead, so it gets no such allowance.
+	let within = |value: f64| (drag.before - value).abs() <= drag.tolerance;
+	let sub_step = drag.role == "AXSlider"
 		&& drag
-			.range
-			.zip(drag.target)
-			.is_some_and(|((min, max), target)| {
-				(drag.before >= max && target >= max) || (drag.before <= min && target <= min)
+			.target
+			.zip(drag.pressed)
+			.is_some_and(|(target, pressed)| {
+				within(target) && (target - pressed).abs() <= drag.tolerance
 			});
-	if !drag.moved || pinned {
+	// A track press can move a web slider even at its limit, and it may run
+	// the other way: its thumb is checked after release.
+	if !drag.moved || (!steppable && (at_limit || sub_step)) {
 		DragCheck::Done
 	} else if steppable && !keys_held {
 		DragCheck::StepOn
 	} else {
 		DragCheck::Confirm
+	}
+}
+
+/// `SLIDER_POSITION_TOLERANCE` pixels along a slider spanning `frame` with
+/// values `range`, in its values; 0 for a frame with no length.
+fn value_tolerance(frame: AxBounds, (min, max): (f64, f64), vertical: bool) -> f64 {
+	let length = if vertical { frame.height } else { frame.width };
+	let tolerance = (max - min) * SLIDER_POSITION_TOLERANCE / length;
+	if tolerance.is_finite() {
+		tolerance
+	} else {
+		0.0
 	}
 }
 
@@ -3721,10 +3754,15 @@ fn slider_press_check<'a>(
 /// value the page's own scale has there, whichever way the slider runs, and a
 /// value that then moves and holds ([`held`]) is reported as read. A slider
 /// still unchanged is left where it reads when the pointer moved it (`Left`),
-/// or when the drag changed its value to either value the release can mean
-/// (`target`, or its mirror on a slider that runs the other way); a value it
-/// had before the drag is no evidence either way. Otherwise the call throws
-/// `InputFailed`. Returns the note the drag's result carries.
+/// when the drag changed it or the press was sent and it reads `target`, or
+/// when the drag changed its value to the mirror of `target` (a slider that
+/// runs the other way). At `target` after the press it is where a
+/// left-to-right slider belongs (a slider at its maximum dragged past its
+/// end); one that runs the other way would have taken the press to the
+/// mirror. Without the press, nothing hit-tested the slider, so Chromium may
+/// still publish the value it had before the drag. Still at the mirror is no
+/// evidence either way. Otherwise the call throws `InputFailed`. Returns the
+/// note the drag's result carries.
 fn finish_thumbless_drag(
 	window: &DesktopWindow,
 	role: &str,
@@ -3758,10 +3796,11 @@ fn finish_thumbless_drag(
 		}
 	}
 	let changed = !matches!(after, AfterWebDrag::Unsure) && at != before;
-	let at_release = [target, range.0 + range.1 - target]
-		.iter()
-		.any(|release| (at - release).abs() <= tolerance);
-	if matches!(after, AfterWebDrag::Left(_)) || (changed && at_release) {
+	let at_release = |release: f64| (at - release).abs() <= tolerance;
+	if matches!(after, AfterWebDrag::Left(_))
+		|| ((changed || pressed_end) && at_release(target))
+		|| (changed && at_release(range.0 + range.1 - target))
+	{
 		return Ok(Some(left_note(role, at, target, tolerance)));
 	}
 	Err(slider_direction_refusal(window, role, at, pressed_end, changed))
@@ -9495,23 +9534,63 @@ mod tests {
 
 	#[test]
 	fn a_drag_on_a_control_publishing_its_position_is_judged_only_when_it_could_move() {
-		let drag = |before, target, moved| TrackedDrag {
-			role: "AXSlider",
+		// A 0-100 control a pixel per 0.25, pressed at `pressed` and released
+		// at `target` on its straight-line scale.
+		let drag = |role, before, pressed, target, moved| TrackedDrag {
+			role,
 			before,
 			range: Some((0.0, 100.0)),
+			tolerance: 1.0,
+			pressed: Some(pressed),
 			target: Some(target),
 			moved,
 		};
-		assert_eq!(drag_check(&drag(0.0, 75.0, true), false, true), DragCheck::StepOn);
-		assert_eq!(drag_check(&drag(0.0, 75.0, true), true, true), DragCheck::Confirm);
-		assert_eq!(drag_check(&drag(0.0, 75.0, true), false, false), DragCheck::Confirm);
-		// Native sliders at the release's limit, or with no motion along
+		let slider = |before, target, moved| drag("AXSlider", before, before, target, moved);
+		assert_eq!(drag_check(&slider(0.0, 75.0, true), false, true), DragCheck::StepOn);
+		assert_eq!(drag_check(&slider(0.0, 75.0, true), true, true), DragCheck::Confirm);
+		assert_eq!(drag_check(&slider(0.0, 75.0, true), false, false), DragCheck::Confirm);
+		// Native controls at the release's limit, or with no motion along
 		// their track, need no change. A web slider's direction is not known.
-		assert_eq!(drag_check(&drag(100.0, 100.0, true), false, false), DragCheck::Done);
-		assert_eq!(drag_check(&drag(0.0, 0.0, true), false, false), DragCheck::Done);
-		assert_eq!(drag_check(&drag(100.0, 100.0, true), false, true), DragCheck::StepOn);
-		assert_eq!(drag_check(&drag(40.0, 75.0, false), false, false), DragCheck::Done);
-		assert_eq!(drag_check(&drag(100.0, 0.0, true), false, false), DragCheck::Confirm);
+		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(0.0, 0.0, true), false, false), DragCheck::Done);
+		assert_eq!(
+			drag_check(&drag("AXScrollBar", 100.0, 70.0, 100.0, true), false, false),
+			DragCheck::Done
+		);
+		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, true), DragCheck::StepOn);
+		assert_eq!(drag_check(&slider(40.0, 75.0, false), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(100.0, 0.0, true), false, false), DragCheck::Confirm);
+		// A native slider pressed and released within the tolerance of its
+		// value (a drag shorter than its step) need not change it; one
+		// released past it must.
+		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(50.0, 51.5, true), false, false), DragCheck::Confirm);
+		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, true), DragCheck::StepOn);
+		// A knob grabbed off-centre and dragged back over its value moves it
+		// by the pointer's travel: 48 to 50.75 takes 50 to about 52.75.
+		assert_eq!(
+			drag_check(&drag("AXSlider", 50.0, 48.0, 50.75, true), false, false),
+			DragCheck::Confirm
+		);
+		// A scroll bar's thumb grabbed below its value and dragged up to it
+		// scrolls on; its track press pages, so it gets no allowance.
+		assert_eq!(
+			drag_check(&drag("AXScrollBar", 50.0, 30.0, 50.0, true), false, false),
+			DragCheck::Confirm
+		);
+		assert_eq!(
+			drag_check(&drag("AXScrollBar", 50.0, 50.0, 50.5, true), false, false),
+			DragCheck::Confirm
+		);
+	}
+
+	#[test]
+	fn a_slider_tolerance_is_four_pixels_along_its_track_in_its_values() {
+		let frame = AxBounds { x: 0.0, y: 0.0, width: 400.0, height: 16.0 };
+		assert_eq!(value_tolerance(frame, (0.0, 100.0), false), 1.0);
+		assert_eq!(value_tolerance(frame, (0.0, 100.0), true), 25.0);
+		let flat = AxBounds { x: 0.0, y: 0.0, width: 0.0, height: 16.0 };
+		assert_eq!(value_tolerance(flat, (0.0, 100.0), false), 0.0);
 	}
 
 	#[test]
@@ -9520,11 +9599,13 @@ mod tests {
 		// The thumb is at 100, but the press at 20% and release at 30%
 		// should move it down, despite the pointer moving right.
 		let drag = TrackedDrag {
-			role:   "AXSlider",
-			before: 100.0,
-			range:  Some((0.0, 100.0)),
-			target: Some(slider_value_at(frame, (0.0, 100.0), false, CGPoint::new(30.0, 8.0))),
-			moved:  true,
+			role:      "AXSlider",
+			before:    100.0,
+			range:     Some((0.0, 100.0)),
+			tolerance: value_tolerance(frame, (0.0, 100.0), false),
+			pressed:   Some(slider_value_at(frame, (0.0, 100.0), false, CGPoint::new(20.0, 8.0))),
+			target:    Some(slider_value_at(frame, (0.0, 100.0), false, CGPoint::new(30.0, 8.0))),
+			moved:     true,
 		};
 		assert_eq!(drag_check(&drag, false, false), DragCheck::Confirm);
 		assert_eq!(drag_check(&drag, false, true), DragCheck::StepOn);
@@ -9684,6 +9765,40 @@ mod tests {
 			assert!(error.message.contains("reads 25 through accessibility"), "{}", error.message);
 			assert!(error.message.contains("no change was observed"), "{}", error.message);
 		}
+	}
+
+	#[test]
+	fn a_thumbless_slider_already_at_the_release_is_left_there() {
+		// A range input at its maximum, dragged past its end: neither the drag
+		// nor the press at the end changes it, and it reads the straight-line
+		// value under the release, where a left-to-right slider belongs (one
+		// that runs the other way would have gone to 0).
+		let finish = |pressable: bool| {
+			let presses = Cell::new(0);
+			let outcome = finish_thumbless_drag(
+				&background_window("Chromium"),
+				"AXSlider",
+				(100.0, 100.0, 4.0),
+				(0.0, 100.0),
+				AfterWebDrag::Unsure,
+				pressable.then_some(|| {
+					presses.update(|n| n + 1);
+					Ok(())
+				}),
+				|| Some(100.0),
+				|_| {},
+			);
+			(outcome, presses.get())
+		};
+		let (outcome, presses) = finish(true);
+		assert_eq!(outcome.unwrap().as_deref(), Some("the AXSlider reads 100"));
+		assert_eq!(presses, 1);
+		// With no press (nothing slider-like under the path's end), nothing
+		// hit-tested it either: 100 may be the value Chromium still publishes
+		// from before the drag, so it is not passed off as the release.
+		let error = finish(false).0.unwrap_err();
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		assert!(error.message.contains("no change was observed"), "{}", error.message);
 	}
 
 	#[test]
@@ -9868,6 +9983,8 @@ mod tests {
 			role: "AXSlider",
 			before,
 			range: Some((0.0, 100.0)),
+			tolerance: 1.0,
+			pressed: Some(0.0),
 			target: Some(100.0),
 			moved: true,
 		};
