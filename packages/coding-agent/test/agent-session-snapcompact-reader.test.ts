@@ -299,6 +299,22 @@ describe("snapcompact archive read by another model", () => {
 		expectOriginalIntact(reader);
 	});
 
+	it("sends DeepSeek V4.1 Flash the frames of an archive with no kept source text", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const { archive } = await seedArchive(sessionManager);
+		// Written before `Archive.text` (or by an extension): its middle exists only as frames.
+		const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+		const stored = entry?.type === "compaction" ? entry.preserveData?.[snapcompact.PRESERVE_KEY] : undefined;
+		if (!stored) throw new Error("Expected a stored snapcompact archive");
+		delete (stored as snapcompact.Archive).text;
+		const { session, mock } = startSession(sessionManager, deepseekFlash);
+
+		await session.prompt("Continue.");
+		const { text, images } = requestContent(mock.calls.at(-1)?.context.messages);
+		expect(images).toEqual(archive.frames.map(frame => frame.data));
+		expect(text).toContain(FRAME_LEGEND);
+	});
+
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
 		const sessionManager = SessionManager.inMemory();
 		await seedArchive(sessionManager);
@@ -365,7 +381,7 @@ describe("snapcompact archive read by another model", () => {
 			session.subscribe(event => {
 				if (event.type === "auto_compaction_start") attempts++;
 			});
-			let seen: typeof atRequest | undefined;
+			let seen: { attempts: number; compactions: number } | undefined;
 			mock.push(() => {
 				seen = {
 					attempts,

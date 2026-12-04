@@ -652,18 +652,31 @@ interface ArchiveReader {
 	/** Its classifier refuses quoted reasoning ({@link snapcompact.readerIncludesThinking}). */
 	excludeThinking: boolean;
 	/**
-	 * It reads the archive's kept text in place of the frames: it takes no image input, so frames would reach it
-	 * as placeholders, or its catalog rule says it reads that text better ({@link snapcompact.readerTakesArchiveText}).
+	 * It reads the archive's kept text in place of the frames (except as {@link keepsFrames} says): it takes no image
+	 * input, so frames would reach it as placeholders, or its catalog rule says it reads that text better
+	 * ({@link snapcompact.readerTakesArchiveText}).
 	 */
 	withoutFrames: boolean;
+	/** It takes image input, so frames reach it as images. */
+	readsImages: boolean;
 	/** Both flags as one value, for caches and scan bookkeeping. */
 	key: `${boolean}:${boolean}`;
 }
 
 function archiveReader(model: Model): ArchiveReader {
 	const excludeThinking = !snapcompact.readerIncludesThinking(model);
-	const withoutFrames = !sendsImageInputOnWire(model) || snapcompact.readerTakesArchiveText(model);
-	return { excludeThinking, withoutFrames, key: `${excludeThinking}:${withoutFrames}` };
+	const readsImages = sendsImageInputOnWire(model);
+	const withoutFrames = !readsImages || snapcompact.readerTakesArchiveText(model);
+	return { excludeThinking, withoutFrames, readsImages, key: `${excludeThinking}:${withoutFrames}` };
+}
+
+/**
+ * Whether `reader`, a reader of text in place of frames, keeps `archive`'s frames instead. An archive without kept
+ * source text (written before `Archive.text`, or by an extension) reads as its text edges alone, its imaged middle
+ * dropped, so a reader that takes images keeps its frames.
+ */
+function keepsFrames(reader: ArchiveReader, archive: snapcompact.Archive): boolean {
+	return reader.withoutFrames && reader.readsImages && archive.text === undefined;
 }
 
 /**
@@ -4712,7 +4725,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		const reader = model && archiveReader(model);
 		const view =
-			original && reader?.withoutFrames
+			original && reader?.withoutFrames && !keepsFrames(reader, original)
 				? snapcompact.viewWithoutFrames(result.summary, original, { includeThinking: !reader.excludeThinking })
 				: undefined;
 		const archive = view?.archive ?? original;
@@ -5692,8 +5705,9 @@ export class SessionMaintenance {
 	/**
 	 * `entry`'s archive as `model`, a reader of text in place of frames, reads it
 	 * ({@link snapcompact.viewWithoutFrames}), derived from its kept source once
-	 * per entry, reader and budget; `undefined` when that is the original. Text
-	 * past {@link #archiveTextBudget} loses its middle.
+	 * per entry, reader and budget; `undefined` when that is the original, or when
+	 * the reader keeps the frames ({@link keepsFrames}). Text past
+	 * {@link #archiveTextBudget} loses its middle.
 	 */
 	#viewWithoutFrames(
 		entry: CompactionEntry,
@@ -5710,6 +5724,10 @@ export class SessionMaintenance {
 		let view = views.get(key);
 		if (view === undefined) {
 			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			if (keepsFrames(reader, archive)) {
+				views.set(key, null);
+				return undefined;
+			}
 			const options = { includeThinking: !reader.excludeThinking };
 			let unfolded = snapcompact.viewWithoutFrames(entry.summary, archive, options);
 			// The original too: a frameless archive was sized for the window that compacted.
