@@ -843,23 +843,19 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
 	const header = "log():";
 	const lines = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
-	// Index of the oldest line kept when the newest lines get `room` bytes, each charged with its leading newline.
-	const oldestFitting = (room: number): number => {
-		let first = lines.length;
-		while (first > 0) {
-			const bytes = Buffer.byteLength(lines[first - 1]!, "utf-8") + 1;
-			if (bytes > room) break;
-			room -= bytes;
-			first--;
+	// Each line's bytes with the newline before it; `tail` sums the newest `kept` of them.
+	const sizes = lines.map(line => Buffer.byteLength(line, "utf-8") + 1);
+	let tail = sizes.reduce((sum, size) => sum + size, 0);
+	// The most lines whose block fits, the count row sized for the count it writes.
+	for (let kept = lines.length; kept >= 0; kept--) {
+		const omitted = logged - kept;
+		const row =
+			omitted > 0 ? [`… ${omitted} log() line${omitted === 1 ? "" : "s"} not shown; print() to read them`] : [];
+		const rowBytes = row.length > 0 ? Buffer.byteLength(row[0]!, "utf-8") + 1 : 0;
+		if (header.length + rowBytes + tail <= budgetBytes) {
+			return [header, ...row, ...lines.slice(lines.length - kept)].join("\n");
 		}
-		return first;
-	};
-	const room = budgetBytes - header.length;
-	if (lines.length === logged && oldestFitting(room) === 0) return [header, ...lines].join("\n");
-	const omission = (count: number) => `… ${count} log() line${count === 1 ? "" : "s"} not shown; print() to read them`;
-	// The widest count row bounds the one written, whose count is at most `logged`.
-	const rowRoom = room - Buffer.byteLength(omission(logged), "utf-8") - 1;
-	if (rowRoom < 0) return "";
-	const kept = lines.slice(oldestFitting(rowRoom));
-	return [header, omission(logged - kept.length), ...kept].join("\n");
+		if (kept > 0) tail -= sizes[lines.length - kept]!;
+	}
+	return "";
 }
