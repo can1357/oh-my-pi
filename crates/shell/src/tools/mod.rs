@@ -388,7 +388,13 @@ impl SpawnLog {
 
 	/// Off Unix externals are not watched ([`running`]).
 	#[cfg(not(unix))]
-	const fn sweep(&self, _labels: &[u32]) {}
+	#[allow(
+		clippy::unused_self,
+		clippy::missing_const_for_fn,
+		reason = "the same method as the Unix one, which reads the log; const here would make \
+		          callers const off Unix only"
+	)]
+	fn sweep(&self, _labels: &[u32]) {}
 
 	/// Measure the externals of `label`, and of the labels started below it.
 	fn measure(&self, label: u32) {
