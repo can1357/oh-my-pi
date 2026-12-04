@@ -3381,6 +3381,13 @@ export class TurnRecovery {
 
 		const terminalError = poolUnavailableReason ? `${errorMessage}\n\n${poolUnavailableReason}` : errorMessage;
 
+		// Name the fallbacks the context guard skipped, so every saga exit below
+		// shows why no fallback was tried, not only its own reason.
+		const fitSkipped =
+			this.#contextFitRejections.length > 0
+				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
+				: undefined;
+		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -3396,7 +3403,7 @@ export class TurnRecovery {
 						? terminalError
 						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
 				await this.#closeRetrySaga(
-					{ success: false, attempt, finalError: terminalError },
+					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
 				);
 				return false;
@@ -3426,7 +3433,7 @@ export class TurnRecovery {
 			// an announcement that never resolves.
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: terminalError },
+					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message },
 				);
 			}
@@ -3447,7 +3454,7 @@ export class TurnRecovery {
 			// Same auto_retry_end backstop as the classifier-refusal branch above.
 			if (this.#retryAttempt > 1) {
 				await this.#closeRetrySaga(
-					{ success: false, attempt: this.#retryAttempt - 1, finalError: errorMessage },
+					{ success: false, attempt: this.#retryAttempt - 1, finalError: withFitSkipped(errorMessage) },
 					{ terminalTurn: message },
 				);
 			}
@@ -3460,11 +3467,6 @@ export class TurnRecovery {
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
-			// Name the fallbacks the context guard skipped, so the wait is not the only reason shown.
-			const fitSkipped =
-				this.#contextFitRejections.length > 0
-					? ` Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
-					: "";
 			await this.#closeRetrySaga(
 				{
 					success: false,
@@ -3473,7 +3475,7 @@ export class TurnRecovery {
 					// money — so the message the user acts on is the provider's own.
 					finalError: billingCap
 						? errorMessage
-						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped} Original error: ${errorMessage}`,
+						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds retry.maxDelayMs (${maxDelayMs}ms).${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
 				},
 				{ terminalTurn: message },
 			);
