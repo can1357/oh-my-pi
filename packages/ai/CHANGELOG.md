@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed HTTP 400 errors on strict Anthropic-compatible gateways by sending Claude Code `diagnostics` only to the official Anthropic API ([#21756](https://github.com/can1357/oh-my-pi/issues/21756)).
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

@@ -4208,7 +4208,8 @@ function buildParams(
 		}
 	}
 
-	const diagnostics = claudeCodeTurn && claudeCodeDiagnostics(claudeCodeTurn);
+	const diagnostics =
+		claudeCodeTurn && isOfficialAnthropicApiUrl(effectiveBaseUrl) ? claudeCodeDiagnostics(claudeCodeTurn) : undefined;
 	// Canonical field order: model → messages → system → tools → metadata → max_tokens →
 	// thinking → context_management/compaction → output_config → diagnostics → stream.
 	const params: MessageCreateParamsStreaming = {

@@ -356,6 +356,55 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(headers.get("x-claude-code-sandy-plover")).toBe(`[{"name":"${applyClaudeToolPrefix("lookup")}"}]`);
 	});
 
+	it.each([
+		{
+			route: "a custom provider",
+			requestModel: model({ provider: "my-gateway", baseUrl: "https://gateway.example.com/v1" }),
+			envBaseUrl: undefined,
+		},
+		{
+			route: "ANTHROPIC_BASE_URL",
+			requestModel: ANTHROPIC_MODEL,
+			envBaseUrl: "https://gateway.example.com/v1",
+		},
+	])(
+		"completes OAuth agent requests via $route when the gateway rejects diagnostics",
+		async ({ requestModel, envBaseUrl }) => {
+			await withEnv({ ANTHROPIC_BASE_URL: envBaseUrl, CLAUDE_CODE_USE_FOUNDRY: undefined }, async () => {
+				const reply = await streamAnthropic(requestModel, ctx({ tools: [LOOKUP] }), {
+					apiKey: "sk-ant-oat-test",
+					fetch: async (_input, init) => {
+						const body = JSON.parse(requestBodyText(init) ?? "{}");
+						if (Object.hasOwn(body, "diagnostics")) {
+							return jsonResponse(
+								JSON.stringify({
+									type: "error",
+									error: {
+										type: "invalid_request_error",
+										message: "diagnostics: Extra inputs are not permitted",
+									},
+								}),
+							);
+						}
+						return new Response(
+							[
+								"event: message_start",
+								'data: {"type":"message_start","message":{"id":"msg_gateway","usage":{"input_tokens":1,"output_tokens":0}}}',
+								"",
+								"event: message_stop",
+								'data: {"type":"message_stop"}',
+								"",
+								"",
+							].join("\n"),
+							{ headers: { "content-type": "text/event-stream" } },
+						);
+					},
+				}).result();
+				expect(reply.stopReason).toBe("stop");
+			});
+		},
+	);
+
 	it("keeps side queries out of the prompt attribution", async () => {
 		const { headers, body } = await send(ANTHROPIC_MODEL, ctx(), { apiKey: "sk-ant-oat-test", isOAuth: true });
 
