@@ -449,7 +449,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
-			replayHistoryMarks: () => replaysPromptMarks(driver.identity, options.driver?.env ?? Bun.env),
+			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
