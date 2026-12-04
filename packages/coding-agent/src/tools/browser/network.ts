@@ -827,8 +827,10 @@ async function loadResponseBody(response: HTTPResponse): Promise<NetworkResponse
 }
 
 /**
- * Whether a body reads as text: its type is textual, or the Content-Type declares a `charset` and the bytes are valid
- * UTF-8, so a binary body mislabelled with a charset stays base64. A body cut at the limit may end inside a character.
+ * Whether a body reads as text: its type is textual, or the Content-Type declares a charset and the bytes are valid
+ * UTF-8, so a binary body mislabelled with a charset stays base64. Chromium hands over a body it reads as text already
+ * decoded from its declared charset, so `bytes` are UTF-8 whatever the charset names (`charset=utf-16le` included). A
+ * body cut at the limit may end inside a character.
  */
 function isTextualBody(contentType: string, bytes: Buffer, truncated: boolean): boolean {
 	if (isTextualContentType(contentType)) return true;

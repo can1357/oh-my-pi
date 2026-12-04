@@ -123,13 +123,16 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 
 	// Network: fetch and XHR observer with routes.
 	const LIMIT = 1024 * 1024;
-	// A textual type, or a declared charset over valid UTF-8 (a body cut at LIMIT may end inside a character).
-	const textual = (type, bytes, cut) => {
+	// The text of a body: a textual type decodes as UTF-8; any other type only when its Content-Type declares a charset,
+	// strictly through that charset (UTF-8 for bytes re-encoded from text the page already decoded), so a binary body
+	// mislabelled with a charset stays base64. A body cut at LIMIT may end inside a character. Undefined when not text.
+	const bodyText = (type, bytes, cut, encoded) => {
 		const base = String(type || "").split(";")[0].trim().toLowerCase();
 		if (base.startsWith("text/") || base.endsWith("+json") || base.endsWith("+xml") ||
-			["application/json", "application/x-ndjson", "application/graphql", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base)) return true;
-		if (!/;\s*charset\s*=/i.test(String(type || ""))) return false;
-		try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: cut }); return true; } catch { return false; }
+			["application/json", "application/x-ndjson", "application/graphql", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base)) return new TextDecoder().decode(bytes);
+		const charset = /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(String(type || ""));
+		if (!charset) return undefined;
+		try { return new TextDecoder(encoded ? "utf-8" : charset[1], { fatal: true }).decode(bytes, { stream: cut }); } catch { return undefined; }
 	};
 	const headerRecord = headers => {
 		const out = {};
@@ -137,13 +140,12 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 		else if (headers && typeof headers === "object") for (const name of Object.keys(headers)) out[name.toLowerCase()] = String(headers[name]);
 		return out;
 	};
-	const remember = (id, bytes, contentType, knownSize) => {
+	const remember = (id, bytes, contentType, knownSize, encoded) => {
 		const size = Math.max(bytes.byteLength, knownSize || 0);
 		const capped = bytes.byteLength > LIMIT ? bytes.subarray(0, LIMIT) : bytes;
-		const isText = textual(contentType, capped, size > LIMIT);
-		let value;
-		if (isText) value = new TextDecoder().decode(capped);
-		else {
+		let value = bodyText(contentType, capped, size > LIMIT, encoded);
+		const isText = value !== undefined;
+		if (!isText) {
 			let binary = "";
 			for (let index = 0; index < capped.length; index += 0x8000) binary += String.fromCharCode.apply(null, capped.subarray(index, index + 0x8000));
 			value = { base64: btoa(binary) };
@@ -151,7 +153,7 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 		state.bodies.set(id, { value, contentType: contentType || "application/octet-stream", truncated: size > LIMIT, bytes: size, isText });
 		while (state.bodies.size > 200) state.bodies.delete(state.bodies.keys().next().value);
 	};
-	const rememberText = (id, body, contentType) => remember(id, new TextEncoder().encode(body), contentType);
+	const rememberText = (id, body, contentType) => remember(id, new TextEncoder().encode(body), contentType, 0, true);
 	// Read a response body incrementally, keeping at most LIMIT (+1 chunk) bytes and cancelling past it.
 	const readBounded = async (id, response, contentType) => {
 		const stream = response.body;
