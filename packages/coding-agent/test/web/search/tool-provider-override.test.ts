@@ -1,21 +1,29 @@
 /**
  * `web_search` exposes a per-request `provider` override: an explicit provider
  * is terminal, so it bypasses the configured web chain and fails instead of
- * falling back to another engine. `providers.webSearchExclude` outranks the
- * override: an excluded engine is refused, never queried.
+ * falling back to another engine. `providers.webSearchExclude` and
+ * `providers.webKeyless` outrank the override: a barred engine is refused,
+ * never queried, including inside the Public Web fan-out.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgProvidersWebSearchExclude, cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersWebKeyless,
+	cfgProvidersWebSearchExclude,
+	cfgRetryFallbackChains,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { runSearchQuery, webSearchSchema, WebSearchTool } from "@oh-my-pi/pi-coding-agent/web/search";
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import type { SearchResponse } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+
+/** The real engine loader, captured before any test replaces it. */
+const loadSearchProvider = provider.getSearchProvider;
 
 describe("web_search provider parameter", () => {
 	let settings: Settings;
@@ -32,13 +40,13 @@ describe("web_search provider parameter", () => {
 		};
 	};
 
-	function engine(available = true): provider.SearchProvider {
+	function engine(available = true, keyless = false): provider.SearchProvider {
 		return {
 			id: "brave",
 			label: "Engine",
 			isAvailable: () => available,
 			isExplicitlyAvailable: () => available,
-			isKeyless: () => false,
+			isKeyless: () => keyless,
 			search: recordAndAnswer,
 		};
 	}
@@ -61,7 +69,7 @@ describe("web_search provider parameter", () => {
 		authStorage.close();
 	});
 
-	const run = (query: { query: string; provider?: "auto" | "kagi" | "mojeek" | "brave" }) =>
+	const run = (query: { query: string; provider?: "auto" | "kagi" | "mojeek" | "brave" | "public" }) =>
 		runSearchQuery(query, { authStorage, modelRegistry, settings });
 
 	it("advertises the optional provider choice and rejects unknown engines", () => {
@@ -111,5 +119,26 @@ describe("web_search provider parameter", () => {
 		cfgProvidersWebSearchExclude.set(settings, ["brave"]);
 		await run({ query: "anything", provider: "auto" });
 		expect(attempted).toEqual(["web/kagi"]);
+	});
+
+	it("keeps a keyless provider behind providers.webKeyless", async () => {
+		cfgProvidersWebKeyless.set(settings, false);
+		vi.spyOn(provider, "getSearchProvider").mockResolvedValue(engine(true, true));
+		const result = await run({ query: "anything", provider: "public" });
+		expect(attempted).toEqual([]);
+		expect(result.details.error).toContain("providers.webKeyless is off");
+	});
+
+	it("keeps an excluded engine out of the Public Web fan-out", async () => {
+		cfgProvidersWebSearchExclude.set(settings, ["mojeek"]);
+		const fannedOut: string[] = [];
+		vi.spyOn(provider, "getSearchProvider").mockImplementation(async id => {
+			if (id === "public") return loadSearchProvider(id);
+			fannedOut.push(id);
+			return engine();
+		});
+		const result = await run({ query: "anything", provider: "public" });
+		expect(result.details.error).toBeUndefined();
+		expect(fannedOut.toSorted()).toEqual(["duckduckgo", "ecosia", "google", "startpage"]);
 	});
 });

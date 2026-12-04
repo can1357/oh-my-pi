@@ -83,8 +83,8 @@ export interface SearchQueryParams extends Omit<SearchToolParams, "provider"> {
 	model?: string;
 	/**
 	 * Per-request search provider. Explicit selection is terminal: it bypasses the
-	 * configured chain (and the keyless gate) and fails instead of falling back.
-	 * `providers.webSearchExclude` still wins: an excluded provider is refused.
+	 * configured chain and fails instead of falling back. `providers.webSearchExclude`
+	 * still wins (an excluded provider is refused), and so does `providers.webKeyless`.
 	 */
 	provider?: SearchProviderId | "auto";
 }
@@ -325,7 +325,7 @@ async function executeSearch(
 			details: { response: { provider: explicitProvider, sources: [] }, error: message },
 		};
 	}
-	// A pinned request names its backend; chain reordering, cooldowns, and the keyless gate do not apply.
+	// A pinned request names its backend; chain reordering and cooldowns do not apply.
 	const pinned = params.model !== undefined || explicitProvider !== undefined;
 	const candidates = params.model
 		? (() => {
@@ -369,8 +369,9 @@ async function executeSearch(
 		// Preserve the default for one-shot callers that do not initialize Settings.
 	}
 
-	// Only a per-request selector or provider reaches a keyless service once the user turned them off.
-	const keylessAllowed = pinned || cfgProvidersWebKeyless.get(activeSettings);
+	// Only a per-request selector reaches a keyless service once the user turned them off; a
+	// model-chosen `provider` stays behind the gate.
+	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(activeSettings);
 	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
@@ -462,6 +463,7 @@ async function executeSearch(
 				modelRegistry,
 				explicit: candidate.explicit,
 				sessionId,
+				excludedEngines: excluded,
 			};
 			// An extension may own the request for its provider's models; availability stays the backend's.
 			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
@@ -574,10 +576,12 @@ async function executeSearch(
 			? "No web search backend is available on the active model's provider under --offline."
 			: params.model
 				? `No web search model matches selector "${params.model}".`
-				: explicitProvider
-					? `${getSearchProviderLabel(explicitProvider)} web search is unavailable: no matching web search model is available. Omit the provider argument to use the configured chain.`
-					: keylessSkipped
-						? "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
+				: keylessSkipped
+					? explicitProvider
+						? `${getSearchProviderLabel(explicitProvider)} web search would reach a third-party service you hold no credential for, and providers.webKeyless is off. Configure its credential, turn providers.webKeyless on, or omit the provider argument to use the configured chain.`
+						: "No configured web search service is available, and providers.webKeyless is off. Configure a search credential or turn providers.webKeyless on."
+					: explicitProvider
+						? `${getSearchProviderLabel(explicitProvider)} web search is unavailable: no matching web search model is available. Omit the provider argument to use the configured chain.`
 						: "No web search model configured.";
 		return {
 			content: [{ type: "text" as const, text: `Error: ${message}` }],
