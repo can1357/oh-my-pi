@@ -1012,7 +1012,7 @@ export class ExtensionRunner {
 	}
 
 	/**
-	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`),
+	 * Resolve a {@link Judge} for session-owned preflight checks (`toolInterceptor`) and `ctx.judge`,
 	 * billed to this session's usage ledger and backed by the shared judgment cache.
 	 */
 	getJudge(purpose = "tool-interceptor", settingsOverride?: Settings): Judge | undefined {
@@ -2175,6 +2175,7 @@ export class ExtensionRunner {
 				return getModel();
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			judge: purpose => this.getJudge(purpose),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),

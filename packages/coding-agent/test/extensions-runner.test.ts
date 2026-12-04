@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Judge, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -720,6 +720,60 @@ describe("ExtensionRunner", () => {
 			} finally {
 				Reflect.deleteProperty(globalThis, "__started");
 			}
+		});
+	});
+
+	describe("ctx.judge", () => {
+		const judgingExtension = ext(`
+			pi.on("before_provider_request", async (event, ctx) => {
+				const judge = ctx.judge?.("payload-review");
+				if (!judge) return { judged: false };
+				const result = await judge.judge({
+					state: event.payload,
+					questions: { risky: { type: "noul", instructions: "Does this payload look risky?" } },
+				});
+				return { judged: true, label: judge.label, risky: result.answers.risky.noul };
+			});`);
+
+		it("answers a handler through the session's judge, resolved for the handler's purpose", async () => {
+			const { runner } = await setup({ "judging.ts": judgingExtension });
+			const resolved: { purpose: string; settings: Settings | undefined }[] = [];
+			const sessionJudge: Judge = {
+				label: "session-judge",
+				judge: (async request => ({
+					api: "typesafe",
+					provider: "typesafe",
+					model: "jev-latest",
+					answers: { risky: { type: "noul", noul: (request.state as { risk: number }).risk } },
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				})) as Judge["judge"],
+			};
+			runner.setToolCallPreflight({
+				judge: (purpose, settings) => {
+					resolved.push({ purpose, settings });
+					return sessionJudge;
+				},
+			});
+
+			expect(await runner.emitBeforeProviderRequest({ risk: 0.8 })).toEqual({
+				judged: true,
+				label: "session-judge",
+				risky: 0.8,
+			});
+			expect(resolved).toEqual([{ purpose: "payload-review", settings: undefined }]);
+		});
+
+		it("gives a handler no judge when the session has none", async () => {
+			const { runner } = await setup({ "judging.ts": judgingExtension });
+			runner.setToolCallPreflight({ judge: () => undefined });
+			expect(await runner.emitBeforeProviderRequest({ risk: 0.8 })).toEqual({ judged: false });
 		});
 	});
 

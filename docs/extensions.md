@@ -436,6 +436,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `sessionManager` (read-only)
 - `modelRegistry`, `model`
 - `models` (read-only model query — see below)
+- `judge(purpose)` (optional; the session's judge — see below)
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
 - `getContextUsage()`
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
@@ -558,6 +559,25 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).
 const current = ctx.models.current();
 const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) !== ctx.models.family(current));
+```
+
+### Session judge (`ctx.judge`)
+
+`ctx.judge(purpose)` returns the session's judge: the model the `judge` role names, with its `retry.fallbackChains.judge` entries, the shared answer cache, and the session's cost gate. Each call is billed to the session and journaled under `purpose`. It returns `undefined` when the role resolves to no native judge. The method is optional, so feature-test it on hosts that predate it. The returned judge does not advertise image support, so leave out images and `box` questions.
+
+```ts
+pi.on("tool_call", async (event, ctx) => {
+	const judge = ctx.judge?.("deploy-guard");
+	if (!judge || event.toolName !== "bash") return;
+	const { answers } = await judge.judge({
+		state: { command: event.input.command, cwd: ctx.cwd },
+		questions: {
+			deploys: { type: "noul", instructions: "Does this command deploy to production?" },
+			scope: { type: "choice", instructions: "What does it change?", criteria: { files: null, network: null, none: null } },
+		},
+	});
+	if (answers.deploys.noul > 0.8) return { block: true, reason: `Looks like a ${answers.scope.choice} deploy` };
+});
 ```
 
 ## 3) Command context (`ExtensionCommandContext`)
