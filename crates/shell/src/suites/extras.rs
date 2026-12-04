@@ -259,6 +259,121 @@ async fn env_clear_and_unset_remove_inherited_non_shell_entries() {
 	assert!(unset.lines().any(|line| line == "PI_PROBE_PLAIN=1"));
 }
 
+/// `env` goes on past a `PATH` candidate whose `#!` interpreter lies under a
+/// file: `execve` refuses it with `ENOTDIR`, which `execvp` passes over, as it
+/// does `ENOENT`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_goes_on_past_a_script_whose_interpreter_is_under_a_file() {
+	use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	for sub in ["a", "b"] {
+		std::fs::create_dir(root.join(sub)).unwrap();
+	}
+	std::fs::write(root.join("plain"), "data").unwrap();
+	std::fs::write(root.join("a/foo"), format!("#!{}/plain/x\n", root.display())).unwrap();
+	std::fs::set_permissions(root.join("a/foo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	symlink("/bin/echo", root.join("b/foo")).unwrap();
+	let line = format!("PATH={r}/a:{r}/b env foo went-on; echo \"status $?\"", r = root.display());
+	let ran = run(&mut session_in(&root, &[]), &line).await;
+	assert_eq!(ran.stdout, "went-on\nstatus 0\n", "{line}: stderr {:?}", ran.stderr);
+}
+
+/// `command` with a `PATH` whose only entry is a file (`ENOTDIR` for every
+/// name searched in it), followed by `echo "status $?"`.
+async fn with_a_file_for_path(command: &str) -> Ran {
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	std::fs::write(root.join("plain"), "data").unwrap();
+	let line = format!("PATH={}/plain {command}; echo \"status $?\"", root.display());
+	run(&mut session_in(&root, &[]), &line).await
+}
+
+/// A `PATH` search that ends with an error other than `ENOENT` ends `env` with
+/// it, as `execvp` returns it: `env` exits 126 for every such error (127 only
+/// for `ENOENT`). A `PATH` entry that is a file makes it `ENOTDIR`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_exits_126_where_a_path_entry_is_a_file() {
+	let ran = with_a_file_for_path("env foo").await;
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 126\n", "env: 'foo': Not a directory\n")
+	);
+}
+
+/// The same for a name the shell runs itself (`sh`): a search that ends with
+/// an error other than `ENOENT` finds no program for the shell to stand in
+/// for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_does_not_run_the_shells_own_sh_where_a_path_entry_is_a_file() {
+	let ran = with_a_file_for_path("env sh -c :").await;
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 126\n", "env: 'sh': Not a directory\n")
+	);
+}
+
+/// An error that `execvp` does not pass over ends the search at that
+/// candidate, with it: a symlink loop is `ELOOP`, and a later entry that has
+/// the program is not tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_stops_its_path_search_at_a_candidate_execve_refuses() {
+	use std::os::unix::fs::symlink;
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	for sub in ["a", "b"] {
+		std::fs::create_dir(root.join(sub)).unwrap();
+	}
+	symlink("foo", root.join("a/foo")).unwrap();
+	symlink("/bin/echo", root.join("b/foo")).unwrap();
+	let line = format!("PATH={r}/a:{r}/b env foo went-on; echo \"status $?\"", r = root.display());
+	let ran = run(&mut session_in(&root, &[]), &line).await;
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 126\n", "env: 'foo': Too many levels of symbolic links\n"),
+		"{line}"
+	);
+}
+
+/// The other ends of `execvp`'s search: a candidate that cannot be executed is
+/// remembered while the search goes on to run a later one, and is the error
+/// where none runs, even past a later `ENOTDIR` (126); a search whose last
+/// candidate is missing ends with `ENOENT` (127), and runs the shell's own
+/// `sh` where `PATH` has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_ends_its_path_search_with_eacces_or_enoent() {
+	use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	for sub in ["a", "b"] {
+		std::fs::create_dir(root.join(sub)).unwrap();
+	}
+	std::fs::write(root.join("plain"), "data").unwrap();
+	std::fs::write(root.join("a/foo"), "#!/bin/sh\n").unwrap();
+	std::fs::set_permissions(root.join("a/foo"), std::fs::Permissions::from_mode(0o644)).unwrap();
+	symlink("/bin/echo", root.join("b/foo")).unwrap();
+	let r = root.display();
+	let denied = "env: 'foo': Permission denied\n";
+	let missing = "env: 'foo': No such file or directory\n";
+	for (path, command, status, stdout, stderr) in [
+		(format!("{r}/a:{r}/b"), "env foo went-on", 0, "went-on\n", ""),
+		(format!("{r}/a"), "env foo", 126, "", denied),
+		(format!("{r}/a:{r}/plain"), "env foo", 126, "", denied),
+		(format!("{r}/plain:{r}/none"), "env foo", 127, "", missing),
+		(format!("{r}/none"), "env foo", 127, "", missing),
+		(format!("{r}/plain:{r}/none"), "env sh -c 'echo ran'", 0, "ran\n", ""),
+	] {
+		let line = format!("PATH={path} {command}; echo \"status $?\"");
+		let ran = run(&mut session_in(&root, &[]), &line).await;
+		let expected = (format!("{stdout}status {status}\n"), stderr);
+		assert_eq!((ran.stdout, ran.stderr.as_str()), (expected.0, expected.1), "{line}");
+	}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_runs_builtins_and_programs() {
 	let mut s = session();
