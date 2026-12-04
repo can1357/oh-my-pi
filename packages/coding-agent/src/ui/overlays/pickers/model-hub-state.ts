@@ -19,7 +19,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import { type Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
@@ -96,8 +96,8 @@ export interface TaskModelInfo {
 	readonly status: "granted" | "notGranted" | "notExact" | "missing" | "excluded";
 	/**
 	 * The task effort ceiling dispatch applies to this model: `task.maxEffort` lowered by the matching
-	 * `task.maxEffortByModel` entry. `own` when that map has its {@link taskCapKey}; `t` edits that
-	 * configured value, which a lower `task.maxEffort` overrides here.
+	 * `task.maxEffortByModel` entry. `own` when that map spells its {@link taskCapKey} in any case; `t`
+	 * edits that configured value, which a lower `task.maxEffort` overrides here.
 	 */
 	readonly cap: { readonly effort: Effort; readonly own: boolean } | undefined;
 	/**
@@ -173,7 +173,7 @@ export type StripState =
 	  }
 	| {
 			kind: "cap";
-			/** The `task.maxEffortByModel` key the strip writes: the model's {@link taskCapKey}. */
+			/** The `task.maxEffortByModel` key the strip writes: the model's {@link TaskCapEntry} key. */
 			key: string;
 			item: ModelBrowserItem;
 			chips: StripChip[];
@@ -660,7 +660,7 @@ export class ModelHubState {
 				.filter(grant => grant.patterns.some(pattern => this.#grantIdentity(pattern) === identity))
 				.map(grant => grant.role);
 		}
-		const own = model ? taskModels?.maxEffortByModel[taskCapKey(model)] : undefined;
+		const own = model ? this.#taskCapEntry(model).effort : undefined;
 		const ceiling = model && taskModels ? taskModels.effortCeiling(model) : undefined;
 		const cap =
 			ceiling !== undefined && (own !== undefined || ceiling !== taskModels?.maxEffort)
@@ -1705,9 +1705,7 @@ export class ModelHubState {
 		if (!model || capShadowedBy) return;
 		const efforts = getSupportedEfforts(model);
 		if (efforts.length === 0) return;
-		const key = taskCapKey(model);
-		const raw = this.source.taskModels?.maxEffortByModel[key];
-		const initial = THINKING_EFFORTS.find(effort => effort === raw);
+		const { key, effort: initial } = this.#taskCapEntry(model);
 		const chips: StripChip[] = [
 			{ label: "no cap", action: "cap" },
 			...efforts.map(effort => ({
@@ -1726,6 +1724,23 @@ export class ModelHubState {
 			initial,
 			alsoCaps: this.#alsoCapped(key),
 		};
+	}
+
+	/**
+	 * The `task.maxEffortByModel` entry dispatch applies under `model`'s {@link taskCapKey}. Keys match
+	 * case-insensitively and equal lengths keep key order, so the first spelling naming a known effort
+	 * wins; `t` writes that spelling, since a new key in another case would rank behind it.
+	 */
+	#taskCapEntry(model: Model): TaskCapEntry {
+		const key = taskCapKey(model);
+		const needle = key.toLowerCase();
+		const ceilings = this.source.taskModels?.maxEffortByModel ?? {};
+		for (const candidate of Object.keys(ceilings)) {
+			if (candidate.toLowerCase() !== needle) continue;
+			const effort = parseEffort(ceilings[candidate]);
+			if (effort !== undefined) return { key: candidate, effort };
+		}
+		return { key, effort: undefined };
 	}
 
 	/** Catalog chat models besides `key`'s own whose ceiling `key` sets: it occurs in their `provider/id` and no longer key does. */
@@ -2452,9 +2467,17 @@ function itemOf(model: Model): ModelBrowserItem {
 	return { provider: model.provider, id: model.id, model, selector: `${model.provider}/${model.id}` };
 }
 
-/** The `task.maxEffortByModel` key `t` writes for `model`: its `provider/id`, the string a spawn's ceiling is matched against. */
+/** A `task.maxEffortByModel` key naming `model`: its `provider/id`, the string a spawn's ceiling is matched against. */
 function taskCapKey(model: Model): string {
 	return `${model.provider}/${model.id}`;
+}
+
+/** A model's own `task.maxEffortByModel` entry: the key `t` writes and the effort set there. */
+interface TaskCapEntry {
+	/** The configured spelling of the model's {@link taskCapKey}, or that key when none is set. */
+	readonly key: string;
+	/** The cap dispatch applies under `key`; undefined when no spelling names a known effort. */
+	readonly effort: Effort | undefined;
 }
 
 /** A cap strip's note counting the other catalog models its key also caps (the preview names them); empty when none. */

@@ -1450,6 +1450,20 @@ describe("ModelHub", () => {
 			});
 		});
 
+		test("t edits a Global cap key spelled in another case, so the cap it sets is the one dispatch applies", () => {
+			const settings = Settings.isolated({});
+			cfgTaskPerCallModel.set(settings, "on");
+			cfgTaskPerCallModelAllow.set(settings, ["openai/gpt-5.6"]);
+			cfgTaskMaxEffortByModel.set(settings, { "OpenAI/GPT-5.6": "high" });
+			const { hub, onTaskEffortCeilingChange } = taskHub(settings, [GPT_55, GPT_56]);
+			press(hub, DOWN, "t");
+			expectText(footer(hub), ["[ high ]"]);
+			press(hub, LEFT, ENTER);
+			expect(onTaskEffortCeilingChange).toHaveBeenLastCalledWith("OpenAI/GPT-5.6", "medium");
+			expect(cfgTaskMaxEffortByModel.get(settings)).toEqual({ "OpenAI/GPT-5.6": "medium" });
+			expect(effortCeilingFor(taskEffortCeiling(settings), GPT_56)).toBe(Effort.Medium);
+		});
+
 		test("removing the last Global entry under a project list reports the project restriction", async () => {
 			await using ui = await nativeShell();
 			const { root, settings } = await withProjectList(["openai/gpt-5.5"], ["openai/gpt-5.6"]);
