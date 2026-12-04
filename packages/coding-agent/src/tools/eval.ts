@@ -454,15 +454,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const safeRawLabel = sanitize(rawLabel);
 		const label = safeRawLabel.length > 120 ? `${safeRawLabel.slice(0, 117)}...` : safeRawLabel;
 		const sanitizeDetails = <T extends EvalToolDetails | undefined>(details: T): T => {
-			if (!details?.cells?.length) return details;
-			return {
-				...details,
-				cells: details.cells.map(cell => ({
-					...cell,
-					...(cell.code !== undefined ? { code: sanitize(cell.code) } : {}),
-					...(cell.output !== undefined ? { output: sanitize(cell.output) } : {}),
-				})),
-			} as T;
+			if (!details || !ctx?.toolSecrets) return details;
+			return ctx.toolSecrets.transformResult({ content: [], details }, "eval").details as T;
 		};
 
 		let latestText = notice ?? "";
@@ -525,7 +518,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 			},
 			{
-				slug: deriveEvalJobSlug(params.title, language),
+				slug: deriveEvalJobSlug(params.title ? sanitize(params.title) : undefined, language),
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: !startBackgrounded,
 				intent: session.getToolCallIntent?.(toolCallId),

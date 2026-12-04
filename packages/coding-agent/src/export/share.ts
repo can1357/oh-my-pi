@@ -455,10 +455,37 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
+				fallbackCreditHandle: undefined,
+				stopDetails: message.stopDetails
+					? {
+							...message.stopDetails,
+							explanation:
+								message.stopDetails.explanation == null
+									? message.stopDetails.explanation
+									: o.obfuscate(message.stopDetails.explanation, sharedRegexSecretValues),
+						}
+					: undefined,
 				errorMessage:
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
+				errorClassificationMessage:
+					message.errorClassificationMessage === undefined
+						? undefined
+						: o.obfuscate(message.errorClassificationMessage, sharedRegexSecretValues),
+				toolCallAbortMessages: message.toolCallAbortMessages
+					? Object.fromEntries(
+							Object.entries(message.toolCallAbortMessages).map(([k, v]) => [
+								k,
+								o.obfuscate(v, sharedRegexSecretValues),
+							]),
+						)
+					: undefined,
+				inputTransformations: message.inputTransformations?.map(change => ({
+					...change,
+					path: change.path === undefined ? undefined : o.obfuscate(change.path, sharedRegexSecretValues),
+					reason: change.reason === undefined ? undefined : o.obfuscate(change.reason, sharedRegexSecretValues),
+				})),
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
@@ -485,6 +512,11 @@ function redactShareMessage(
 									providerMetadata: block.providerMetadata
 										? {
 												...block.providerMetadata,
+												actions: block.providerMetadata.actions?.map(action =>
+													action.type === "type" && typeof action.text === "string"
+														? { ...action, text: o.obfuscate(action.text, sharedRegexSecretValues) }
+														: action,
+												),
 												pendingSafetyChecks: block.providerMetadata.pendingSafetyChecks?.map(check => ({
 													...check,
 													message:

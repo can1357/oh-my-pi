@@ -151,7 +151,11 @@ export class SessionSecrets {
 				this.#obfuscator?.setObfuscating(false);
 				return;
 			}
-			this.#obfuscator = await this.#build(this.#obfuscator?.getNamedSecrets() ?? []);
+			const preserved = [
+				...(this.#obfuscator?.getNamedSecrets() ?? []),
+				...(this.#obfuscator?.exportDynamicMappings() ?? []),
+			];
+			this.#obfuscator = await this.#build(preserved);
 		});
 	}
 

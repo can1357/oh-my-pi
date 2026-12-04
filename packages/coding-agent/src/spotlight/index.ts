@@ -320,7 +320,7 @@ export async function shapeToolBlocks(
 		if (traces.every(trace => trace !== undefined)) {
 			try {
 				const shapedUrl = holdout ? await experiment.sink.save(cutText, call.tool) : undefined;
-				spotlight.original = await originalOf(experiment, inputs, traces, outcomes, layout, shapedUrl);
+				spotlight.original = await originalOf(experiment, inputs, traces, outcomes, safeLayout, shapedUrl);
 				if (scorer.params) spotlight.request = scorer.params;
 			} catch (caught) {
 				logger.debug("spotlight: original not saved", { tool: call.tool, error: String(caught) });

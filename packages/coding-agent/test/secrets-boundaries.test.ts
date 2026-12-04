@@ -565,7 +565,6 @@ describe("secret obfuscator coverage boundaries", () => {
 			`- type: plain\n  content: ${SECRET}\n  friendlyName: moved_key\n`,
 		);
 
-		let capturedToolSecrets: ToolSecrets | undefined;
 		const { session } = await sdk.createAgentSession({
 			cwd: cwdA,
 			agentDir: temp.join("agent"),
@@ -576,14 +575,6 @@ describe("secret obfuscator coverage boundaries", () => {
 			model,
 			toolNames: ["write"],
 			disableExtensionDiscovery: true,
-			extensions: [
-				pi => {
-					pi.on("tool_call", (_event, ctx) => {
-						capturedToolSecrets = (ctx as unknown as { toolSecrets?: ToolSecrets }).toolSecrets;
-						return undefined;
-					});
-				},
-			],
 			contextFiles: [],
 			skills: [],
 			promptTemplates: [],

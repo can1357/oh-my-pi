@@ -16,6 +16,7 @@ import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
+	getAgentDir,
 	isRecord,
 	logger,
 	popLoopPhase,
@@ -106,6 +107,8 @@ import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { buildSecretObfuscator } from "../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -480,7 +483,6 @@ export interface ExecutorOptions {
 	cwd: string;
 	/** Cost gate of the parent session tree; the subagent's requests count toward it. */
 	costGate?: CostGateApi;
-	obfuscator?: SecretObfuscator;
 	/** Additional workspace directories to seed on the subagent session (multi-root). */
 	additionalDirectories?: string[];
 	/** Exact provider credential resolver inherited from the parent session. */
@@ -5280,6 +5282,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
+	const secretsMode = cfgSecretsEnabled.get(settings);
+	const obfuscator = isSecretsPasteEnabled(secretsMode)
+		? await buildSecretObfuscator({
+				cwd,
+				agentDir: getAgentDir(),
+				keyDir: options.inheritedSecretKeyDir,
+				includeScanner: isSecretsScannerEnabled(secretsMode),
+				namedSecrets: options.inheritedNamedSecrets,
+			})
+		: undefined;
 	const monitor = createSubagentRunMonitor({
 		index,
 		id,
@@ -5292,7 +5304,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
-		obfuscator: options.obfuscator,
+		obfuscator,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,
@@ -5652,7 +5664,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								signal: abortSignal,
 								onUsage: usage => judgmentUsage.push(usage),
 								telemetry: subagentTelemetry,
-								obfuscator: options.obfuscator,
+								obfuscator,
 							}),
 						));
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };

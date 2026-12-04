@@ -4184,7 +4184,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (isNonDeobfuscatedWritePath(resolvedPath)) {
 					return {
 						...args,
-						path: resolvedPath,
+						path: args.path,
 						content: typeof args.content === "string" ? obfuscator.obfuscate(args.content) : args.content,
 					};
 				}

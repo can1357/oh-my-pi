@@ -138,6 +138,24 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		files.push("raw-sse.txt");
 	}
 
+	let obfuscator = options.obfuscator;
+	if (!obfuscator && options.sessionFile) {
+		try {
+			const sm = await SessionManager.open(options.sessionFile);
+			const settings = options.settings
+				? Settings.isolated(options.settings)
+				: await Settings.loadReadOnly({ cwd: sm.getCwd() });
+			obfuscator = await buildBranchSecretObfuscator({
+				branch: sm.getEntries(),
+				cwd: sm.getCwd(),
+				agentDir: getAgentDir(),
+				settings,
+			});
+		} catch {
+			// Best-effort fallback obfuscator
+		}
+	}
+
 	// Session file
 	if (options.sessionFile) {
 		try {
@@ -153,7 +171,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		// staying inside this session's own directory — unrelated co-located
 		// sessions in the sessions root are never touched (#8648).
 		const artifactsDir = options.sessionFile.slice(0, -6);
-		await addDirectoryToArchive(data, files, artifactsDir, "artifacts", options.obfuscator);
+		await addDirectoryToArchive(data, files, artifactsDir, "artifacts", obfuscator);
 	}
 
 	// Recent logs (last 1000 lines) across every same-day process. PID-qualified
@@ -197,20 +215,6 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		}
 	}
 
-	let obfuscator = options.obfuscator;
-	if (!obfuscator && options.sessionFile && options.settings) {
-		try {
-			const sm = await SessionManager.open(options.sessionFile);
-			obfuscator = await buildBranchSecretObfuscator({
-				branch: sm.getEntries(),
-				cwd: sm.getCwd(),
-				agentDir: getAgentDir(),
-				settings: Settings.isolated(options.settings),
-			});
-		} catch {
-			// Best-effort fallback obfuscator
-		}
-	}
 	if (obfuscator?.hasSecrets()) {
 		const textKeys = Object.keys(data).filter(
 			key =>
@@ -268,7 +272,7 @@ async function addDirectoryToArchive(
 		if (!entry.isFile()) continue;
 		try {
 			const bytes = await Bun.file(entryPath).bytes();
-			if (entry.name.endsWith(".jsonl.gz") && obfuscator?.obfuscates()) {
+			if (entry.name.endsWith(".jsonl.gz") && obfuscator?.hasSecrets()) {
 				try {
 					const rawText = new TextDecoder("utf-8", { fatal: true }).decode(Bun.gunzipSync(bytes));
 					const redactedText = obfuscator.withOutputRedaction(() => obfuscator.obfuscate(rawText));
