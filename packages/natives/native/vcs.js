@@ -150,11 +150,13 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 }
 
 /**
- * Variables that point a git process at a repository other than the one its cwd is in: the location
- * subset of the list `apply_env` in `crates/vcs/src/git/cli.rs` strips. Its `GIT_*_PATHSPECS` entries
- * are left out on purpose; they do not move a hook to another repository.
+ * Git variables that pin a repository location. They describe the checkout the process itself was
+ * launched from (git hooks, `git --git-dir` wrappers), so forwarding them to a child makes `git`
+ * ignore the command's `cwd` and use the wrong worktree or index. The location subset of the list
+ * `apply_env` in `crates/vcs/src/git/cli.rs` strips; its `GIT_*_PATHSPECS` entries are left out on
+ * purpose, as they do not move a git process to another repository.
  */
-const GIT_LOCATION_ENV = [
+const GIT_REPO_LOCATION_ENV_NAMES = [
 	"GIT_DIR",
 	"GIT_COMMON_DIR",
 	"GIT_WORK_TREE",
@@ -163,13 +165,30 @@ const GIT_LOCATION_ENV = [
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
 
-/** The process environment without {@link GIT_LOCATION_ENV}; Windows env names match case-insensitively. */
-function envWithoutGitLocation() {
-	const env = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		const name = process.platform === "win32" ? key.toUpperCase() : key;
-		if (!GIT_LOCATION_ENV.includes(name)) env[key] = value;
+/**
+ * Removes {@link GIT_REPO_LOCATION_ENV_NAMES} from a copied child env in place. Windows environment
+ * lookups are case-insensitive, so a block that spells a variable `git_dir` is just as binding there;
+ * match case-insensitively on win32 and exactly elsewhere.
+ */
+export function stripGitRepoLocationEnv(env, platform = process.platform) {
+	if (platform !== "win32") {
+		for (const name of GIT_REPO_LOCATION_ENV_NAMES) {
+			delete env[name];
+		}
+		return;
 	}
+	const folded = new Set(GIT_REPO_LOCATION_ENV_NAMES.map(name => name.toLowerCase()));
+	for (const key of Object.keys(env)) {
+		if (folded.has(key.toLowerCase())) {
+			delete env[key];
+		}
+	}
+}
+
+/** The process environment without {@link GIT_REPO_LOCATION_ENV_NAMES}. */
+function envWithoutGitLocation() {
+	const env = { ...process.env };
+	stripGitRepoLocationEnv(env);
 	return env;
 }
 

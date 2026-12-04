@@ -86,6 +86,17 @@ export declare function detachGitDir(
 export declare function copyGitObjects(isolationRoot: string, sourceRoot: string): Promise<void>;
 
 /**
+ * Removes the git variables that pin a repository location (`GIT_DIR`, `GIT_COMMON_DIR`,
+ * `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`) from
+ * a copied child env in place, so git finds the repository from its working directory. Names match
+ * case-insensitively on win32 and exactly elsewhere.
+ */
+export declare function stripGitRepoLocationEnv(
+	env: Record<string, string | undefined>,
+	platform?: NodeJS.Platform,
+): void;
+
+/**
  * The absolute directory Git runs hooks from in `worktreeRoot`, as Git resolves it, or null when Git
  * cannot say or names a path that is not UTF-8.
  */
