@@ -53,18 +53,46 @@ describe("dotenvDefinesKey", () => {
 		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux")).toBe(false);
 	});
 
-	it("finds a key in a file a --env-file flag names, in either flag form", async () => {
+	it("checks the files --env-file flags name, in every flag form, instead of the autoloaded ones", async () => {
 		await Bun.write(path.join(dir.path(), "custom.env"), "WANTED=2\n");
-		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", [])).toBe(false);
-		expect(dotenvDefinesKey(dir.path(), "WANTED", undefined, "linux", ["--env-file", "custom.env"])).toBe(true);
-		const absolute = `--env-file=${path.join(dir.path(), "custom.env")}`;
-		expect(dotenvDefinesKey(path.join(dir.path(), "elsewhere"), "WANTED", undefined, "linux", [absolute])).toBe(true);
+		await Bun.write(path.join(dir.path(), "other.env"), "OTHER=1\n");
+		await Bun.write(path.join(dir.path(), ".env"), "AUTOLOADED=1\n");
+		const defines = (key: string, execArgv: string[]) =>
+			dotenvDefinesKey(dir.path(), key, undefined, "linux", execArgv);
+		expect(defines("WANTED", [])).toBe(false);
+		expect(defines("WANTED", ["--env-file", "custom.env"])).toBe(true);
+		expect(defines("WANTED", [`--env-file=${path.join(dir.path(), "custom.env")}`])).toBe(true);
+		// Bun reads a comma-separated list and loads every file in it.
+		expect(defines("WANTED", ["--env-file=other.env,custom.env"])).toBe(true);
+		// With --env-file Bun skips its autoload, so the cwd's .env does not count.
+		expect(defines("AUTOLOADED", ["--env-file=other.env"])).toBe(false);
+		expect(defines("AUTOLOADED", [])).toBe(true);
+	});
+
+	it("sees a --env-file flag given through BUN_OPTIONS", async () => {
+		await Bun.write(path.join(dir.path(), "custom.env"), "WANTED=2\n");
+		const script = path.join(dir.path(), "probe.ts");
+		const launchEnv = path.resolve(import.meta.dir, "../src/launch-env.ts");
+		await Bun.write(
+			script,
+			`import { dotenvDefinesKey } from ${JSON.stringify(launchEnv)};\nconsole.log(dotenvDefinesKey(process.cwd(), "WANTED", undefined, "darwin"));\n`,
+		);
+		const result = Bun.spawnSync([process.execPath, script], {
+			cwd: dir.path(),
+			env: { ...Bun.env, BUN_OPTIONS: "--env-file=custom.env" },
+		});
+		expect(result.stdout.toString().trim()).toBe("true");
 	});
 });
 
 describe("readLaunchEnv", () => {
 	it("has no launch environment without procfs or a --no-env-file snapshot", () => {
 		expect(readLaunchEnv({ procfs: false, snapshot: false, execArgv: ["--no-env-file"] })).toBeUndefined();
+	});
+
+	it("has no snapshot when a --env-file flag loads a file despite --no-env-file", () => {
+		expect(readLaunchEnv({ procfs: false, execArgv: ["--no-env-file", "--env-file=a.env"] })).toBeUndefined();
+		expect(readLaunchEnv({ procfs: false, execArgv: ["--no-env-file"] })).toBeInstanceOf(Map);
 	});
 
 	it("folds snapshot keys on Windows, so a lower-case launcher name is found by its folded name", () => {

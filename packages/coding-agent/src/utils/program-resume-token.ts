@@ -57,7 +57,8 @@ function parseResumePrefix(raw: string): string[] | undefined {
  * do nothing. A value a project dotenv file supplied is rejected, since the
  * terminal would run it on restore: it must be in the environment omp was
  * exec'd with. `readLaunch` supplies that environment (a seam for tests); when it
- * returns undefined, the value is accepted only if no dotenv file in the cwd defines it.
+ * returns undefined, the value is accepted only if no dotenv file Bun loaded (the cwd's, or the
+ * files `--env-file` names) defines it.
  */
 export function captureProgramResumePrefix(
 	readLaunch: () => ReadonlyMap<string, string> | undefined = readLaunchEnv,
