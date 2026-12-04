@@ -2,13 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
 
 - Added `MiniMax-M4` across `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn` with official pricing ($0.80 input, $3.10 output, $0.05 cache read; China PAYG equivalent on `minimax-cn` and `minimax-code-cn`), 1M context window, 262,144-token output cap, native image input, `low`–`max` adaptive thinking effort (defaulting to `max`), and MiniMax tokenizer support ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 - Added `MINIMAX_CN_API_KEY` environment-key resolution, default model (`MiniMax-M4`), `api.minimax.cn` official endpoint host, and auth policy for `minimax-cn` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
-- Added the opt-in `snapcompact-text-archive` rule, set for DeepSeek V4.1 Flash on every host: it reads its snapcompact archive as text instead of image frames whose 8px glyphs it can barely read
 
 ### Changed
 
