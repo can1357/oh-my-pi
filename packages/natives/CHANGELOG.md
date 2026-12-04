@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `PsHost`, a persistent PowerShell host sidecar with a shared runspace, streamed output, cancellation, and graceful process-tree shutdown. The sidecar never inherits `PSModulePath` from its parent process — never the bash-tainted value a parent Git Bash/WSL/MSYS shell left behind — resetting it instead to the true OS-persisted value: on Windows, the Machine and User `PSModulePath` read straight from the registry (the same two sources Windows merges for any normally spawned process); elsewhere, or when neither registry value is set, the variable is left unset so pwsh rebuilds its own default module search path at startup. The host runs on PowerShell 5.1+, so Windows PowerShell (`powershell.exe`) works as `powershell.shellPath`, not only `pwsh` ([#13233](https://github.com/can1357/oh-my-pi/pull/13233) by [@HeyItsGilbert](https://github.com/HeyItsGilbert))
+
 ### Fixed
 
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
