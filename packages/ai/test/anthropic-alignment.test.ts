@@ -356,6 +356,20 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(headers.get("x-claude-code-sandy-plover")).toBe(`[{"name":"${applyClaudeToolPrefix("lookup")}"}]`);
 	});
 
+	it("sends diagnostics only to the first-party API (#21756)", async () => {
+		const answered = { ...assistant([{ type: "text", text: "Hello" }]), responseId: "msg_011A" };
+		const context = ctx({ tools: [LOOKUP], messages: [user("Hi"), answered, user("Again")] });
+		const options = { apiKey: "sk-ant-oat-test", isOAuth: true, sessionId: SESSION_ID };
+		const gateway = model({ provider: "my-gateway", baseUrl: "http://localhost:4000/v1" });
+
+		expect((await send(ANTHROPIC_MODEL, context, options)).body.diagnostics).toEqual({
+			previous_message_id: "msg_011A",
+		});
+		const { headers, body } = await send(gateway, context, options);
+		expect(headers.get("x-claude-code-request-class")).toBe("main");
+		expect(body.diagnostics).toBeUndefined();
+	});
+
 	it("keeps side queries out of the prompt attribution", async () => {
 		const { headers, body } = await send(ANTHROPIC_MODEL, ctx(), { apiKey: "sk-ant-oat-test", isOAuth: true });
 

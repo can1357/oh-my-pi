@@ -81,8 +81,16 @@ import {
 	puppeteerTimeoutError,
 	readPageViewport,
 } from "./launch";
-import { extractReadableFromHtml, type ReadableExtractOptions, type ReadableFormat } from "./readable";
-import { pressArgs, optionalSelectorArgs, type PendingElement, pendingElement, scrollDeltas } from "./tab-arguments";
+import { extractReadableFromHtml, type ReadableFormat } from "./readable";
+import {
+	type ExtractOptions,
+	extractArgs,
+	pressArgs,
+	optionalSelectorArgs,
+	type PendingElement,
+	pendingElement,
+	scrollDeltas,
+} from "./tab-arguments";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
 	type BrowserCookie,
@@ -444,8 +452,11 @@ interface TabApi {
 	screenshot(opts?: ScreenshotOptions): Promise<string | ScreenshotChangeResult>;
 	diffScreenshot(baselinePath: string, opts?: DiffScreenshotOptions): Promise<DiffScreenshotResult>;
 	pdf(opts?: PdfOptions): Promise<string>;
-	/** `format` null (Python `extract(None, selector=…)`) means the default, like an omitted one. */
-	extract(format?: ReadableFormat | null, opts?: ReadableExtractOptions): Promise<string>;
+	/**
+	 * `format` null (Python `extract(None, selector=…)`) means the options' `format` or the default, like an omitted
+	 * one; an options object in its place (`extract({format: "text"})`, Python keywords) is the options.
+	 */
+	extract(format?: ReadableFormat | ExtractOptions | null, opts?: ExtractOptions): Promise<string>;
 	click(
 		selector: string,
 		opts?: { button?: "left" | "right" | "middle" | "back" | "forward"; count?: number; waitUnobscured?: number },
@@ -3300,9 +3311,9 @@ export class WorkerCore {
 			},
 			screenshot: opts =>
 				read(describeScreenshot(opts), quickOpMs, sig => this.#captureScreenshot(shots, sig, opts)),
-			extract: (formatArg, opts) => {
-				const format = formatArg ?? "markdown";
-				return read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
+			extract: async (formatArg, optsArg) => {
+				const { format, opts } = extractArgs(formatArg, optsArg);
+				return await read(`tab.extract(${JSON.stringify(format)})`, quickOpMs, async sig => {
 					const html = (await untilAborted(sig, () => page.content())) as string;
 					const result = await extractReadableFromHtml(html, page.url(), format, opts);
 					if (!result) {
