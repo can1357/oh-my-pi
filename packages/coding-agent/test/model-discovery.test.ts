@@ -97,12 +97,13 @@ function provider(baseUrl: string | undefined, discovery: string | Json, extra: 
 async function discoverRows(
 	data: Json[],
 	type: "openai-models-list" | "proxy" | "lm-studio" = "openai-models-list",
+	extra: { advertisedReasoning?: boolean } = {},
 ): Promise<Model[]> {
 	const config: DiscoveryProviderConfig = {
 		provider: "custom",
 		api: "openai-completions",
 		baseUrl: CUSTOM,
-		discovery: { type },
+		discovery: { type, ...extra },
 	};
 	const ctx = noKeyCtx(routes({ [`${CUSTOM}/models`]: { data } }));
 	return type === "proxy" ? discoverProxyModels(config, ctx) : discoverOpenAIModelsList(config, ctx);
@@ -1709,7 +1710,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const baseUrl = "https://proxy.example/v1";
 		writeRawModelsJson({ "cached-proxy": provider(baseUrl, { type: "proxy", advertisedReasoning }) });
 		const bundled = getBundledModels("openai")[0];
-		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v7`, [
+		cacheModels(`cached-proxy:proxy-v2-${advertisedReasoning ? "" : "advertised-off-"}context-v8`, [
 			{ ...bundled, provider: "cached-proxy", baseUrl, id: "offline-only" },
 		]);
 		expect(newRegistry().find("cached-proxy", "offline-only")?.baseUrl).toBe(baseUrl);
@@ -2018,10 +2019,13 @@ describe("ModelRegistry runtime discovery", () => {
 			name: "GPT-5",
 			contextWindow: 400_000,
 			maxTokens: 128_000,
-			reasoning: true,
-			thinking: { mode: "effort" },
+			// A catalog-known id on a gateway that advertises no reasoning defers to
+			// the endpoint: the reference identifies the row but its reasoning dial
+			// must not be injected onto a wire that rejects the fields (#21656).
+			reasoning: false,
+			thinking: undefined,
 			input: ["text", "image"],
-			compat: { supportsReasoningEffort: true, omitReasoningEffort: false },
+			compat: { supportsReasoningEffort: false },
 			// Proxy pricing is untrusted even when the identity resolves.
 			cost: ZERO_COST,
 		});
@@ -2056,6 +2060,25 @@ describe("ModelRegistry runtime discovery", () => {
 			expectFields(find("unlisted-plain"), { reasoning: false, thinking: undefined });
 		},
 	);
+
+	test("openai-models-list discovery defers a catalog-known id on a silent gateway to the endpoint (#21656)", async () => {
+		// 19.4.2 regression: the bundled reference classified the model as
+		// reasoning and injected vendor fields into a gateway that forwards
+		// unknown top-level fields as SDK kwargs — every request 500'd. The
+		// gateway advertises no reasoning surface, so the catalog guess must
+		// defer; `advertisedReasoning: false` opts back into reference-driven
+		// behavior for gateways that route reasoning without advertising it.
+		const [deferred] = await discoverRows([{ id: "gpt-5" }]);
+		expect(deferred).toMatchObject({ reasoning: false, thinking: undefined });
+		expect(deferred.compatConfig).toMatchObject({ supportsReasoningEffort: false });
+		const [optedOut] = await discoverRows([{ id: "gpt-5" }], "openai-models-list", { advertisedReasoning: false });
+		expect(optedOut?.reasoning).toBe(true);
+		expect(optedOut?.thinking).toMatchObject({ mode: "effort" });
+		// An unlisted id keeps its generic unverified default; the endpoint's
+		// silence only defers what the bundled reference lent the row.
+		const [unlisted] = await discoverRows([{ id: "unknown-proxy-model" }]);
+		expect(unlisted).toMatchObject({ reasoning: true, thinking: { unverified: true } });
+	});
 
 	test("openai-models-list discovery marks advertised reasoning ladders reasoning-capable (codex-lb metadata shape)", async () => {
 		// codex-lb nests `supported_reasoning_levels`, `default_reasoning_level`, identity and window under `metadata`;
@@ -2145,8 +2168,10 @@ describe("ModelRegistry runtime discovery", () => {
 
 	test("openai-models-list discovery locks reasoning on for a mandatory reasoning object without a ladder", async () => {
 		// Like the OpenRouter catalog mapper, `reasoning: { mandatory: true }` keeps the ladder the row would otherwise get.
-		const [silent] = await discoverRows([{ id: "gpt-5" }]);
-		const [lockedSilent] = await discoverRows([{ id: "gemini-3-pro" }]);
+		// A silent catalog-known row defers to the endpoint (#21656), so the ladder here comes from the row's own
+		// `reasoning: true` advertisement, not the bundled reference.
+		const [silent] = await discoverRows([{ id: "gpt-5", reasoning: true }]);
+		const [lockedSilent] = await discoverRows([{ id: "gemini-3-pro", reasoning: true }]);
 		const models = await discoverRows([
 			{ id: "gpt-5", reasoning: { mandatory: true } },
 			{ id: "acme-native", reasoning: true },
