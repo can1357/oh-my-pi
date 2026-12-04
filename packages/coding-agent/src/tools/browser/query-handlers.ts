@@ -102,6 +102,89 @@ export function queryByTitle(node: QueryNode, selector: string): Element[] {
 	);
 }
 
+/**
+ * The Chromium `text/` match taken when Puppeteer's text engine matches nothing: the deepest elements whose text
+ * contains the query once both ignore case and read each run of whitespace, no-break spaces included, as one space.
+ * The walk and the text are Puppeteer's (`textQuerySelectorAll`, `createTextContent`): light children, then the open
+ * shadow root; form controls by value; script, style and head content skipped.
+ */
+function queryByLooseText(node: QueryNode, selector: string): QueryNode[] {
+	// Lower then upper case: capitals without an upper-case pair (ẞ, the Kelvin sign) meet their letters, and a sigma
+	// ends as Σ whichever form its neighbours gave it, so text folds the same in any span.
+	// Whitespace the caller put at either end stays: `text/ Sign` must not find "Resign".
+	const fold = (text: string): string => text.replace(/\s+/g, " ").toLowerCase().toUpperCase();
+	const wanted = fold(selector);
+	const result: QueryNode[] = [];
+	if (!wanted.trim()) return result;
+	const suitable = (element: Element): boolean =>
+		element.nodeName !== "SCRIPT" && element.nodeName !== "STYLE" && !element.ownerDocument?.head?.contains(element);
+	// HTML controls only (Puppeteer checks their classes); `localName` is lower case in XHTML pages too.
+	const controlValue = (root: QueryNode): string | undefined => {
+		if (root.nodeType !== 1) return undefined;
+		// An element; select, textarea and input carry `value`, input also `type`.
+		const control = root as Element & { value?: string; type?: string };
+		if (control.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
+		const tag = control.localName;
+		const valued =
+			tag === "select" ||
+			tag === "textarea" ||
+			(tag === "input" && !["checkbox", "image", "radio"].includes(control.type ?? ""));
+		return valued ? (control.value ?? "") : undefined;
+	};
+	// An element's open shadow root; Puppeteer's node types do not name the field.
+	const shadowOf = (root: QueryNode): QueryNode | null =>
+		root.nodeType === 1 ? ((root as Element & { shadowRoot?: QueryNode | null }).shadowRoot ?? null) : null;
+	// The page's text in one pass: an element's text lies inside it unless the element is a select's option, so with
+	// no select a page whose text lacks the query has no match and the per-element walk below is skipped.
+	const pieces: string[] = [];
+	let hasSelect = false;
+	const gather = (root: QueryNode): void => {
+		const value = controlValue(root);
+		if (value !== undefined) {
+			pieces.push(value);
+			if ((root as Element).localName === "select") hasSelect = true;
+			return;
+		}
+		for (let child = root.firstChild; child; child = child.nextSibling) {
+			if (child.nodeType === 3) pieces.push(child.nodeValue ?? "");
+			else if (child.nodeType === 1 && suitable(child as Element)) gather(child);
+		}
+		const shadow = shadowOf(root);
+		if (shadow) gather(shadow);
+	};
+	gather(node);
+	if (!hasSelect && !fold(pieces.join("")).includes(wanted)) return result;
+	const texts = new Map<QueryNode, string>();
+	const textOf = (root: QueryNode): string => {
+		let text = texts.get(root) ?? controlValue(root);
+		if (text !== undefined) return text;
+		text = "";
+		for (let child = root.firstChild; child; child = child.nextSibling) {
+			if (child.nodeType === 3) text += child.nodeValue ?? "";
+			else if (child.nodeType === 1 && suitable(child as Element)) text += textOf(child);
+		}
+		const shadow = shadowOf(root);
+		if (shadow) text += textOf(shadow);
+		texts.set(root, text);
+		return text;
+	};
+	// Like Puppeteer's engine, an element matches only when none of its descendants does.
+	const visit = (root: QueryNode): boolean => {
+		let found = false;
+		for (let child = root.firstChild; child; child = child.nextSibling) {
+			if (child.nodeType === 1 && suitable(child as Element) && visit(child)) found = true;
+		}
+		const shadow = shadowOf(root);
+		if (shadow && visit(shadow)) found = true;
+		if (found) return true;
+		if (root.nodeType !== 1 || !suitable(root as Element) || !fold(textOf(root)).includes(wanted)) return false;
+		result.push(root);
+		return true;
+	};
+	visit(node);
+	return result;
+}
+
 /** The Tern kit's role and accessible-name rules, from {@link roleRules}. */
 export interface RoleRules {
 	/** The element's explicit role (its first token; `presentation` as `none`), else its implicit one. */
@@ -899,9 +982,21 @@ interface QueryHandlerRegistry {
 	get(name: string): object | undefined;
 }
 
+/** What the page-side `PuppeteerUtil` (`@internal` upstream) gives the `text/` handler's statics. */
+interface PageTextQueries {
+	textQuerySelectorAll(node: QueryNode, selector: string): Iterable<QueryNode>;
+	customQuerySelectors: {
+		get(name: "text"): {
+			querySelectorAll(node: QueryNode, selector: string): QueryNode[];
+			querySelector(node: QueryNode, selector: string): QueryNode | null;
+		};
+	};
+}
+
 /**
- * Register the browser tool's semantic selector prefixes on a worker-local Puppeteer instance. `role/` resolves in
- * Node through Chrome's accessibility tree ({@link queryRoleInAXTree}); {@link roleRules} serves only the Tern kit.
+ * Register the browser tool's semantic selector prefixes and its `text/` handler ({@link queryByLooseText} after
+ * Puppeteer's own) on a worker-local Puppeteer instance. `role/` resolves in Node through Chrome's accessibility tree
+ * ({@link queryRoleInAXTree}); {@link roleRules} serves only the Tern kit.
  */
 export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstance): void {
 	const Puppeteer = puppeteer.constructor as typeof PuppeteerClass;
@@ -909,6 +1004,27 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 	for (const name in SEMANTIC_QUERY_HANDLERS) {
 		const queryAll = SEMANTIC_QUERY_HANDLERS[name as keyof typeof SEMANTIC_QUERY_HANDLERS];
 		if (!registered.has(name)) Puppeteer.registerCustomQueryHandler(name, { queryAll });
+	}
+	const registry = Reflect.get(Puppeteer, "customQueryHandlers") as QueryHandlerRegistry;
+	if (!registered.has("text")) {
+		// A custom `text` handler takes `text/…` (and `text=…`) from Puppeteer's own; `::-p-text(…)` keeps the built-in.
+		// Its page-side half is the loose match; these statics run Puppeteer's text engine first and take the loose
+		// match only when that yields nothing.
+		Puppeteer.registerCustomQueryHandler("text", { queryAll: queryByLooseText });
+		Object.assign(registry.get("text")!, {
+			querySelectorAll: function* (node: QueryNode, selector: string, util: PageTextQueries): Iterable<QueryNode> {
+				let found = false;
+				for (const element of util.textQuerySelectorAll(node, selector)) {
+					found = true;
+					yield element;
+				}
+				if (!found) yield* util.customQuerySelectors.get("text").querySelectorAll(node, selector);
+			},
+			querySelector: (node: QueryNode, selector: string, util: PageTextQueries): QueryNode | null => {
+				for (const element of util.textQuerySelectorAll(node, selector)) return element;
+				return util.customQuerySelectors.get("text").querySelector(node, selector);
+			},
+		});
 	}
 	if (registered.has("role")) return;
 	// The page-side half runs only inside a P-selector (`::-p-role(…)`), which cannot reach the accessibility tree.
@@ -918,7 +1034,6 @@ export function registerSemanticQueryHandlers(puppeteer: typeof PuppeteerInstanc
 		},
 	});
 	// Registration builds a QueryHandler class whose static methods resolve `role/…` for $, $$ and waitForSelector.
-	const registry = Reflect.get(Puppeteer, "customQueryHandlers") as QueryHandlerRegistry;
 	Object.assign(registry.get("role")!, {
 		async *queryAll(root: ElementHandle, selector: string) {
 			yield* await queryRoleInAXTree(root, parseRoleSelector(selector), Number.POSITIVE_INFINITY);

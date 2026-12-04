@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed browser `text/` selectors on Chromium tabs matching nothing for a label whose page text has no-break spaces or a case that CSS changes on screen (`text-transform`); with no exact match they now match ignoring case and treating any run of whitespace as one space, as WebKit tabs already ignore case ([#21675](https://github.com/can1357/oh-my-pi/pull/21675) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
