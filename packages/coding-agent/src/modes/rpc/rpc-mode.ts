@@ -110,7 +110,6 @@ import {
 	watchAndReportPromptResult,
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
-import { isSessionSettled } from "../../session/session-settle";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
 import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
 import type {
@@ -1756,6 +1755,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
+		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const sessionEvents = new RpcSessionEventForwarder(output);
@@ -1795,10 +1795,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
+		const releaseSettle = settleWatcher.hold();
 		try {
 			return await change();
 		} finally {
 			sessionChangesInProgress--;
+			releaseSettle();
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
@@ -2068,6 +2071,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Reattaches only if the session actually changed, then re-checks settlement.
 					// A change that throws may already have detached the run: count it as detached.
 					await goalController.endSessionChange({ detachedRun: detachesRun && result?.cancelled !== true });
+					// A reconcile this change queued behind a running one can outlast every handler's hold:
+					// hold settlement until it has run. Never awaited here, since an extension hook inside
+					// that running reconcile may be what started this change.
+					const releaseTail = settleWatcher.hold();
+					void goalController.settled().then(releaseTail, releaseTail);
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live
@@ -2234,61 +2242,68 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
-				const builtinResult = await executeAcpBuiltinSlashCommand(text, {
-					session,
-					sessionManager: session.sessionManager,
-					settings: session.settings,
-					cwd: session.sessionManager.getCwd(),
-					output: commandOutput => output({ type: "command_output", text: commandOutput }),
-					refreshCommands: emitAvailableCommandsUpdate,
-					reloadPlugins: reloadPluginState,
-					mcpManager: options.mcpManager,
-					reconnectMcpServer: options.mcpManager
-						? async (mcpName, selected) => {
-								const manager = options.mcpManager!;
-								const state = await reconnectMcpManagerServer(manager, mcpName, selected);
-								if (state) {
-									// RPC mode wires no tools-changed callback; refresh the
-									// session binding so later prompts see the recovered tools.
-									await session.refreshMCPTools(manager.getTools());
+				// A builtin can change the session (`/session delete`): its outcome, and the prompt_result
+				// it leads to, come before session_settled. Released before a returned prompt is dispatched.
+				const releaseSettle = settleWatcher.hold();
+				try {
+					const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+						session,
+						sessionManager: session.sessionManager,
+						settings: session.settings,
+						cwd: session.sessionManager.getCwd(),
+						output: commandOutput => output({ type: "command_output", text: commandOutput }),
+						refreshCommands: emitAvailableCommandsUpdate,
+						reloadPlugins: reloadPluginState,
+						mcpManager: options.mcpManager,
+						reconnectMcpServer: options.mcpManager
+							? async (mcpName, selected) => {
+									const manager = options.mcpManager!;
+									const state = await reconnectMcpManagerServer(manager, mcpName, selected);
+									if (state) {
+										// RPC mode wires no tools-changed callback; refresh the
+										// session binding so later prompts see the recovered tools.
+										await session.refreshMCPTools(manager.getTools());
+									}
+									return state;
 								}
-								return state;
+							: undefined,
+						signal: builtinAbort.signal,
+						runCommandInBackground: task => {
+							backgroundedBuiltin = true;
+							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
+						},
+						notifyTitleChanged: async () => {
+							output({
+								type: "session_info_update",
+								title: session.sessionName,
+								sessionId: session.sessionManager.getSessionId(),
+							});
+						},
+						notifyConfigChanged: async () => {
+							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+						},
+					});
+					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
+					if (!(await isCurrent())) return "cancelled";
+					if (builtinResult !== false) {
+						if (!("prompt" in builtinResult)) {
+							if (builtinResult.agentInvoked === true && ticket) {
+								void session.waitForIdle().then(
+									() => promptResults.settle(ticket),
+									(idleError: unknown) =>
+										promptResults.fail(
+											ticket,
+											idleError instanceof Error ? idleError.message : String(idleError),
+										),
+								);
+								return "builtin-agent";
 							}
-						: undefined,
-					signal: builtinAbort.signal,
-					runCommandInBackground: task => {
-						backgroundedBuiltin = true;
-						shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-					},
-					notifyTitleChanged: async () => {
-						output({
-							type: "session_info_update",
-							title: session.sessionName,
-							sessionId: session.sessionManager.getSessionId(),
-						});
-					},
-					notifyConfigChanged: async () => {
-						output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
-					},
-				});
-				if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
-				if (!(await isCurrent())) return "cancelled";
-				if (builtinResult !== false) {
-					if (!("prompt" in builtinResult)) {
-						if (builtinResult.agentInvoked === true && ticket) {
-							void session.waitForIdle().then(
-								() => promptResults.settle(ticket),
-								(idleError: unknown) =>
-									promptResults.fail(
-										ticket,
-										idleError instanceof Error ? idleError.message : String(idleError),
-									),
-							);
-							return "builtin-agent";
+							return "local";
 						}
-						return "local";
+						text = builtinResult.prompt;
 					}
-					text = builtinResult.prompt;
+				} finally {
+					releaseSettle();
 				}
 			}
 			if (!(await isCurrent()) || !ticket) return "cancelled";
@@ -2532,41 +2547,48 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const busy = new SessionBusyError("navigate the session tree");
 					return error(id, "navigate_tree", busy.message, "session_busy");
 				}
-				await btw.close();
-				// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
-				await goalController.beginSessionChange();
-				let result: NavigateTreeResult;
+				// Held from the first await to the response, as a session change holds it.
+				const releaseSettle = settleWatcher.hold();
 				try {
-					result = await session.navigateTree(command.entryId, {
-						summarize: command.summarize === true,
-						customInstructions:
-							typeof command.customInstructions === "string" ? command.customInstructions : undefined,
-						// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a picker here.
-						allowAskReopen: true,
-						// Rechecked after the summary: work may have started while it ran.
-						requireIdle: true,
+					await btw.close();
+					// A goal continuation waiting to start is held until the navigation ends, then resumes (same session).
+					await goalController.beginSessionChange();
+					let result: NavigateTreeResult;
+					try {
+						result = await session.navigateTree(command.entryId, {
+							summarize: command.summarize === true,
+							customInstructions:
+								typeof command.customInstructions === "string" ? command.customInstructions : undefined,
+							// Only to detect a re-answer, which moves nothing yet: refused below, since it needs a
+							// picker here.
+							allowAskReopen: true,
+							// Rechecked after the summary: work may have started while it ran.
+							requireIdle: true,
+						});
+					} catch (err) {
+						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
+						throw err;
+					} finally {
+						await goalController.endSessionChange();
+						// Respond only once a resumed continuation is scheduled.
+						await goalController.settled();
+					}
+					if (result.reopenAsk) {
+						return error(
+							id,
+							"navigate_tree",
+							"Re-answering an ask is not available over RPC; select another entry",
+							"ask_reanswer_unsupported",
+						);
+					}
+					return success(id, "navigate_tree", {
+						cancelled: result.cancelled,
+						aborted: result.aborted,
+						editorText: result.editorText,
 					});
-				} catch (err) {
-					if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
-					throw err;
 				} finally {
-					await goalController.endSessionChange();
-					// Respond only once a resumed continuation is scheduled.
-					await goalController.settled();
+					releaseSettle();
 				}
-				if (result.reopenAsk) {
-					return error(
-						id,
-						"navigate_tree",
-						"Re-answering an ask is not available over RPC; select another entry",
-						"ask_reanswer_unsupported",
-					);
-				}
-				return success(id, "navigate_tree", {
-					cancelled: result.cancelled,
-					aborted: result.aborted,
-					editorText: result.editorText,
-				});
 			}
 
 			case "abort_branch_summary": {
@@ -2636,8 +2658,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
 					hasPendingAsyncWork: session.wakeSources !== undefined,
-					// A scheduled goal continuation will start a turn: not settled.
-					isSettled: isSessionSettled(session, goalTurnScheduled),
+					// A scheduled goal continuation will start a turn: not settled. A "not settled"
+					// answer opens a stretch that `session_settled` closes.
+					isSettled: settleWatcher.isSettled(),
 					queuedMessages: {
 						steering: [...queuedMessages.steering],
 						followUp: [...queuedMessages.followUp],
