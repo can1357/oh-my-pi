@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- GitHub Copilot now accounts for reported AI credits on Chat Completions replies and counts a missing billing frame as unknown spend for Gemini and Kimi ([#21875](https://github.com/can1357/oh-my-pi/issues/21875))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
