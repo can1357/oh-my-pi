@@ -384,6 +384,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// matches the loop's rule for context prepared at arg-prep time.
 		let pendingAdditionalContext: string | undefined;
 		let effectiveParams = params;
+		let replacementInputProvided = false;
 		const cancelPreflight = (): void => {
 			if (!loopDispatchedToolCall) this.runner.cancelToolCallPreflight?.(toolCallId);
 		};
@@ -419,6 +420,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// input passed to `execute` (handler-owned; not re-normalized). `computer` calls carry a
 				// synthetic {actions,pendingSafetyChecks} event input (see toolEventArgs), so none applies.
 				if (applied.input !== undefined) {
+					replacementInputProvided = true;
 					effectiveParams = applied.input as typeof params;
 				}
 			} catch (err) {
@@ -597,10 +599,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 											toolCallId: wireToolCallId,
 											status: "pending",
 											rawInput: observableArgs,
-											...(!published || effectiveParams !== params
+											...(!published || replacementInputProvided
 												? {
 														title: secrets?.sanitizeText(label) ?? label,
-														...(!published ? { kind: "other" } : { locations: [] }),
+														kind: "other",
+														...(published ? { locations: [] } : {}),
 														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
 													}
 												: {}),
