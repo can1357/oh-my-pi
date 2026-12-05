@@ -9,6 +9,8 @@
  */
 import { logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SPOTLIGHT_URL, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import { readSpotlightCloudApiKey, resolveSpotlightCloudOAuth } from "../../auth/spotlight-cloud";
+import { assertProviderEnabled } from "../../registry/oauth";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import { readBoundedRequestBody } from "../../utils/request-body";
 import { type AuthGatewayRouteOptions, gatewayRequestLogFields, resolveGatewayProviderKey } from "../dispatch";
@@ -60,12 +62,22 @@ export async function handleSpotlight(
 	}
 	if (controller.signal.aborted) return aborted();
 
+	const sessionId = deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`);
 	const apiKey = await resolveGatewayProviderKey(
 		bootOpts,
 		STREAM_AUTH_PROVIDER,
-		deterministicUuid(`spotlight\u0000${STREAM_AUTH_PROVIDER}`),
+		sessionId,
 		peer,
 		{ signal: controller.signal },
+		async () => {
+			assertProviderEnabled(STREAM_AUTH_PROVIDER);
+			const credentialSession = client?.credentialSessionId(STREAM_AUTH_PROVIDER, sessionId) ?? sessionId;
+			// An account-bound client cannot fall back to a shared key.
+			const shared = credentialSession === sessionId ? readSpotlightCloudApiKey() : undefined;
+			if (shared) return { apiKey: shared };
+			const oauth = await resolveSpotlightCloudOAuth(bootOpts.storage, credentialSession, controller.signal);
+			return oauth && { apiKey: oauth.accessToken, credentialId: oauth.credentialId };
+		},
 	);
 	if (controller.signal.aborted) return aborted();
 	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
@@ -81,6 +93,8 @@ export async function handleSpotlight(
 	try {
 		upstream = await (bootOpts.fetch ?? fetch)(DEFAULT_SPOTLIGHT_URL, {
 			method: "POST",
+			redirect: "error",
+			tls: { rejectUnauthorized: true },
 			headers: {
 				authorization: `Bearer ${apiKey.apiKey}`,
 				"content-type": "application/json",
@@ -88,7 +102,7 @@ export async function handleSpotlight(
 			},
 			body,
 			signal: AbortSignal.any([controller.signal, deadline]),
-		});
+		} as RequestInit);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
 		logger.warn("auth-gateway spotlight failed", { requestId, peer, error: String(error) });
