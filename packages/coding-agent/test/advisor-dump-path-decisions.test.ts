@@ -92,7 +92,7 @@ describe("local text in omp's request-dump path", () => {
 			api: "openai-responses",
 			apiKey: "local-test-key",
 			baseUrl,
-			models: [{ ...ADVISOR_MODEL, baseUrl }],
+			models: [{ ...ADVISOR_MODEL, baseUrl, contextWindow: 200_000, maxTokens: 8192 }],
 		});
 		base.defer(() => base.registry.unregisterProvider("openai"));
 		const usageLimitMarks = vi
