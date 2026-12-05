@@ -51,12 +51,23 @@ function previousActivation(entries: readonly SessionEntry[]): { start: number; 
 		const entry = entries[index]!;
 		if (entry.type !== "custom") continue;
 		if (entry.customType === SESSION_ACTIVATION_CUSTOM_TYPE) {
-			const start = Date.parse(entry.timestamp);
-			if (!Number.isFinite(start)) return undefined;
 			if (Array.isArray(entry.data)) {
 				for (const id of entry.data) if (typeof id === "string") reactivated.add(id);
+				const start = Date.parse(entry.timestamp);
+				return Number.isFinite(start) ? { start, reactivated } : undefined;
 			}
-			return { start, reactivated };
+			if (entry.data && typeof entry.data === "object") {
+				const record = entry.data as { start?: unknown; children?: unknown };
+				const start = record.start;
+				if (typeof start === "number" && Number.isFinite(start)) {
+					if (Array.isArray(record.children)) {
+						for (const id of record.children) if (typeof id === "string") reactivated.add(id);
+					}
+					return { start, reactivated };
+				}
+			}
+			const start = Date.parse(entry.timestamp);
+			return Number.isFinite(start) ? { start, reactivated } : undefined;
 		}
 		// Older versions wrote individual revival markers after the activation.
 		if (entry.customType === SUBAGENT_REACTIVATION_CUSTOM_TYPE && typeof entry.data === "string") {
@@ -98,13 +109,16 @@ export interface RestoreOutcome {
 export async function restoreSession(session: AgentSession, options: RestoreOptions = {}): Promise<RestoreOutcome> {
 	const manager = session.asyncJobManager;
 	const sessionFile = session.sessionManager.getSessionFile();
+	// Snapshot the boundary before collection so work started while transcripts
+	// are read is still counted as after this restore.
+	const boundary = Date.now();
 	const revivals = manager && sessionFile ? await findRevivals(session, sessionFile) : [];
 	if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
 	const subagents = revivals.map(revival => revival.id);
 	if (sessionFile) {
 		// One transcript record advances the boundary and lists *every* child that
 		// crossed it. Never start a child before the full plan is on disk.
-		session.sessionManager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE, subagents);
+		session.sessionManager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE, { start: boundary, children: subagents });
 		await session.sessionManager.ensureOnDisk();
 		await session.sessionManager.flush();
 		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
