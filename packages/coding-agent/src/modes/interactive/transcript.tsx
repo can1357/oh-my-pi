@@ -402,8 +402,12 @@ export class TranscriptPresenter {
 
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		const { display } = this.#host;
-		// Spoken replies never take the coding agent's pending prompt reaction.
-		const reactionTarget = options?.spoken ? undefined : this.#reactionTarget;
+		const replacedDraft = options?.replacedDraft === true;
+		// A reply reacts on the prompt right above it; a later reply has another before it. Spoken
+		// replies never take the coding agent's pending prompt reaction, and a replaced draft was never
+		// shown: it leaves the prompt to the rewrite that follows it.
+		const takesReaction = !options?.spoken && !replacedDraft;
+		const reactionTarget = takesReaction ? this.#reactionTarget : undefined;
 		const transcript = this.#host.shell.transcript;
 		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
 		const offset = options?.contentOffset;
@@ -418,6 +422,8 @@ export class TranscriptPresenter {
 					view.model.contentOffset === options?.contentOffset &&
 					view.model.spoken === options?.spoken &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
+					// A draft folds only in a row drawn as one; a draft shown as the reply is not that row.
+					!!view.model.replacedDraft === replacedDraft &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
 					Bun.deepEquals(view.linkTargets.peek(), linkTargets)
@@ -426,7 +432,7 @@ export class TranscriptPresenter {
 			if (block) {
 				const entry = this.transcriptEntry(block) as Extract<TranscriptEntry, { kind: "assistant" }>;
 				const { view } = entry;
-				if (!options?.spoken) this.#reuseAssistantReaction(block);
+				if (takesReaction) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
 				view.request.set(undefined);
@@ -447,7 +453,7 @@ export class TranscriptPresenter {
 				};
 			}
 		}
-		if (!options?.spoken) this.#pendingReaction = undefined;
+		if (takesReaction) this.#pendingReaction = undefined;
 		if (reactionTarget) reactionTarget.consumed = true;
 		const reaction: EntryTagged[typeof kAssistantReaction] = reactionTarget
 			? { target: reactionTarget, emoji: undefined }
@@ -510,7 +516,7 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
-			...(options?.replacedDraft ? { replacedDraft: true } : {}),
+			...(replacedDraft ? { replacedDraft: true, expandDraft: display.toolOutputExpanded } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reaction
 				? {
@@ -532,6 +538,8 @@ export class TranscriptPresenter {
 		let sawFinal = message !== undefined;
 		let finalRecovery = message?.retryRecovery;
 		const factory = () => {
+			// A draft already in scrollback opens or folds there too.
+			if (replacedDraft) this.#watchPresentation(() => view.block, display.toolOutputExpanded);
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (!signals.finalized()) return;

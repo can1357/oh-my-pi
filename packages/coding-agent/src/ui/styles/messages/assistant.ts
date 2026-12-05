@@ -16,6 +16,8 @@
  *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
+ * - A replaced draft: its dim label, with the expansion key while folded;
+ *   open, its Markdown under the label.
  * - The live connection line (`omp.assistant.request`): a spinner frame and
  *   its `term` head, then its details, each span in its theme color, after a
  *   blank row.
@@ -326,7 +328,17 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
 		} else if (role === "omp.assistant.replaced") {
-			rows.push(...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
+			const note = termOf<{ note: string }>(child).note ?? "";
+			const body = propsOf<{ collapsed: boolean }>(child).collapsed
+				? undefined
+				: child.children().find(c => c.kind === "md");
+			const hint = body ? "" : ` (${expandKeyLabel(theme)} to expand)`;
+			rows.push(...paddedText(theme.fg("dim", `${note}${hint}`), cx.width));
+			if (body) {
+				const frame = markdownRows(body, cx, false);
+				for (const hit of frame.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
+				rows.push(...frame.rows);
+			}
 		} else if (role === "omp.error") {
 			pulse();
 			const term = termOf<ErrorTerm>(child);
