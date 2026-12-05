@@ -445,19 +445,27 @@ class DaemonConnection implements DaemonClient {
 		return this.#ensureConnected();
 	}
 
-	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		onSent?: () => void,
+	): Promise<DaemonResult<O["op"]>> {
 		try {
-			return await this.#request(operation, signal);
+			return await this.#request(operation, signal, onSent);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
-			return this.#request(operation, signal);
+			return this.#request(operation, signal, onSent);
 		}
 	}
 
-	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async #request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		onSent?: () => void,
+	): Promise<DaemonResult<O["op"]>> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
@@ -495,6 +503,7 @@ class DaemonConnection implements DaemonClient {
 		this.#pending.set(id, pending);
 		this.#updateRef();
 		conn.send(JSON.stringify({ id, ...operation }));
+		onSent?.();
 		return (await promise) as DaemonResult<O["op"]>;
 	}
 

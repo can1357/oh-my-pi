@@ -268,7 +268,11 @@ export interface DaemonCompletionUnregisterOptions {
  */
 export interface DaemonClient {
 	readonly welcome: DaemonWelcome;
-	request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>>;
+	/**
+	 * `onSent` runs once the request is written to a connected link: after any reconnect or start of the daemon, and
+	 * again if the request is retried against a restarted one.
+	 */
+	request<O extends DaemonOp>(operation: O, signal?: AbortSignal, onSent?: () => void): Promise<DaemonResult<O["op"]>>;
 	/** Find-or-start; the returned lease dies with this client's connection. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult>;
 	release(lease: string): Promise<void>;

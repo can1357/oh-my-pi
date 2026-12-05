@@ -266,11 +266,12 @@ async function request<O extends DaemonOp>(
 	session: ToolSession,
 	operation: O,
 	signal?: AbortSignal,
+	onSent?: () => void,
 ): Promise<DaemonResult<O["op"]>> {
 	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
 	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
-	return client.request(operation, signal);
+	return client.request(operation, signal, onSent);
 }
 
 async function serviceRef(
@@ -452,39 +453,36 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
-	// The open launches the unit (`replace`): what is left of its ready timeout counts from just before
-	// it, on this process's monotonic clock, once the daemon is connected (a start or an upgrade of the
-	// daemon can take seconds).
+	// The open launches the unit (`replace`): what is left of its ready timeout counts from when the open is sent, on
+	// this process's monotonic clock. A start, a reconnect or an upgrade of the daemon before it can take seconds.
 	let openedAt = performance.now();
-	const opened = await untilAborted(signal, daemonClient)
-		.then(() => {
+	const opened = await request(
+		session,
+		{
+			op: "open",
+			...ref,
+			label: params.name,
+			proc,
+			policy,
+			owner: openOwner(session, params.notify),
+			replace: true,
+			awaitReady: readyInterrupt === undefined,
+			lease: !persist,
+		},
+		signal,
+		() => {
 			openedAt = performance.now();
-			return request(
-				session,
-				{
-					op: "open",
-					...ref,
-					label: params.name,
-					proc,
-					policy,
-					owner: openOwner(session, params.notify),
-					replace: true,
-					awaitReady: readyInterrupt === undefined,
-					lease: !persist,
-				},
-				signal,
-			);
-		})
-		.catch(async (error: unknown) => {
-			if (!(error instanceof DaemonTimeoutError)) throw error;
-			// The daemon may have started the service anyway: say where it stands.
-			const described = await request(session, { op: "describe", unit: ref }, signal).catch(() => undefined);
-			const pid = described?.unit.pids[0];
-			const state = described
-				? `${params.name} is ${described.unit.state}${pid === undefined ? "" : ` (pid ${pid})`}; read proc://${params.name}`
-				: "the daemon did not answer a status request either";
-			throw new ToolError(`Service start request timed out; ${state}.`);
-		});
+		},
+	).catch(async (error: unknown) => {
+		if (!(error instanceof DaemonTimeoutError)) throw error;
+		// The daemon may have started the service anyway: say where it stands.
+		const described = await request(session, { op: "describe", unit: ref }, signal).catch(() => undefined);
+		const pid = described?.unit.pids[0];
+		const state = described
+			? `${params.name} is ${described.unit.state}${pid === undefined ? "" : ` (pid ${pid})`}; read proc://${params.name}`
+			: "the daemon did not answer a status request either";
+		throw new ToolError(`Service start request timed out; ${state}.`);
+	});
 	const launched = opened.unit;
 	track(session, launched);
 	trackUnownedLease(session, launched);
