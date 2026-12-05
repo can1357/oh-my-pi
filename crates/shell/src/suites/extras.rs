@@ -976,6 +976,72 @@ async fn find_reports_a_command_it_cannot_start() {
 	}
 }
 
+/// When an extra is turned off and a session command holds its name, `env`
+/// runs the session command even for an option the extra would defer to
+/// `PATH`: ordinary dispatch resolves a session command as `Resolved::Device`
+/// and never applies utility deferral to it. When the extra is on, it still
+/// wins over the session command and defers the option to `PATH`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_runs_a_session_command_without_utility_deferral() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	use crate::{
+		commands::{
+			SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+			SessionCommands,
+		},
+		session::RunOptions,
+	};
+
+	struct Echo;
+	impl SessionCommandHandler for Echo {
+		fn call(&self, request: SessionCommandRequest) -> SessionCommandFuture {
+			Box::pin(async move {
+				Ok(SessionCommandResult {
+					stdout:    format!("from-session {}\n", request.argv.join(" ")),
+					stderr:    String::new(),
+					exit_code: 0,
+				})
+			})
+		}
+	}
+
+	let dir = tempfile::tempdir().unwrap();
+	let bin = dir.path().join("bin");
+	std::fs::create_dir(&bin).unwrap();
+	let program = bin.join("rm");
+	std::fs::write(&program, "#!/bin/sh\necho from-path \"$@\"\n").unwrap();
+	std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+	let handler: Arc<dyn SessionCommandHandler> = Arc::new(Echo);
+
+	let cases: [(&[(&str, &str)], &str); 2] = [
+		(&[("PATH", path.as_str()), ("PI_DISABLE_RM_BUILTIN", "1")], "from-session --unsupported\n"),
+		(&[("PATH", path.as_str())], "from-path --unsupported\n"),
+	];
+	for (extra_env, expected) in cases {
+		let mut s = session_in(dir.path(), extra_env);
+		let (out, err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
+		let stdio = RunStdio {
+			stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
+			stdout: Some(out.try_clone().unwrap()),
+			stderr: Some(err.try_clone().unwrap()),
+		};
+		let mut opts = RunOptions::new("env rm --unsupported");
+		opts.commands = Some(SessionCommands::new(["rm".to_owned()], Arc::clone(&handler)));
+		let outcome = s
+			.run_with(opts, stdio, CancellationToken::new())
+			.await
+			.unwrap();
+		let (stdout, stderr) = (read_back(out), read_back(err));
+		assert_eq!(
+			(outcome.status, stdout.as_str(), stderr.as_str()),
+			(0, expected, ""),
+			"{extra_env:?}"
+		);
+	}
+}
+
 /// A shell a utility starts in another directory (`find -execdir`) has that
 /// directory as `$PWD`: like bash, it does not keep an inherited `$PWD` that
 /// names another one.

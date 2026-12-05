@@ -602,12 +602,20 @@ impl Lookup {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
-		let defers = super::defers_to_path(args[0].as_bstr(), &args);
-		let builtin = (!defers).then(|| self.builtin(name)).flatten();
+		let mut builtin = self.builtin(name);
+		// A tool or an extra given an option it does not implement goes to
+		// `PATH`'s program of its name, as ordinary dispatch defers it
+		// ([`super::defers_to_path`]); a builtin of the shell and a session
+		// command never do.
+		if builtin == Some(Builtin::Added) {
+			let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+			if super::defers_to_path(args[0].as_bstr(), &args) {
+				builtin = None;
+			}
+		}
 		// What pi adds to the shell's builtins has no program of its name to
 		// match, so `PATH` never refuses it: it runs in-process.
-		if builtin == Some(Builtin::Added) {
+		if matches!(builtin, Some(Builtin::Added | Builtin::Session)) {
 			return Ok(Program::Builtin);
 		}
 		let path = command
@@ -647,8 +655,9 @@ impl Lookup {
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
 	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
-	/// them, a tool, an extra this shell offers, or a session command of the
-	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+	/// them, a tool or an extra this shell offers, or a session command of the
+	/// run in flight, in the order [`PiHost::resolve`](crate::host::PiHost)
+	/// takes them.
 	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
 		let name = os_bytes(name);
 		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
@@ -656,10 +665,16 @@ impl Lookup {
 		{
 			return Some(Builtin::Shell);
 		}
-		(self.config.lookup(name.as_bstr()).is_some()
+		if self.config.lookup(name.as_bstr()).is_some()
 			|| self.config.native_extra(name.as_bstr()).is_some()
-			|| self.config.commands.lookup(name.as_bstr()).is_some())
-		.then_some(Builtin::Added)
+		{
+			return Some(Builtin::Added);
+		}
+		self
+			.config
+			.commands
+			.lookup(name.as_bstr())
+			.map(|_| Builtin::Session)
 	}
 }
 
@@ -670,9 +685,14 @@ enum Builtin {
 	/// for the program of its name that `execvp` finds, so `PATH` can refuse
 	/// it ([`path_refusal`]).
 	Shell,
-	/// A tool, an extra or a session command. No program has its name, and it
-	/// runs in-process by design, so `PATH` never refuses it.
+	/// A tool or an extra. No program has its name, and it runs in-process by
+	/// design, so `PATH` never refuses it; an option it does not implement
+	/// defers it to `PATH`'s program ([`super::defers_to_path`]).
 	Added,
+	/// A session command of the run in flight: in-process like [`Self::Added`],
+	/// and never deferred to `PATH`, as ordinary dispatch runs it
+	/// (`Resolved::Device`).
+	Session,
 }
 
 fn has_separator(name: &OsStr) -> bool {
