@@ -466,9 +466,14 @@ function distinctJobIds(jobIds: string[]): string[] {
 /** Holders shown in a job-limit refusal before the rest are counted as "N more". */
 const MAX_LISTED_JOB_HOLDERS = 8;
 
+/** Label of jobs registered without an owner; an agent id never holds a space, so it cannot collide with one. */
+const NO_OWNER_LABEL = "no owner";
+
 /** `Main 20, Scout 12, 3 more`: running jobs per owner, most first, then by name. */
-function formatJobHolders(holders: Map<string, number>): string {
-	const sorted = [...holders].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
+function formatJobHolders(holders: Map<string | undefined, number>): string {
+	const sorted = [...holders]
+		.map(([holder, count]) => [holder ?? NO_OWNER_LABEL, count] as const)
+		.sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
 	const listed = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${holder} ${count}`);
 	const rest = sorted.length - listed.length;
 	if (rest > 0) listed.push(`${rest} more`);
@@ -620,12 +625,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// Queued jobs hold no execution slot yet — only count jobs that are
 		// actually running so a large parked batch cannot starve registration.
 		let activeCount = 0;
-		const holders = new Map<string, number>();
+		const holders = new Map<string | undefined, number>();
 		for (const existing of this.#jobs.values()) {
 			if (existing.status !== "running" || existing.queued) continue;
 			activeCount++;
-			const holder = existing.ownerId ?? "unowned";
-			holders.set(holder, (holders.get(holder) ?? 0) + 1);
+			holders.set(existing.ownerId, (holders.get(existing.ownerId) ?? 0) + 1);
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
 		if (activeCount >= maxRunningJobs) {

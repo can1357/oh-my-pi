@@ -385,7 +385,7 @@ describe("AsyncJobManager", () => {
 	});
 
 	test("names who holds the running slots when the job limit refuses a job", async () => {
-		const manager = new AsyncJobManager({ maxRunningJobs: 4, onJobComplete: async () => {} });
+		const manager = new AsyncJobManager({ maxRunningJobs: 5, onJobComplete: async () => {} });
 		const hold = async ({ signal }: { signal: AbortSignal }) => {
 			await holdUntilAbort(signal);
 			return "done";
@@ -393,11 +393,20 @@ describe("AsyncJobManager", () => {
 		manager.register("bash", "a", hold, { ownerId: "Scout" });
 		manager.register("bash", "b", hold, { ownerId: "Main" });
 		manager.register("task", "c", hold, { ownerId: "Main" });
-		manager.register("bash", "d", hold);
+		// An agent may be named like the label of ownerless jobs; the two must stay apart.
+		manager.register("bash", "d", hold, { ownerId: "unowned" });
+		manager.register("bash", "e", hold);
 
-		expect(() => manager.register("bash", "e", async () => "e", { ownerId: "Main" })).toThrow(
-			"Background job limit reached (4). Running: Main 2, Scout 1, unowned 1. Wait for running jobs to finish or cancel one.",
-		);
+		let refusal = "";
+		try {
+			manager.register("bash", "f", async () => "f", { ownerId: "Main" });
+		} catch (error) {
+			refusal = error instanceof Error ? error.message : String(error);
+		}
+		expect(refusal).toStartWith("Background job limit reached (5).");
+		const holders = refusal.match(/Running: (.*?)\./)?.[1]?.split(", ");
+		// Most jobs first, then by name.
+		expect(holders).toEqual(["Main 2", "no owner 1", "Scout 1", "unowned 1"]);
 		await manager.dispose({ timeoutMs: 100 });
 	});
 
