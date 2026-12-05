@@ -748,8 +748,12 @@ function ReplyPart(props: {
 				marks={() => {
 					const part = text();
 					if (!part) return undefined;
-					const fleet = part.stream ? undefined : props.fleet?.marks(part.native);
-					return part.marks?.length ? (fleet?.length ? [...part.marks, ...fleet] : part.marks) : fleet;
+					const own = part.marks;
+					// A mention inside one of the text's own marks stays that mark's text.
+					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
+					if (!own?.length) return fleet;
+					if (!fleet?.length) return own;
+					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
 				}}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.

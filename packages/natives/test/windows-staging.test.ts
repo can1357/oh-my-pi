@@ -10,6 +10,7 @@ import * as path from "node:path";
 import {
 	cleanupStaleNativeVersions,
 	initLoaderContext,
+	nativeCacheHolders,
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
@@ -98,7 +99,11 @@ describe("windows native addon staging", () => {
 		await fs.utimes(path.join(nativesDir, freshVersion), new Date(0), new Date(0));
 		prepareNativeVersionDir(path.join(nativesDir, freshVersion));
 
-		const removed = cleanupStaleNativeVersions({ nativesDir, currentVersion: packageJson.version });
+		const removed = cleanupStaleNativeVersions({
+			nativesDir,
+			currentVersion: packageJson.version,
+			inUse: () => false,
+		});
 
 		expect(removed.map(filePath => path.basename(filePath))).toEqual([staleVersion]);
 		expect((await fs.readdir(nativesDir)).sort()).toEqual(
@@ -106,9 +111,29 @@ describe("windows native addon staging", () => {
 		);
 	});
 
-	it.skipIf(process.platform === "win32")("keeps an older addon until the process mapping it exits", async () => {
+	it("keeps an in-use older release and skips probing it again within the grace period", async () => {
 		const nativesDir = tempDir("omp-natives-cache-");
 		const versionDir = path.join(nativesDir, "19.4.1");
+		await fs.mkdir(versionDir);
+		await fs.utimes(versionDir, 0, 0);
+		const input = { nativesDir, currentVersion: "19.4.2" };
+
+		expect(cleanupStaleNativeVersions({ ...input, inUse: () => true })).toEqual([]);
+		const probed: string[] = [];
+		const idle = (dir: string) => {
+			probed.push(dir);
+			return false;
+		};
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([]);
+		expect(probed).toEqual([]);
+
+		await fs.utimes(versionDir, 0, 0);
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([versionDir]);
+		expect(probed).toEqual([versionDir]);
+	});
+
+	it.skipIf(process.platform === "win32")("reports the process mapping a cache file until it exits", async () => {
+		const versionDir = path.join(tempDir("omp-natives-cache-"), "19.4.1");
 		const addon = path.join(versionDir, "embedded-a", `pi_natives.${process.platform}-${process.arch}.node`);
 		await Bun.write(addon, "native addon");
 		const holder = Bun.spawn(
@@ -128,20 +153,14 @@ describe("windows native addon staging", () => {
 			{ stdin: "pipe", stdout: "pipe" },
 		);
 		const output = holder.stdout.getReader();
-		const input = { nativesDir, currentVersion: "19.4.2" };
 		try {
 			expect(new TextDecoder().decode((await output.read()).value)).toContain("mapped: 110");
-			await fs.utimes(versionDir, 0, 0);
-			expect(cleanupStaleNativeVersions(input)).toEqual([]);
-			expect(await Bun.file(addon).text()).toBe("native addon");
+			expect(nativeCacheHolders(versionDir).holders).toContain(holder.pid);
 		} finally {
 			holder.kill();
 			await holder.exited;
 			output.releaseLock();
 		}
-
-		await fs.utimes(versionDir, 0, 0);
-		expect(cleanupStaleNativeVersions(input)).toEqual([versionDir]);
-		expect(await Bun.file(addon).exists()).toBe(false);
+		expect(nativeCacheHolders(versionDir).holders).not.toContain(holder.pid);
 	});
 });

@@ -70,9 +70,23 @@ export interface NativeLoaderContext {
 
 export function initLoaderContext(overrides?: InitLoaderContextOverrides): NativeLoaderContext;
 
+export interface NativeCacheHolders {
+	/** PIDs mapping (Linux) or holding open (macOS) a file under the directory. */
+	holders: number[];
+	/** False when the macOS `lsof` probe failed or warned; processes Linux refuses to show are not counted. */
+	complete: boolean;
+}
+
+/** Ask the kernel which processes hold files under `dir`; always empty and complete on Windows. */
+export function nativeCacheHolders(dir: string): NativeCacheHolders;
+
+/** Whether a cache directory may still be in use; cleanup keeps it when true. Defaults to the kernel probe. */
+export type NativeCacheInUse = (dir: string) => boolean;
+
 export interface CleanupStaleNativeVersionsInput {
 	nativesDir: string;
 	currentVersion: string;
+	inUse?: NativeCacheInUse;
 }
 
 /** Reclaims idle older releases' cache directories; returns the directories removed. */
@@ -98,6 +112,7 @@ export interface PruneStaleEmbeddedAddonsInput {
 	targetDir: string;
 	/** Hash of the running binary's addon, whose directory is kept. */
 	keepHash: string;
+	inUse?: NativeCacheInUse;
 }
 
 /** Reclaims idle sibling builds' `embedded-<hash>` directories; returns the directories removed. */
