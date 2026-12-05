@@ -11,14 +11,19 @@ export function readSpotlightCloudApiKey(): string | undefined {
 	return Bun.env[SPOTLIGHT_CLOUD_KEY_ENV]?.trim() || undefined;
 }
 
+/** True when the configured Stencil issuer is the fixed public Cloud issuer. */
+export function isPublicStencilIssuer(): boolean {
+	const issuer = Bun.env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
+	return !issuer || issuer === STENCIL_ISSUER;
+}
+
 /** Do not use provider API-key overrides or a login from a private Stencil issuer. */
 export async function resolveSpotlightCloudOAuth(
 	storage: AuthStorage,
 	sessionId?: string,
 	signal?: AbortSignal,
 ): Promise<OAuthAccess | undefined> {
-	const issuer = Bun.env.STENCIL_AUTH_URL?.trim().replace(/\/+$/, "");
-	if (issuer && issuer !== STENCIL_ISSUER) return undefined;
+	if (!isPublicStencilIssuer()) return undefined;
 	const oauth = await storage.oauth.access(STREAM_AUTH_PROVIDER, sessionId, { signal });
 	const tokenIssuer = oauth && decodeJwtPayload(oauth.accessToken)?.iss;
 	if (tokenIssuer === STENCIL_ISSUER || tokenIssuer === `${STENCIL_ISSUER}/`) return oauth;

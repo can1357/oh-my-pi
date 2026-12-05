@@ -1,4 +1,5 @@
 import {
+	isPublicStencilIssuer,
 	readSpotlightCloudApiKey,
 	resolveSpotlightCloudOAuth,
 	SPOTLIGHT_CLOUD_KEY_ENV,
@@ -28,7 +29,9 @@ export class StencilCredential {
 			const key = readSpotlightCloudApiKey();
 			if (key) return key;
 			this.#storage ??= await discoverAuthStorage();
-			return (await resolveSpotlightCloudOAuth(this.#storage))?.accessToken ?? null;
+			const oauth = await resolveSpotlightCloudOAuth(this.#storage);
+		if (oauth) return oauth.accessToken;
+		return isPublicStencilIssuer() ? await ternStencilToken() : null;
 		}
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;
