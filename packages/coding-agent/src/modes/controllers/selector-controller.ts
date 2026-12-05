@@ -109,7 +109,7 @@ import { loadDailyActivity } from "../../stats/activity-client";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
-import { AskTool, recoverAskHtml } from "../../tools/ask";
+import { AskTool } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
@@ -1926,55 +1926,16 @@ export class SelectorController {
 					// one and the tail can be dropped in place.
 					const treeRewind = this.#treeRewindBoundary(entryId, realLeafId);
 
-					// Loop until user makes a complete choice or cancels to tree.
 					// Shift+Enter in the tree selector pre-answers "Summarize" and
 					// skips the prompt entirely.
-					let wantsSummary = options.summarize;
-					let customInstructions: string | undefined;
-
-					const branchSummariesEnabled = cfgBranchSummaryEnabled.get(settings);
-
-					while (!wantsSummary && branchSummariesEnabled) {
-						const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
-							"No summary",
-							"Summarize",
-							"Summarize with custom prompt",
-						]);
-
-						if (summaryChoice === undefined) {
-							// User pressed escape - re-show tree selector
-							void this.showTreeSelector();
-							return;
-						}
-
-						wantsSummary = summaryChoice !== "No summary";
-
-						if (summaryChoice === "Summarize with custom prompt") {
-							customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
-							if (customInstructions === undefined) {
-								// User cancelled - loop back to summary selector
-								continue;
-							}
-						}
-
-						// User made a complete choice
-						break;
+					const summary = await this.#chooseBranchSummary(options.summarize === true);
+					if (!summary) {
+						// User pressed escape - re-show tree selector
+						void this.showTreeSelector();
+						return;
 					}
-
-					// While summarizing, the interrupt key aborts the summary and the status row says so.
-					let removeEscape: (() => void) | undefined;
-					if (wantsSummary) {
-						removeEscape = this.ctx.composer.addKeyHandler(key => {
-							if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
-							this.ctx.session.abortBranchSummary();
-							return true;
-						});
-						this.ctx.showWorking("maintenance", {
-							label: "Summarizing branch…",
-							startedAt: Date.now(),
-							interruptKey: this.ctx.maintenanceInterruptKey(),
-						});
-					}
+					const { summarize: wantsSummary, customInstructions } = summary;
+					const stopSummarizing = wantsSummary ? this.#showSummarizing() : undefined;
 
 					try {
 						let result = await this.ctx.session.navigateTree(entryId, {
@@ -2018,8 +1979,7 @@ export class SelectorController {
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					} finally {
-						if (wantsSummary) this.ctx.clearWorking("maintenance");
-						removeEscape?.();
+						stopSummarizing?.();
 					}
 				},
 				onCancel: done,
@@ -2030,14 +1990,14 @@ export class SelectorController {
 		);
 	}
 
-	/** A Change answer form is open: a second click would queue another form behind it. */
+	/** A Change answer is under way (its summary choice or form is open): a second click would queue more. */
 	#changingAnswer = false;
 
 	/**
 	 * Change answer on an `ask` card: reopens the form of call `toolCallId` and branches the new answer
-	 * beside the old one, as `/tree` does on that answer (issue #5642); the agent then continues from it.
-	 * The old answer and what followed it stay in the tree. Refused while the agent works, and nothing
-	 * moves unless a new answer was given.
+	 * beside the old one, as `/tree` does on that answer (issue #5642), after `/tree`'s "Summarize branch?"
+	 * choice; the agent then continues from it. The old answer and what followed it stay in the tree.
+	 * Refused while the agent works, and nothing moves unless a new answer was given.
 	 */
 	async changeAskAnswer(toolCallId: string): Promise<void> {
 		if (this.#changingAnswer) return;
@@ -2045,43 +2005,48 @@ export class SelectorController {
 			this.ctx.showStatus("Stop the turn to change this answer");
 			return;
 		}
-		const branch = this.ctx.sessionManager.getBranch();
-		const at = branch.findLastIndex(
-			e =>
-				e.type === "message" &&
-				e.message.role === "toolResult" &&
-				e.message.toolName === "ask" &&
-				e.message.toolCallId === toolCallId,
-		);
-		if (at < 0) {
+		const answer = this.ctx.sessionManager
+			.getBranch()
+			.findLast(
+				e =>
+					e.type === "message" &&
+					e.message.role === "toolResult" &&
+					e.message.toolName === "ask" &&
+					e.message.toolCallId === toolCallId,
+			);
+		if (!answer) {
 			this.ctx.showStatus("That answer is no longer on this branch");
 			return;
 		}
-		let args: unknown;
-		for (const e of branch.slice(0, at)) {
-			if (e.type !== "message" || e.message.role !== "assistant") continue;
-			const call = e.message.content.find(
-				block => block.type === "toolCall" && block.id === toolCallId && block.name === "ask",
-			);
-			if (call?.type === "toolCall") args = call.arguments;
-		}
-		const html = recoverAskHtml(args);
+		const html = this.ctx.session.askReanswerHtml(answer.id);
 		if (html === undefined) {
 			this.ctx.showStatus("This form can no longer be reopened");
 			return;
 		}
 		this.#changingAnswer = true;
 		try {
-			const reanswer = await this.#reanswerAsk(html);
-			if (!reanswer) {
+			const summary = await this.#chooseBranchSummary(false);
+			const reanswer = summary && (await this.#reanswerAsk(html));
+			if (!summary || !reanswer) {
 				this.ctx.showStatus("Re-answer cancelled");
 				return;
 			}
-			const result = await this.ctx.session.navigateTree(branch[at]!.id, {
-				allowAskReopen: true,
-				reanswerAskResult: reanswer,
-				requireIdle: true,
-			});
+			const stopSummarizing = summary.summarize ? this.#showSummarizing() : undefined;
+			let result: NavigateTreeResult;
+			try {
+				result = await this.ctx.session.navigateTree(answer.id, {
+					...summary,
+					allowAskReopen: true,
+					reanswerAskResult: reanswer,
+					requireIdle: true,
+				});
+			} finally {
+				stopSummarizing?.();
+			}
+			if (result.aborted) {
+				this.ctx.showStatus("Branch summarization cancelled");
+				return;
+			}
 			if (result.cancelled) {
 				this.ctx.showStatus("Navigation cancelled");
 				return;
@@ -2092,6 +2057,46 @@ export class SelectorController {
 		} finally {
 			this.#changingAnswer = false;
 		}
+	}
+
+	/**
+	 * `/tree`'s "Summarize branch?" choice for a move that leaves a branch, asked while branch summaries
+	 * are on and `summarize` was not chosen already (Shift+Enter in the tree). Undefined when escaped.
+	 */
+	async #chooseBranchSummary(
+		summarize: boolean,
+	): Promise<{ summarize: boolean; customInstructions?: string } | undefined> {
+		if (summarize || !cfgBranchSummaryEnabled.get(settings)) return { summarize };
+		while (true) {
+			const summaryChoice = await this.ctx.showHookSelector("Summarize branch?", [
+				"No summary",
+				"Summarize",
+				"Summarize with custom prompt",
+			]);
+			if (summaryChoice === undefined) return undefined;
+			if (summaryChoice !== "Summarize with custom prompt") return { summarize: summaryChoice !== "No summary" };
+			const customInstructions = await this.ctx.showHookEditor("Custom summarization instructions");
+			// Cancelled: back to the summary choice.
+			if (customInstructions !== undefined) return { summarize: true, customInstructions };
+		}
+	}
+
+	/** While a move summarizes the branch, the interrupt key aborts the summary and the status row says so; returns the undo. */
+	#showSummarizing(): () => void {
+		const removeEscape = this.ctx.composer.addKeyHandler(key => {
+			if (!this.ctx.keybindings.matches(key, "app.interrupt")) return false;
+			this.ctx.session.abortBranchSummary();
+			return true;
+		});
+		this.ctx.showWorking("maintenance", {
+			label: "Summarizing branch…",
+			startedAt: Date.now(),
+			interruptKey: this.ctx.maintenanceInterruptKey(),
+		});
+		return () => {
+			this.ctx.clearWorking("maintenance");
+			removeEscape();
+		};
 	}
 
 	/**
