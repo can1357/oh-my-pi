@@ -986,8 +986,10 @@ fn cwd_past_path_max(root: &Path) -> std::path::PathBuf {
 /// to the engine's own shell, and both run pi's `ps` for an option it defers
 /// to `PATH`. Passed over as a missing file, the entry also clears the error
 /// an earlier entry left (`ENOTDIR` for a file), as `execvp` ends with a
-/// missing file's (127). A relative candidate that is itself too long (a
-/// name over `NAME_MAX`) still ends at 126, as `execvp` ends.
+/// missing file's (127). `env` and `xargs` take a relative name with a slash
+/// that only `cwd` makes too long as missing (127), as `main` does. A
+/// relative candidate that is itself too long (a name over `NAME_MAX`) still
+/// ends at 126, as `execvp` ends.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
@@ -1018,6 +1020,13 @@ async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 			format!("PATH={file}:. env no-such-cmd"),
 			127,
 			"env: 'no-such-cmd': No such file or directory\n".to_owned(),
+		),
+		("env ./missing".to_owned(), 127, "env: './missing': No such file or directory\n".to_owned()),
+		("env bin/foo".to_owned(), 127, "env: 'bin/foo': No such file or directory\n".to_owned()),
+		(
+			"xargs ./missing".to_owned(),
+			127,
+			"xargs: ./missing: No such file or directory\n".to_owned(),
 		),
 		(
 			format!("PATH=. timeout 5 {long}"),

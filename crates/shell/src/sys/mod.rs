@@ -119,18 +119,19 @@ pub(crate) const fn execvp_skips(dir: &[u8]) -> bool {
 	cfg!(unix) && dir.len() >= PATH_MAX
 }
 
-/// Whether the candidate for `name` in the `PATH` entry `dir`, `joined_len`
-/// bytes long as this engine joins it to the shell's working directory, is
-/// too long only because of that join: `joined_len` is [`PATH_MAX`] bytes or
-/// more, while `dir/name`, the relative path `execvp` hands `execve` (which
-/// resolves it from the working directory itself), is shorter, with no
-/// component over `NAME_MAX` (255 bytes). A `stat` of the joined candidate
-/// fails with an `ENAMETOOLONG` that `execvp` never meets, so a search that
-/// stands for `execvp`'s passes over the candidate as a missing file. An
-/// absolute entry or a URL path is not joined, so its candidate is no longer
-/// than `dir/name` and is never passed over here: like a relative candidate
-/// that is itself too long, it keeps its `ENAMETOOLONG`, as in `execvp`. Off
-/// Unix no search stands for `execvp`'s.
+/// Whether the path `dir/name` (with no `/` added where `dir` is empty or ends
+/// in one), `joined_len` bytes long as this engine joins it to the shell's
+/// working directory, is too long only because of that join: `joined_len` is
+/// [`PATH_MAX`] bytes or more, while `dir/name` itself, the relative path
+/// `execve` gets and resolves from the working directory, is shorter, with no
+/// component over `NAME_MAX` (255 bytes). `dir` is a `PATH` entry and `name`
+/// the command's name, or `dir` is a name with a slash up to its last `/` and
+/// `name` the rest. A `stat` of the joined path fails with an `ENAMETOOLONG`
+/// that `execve` never meets, so the caller takes the path as a missing file.
+/// Where the caller does not join the path (an absolute one, or a URL path it
+/// keeps as it is), `joined_len` is no more than the length of `dir/name`, so
+/// the answer is no: that path keeps its `ENAMETOOLONG`, as does a relative
+/// one that is itself too long, as in `execve`. Off Unix the answer is no.
 pub(crate) fn cwd_overlong(dir: &[u8], name: &[u8], joined_len: usize) -> bool {
 	// Linux's and macOS's `NAME_MAX`.
 	const NAME_MAX: usize = 255;
