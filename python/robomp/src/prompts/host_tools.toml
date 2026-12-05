@@ -102,10 +102,10 @@ description = "Fetch an issue or PR thread (body + comments) of the current repo
 number = "Issue or PR number to read instead of the originating issue."
 
 [gh_search_issues]
-description = "Search issues AND pull requests in the current repo. Served from a local index of every issue/PR (webhook-fed, periodically reconciled), so calls are free — search liberally during triage to find duplicates and already-merged fixes before classifying. Keywords are OR'd and ranked by relevance (title hits weigh more): pass distinctive symptom words, error strings and synonyms together; best matches come first."
+description = "Search issues and pull requests in the current repo. Use distinctive symptom words to find duplicates and merged fixes before triage. The local index ranks matches by relevance; the live fallback may return fewer matches."
 
 [gh_search_issues.parameters]
-query = "GitHub issue-search syntax: bare keywords plus qualifiers like `is:pr`, `is:closed`, `is:merged`, `label:bug`, `author:<login>`. NEVER include a `repo:` qualifier — scope is applied automatically."
+query = "GitHub index results match any keyword; Forgejo results require all keywords. is:pr and is:issue filter by type. The local index also supports is:open, is:closed, is:merged, label:, and author:. NEVER include repo:; the tool scopes the search automatically."
 limit = "Max results, 1-20. Default 10."
 
 [search_commits]

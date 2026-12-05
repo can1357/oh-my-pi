@@ -211,6 +211,7 @@ class EventRow:
     state: EventState
     attempts: int
     last_error: str | None
+    platform: str = "github"
 
 
 @dataclass(slots=True, frozen=True)
@@ -257,6 +258,11 @@ class StagedReviewComment:
     start_side: str | None = None
 
 
+def _platform_from_row(row: sqlite3.Row) -> str:
+    """Return the platform from a DB row, defaulting to ``"github"``."""
+    return row["platform"] if "platform" in row.keys() else "github"
+
+
 def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
     return EventRow(
         delivery_id=row["delivery_id"],
@@ -268,6 +274,7 @@ def _event_row_from_db_row(row: sqlite3.Row) -> EventRow:
         state=row["state"],
         attempts=int(row["attempts"]),
         last_error=row["last_error"],
+        platform=_platform_from_row(row),
     )
 
 
@@ -355,6 +362,8 @@ class Database:
             self._conn.execute("ALTER TABLE events ADD COLUMN model TEXT")
         if "available_at" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN available_at TEXT")
+        if "platform" not in event_cols:
+            self._conn.execute("ALTER TABLE events ADD COLUMN platform TEXT NOT NULL DEFAULT 'github'")
         if "crash_count" not in event_cols:
             self._conn.execute("ALTER TABLE events ADD COLUMN crash_count INTEGER NOT NULL DEFAULT 0")
         if "resume_on_start" not in event_cols:
@@ -389,6 +398,7 @@ class Database:
         payload: Mapping[str, Any],
         state: EventState = "queued",
         last_error: str | None = None,
+        platform: str = "github",
     ) -> bool:
         """Insert a webhook event. Returns False if duplicate (by delivery id).
 
@@ -400,8 +410,8 @@ class Database:
             cur = self._conn.execute(
                 """
                 INSERT OR IGNORE INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, last_error, platform)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -412,6 +422,7 @@ class Database:
                     now,
                     state,
                     last_error,
+                    platform,
                 ),
             )
             return cur.rowcount > 0
@@ -424,7 +435,7 @@ class Database:
                 """
                 SELECT queued.delivery_id, queued.event_type, queued.repo, queued.issue_key,
                        queued.payload_json, queued.received_at, queued.state, queued.attempts,
-                       queued.last_error
+                       queued.last_error, queued.platform
                 FROM events AS queued
                 WHERE queued.state = 'queued'
                   AND (queued.available_at IS NULL OR queued.available_at <= ?)
@@ -459,6 +470,7 @@ class Database:
                 state="running",
                 attempts=int(row["attempts"]) + 1,
                 last_error=row["last_error"],
+                platform=_platform_from_row(row),
             )
 
     def mark_event(self, delivery_id: str, state: EventState, *, error: str | None = None) -> None:
@@ -517,7 +529,7 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events
                 ORDER BY received_at DESC
                 LIMIT ?
@@ -535,6 +547,7 @@ class Database:
                 state=row["state"],
                 attempts=int(row["attempts"]),
                 last_error=row["last_error"],
+                platform=_platform_from_row(row),
             )
             for row in rows
         ]
@@ -554,6 +567,7 @@ class Database:
         payload: Mapping[str, Any],
         state: EventState = "queued",
         allowed_existing_states: tuple[EventState, ...],
+        platform: str = "github",
     ) -> bool:
         """Replace an existing event only when its current state is permitted."""
         now = _utcnow()
@@ -569,8 +583,8 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO events
-                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                  (delivery_id, event_type, repo, issue_key, payload_json, received_at, state, platform)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -580,6 +594,7 @@ class Database:
                     json.dumps(payload, separators=(",", ":")),
                     now,
                     state,
+                    platform,
                 ),
             )
             return True
@@ -596,7 +611,7 @@ class Database:
             row = self._conn.execute(
                 f"""
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events
                 WHERE issue_key = ?
                   {state_filter}
@@ -628,7 +643,7 @@ class Database:
                 rows = self._conn.execute(
                     f"""
                     SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                           state, attempts, last_error
+                           state, attempts, last_error, platform
                     FROM events
                     WHERE issue_key IN ({placeholders})
                       {state_filter}
@@ -726,7 +741,7 @@ class Database:
             row = self._conn.execute(
                 """
                 SELECT delivery_id, event_type, repo, issue_key, payload_json, received_at,
-                       state, attempts, last_error
+                       state, attempts, last_error, platform
                 FROM events WHERE delivery_id = ?
                 """,
                 (delivery_id,),
@@ -743,6 +758,7 @@ class Database:
             state=row["state"],
             attempts=int(row["attempts"]),
             last_error=row["last_error"],
+            platform=_platform_from_row(row),
         )
 
     def has_authorized_impl_event(self, issue_key: str) -> bool:
@@ -1451,6 +1467,7 @@ class Database:
         repo: str,
         *,
         keywords: Iterable[str] = (),
+        match_all: bool = False,
         is_pr: bool | None = None,
         state: str | None = None,
         merged: bool | None = None,
@@ -1458,11 +1475,9 @@ class Database:
         author: str | None = None,
         limit: int = 10,
     ) -> list[IssueIndexEntry]:
-        """Query the local index. Keywords go through FTS5 with OR semantics,
-        bm25-ranked with title hits weighted 3x, so rows matching more and
-        rarer terms come first and one absent synonym never empties the
-        result; the remaining filters are exact. With no keywords, results
-        order by `updated_at` descending.
+        """Query the local index. FTS5 matches any keyword unless `match_all`
+        is set. Title hits weigh 3x in the ranking. The remaining filters
+        are exact. With no keywords, order by `updated_at` descending.
         """
         conds = ["i.repo = ?"]
         params: list[Any] = [repo]
@@ -1485,7 +1500,8 @@ class Database:
         with self._lock:
             if terms:
                 # Quote every term so reporter text can never inject FTS5 syntax.
-                match = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+                operator = " AND " if match_all else " OR "
+                match = operator.join('"' + t.replace('"', '""') + '"' for t in terms)
                 sql = (
                     "SELECT i.* FROM issue_index_fts f JOIN issue_index i ON i.rowid = f.rowid "
                     f"WHERE issue_index_fts MATCH ? AND {' AND '.join(conds)} "
