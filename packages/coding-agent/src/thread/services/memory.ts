@@ -75,6 +75,7 @@ const serveMnemopiState: RpcServe<MnemopiSessionState, MnemopiSessionStateProtoc
 	config: state => state.config,
 	hasRecalledForFirstTurn: state => state.hasRecalledForFirstTurn,
 	lastRecallSnippet: state => state.lastRecallSnippet,
+	lastRecallOrigin: state => state.lastRecallOrigin,
 	aliasOf: state => state.aliasOf,
 	getScopedRetainTarget: state => ({ bank: state.getScopedRetainTarget().bank }),
 	getScopedRecallTargets: state => state.getScopedRecallTargets().map(target => ({ bank: target.bank })),

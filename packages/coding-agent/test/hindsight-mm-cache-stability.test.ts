@@ -4,18 +4,29 @@
  * are covered — volatile render metadata and the removed on-timer reload.
  */
 
-import { describe, expect, it, vi } from "bun:test";
-import type {
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createAssistantMessageEventStream, type AssistantMessage, type Model } from "@oh-my-pi/pi-ai";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
 	HindsightApi,
-	MentalModelListResponse,
-	MentalModelSummary,
+	type MentalModelListResponse,
+	type MentalModelSummary,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { renderMentalModelsBlock } from "@oh-my-pi/pi-coding-agent/hindsight/mental-models";
-import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import { buildMemoryPromptPayload, resolveMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 function makeConfig() {
 	return {
@@ -228,4 +239,123 @@ describe("SessionMemory mental-model boundary reload", () => {
 		expect(state.mentalModelsSnippet).not.toContain("stale bootstrap preference");
 		expect(published).toHaveLength(1);
 	});
+});
+
+function createOkStreamFn(capturedPrompts: Array<readonly string[] | undefined>): StreamFn {
+	return (model: Model, context) => {
+		capturedPrompts.push(context.systemPrompt ? [...context.systemPrompt] : undefined);
+		const stream = createAssistantMessageEventStream();
+		const msg: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 10,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 12,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: msg });
+			stream.push({ type: "done", reason: "stop", message: msg });
+		});
+		return stream;
+	};
+}
+
+describe("Memory recall block cache stability across base-prompt rebuilds", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it.each(["hindsight", "mnemopi"] as const)(
+		"keeps %s <memories> as a trailing block across refreshBaseSystemPrompt",
+		async backendId => {
+			using dir = TempDir.createSync(`@omp-recall-block-stability-${backendId}-`);
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("openai", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			const settings = Settings.isolated({
+				"tools.commands": false,
+				"autolearn.enabled": true,
+				"memory.backend": backendId,
+				"hindsight.apiUrl": "http://hindsight.invalid",
+				"hindsight.autoRecall": true,
+				"hindsight.autoRetain": false,
+				"hindsight.mentalModelsEnabled": false,
+				"mnemopi.dbPath": dir.join("memory.db"),
+				"mnemopi.scoping": "global",
+				"mnemopi.noEmbeddings": true,
+				"mnemopi.llmMode": "none",
+				"mnemopi.autoRecall": true,
+				"mnemopi.autoRetain": false,
+			});
+
+			if (backendId === "hindsight") {
+				vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({
+					results: [{ id: "m1", text: "Deploy host is alpha-7." }],
+				} as never);
+			}
+
+			const capturedPrompts: Array<readonly string[] | undefined> = [];
+			const { session } = await createAgentSession({
+				...bareSessionOptions(),
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(dir.path()),
+				settings,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				rules: [],
+				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				appendSystemPrompt: "trailing user append marker",
+				systemPrompt: blocks => [...blocks, "sdk callback marker"],
+			});
+			session.agent.streamFn = createOkStreamFn(capturedPrompts);
+
+			try {
+				await session.settleMemoryBackend();
+				if (backendId === "mnemopi") {
+					const mnemopiState = getMnemopiSessionState(session);
+					if (!mnemopiState) throw new Error("expected mnemopi session state");
+					vi.spyOn(mnemopiState.memory, "recallEnhanced").mockResolvedValue([
+						{ id: "m1", content: "Deploy host is alpha-7.", source: null, timestamp: null, score: 1 },
+					]);
+				}
+
+				await session.prompt("check deploy host");
+				await session.waitForIdle();
+
+				const promptAfterTurn1 = [...session.systemPrompt];
+				expect(promptAfterTurn1.at(-1)?.startsWith("<memories>")).toBe(true);
+				expect(promptAfterTurn1.at(-1)).toContain("Deploy host is alpha-7.");
+				expect(promptAfterTurn1.at(-2)).toBe("sdk callback marker");
+				expect(promptAfterTurn1.at(-3)).toContain("trailing user append marker");
+				expect(promptAfterTurn1.at(-3)).not.toContain("Deploy host is alpha-7.");
+
+				// Mid-session base-prompt rebuild must preserve the exact block layout (including
+				// ordering after a custom `systemPrompt` callback) instead of relocating `<memories>`.
+				await session.refreshBaseSystemPrompt();
+				expect(session.systemPrompt).toEqual(promptAfterTurn1);
+
+				await session.prompt("follow up");
+				await session.waitForIdle();
+				expect(capturedPrompts[1]).toEqual(capturedPrompts[0]);
+
+				// `/memory view` payload still shows both developer instructions and recalled memories.
+				const backend = await resolveMemoryBackend(settings);
+				const viewPayload = await buildMemoryPromptPayload(backend, dir.path(), dir.path(), settings, session);
+				expect(viewPayload).toContain("Deploy host is alpha-7.");
+			} finally {
+				await session.dispose();
+			}
+		},
+	);
 });
