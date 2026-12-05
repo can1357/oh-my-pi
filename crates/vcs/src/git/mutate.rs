@@ -4151,15 +4151,24 @@ mod tests {
 		assert!(runs.lock().unwrap().is_empty());
 		let root = repo.root().to_path_buf();
 		let git_dir = repo.info().git_dir.clone();
+		// As under `git commit`: git's exec directory, also first on PATH.
+		let exec_path = git(temp.path(), &["--exec-path"]);
+		let mut path = root.join(&exec_path).into_os_string();
+		if let Some(inherited) = std::env::var_os("PATH") {
+			path.push(":");
+			path.push(inherited);
+		}
 		assert_eq!(pre_commit, HookRun {
 			name: "pre-commit".into(),
 			argv: vec![hooks.join("pre-commit").into()],
 			cwd:  root.clone(),
 			env:  vec![
 				("GIT_DIR".into(), git_dir.into()),
+				("GIT_EXEC_PATH".into(), exec_path.into()),
 				("GIT_INDEX_FILE".into(), alt.clone().into()),
 				("GIT_TERMINAL_PROMPT".into(), "0".into()),
 				("GIT_WORK_TREE".into(), root.into()),
+				("PATH".into(), path),
 			],
 		});
 
