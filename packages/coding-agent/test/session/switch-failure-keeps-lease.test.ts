@@ -3,7 +3,8 @@
  * ownership lease on that session with no gap in which another omp process could claim it:
  * - target with a missing or malformed header;
  * - refused switch to another project's session (both without `onCwdChange` and when `onCwdChange` returns `false`);
- * - target whose saved model cannot be restored.
+ * - target whose saved model cannot be restored;
+ * - a host's `onModelFallback` that throws after a switch to another session has otherwise succeeded.
  * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
@@ -87,7 +88,11 @@ describe("switchSession failure keeps the current session's lease", () => {
 		shared.removeSync();
 	});
 
-	async function createOwnedSession(cwd: string, sessionDir: string): Promise<AgentSession> {
+	async function createOwnedSession(
+		cwd: string,
+		sessionDir: string,
+		options?: { allowSessionModelFallback?: boolean },
+	): Promise<AgentSession> {
 		const agent = new Agent({
 			streamFn: () => {
 				throw new Error("Unexpected model request");
@@ -95,7 +100,13 @@ describe("switchSession failure keeps the current session's lease", () => {
 			initialState: { systemPrompt: ["Test"], tools: [], messages: [] },
 		});
 		const sessionManager = SessionManager.create(cwd, sessionDir);
-		const session = new AgentSession({ agent, sessionManager, settings: Settings.isolated(), modelRegistry });
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry,
+			...options,
+		});
 		sessions.push(session);
 		session.sessionManager.appendMessage({ role: "user", content: "current turn", timestamp: Date.now() });
 		await session.sessionManager.rewriteEntries();
@@ -256,6 +267,52 @@ describe("switchSession failure keeps the current session's lease", () => {
 			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
 		}).toEqual({
 			errorMatches: true,
+			sessionId: currentId,
+			sessionFile: currentFile,
+			ownedBefore: true,
+			ownedAfter: true,
+			otherProcessClaim: "refused",
+		});
+	});
+
+	it("keeps the lease when a host's onModelFallback throws at the end of a switch to another session", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-fallback-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const sessionDir = path.join(cwd, "sessions");
+		const session = await createOwnedSession(cwd, sessionDir, { allowSessionModelFallback: true });
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The target's saved model cannot be restored and the session allows the fallback, so the switch goes on and
+		// reports the warning through `onModelFallback` just before it returns. A throw there rolls the switch back.
+		const target = await storeTargetSession(cwd, sessionDir, "missing-provider/missing-model");
+		const fallbackError = new Error("fallback report failed");
+		let warned = false;
+		let caught: unknown;
+		try {
+			await session.switchSession(target.file, {
+				onModelFallback: () => {
+					warned = true;
+					throw fallbackError;
+				},
+			});
+		} catch (error) {
+			caught = error;
+		}
+
+		expect({
+			warned,
+			rejectedByCallback: caught === fallbackError,
+			sessionId: session.sessionId,
+			sessionFile: session.sessionFile,
+			ownedBefore,
+			ownedAfter: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			warned: true,
+			rejectedByCallback: true,
 			sessionId: currentId,
 			sessionFile: currentFile,
 			ownedBefore: true,
