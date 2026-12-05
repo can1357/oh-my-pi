@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Spotlight page charging a fetch-back turn the cache-write premium on context the next request reads back and would have written anyway ([#19898](https://github.com/can1357/oh-my-pi/pull/19898) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed
