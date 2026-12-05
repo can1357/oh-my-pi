@@ -135,6 +135,36 @@ describe("generic terminal launch construction", () => {
 	});
 });
 
+describe("Rex terminal launch", () => {
+	it.each([
+		["pane", ["split", "-b", "block:parent", "--split", "right"]],
+		["window", ["run", "-s", "block:parent"]],
+	] as const)("launches a %s in the owning Rex session with direct argv", async (placement, targetArgs) => {
+		const { calls, launch } = harness({ REX_BLOCK: "block:parent" }, ['{"block_ids":["block:child"]}']);
+		const command = ["omp", "--fork", "/other dir/source.jsonl"];
+		const result = await launch({ multiplexer: "rex", placement, command, cwd: "/work dir" });
+		expect(result.id).toBe("block:child");
+		expect(calls[0]?.argv).toEqual([
+			"rex",
+			"--autostart=false",
+			...targetArgs,
+			"-c",
+			"/work dir",
+			"--shell=none",
+			"--json",
+			"--",
+			...command,
+		]);
+	});
+
+	it("refuses a Rex launch without a pane identity before invoking the CLI", async () => {
+		const { calls, launch } = harness({ REX_BLOCK: " " });
+		const error = await launchFailure(launch({ ...tmux, multiplexer: "rex" }));
+		expect(error.message).toContain("REX_BLOCK");
+		expect(calls).toHaveLength(0);
+	});
+});
+
 type RejectionRow = [error: string, env: NodeJS.ProcessEnv, request: object, platform?: NodeJS.Platform];
 const controlRows = ["\u0003", "\u007f", "\u0085"].flatMap((control): RejectionRow[] => [
 	["terminal control bytes", CMUX, { ...cmux, placement: "window", command: ["printf", "%s", `a${control} touch b`] }],

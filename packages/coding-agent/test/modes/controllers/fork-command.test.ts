@@ -79,6 +79,7 @@ function createContext(options: ContextOptions = {}) {
 			getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 			getSessionFile: vi.fn(() => sessionFile),
 			getSessionId: vi.fn(() => "parent-session-id"),
+			ensureOnDisk: vi.fn(async () => undefined),
 			isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
 			flush,
 		},
@@ -133,14 +134,18 @@ function flagValue(args: readonly string[], flag: string): string | undefined {
 	return args[args.indexOf(flag) + 1];
 }
 
-function findPosixShellPlacement(): { multiplexer: TerminalLaunchMultiplexer; placement: TerminalLaunchPlacement } {
+function findPosixShellPlacement(): {
+	multiplexer: TerminalLaunchMultiplexer & MultiplexerId;
+	placement: TerminalLaunchPlacement;
+} {
 	for (const multiplexer in terminalLaunchCapabilities) {
+		if (multiplexer === "rex") continue;
 		const capabilities = terminalLaunchCapabilities[multiplexer as MultiplexerId];
 		if (!capabilities.supported) continue;
 		for (const placement of ["pane", "window"] as const) {
 			const capability = (capabilities as Partial<Record<TerminalLaunchPlacement, object>>)[placement];
 			if (capability && "shellGrammar" in capability && capability.shellGrammar === "posix") {
-				return { multiplexer: multiplexer as TerminalLaunchMultiplexer, placement };
+				return { multiplexer: multiplexer as TerminalLaunchMultiplexer & MultiplexerId, placement };
 			}
 		}
 	}
@@ -226,6 +231,41 @@ describe("/fork terminal placement", () => {
 		await controller.handleForkCommand("window");
 		expect(ctx.showError).not.toHaveBeenCalled();
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "herdr", placement: "window" });
+	});
+
+	it("bare /fork opens a Rex pane while the original reply is streaming", async () => {
+		const { controller, ctx, session, launchTerminal, launched } = createContext({
+			environment: () => ({ REX_BLOCK: "block:parent" }),
+			streaming: true,
+		});
+		await controller.handleForkCommand();
+		expect(ctx.showHookConfirm).not.toHaveBeenCalled();
+		expect(session.flushToDisk.mock.invocationCallOrder[0]).toBeLessThan(launchTerminal.mock.invocationCallOrder[0]!);
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "rex", placement: "pane" });
+		expect(flagValue(launched().app, "--fork")).toBe(sourceSessionFile);
+		expect(session.abort).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
+	});
+
+	it("bare /fork reports a Rex launch failure without interrupting the original reply", async () => {
+		const { controller, ctx, session, launchTerminal } = createContext({
+			environment: () => ({ REX_BLOCK: "block:parent" }),
+			streaming: true,
+		});
+		launchTerminal.mockRejectedValueOnce(new Error("Rex unavailable"));
+		await controller.handleForkCommand();
+		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Could not open a fork in Rex"));
+		expect(ctx.showStatus).not.toHaveBeenCalled();
+		expect(session.abort).not.toHaveBeenCalled();
+		expect(session.fork).not.toHaveBeenCalled();
+	});
+
+	it("keeps an inner tmux session as the target for explicit fork placement", async () => {
+		const { controller, launchTerminal } = createContext({
+			environment: () => ({ REX_BLOCK: "block:parent", TMUX: "server,1,0", TMUX_PANE: "%1" }),
+		});
+		await controller.handleForkCommand("pane");
+		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
 	});
 
 	it("reports a launcher warning instead of claiming a visible placement", async () => {

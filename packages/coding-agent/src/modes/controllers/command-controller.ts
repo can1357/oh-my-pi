@@ -120,6 +120,7 @@ import {
 	getTerminalLaunchPlacement,
 	launchTerminal,
 	TerminalLaunchError,
+	type TerminalLaunchHost,
 	type TerminalLaunchRequest,
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
@@ -1519,13 +1520,28 @@ export class CommandController {
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
+		const dependencies = this.#forkTerminalDependencies;
+		const environment = dependencies.environment();
+		const classified = dependencies.classifyMultiplexer(environment);
+		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
+		if (multiplexer === "rex") {
+			// A bare /fork in Rex opens a pane, even while the current turn runs.
+			await this.#handleForkTerminalCommand(placement ?? "pane", multiplexer, environment, placement !== undefined);
+			return;
+		}
 		if (placement !== undefined) {
-			await this.#handleForkTerminalCommand(placement);
+			const tern = classified === null ? resolveTernPane(environment) : null;
+			if (tern) {
+				const refusal = await this.#forkIntoTern(tern, placement);
+				if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
+			} else {
+				await this.#handleForkTerminalCommand(placement, multiplexer, environment, true);
+			}
 			return;
 		}
 
 		// A Tern pane fork leaves this session untouched, so it may run mid-turn.
-		const tern = resolveTernPane(this.#forkTerminalDependencies.environment());
+		const tern = resolveTernPane(environment);
 		if (tern && (await this.#forkIntoTern(tern, "pane")) === undefined) return;
 
 		// An in-place fork moves this process onto the new file; a running turn
@@ -1556,25 +1572,20 @@ export class CommandController {
 		);
 	}
 
-	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
+	async #handleForkTerminalCommand(
+		placement: "pane" | "window",
+		multiplexer: TerminalLaunchHost | null,
+		environment: NodeJS.ProcessEnv,
+		confirmWhileStreaming: boolean,
+	): Promise<void> {
 		const dependencies = this.#forkTerminalDependencies;
-		const environment = dependencies.environment();
-		const classified = dependencies.classifyMultiplexer(environment);
-		// Tern is no multiplexer, but opens the fork in a pane or tab of its own.
-		const tern = classified === null ? resolveTernPane(environment) : null;
-		if (tern) {
-			const refusal = await this.#forkIntoTern(tern, placement);
-			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
-			return;
-		}
-		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
 		const placementInfo = getTerminalLaunchPlacement(multiplexer, placement);
 		if ("error" in placementInfo) {
 			this.ctx.showError(placementInfo.error);
 			return;
 		}
 
-		if (this.ctx.session.isStreaming) {
+		if (confirmWhileStreaming && this.ctx.session.isStreaming) {
 			const confirmed = await this.ctx.showHookConfirm(
 				"Fork while a response is running?",
 				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
@@ -1608,7 +1619,12 @@ export class CommandController {
 		}
 
 		try {
-			await this.ctx.sessionManager.flush();
+			if (multiplexer === "rex") {
+				await this.ctx.sessionManager.ensureOnDisk();
+				await this.ctx.session.flushToDisk();
+			} else {
+				await this.ctx.sessionManager.flush();
+			}
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
 			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");

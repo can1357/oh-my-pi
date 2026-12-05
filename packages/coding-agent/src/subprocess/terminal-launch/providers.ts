@@ -1,13 +1,13 @@
-import type { MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { cmuxLaunchProvider } from "./cmux";
 import { herdrLaunchProvider } from "./herdr";
 import { orcaLaunchProvider } from "./orca";
+import { rexLaunchProvider } from "./rex";
 import { tmuxLaunchProvider } from "./tmux";
-import type { SupportedMultiplexerCapabilities, UnsupportedMultiplexerCapabilities } from "./types";
+import type { SupportedMultiplexerCapabilities, TerminalLaunchHost, UnsupportedMultiplexerCapabilities } from "./types";
 import { zellijLaunchProvider } from "./zellij";
 
 /**
- * Launch provider for every recognized multiplexer. Supported entries carry the
+ * Launch provider for every recognized terminal launch host. Supported entries carry the
  * capability metadata that drives request construction and user-facing names
  * plus their backend; unsupported entries stay explicit so adding a multiplexer
  * requires an intentional launch decision.
@@ -32,12 +32,13 @@ export const terminalLaunchProviders = {
 		},
 	},
 	orca: orcaLaunchProvider,
+	rex: rexLaunchProvider,
 } as const satisfies Record<
-	MultiplexerId,
+	TerminalLaunchHost,
 	{ capabilities: SupportedMultiplexerCapabilities | UnsupportedMultiplexerCapabilities }
 >;
 
 /** Canonical multiplexer launch capabilities and presentation metadata, keyed by multiplexer. */
 export const terminalLaunchCapabilities = Object.fromEntries(
 	Object.entries(terminalLaunchProviders).map(([multiplexer, provider]) => [multiplexer, provider.capabilities]),
-) as { [M in MultiplexerId]: (typeof terminalLaunchProviders)[M]["capabilities"] };
+) as { [M in TerminalLaunchHost]: (typeof terminalLaunchProviders)[M]["capabilities"] };
