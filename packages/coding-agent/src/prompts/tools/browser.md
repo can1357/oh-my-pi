@@ -25,7 +25,7 @@ waiting: waitFor waitForSelector waitForUrl(urlPattern, {timeout?}) waitForText
 {% if act %}
 intent: act(intent, {fill?, select?, threshold?, dryRun?}) → {ref, probability, margin, acted, alternatives, …} expect(condition, {threshold?}) → boolean
 {% endif %}
-frames: frames() → frame tree; frame(selectorOrNameOrUrl) → handle with click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector screenshot
+frames: frames() → frame tree; frame(selector | name | URL pattern string) → handle with click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector screenshot
 dialogs: dialog handleDialog setDialogs pageDialogs() → [{selector, text, buttons, frame?}]
 emulation: emulate(options?) devices()
 clipboard: clipboardRead() → {text, source}; clipboardWrite(text) clipboardCopy() clipboardPaste() → {source}; source: page, or the write/read-only shim fallback

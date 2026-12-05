@@ -50,7 +50,7 @@ import {
 	type ClipboardReadResult,
 	validateEmulateOptions,
 } from "../emulation";
-import { type BrowserFrameInfo, noFrameError } from "../frames";
+import { type BrowserFrameInfo, pickFrame } from "../frames";
 import type { InProcessRunContext, InProcessRunTab } from "../in-process-run";
 import { loadedKnownDevices, loadPuppeteer } from "../launch";
 import { parseUrlPattern, pushStateInPage, sameAddress } from "../navigation";
@@ -3300,7 +3300,7 @@ export class TernTab implements InProcessRunTab {
 		return info;
 	}
 
-	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL. */
+	/** A child frame by `<iframe>` selector, frame name, frame id/path, or exact URL, else as {@link pickFrame} reads a URL. */
 	async frame(selectorOrNameOrUrl: string): Promise<TernFrame> {
 		let spec: TernSelector | undefined;
 		try {
@@ -3314,19 +3314,21 @@ export class TernTab implements InProcessRunTab {
 		}
 		await this.#pull();
 		const children = await this.#kit<TernFrameInfo[]>("frames", []);
-		const match = children.find(child => {
+		const exact = children.find(child => {
 			const info = this.#frameInfo(child);
 			return (
 				info.id === selectorOrNameOrUrl || info.name === selectorOrNameOrUrl || info.url === selectorOrNameOrUrl
 			);
 		});
-		if (match) return new TernFrame(this, match.path);
-		// The refusal lists each frame's live URL, or its resolved `src` when cross-origin: `#frameUrls` is keyed by
-		// frame path, which a removed sibling shifts onto another frame.
-		throw noFrameError(
-			selectorOrNameOrUrl,
-			children.map(child => ({ name: child.name ?? child.id ?? "", url: child.url ?? child.resolvedSrc ?? "" })),
-		);
+		if (exact) return new TernFrame(this, exact.path);
+		// A part of a URL matches the frame's live URL, or its resolved `src` when cross-origin: `#frameUrls` is keyed
+		// by frame path, which a removed sibling shifts onto another frame.
+		const candidates = children.map(child => ({
+			path: child.path,
+			name: child.name ?? child.id ?? "",
+			url: child.url ?? child.resolvedSrc ?? "",
+		}));
+		return new TernFrame(this, pickFrame(candidates, selectorOrNameOrUrl).path);
 	}
 
 	/** The confirm/prompt Tern holds for a decision. */
