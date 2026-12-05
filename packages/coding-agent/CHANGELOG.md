@@ -19,6 +19,10 @@
 - `--help` lists OpenCode Zen and Umans AI Coding Plan under their new names, OpenCode Console and Umans AI
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
 
+### Changed
+
+- In npm installs, named services, JS eval kernels and the omp daemon each use 60–260 MB less committed memory and 70–230 MB less resident memory; sessions use the same as before ([#20121](https://github.com/can1357/oh-my-pi/pull/20121) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+
 ### Fixed
 
 - Fixed hashline edits that repeat a file's `[path]` header writing the second section's first rows into the first section's last edit (follow-up to [#21606](https://github.com/can1357/oh-my-pi/pull/21606))
