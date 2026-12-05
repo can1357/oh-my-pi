@@ -207,15 +207,13 @@ test("in a Tern with program stylesheets, the list stays folded and Show graph p
 	]);
 
 	// A clicked graph row is what Resume takes; the picker keeps the keys, and ↑ moves the pick up the graph.
-	const middle = ui.children(ui.node("el", "graph-rows"))[1]!;
-	ui.send({ ev: "action", sf: ui.sf, id: middle.id, act: "select" });
+	ui.click("el", `session-${retried.id}`);
 	ui.click("button", "resume");
 	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: retried.path }));
 	ui.type("\x1b[A\r");
 	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: root.path }));
 	// Double-clicking a row resumes it at once.
-	const last = ui.children(ui.node("el", "graph-rows")).at(-1)!;
-	ui.send({ ev: "action", sf: ui.sf, id: last.id, act: "activate" });
+	ui.click("el", `session-${rewound.id}`, "dblclick");
 	expect(picked).toHaveBeenLastCalledWith(expect.objectContaining({ path: rewound.path }));
 
 	// Back closes the popover over the folded list.
