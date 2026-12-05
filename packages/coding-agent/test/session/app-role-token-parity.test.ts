@@ -284,6 +284,39 @@ describe("the session's token count follows its image policy", () => {
 		expect(counted()).toBe(countedLocally());
 	}, 30_000);
 
+	// A prompt that carried no image costs the same under any image policy.
+	// Dropped as charged under another one, the reply's usage gave way to the
+	// local count once `images.blockImages` changed, though the next request
+	// sends that prompt unchanged.
+	it("keeps anchoring on provider usage under another image policy when its prompt held no image", async () => {
+		const { session, sessionManager, settings, vision, textOnly, countedLocally } = await createImagePolicySession();
+		const providerPrompt = 50_000;
+		session.agent.streamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			const message = providerReply(vision, providerPrompt);
+			stream.push({ type: "done", reason: "stop", message });
+			stream.end(message);
+			return stream;
+		};
+		await session.prompt("What is in this file?");
+		const saved = sessionManager.getEntries().findLast(entry => entry.type === "message");
+		if (saved?.type !== "message" || saved.message.role !== "assistant") throw new Error("Expected the saved reply");
+		// The reply recorded the policy it was charged under: images sent.
+		expect(saved.message.contextSnapshot?.imagePlaceholder).toBeNull();
+		const counted = () => session.getContextUsage()?.tokens ?? 0;
+
+		expect(counted()).toBeGreaterThanOrEqual(providerPrompt);
+
+		cfgImagesBlockImages.override(settings, true);
+		expect(countedLocally()).toBeLessThan(providerPrompt);
+		expect(counted()).toBeGreaterThanOrEqual(providerPrompt);
+
+		cfgImagesBlockImages.override(settings, false);
+		session.agent.setModel(textOnly);
+		expect(countedLocally()).toBeLessThan(providerPrompt);
+		expect(counted()).toBeGreaterThanOrEqual(providerPrompt);
+	}, 30_000);
+
 	// A reply saved before the image policy was recorded may have been charged
 	// for each image's pixels. Resumed, it went on anchoring the status count
 	// after `images.blockImages` put a notice in place of each image, which

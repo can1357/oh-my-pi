@@ -93,10 +93,10 @@ function holdsImage(message: AgentMessage): boolean {
 
 /**
  * Whether the provider prompt `assistant` reports, its reply to `messages` before `anchorIndex`, charged each
- * image as `tokenizer` counts it: as the same text in its place, or as pixels. Its usage cannot anchor a count
- * under another image policy, such as after a switch to a model that cannot read images or a change to
- * `images.blockImages`. A snapshot saved before the policy was recorded may have charged pixels, so it anchors
- * no count that puts text in place of an image that prompt carried.
+ * image as `tokenizer` counts it: as the same text in its place, or as pixels. Under another image policy, such as
+ * after a switch to a model that cannot read images or a change to `images.blockImages`, its usage anchors a count
+ * only when that prompt carried no image, which costs the same under every policy. A snapshot saved before the
+ * policy was recorded is taken to have charged pixels.
  */
 function sentImagesAsCounted(
 	assistant: AssistantMessage,
@@ -104,9 +104,7 @@ function sentImagesAsCounted(
 	anchorIndex: number,
 	tokenizer: Tokenizer,
 ): boolean {
-	const recorded = assistant.contextSnapshot?.imagePlaceholder;
-	if (recorded !== undefined) return (recorded ?? undefined) === tokenizer.imagePlaceholder;
-	if (tokenizer.imagePlaceholder === undefined) return true;
+	if ((assistant.contextSnapshot?.imagePlaceholder ?? undefined) === tokenizer.imagePlaceholder) return true;
 	for (let index = 0; index < anchorIndex; index++) {
 		if (holdsImage(messages[index])) return false;
 	}
