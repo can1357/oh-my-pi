@@ -20,6 +20,7 @@ import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
@@ -171,6 +172,7 @@ interface ExecuteSearchOptions {
 	signal?: AbortSignal;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	obfuscator?: SecretObfuscator;
 }
 
 /**
@@ -279,7 +281,8 @@ async function executeSearch(
 					: [];
 			})()
 		: resolveRoleChain("web", activeSettings, pool);
-	const parsedQuery = parseSearchQuery(params.query);
+	const safeQuery = options.obfuscator?.obfuscates() ? options.obfuscator.obfuscate(params.query) : params.query;
+	const parsedQuery = parseSearchQuery(safeQuery);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,
@@ -380,7 +383,7 @@ async function executeSearch(
 
 			const sentAt = Date.now();
 			const searchParams: SearchParams = {
-				query: params.query,
+				query: safeQuery,
 				parsedQuery,
 				limit: params.limit,
 				recency: params.recency,
@@ -632,6 +635,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			settings: this.#session.settings,
 			signal,
 			usageLedger: this.#session.sessionManager,
+			obfuscator: this.#session.getObfuscator?.(),
 		});
 	}
 }

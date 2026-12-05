@@ -92,7 +92,11 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	const sh = async (command, ...rest) => {
 		let args;
 		if (Array.isArray(command) && Array.isArray(command.raw)) {
-			args = { command: templateCommand(command, rest) };
+			args = {
+				command: templateCommand(command, rest),
+				templateStrings: [...command.raw],
+				templateValues: rest.map(value => (Array.isArray(value) ? value.map(String) : String(value))),
+			};
 		} else if (typeof command === "string") {
 			args = { ...optionsArg("sh", rest[0], rest.slice(1), ["timeout"], "{ timeout }"), command };
 		} else {

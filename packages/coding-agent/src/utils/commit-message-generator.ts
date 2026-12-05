@@ -13,6 +13,8 @@ import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import commitSystemPrompt from "../prompts/system/commit-message-system.md" with { type: "text" };
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { journalCompletion, type ModelUsageLedger } from "../session/model-usage-journal";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 
@@ -92,6 +94,7 @@ export async function generateCommitMessage(
 	sessionId?: string,
 	activeProvider?: string,
 	usageLedger?: Partial<ModelUsageLedger>,
+	obfuscator?: SecretObfuscator,
 ): Promise<string | null> {
 	const candidates = getSmolModelCandidates(registry, settings, activeProvider);
 	if (candidates.length === 0) {
@@ -117,21 +120,26 @@ export async function generateCommitMessage(
 			const journal = journalCompletion(usageLedger, { purpose: "commit:message", role: "smol" });
 			const response = await retryTransientCompletion(
 				async () => {
-					const attempt = await completeSimple(
-						candidate.model,
+					let safeUserMessage = userMessage;
+					const attempt = await completeWithSecretBoundary(
 						{
 							systemPrompt: [COMMIT_SYSTEM_PROMPT],
 							messages: [{ role: "user", content: userMessage, timestamp: Date.now() }],
 						},
-						{
-							apiKey: registry.resolver(candidate.model, sessionId),
-							sessionId,
-							maxTokens,
-							reasoning: toReasoningEffort(candidate.thinkingLevel),
+						{ obfuscator, settings },
+						safeContext => {
+							const content = safeContext.messages[0]?.content;
+							if (typeof content === "string") safeUserMessage = content;
+							return completeSimple(candidate.model, safeContext, {
+								apiKey: registry.resolver(candidate.model, sessionId),
+								sessionId,
+								maxTokens,
+								reasoning: toReasoningEffort(candidate.thinkingLevel),
+							});
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.
-					journal?.(attempt, userMessage);
+					journal?.(attempt, safeUserMessage);
 					return attempt;
 				},
 				{ provider: candidate.model.provider },
@@ -157,7 +165,7 @@ export async function generateCommitMessage(
 		} catch (err) {
 			logger.debug("commit-msg-generator: error", {
 				model: candidate.model.id,
-				error: err instanceof Error ? err.message : String(err),
+				error: obfuscateTextWithBoundary(obfuscator, err instanceof Error ? err.message : String(err)),
 			});
 		}
 	}

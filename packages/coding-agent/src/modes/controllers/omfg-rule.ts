@@ -5,6 +5,8 @@ import { errorMessage } from "@oh-my-pi/pi-utils";
 import { compileRuleCondition, type Rule } from "../../capability/rule";
 import { buildRuleFromMarkdown, createSourceMeta } from "../../discovery/helpers";
 import { judgeRules, TtsrManager, type TtsrOutput } from "../../export/ttsr";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { obfuscateTextWithBoundary } from "../../secrets/side-completion";
 import type { TtsrToolInspector } from "../../session/ttsr-outputs";
 
 export interface ParsedGeneratedRule {
@@ -223,6 +225,7 @@ export async function validateRuleAgainstAssistantHistory(
 	rule: Rule,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	obfuscator?: SecretObfuscator,
 ): Promise<RuleHistoryValidation> {
 	const manager = new TtsrManager();
 	if (!manager.addRule(rule)) {
@@ -232,7 +235,7 @@ export async function validateRuleAgainstAssistantHistory(
 		};
 	}
 	if (rule.question !== undefined) {
-		return validateQuestionRule(rule, rule.question, manager, outputs, judge);
+		return validateQuestionRule(rule, rule.question, manager, outputs, judge, obfuscator);
 	}
 
 	const matches: TtsrOutput[] = [];
@@ -257,6 +260,7 @@ async function validateQuestionRule(
 	manager: TtsrManager,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	obfuscator?: SecretObfuscator,
 ): Promise<RuleHistoryValidation> {
 	const reachable: TtsrOutput[] = [];
 	for (const output of outputs) {
@@ -274,7 +278,14 @@ async function validateQuestionRule(
 	const recent = reachable.slice(-MAX_JUDGED_VALIDATION_OUTPUTS);
 	let verdicts: Rule[][];
 	try {
-		verdicts = await Promise.all(recent.map(output => judgeRules(judge, output, [{ rule, question }])));
+		verdicts = await Promise.all(
+			recent.map(output => {
+				const safeOutput = obfuscator?.obfuscates()
+					? { ...output, content: obfuscateTextWithBoundary(obfuscator, output.content) }
+					: output;
+				return judgeRules(judge, safeOutput, [{ rule, question }]);
+			}),
+		);
 	} catch (error) {
 		return { matched: false, judgeUnavailable: true, feedback: `The judge failed: ${errorMessage(error)}` };
 	}
@@ -291,11 +302,12 @@ export async function validateParsedRuleAgainstAssistantHistory(
 	candidate: ParsedGeneratedRule,
 	outputs: readonly TtsrOutput[],
 	judge: Judge | undefined,
+	obfuscator?: SecretObfuscator,
 ): Promise<{ candidate: ParsedGeneratedRule; validation: RuleHistoryValidation; repairedCondition: boolean }> {
-	const validation = await validateRuleAgainstAssistantHistory(candidate.rule, outputs, judge);
+	const validation = await validateRuleAgainstAssistantHistory(candidate.rule, outputs, judge, obfuscator);
 	const repaired = validation.matched ? undefined : repairEscapedConditions(candidate);
 	if (repaired) {
-		const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge);
+		const repairedValidation = await validateRuleAgainstAssistantHistory(repaired.rule, outputs, judge, obfuscator);
 		if (repairedValidation.matched) {
 			return { candidate: repaired, validation: repairedValidation, repairedCondition: true };
 		}
