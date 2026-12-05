@@ -97,7 +97,10 @@ impl OutputCapture {
 	fn take_patch(&mut self, limit: usize) -> Result<String> {
 		self.closed = true;
 		if !self.complete {
-			return Err(Error::backend("git diff", "stdout drain incomplete; patch is not replayable"));
+			return Err(Error::backend(
+				"git diff",
+				"stdout drain incomplete; patch is not replayable",
+			));
 		}
 		if self.truncated {
 			return Err(Error::OutputTooLarge { operation: "diffText", limit });
