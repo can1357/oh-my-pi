@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed `/rewind` fork columns omitting a sibling branch's assistant reply after a late composer prediction ([#21906](https://github.com/can1357/oh-my-pi/issues/21906)).
 
 ## [19.4.5] - 2026-12-05
 

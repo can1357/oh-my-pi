@@ -84,6 +84,34 @@ function hasRole(ui: Ui, node: NativeNode, role: string): boolean {
 	return node.p.role === role || node.c.some(id => hasRole(ui, ui.get(id), role));
 }
 
+describe("native rewind fork columns", () => {
+	const fixture = interactiveFixture("@pi-rewind-fork-");
+
+	it("keeps a sibling reply when prediction records usage after the branch continues", async () => {
+		const manager = fixture.session.sessionManager;
+		manager.appendMessage(user("shared prompt"));
+		const fork = manager.appendMessage(assistant("shared answer"));
+		const sibling = manager.appendMessage(user("sibling prompt"));
+		manager.appendThinkingLevelChange("high");
+		const reply = assistant("sibling answer");
+		manager.appendMessage(reply);
+		manager.branch(fork);
+		manager.appendMessage(user("current prompt"));
+		manager.appendMessage(assistant("current answer"));
+		const { api, provider, model, usage, stopReason } = reply;
+		manager.appendModelUsage(
+			{ purpose: "composer-prediction", api, provider, model, usage, stopReason },
+			{ sessionId: manager.getSessionId(), parentId: sibling },
+		);
+
+		await using ui = await nativeShell(fixture.mode.shell);
+		await fixture.mode.showUserMessageSelector();
+		ui.type(UP);
+		const columns = ui.children(ui.node("row", "strip"));
+		expect(textOf(ui, columns[1]!)).toContain("sibling answer");
+	});
+});
+
 describe("native rewind page and session reset", () => {
 	const fixture = interactiveFixture("@pi-rewind-page-");
 

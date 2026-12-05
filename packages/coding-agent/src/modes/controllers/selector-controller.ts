@@ -1593,10 +1593,9 @@ export class SelectorController {
 	}
 
 	/**
-	 * Alternate branches of `entryId`'s turn for the rewind selector's strip:
-	 * every other child of its parent, each unrolled along its most-recent
-	 * descendants (children are timestamp-ordered, so the last child chain is
-	 * the branch's latest continuation) and filtered to message entries.
+	 * Alternate branches of `entryId`'s turn for the rewind selector's strip.
+	 * Each sibling follows its newest transcript continuation, passing through
+	 * metadata without letting a bookkeeping-only path cut off a reply.
 	 */
 	#siblingBranchPaths(entryId: string): BranchVariantPath[] {
 		const entry = this.ctx.sessionManager.getEntry(entryId);
@@ -1616,10 +1615,15 @@ export class SelectorController {
 		const paths: BranchVariantPath[] = [];
 		for (const sibling of siblings) {
 			const entries: TranscriptEntry[] = [];
-			let node: SessionTreeNode | undefined = sibling;
-			while (node) {
-				if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-				node = node.children.at(-1);
+			stack.push(sibling);
+			while (stack.length > 0) {
+				const node = stack.pop()!;
+				if (isTranscriptEntry(node.entry)) {
+					entries.push(node.entry);
+					// This continuation has transcript content; discard the older alternatives.
+					stack.length = 0;
+				}
+				for (const child of node.children) stack.push(child);
 			}
 			if (entries.length > 0) paths.push({ rootId: sibling.entry.id, entries });
 		}
