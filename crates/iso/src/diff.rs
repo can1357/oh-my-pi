@@ -366,6 +366,12 @@ fn plain_change(
 			(pl, primary_link, peer_bytes, primary)
 		},
 	};
+	// An mtime-only change has no hunks or mode headers; a bare `diff --git`
+	// header can cause git apply to misparse the next file's patch. Compare
+	// raw bytes so binary and non-UTF-8 entries are covered too.
+	if op == ChangeKind::Modified && old_link == new_link && old_bytes == new_bytes {
+		return Ok(None);
+	}
 	let is_link = old_link || new_link;
 	if !is_link && (looks_binary(&old_bytes) || looks_binary(&new_bytes)) {
 		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
@@ -375,11 +381,6 @@ fn plain_change(
 	else {
 		return Ok(Some(FileChange { path: rel.to_path_buf(), op, diff: None }));
 	};
-	// An mtime-only change has no hunks or mode headers; a bare `diff --git`
-	// header can cause git apply to misparse the next file's patch.
-	if op == ChangeKind::Modified && old_link == new_link && old_text == new_text {
-		return Ok(None);
-	}
 	Ok(Some(FileChange {
 		path: rel.to_path_buf(),
 		op,
