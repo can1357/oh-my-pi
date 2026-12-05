@@ -102,12 +102,23 @@ describe("session listing model", () => {
 					JSON.stringify({ type: "message", message: { role: "user", content: "second" } }),
 				],
 			],
+			[
+				"malformed",
+				[
+					header("malformed"),
+					JSON.stringify({ type: "message", message: { role: "user", content: "kept" } }),
+					JSON.stringify({ type: "message", message: { role: "assistant", stopReason: "stop", content: [null] } }),
+					JSON.stringify({ type: "message", message: { role: "user", content: { text: "odd" } } }),
+				],
+			],
 		);
 		// A regression leaves sibling branches with the same title indistinguishable in `/resume`,
 		// or pairs a pending prompt with the previous turn's reply.
 		expect(sessions.answered).toMatchObject({ lastPrompt: "add tests", lastReply: "Added three" });
 		expect(sessions.waiting).toMatchObject({ lastPrompt: "second" });
 		expect(sessions.waiting).not.toHaveProperty("lastReply");
+		// Malformed content drops only its excerpt; a regression hides the whole session from `/resume`.
+		expect(sessions.malformed).toMatchObject({ lastPrompt: "kept" });
 	});
 
 	it("leaves the model unknown when the newest assistant reply has no identity", async () => {

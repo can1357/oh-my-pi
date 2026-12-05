@@ -558,14 +558,15 @@ import {
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
-import type {
-	BranchSummaryEntry,
-	NewSessionOptions,
-	PersistedSessionInit,
-	SamplingOverrides,
-	SamplingParameter,
-	SessionEntry,
-	SessionForkTrigger,
+import {
+	type BranchSummaryEntry,
+	isAutomaticForkTrigger,
+	type NewSessionOptions,
+	type PersistedSessionInit,
+	type SamplingOverrides,
+	type SamplingParameter,
+	type SessionEntry,
+	type SessionForkTrigger,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
@@ -16292,8 +16293,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const previousSessionId = this.sessionManager.getSessionId();
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					const origin = isAutomaticForkTrigger(options.trigger)
+						? await this.sessionManager.resolveBranchOrigin(leafId)
+						: undefined;
 					this.sessionManager.createBranchedSession(leafId, {
 						trigger: options.trigger,
+						origin,
 						copyArtifacts: options.copyArtifacts,
 						subagentTree,
 					});

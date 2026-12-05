@@ -23,7 +23,6 @@ import {
 	isFsError,
 	logger,
 	pathIsWithin,
-	peekFileSync,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -176,6 +175,12 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/** Where an automatic fork branches off: the last entry it kept, and the session whose own turn that is. */
+export interface SessionBranchOrigin {
+	forkedAt: string | null;
+	branchOf: string;
+}
+
 /** Bytes read from a session file to find its header when walking a rewind's `branchOf` chain. */
 const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
@@ -2395,12 +2400,12 @@ export class SessionManager {
 		}
 	}
 
-	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
-		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
-		const origin =
-			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
-				? this.#branchOrigin(null)
-				: undefined;
+	/** `origin`: where an automatic fork that kept nothing branches off (see {@link resolveBranchOrigin}). */
+	#resetToNewSession(
+		options?: NewSessionOptions,
+		forcedSessionFile?: string,
+		origin?: SessionBranchOrigin,
+	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2860,8 +2865,13 @@ export class SessionManager {
 	 * once it has content.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
+		const origin =
+			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
+				? await this.resolveBranchOrigin(null)
+				: undefined;
 		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
@@ -2879,40 +2889,52 @@ export class SessionManager {
 	/**
 	 * Where a rewind, edit or retry of this session keeping the conversation through `leafId` (null: nothing)
 	 * branches off: the nearest session up this one's `branchOf` chain whose own turns, not the prefix it
-	 * copied, hold `leafId`. A copied prefix is written first, so an entry at or before a session's `forkedAt`
-	 * in file order is its parent's turn; a `forkedAt` this file lacks lies past its prefix. Each step up reads
-	 * that session's header from the session directory; one that cannot be read ends the walk at its id.
+	 * copied, hold `leafId`. Each step up reads that session's header from the session directory; one that
+	 * cannot be read ends the walk at its id. Pass the result to {@link createBranchedSession} as `origin`.
 	 */
-	#branchOrigin(leafId: string | null): Pick<SessionHeader, "forkedAt" | "branchOf"> {
-		const position = (id: string): number => this.#entries.findIndex(entry => entry.id === id);
-		const target = leafId === null ? -1 : position(leafId);
+	async resolveBranchOrigin(leafId: string | null): Promise<SessionBranchOrigin> {
+		const target = this.#entryPosition(leafId);
 		let id = this.#sessionId;
 		let header: SessionHeader | undefined = this.#header;
 		const seen = new Set<string>([id]);
-		while (header && isAutomaticForkTrigger(header.forkTrigger) && header.branchOf && header.forkedAt !== undefined) {
-			const forkedAt = header.forkedAt;
-			const end = forkedAt === null ? -1 : position(forkedAt);
-			const copied = leafId === null || (forkedAt !== null && (end < 0 || target <= end));
-			if (!copied || seen.has(header.branchOf)) break;
-			id = header.branchOf;
+		for (;;) {
+			const up = header && this.#branchesPast(header, leafId, target);
+			if (!up || seen.has(up)) break;
+			id = up;
 			seen.add(id);
-			header = this.#readSessionHeader(id);
+			header = await this.#readSessionHeader(id);
 		}
 		return { forkedAt: leafId, branchOf: id };
 	}
 
+	/** Position of `leafId` in this session's entries (-1: none). */
+	#entryPosition(leafId: string | null): number {
+		return leafId === null ? -1 : this.#entries.findIndex(entry => entry.id === leafId);
+	}
+
+	/**
+	 * The session `header` branches off when `leafId` (at `target` in this file) lies in the prefix `header`'s
+	 * session copied, else undefined. A copied prefix is written first, so an entry at or before a session's
+	 * `forkedAt` in file order is its parent's turn; a `forkedAt` this file lacks lies past its prefix.
+	 */
+	#branchesPast(header: SessionHeader, leafId: string | null, target: number): string | undefined {
+		const { forkedAt, branchOf } = header;
+		if (!isAutomaticForkTrigger(header.forkTrigger) || !branchOf || forkedAt === undefined) return undefined;
+		const end = forkedAt === null ? -1 : this.#entryPosition(forkedAt);
+		const copied = leafId === null || (forkedAt !== null && (end < 0 || target <= end));
+		return copied ? branchOf : undefined;
+	}
+
 	/** The header of session `id` in this session's directory, read from its file's prefix; undefined if absent. */
-	#readSessionHeader(id: string): SessionHeader | undefined {
+	async #readSessionHeader(id: string): Promise<SessionHeader | undefined> {
 		if (!this.#persist) return undefined;
 		const file = this.#storage
 			.listFilesSync(this.#sessionDir, "*.jsonl")
 			.find(candidate => candidate.endsWith(`_${id}.jsonl`));
 		if (!file) return undefined;
 		try {
-			if (this.#storage instanceof FileSessionStorage)
-				return peekFileSync(file, SESSION_HEADER_PEEK_BYTES, prefix => sessionHeaderFromPrefix(prefix)?.header);
-			const text = this.#storage.readTextSync?.(file);
-			return text === undefined ? undefined : sessionHeaderFromPrefix(Buffer.from(text))?.header;
+			const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
+			return sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
 		} catch {
 			return undefined;
 		}
@@ -4662,7 +4684,12 @@ export class SessionManager {
 	 */
 	createBranchedSession(
 		leafId: string,
-		options?: { trigger?: SessionForkTrigger; copyArtifacts?: boolean; subagentTree?: SubagentTreeSpend },
+		options?: {
+			trigger?: SessionForkTrigger;
+			origin?: SessionBranchOrigin;
+			copyArtifacts?: boolean;
+			subagentTree?: SubagentTreeSpend;
+		},
 	): string | undefined {
 		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
@@ -4699,7 +4726,13 @@ export class SessionManager {
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
 			...(this.#persist && trigger ? { forkTrigger: trigger } : {}),
-			...(this.#persist && isAutomaticForkTrigger(trigger) ? this.#branchOrigin(leafId) : {}),
+			// Without a resolved origin, branch off this session or the one it copied `leafId` from, reading no files.
+			...(this.#persist && isAutomaticForkTrigger(trigger)
+				? (options?.origin ?? {
+						forkedAt: leafId,
+						branchOf: this.#branchesPast(this.#header, leafId, this.#entryPosition(leafId)) ?? this.#sessionId,
+					})
+				: {}),
 			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
 			// discarded on partial sessions (see the catalog rules README).
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
