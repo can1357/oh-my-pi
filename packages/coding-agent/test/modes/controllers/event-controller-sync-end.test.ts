@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { SyncEndUpdate } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { assistant } from "../../helpers/t-coding-agen-1";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { assistant, emit, useEventControllerEnv } from "../../helpers/t-coding-agen-1";
+
+useEventControllerEnv();
 
 function fixture() {
 	let notify: ((update: SyncEndUpdate) => void) | undefined;
@@ -20,7 +23,20 @@ function fixture() {
 	return { ctx, controller, workingRow, notify: (update: SyncEndUpdate) => notify!(update) };
 }
 
-describe("EventController advisor.syncEnd working row", () => {
+/** The user's prompt, the draft a review replaced, then the rewrite streamed as the visible reply. */
+async function replacedReply(draftText: string, rewriteText: string) {
+	const f = fixture();
+	f.ctx.presentMessage({ role: "user", content: "ship it?", timestamp: 0 } as AgentMessage);
+	f.notify({ phase: "revising", replacedDraft: assistant(draftText) });
+	await f.controller.runSerialized(async () => {});
+	const rewrite = assistant(rewriteText, { timestamp: 2 });
+	await emit(f.controller, "message_start", { message: assistant([], { timestamp: 2 }) });
+	await emit(f.controller, "message_end", { message: rewrite });
+	f.notify({ phase: undefined });
+	return { ...f, transcript: () => renderTranscript(f.ctx).join("\n") };
+}
+
+describe("EventController advisor.syncEnd", () => {
 	it("names each phase of a held reply and gives the row back when the reply shows", () => {
 		const { workingRow, notify } = fixture();
 		notify({ phase: "writing" });
@@ -29,13 +45,28 @@ describe("EventController advisor.syncEnd working row", () => {
 		expect(workingRow.mock.calls).toEqual([["Writing reply…"], ["Reviewing reply…"], []]);
 	});
 
-	it("draws a replaced draft folded while the rewrite runs", async () => {
-		const { ctx, controller, workingRow, notify } = fixture();
-		const draft = assistant("draft answer");
-		notify({ phase: "revising", replacedDraft: draft });
-		await controller.runSerialized(async () => {});
+	it("folds a replaced draft to its label, opens it with the transcript's expansion, and shows the rewrite", async () => {
+		const { ctx, transcript } = await replacedReply("Draft body to fold away.", "Rewritten answer.");
 
-		expect(workingRow.mock.calls).toEqual([["Revising reply…"]]);
-		expect(ctx.presentAssistant).toHaveBeenCalledWith(draft, { replacedDraft: true });
+		const folded = transcript();
+		expect(folded).toContain("Draft replaced after review");
+		expect(folded).not.toContain("Draft body to fold away.");
+		expect(folded).toContain("Rewritten answer.");
+
+		contextDisplay(ctx).toolOutputExpanded.set(true);
+		const open = transcript();
+		expect(open).toContain("Draft body to fold away.");
+		expect(open).toContain("Rewritten answer.");
+		// The draft reads before the rewrite that replaced it.
+		expect(open.indexOf("Draft body to fold away.")).toBeLessThan(open.indexOf("Rewritten answer."));
+	});
+
+	it("leaves the prompt's reaction to the rewrite, not the unseen draft", async () => {
+		const { transcript } = await replacedReply("👎 Draft that frowns.", "🚀 Shipping now.");
+		const rows = transcript().split("\n");
+		// The reaction badges the prompt bubble's top row; the rewrite's prose loses its opening emoji.
+		expect(rows[0]).toEndWith("🚀");
+		expect(rows.join("\n")).not.toContain("👎");
+		expect(rows.some(row => row.includes("Shipping now.") && !row.includes("🚀"))).toBe(true);
 	});
 });

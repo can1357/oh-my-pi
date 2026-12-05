@@ -315,7 +315,10 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** The voice model's spoken words, rather than a written reply. */
 	readonly spoken?: boolean;
-	/** A draft `advisor.syncEnd` replaced: drawn folded (see `AssistantMessageModel.replacedDraft`). */
+	/**
+	 * A draft `advisor.syncEnd` replaced: drawn folded until the transcript's expansion opens it (see
+	 * `AssistantMessageModel.replacedDraft`); it never reacts on the prompt, which the rewrite does.
+	 */
 	readonly replacedDraft?: boolean;
 }
 
