@@ -171,6 +171,10 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 				const documentKey: string = "document";
 				const page: PageDocument = Reflect.get(globalThis, documentKey);
 				const dom: PageDom = chrome.dom;
+				// A document in a sandbox without `allow-same-origin` (its frame's, or one it inherits) has an opaque
+				// origin, and so does every blank document it gives a child frame.
+				const originKey: string = "origin";
+				const opaquePage = Reflect.get(globalThis, originKey) === "null";
 				const visit = (root: PageRoot) => {
 					// `NodeFilter.SHOW_ELEMENT`; the function is serialized, so it can't close over a module constant.
 					const walker = page.createTreeWalker(root, 1);
@@ -188,17 +192,18 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 									// Chrome may still commit the navigation it had in flight (the other extension's page, or
 									// its error page) after the blank document, and the frame then shows it again with no
 									// refusal left to sweep it. The blank document is the parent's origin, so a load the parent
-									// cannot read is that late commit. A sandbox, the frame's own or one it inherits, can make
-									// the blank document unreadable too: a load right after an emptying that is still
-									// unreadable is that, and the frame keeps the emptying it has instead of reloading forever.
-									let reemptied = false;
+									// cannot read is that late commit. Where the blank document is opaque too, no load can be
+									// read: each emptying is owed one load, and a load beyond those is the late commit.
+									const sandbox = element.getAttribute("sandbox");
+									const opaque =
+										opaquePage || (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox));
+									let owed = 1;
 									element.addEventListener("load", () => {
-										if (element.contentDocument !== null) {
-											reemptied = false;
+										if (opaque ? owed > 0 : element.contentDocument !== null) {
+											owed = Math.max(0, owed - 1);
 											return;
 										}
-										if (reemptied) return;
-										reemptied = true;
+										owed++;
 										element.setAttribute(attribute, blank);
 									});
 									swept.emptied.push(src);
