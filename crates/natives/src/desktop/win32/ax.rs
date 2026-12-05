@@ -1220,9 +1220,7 @@ impl LegacyPress {
 			return None;
 		}
 		let kind = element.get_control_type().ok()?;
-		if !matches!(kind, ControlType::Button | ControlType::CheckBox)
-			|| element.get_framework_id().ok()? != "WPF"
-		{
+		if !legacy_kind(kind, point.is_some()) || element.get_framework_id().ok()? != "WPF" {
 			return None;
 		}
 		let toggle = if kind == ControlType::CheckBox {
@@ -2695,6 +2693,22 @@ public static class Fixture {
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
 		assert_eq!(app.printed(2, 1), Vec::<String>::new());
+	}
+
+	#[test]
+	fn only_a_button_takes_its_default_action_for_a_click() {
+		for (kind, press, click) in [
+			(ControlType::Button, true, true),
+			(ControlType::CheckBox, true, false),
+			(ControlType::RadioButton, false, false),
+			(ControlType::ListItem, false, false),
+		] {
+			assert_eq!(
+				(legacy_kind(kind, false), legacy_kind(kind, true)),
+				(press, click),
+				"{kind:?}"
+			);
+		}
 	}
 
 	#[test]
