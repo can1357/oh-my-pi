@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, it } from "bun:test";
 import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
-import { AgentStorage, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { AgentStorage, frecencyWeight, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { UsageCounter } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
 
@@ -75,11 +76,11 @@ it("migrates legacy unixepoch schemas, keeps their rows, and clears migrated set
 	expect(query(path, settingsRows)).toEqual([]);
 });
 
-function usageCounts(stats: Record<string, { count: number }>): Record<string, number> {
-	return Object.fromEntries(Object.entries(stats).map(([name, stat]) => [name, stat.count]));
+function usageCounts(stats: Map<string, { count: number }>): Record<string, number> {
+	return Object.fromEntries([...stats].map(([name, stat]) => [name, stat.count]));
 }
 
-it("seeds frecency for v6 usage rows so a recent command outranks an older, more frequent one", async () => {
+it("seeds frecency for v6 usage rows and keeps uses a still-running v6 window records", async () => {
 	const path = dbPath();
 	const now = Math.floor(Date.now() / 1000);
 	const legacy = new Database(path);
@@ -98,13 +99,42 @@ it("seeds frecency for v6 usage rows so a recent command outranks an older, more
 	const storage = await AgentStorage.open(path);
 	const migrated = storage.listUsage("command");
 	expect(usageCounts(migrated)).toEqual({ old: 20, recent: 2 });
-	expect(migrated.recent!.frecency).toBeGreaterThan(migrated.old!.frecency);
+	// A command used twice today outranks one used 20 times three months ago.
+	expect(migrated.get("recent")!.frecency).toBeGreaterThan(migrated.get("old")!.frecency);
+	const oldSeed = migrated.get("old")!.frecency;
 
-	// A fresh use of the old command lifts it above one that was used twice today.
+	// A v6 window still open after the upgrade writes counts without frecency.
+	const v6 = new Database(path);
+	v6.prepare("UPDATE command_usage SET count = count + 3, last_used_at = ? WHERE name = 'old'").run(now);
+	v6.prepare("INSERT INTO command_usage (name, count, last_used_at) VALUES ('v6-only', 1, ?)").run(now);
+	v6.close();
+
+	const mixed = storage.listUsage("command");
+	expect(mixed.get("v6-only")!.frecency / frecencyWeight(now)).toBeCloseTo(1, 4);
+	// The v6 uses join the seed, which keeps its pre-upgrade dating.
+	expect(mixed.get("old")!.frecency / (oldSeed + 3 * frecencyWeight(now))).toBeCloseTo(1, 4);
+
+	// A v7 write folds the v6 uses in once, then adds its own.
 	storage.recordUsage("command", "old");
-	storage.recordUsage("command", "old");
-	const bumped = storage.listUsage("command");
-	expect(bumped.old!.frecency).toBeGreaterThan(bumped.recent!.frecency);
+	const folded = storage.listUsage("command").get("old")!;
+	expect(folded.count).toBe(24);
+	expect(folded.frecency / (oldSeed + 4 * frecencyWeight(now))).toBeCloseTo(1, 4);
+});
+
+it("keeps a `__proto__` command an ordinary usage key in storage and in the counter", async () => {
+	const path = dbPath();
+	const storage = await AgentStorage.open(path);
+	storage.recordUsage("command", "__proto__");
+	storage.recordUsage("command", "__proto__");
+	AgentStorage.close();
+	const reopened = await AgentStorage.open(path);
+	expect(usageCounts(reopened.listUsage("command"))).toEqual({ ["__proto__"]: 2 });
+
+	const counter = new UsageCounter("command");
+	counter.record("__proto__");
+	expect(counter.get("__proto__")).toBe(1);
+	expect(counter.frecency("__proto__")).toBeGreaterThan(0);
+	expect(Object.hasOwn(Object.prototype, "count")).toBe(false);
 });
 
 it("accumulates per-name usage counts per kind and survives a reopen", async () => {
