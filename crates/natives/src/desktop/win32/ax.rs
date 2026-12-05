@@ -166,7 +166,8 @@ impl Win32Ax {
 	/// Only controls whose click does the same thing wherever it lands inside
 	/// them qualify, so canvases and panes keep pixel semantics and stay
 	/// refused. The point must hit `root`'s visible window tree, so an
-	/// occluding window is never pressed.
+	/// occluding window is never pressed. Where containment refuses `root`, a
+	/// WPF button or check box takes its [`LegacyPress`] default action.
 	pub(super) fn invoke_at_point(&mut self, root: HWND, point: POINT) -> CoreResult<bool> {
 		// SAFETY: WindowFromPoint takes a scalar point.
 		let visible = unsafe { WindowFromPoint(point) };
@@ -202,7 +203,12 @@ impl Win32Ax {
 				if window::root(unsafe { WindowFromPoint(point) }) != root {
 					return Ok(false);
 				}
-				window::ensure_pattern_safe(root)?;
+				if let Err(refusal) = window::ensure_pattern_safe(root) {
+					return match LegacyPress::prepare(&element, root, Some(point)) {
+						Some(legacy) => legacy.run(&element, root, refusal).map(|()| true),
+						None => Err(refusal),
+					};
+				}
 				press.run().map_err(|error| {
 					DesktopError::ax_failed(format!(
 						"UIA coordinate action failed and may already have taken effect; do not replay \
@@ -1181,17 +1187,22 @@ const LEGACY_READBACK: Duration = Duration::from_millis(500);
 /// behind. A Chromium/`WebView2` child HWND excludes the window; visually
 /// hosted `WebView2` composition controls have no child HWND and are not
 /// detected. Web elements are excluded by framework ID. XAML hosts stay
-/// refused.
-fn legacy_window(root: HWND) -> bool {
-	is_wpf_class(&window::class_name(root)) && !window::has_chromium_descendant(root)
+/// refused. For a click, `root` must also show its `point`: a point under
+/// another window is no evidence of what lies there.
+fn legacy_window(root: HWND, point: Option<POINT>) -> bool {
+	is_wpf_class(&window::class_name(root))
+		&& !window::has_chromium_descendant(root)
+		// SAFETY: WindowFromPoint takes a scalar point.
+		&& point.is_none_or(|point| window::root(unsafe { WindowFromPoint(point) }) == root)
 }
 
 /// A WPF button's `Invoke` or check box's `Toggle` through
-/// `LegacyIAccessible`'s default action, for a [`legacy_window`] that
-/// [`window::ensure_pattern_safe`] refused.
+/// `LegacyIAccessible`'s default action, pressed or clicked at `point`, for a
+/// [`legacy_window`] that [`window::ensure_pattern_safe`] refused.
 struct LegacyPress {
 	action: UILegacyIAccessiblePattern,
 	toggle: Option<UITogglePattern>,
+	point:  Option<POINT>,
 }
 
 impl LegacyPress {
@@ -1199,8 +1210,8 @@ impl LegacyPress {
 	/// keeps its refusal: only a button's or check box's default action is
 	/// that same press (a list item's may be "Double Click", a combo box's
 	/// "Open"). Nothing is sent here.
-	fn prepare(element: &UIElement, root: HWND) -> Option<Self> {
-		if !legacy_window(root) {
+	fn prepare(element: &UIElement, root: HWND, point: Option<POINT>) -> Option<Self> {
+		if !legacy_window(root, point) {
 			return None;
 		}
 		let kind = element.get_control_type().ok()?;
@@ -1219,7 +1230,7 @@ impl LegacyPress {
 		if action.get_default_action().ok()?.trim().is_empty() {
 			return None;
 		}
-		Some(Self { action, toggle })
+		Some(Self { action, toggle, point })
 	}
 
 	/// Sends the default action, unless the host stopped qualifying during the
@@ -1240,9 +1251,10 @@ impl LegacyPress {
 			.transpose()
 			.map_err(ax_error)?;
 		// After the provider reads, which run app code: a Chromium child
-		// attached meanwhile takes the window out of this route, and a modal
-		// dialog disables the host window, not the control.
-		if !legacy_window(root) {
+		// attached meanwhile or a window moved over the point takes the window
+		// out of this route, and a modal dialog disables the host window, not
+		// the control.
+		if !legacy_window(root, self.point) {
 			return Err(refusal);
 		}
 		// SAFETY: IsWindowEnabled only queries the handle.
@@ -1615,7 +1627,7 @@ impl AxBackend for Win32Ax {
 		// its default action instead; anything else keeps the refusal.
 		let refused = |root: HWND, refusal: DesktopError| {
 			if action == "press"
-				&& let Some(press) = LegacyPress::prepare(element, root)
+				&& let Some(press) = LegacyPress::prepare(element, root, None)
 			{
 				return press.run(element, root, refusal);
 			}
@@ -1812,7 +1824,10 @@ mod tests {
 	use super::{
 		super::{
 			super::error::ErrorCode,
-			window::tests::{ButtonThread, button, button_parent, click_messages, clicks, record},
+			window::tests::{
+				ButtonThread, button, button_parent, click_messages, clicks, record, rect,
+				window as topmost,
+			},
 		},
 		*,
 	};
@@ -2343,7 +2358,8 @@ public static class Fixture {
 	#[test]
 	fn legacy_presses_qualify_only_a_wpf_window_without_a_chromium_child() {
 		let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-		let (wpf, chromium) = (wide("HwndWrapper[omp-test;;legacy]"), wide("Chrome_WidgetWin_8"));
+		let wpf_class = "HwndWrapper[omp-test;;legacy]";
+		let (wpf, chromium) = (wide(wpf_class), wide("Chrome_WidgetWin_8"));
 		for class in [&wpf, &chromium] {
 			// SAFETY: the class name outlives every window created from it here.
 			let atom = unsafe {
@@ -2381,15 +2397,23 @@ public static class Fixture {
 		let hosting = create(&wpf, WS_POPUP, std::ptr::null_mut());
 		create(&chromium, WS_CHILD, hosting);
 		let other = create(&wide("STATIC"), WS_POPUP, std::ptr::null_mut());
-		assert!(legacy_window(wpf_window));
-		assert!(!legacy_window(hosting), "a WebView2 or CEF child");
-		assert!(!legacy_window(other));
+		assert!(legacy_window(wpf_window, None));
+		assert!(!legacy_window(hosting, None), "a WebView2 or CEF child");
+		assert!(!legacy_window(other, None));
+		// A click qualifies the window only where it shows, not where another
+		// window of the app covers it.
+		let behind = topmost(wpf_class, rect(200, 200, 300, 300));
+		let front = topmost(wpf_class, rect(250, 200, 350, 300));
+		assert!(legacy_window(behind, Some(POINT { x: 225, y: 250 })));
+		assert!(!legacy_window(behind, Some(POINT { x: 275, y: 250 })), "a covered point");
 		// SAFETY: this thread owns the windows; destroying `hosting` destroys
 		// its child.
 		unsafe {
 			DestroyWindow(wpf_window);
 			DestroyWindow(hosting);
 			DestroyWindow(other);
+			DestroyWindow(behind);
+			DestroyWindow(front);
 		}
 	}
 
@@ -2400,7 +2424,8 @@ public static class Fixture {
 	/// (`checked` when the check box's state changes, `clicked` for its
 	/// `Click`, which a UI Automation toggle does not raise), `activated`
 	/// whenever the window becomes active, `mark` for each mark posted to it,
-	/// and `modal` once the dialog [`PRESS_MODAL`] opens over it shows.
+	/// `modal` once the dialog [`PRESS_MODAL`] opens over it shows, and
+	/// `covered` once [`PRESS_COVER`] moved the other window over it.
 	const WPF_PRESS: &str = r#"
 Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
 using System;
@@ -2427,6 +2452,11 @@ public static class Fixture {
 			var dialog = new Window { Owner = window, Title = "omp test: wpf modal", Width = 200, Height = 100, Content = "modal" };
 			dialog.ContentRendered += (sender, e) => Say("modal");
 			dialog.ShowDialog();
+		}));
+		else if (message == 0x8009) window.Dispatcher.BeginInvoke(new Action(() => {
+			other.Left = window.Left;
+			other.Top = window.Top;
+			window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => Say("covered")));
 		}));
 		return IntPtr.Zero;
 	}
@@ -2524,6 +2554,9 @@ public static class Fixture {
 	/// Posted to the WPF window: it opens a modal dialog it owns, which
 	/// disables it.
 	const PRESS_MODAL: u32 = 0x8008;
+	/// Posted to the WPF window: it moves its app's other window over its top
+	/// left, where the first controls are.
+	const PRESS_COVER: u32 = 0x8009;
 
 	#[test]
 	#[ignore = "moves the foreground between windows it opens; run with --ignored from a focused \
@@ -2534,7 +2567,7 @@ public static class Fixture {
 		use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 		use crate::desktop::{
-			Request, Response, Worker,
+			ParsedPointerOptions, Request, Response, Worker,
 			control::{self, CancellationSource},
 			error::ErrorCode,
 			types::{AxQuery, DisplaySelector, Target},
@@ -2571,17 +2604,28 @@ public static class Fixture {
 		let target = Target::Window(window.expose_provenance().to_string());
 		// SAFETY: GetForegroundWindow has no preconditions.
 		let foreground = || unsafe { GetForegroundWindow() };
-		let press = |worker: &mut Worker, name: &str| {
+		let find = |worker: &mut Worker, name: &str| {
 			let query = AxQuery { title: Some(name.to_string()), ..AxQuery::default() };
 			let request =
 				Request::AxQuery { target: target.clone(), query, reply: flume::unbounded().0 };
 			let Response::Nodes(nodes) = worker.execute(&request, &token).unwrap() else {
 				panic!("AxQuery returns nodes");
 			};
+			nodes[0].ref_.clone()
+		};
+		let press = |worker: &mut Worker, name: &str| {
 			let request = Request::AxPerform {
-				reference: nodes[0].ref_.clone(),
+				reference: find(worker, name),
 				action:    "press".to_string(),
 				menu:      None,
+				reply:     flume::unbounded().0,
+			};
+			worker.execute(&request, &token).map(drop)
+		};
+		let click = |worker: &mut Worker, name: &str| {
+			let request = Request::AxClick {
+				reference: find(worker, name),
+				options:   ParsedPointerOptions::parse(None).unwrap(),
 				reply:     flume::unbounded().0,
 			};
 			worker.execute(&request, &token).map(drop)
@@ -2616,6 +2660,19 @@ public static class Fixture {
 		);
 		assert_eq!(foreground(), other);
 
+		// A click where the window shows takes the same route; one on a control
+		// another window covers sends nothing.
+		click(&mut worker, "Bump").unwrap();
+		assert_eq!(app.printed(2, 1), ["bumped"]);
+		click(&mut worker, "Check").unwrap();
+		assert_eq!(app.printed(2, 2), ["checked False"]);
+		app.post(PRESS_COVER);
+		assert_eq!(app.until("covered"), Vec::<String>::new());
+		let error = click(&mut worker, "Bump").unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert_eq!(app.printed(2, 2), Vec::<String>::new());
+		assert_eq!(foreground(), other);
+
 		// Behind its own modal dialog the window is disabled while its controls
 		// still report themselves enabled: nothing is sent.
 		app.post(PRESS_MODAL);
@@ -2625,7 +2682,7 @@ public static class Fixture {
 			assert_eq!(error.code, ErrorCode::InputFailed, "{name}: {error}");
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
-		assert_eq!(app.printed(1, 1), Vec::<String>::new());
+		assert_eq!(app.printed(2, 2), Vec::<String>::new());
 	}
 
 	#[test]
