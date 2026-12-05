@@ -290,8 +290,10 @@ describe("AgentLifecycleManager", () => {
 		await expect(lifecycle.ensureLive("5-Sub")).rejects.toThrow(/cannot be revived.*no reviver registered/);
 
 		sub("7-Sub");
-		coldFactory(async () => undefined, TTL);
-		await expect(lifecycle.ensureLive("7-Sub")).rejects.toThrow(/cannot be revived.*no reviver registered/);
+		coldFactory(async () => ({ refused: "its workspace /gone no longer exists" }), TTL);
+		await expect(lifecycle.ensureLive("7-Sub")).rejects.toThrow(
+			/is parked and cannot be resumed: its workspace \/gone no longer exists.*history:\/\/7-Sub/,
+		);
 	});
 
 	it("ensureLive cold-revives a never-adopted parked ref, retrying a failed revive, and rejoins the lifecycle", async () => {
