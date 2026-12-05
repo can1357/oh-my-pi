@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom session storages and indexed storage backends can implement `readChunks`, so their sessions of 8 MiB or more resume and fork without being read into one string, and a resume cut short by a rewrite or delete no longer opens with only the part read ([#20742](https://github.com/can1357/oh-my-pi/pull/20742) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

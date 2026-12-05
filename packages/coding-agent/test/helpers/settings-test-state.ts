@@ -1,6 +1,6 @@
 import { vi } from "bun:test";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getAgentDir, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getAgentDir, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 
 export interface SettingsTestState {
 	agentDir: string;
@@ -61,4 +61,16 @@ export function restoreEnvValue(key: string, value: string | undefined): void {
 	}
 	process.env[key] = value;
 	Bun.env[key] = value;
+}
+
+/**
+ * Point the agent dir, and so the session root and blob store, at `dir` until
+ * `cleanup` is disposed, which puts back the profile and dirs state it found:
+ * the active profile, the resolver, the pre-profile agent dir that
+ * `setProfile(undefined)` returns to, and the variables `setAgentDir`
+ * rewrites.
+ */
+export function useAgentDir(cleanup: AsyncDisposableStack, dir: string): void {
+	cleanup.defer(__saveDirsForTests());
+	setAgentDir(dir);
 }

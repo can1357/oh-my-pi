@@ -324,6 +324,26 @@ describe("SessionManager.forkFrom", () => {
 		await tan.close();
 	});
 
+	it("records the trigger an open names on the session it creates at a missing path, where the session listing reads it", async () => {
+		// If this regresses, a Task subagent's session, opened at a path not written yet, lists as `linked`.
+		using tempDir = TempDir.createSync("@omp-session-open-trigger-");
+		const source = await writeSource(tempDir.path(), "open-parent", [message("u1", null, user("hi"))]);
+		const childFile = path.join(source.sessionDir, "subagent.jsonl");
+
+		const child = await SessionManager.open(childFile, undefined, undefined, {
+			initialCwd: source.cwd,
+			parentSession: source.sourceFile,
+			forkTrigger: "task",
+			suppressBreadcrumb: true,
+		});
+
+		expect(await readSessionInfo(childFile)).toMatchObject({
+			parentSessionPath: source.sourceFile,
+			forkTrigger: "task",
+		});
+		await child.close();
+	});
+
 	it("nests a rewind under the session it went back into, not the rewound copy it was made from", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-branch-of-");
 		const source = await writeSource(tempDir.path(), "branch-source", [
