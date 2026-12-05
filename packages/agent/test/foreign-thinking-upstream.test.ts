@@ -114,6 +114,31 @@ describe("foreign thinking context estimate", () => {
 		expect(tokenizer.countMessage(own)).toBeGreaterThan(withoutThinking + 1000);
 	});
 
+	test("does not price the native reasoning of a turn another model served under Claude's id", () => {
+		// OpenRouter answers under the requested id; the request leaves the served model's reasoning items out.
+		const target = reader("openrouter", "openrouter", "anthropic/claude-opus-5.5");
+		const base = turn("openrouter", "openrouter", "anthropic/claude-opus-5.5");
+		const own: AssistantMessage = {
+			...base,
+			content: [answer, toolCall],
+			usage: { ...base.usage, reasoningTokens: 2_000 },
+			providerPayload: {
+				type: "openaiResponsesHistory",
+				provider: "openrouter",
+				dt: true,
+				items: [
+					{ type: "reasoning", summary: [], encrypted_content: "sealed-reasoning" },
+					{ type: "function_call", call_id: "call_1", name: "read", arguments: '{"path":"config.ts"}' },
+				],
+			},
+		};
+		const routed: AssistantMessage = { ...own, upstreamModel: "claude-sonnet-4-6" };
+		const tokenizer = new Tokenizer(target);
+
+		expect(tokenizer.replayedReasoningTokens([own])).toBe(2_000);
+		expect(tokenizer.replayedReasoningTokens([routed])).toBe(0);
+	});
+
 	test("judges each part of a server-side fallback turn by the model that wrote it", () => {
 		// The response named the requested Fable for the whole turn; Opus wrote everything after the boundary.
 		const declined = { type: "thinking", thinking: THINKING, thinkingSignature: "sig-primary" } as const;

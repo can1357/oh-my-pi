@@ -18,6 +18,7 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 	thinkingDropsByAuthor,
+	withoutNativeReasoning,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { apiRouteFor } from "@oh-my-pi/pi-catalog/compat/behavior";
@@ -798,8 +799,10 @@ export class Tokenizer {
 	 * to the api, model and provider that produced it (`convertMessages` in
 	 * pi-ai's Responses providers), and then only what survives replay: a
 	 * truncated thinking-only turn is dropped, a hidden-empty or reasoning-only
-	 * payload sanitizes to nothing, and a cold session rebuilds the turn without
-	 * its reasoning, so those send no reasoning and no signature (0).
+	 * payload sanitizes to nothing, a cold session rebuilds the turn without
+	 * its reasoning, and a reader that drops the thinking of the model that
+	 * wrote the turn gets none of its reasoning items (`transformMessages`), so
+	 * those send no reasoning and no signature (0).
 	 */
 	#replayedReasoningTokens(message: AssistantMessage): number | null | undefined {
 		// A payload this reader does not own is not native history at all: the turn
@@ -807,7 +810,9 @@ export class Tokenizer {
 		if (!getNativeResponsesHistoryItems(message, this.#reasoningReader)) return undefined;
 		// The request decides whether the payload goes on the wire; `/shake` reads
 		// that same decision, so a kept turn and a billed turn always agree.
-		const replay = getReplayableNativeResponsesHistoryItems(message, this.#reasoningReader);
+		const drops = this.#thinkingReader && thinkingDropsByAuthor(message, this.#thinkingReader);
+		const turn = drops ? { ...message, providerPayload: withoutNativeReasoning(message.providerPayload) } : message;
+		const replay = getReplayableNativeResponsesHistoryItems(turn, this.#reasoningReader);
 		if (!replay || !replaysNativeResponsesTurn(replay, this.nativeHistoryReplay)) return 0;
 		// Then the amount: nothing reasoning-shaped survives to price, or the turn is
 		// dropped whole as truncated thinking, so it sends no reasoning and no

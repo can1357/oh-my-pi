@@ -142,7 +142,13 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 	setHeaderIfAbsent,
 } from "./inference-headers";
-import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
+import {
+	isMalformedToolCallName,
+	isValidToolCallId,
+	thinkingDropsByAuthor,
+	transformMessages,
+	withoutNativeReasoning,
+} from "./transform-messages";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -2337,7 +2343,9 @@ export function replaysNativeResponsesTurn(replay: ResponseInput, nativeHistoryR
  *
  * How many tokens that replay costs is a separate question the tokenizer
  * answers from the same items: a payload without a reasoning item replays
- * without any reasoning to price.
+ * without any reasoning to price. A turn whose thinking `model` drops because
+ * another model wrote it replays without its reasoning items, as
+ * `transformMessages` leaves them out ({@link withoutNativeReasoning}).
  *
  * `buildResponsesInput` decides this inline; it can adopt these helpers once
  * its extra concerns (rebuilding calls cut by the output limit, hidden-empty
@@ -2345,10 +2353,14 @@ export function replaysNativeResponsesTurn(replay: ResponseInput, nativeHistoryR
  */
 export function replaysNativeResponsesHistory(
 	message: AssistantMessage,
-	model: Pick<Model, "api" | "provider" | "id"> | null | undefined,
+	model: Model | null | undefined,
 	options: { nativeHistoryReplay?: boolean } = {},
 ): boolean {
-	const replay = getReplayableNativeResponsesHistoryItems(message, model);
+	const turn =
+		model && thinkingDropsByAuthor(message, model)
+			? { ...message, providerPayload: withoutNativeReasoning(message.providerPayload) }
+			: message;
+	const replay = getReplayableNativeResponsesHistoryItems(turn, model);
 	return replay !== undefined && replaysNativeResponsesTurn(replay, options.nativeHistoryReplay ?? true);
 }
 

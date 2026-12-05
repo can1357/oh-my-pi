@@ -14,6 +14,7 @@ import type {
 	KnownApi,
 	Message,
 	Model,
+	ProviderPayload,
 	TextContent,
 	Tool,
 	ToolCall,
@@ -729,7 +730,8 @@ const dropsEveryBlock = (): boolean => true;
 /**
  * Which thinking and redacted-thinking blocks of `turn` {@link transformMessages}
  * drops on its way to `reader` because of the model that wrote them; undefined
- * when it drops none for that reason.
+ * when it drops none for that reason. The reasoning items of the turn's native
+ * payload drop with them ({@link withoutNativeReasoning}).
  *
  * One model writes a turn, except a server-side fallback turn. Its response
  * names one model for the whole turn: the served fallback model when the
@@ -757,7 +759,22 @@ export function thinkingDropsByAuthor(
 		dropsAuthor ??= dropsForeignThinking({ provider: turn.provider, api: turn.api, model: author }, reader);
 		drops.push(dropsAuthor);
 	}
-	return index => drops[index] === true;
+	return drops.includes(true) ? index => drops[index] === true : undefined;
+}
+
+/**
+ * `payload` without the reasoning items of an OpenAI Responses history: the
+ * native payload {@link transformMessages} keeps for a turn whose thinking
+ * {@link thinkingDropsByAuthor} drops, so an encoder replaying it natively
+ * sends none of that reasoning. The turn's answer and tool calls stay, as in
+ * its content, and so does every other payload: none holds a model's thinking
+ * (an Anthropic compaction block holds a summary, replayed across models of
+ * its provider).
+ */
+export function withoutNativeReasoning(payload: ProviderPayload | undefined): ProviderPayload | undefined {
+	if (payload?.type !== "openaiResponsesHistory" || !Array.isArray(payload.items)) return payload;
+	const items = payload.items.filter(item => item?.type !== "reasoning");
+	return items.length === payload.items.length ? payload : { ...payload, items };
 }
 
 /**
@@ -1625,10 +1642,15 @@ export function transformMessages<TApi extends Api>(
 			// sets hold every assistant id, never a partial build.
 			recordToolCallOriginScope(assistantMsg, transformedContent, responsesComponents, opaqueCompositeCallIds);
 
-			return {
-				...assistantMsg,
-				content: transformedContent,
-			};
+			// The other model's reasoning also rides in the turn's native payload
+			// (a Responses turn's reasoning items), which an encoder replays
+			// unchanged when the turn names the target's api and model.
+			const providerPayload = dropsThinking
+				? withoutNativeReasoning(assistantMsg.providerPayload)
+				: assistantMsg.providerPayload;
+			return providerPayload === assistantMsg.providerPayload
+				? { ...assistantMsg, content: transformedContent }
+				: { ...assistantMsg, content: transformedContent, providerPayload };
 		}
 		return msg;
 	});

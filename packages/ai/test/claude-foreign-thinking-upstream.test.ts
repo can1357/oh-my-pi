@@ -2,8 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
 import { streamGitLabDuo } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
-import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import { buildResponsesInput, replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import type { AssistantMessage, Context, Model, TextContent, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getGitLabDuoModels } from "@oh-my-pi/pi-catalog/provider-models";
 import {
 	type CapturedRequest,
@@ -363,5 +366,139 @@ describe("Claude history through provider wrappers", () => {
 
 		if (payload === undefined) throw new Error("GitLab Duo did not create an Anthropic request");
 		expectForeignThinkingDropped(payload);
+	});
+});
+
+describe("Claude history on the OpenAI Responses wire", () => {
+	type Item = Record<string, unknown>;
+	const reader = getBundledModel<"openai-responses">("openrouter", "anthropic/claude-opus-5.5");
+	const SEALED = "SEALED_FOREIGN_REASONING";
+	const answer: TextContent = { type: "text", text: "Reading config first." };
+	const readCall: ToolCall = {
+		type: "toolCall",
+		id: "call_read|fc_read",
+		name: "read",
+		arguments: { path: "config.ts" },
+	};
+	const answerItem = { type: "message", role: "assistant", content: [{ type: "output_text", text: answer.text }] };
+	const readItem = { type: "function_call", id: "fc_read", call_id: "call_read", name: "read", arguments: "{}" };
+	const sealedItem = (blob: string): Item => ({
+		type: "reasoning",
+		id: "rs_read",
+		summary: [],
+		encrypted_content: blob,
+	});
+	const plaintextItem = {
+		type: "reasoning",
+		id: "rs_read",
+		summary: [],
+		content: [{ type: "reasoning_text", text: FOREIGN_THINKING }],
+	};
+	const sealedThinking: ThinkingContent = {
+		type: "thinking",
+		thinking: "",
+		thinkingSignature: JSON.stringify(sealedItem(SEALED)),
+	};
+	const plaintextThinking: ThinkingContent = { type: "thinking", thinking: FOREIGN_THINKING };
+
+	// OpenRouter answers under the requested id; `upstreamModel` names the model that served the turn.
+	function responsesTurn(items: Item[], content: AssistantMessage["content"], served?: string): AssistantMessage {
+		return {
+			...assistant(content, reader.api, reader.provider, reader.id),
+			...(served !== undefined && { upstreamModel: served }),
+			providerPayload: createOpenAIResponsesHistoryPayload(reader.provider, items),
+		};
+	}
+
+	function readHistory(turn: AssistantMessage): Context["messages"] {
+		return [
+			{ role: "user", content: "Fix the parser.", timestamp: 0 },
+			turn,
+			{
+				role: "toolResult",
+				toolCallId: "call_read|fc_read",
+				toolName: "read",
+				content: [{ type: "text", text: "export const config = {};" }],
+				isError: false,
+				timestamp: 2,
+			},
+		];
+	}
+
+	function request(messages: Context["messages"], replay: boolean): Item[] {
+		return buildResponsesInput({
+			model: reader,
+			context: { messages },
+			strictResponsesPairing: true,
+			supportsImageDetailOriginal: true,
+			nativeHistory: { replay, filterReasoning: false },
+			repairOrphanOutputs: true,
+		}) as unknown as Item[];
+	}
+
+	it.each<{ name: string; replay: boolean; items: Item[]; content: AssistantMessage["content"]; reasoning: string }>([
+		{
+			name: "on a warm session",
+			replay: true,
+			items: [sealedItem(SEALED), answerItem, readItem],
+			content: [sealedThinking, answer, readCall],
+			reasoning: SEALED,
+		},
+		{
+			name: "held only in its native payload",
+			replay: true,
+			items: [sealedItem(SEALED), answerItem, readItem],
+			content: [answer, readCall],
+			reasoning: SEALED,
+		},
+		{
+			name: "in plaintext on a cold session",
+			replay: false,
+			items: [plaintextItem, answerItem, readItem],
+			content: [plaintextThinking, answer, readCall],
+			reasoning: FOREIGN_THINKING,
+		},
+	])("replays no reasoning of a turn another model served, $name", ({ replay, items, content, reasoning }) => {
+		const input = request(readHistory(responsesTurn(items, content, "claude-sonnet-4-6")), replay);
+
+		expect(JSON.stringify(input)).not.toContain(reasoning);
+		expect(JSON.stringify(input)).toContain(answer.text);
+		expect(input.some(item => item.type === "function_call" && item.call_id === "call_read")).toBe(true);
+	});
+
+	it.each<{ name: string; served?: string }>([
+		{ name: "with no serving model reported" },
+		{ name: "served under its own id", served: "anthropic/claude-opus-5.5" },
+	])("replays the native reasoning of the reader's own turn, $name", ({ served }) => {
+		const own = responsesTurn([sealedItem("SEALED_OWN_REASONING"), answerItem, readItem], [answer, readCall], served);
+
+		expect(JSON.stringify(request(readHistory(own), true))).toContain("SEALED_OWN_REASONING");
+	});
+
+	it("keeps the encrypted-reasoning floor that a turn another model served carries", () => {
+		// The marker is no reasoning: the turns before it still replay none of the refused blobs.
+		const own = responsesTurn([sealedItem("SEALED_REFUSED_BLOB"), answerItem, readItem], [answer, readCall]);
+		const routed: AssistantMessage = {
+			...responsesTurn([], [answer], "claude-sonnet-4-6"),
+			stopReason: "stop",
+			providerPayload: {
+				...createOpenAIResponsesHistoryPayload(reader.provider, [sealedItem(SEALED), answerItem]),
+				encryptedReasoningFloor: true,
+			},
+		};
+		const input = request([...readHistory(own), routed, { role: "user", content: "Go on.", timestamp: 3 }], true);
+
+		expect(JSON.stringify(input)).not.toContain("SEALED_REFUSED_BLOB");
+	});
+
+	it("rebuilds a cold turn another model served, as its request does", () => {
+		// `/shake` reads this decision to tell whether a turn's thinking blocks reach the wire.
+		const items = [plaintextItem, answerItem, readItem];
+		const options = { nativeHistoryReplay: false };
+
+		expect(replaysNativeResponsesHistory(responsesTurn(items, [answer, readCall]), reader, options)).toBe(true);
+		expect(
+			replaysNativeResponsesHistory(responsesTurn(items, [answer, readCall], "claude-sonnet-4-6"), reader, options),
+		).toBe(false);
 	});
 });
