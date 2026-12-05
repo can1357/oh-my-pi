@@ -6,11 +6,10 @@
  * `message_start`. A tool-call block, or an end that is not a clean text-only
  * stop, replays them at once: the message is not a final reply. A clean final
  * reply also keeps its `turn_end` and stays unsaved until the advisor review
- * decides: {@link SyncEndGate.reveal} saves and replays it as if it had just
  * finished; {@link SyncEndGate.replace} saves it as a `replaced_draft` entry
  * and keeps its events back while the rewrite runs. A rewrite that ends
- * complete leaves the draft unseen; a run that ends without one replays the
- * draft as written ({@link SyncEndGate.endRun}), so the user always gets a reply.
+ * complete leaves the draft unseen; a run that ends, or user input that starts,
+ * without one replays the draft as written, so the user always gets a reply.
  *
  * The loop's events carry copies of one message (`message_end` a snapshot,
  * `turn_end` and `agent_end` the loop's own object), so a held or replaced
@@ -19,6 +18,7 @@
 import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { isUserAuthoredMessage } from "./messages";
 import { sessionMessagePersistenceKey } from "./turn-persistence";
 
 /** What the working row says while a reply is held: written, reviewed, or rewritten. */
@@ -147,6 +147,8 @@ export class SyncEndGate {
 			if (event.type === "message_end" && event.message.role === "assistant" && isCompleteReply(event.message)) {
 				revising.rewritten = true;
 			}
+			// Input the user wrote ends the rewrite: what follows answers it, not the draft's request.
+			if (event.type === "message_start" && isUserAuthoredMessage(event.message)) this.#endRevision();
 		}
 		const held = this.#held;
 		if (!held) {
@@ -235,21 +237,33 @@ export class SyncEndGate {
 	 */
 	endRun(messages: AgentMessage[]): AgentMessage[] {
 		this.end();
-		const revising = this.#revising;
-		if (revising) {
-			this.#revising = undefined;
-			if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
-			this.#phase = undefined;
-			if (revising.generation === this.#host.generation()) {
-				this.#notify({ phase: undefined, restoredDraft: revising.draft });
-				this.#host.replay(revising.events);
-			} else {
-				this.#notify({ phase: undefined });
-			}
-		}
+		this.#endRevision();
 		const shown = this.shown(messages);
 		this.#replacedKeys.clear();
 		return shown;
+	}
+
+	/**
+	 * The rewrite is over: its run ended, or user input started. A draft no complete rewrite
+	 * replaced shows as written, once, where it stood: its own events replay right away.
+	 */
+	#endRevision(): void {
+		const revising = this.#revising;
+		if (!revising) return;
+		this.#revising = undefined;
+		const phase = this.#held ? this.#phase : undefined;
+		if (revising.rewritten) {
+			this.setPhase(phase);
+			return;
+		}
+		if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
+		this.#phase = phase;
+		if (revising.generation === this.#host.generation()) {
+			this.#notify({ phase, restoredDraft: revising.draft });
+			this.#host.replay(revising.events);
+		} else {
+			this.#notify({ phase });
+		}
 	}
 
 	/** `messages` as listeners see them: without a draft replaced in this run. */
