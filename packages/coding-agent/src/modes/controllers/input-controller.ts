@@ -1481,12 +1481,12 @@ export class InputController {
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
-			text = richTextToLlmText(richText).trim();
+			text = richTextToLlmText(richText, { obfuscator }).trim();
 		}
 		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
 		if (compacted) {
 			richText = compacted.richText;
-			text = richTextToLlmText(richText).trim();
+			text = richTextToLlmText(richText, { obfuscator }).trim();
 		}
 		const compactedAudios = richText ? compactAudioAtoms(richText, pendingAudios.length) : null;
 		if (compactedAudios) {

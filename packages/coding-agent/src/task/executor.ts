@@ -112,6 +112,9 @@ import { hasConversationalHistory, SessionManager } from "../session/session-man
 import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { buildSecretObfuscator, loadSecrets } from "../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -676,6 +679,14 @@ export interface ExecutorOptions {
 	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
 	/** Match the parent registry's keyed placeholder scope. */
 	inheritedSecretKeyDir?: string;
+	/**
+	 * Parent session's live obfuscator on the same thread (reused for label generation
+	 * and prewalk judgment without rebuilding a full scanner). `null` means the parent
+	 * already resolved secrets and has no active obfuscator; `undefined` falls back to
+	 * building lazily on demand. Stripped by {@link subagentRunRequest} before worker
+	 * thread transfer.
+	 */
+	parentObfuscator?: SecretObfuscator | null;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -1580,6 +1591,7 @@ interface RunMonitorArgs {
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
 	journalTaskLabel?: CompletionJournal;
+	getObfuscator?: () => Promise<SecretObfuscator | undefined>;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
@@ -2169,16 +2181,23 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// `started`.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
-		generateTaskLabel(
-			labelSource,
-			args.modelRegistry,
-			args.settings,
-			id,
-			abortSignal,
-			args.parentActiveModelPattern,
-			args.parentActiveProvider,
-			args.journalTaskLabel,
-		)
+		const registry = args.modelRegistry;
+		const monitorSettings = args.settings;
+		Promise.resolve(args.getObfuscator?.())
+			.then(obfuscator => {
+				if (abortSignal.aborted || progress.description) return null;
+				return generateTaskLabel(
+					labelSource,
+					registry,
+					monitorSettings,
+					id,
+					abortSignal,
+					args.parentActiveModelPattern,
+					args.parentActiveProvider,
+					args.journalTaskLabel,
+					obfuscator,
+				);
+			})
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
@@ -5410,7 +5429,8 @@ export interface SubagentRunRequest {
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, chainRoot: settings?.[kChainRoot] };
+	const wireOptions = options.parentObfuscator !== undefined ? { ...options, parentObfuscator: undefined } : options;
+	return { options: wireOptions, chainRoot: settings?.[kChainRoot] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
@@ -5609,6 +5629,23 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
+	const secretsMode = cfgSecretsEnabled.get(settings);
+	let lazyObfuscatorPromise: Promise<SecretObfuscator | undefined> | undefined;
+	const getSpawnObfuscator = (): Promise<SecretObfuscator | undefined> => {
+		if (!isSecretsPasteEnabled(secretsMode)) return Promise.resolve(undefined);
+		if (options.parentObfuscator) return Promise.resolve(options.parentObfuscator);
+		if (options.parentObfuscator === null && !options.inheritedNamedSecrets?.length) {
+			return Promise.resolve(undefined);
+		}
+		lazyObfuscatorPromise ??= buildSecretObfuscator({
+			cwd,
+			agentDir: settings.getAgentDir(),
+			keyDir: options.inheritedSecretKeyDir,
+			includeScanner: isSecretsScannerEnabled(secretsMode),
+			namedSecrets: options.inheritedNamedSecrets,
+		});
+		return lazyObfuscatorPromise;
+	};
 	const monitor = createSubagentRunMonitor({
 		index,
 		id,
@@ -5621,6 +5658,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
+		getObfuscator: getSpawnObfuscator,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,
@@ -5976,14 +6014,18 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					const armed =
 						unconditionalPattern !== undefined ||
 						(await awaitAbortable(
-							judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
-								settings,
-								registry: modelRegistry,
-								sessionModel: model,
-								sessionId: id,
-								signal: abortSignal,
-								onUsage: usage => judgmentUsage.push(usage),
-								telemetry: subagentTelemetry,
+							getSpawnObfuscator().then(obfuscator => {
+								checkAbort();
+								return judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
+									settings,
+									registry: modelRegistry,
+									sessionModel: model,
+									sessionId: id,
+									signal: abortSignal,
+									onUsage: usage => judgmentUsage.push(usage),
+									telemetry: subagentTelemetry,
+									obfuscator,
+								});
 							}),
 						));
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
@@ -6022,6 +6064,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
+			const inheritedSecretEntries =
+				worktree !== undefined && isSecretsScannerEnabled(cfgSecretsEnabled.get(settings))
+					? await loadSecrets(cwd, settings.getAgentDir())
+					: undefined;
 			const sessionSpec: SubagentSessionSpec = {
 				options: {
 					cwd: effectiveCwd,
@@ -6038,6 +6084,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
+					inheritedSecretEntries,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
