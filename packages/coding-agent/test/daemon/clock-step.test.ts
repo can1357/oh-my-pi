@@ -18,7 +18,7 @@ import * as path from "node:path";
 import { FileLock, IpcServer } from "@oh-my-pi/pi-natives";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
-import { daemonClient, isolateDaemonForSmokeTest } from "../../src/daemon/client";
+import { canonicalProjectDir, daemonClient, isolateDaemonForSmokeTest } from "../../src/daemon/client";
 import * as daemonLaunch from "../../src/daemon/launch";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
 import { lspModule } from "../../src/daemon/modules/lsp";
@@ -29,9 +29,11 @@ import { daemonEndpoint, daemonLockPath, daemonTokenPath } from "../../src/daemo
 import {
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_ENV,
+	type DaemonClient,
 	type DaemonOp,
 	type DaemonResult,
 	GLOBAL_SCOPE,
+	projectScope,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
@@ -69,8 +71,10 @@ const SMOKE_DAEMON_EXIT_MS = 10_000;
 /** When those waits see the step: after they began, long before they end (a real delay, as the waits are real). */
 const STEP_AFTER_MS = 500;
 const READY_TIMEOUT_MS = 1_000;
-/** How long a service start's reply waits before this process takes it up: a busy or descheduled client. */
+/** How long the wait request waits before it is written: a busy or descheduled client. */
 const HANDOFF_MS = 600;
+/** How long the daemon takes to stop a service that ignores SIGTERM before it launches the one replacing it. */
+const REPLACE_TEARDOWN_MS = 2_000;
 /** How long the shared client takes to launch a daemon after losing its own: longer than the whole ready timeout. */
 const RECONNECT_MS = 3_000;
 /** A launch timeout past the 5 s the client gives a wait request over its `timeoutMs`. */
@@ -427,6 +431,69 @@ async function serviceSession(): Promise<ToolSession> {
 	};
 }
 
+type WaitOp = Extract<DaemonOp, { op: "wait" }>;
+
+/** What {@link watchWaits} saw: when the open's reply came, the last `wait` as it was written, and when it ended. */
+interface SeenWaits {
+	openRepliedAt?: number;
+	written?: WaitOp;
+	waitEndedAt?: number;
+}
+
+/**
+ * Spy on `client.request`, recording each `wait` as it is written, once the client's `prepare` has built it. With
+ * `older`, the daemon stands in for one from before `launchTimeoutMs`: the field is left out of each `wait`.
+ * `beforeWait` runs before a `wait` is handed to the client.
+ */
+function watchWaits(
+	client: DaemonClient,
+	{ older = false, beforeWait }: { older?: boolean; beforeWait?: () => Promise<void> } = {},
+): SeenWaits {
+	const seen: SeenWaits = {};
+	const send = client.request.bind(client);
+	vi.spyOn(client, "request").mockImplementation(
+		async <O extends DaemonOp>(
+			operation: O,
+			signal?: AbortSignal,
+			prepare?: (operation: O) => O,
+		): Promise<DaemonResult<O["op"]>> => {
+			if (operation.op !== "wait") {
+				const result = await send(operation, signal, prepare);
+				if (operation.op === "open") seen.openRepliedAt ??= performance.now();
+				return result;
+			}
+			await beforeWait?.();
+			const written = (wait: O): O => {
+				const sent: O = older ? { ...wait, launchTimeoutMs: undefined } : wait;
+				seen.written = sent as WaitOp;
+				return sent;
+			};
+			const waited = await send(written(operation), signal, prepare && (wait => written(prepare(wait))));
+			seen.waitEndedAt = performance.now();
+			return waited;
+		},
+	);
+	return seen;
+}
+
+/**
+ * Make the shared client's next launch of a daemon take `RECONNECT_MS`, longer than the whole ready timeout: a real
+ * delay, as the client's start wait and the daemon it starts are real. Only that launch is slow: the client then dials
+ * every 50 ms as it does and reaches the daemon once it listens. Slowing every launch check would leave each new
+ * daemon with no client for its whole idle-exit grace (3 s), so it could exit just before the next dial.
+ */
+function slowNextLaunch(): void {
+	const claim = daemonLaunch.claimDaemonLaunch;
+	let slow = true;
+	vi.spyOn(daemonLaunch, "claimDaemonLaunch").mockImplementation(async holdMs => {
+		if (slow) {
+			slow = false;
+			await Bun.sleep(RECONNECT_MS);
+		}
+		return claim(holdMs);
+	});
+}
+
 describe.skipIf(process.platform === "win32")("a service's ready wait across clocks", () => {
 	it.each([
 		["behind", -STEP_MS],
@@ -438,7 +505,7 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 			// The daemon this client starts keeps the real wall clock; only this process's is moved.
 			const client = await daemonClient();
 			harness.track(client.welcome.daemon.pid);
-			const requests = vi.spyOn(client, "request");
+			const seen = watchWaits(client);
 			clockOffsetMs += offsetMs;
 			const abort = new AbortController();
 			cleanups.push(() => abort.abort());
@@ -464,11 +531,9 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 			harness.track(...started.daemon.pids);
 			expect(started.readyTimedOut).toBe(true);
 			// The client asks the daemon to end the wait at the launch's deadline, and an older daemon to
-			// wait what is left of the timeout since the open, on this process's monotonic clock: never the
-			// timeout plus the clocks' difference, nor nothing.
-			const wait = requests.mock.calls
-				.map(([operation]) => operation)
-				.find((operation): operation is Extract<DaemonOp, { op: "wait" }> => operation.op === "wait");
+			// wait what is left of the timeout since the open's reply, on this process's monotonic clock:
+			// never the timeout plus the clocks' difference, nor nothing.
+			const wait = seen.written;
 			expect(wait?.launchTimeoutMs).toBe(READY_TIMEOUT_MS);
 			expect(wait?.timeoutMs).toBeGreaterThan(0);
 			expect(wait?.timeoutMs).toBeLessThanOrEqual(READY_TIMEOUT_MS);
@@ -511,30 +576,12 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 		expect(performance.now() - requestedAt).toBeLessThan(READY_TIMEOUT_MS / 2);
 	});
 
-	it("has an older daemon end the wait a timeout after the open, however late the wait request comes", async () => {
+	it("has an older daemon end the wait a timeout after the open's reply, however late the wait request comes", async () => {
 		const session = await serviceSession();
 		const client = await daemonClient();
 		harness.track(client.welcome.daemon.pid);
-		const send = client.request.bind(client);
-		let openedAt: number | undefined;
-		let waitEndedAt: number | undefined;
-		vi.spyOn(client, "request").mockImplementation(
-			async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
-				if (operation.op === "open") {
-					openedAt = performance.now();
-					const opened = await send(operation, signal);
-					// A real delay, as the daemon's timer is real: the reply waits before this process takes it up.
-					await Bun.sleep(HANDOFF_MS);
-					return opened;
-				}
-				if (operation.op !== "wait") return send(operation, signal);
-				// The daemon stands in for an older one, which knows no launch timeout.
-				const older: O = { ...operation, launchTimeoutMs: undefined };
-				const waited = await send(older, signal);
-				waitEndedAt = performance.now();
-				return waited;
-			},
-		);
+		// A real delay, as the daemon's timer is real: the wait request waits before this process writes it.
+		const seen = watchWaits(client, { older: true, beforeWait: () => Bun.sleep(HANDOFF_MS) });
 		const abort = new AbortController();
 		cleanups.push(() => abort.abort());
 
@@ -557,52 +604,78 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 		);
 		harness.track(...started.daemon.pids);
 		expect(started.readyTimedOut).toBe(true);
-		// The wait got what was left of the timeout after the delay: it ends a timeout after the open,
+		// The wait got what was left of the timeout when it was written: it ends a timeout after the open's reply,
 		// not a timeout after the late request.
-		const lasted = openedAt === undefined || waitEndedAt === undefined ? undefined : waitEndedAt - openedAt;
+		const { openRepliedAt, waitEndedAt } = seen;
+		const lasted = openRepliedAt === undefined || waitEndedAt === undefined ? undefined : waitEndedAt - openRepliedAt;
 		expect(lasted).toBeGreaterThanOrEqual(READY_TIMEOUT_MS - TIMER_SLACK_MS);
 		expect(lasted).toBeLessThan(READY_TIMEOUT_MS + HANDOFF_MS / 2);
 	});
 
-	it("has an older daemon wait what is left of the timeout from when the open is sent, after a reconnect that outlasts it", async () => {
+	it("gives an older daemon the whole timeout from the open's reply, after it stops the service the open replaces", async () => {
+		const session = await serviceSession();
+		const client = await daemonClient();
+		harness.track(client.welcome.daemon.pid);
+		// The service the start replaces ignores SIGTERM: the daemon's stop waits out its whole grace, then kills it.
+		const { unit: replaced } = await client.request({
+			op: "open",
+			kind: "proc",
+			scope: projectScope(await canonicalProjectDir(session.cwd)),
+			key: "replaced",
+			proc: {
+				application: "/bin/sh",
+				args: ["-c", "trap '' TERM; echo up; exec sleep 30"],
+				env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				cwd: session.cwd,
+				pty: false,
+				ready: { log: "^up$", timeoutMs: LOAD_SLACK_MS },
+			},
+			policy: { hold: "persist", restart: "no", survive: "none" },
+			lease: false,
+		});
+		harness.track(...replaced.pids);
+		const seen = watchWaits(client, { older: true });
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+
+		const limitMs = REPLACE_TEARDOWN_MS + READY_TIMEOUT_MS + LOAD_SLACK_MS;
+		const startedAt = performance.now();
+		const started = await withTimeout(
+			startService(
+				session,
+				{
+					name: "replaced",
+					command: "echo ready; exec sleep 30",
+					pty: false,
+					ready: { log: "^ready$", timeout: READY_TIMEOUT_MS / 1_000 },
+				},
+				abort.signal,
+				// Never fires: it only has the client wait for readiness itself, after the launch.
+				new AbortController().signal,
+			),
+			limitMs,
+			`the ready wait still pending after ${limitMs}ms`,
+		);
+		harness.track(...started.daemon.pids);
+		// The replacement launched only once the stop had waited out its grace.
+		expect((seen.openRepliedAt ?? 0) - startedAt).toBeGreaterThanOrEqual(REPLACE_TEARDOWN_MS - TIMER_SLACK_MS);
+		// None of the timeout went on the stop: the replacement, just launched, had all of it to be ready.
+		expect(started.readyTimedOut).toBe(false);
+		expect(started.daemon.readyAt).toBeDefined();
+	});
+
+	it("has an older daemon wait what is left of the timeout from the open's reply, after a reconnect before the open that outlasts it", async () => {
 		const session = await serviceSession();
 		const client = await daemonClient();
 		const lost = client.welcome.daemon.pid;
 		harness.track(lost);
-		// The shared client loses its daemon, and launching the next one takes longer than the whole ready timeout. A
-		// real delay, as the client's start wait and the daemon it starts are real. Only the first launch is slow: the
-		// client then dials every 50 ms as it does and reaches the daemon once it listens. Slowing every launch check
-		// would leave each new daemon with no client for its whole idle-exit grace (3 s), so it could exit just before
-		// the next dial.
-		const claim = daemonLaunch.claimDaemonLaunch;
-		let slowLaunch = true;
-		vi.spyOn(daemonLaunch, "claimDaemonLaunch").mockImplementation(async holdMs => {
-			if (slowLaunch) {
-				slowLaunch = false;
-				await Bun.sleep(RECONNECT_MS);
-			}
-			return claim(holdMs);
-		});
+		slowNextLaunch();
 		process.kill(lost, "SIGKILL");
 		await until(
 			() => ("connected" in client && client.connected === false ? true : undefined),
 			"the client to see its daemon gone",
 		);
-		const send = client.request.bind(client);
-		let wait: Extract<DaemonOp, { op: "wait" }> | undefined;
-		vi.spyOn(client, "request").mockImplementation(
-			async <O extends DaemonOp>(
-				operation: O,
-				signal?: AbortSignal,
-				onSent?: () => void,
-			): Promise<DaemonResult<O["op"]>> => {
-				if (operation.op !== "wait") return send(operation, signal, onSent);
-				wait = operation as Extract<DaemonOp, { op: "wait" }>;
-				// The daemon stands in for an older one, which knows no launch timeout.
-				const older: O = { ...operation, launchTimeoutMs: undefined };
-				return send(older, signal, onSent);
-			},
-		);
+		const seen = watchWaits(client, { older: true });
 		const abort = new AbortController();
 		cleanups.push(() => abort.abort());
 
@@ -626,8 +699,51 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 		harness.track(client.welcome.daemon.pid, ...started.daemon.pids);
 		expect(client.welcome.daemon.pid).not.toBe(lost);
 		expect(started.readyTimedOut).toBe(true);
-		// The reconnect came before the open was sent: none of the timeout went on it.
-		expect(wait?.timeoutMs).toBeGreaterThan(0);
+		// The reconnect came before the open's reply: none of the timeout went on it.
+		expect(seen.written?.timeoutMs).toBeGreaterThan(0);
+	});
+
+	it("has an older daemon wait what is left of the timeout when the wait is written, after a reconnect between the open's reply and the wait", async () => {
+		const session = await serviceSession();
+		const client = await daemonClient();
+		const lost = client.welcome.daemon.pid;
+		harness.track(lost);
+		const seen = watchWaits(client, {
+			older: true,
+			// The link drops after the open's reply, and launching the next daemon takes longer than the whole timeout.
+			beforeWait: async () => {
+				slowNextLaunch();
+				process.kill(lost, "SIGKILL");
+				await until(
+					() => ("connected" in client && client.connected === false ? true : undefined),
+					"the client to see its daemon gone",
+				);
+			},
+		});
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+
+		const limitMs = RECONNECT_MS + READY_TIMEOUT_MS + LOAD_SLACK_MS;
+		const started = await withTimeout(
+			startService(
+				session,
+				{
+					name: "never-ready",
+					command: "exec sleep 30",
+					pty: false,
+					ready: { log: "^ready$", timeout: READY_TIMEOUT_MS / 1_000 },
+				},
+				abort.signal,
+				// Never fires: it only has the client wait for readiness itself, after the launch.
+				new AbortController().signal,
+			),
+			limitMs,
+			`the ready wait still pending after ${limitMs}ms`,
+		);
+		harness.track(client.welcome.daemon.pid, ...started.daemon.pids);
+		expect(client.welcome.daemon.pid).not.toBe(lost);
+		// Written after a reconnect longer than the timeout, the wait has nothing left of it, not the timeout again.
+		expect(seen.written?.timeoutMs).toBe(0);
 	});
 
 	it("keeps a wait request open until the launch's deadline, past the timeout left for an older daemon", async () => {

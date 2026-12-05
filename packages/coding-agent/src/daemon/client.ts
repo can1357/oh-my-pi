@@ -448,23 +448,23 @@ class DaemonConnection implements DaemonClient {
 	async request<O extends DaemonOp>(
 		operation: O,
 		signal?: AbortSignal,
-		onSent?: () => void,
+		prepare?: (operation: O) => O,
 	): Promise<DaemonResult<O["op"]>> {
 		try {
-			return await this.#request(operation, signal, onSent);
+			return await this.#request(operation, signal, prepare);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
-			return this.#request(operation, signal, onSent);
+			return this.#request(operation, signal, prepare);
 		}
 	}
 
 	async #request<O extends DaemonOp>(
 		operation: O,
 		signal?: AbortSignal,
-		onSent?: () => void,
+		prepare?: (operation: O) => O,
 	): Promise<DaemonResult<O["op"]>> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
@@ -472,9 +472,10 @@ class DaemonConnection implements DaemonClient {
 		const conn = this.#link?.conn;
 		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
+		const sent = prepare ? prepare(operation) : operation;
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		const timeoutMs = requestTimeoutMs(operation);
+		const timeoutMs = requestTimeoutMs(sent);
 		const timer = setTimeout(() => {
 			const pending = this.#pending.get(id);
 			if (!pending) return;
@@ -502,8 +503,7 @@ class DaemonConnection implements DaemonClient {
 		}
 		this.#pending.set(id, pending);
 		this.#updateRef();
-		conn.send(JSON.stringify({ id, ...operation }));
-		onSent?.();
+		conn.send(JSON.stringify({ id, ...sent }));
 		return (await promise) as DaemonResult<O["op"]>;
 	}
 
