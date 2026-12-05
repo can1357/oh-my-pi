@@ -1939,7 +1939,12 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 	if opts.secluded_pending() {
 		let argv = match handshake::read_secluded_args(&mut streams.reader, &io.fs, &io.cwd, opts.max_alloc) {
 			Ok(argv) => argv,
-			Err(err) => return server_setup_failed(io, local_server, &startup, None, &err),
+			Err(err) => {
+				if io.host_cancel.load(Ordering::Relaxed) {
+					return cancelled_exit(&startup, &Stats::default());
+				}
+				return server_setup_failed(io, local_server, &startup, None, &err);
+			}
 		};
 		let getenv = |k: &str| io.getenv(k);
 		match options::parse_secluded(opts, argv.get(1..).unwrap_or(&[]), &getenv) {
@@ -2015,7 +2020,13 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 			}
 			return killed_exit(&logger, logger.role(), &Stats::default());
 		}
-		Err(err) => return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err),
+		Err(err) => {
+			if io.host_cancel.load(Ordering::Relaxed) {
+				*lock(&sink_writer) = None;
+				return cancelled_exit(&logger, &Stats::default());
+			}
+			return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err);
+		}
 	};
 	logger.set_protocol(neg.proto.version);
 	logger.set_checksums(neg.xfer_sum, neg.file_sum);
