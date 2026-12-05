@@ -660,7 +660,13 @@ fn sync_pipe_ready(stream: &impl AsRawPipe) -> std::io::Result<bool> {
 		)
 	};
 	if ok == 0 {
-		return Err(std::io::Error::last_os_error());
+		let err = std::io::Error::last_os_error();
+		// A closed writer is a normal EOF: let read() return 0 so the capture
+		// is marked complete instead of being rejected as a partial patch.
+		if err.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE as i32) {
+			return Ok(true);
+		}
+		return Err(err);
 	}
 	if available == 0 {
 		std::thread::sleep(READER_POLL_INTERVAL);
