@@ -5,6 +5,7 @@ from __future__ import annotations
 from robomp.config import Settings
 from robomp.db import Database
 from robomp.github_backend import GitHubBackend
+from robomp.pr_status import StatusTracker
 from robomp.proxy_client import ProxyGitTransport
 from robomp.sandbox import SandboxManager
 
@@ -14,6 +15,7 @@ class PausedPool:
         self.started = False
         self.stopped = False
         self.inflight = list(inflight or [])
+        self.status_tracker = StatusTracker()
 
     async def start(self) -> None:
         self.started = True
