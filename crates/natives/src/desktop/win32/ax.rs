@@ -1209,19 +1209,23 @@ struct LegacyPress {
 }
 
 impl LegacyPress {
+	/// Whether a control of `kind` takes its default action for a press
+	/// (`point` is `None`) or a click at `point`: only a button's or check
+	/// box's default action is that same press (a list item's may be "Double
+	/// Click", a combo box's "Open"), and only a button's that same click: a
+	/// check box's toggles it without raising its `Click`.
+	const fn qualifies(kind: ControlType, point: Option<POINT>) -> bool {
+		matches!((kind, point), (ControlType::Button, _) | (ControlType::CheckBox, None))
+	}
+
 	/// `None` where the window or element does not qualify, so the caller
-	/// keeps its refusal: only a button's or check box's default action is
-	/// that same press (a list item's may be "Double Click", a combo box's
-	/// "Open"), and only a button's that same click: a check box's toggles it
-	/// without raising its `Click`. Nothing is sent here.
+	/// keeps its refusal ([`Self::qualifies`]). Nothing is sent here.
 	fn prepare(element: &UIElement, root: HWND, point: Option<POINT>) -> Option<Self> {
 		if !legacy_window(root, point) {
 			return None;
 		}
 		let kind = element.get_control_type().ok()?;
-		if !matches!((kind, point), (ControlType::Button, _) | (ControlType::CheckBox, None))
-			|| element.get_framework_id().ok()? != "WPF"
-		{
+		if !Self::qualifies(kind, point) || element.get_framework_id().ok()? != "WPF" {
 			return None;
 		}
 		let toggle = if kind == ControlType::CheckBox {
@@ -2704,6 +2708,14 @@ public static class Fixture {
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
 		assert_eq!(app.printed(2, 1), Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_check_box_takes_its_default_action_for_a_press_not_a_click() {
+		let point = Some(POINT { x: 1, y: 1 });
+		assert!(LegacyPress::qualifies(ControlType::Button, point));
+		assert!(!LegacyPress::qualifies(ControlType::CheckBox, point), "its action skips Click");
+		assert!(LegacyPress::qualifies(ControlType::CheckBox, None));
 	}
 
 	#[test]
