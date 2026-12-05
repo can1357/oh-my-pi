@@ -94,6 +94,15 @@
 .sg-row.split:hover {
 	background: none;
 }
+.sg-row.split.pick {
+	cursor: pointer;
+}
+.sg-row.split.pick:hover {
+	background: var(--l1, rgb(127 127 127 / 8%));
+}
+.sg-row.split.sel {
+	background: rgb(from var(--accent, #5b8dff) r g b / 14%);
+}
 .sg-row.split .sg-name {
 	font-weight: 400;
 	color: var(--t2, inherit);

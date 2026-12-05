@@ -75,6 +75,8 @@ import { TurnViews } from "./transcript-turns";
 import type { ConversationNode } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { SessionGraph } from "./session-graph";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
+import mapCss from "./rewind-map.css" with { type: "text" };
 import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps {
@@ -961,26 +963,51 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			</row>
 		</row>
 	);
-	// The map of the session's branches stands right above the bar (Tern draws it as a lane graph).
-	const mapNode = (): JSXNode =>
-		mapRows().length > 1 && nativeSupports("el") && nativeFeature("styles") ? (
-			<SessionGraph
-				rows={() =>
-					mapRows().map((row, index) => ({
-						id: row.at ?? `root-${index}`,
-						path: row.at ?? `root-${index}`,
-						shape: row.shape,
-						split: row.kind === "split",
-						title: row.label,
-						...(row.detail ? { detail: row.detail } : {}),
-						age: "",
-						current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
-					}))
-				}
-				selected={() => mapRows()[mapHere()]?.at}
-				onPick={() => {}}
-			/>
-		) : null;
+	/** Outline the turn of the current branch holding `entryId`, loading older turns first; false when off it. */
+	const outlineEntry = (entryId: string): boolean => {
+		const find = (): number => {
+			const lane = main();
+			return lane.turns.findIndex((_, index) => lane.holds(index, entryId));
+		};
+		let index = find();
+		if (index < 0 && truncated()) {
+			loadFull();
+			index = find();
+		}
+		if (index < 0) return false;
+		toMain(index);
+		return true;
+	};
+	// The map of the session's branches: a card at the page's right edge (Tern draws it as a lane graph). A click
+	// outlines that point of the current branch, a double click rewinds there; other branches are only shown.
+	const mapNode = (): JSXNode => {
+		if (mapRows().length < 2 || !nativeSupports("el") || !nativeFeature("styles")) return null;
+		installNativeStylesheet("omp-rewind-map", mapCss);
+		return (
+			<el key="rewind-map" tag="div" class="rw-map" role="omp.rewind.map">
+				<el key="head" tag="div" class="rw-map-head" text="Branches" />
+				<SessionGraph
+					rows={() =>
+						mapRows().map((row, index) => ({
+							id: row.at ?? `root-${index}`,
+							path: row.at ?? `root-${index}`,
+							shape: row.shape,
+							split: row.kind === "split",
+							title: row.label,
+							...(row.detail ? { detail: row.detail } : {}),
+							age: "",
+							current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
+						}))
+					}
+					selected={() => mapRows()[mapHere()]?.at}
+					pickSplits
+					onPick={(id, activate) => {
+						if (outlineEntry(id) && activate) rewind();
+					}}
+				/>
+			</el>
+		);
+	};
 	// The page: the turns stand before the bar, which docks under them.
 	return replay ? [() => layout().nodes, mapNode, bar] : bar;
 }
