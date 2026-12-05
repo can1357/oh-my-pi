@@ -12068,6 +12068,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let turnError: unknown;
+		let observation: TurnObservation | undefined;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
@@ -12077,6 +12079,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			// An agent-initiated turn on a kept-alive subagent runs no task-executor
+			// loop, so no monitor watches it: bracket the dispatch like the idle
+			// delivery and user-prompt paths, so an observer can claim a consumed
+			// parent steer and deliver the turn's result to the parent. The advisor
+			// note alone stays unowned; the observer's own ownership rule decides.
+			observation =
+				this.#ircWakeTurnObserver && !this.#openTurnObservation && this.#workPoolYieldItems.length === 0
+					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
+					: undefined;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -12085,12 +12096,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 			await this.#waitForPostPromptRecovery();
 			return true;
+		} catch (error) {
+			turnError = error;
+			throw error;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
+			// Release the in-flight bracket BEFORE settling owned async work,
+			// matching the idle-delivery and wake paths.
+			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
 	}
