@@ -107,6 +107,7 @@ import {
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
 
 import { cfgTerminalShowImages } from "../settings";
@@ -991,7 +992,11 @@ export class CommandController {
 				return;
 			}
 			try {
-				usageReports = await provider.fetchUsageReports();
+				usageReports = await requestUsageReports({
+					settings: this.ctx.session.settings,
+					modelRegistry: this.ctx.session.modelRegistry,
+					fetchUsageReports: provider.fetchUsageReports.bind(provider),
+				});
 			} catch (error) {
 				this.ctx.showError(`Failed to fetch usage data: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -1583,7 +1588,7 @@ export class CommandController {
 			return;
 		}
 
-		const childArgs = restartArgv(dependencies.argv(), undefined, FORK_LAUNCH_OVERRIDES);
+		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
 		if (hasForkApiKeyOverride(childArgs)) {
 			this.ctx.showError(
 				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",

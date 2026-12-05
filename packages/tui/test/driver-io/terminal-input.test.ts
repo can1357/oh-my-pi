@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
+import * as os from "node:os";
 import type { InputEvent, TerminalCapabilities } from "../../src/driver/contract";
 import { type ProcessInputOptions, ProcessTerminalInput } from "../../src/driver/process";
 import { FakeClock } from "./fake-clock";
@@ -145,6 +146,13 @@ describe("ProcessTerminalInput lifecycle", () => {
 		const live = await started();
 		live.stdin.rawError = Object.assign(new Error("boom"), { code: "EPERM" });
 		expect(() => live.input.stop()).toThrow("boom");
+		// Bun throws codeless errors that name only the errno (#21755).
+		const codeless = await started();
+		codeless.stdin.rawError = new Error(`setRawMode failed with errno: ${os.constants.errno.EBADF}`);
+		await codeless.input.stop();
+		const codelessLive = await started();
+		codelessLive.stdin.rawError = new Error(`setRawMode failed with errno: ${os.constants.errno.EINVAL}`);
+		expect(() => codelessLive.input.stop()).toThrow("setRawMode failed");
 	});
 
 	it("restores the terminal, DEC 2027 included, on process exit while running", () => {
