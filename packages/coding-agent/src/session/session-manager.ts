@@ -101,6 +101,7 @@ import {
 	type TtsrInjectionEntry,
 	type UsageStatistics,
 } from "./session-entries";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
@@ -2787,8 +2788,12 @@ export class SessionManager {
 	 * Undo a switch's claim change on rollback: releases any claim acquired on the aborted
 	 * target and restores the outgoing claim {@link takeSessionClaim} detached. On a sealed
 	 * manager (a dispose ran during the switch) the outgoing claim is released, not restored.
+	 * `sessionFile` is the file the rollback returns to. Where its header now names another
+	 * session (a writer without the lease replaced it while the switch ran), the claim is given
+	 * up with every switch's handle on it, so no later commit attaches it again: the next write
+	 * claims anew, the storage refuses the replaced file, and the session moves to a sibling.
 	 */
-	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
+	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined, sessionFile: string | undefined): void {
 		const claim = previousClaim ? this.#switchClaims.get(previousClaim) : undefined;
 		if (previousClaim) this.#switchClaims.delete(previousClaim);
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
@@ -2796,6 +2801,15 @@ export class SessionManager {
 		if (!claim) return;
 		if (this.#released) {
 			SessionManager.#releaseClaimRef(claim);
+			return;
+		}
+		// A restored claim lets the next write skip the storage's header check, so read the header
+		// once here. A missing file or one with no readable header still counts as this session's,
+		// as the storage's own claim counts it.
+		const onDisk = sessionFile ? readSessionHeaderIdSync(sessionFile) : undefined;
+		if (onDisk !== undefined && onDisk !== claim.sessionId) {
+			for (const [handle, held] of this.#switchClaims) if (held === claim) this.#switchClaims.delete(handle);
+			SessionManager.#giveUpClaim(claim);
 			return;
 		}
 		this.#sessionClaim = claim;
@@ -2809,7 +2823,10 @@ export class SessionManager {
 		claim.release = undefined;
 	}
 
-	/** Release `claim`'s OS lease at once regardless of remaining references (used by {@link close}). */
+	/**
+	 * Release `claim`'s OS lease at once regardless of remaining references: by {@link close}, and
+	 * by {@link restoreSessionClaim} once it removed every handle on a claim whose file was replaced.
+	 */
 	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
 		if (!claim) return;
 		claim.refs = 0;
