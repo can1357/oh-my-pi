@@ -693,10 +693,8 @@ impl Win32Ax {
 			};
 			// An ineligible route still leaves the scroll to takeover. Once a
 			// container qualifies, refuse either invalid axis before sending.
-			let (_, _, amount, steps) = match prepared {
-				Ok(plan) => plan[usize::from(!across)],
-				Err(error) => return Err(error),
-			};
+			let (_, _, amount, steps) =
+				prepared.as_ref().map_err(Clone::clone)?[usize::from(!across)];
 			eligible = true;
 			let mut anchor = None;
 			for _ in 0..steps {
