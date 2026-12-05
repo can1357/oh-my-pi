@@ -1,4 +1,4 @@
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { CapturedHttpErrorResponse } from "../utils/http-inspector";
 import { isOpenAIRequestValidationError, OpenAIResponsesRequestRejection } from "./openai-request-error";
 
@@ -366,6 +366,26 @@ const TEMPLATE_KWARG_EFFORT_PATTERN =
 const FIELD_REJECTION_PATTERN =
 	/invalid|unsupported|not supported|not permitted|unknown|unexpected|unrecognized|rejected|extra input/i;
 
+/**
+ * Text that identifies a chat-template rendering failure naming the effort kwarg.
+ * Some vLLM/SGLang-class servers forward unknown top-level fields into the
+ * template call, so `chat_template_kwargs.reasoning_effort` becomes both an
+ * explicit kwarg and a template-level argument and transformers raises
+ * `apply_chat_template() got multiple values for keyword argument
+ * 'reasoning_effort'`. The request is structurally valid — only this spelling
+ * fails — so it is recovered from the same strip path as a strict-kwarg 400,
+ * not from the transient retry budget.
+ */
+const TEMPLATE_RENDER_EFFORT_PATTERN =
+	/(apply_chat_template|apply_chat_template\(\))[^\n]{0,200}multiple values[^\n]{0,80}reasoning[_. ]?effort|multiple values[^\n]{0,80}reasoning[_. ]?effort/i;
+
+/** Whether a `5xx` is a template-render failure of the effort kwarg rather than an upstream outage. */
+function isTemplateRenderEffortFailure(error: unknown, captured: CapturedHttpErrorResponse | undefined): boolean {
+	const status = extractHttpStatusFromError(error) ?? captured?.status;
+	if (status === undefined || status < 500) return false;
+	return TEMPLATE_RENDER_EFFORT_PATTERN.test(collectMessageParts(error, captured));
+}
+
 function resolveStripTemplateKwargFallback(
 	error: unknown,
 	captured: CapturedHttpErrorResponse | undefined,
@@ -374,6 +394,7 @@ function resolveStripTemplateKwargFallback(
 	if (!isRecord(params)) return undefined;
 	const effort = readTemplateKwargReasoningEffort(params);
 	if (effort === undefined) return undefined;
+	if (isTemplateRenderEffortFailure(error, captured)) return STRIP_TEMPLATE_KWARG_REASONING_EFFORT;
 	if (!isOpenAIRequestValidationError(error, captured)) return undefined;
 	const message = collectMessageParts(error, captured);
 	if (!TEMPLATE_KWARG_EFFORT_PATTERN.test(message) || !FIELD_REJECTION_PATTERN.test(message)) return undefined;
