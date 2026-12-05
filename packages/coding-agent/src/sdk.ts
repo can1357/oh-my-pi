@@ -170,6 +170,7 @@ import {
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
+	loadSkillPath,
 	loadSkills as loadSkillsInternal,
 	type Skill,
 	type SkillWarning,
@@ -927,6 +928,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
+	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
@@ -2586,6 +2589,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skills = discovered.skills;
 		skillWarnings = discovered.warnings;
 	}
+	const explicitSkills: Skill[] = [];
+	for (const explicit of await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath)))) {
+		explicitSkills.push(...explicit.skills);
+		skillWarnings = [...skillWarnings, ...explicit.warnings];
+	}
+	skills = [...skills, ...explicitSkills];
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {
@@ -5808,6 +5817,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			explicitSkills,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
