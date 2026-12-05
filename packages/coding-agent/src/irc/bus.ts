@@ -53,6 +53,17 @@ interface SendMark {
 	seq: number;
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
 	excerpt: string;
+	/**
+	 * Set while the send is still being delivered: it was recorded before its recipient's revival. `prior` is the
+	 * record it replaced, restored if this send fails; `failed` marks a send taken back.
+	 */
+	delivery?: { prior: SendMark | undefined; failed: boolean };
+}
+
+/** One table's record of a send that is still being delivered: the sender's marks, and the entry put in them. */
+interface DeliveringRecord {
+	marks: Map<string, SendMark>;
+	entry: SendMark;
 }
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
@@ -78,6 +89,8 @@ export interface UnansweredSend {
 	ask: string;
 	/** Opening text of the agent's latest progress note since, when `promised`. */
 	promise?: string;
+	/** The message is still being delivered: its recipient is being revived, so it can still answer. */
+	delivering?: boolean;
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
@@ -188,19 +201,43 @@ export class IrcBus implements IrcBusApi {
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
-			if (message.progress) {
-				this.#record(this.#lastProgress, message.from, message.to, mark);
-			} else {
-				this.#record(this.#lastSent, message.from, message.to, mark);
-				if (!message.broadcast) {
-					this.#record(this.#lastReply, message.from, message.to, mark);
-					if (!message.wakeRelay) this.#record(this.#lastDirect, message.from, message.to, mark);
-				}
-			}
+		// A parked or killed recipient is revived before delivery, which can take long: count the send at once, so a
+		// `wait` of the sender blocks for its answer meanwhile, and take it back if the delivery fails.
+		const status = this.#registry.get(message.to)?.status;
+		if (status !== "parked" && status !== "aborted") {
+			const receipt = await this.#deliver(message, { localOnly });
+			if (receipt.outcome !== "failed") this.#recordSent(message, mark);
+			return receipt;
 		}
-		return receipt;
+		const records = this.#recordSent(message, mark, true);
+		let delivered = false;
+		try {
+			const receipt = await this.#deliver(message, { localOnly });
+			delivered = receipt.outcome !== "failed";
+			return receipt;
+		} finally {
+			// A delivery that threw is taken back like one that failed.
+			this.#settleDelivery(message.to, records, delivered);
+		}
+	}
+
+	/** Settles the records {@link #recordSent} made while delivering to `to`: kept if `delivered`, else taken back. */
+	#settleDelivery(to: string, records: DeliveringRecord[], delivered: boolean): void {
+		for (const { marks, entry } of records) {
+			const delivery = entry.delivery;
+			if (!delivery) continue;
+			if (delivered) {
+				entry.delivery = undefined;
+				continue;
+			}
+			delivery.failed = true;
+			if (marks.get(to) !== entry) continue;
+			// Restore the latest earlier send that was not taken back too.
+			let prior = delivery.prior;
+			while (prior?.delivery?.failed) prior = prior.delivery.prior;
+			if (prior) marks.set(to, prior);
+			else marks.delete(to);
+		}
 	}
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {
@@ -218,12 +255,37 @@ export class IrcBus implements IrcBusApi {
 		return message;
 	}
 
-	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
+	/**
+	 * Record `message` as sent at `mark` in the tables its kind belongs to. With `delivering`, each table gets its own
+	 * entry carrying the record it replaced (see {@link SendMark.delivery}).
+	 */
+	#recordSent(message: IrcMessage, mark: SendMark, delivering = false): DeliveringRecord[] {
+		const tables = message.progress
+			? [this.#lastProgress]
+			: message.broadcast
+				? [this.#lastSent]
+				: message.wakeRelay
+					? [this.#lastSent, this.#lastReply]
+					: [this.#lastSent, this.#lastReply, this.#lastDirect];
+		return tables.map(table => {
+			const marks = this.#marks(table, message.from);
+			const entry = delivering ? { ...mark, delivery: { prior: marks.get(message.to), failed: false } } : mark;
+			this.#record(table, message.from, message.to, entry);
+			return { marks, entry };
+		});
+	}
+
+	#marks(table: Map<string, Map<string, SendMark>>, from: string): Map<string, SendMark> {
 		let sent = table.get(from);
 		if (!sent) {
 			sent = new Map();
 			table.set(from, sent);
 		}
+		return sent;
+	}
+
+	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
+		const sent = this.#marks(table, from);
 		// Deliveries can settle out of order; keep the latest send.
 		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
 	}
@@ -266,6 +328,7 @@ export class IrcBus implements IrcBusApi {
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
+			if (sent.delivery) row.delivering = true;
 			unanswered.push(row);
 		}
 		return unanswered;

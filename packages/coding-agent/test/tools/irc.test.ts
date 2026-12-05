@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentToolResult, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
-import { type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -15,6 +15,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { createSessionDefaults } from "../helpers/session-defaults";
 import { until } from "../helpers/tcodingagen21";
 
@@ -396,6 +399,171 @@ describe("IRC", () => {
 			expect(receipt).toEqual({ to: "0-Parked", outcome: "failed", error: "revive exploded" });
 			// Failed revival never enqueues: the message is lost, not buffered.
 			expect(bus.take("0-Parked")).toBeUndefined();
+			// The send counted while the revival ran is taken back: no reply is owed for it.
+			expect(bus.unansweredSends("0-Main", 0)).toEqual([]);
+		});
+
+		it("takes back a send whose delivery throws", async () => {
+			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
+			AgentLifecycleManager.global().adopt("0-Parked", { idleTtlMs: 0, revive: () => new Promise(() => {}) });
+			// An unguarded throw inside the delivery, before any receipt (the failing paths above return one).
+			vi.spyOn(AgentLifecycleManager.global(), "manages").mockImplementation(() => {
+				throw new Error("lifecycle broke");
+			});
+			await expect(send("0-Main", "0-Parked", "one")).rejects.toThrow("lifecycle broke");
+			expect(bus.unansweredSends("0-Main", 0)).toEqual([]);
+		});
+
+		it("takes back both of two sends whose revival fails, the earlier one too", async () => {
+			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
+			const revival = Promise.withResolvers<AgentSession>();
+			AgentLifecycleManager.global().adopt("0-Parked", { idleTtlMs: 0, revive: () => revival.promise });
+			const first = send("0-Main", "0-Parked", "one");
+			const second = send("0-Main", "0-Parked", "two");
+			revival.reject(new Error("revive exploded"));
+			expect((await first).outcome).toBe("failed");
+			expect((await second).outcome).toBe("failed");
+			expect(bus.unansweredSends("0-Main", 0)).toEqual([]);
+		});
+	});
+
+	describe("executeSend to a parked agent", () => {
+		/** A parked `0-Slow` whose revival waits for the returned resolvers. */
+		function parkedSlow() {
+			const revival = Promise.withResolvers<AgentSession>();
+			registry.register({ id: "0-Slow", displayName: "task", kind: "sub", session: null, status: "parked" });
+			AgentLifecycleManager.global().adopt("0-Slow", { idleTtlMs: 0, revive: () => revival.promise });
+			return revival;
+		}
+
+		/** Longer than any grace window a send gives a revival (the fake clock moves; no real time passes). */
+		const PAST_GRACE_MS = 60_000;
+
+		/** Settle every microtask chain the send started; no clock moves here. */
+		async function drain(): Promise<void> {
+			for (let i = 0; i < 50; i++) await Promise.resolve();
+		}
+
+		/** The send's text once it has answered, `undefined` while it still waits. */
+		function answered(sending: Promise<AgentToolResult<CoordinationDetails>>): () => string | undefined {
+			let text: string | undefined;
+			void sending.then(result => {
+				text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			});
+			return () => text;
+		}
+
+		it("answers once the revival outlasts the grace window, then delivers when the agent is live", async () => {
+			vi.useFakeTimers();
+			registerFake("Main", "main");
+			const revival = parkedSlow();
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await drain();
+			// The caller is free while the revival runs on.
+			expect(text()).toStartWith("Queued for 0-Slow (was parked; reviving).");
+
+			const revived = makeFakeSession();
+			revival.resolve(revived.session);
+			await drain();
+			expect(revived.delivered.map(msg => msg.body)).toEqual(["status?"]);
+		});
+
+		it("keeps a wait right after a queued send blocking while the agent asked is revived", async () => {
+			vi.useFakeTimers();
+			// The caller's own session, as `wait` reads it: no pending interrupt.
+			Object.assign(registerFake("Main", "main").session, { hasIrcInterrupts: () => false });
+			const revival = parkedSlow();
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await drain();
+			expect(text()).toStartWith("Queued for 0-Slow");
+
+			const session = {
+				cwd: process.cwd(),
+				settings: Settings.isolated({ "launch.enabled": false }),
+				agentRegistry: registry,
+				getAgentId: () => "Main",
+			} as unknown as ToolSession;
+			let settled = false;
+			const interrupt = new AbortController();
+			const waiting = new WaitTool(session).execute("wait", {}, interrupt.signal);
+			const mark = () => {
+				settled = true;
+			};
+			void waiting.then(mark, mark);
+			await drain();
+			// The agent asked is being revived, not finished: the wait blocks for its answer.
+			expect(settled).toBe(false);
+
+			revival.resolve(makeFakeSession().session);
+			await drain();
+			// Revived, it is working on the message: still blocking.
+			expect(settled).toBe(false);
+			interrupt.abort(TOOL_INTERRUPT_ABORT_REASON);
+			expect((await waiting).details).toMatchObject({ op: "wait", interrupted: true });
+		});
+
+		it("tells the caller by message when a revival past the grace window fails", async () => {
+			vi.useFakeTimers();
+			const main = registerFake("Main", "main");
+			const revival = parkedSlow();
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await drain();
+			expect(text()).toStartWith("Queued for 0-Slow");
+
+			revival.reject(new Error("revive exploded"));
+			await drain();
+			expect(main.delivered).toHaveLength(1);
+			expect(main.delivered[0]).toMatchObject({ from: "0-Slow", wakeRelay: true });
+			expect(main.delivered[0]?.body).toContain("revive exploded");
+		});
+
+		it.each([
+			{
+				name: "rejects",
+				settle: (late: PromiseWithResolvers<IrcDeliveryReceipt>) => late.reject(new Error("bus gone")),
+				reason: "bus gone",
+			},
+			{
+				name: "fails without a reason",
+				settle: (late: PromiseWithResolvers<IrcDeliveryReceipt>) =>
+					late.resolve({ to: "0-Slow", outcome: "failed" }),
+				reason: "could not be revived",
+			},
+		])("tells the caller by message when a send past the grace window $name", async ({ settle, reason }) => {
+			vi.useFakeTimers();
+			const main = registerFake("Main", "main");
+			registry.register({ id: "0-Slow", displayName: "task", kind: "sub", session: null, status: "parked" });
+			const late = Promise.withResolvers<IrcDeliveryReceipt>();
+			// Only the caller's send is held; the notice that follows goes through the bus.
+			vi.spyOn(bus, "send").mockImplementationOnce(() => late.promise);
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await drain();
+			expect(text()).toStartWith("Queued for 0-Slow");
+
+			settle(late);
+			await drain();
+			expect(main.delivered).toHaveLength(1);
+			expect(main.delivered[0]).toMatchObject({ from: "0-Slow", wakeRelay: true });
+			expect(main.delivered[0]?.body).toContain(reason);
+		});
+
+		it("still answers a revival refused within the grace window with its error", async () => {
+			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
+			AgentLifecycleManager.global().adopt("0-Parked", {
+				idleTtlMs: 0,
+				revive: async () => {
+					throw new Error("revive exploded");
+				},
+			});
+			const result = await executeSend({ registry, senderId: "Main" }, { to: "0-Parked", message: "status?" });
+			expect(result.isError).toBe(true);
+			const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(text).toStartWith("Failed: 0-Parked");
+			expect(text).toContain("revive exploded");
 		});
 	});
 
