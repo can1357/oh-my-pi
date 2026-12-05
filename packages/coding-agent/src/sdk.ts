@@ -5048,6 +5048,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// so the context figure counts each image as the request sends it.
 		const imagePlaceholder = (activeModel: Model | undefined): string | undefined => {
 			if (cfgImagesBlockImages.get(settings)) return "Image reading is disabled.";
+			if (shouldDescribeImagesForTextModel(activeModel, settings)) {
+				// Descriptions are generated asynchronously per request in `transformProviderContext`
+				// with no token cap; use a distinct short stand-in so the local count does not charge
+				// pixels and provider anchors invalidate when `images.describeForTextModels` toggles.
+				return "[image described for text-only model]";
+			}
 			if (activeModel && !sendsImageInputOnWire(activeModel)) {
 				return "[image omitted: the active model does not support image input]";
 			}
@@ -5058,8 +5064,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const activeModel = agent?.state.model ?? model;
 			// Leave images in place when `images.describeForTextModels` will replace them in
 			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
-			// so this turn (and later ones) never see the vision description. The tokenizer
-			// still counts each such image as the notice: its description is made per request.
+			// so this turn (and later ones) never see the vision description.
 			if (shouldDescribeImagesForTextModel(activeModel, settings)) return converted;
 			const placeholder = imagePlaceholder(activeModel);
 			return placeholder === undefined ? converted : replaceLlmImagesWithText(converted, placeholder);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { generateBranchSummary, type SessionEntry } from "@oh-my-pi/pi-agent-core/compaction";
 import {
@@ -29,6 +29,7 @@ import {
 	replaceLlmImagesWithText,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgImagesDescribeForTextModels } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const OUTPUT = "build step finished without warnings\n".repeat(400);
@@ -189,7 +190,7 @@ describe("the session's token count follows its image policy", () => {
 		const tempDir = TempDir.createSync("@pi-image-policy-count-");
 		cleanups.push(() => tempDir.removeSync());
 		const textOnly: Model = { ...vision, input: ["text"] };
-		const settings = Settings.isolated({ "compaction.enabled": false });
+		const settings = Settings.isolated({ "compaction.enabled": false, "images.describeForTextModels": false });
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		cleanups.push(() => authStorage.close());
 		authStorage.keys.setRuntime(vision.provider, "test-key");
@@ -281,6 +282,46 @@ describe("the session's token count follows its image policy", () => {
 		expect(counted()).toBe(anchored);
 
 		cfgImagesBlockImages.override(settings, true);
+		expect(counted()).toBe(countedLocally());
+	}, 30_000);
+
+	// Under `images.describeForTextModels` a text-only model's request sends a
+	// vision description in place of each image, of any length. Stamped as the
+	// omitted notice, a reply charged for descriptions went on anchoring the
+	// status count once the setting was turned off and the next request sent the
+	// notice instead.
+	it("anchors the status count on provider usage only under the description policy it was charged under", async () => {
+		const { session, settings, textOnly, countedLocally } = await createImagePolicySession();
+		cfgImagesDescribeForTextModels.override(settings, true);
+		// Far above the local count of a one-pixel image, so only the provider can report it.
+		const providerPrompt = 50_000;
+		session.agent.streamFn = model => {
+			const stream = new AssistantMessageEventStream();
+			const message = providerReply(model, providerPrompt);
+			stream.push({ type: "done", reason: "stop", message });
+			stream.end(message);
+			return stream;
+		};
+		await session.prompt("What is in this image?", { images: [PIXEL] });
+		const counted = () => session.getContextUsage()?.tokens;
+
+		expect(counted()).toBeGreaterThanOrEqual(providerPrompt);
+
+		// The vision reply was charged for the image's pixels; a text-only request describes it instead.
+		session.agent.setModel(textOnly);
+		expect(countedLocally()).toBeLessThan(providerPrompt);
+		expect(counted()).toBe(countedLocally());
+
+		// With no vision model to ask, the history image goes out as its description note, with no vision request.
+		const available = vi.spyOn(ModelRegistry.prototype, "getAvailable").mockReturnValue([]);
+		cleanups.push(() => available.mockRestore());
+		await session.prompt("What else is in it?");
+
+		expect(counted()).toBeGreaterThanOrEqual(providerPrompt);
+
+		// Turned off, the next request sends the omitted notice in place of the image, not its description.
+		cfgImagesDescribeForTextModels.override(settings, false);
+		expect(countedLocally()).toBeLessThan(providerPrompt);
 		expect(counted()).toBe(countedLocally());
 	}, 30_000);
 
