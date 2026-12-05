@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { windowedVenvPython } from "@oh-my-pi/pi-coding-agent/ghidra/windowed-python";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -21,9 +22,18 @@ function peImage(subsystem: number, tag: number): Uint8Array<ArrayBuffer> {
 describe("windowedVenvPython", () => {
 	let dir: TempDir | undefined;
 	afterEach(async () => {
+		mock.restore();
 		await dir?.remove();
 		dir = undefined;
 	});
+
+	/** Windows refuses to replace a running executable; `repairedBy` stands in for a process that won the race. */
+	function failRename(pythonw: string, repairedBy?: Uint8Array) {
+		spyOn(fs, "rename").mockImplementation(async () => {
+			if (repairedBy) await Bun.write(pythonw, repairedBy);
+			throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+		});
+	}
 
 	/** A venv whose `pyvenv.cfg` names `base` as home, with `pythonw.exe` of the given subsystem when set. */
 	async function venv(pythonw: number | undefined, launcher?: number) {
@@ -59,5 +69,18 @@ describe("windowedVenvPython", () => {
 	it("keeps python.exe when the venv has no pythonw.exe", async () => {
 		const { python } = await venv(undefined, GUI);
 		expect(await windowedVenvPython(python)).toBe(python);
+	});
+
+	it("uses pythonw.exe when its replacement fails because a concurrent process already repaired it", async () => {
+		const { python, pythonw } = await venv(CONSOLE, GUI);
+		failRename(pythonw, peImage(GUI, 4));
+		expect(await windowedVenvPython(python)).toBe(pythonw);
+	});
+
+	it("keeps python.exe when replacing a console pythonw.exe fails and it is still a console launcher", async () => {
+		const { python, pythonw } = await venv(CONSOLE, GUI);
+		failRename(pythonw);
+		expect(await windowedVenvPython(python)).toBe(python);
+		expect(await Bun.file(pythonw).bytes()).toEqual(peImage(CONSOLE, 2));
 	});
 });

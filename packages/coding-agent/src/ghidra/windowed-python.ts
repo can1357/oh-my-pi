@@ -64,7 +64,8 @@ async function stdlibWindowedLauncher(venvDir: string): Promise<string | undefin
  *
  * Some uv releases write the console trampoline as `pythonw.exe` too (astral-sh/uv#19226). Such a
  * launcher is replaced with the base install's windowed venv launcher. When none exists, or the
- * replacement fails, this logs a warning and returns `python`.
+ * replacement fails and no concurrent omp process has already repaired the launcher, this logs a
+ * warning and returns `python`.
  */
 export async function windowedVenvPython(python: string): Promise<string> {
 	const scripts = path.dirname(python);
@@ -86,6 +87,8 @@ export async function windowedVenvPython(python: string): Promise<string> {
 		await fs.rename(staged, pythonw);
 	} catch (error) {
 		await fs.rm(staged, { force: true });
+		// Another process may have repaired and started `pythonw.exe` first; Windows refuses to replace an in-use executable.
+		if ((await peSubsystem(pythonw)) === SUBSYSTEM_WINDOWS_GUI) return pythonw;
 		logger.warn("Could not replace the PyGhidra venv's console pythonw.exe", { venvDir, launcher, error });
 		return python;
 	}
