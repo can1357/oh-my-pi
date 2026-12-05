@@ -33,3 +33,25 @@ fn read_timeout_has_no_effect_on_regular_files() {
 	);
 	assert_eq!(status, 0);
 }
+
+/// A here-string or a quoted here-document keeps the timeout, as in bash,
+/// which passes one of up to 64 KiB through a pipe and times out. A longer
+/// one goes through a temporary file, where the timeout has no effect.
+#[test]
+fn read_timeout_still_applies_to_here_documents() {
+	let script = format!(
+		"read -t 0.000001 x <<< $'a\\\\\\nb\\\\\\nc'; echo \"st=$?\"\nread -t 0.000001 y \
+		 <<'EOF'\na\\\nb\\\nc\nEOF\necho \"st=$?\"\nread -t 0.000001 z <<'EOF'\n{}\\\nb\nEOF\necho \
+		 \"st=$? len=${{#z}}\"",
+		"a".repeat(70_000)
+	);
+	let mut rig = Rig::new(FakeHost::new(), skeleton_init(&[]));
+	let status = rig.run(Script::command(script.into_bytes()), Fault::None);
+	assert_eq!(
+		String::from_utf8_lossy(&rig.host.stdout.bytes()),
+		"st=142\nst=142\nst=0 len=70001\n",
+		"stderr: {}",
+		String::from_utf8_lossy(&rig.host.stderr.bytes())
+	);
+	assert_eq!(status, 0);
+}
