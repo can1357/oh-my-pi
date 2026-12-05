@@ -228,6 +228,9 @@ await win.click(120, 48, button="right")
   - A plain left drag across the text of one native text element (TextEdit, other AppKit text views and fields)
     becomes an AX selection with no mouse input: `drag` returns `{start, length, text}`,
     or throws `AxFailed`/`AxUnconfirmed` as `selectText` does (check the selection before retrying).
+  - A left drag on a slider or scroll bar reads its value back. A web slider the page did not follow is finished with a
+    track press (the output names the value it reads) or `AXIncrement`/`AXDecrement` steps.
+    `InputFailed` means the value is unconfirmed: read it, then use arrow keys or increment/decrement actions.
   - A left-button drag or `holdMouse` anywhere else (files, rows, font tiles, links, selected text, right-to-left text, web pages including their text)
     could start a drag and drop that macOS finishes at the user's real pointer, so it has no background route.
     - To select web page text in the background, click where it starts and shift-click where it ends, or double- or triple-click it.
@@ -246,7 +249,7 @@ await win.click(120, 48, button="right")
   and every other spelling `perform()` takes for `AXOpen` and `AXShowMenu` are refused too.
 - On macOS, `AxUnconfirmed` means an AX action may already have taken effect.
   Inspect fresh AX or a screenshot before repeating it; NEVER retry blindly.
-- `UserIntervened` (macOS or X11): the user kept typing or clicking until the takeover's admission deadline, so no takeover started;
+- `UserIntervened` (macOS, Windows or X11): the user kept typing or clicking until the takeover's admission deadline, so no takeover started;
   on macOS they also came to that app, or typed or clicked in it; on X11 they pressed a key or button during takeover.
   Nothing more was sent, and the tool never reruns it in takeover.
   - The user's edits stand: NEVER undo or retype over them.

@@ -501,6 +501,18 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * still loads the file.
 		 */
 		"providerIcons?": { "[string]": "string" },
+		/**
+		 * Images one request may carry when no catalog rule and no model entry's
+		 * `imageCountBudget` names the host: a positive integer, or `"off"` to send
+		 * every image and let the endpoint enforce its own limit. Default 5.
+		 */
+		"fallbackImageCountBudget?": '"off" | number',
+	}).narrow((value, ctx) => {
+		const budget = value.fallbackImageCountBudget;
+		if (typeof budget === "number" && (!Number.isSafeInteger(budget) || budget <= 0)) {
+			return ctx.mustBe('fallbackImageCountBudget a positive integer or "off"');
+		}
+		return true;
 	});
 
 	return {
