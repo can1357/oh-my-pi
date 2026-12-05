@@ -55,7 +55,7 @@ it("shows the map as the page opens even before the session branches", async () 
 const UP = "\x1b[A";
 const classes = (rows: readonly NativeNode[]): string[] => rows.map(row => String(row.p.class));
 
-it("draws a leaf moved back onto a split as that split, current, counting only the branches going on", async () => {
+it("draws a leaf moved back onto a split as that split, current, still marking the branch left behind", async () => {
 	const manager = fixture.session.sessionManager;
 	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
 	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
@@ -65,10 +65,12 @@ it("draws a leaf moved back onto a split as that split, current, counting only t
 	manager.branch(fork);
 	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
 	await fixture.mode.showUserMessageSelector();
-	// A regression draws the split and a "nothing new yet" row on the same entry, both highlighted, as 2 branches.
+	// One row (a regression adds a "nothing new yet" row on the same entry), still showing the abandoned `second`
+	// beside the current point: its count and stub.
 	const rows = classes(ui.children(ui.node("el", "graph-rows")));
 	expect(rows).toHaveLength(1);
-	expect(ui.node("el", `session-${fork}`).p.title).not.toContain("branches");
+	expect(ui.node("el", `session-${fork}`).p.title).toContain("2 branches");
+	expect(ui.node("el", "stub")).toBeDefined();
 	expect(rows[0]).toContain(" sel");
 });
 
