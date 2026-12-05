@@ -88,11 +88,9 @@ function noteSuffix(theme: Theme, note: string | undefined): string {
 export function pillChipsLine(theme: Theme, pills: readonly AskPill[], note: string | undefined): string {
 	const { shown, hidden } = foldPills(pills);
 	const chips = shown.map(pill =>
-		pill.chosen
-			? theme.bg("toolSuccessBg", theme.fg("success", ` ✓ ${pill.cut} `))
-			: theme.bg("selectedBg", theme.fg("muted", ` ${pill.cut} `)),
+		pill.chosen ? theme.bg("selectedBg", theme.fg("success", ` ✓ ${pill.cut} `)) : theme.fg("dim", ` ${pill.cut} `),
 	);
-	if (hidden > 0) chips.push(theme.bg("selectedBg", theme.fg("dim", ` +${hidden} `)));
+	if (hidden > 0) chips.push(theme.fg("dim", ` +${hidden} `));
 	return `${chips.join(" ")}${shown.some(pill => pill.chosen) ? noteSuffix(theme, note) : ""}`;
 }
 
