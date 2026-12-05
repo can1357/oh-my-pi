@@ -1192,8 +1192,7 @@ const LEGACY_READBACK: Duration = Duration::from_millis(500);
 fn legacy_window(root: HWND, point: Option<POINT>) -> bool {
 	is_wpf_class(&window::class_name(root))
 		&& !window::has_chromium_descendant(root)
-		// SAFETY: WindowFromPoint takes a scalar point.
-		&& point.is_none_or(|point| window::root(unsafe { WindowFromPoint(point) }) == root)
+		&& point.is_none_or(|point| shows_at(root, point))
 }
 
 /// A WPF button's `Invoke` or check box's `Toggle` through
@@ -2401,11 +2400,17 @@ public static class Fixture {
 		assert!(!legacy_window(hosting, None), "a WebView2 or CEF child");
 		assert!(!legacy_window(other, None));
 		// A click qualifies the window only where it shows, not where another
-		// window of the app covers it.
-		let behind = topmost(wpf_class, rect(200, 200, 300, 300));
-		let front = topmost(wpf_class, rect(250, 200, 350, 300));
-		assert!(legacy_window(behind, Some(POINT { x: 225, y: 250 })));
-		assert!(!legacy_window(behind, Some(POINT { x: 275, y: 250 })), "a covered point");
+		// window of the app covers it, even a disabled one (behind its own
+		// dialog). The windows stay clear of the topmost windows other tests
+		// show while this one runs.
+		let behind = topmost(wpf_class, rect(450, 100, 550, 200));
+		let front = topmost(wpf_class, rect(500, 100, 600, 200));
+		let (shown, covered) = (POINT { x: 475, y: 150 }, POINT { x: 525, y: 150 });
+		assert!(legacy_window(behind, Some(shown)));
+		assert!(!legacy_window(behind, Some(covered)), "a covered point");
+		// SAFETY: this thread owns `front`.
+		unsafe { EnableWindow(front, 0) };
+		assert!(!legacy_window(behind, Some(covered)), "a point a disabled window covers");
 		// SAFETY: this thread owns the windows; destroying `hosting` destroys
 		// its child.
 		unsafe {
@@ -2509,16 +2514,20 @@ public static class Fixture {
 
 	impl WpfPress {
 		fn line(&self) -> String {
-			self.output.recv().expect("the WPF fixture closed")
+			self
+				.output
+				.recv_timeout(Duration::from_secs(60))
+				.expect("the WPF fixture closed or printed nothing for 60 s")
 		}
 
 		/// The lines the window prints until `line`.
 		fn until(&self, line: &str) -> Vec<String> {
 			let mut lines = Vec::new();
 			loop {
-				match self.line() {
-					found if found == line => return lines,
-					other => lines.push(other),
+				match self.output.recv_timeout(Duration::from_secs(60)) {
+					Ok(found) if found == line => return lines,
+					Ok(other) => lines.push(other),
+					Err(error) => panic!("no `{line}` from the WPF fixture ({error}) after {lines:?}"),
 				}
 			}
 		}
