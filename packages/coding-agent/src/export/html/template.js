@@ -1434,18 +1434,28 @@
         const messagesEl = document.getElementById('messages');
         const fragment = document.createDocumentFragment();
 
-        // A replaced draft folds once a later reply on this path replaces it, as the session's transcript does;
-        // a path ending at the draft shows it as the reply it was.
+        // A replaced draft folds once a later complete reply in the same turn (before the next user message)
+        // replaces it, as the session's transcript does. A path ending at the draft, or on a rewrite that never
+        // completed (interrupted, failed), shows it as the reply it was, even if replies to later messages follow.
+        const isCompleteReply = message =>
+          message.stopReason === 'stop' &&
+          Array.isArray(message.content) &&
+          !message.content.some(block => block.type === 'toolCall') &&
+          message.content.some(block => block.type === 'text' && block.text.trim().length > 0);
         const foldedDrafts = new Set();
         let laterReply = false;
         for (let i = path.length - 1; i >= 0; i--) {
           const entry = path[i];
+          if (entry.type === 'message' && entry.message.role === 'user') {
+            laterReply = false;
+            continue;
+          }
           if (entry.type === 'replaced_draft') {
             if (laterReply) foldedDrafts.add(entry.id);
           } else if (entry.type !== 'message' || entry.message.role !== 'assistant') {
             continue;
           }
-          laterReply = true;
+          if (isCompleteReply(entry.message)) laterReply = true;
         }
 
         const renderContext = sessionContext;

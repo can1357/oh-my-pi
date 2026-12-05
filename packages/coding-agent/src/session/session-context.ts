@@ -1009,13 +1009,18 @@ export function buildSessionContext(
 		}
 	}
 
-	// A replaced draft folds once a later complete reply on this branch replaces it, or while the
-	// live session rewrites it. A branch ending before the rewrite, or on a rewrite that never
-	// completed (interrupted, failed), shows it as the reply it was.
+	// A replaced draft folds once a later complete reply in the same turn (before your next
+	// message) replaces it, or while the live session rewrites it. A branch ending before the
+	// rewrite, or on a rewrite that never completed (interrupted, failed), shows it as the reply
+	// it was, even if replies to later messages follow.
 	if (options?.transcript) {
 		let laterReply = false;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i] as AgentMessage & ReplacedDraftMarker;
+			if (message.role === "user") {
+				laterReply = false;
+				continue;
+			}
 			if (message.role !== "assistant") continue;
 			if (message.replacedDraft && !laterReply && message.timestamp !== options.revisingDraft?.timestamp) {
 				const { replacedDraft: _folded, ...reply } = message;

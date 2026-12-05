@@ -6,6 +6,7 @@ import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
+	type ReplacedDraftMarker,
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
@@ -182,5 +183,66 @@ describe("buildSessionContext failed replay tails", () => {
 
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
+	});
+});
+
+describe("buildSessionContext replaced draft folding", () => {
+	const text = (t: string) => [{ type: "text" as const, text: t }];
+	const draft = { entry: { type: "replaced_draft", message: assistant("stop", text("DRAFT")) } };
+	const note = {
+		entry: { type: "custom_message", customType: "advisor", content: "blocker", display: true, attribution: "agent" },
+	};
+
+	/** Whether the transcript draws the draft folded; `undefined` when it is missing. */
+	function draftFolded(...items: Parameters<typeof chain>): boolean | undefined {
+		const messages = buildSessionContext(chain(...items), undefined, undefined, transcript).messages;
+		const shown = messages.find(
+			m => m.role === "assistant" && m.content[0]?.type === "text" && m.content[0].text === "DRAFT",
+		) as (AgentMessage & ReplacedDraftMarker) | undefined;
+		return shown && shown.replacedDraft === true;
+	}
+
+	it("folds the draft once a complete rewrite follows in the same turn", () => {
+		expect(draftFolded(user("go"), draft, note, assistant("stop", text("rewrite")))).toBe(true);
+	});
+
+	it("folds the draft when the rewrite completes after tool calls", () => {
+		expect(
+			draftFolded(
+				user("go"),
+				draft,
+				note,
+				assistant("toolUse", [toolCall("call-1")]),
+				{
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "write",
+					content: text("ok"),
+					isError: false,
+					timestamp: 3,
+				} as AgentMessage,
+				assistant("stop", text("rewrite")),
+			),
+		).toBe(true);
+	});
+
+	it("shows the draft unfolded when the branch ends at it", () => {
+		expect(draftFolded(user("go"), draft)).toBe(false);
+	});
+
+	it.each([
+		["errored", "error"],
+		["aborted", "aborted"],
+	] as const)("shows the draft unfolded after an %s rewrite, even when a later turn completes", (_label, stop) => {
+		expect(
+			draftFolded(
+				user("go"),
+				draft,
+				note,
+				assistant(stop, text("partial rewrite")),
+				user("next"),
+				assistant("stop", text("unrelated reply")),
+			),
+		).toBe(false);
 	});
 });

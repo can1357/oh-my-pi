@@ -424,6 +424,10 @@ export class EventController {
 	/** The {@link SYNC_END_LABELS} label on the working row, until the phase ends, a tool intent takes the row, or the run ends. */
 	#syncEndLabel: string | undefined;
 	#syncEndUnsubscribe: (() => void) | undefined;
+	/** Folded rows of the drafts rewrites replaced in this run, by draft: a rewrite that never completes shows its draft there. */
+	readonly #foldedDrafts = new Map<AssistantMessage, AssistantView>();
+	/** A folded draft the gate now shows as written: the draft's replayed events finish this row instead of a new one. */
+	#restoredDraft: AssistantView | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -1119,18 +1123,32 @@ export class EventController {
 
 	/**
 	 * `advisor.syncEnd` changed what the main session holds: the working row names the phase,
-	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it.
+	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it. A
+	 * rewrite that never completed turns that row back into the reply, as a reload draws it.
 	 */
 	#onSyncEnd(update: SyncEndUpdate): void {
 		// The working row and transcript show the viewed session; the gate is the main session's.
 		if (this.ctx.viewSession !== this.ctx.session) return;
 		this.#setSyncEndLabel(update.phase ? SYNC_END_LABELS[update.phase] : undefined);
-		const draft = update.replacedDraft;
-		if (!draft) return;
-		void this.runSerialized(async () => {
-			if (this.ctx.viewSession !== this.ctx.session) return;
-			this.ctx.presentAssistant(draft, { replacedDraft: true }).finalized.set(true);
-		}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
+		const { replacedDraft: draft, restoredDraft: restored } = update;
+		if (draft) {
+			void this.runSerialized(async () => {
+				if (this.ctx.viewSession !== this.ctx.session) return;
+				const view = this.ctx.presentAssistant(draft, { replacedDraft: true });
+				view.finalized.set(true);
+				this.#foldedDrafts.set(draft, view);
+			}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
+		}
+		if (restored) {
+			// Queued ahead of the draft's replayed events, which follow this update at once.
+			void this.runSerialized(async () => {
+				const view = this.#foldedDrafts.get(restored);
+				this.#foldedDrafts.delete(restored);
+				if (!view || this.ctx.viewSession !== this.ctx.session) return;
+				view.replacedDraft.set(false);
+				this.#restoredDraft = view;
+			}).catch(err => logger.warn("restored draft presentation failed", { error: String(err) }));
+		}
 	}
 
 	/**
@@ -1344,6 +1362,8 @@ export class EventController {
 		this.#pendingMessageUpdate = undefined;
 		this.#pendingMessageRestart = false;
 		this.#dispatchGeneration++;
+		this.#foldedDrafts.clear();
+		this.#restoredDraft = undefined;
 		this.#resetReadGroup();
 		this.#lastVisibleBlockCount = 0;
 		this.#renderedCustomMessages.clear();
@@ -1664,9 +1684,12 @@ export class EventController {
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
-			const view = this.ctx.presentAssistant();
+			// A draft whose rewrite never completed: its unfolded row already holds the whole reply.
+			const restored = this.#restoredDraft;
+			const view = restored ?? this.ctx.presentAssistant();
 			this.ctx.streaming = view;
 			this.ctx.streamingMessage = event.message;
+			if (restored) return;
 			const timeline = splitAssistantMessageToolTimeline(event.message);
 			this.#streamingReveal.begin(view, timeline.beforeTools, timeline.hasToolCalls);
 		}
@@ -1890,6 +1913,8 @@ export class EventController {
 		if (!this.#vocalizedMessageUpdates.delete(event)) {
 			this.#vocalizeDelta(event);
 		}
+		// A restored draft's replayed deltas: its row already shows the reply they build.
+		if (this.#restoredDraft !== undefined && this.ctx.streaming === this.#restoredDraft) return;
 		if (event.assistantMessageEvent?.type === "start") {
 			await this.#restartAssistantStream(event.message);
 		}
@@ -2073,6 +2098,10 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		// A restored draft's replayed end finishes its row like any reply's.
+		if (this.#restoredDraft !== undefined && this.ctx.streaming === this.#restoredDraft) {
+			this.#restoredDraft = undefined;
+		}
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
 		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
@@ -2747,6 +2776,8 @@ export class EventController {
 		this.#showingAsyncWait = false;
 		// The run's end ends any sync-end phase; the cleared row takes its default label back.
 		this.#syncEndLabel = undefined;
+		this.#foldedDrafts.clear();
+		this.#restoredDraft = undefined;
 		this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
 		this.#lastAgentEndAt = Date.now();

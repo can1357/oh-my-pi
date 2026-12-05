@@ -70,3 +70,36 @@ describe("EventController advisor.syncEnd", () => {
 		expect(rows.some(row => row.includes("Shipping now.") && !row.includes("🚀"))).toBe(true);
 	});
 });
+
+describe("EventController advisor.syncEnd rewrite that never completes", () => {
+	it("turns the folded draft back into the reply in its own row, drawn once", async () => {
+		const f = fixture();
+		const transcript = () => renderTranscript(f.ctx).join("\n");
+		const count = (text: string) => transcript().split(text).length - 1;
+		f.ctx.presentMessage({ role: "user", content: "ship it?", timestamp: 0 } as AgentMessage);
+		const draft = assistant("Draft that stands as the reply.");
+		f.notify({ phase: "revising", replacedDraft: draft });
+		await f.controller.runSerialized(async () => {});
+		// The rewrite fails.
+		await emit(f.controller, "message_start", { message: assistant([], { timestamp: 2 }) });
+		await emit(f.controller, "message_end", {
+			message: assistant("Half a rewr", { timestamp: 2, stopReason: "error", errorMessage: "rewrite failed" }),
+		});
+		expect(transcript()).toContain("Draft replaced after review");
+
+		// The gate shows the draft as written: the restore, then the draft's own events.
+		f.notify({ phase: undefined, restoredDraft: draft });
+		await f.controller.runSerialized(async () => {});
+		await emit(f.controller, "message_start", { message: assistant([]) });
+		await emit(f.controller, "message_end", { message: { ...draft } });
+		await emit(f.controller, "turn_end", { message: { ...draft }, toolResults: [] });
+
+		const shown = transcript();
+		expect(shown).not.toContain("Draft replaced after review");
+		expect(count("Draft that stands as the reply.")).toBe(1);
+		// Where the folded row was, ahead of the failed rewrite, as a reload draws it.
+		expect(shown.indexOf("Draft that stands as the reply.")).toBeLessThan(shown.indexOf("Half a rewr"));
+		contextDisplay(f.ctx).toolOutputExpanded.set(true);
+		expect(count("Draft that stands as the reply.")).toBe(1);
+	});
+});

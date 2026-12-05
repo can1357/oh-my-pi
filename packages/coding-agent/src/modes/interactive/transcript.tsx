@@ -343,6 +343,7 @@ export class TranscriptPresenter {
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
+			replacedDraft: signal(replacedDraft),
 		};
 		const thinkingRate = signal(0);
 		const sessionManager = this.#host.viewSession.sessionManager;
@@ -384,7 +385,7 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
-			...(replacedDraft ? { replacedDraft: true, expandDraft: display.toolOutputExpanded } : {}),
+			...(replacedDraft ? { replacedDraft: signals.replacedDraft, expandDraft: display.toolOutputExpanded } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reactionTarget
 				? { onReaction: (emoji: string | undefined) => reactionTarget.set(emoji) }
@@ -397,8 +398,13 @@ export class TranscriptPresenter {
 				: {}),
 		};
 		const factory = () => {
-			// A draft already in scrollback opens or folds there too.
-			if (replacedDraft) this.#watchPresentation(() => view.block, display.toolOutputExpanded);
+			// A draft already in scrollback opens, folds, or turns into the reply there too.
+			if (replacedDraft) {
+				this.#watchPresentation(
+					() => view.block,
+					() => (signals.replacedDraft() ? display.toolOutputExpanded() : "reply"),
+				);
+			}
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (signals.finalized()) this.#settleSoon(() => view.block);

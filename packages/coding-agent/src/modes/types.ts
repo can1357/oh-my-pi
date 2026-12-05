@@ -279,6 +279,11 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
+	/**
+	 * Drawn as a draft `advisor.syncEnd` replaced (folded); false shows it as the reply it was, when
+	 * its rewrite never completed. Only a view presented with `replacedDraft` reads it.
+	 */
+	readonly replacedDraft: Signal<boolean>;
 }
 
 /** A shown `!`/`$` run's presentation. */

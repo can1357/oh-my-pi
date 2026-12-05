@@ -155,9 +155,10 @@ export interface AssistantMessageModel {
 	readonly fleet?: FleetView;
 	/**
 	 * A draft `advisor.syncEnd` replaced before the user saw it (a `replaced_draft` entry): it folds to a
-	 * muted "Draft replaced after review" section with the draft inside.
+	 * muted "Draft replaced after review" section with the draft inside. Turning false draws the reply
+	 * it was (its rewrite never completed).
 	 */
-	readonly replacedDraft?: boolean;
+	readonly replacedDraft?: Reactive<boolean>;
 	/** Open a {@link replacedDraft}'s section (the transcript's expansion toggle); a native fold toggle overrides it. */
 	readonly expandDraft?: Reactive<boolean>;
 }
@@ -393,7 +394,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const { answer, displayed } = current;
 		const obfuscator = model.obfuscator?.();
 		const wireRefs = model.wireRefs?.();
-		if (model.replacedDraft) {
+		if (flag(model.replacedDraft, false)) {
 			const draft = displayed.content
 				.flatMap(block =>
 					block.type === "text" && hasVisibleText(block)

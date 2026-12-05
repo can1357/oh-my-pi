@@ -90,3 +90,20 @@ it("opens a resumed replaced draft that already scrolled into terminal history w
 	await term.waitFor(() => term.text().includes("Draft body from history."));
 	expect(term.text().indexOf("Draft body from history.")).toBeLessThan(term.text().indexOf("Rewritten answer."));
 });
+
+it("redraws a folded draft already in terminal history as the reply once its rewrite never completes", async () => {
+	term.resize(120, 12);
+	await mode.init({ suppressWelcomeIntro: true });
+	void mode.getUserInput();
+	await term.settle();
+	await mode.renderInitialMessages();
+	const draft = mode.presentAssistant(reply("Draft that stands as the reply.", 2), { replacedDraft: true });
+	draft.finalized.set(true);
+	for (let index = 0; index < 20; index++) mode.presentAssistant(reply(`Filler paragraph ${index}.`, 100 + index));
+	await term.waitFor(() => term.screen().join("\n").includes("Filler paragraph 19."));
+	expect(term.scrollback().join("\n")).toContain("Draft replaced after review");
+
+	draft.replacedDraft.set(false);
+	await term.waitFor(() => term.text().includes("Draft that stands as the reply."));
+	expect(term.text()).not.toContain("Draft replaced after review");
+});
