@@ -50,6 +50,7 @@ async function setup(options: { aside?: boolean; grantHost?: () => void } = {}) 
 		showError: vi.fn(),
 		shell: {
 			host: { feature: (name: string) => name === "aside" && (options.aside ?? false) },
+			native: () => false,
 			focus: vi.fn(),
 			overlays: {
 				raise,

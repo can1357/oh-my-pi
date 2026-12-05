@@ -165,7 +165,9 @@ function swiftlint(): LinterClient {
 
 /**
  * A TypeScript workspace whose checker (`npx tsc --noEmit`) is a {@link plantTool} `tsc` in
- * `node_modules/.bin` reporting one error; `npx` is a stub first on `PATH` that runs it.
+ * `node_modules/.bin` reporting one error. `npx` is a stub first on `PATH` for contained runs,
+ * which take `PATH` from the env they are given; an uncontained run resolves `npx` against the
+ * PATH the process started with.
  */
 function plantTypescriptCheck(): void {
 	fs.writeFileSync(path.join(workspace, "tsconfig.json"), "{}");
@@ -269,17 +271,24 @@ describe.skipIf(!posix)("language servers without an applying sandbox", () => {
 		expect(String(contained)).not.toContain("failed to initialize recently");
 	});
 
-	it("run Biome, SwiftLint and the workspace checkers uncontained, as before, with the sandbox off", async () => {
-		plantTypescriptCheck();
-
+	it("run Biome and SwiftLint uncontained, as before, with the sandbox off", async () => {
 		expect(await biome(`printf '{"diagnostics":[]}'`).lint(path.join(workspace, "a.ts"))).toEqual([]);
 		expect(await swiftlint().lint(path.join(workspace, "a.swift"))).toEqual([]);
-		expect((await runWorkspaceDiagnostics(workspace)).output).toContain("error TS1: stub");
 
-		for (const tool of ["biome", "swiftlint", "tsc"]) {
+		for (const tool of ["biome", "swiftlint"]) {
 			expect(readMarker(`${tool}-ran`)).toBe("");
 			expect(escaped(tool)).toBe(true);
 		}
+	});
+
+	// Uncontained checkers resolve `npx` against the PATH omp started with, so the planted stub
+	// cannot stand in; this case needs the host's `npx`, which runs the planted `node_modules/.bin/tsc`.
+	it.skipIf(!Bun.which("npx"))("run the workspace checkers uncontained, as before, with the sandbox off", async () => {
+		plantTypescriptCheck();
+
+		expect((await runWorkspaceDiagnostics(workspace)).output).toContain("error TS1: stub");
+		expect(readMarker("tsc-ran")).toBe("");
+		expect(escaped("tsc")).toBe(true);
 	});
 
 	it("refuse Biome, SwiftLint and the workspace checkers under fallback block", async () => {
