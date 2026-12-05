@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot.
+- Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))
 
 ## [19.4.4] - 2026-12-04
 
