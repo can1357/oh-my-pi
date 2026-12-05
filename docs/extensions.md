@@ -571,26 +571,19 @@ A call that reaches the provider is billed to the session, counted against its c
 
 `state` is sent to the judge provider. The answer cache also stores the full `state` text on this machine (`~/.omp/cache/judgment-cache.db`) next to each answer; the session journal keeps only its hash. Send only fields you chose for the question. Never send raw tool input, because commands, arguments and paths can contain credentials.
 
-```ts
-// Only these fixed words reach the judge; arguments, paths and environment assignments stay local.
-const TOOLS = new Set(["kubectl", "helm", "terraform"]);
-const VERBS = new Set(["apply", "delete", "destroy", "install", "rollout", "upgrade"]);
+A judgment is a probability, not an enforcement check. Use it for hints and labels, not as a security boundary.
 
-pi.on("tool_call", async (event, ctx) => {
-	const judge = ctx.judge?.("deploy-guard");
-	const command = event.input.command;
-	if (!judge || event.toolName !== "bash" || typeof command !== "string") return;
-	const words = command.split(/\s+/);
-	const tools = words.filter(word => TOOLS.has(word));
-	if (tools.length === 0) return;
-	const verbs = words.filter(word => VERBS.has(word));
+```ts
+// Advisory: the hint goes to the model and never blocks a call. Only the tool name reaches the judge.
+pi.on("tool_result", async (event, ctx) => {
+	const judge = ctx.judge?.("retry-hint");
+	if (!judge || !event.isError) return;
 	const { answers } = await judge.judge({
-		state: { tools, verbs },
-		questions: {
-			deploys: { type: "noul", instructions: "Could a command using these tools and verbs change a live deployment?" },
-		},
+		state: { tool: event.toolName },
+		questions: { transient: { type: "noul", instructions: "Do failures of this tool usually clear on a retry?" } },
 	});
-	if (answers.deploys.noul > 0.8) return { block: true, reason: `${tools.join(", ")} ${verbs.join(" ")} may change a live deployment` };
+	if (answers.transient.noul > 0.7)
+		return { additionalContext: `${event.toolName} failures are often transient; one retry is reasonable.` };
 });
 ```
 
