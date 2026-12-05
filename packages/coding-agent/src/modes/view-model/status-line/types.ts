@@ -35,8 +35,16 @@ export interface StatusLineSegmentOptions {
 		display?: "name" | "id" | "full";
 		maxLength?: number;
 	};
-	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean };
-	git?: { showBranch?: boolean; showStaged?: boolean; showUnstaged?: boolean; showUntracked?: boolean };
+	/** `link: "remote"` points the path at the repository on GitHub instead of the local directory. */
+	path?: { abbreviate?: boolean; maxLength?: number; stripWorkPrefix?: boolean; link?: "local" | "remote" };
+	/** `link: "remote"` points the branch at its page on GitHub. */
+	git?: {
+		showBranch?: boolean;
+		showStaged?: boolean;
+		showUnstaged?: boolean;
+		showUntracked?: boolean;
+		link?: "none" | "remote";
+	};
 	time?: { format?: "12h" | "24h"; showSeconds?: boolean };
 	/** `showResetCredits: false` drops the saved-reset badge (`✦ 2 exp 12d 5h`), keeping the quota windows. */
 	usage?: { showResetCredits?: boolean };

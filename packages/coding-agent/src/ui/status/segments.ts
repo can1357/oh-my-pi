@@ -25,6 +25,7 @@ import {
 	contextTone,
 	displayCwd,
 	formatContextUsage,
+	githubBranchUrl,
 } from "./format";
 import type { IconPiece, LookPiece, SegLook, TextPiece } from "./look";
 
@@ -360,7 +361,7 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
-	const href = pathToFileURL(facts.cwd).href;
+	const href = (opts.link === "remote" && facts.repoWebUrl) || pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
 		const { projectName, worktreeName } = facts.worktree;
@@ -409,8 +410,11 @@ function gitSeg(input: SegInput): SegView | null {
 	const pieces: LookPiece[] = [];
 	const spans: TspSpan[] = [];
 	if (branch) {
-		pieces.push({ icon: "branch", s: color }, { t: branch, s: color });
-		spans.push(span(branch, color));
+		const webUrl = input.facts.repoWebUrl;
+		const href =
+			opts.link === "remote" && webUrl && branch !== "detached" ? githubBranchUrl(webUrl, branch) : undefined;
+		pieces.push({ icon: "branch", s: color }, href ? { t: branch, s: color, href } : { t: branch, s: color });
+		spans.push(href ? { t: branch, s: color, href } : span(branch, color));
 	} else if (!showBranch) pieces.push({ icon: "git", s: color });
 	counts.forEach(([text, token], index) => {
 		if (index > 0 || branch) pieces.push({ t: " ", s: index > 0 ? undefined : color });

@@ -188,3 +188,20 @@ export function displayCwd(
 export function clampStart(text: string, max: number): string {
 	return text.length <= max ? text : `…${text.slice(-Math.max(0, max - 1))}`;
 }
+
+/**
+ * Browser URL of a GitHub repository from its remote URL, or `null` for any
+ * other host. Accepts `git@github.com:owner/repo.git`,
+ * `ssh://git@github.com/owner/repo`, and `https://github.com/owner/repo.git`.
+ */
+export function githubWebUrl(remoteUrl: string): string | null {
+	const match = remoteUrl
+		.trim()
+		.match(/^(?:[a-z+]+:\/\/)?(?:[^@/]+@)?github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i);
+	return match ? `https://github.com/${match[1]}/${match[2]}` : null;
+}
+
+/** GitHub page for `branch` under a repository web URL; slashes in the branch name stay literal. */
+export function githubBranchUrl(webUrl: string, branch: string): string {
+	return `${webUrl}/tree/${branch.split("/").map(encodeURIComponent).join("/")}`;
+}

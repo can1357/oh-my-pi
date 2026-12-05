@@ -31,6 +31,7 @@ import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
 import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import { githubWebUrl } from "../../ui/status/format";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -115,6 +116,7 @@ interface VcsSnapshot {
 	readonly branch: string | null;
 	readonly status: { staged: number; unstaged: number; untracked: number } | null;
 	readonly pr: { number: number; url: string } | null;
+	readonly webUrl?: string | null;
 	readonly worktree?: { projectName: string; worktreeName: string };
 	readonly activeRepoRoot?: string;
 }
@@ -172,6 +174,7 @@ export class SessionStatusLine implements StatusLineModel {
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
 	readonly #defaultBranches = new Map<string, string>();
+	readonly #webUrls = new Map<string, string | null>();
 	/** Pull request lookups by `cwd\0branch`, each kept for {@link PR_TTL_MS}. */
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
@@ -776,6 +779,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr: snapshot.pr } } : {}),
 			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
 			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
+			...(snapshot.webUrl ? { repoWebUrl: snapshot.webUrl } : {}),
 		};
 	}
 
@@ -831,11 +835,13 @@ export class SessionStatusLine implements StatusLineModel {
 					wantsPr && prBranch && prBranch !== "detached" && prBranch !== (await this.#defaultBranch(gitCwd))
 						? await this.#lookupPr(gitCwd, prBranch)
 						: null;
+				const webUrl = operational ? await this.#webUrl(gitCwd, operational) : null;
 				next = {
 					cwd,
 					branch,
 					status: status && { staged: status.staged, unstaged: status.unstaged, untracked: status.untracked },
 					pr,
+					webUrl,
 					...(worktree ? { worktree } : {}),
 					...(active ? { activeRepoRoot: active.relativeRepoRoot } : {}),
 				};
@@ -870,6 +876,24 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#defaultBranches.set(cwd, branch);
 		}
 		return branch;
+	}
+
+	/** GitHub browser URL of the `origin` remote, cached per directory; `null` for other hosts or no remote. */
+	async #webUrl(
+		cwd: string,
+		git: { remoteUrl(name: string): Promise<string | undefined | null> },
+	): Promise<string | null> {
+		let url = this.#webUrls.get(cwd);
+		if (url === undefined) {
+			// A failed remote read must not cost the rest of the VCS snapshot.
+			let remote: string | undefined | null = null;
+			try {
+				remote = await git.remoteUrl("origin");
+			} catch {}
+			url = remote ? githubWebUrl(remote) : null;
+			this.#webUrls.set(cwd, url);
+		}
+		return url;
 	}
 
 	async #lookupPr(cwd: string, branch: string): Promise<{ number: number; url: string } | null> {

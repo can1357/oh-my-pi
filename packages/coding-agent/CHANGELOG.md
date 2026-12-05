@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `link: "remote"` to the status line's `path` and `git` segment options: the working directory links to the repository on GitHub and the branch to its GitHub page instead of the local directory, falling back to the local link when `origin` is not on GitHub
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
