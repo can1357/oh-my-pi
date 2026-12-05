@@ -6,8 +6,8 @@
  * to the selected entry (Shift+Enter summarizes the abandoned branch first);
  * Shift+L labels it (the label editor takes the preview pane).
  */
-import { batch, computed, type JSXNode, type KeyEvent, nativeFeature, nativeSupports, signal } from "@oh-my-pi/pi-tui";
-import { SessionGraph } from "./session-graph";
+import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspPickerAction, TspPickerItem, TspSpan, TspText } from "@oh-my-pi/pi-wire";
@@ -796,7 +796,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	 * the row of the selected entry's branch highlighted; a click selects a row, a double click switches to it.
 	 */
 	function graphPane(): JSXNode {
-		if (branches.length < 2 || !nativeSupports("el") || !nativeFeature("styles")) return null;
+		if (branches.length === 0 || !conversationGraphShown()) return null;
 		const branchIds = new Set(branches.map(row => row.node.entry.id));
 		/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
 		const rowOf = (id: string | null): string | undefined => {
@@ -805,24 +805,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			return undefined;
 		};
 		return (
-			<SessionGraph
-				rows={() =>
-					(filter() === "branches" ? visible() : branches).map(row => {
-						const facts = row.branch!;
-						return {
-							id: row.node.entry.id,
-							path: row.node.entry.id,
-							shape: facts.shape,
-							split: facts.kind === "split",
-							title: rowText(facts.label),
-							...(facts.detail ? { detail: rowText(facts.detail) } : {}),
-							age: "",
-							current: leafId !== null && facts.keys.includes(leafId),
-						};
-					})
-				}
+			<ConversationGraph
+				rows={() => (filter() === "branches" ? visible() : branches).map(row => row.branch!)}
+				currentLeaf={leafId ?? undefined}
 				selected={() => (filter() === "branches" ? (selected() ?? undefined) : rowOf(selected()))}
-				pickSplits
 				onPick={(id, activate) => {
 					anchor.set(id);
 					if (activate) confirm(false);

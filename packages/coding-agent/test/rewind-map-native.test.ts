@@ -25,3 +25,13 @@ it("in a Tern with program stylesheets, the rewind page pins the branch map at i
 	ui.click("el", `session-${fork}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(2);
 });
+
+it("shows the map as the page opens even before the session branches", async () => {
+	const manager = fixture.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "only", timestamp: 1 });
+	manager.appendMessage({ ...createAssistantMessage("only answer"), timestamp: 2 });
+	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
+	await fixture.mode.showUserMessageSelector();
+	expect(ui.surface("screen")!.main[0]!.p.role).toBe("omp.rewind.map");
+	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(1);
+});

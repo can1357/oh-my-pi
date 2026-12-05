@@ -34,8 +34,6 @@ import {
 	getOwner,
 	type JSXNode,
 	type KeyEvent,
-	nativeFeature,
-	nativeSupports,
 	onCleanup,
 	resolveChildren,
 	runWithOwner,
@@ -74,7 +72,7 @@ import { turnSearchText } from "./copy-selector";
 import { TurnViews } from "./transcript-turns";
 import type { ConversationNode } from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
-import { SessionGraph } from "./session-graph";
+import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import mapCss from "./rewind-map.css" with { type: "text" };
 import { ActionButton } from "../panels/common";
@@ -978,30 +976,20 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		toMain(index);
 		return true;
 	};
-	// The map of the session's branches: a card at the page's right edge (Tern draws it as a lane graph). A click
-	// outlines that point of the current branch, a double click rewinds there; other branches are only shown.
+	// The map of the session's branches: a column at the page's right, shown as the page opens (Tern draws it as
+	// a lane graph). A click outlines that point of the current branch, a double click rewinds there; other
+	// branches are only shown.
 	const mapNode = (): JSXNode => {
-		if (mapRows().length < 2 || !nativeSupports("el") || !nativeFeature("styles")) return null;
+		if (mapRows().length === 0 || !conversationGraphShown()) return null;
 		installNativeStylesheet("omp-rewind-map", mapCss);
 		return (
 			<el key="rewind-map" tag="div" class="rw-map-pin" role="omp.rewind.map">
 				<el key="card" tag="div" class="rw-map">
 					<el key="head" tag="div" class="rw-map-head" text="Branches" />
-					<SessionGraph
-						rows={() =>
-							mapRows().map((row, index) => ({
-								id: row.at ?? `root-${index}`,
-								path: row.at ?? `root-${index}`,
-								shape: row.shape,
-								split: row.kind === "split",
-								title: row.label,
-								...(row.detail ? { detail: row.detail } : {}),
-								age: "",
-								current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
-							}))
-						}
+					<ConversationGraph
+						rows={mapRows}
+						currentLeaf={currentLeaf}
 						selected={() => mapRows()[mapHere()]?.at}
-						pickSplits
 						onPick={(id, activate) => {
 							if (outlineEntry(id) && activate) rewind();
 						}}
