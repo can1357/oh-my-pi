@@ -170,11 +170,10 @@ function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): s
 	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
 	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
 		const redacted = redactUrlForLog(frame.url, "omit");
-		// A decoded path holds whatever the URL escaped: drop controls and cap its code units, since zero-width
-		// characters take no display width.
-		const label = redacted.startsWith("file:")
-			? sanitizeText(shortenPath(filePathOf(redacted)).slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ")
-			: redacted;
+		// A decoded path, or a URL too malformed to parse, holds whatever the page wrote: drop controls and cap its
+		// code units, since zero-width characters take no display width.
+		const location = redacted.startsWith("file:") ? shortenPath(filePathOf(redacted)) : redacted;
+		const label = sanitizeText(location.slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ");
 		// A page sets the name: cap its code units first, since zero-width characters take no display width.
 		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
 		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);

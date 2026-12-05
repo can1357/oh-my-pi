@@ -149,6 +149,12 @@ test("lists a file: frame by its home-relative path, unescaped", () => {
 	expect(refusal).not.toContain(os.homedir());
 });
 
+test("lists a frame whose URL does not parse without its control characters", () => {
+	const refusal = noFrameError("child", [{ name: "", url: "http://bad host/\u001b[31mred\tline\nnext" }]).message;
+	expect(refusal).not.toMatch(/[\u001b\t]/);
+	expect(refusal).toContain("red line next");
+});
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", () => {
 	test("drives history and SPA navigation without reloading", async () => {
 		const tab = await open("nav", "one");
