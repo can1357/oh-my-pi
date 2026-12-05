@@ -944,12 +944,15 @@ pub fn path_search(
 							search.idx += 1;
 						},
 						Err(err) => {
-							if err.kind() == std::io::ErrorKind::PermissionDenied {
-								search.denied = true;
-							} else if search.execvp
+							// An `execvp` search ends at an error it does not pass
+							// over ([`crate::sys::execvp_fatal`]): `EPERM` too,
+							// which Rust names `PermissionDenied` with `EACCES`.
+							if search.execvp
 								&& let Some(errno) = crate::sys::execvp_fatal(&err)
 							{
 								return Search::Refused(errno);
+							} else if err.kind() == std::io::ErrorKind::PermissionDenied {
+								search.denied = true;
 							} else if search.execvp {
 								// `execvp` ends with the last candidate's error when
 								// none was `EACCES`.
