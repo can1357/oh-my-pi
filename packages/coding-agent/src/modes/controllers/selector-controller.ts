@@ -2040,9 +2040,9 @@ export class SelectorController {
 	 * choice; the agent then continues from it. The old answer and what followed it stay in the tree.
 	 * Refused while the agent works, and nothing moves unless a new answer was given. Providers may reuse
 	 * a call id in a later turn: `calledAt`, the time of the message that made the card's call, tells them
-	 * apart.
+	 * apart; a card drawn before its message (no time) is the current run's, the newest call.
 	 */
-	async changeAskAnswer(toolCallId: string, calledAt: number): Promise<void> {
+	async changeAskAnswer(toolCallId: string, calledAt: number | undefined): Promise<void> {
 		if (this.#changingAnswer) return;
 		if (this.ctx.session.isBusyForSnapshot) {
 			this.ctx.showStatus("Stop the turn to change this answer");
@@ -2056,7 +2056,12 @@ export class SelectorController {
 				? [{ at: i, timestamp: e.message.timestamp }]
 				: [],
 		);
-		const call = calls.length > 1 ? calls.find(c => c.timestamp === calledAt) : calls[0];
+		const call =
+			calls.length < 2
+				? calls[0]
+				: calledAt === undefined
+					? calls.at(-1)
+					: calls.find(c => c.timestamp === calledAt);
 		// The call's answer: the first `ask` result for its id after it.
 		const answer =
 			call &&

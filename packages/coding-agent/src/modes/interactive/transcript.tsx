@@ -141,9 +141,10 @@ export interface PresenterHost {
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
 	/**
 	 * A tool card's head action (`reanswer-ask`) on call `toolCallId`, made by the message of time
-	 * `calledAt` (providers may reuse an id in a later turn); cards offer none without it.
+	 * `calledAt` (providers may reuse an id in a later turn); undefined when the card was drawn before
+	 * its message, as a call of the current run. Cards offer none without it.
 	 */
-	onToolAction?(act: string, toolCallId: string, calledAt: number): void;
+	onToolAction?(act: string, toolCallId: string, calledAt: number | undefined): void;
 	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
@@ -564,7 +565,7 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 			// The built-in `ask` offers Change answer on an answered form.
 			...(spec.name === "ask" && builtIn && this.#host.onToolAction
-				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek(), call.calledAt) }
+				? { onAction: (act: string) => this.#host.onToolAction?.(act, presentedId.peek(), spec.timestamp) }
 				: {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
