@@ -1021,6 +1021,28 @@ async fn env_runs_a_deferred_builtin_that_path_lacks() {
 	assert!(shell.stderr.contains("unrecognized option '--forest'"), "{:?}", shell.stderr);
 }
 
+/// `timeout` and `nohup` run a configured pi command whose arguments defer to
+/// `PATH` (such as `ps -eo pid,args --forest`) where `PATH` has no program of
+/// its name, as the shell and `env` run it: `ps` itself then reports the
+/// option it does not implement.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_run_a_deferred_builtin_that_path_lacks() {
+	let dir = tempfile::tempdir().unwrap();
+	let empty = dir.path().display().to_string();
+	let mut s = session_in(dir.path(), &[("LC_ALL", "C"), ("PATH", &empty)]);
+	let shell = run(&mut s, "ps -eo pid,args --forest").await;
+	assert_eq!(shell.status, 1, "{:?}", shell.stderr);
+	assert!(shell.stderr.contains("unrecognized option '--forest'"), "{:?}", shell.stderr);
+	let (mut outcomes, mut expected) = (Vec::new(), Vec::new());
+	for wrapper in ["timeout 5", "nohup"] {
+		let ran = run(&mut s, &format!("{wrapper} ps -eo pid,args --forest")).await;
+		outcomes.push((wrapper, ran.status, ran.stdout, ran.stderr));
+		expected.push((wrapper, shell.status, shell.stdout.clone(), shell.stderr.clone()));
+	}
+	assert_eq!(outcomes, expected, "each wrapper beside ps itself");
+}
+
 /// A bare self-shell (`sh`, `bash`, `zsh`) under `nohup` (or inside an
 /// already-detached lineage) resolves to `PATH` when runnable, so `nohup`
 /// classifies it as a program: `set -x` does not trace the hidden shell

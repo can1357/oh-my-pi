@@ -2209,20 +2209,26 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// at a candidate it found but could not use.
 				let end = crate::sys::execvp_end(denied, last_error.map(std::num::NonZeroI32::get));
 				let missing = end.kind() == std::io::ErrorKind::NotFound;
+				// A program a wrapper hands its command to (`timeout`, `nohup`:
+				// an `exec` whose refusal goes to the host) that `PATH` lacks
+				// (`ENOENT`), not one it found but could not use: as for a
+				// plain command, what the host has for it may run instead.
+				let wrapper_lacks = missing
+					&& !exec_failed
+					&& matches!(exec.control, Some(Transfer::Exec))
+					&& vp.runs.front().is_some_and(|run| run.refusal_to_host);
 				let target = if let Some(original) = fallback {
 					original
-				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
+				} else if (exec.exec_as.is_none() || wrapper_lacks)
+					&& cx.host.defers_to_path(BStr::new(&name), &exec.argv)
 				{
 					// A deferred command whose shadowed program `PATH` lacks:
-					// the host's own command after all.
+					// the host's own command after all, also for a wrapper, as
+					// `env` runs it.
 					cx.host
 						.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
 						.into()
-				} else if (exec.exec_as.is_none()
-					|| (missing
-						&& !exec_failed
-						&& matches!(exec.control, Some(Transfer::Exec))
-						&& vp.runs.front().is_some_and(|run| run.refusal_to_host)))
+				} else if (exec.exec_as.is_none() || wrapper_lacks)
 					&& vp.lineage.detached
 					&& cx.host.resolve(BStr::new(&name), exec::mode_of(vp), rctx) == Resolved::SelfShell
 				{
