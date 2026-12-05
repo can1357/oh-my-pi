@@ -53,7 +53,10 @@ export function ConversationGraph(props: ConversationGraphProps): JSXNode {
 			rows={() => props.rows().map((row, index) => graphRow(row, index, props.currentLeaf))}
 			selected={props.selected}
 			pickSplits
-			onPick={props.onPick}
+			onPick={(id, activate) => {
+				// A split before any entry (several roots) is no point to go to.
+				if (props.rows().some(row => row.at === id)) props.onPick(id, activate);
+			}}
 		/>
 	);
 }

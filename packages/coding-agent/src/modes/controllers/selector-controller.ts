@@ -4,7 +4,7 @@ import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
@@ -80,9 +80,11 @@ import {
 } from "../../session/session-listing";
 import {
 	buildConversationTree,
+	type ConversationNode,
 	type ConversationPath,
 	sessionConversationPaths,
 } from "../../session/conversation-tree";
+import { conversationGraphShown } from "../../ui/overlays/pickers/conversation-graph";
 import { foldSessionFamilies } from "../view-model/overlays/session-families";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
@@ -1506,27 +1508,35 @@ export class SelectorController {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
-		// The map of branches: the session's own at once, then the sessions forked from it once read from disk.
 		const sessionManager = this.ctx.sessionManager;
 		const forest = sessionManager.getTree();
-		const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
-		const conversation = signal(buildConversationTree(ownPaths));
-		void this.#forkFamilyPaths().then(
-			family => {
-				if (family.length > 0) conversation.set(buildConversationTree([...ownPaths, ...family]));
-			},
-			err => logger.debug("Rewind map: fork family unavailable", { error: String(err) }),
-		);
+		// The map of branches, only where Tern draws it: the session's own at once, then the sessions forked from
+		// it once read from disk.
+		let conversation: Accessor<ConversationNode | undefined> | undefined;
+		if (this.ctx.shell.native() && conversationGraphShown()) {
+			const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
+			const tree = signal(buildConversationTree(ownPaths));
+			conversation = tree;
+			void this.#forkFamilyPaths().then(
+				family => {
+					if (family.length > 0) tree.set(buildConversationTree([...ownPaths, ...family]));
+				},
+				err => logger.debug("Rewind map: fork family unavailable", { error: String(err) }),
+			);
+		}
+		// Leaves under each entry, walked up from every leaf: iterative, as a long session nests thousands deep.
 		const leavesUnder = new Map<string, number>();
-		const countLeaves = (node: SessionTreeNode): number => {
-			let count = leavesUnder.get(node.entry.id);
-			if (count === undefined) {
-				count = node.children.length === 0 ? 1 : node.children.reduce((sum, child) => sum + countLeaves(child), 0);
-				leavesUnder.set(node.entry.id, count);
-			}
-			return count;
-		};
-		for (const root of forest) countLeaves(root);
+		const parentOf = new Map<string, string | null>();
+		const leaves: string[] = [];
+		const unvisited = forest.map(node => ({ node, parent: null as string | null }));
+		for (let next = unvisited.pop(); next; next = unvisited.pop()) {
+			parentOf.set(next.node.entry.id, next.parent);
+			if (next.node.children.length === 0) leaves.push(next.node.entry.id);
+			for (const child of next.node.children) unvisited.push({ node: child, parent: next.node.entry.id });
+		}
+		for (const leaf of leaves)
+			for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
+				leavesUnder.set(id, (leavesUnder.get(id) ?? 0) + 1);
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
 			const done = () => overlay?.close();
@@ -1541,7 +1551,7 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
-							conversation,
+							...(conversation ? { conversation } : {}),
 							leafId: sessionManager.getLeafId() ?? undefined,
 							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
 							branchCount: entryId => leavesUnder.get(entryId) ?? 1,

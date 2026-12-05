@@ -83,6 +83,7 @@ describe("/tree Branches tab", () => {
 			term.press("enter");
 			// Back out, the list keeps its filter (`no-tools`) and the graph row's entry stays selected.
 			term.press("alt+b");
+			expect(term.screen().some(row => row.includes("[no-tools]"))).toBe(true);
 			term.press("enter");
 			expect(picked).toEqual([table.entry.id, table.entry.id]);
 		} finally {

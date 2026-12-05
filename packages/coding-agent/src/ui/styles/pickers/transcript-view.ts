@@ -145,12 +145,7 @@ function bodyWindow(node: UiNode, cx: PaintContext, body: Lane, width: number, h
 export function transcriptScreen(
 	node: UiNode,
 	cx: PaintContext,
-	screen: {
-		readonly head: string;
-		readonly body: Lane;
-		readonly footer: string;
-		readonly rows?: number;
-	},
+	screen: { readonly head: string; readonly body: Lane; readonly footer: string; readonly rows?: number },
 ): Block {
 	const theme = cx.theme;
 	const width = cx.width;
