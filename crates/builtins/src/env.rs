@@ -544,7 +544,13 @@ impl Run<'_> {
 				let (code, text) = match error.kind() {
 					io::ErrorKind::Interrupted => return Err(EXIT_INTERRUPTED),
 					io::ErrorKind::NotFound => (EXIT_ENOENT, "No such file or directory".to_owned()),
-					io::ErrorKind::PermissionDenied => {
+					// `PermissionDenied` is `EPERM` as well as `EACCES`: only
+					// `EACCES`, or an error with no errno, takes this text, and
+					// any other errno is spelled as `strerror` spells it
+					// (`Operation not permitted`), as GNU's `env` prints it.
+					io::ErrorKind::PermissionDenied
+						if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
+					{
 						(EXIT_CANNOT_INVOKE, "Permission denied".to_owned())
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
@@ -1612,6 +1618,21 @@ mod tests {
 			let (code, _, err) = env(&["/"]).await;
 			assert_eq!((code, err.as_str()), (126, "env: '/': Permission denied\n"));
 		}
+	}
+
+	/// `EPERM` from `execve` prints `strerror`'s text, `Operation not
+	/// permitted`, as GNU's `env` does, though Rust's `ErrorKind` for it is
+	/// `PermissionDenied`, as for `EACCES`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn eperm_from_execve_is_operation_not_permitted() {
+		let dir = tempfile::tempdir().unwrap();
+		let Some(program) = crate::host::eperm_program(dir.path()) else { return };
+		let name = program.to_str().unwrap();
+		let (code, _, err) = env(&[name]).await;
+		let want = format!("env: '{name}': Operation not permitted\n");
+		assert_eq!((code, err.as_str()), (126, want.as_str()));
 	}
 
 	#[tokio::test]

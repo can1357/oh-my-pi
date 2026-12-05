@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the built-in `env`, `entr`, `flock`, `watchexec`, `direnv`, `touch`, `mkdir` and `rm` printing a fixed text in place of the system's own for an OS error: an `EPERM`, such as from a program the kernel refuses to run, was reported as `Permission denied` (by `direnv exec`, as a command not found on `PATH`), and `touch` and `mkdir` printed `Already exists` and `Would block` for `EEXIST` and `EAGAIN`. They now print the system's text, such as `Operation not permitted` and `File exists` (`operation not permitted` in `direnv`, as Go words it), as GNU's tools, util-linux's `flock` and Go's direnv do ([#<EPERM_PR>](https://github.com/can1357/oh-my-pi/pull/<EPERM_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

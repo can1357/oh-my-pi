@@ -1669,7 +1669,16 @@ impl Session {
 				// The program could not be run at all.
 				let (code, name) = match error.kind() {
 					io::ErrorKind::NotFound => (127, "command not found"),
-					io::ErrorKind::PermissionDenied => (126, "permission denied"),
+					// `PermissionDenied` is `EPERM` as well as `EACCES`: only
+					// `EACCES`, or an error with no errno, takes this text, and
+					// any other errno is spelled as `strerror` spells it
+					// (`Operation not permitted`), with the same status.
+					io::ErrorKind::PermissionDenied
+						if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
+					{
+						(126, "permission denied")
+					},
+					io::ErrorKind::PermissionDenied => (126, ""),
 					_ => (1, ""),
 				};
 				let program = plan.display.split(' ').next().unwrap_or_default();
