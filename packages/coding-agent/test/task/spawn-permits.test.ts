@@ -28,9 +28,17 @@ interface Spawn {
 
 function harness(initial: Partial<Limits> = {}) {
 	const limits: Limits = { global: 0, perAgent: 0, overrides: {}, ...initial };
+	const watchers = new Set<() => void>();
 	const source: SpawnLimits = {
 		global: () => limits.global,
 		perAgent: agent => limits.overrides[agent] ?? limits.perAgent,
+		watch: onChange => {
+			watchers.add(onChange);
+			return () => watchers.delete(onChange);
+		},
+	};
+	const changed = () => {
+		for (const onChange of watchers) onChange();
 	};
 	const permits = new SpawnPermits(source);
 	const start = (agent: string): Spawn => {
@@ -64,7 +72,7 @@ function harness(initial: Partial<Limits> = {}) {
 			},
 		};
 	};
-	return { limits, permits, start };
+	return { limits, permits, start, watchers, changed };
 }
 
 /** Let every resolved waiter's continuation (agent slot → global acquire) run. */
@@ -172,5 +180,29 @@ describe("SpawnPermits", () => {
 		running[1]!.release();
 		await flush();
 		expect(late.admitted).toBe(true);
+	});
+
+	it("admits queued spawns on a limit change and watches limits only while a spawn waits", async () => {
+		const { limits, start, watchers, changed } = harness({ global: 2, overrides: { implementer: 1 } });
+		const first = start("implementer");
+		await flush();
+		expect(first.admitted).toBe(true);
+		expect(watchers.size).toBe(0);
+
+		const queued = [start("implementer"), start("implementer")];
+		await flush();
+		expect(watchers.size).toBe(1);
+		limits.overrides.implementer = 0;
+		changed();
+		await flush();
+		// The global cap of 2 still holds the third.
+		expect(queued.map(spawn => spawn.admitted)).toEqual([true, false]);
+		expect(watchers.size).toBe(1);
+
+		queued[1]!.controller.abort(new Error("cancelled"));
+		await queued[1]!.settled;
+		expect(watchers.size).toBe(0);
+		first.release();
+		queued[0]!.release();
 	});
 });

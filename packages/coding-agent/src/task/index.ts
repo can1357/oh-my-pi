@@ -71,12 +71,14 @@ import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
 	agentConcurrencyLimit,
+	cfgTaskAgentConcurrencyOverrides,
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskMaxConcurrency,
+	cfgTaskMaxConcurrencyPerAgent,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskMaxRuntimeMs,
 	cfgTaskSpeculativeLaunch,
@@ -808,6 +810,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	readonly #spawnPermits = new SpawnPermits({
 		global: () => cfgTaskMaxConcurrency.get(this.session.settings),
 		perAgent: agent => agentConcurrencyLimit(agent, this.session.settings),
+		watch: onChange => {
+			const stops = [cfgTaskMaxConcurrency, cfgTaskMaxConcurrencyPerAgent, cfgTaskAgentConcurrencyOverrides].map(
+				setting => setting.listen(this.session.settings, onChange),
+			);
+			return () => {
+				for (const stop of stops) stop();
+			};
+		},
 	});
 	/** Whether a spawn result already carried the job-lifecycle reference. */
 	#lifecycleShown = false;

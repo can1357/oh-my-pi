@@ -10,6 +10,8 @@
  * Limits are read live: every acquire and release resizes all semaphores in place, so a
  * settings change reaches new spawns and spawns already queued, and in-flight runs stay
  * counted (a cap introduced mid-session still sees the runs started while unlimited).
+ * While any spawn waits, `watch` also resizes on each limit change, so a raised cap admits
+ * queued spawns without waiting for another spawn to start or finish.
  */
 import { Semaphore } from "./parallel";
 import type { SpawnPermit } from "./spawn-run";
@@ -18,6 +20,8 @@ import type { SpawnPermit } from "./spawn-run";
 export interface SpawnLimits {
 	global(): number;
 	perAgent(agent: string): number;
+	/** Calls `onChange` whenever a limit may have changed; returns the unsubscribe. */
+	watch?(onChange: () => void): () => void;
 }
 
 export class SpawnPermits {
@@ -26,6 +30,9 @@ export class SpawnPermits {
 	readonly #global = new Semaphore(0);
 	/** Created on an agent's first acquire, even while unlimited, so its in-flight runs count against a later cap. */
 	readonly #agents = new Map<string, Semaphore>();
+	/** Spawns inside `#acquire`; the limit watch is held only while this is non-zero. */
+	#waiting = 0;
+	#unwatch: (() => void) | undefined;
 
 	constructor(limits: SpawnLimits) {
 		this.#limits = limits;
@@ -46,14 +53,22 @@ export class SpawnPermits {
 			this.#agents.set(agent, agentSlots);
 		}
 		this.#resize();
-		await agentSlots.acquire(signal);
+		if (this.#waiting++ === 0) this.#unwatch = this.#limits.watch?.(() => this.#resize());
 		try {
-			this.#global.resize(this.#limits.global());
-			await this.#global.acquire(signal);
-		} catch (error) {
-			this.#resize();
-			agentSlots.release();
-			throw error;
+			await agentSlots.acquire(signal);
+			try {
+				this.#global.resize(this.#limits.global());
+				await this.#global.acquire(signal);
+			} catch (error) {
+				this.#resize();
+				agentSlots.release();
+				throw error;
+			}
+		} finally {
+			if (--this.#waiting === 0) {
+				this.#unwatch?.();
+				this.#unwatch = undefined;
+			}
 		}
 	}
 

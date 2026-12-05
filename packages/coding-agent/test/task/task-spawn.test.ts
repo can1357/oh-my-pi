@@ -602,6 +602,107 @@ describe("task spawn routing", () => {
 			await Promise.all([...jobs, scout].map(job => job.promise));
 		});
 
+		it("admits queued spawns as soon as a cap is raised, with no other spawn or finish", async () => {
+			const runs = mockGatedRuns();
+			const { session, spawn } = await setup({ "task.maxConcurrency": 2, "task.maxConcurrencyPerAgent": 1 });
+			const jobs = [await spawn("First"), await spawn("Second"), await spawn("Third")];
+			await pollUntil(() => runs.started.length === 1);
+
+			// Raising the agent cap alone hits the global cap of 2.
+			cfgTaskMaxConcurrencyPerAgent.override(session.settings, 0);
+			await pollUntil(() => runs.started.length === 2);
+			await Bun.sleep(20);
+			expect(runs.started).toEqual(["First", "Second"]);
+			expect(jobs[2]!.queued).toBe(true);
+
+			cfgTaskMaxConcurrency.override(session.settings, 0);
+			await pollUntil(() => runs.started.length === 3);
+			for (const name of ["First", "Second", "Third"]) runs.release(name);
+			await Promise.all(jobs.map(job => job.promise));
+		});
+
+		it("frees the agent and global slots of a running spawn that is cancelled", async () => {
+			const runs = mockGatedRuns();
+			// The real executor ends a run when its signal aborts; the gate alone would hold the slot.
+			const gated = runs.spy.getMockImplementation()!;
+			runs.spy.mockImplementation(options => {
+				const aborted = new Promise<never>((_, reject) => {
+					options.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				});
+				return Promise.race([gated(options), aborted]);
+			});
+			const { manager, spawn } = await setup({
+				"task.maxConcurrency": 2,
+				"task.agentConcurrencyOverrides": { task: 1 },
+			});
+			const first = await spawn("First");
+			const scout = await spawn("ScoutA", { agent: "scout" });
+			await pollUntil(() => runs.started.length === 2);
+			const second = await spawn("Second");
+			const scoutB = await spawn("ScoutB", { agent: "scout" });
+			await Bun.sleep(20);
+			expect(second.queued).toBe(true);
+
+			// The gated runs never finish on their own, so only cancellation can free slots.
+			// First's global slot goes to ScoutB, already waiting on the global cap; Second
+			// takes First's task slot and then waits for global room.
+			expect(manager.cancel(first.id)).toBe(true);
+			await first.promise;
+			expect(first.status).toBe("cancelled");
+			await pollUntil(() => runs.started.includes("ScoutB"));
+			await Bun.sleep(20);
+			expect(runs.started).not.toContain("Second");
+			expect(manager.cancel(scout.id)).toBe(true);
+			await scout.promise;
+			expect(scout.status).toBe("cancelled");
+			await pollUntil(() => runs.started.includes("Second"));
+			runs.release("Second");
+			runs.release("ScoutB");
+			await Promise.all([second.promise, scoutB.promise]);
+		});
+
+		it("lets a subagent spawn its own subagents at the cap without deadlocking the parent", async () => {
+			const settings = { "task.maxConcurrency": 1, "task.maxConcurrencyPerAgent": 1 };
+			const { manager, spawn } = await setup(settings);
+			const grandchildren: string[] = [];
+			// The child session owns its own TaskTool, as the real tool registry builds one per session.
+			const childManager = new AsyncJobManager({ onJobComplete: () => {} });
+			managers.push(childManager);
+			const childSession = {
+				cwd: "/tmp",
+				hasUI: false,
+				settings: Settings.isolated(settings),
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				asyncJobManager: childManager,
+			} as unknown as ToolSession;
+			const childTool = await TaskTool.create(childSession);
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const id = options.id ?? "?";
+				if (id === "Parent") {
+					// Holds the parent's only task slot and global slot while it waits on two
+					// grandchildren of the same agent type.
+					for (const name of ["GrandA", "GrandB"]) {
+						const result = await childTool.execute(`tc-${name}`, { agent: "task", name, task: `Work ${name}.` });
+						await childManager.getJob(result.details?.async?.jobId ?? "")?.promise;
+					}
+				} else {
+					grandchildren.push(id);
+				}
+				return makeResult(id);
+			});
+			const parent = await spawn("Parent");
+			await Promise.race([
+				parent.promise,
+				Bun.sleep(2000).then(() => {
+					throw new Error("nested spawn deadlocked");
+				}),
+			]);
+			expect(parent.status).toBe("completed");
+			expect(grandchildren).toEqual(["GrandA", "GrandB"]);
+			await Promise.all([manager, childManager].map(m => m.dispose({ timeoutMs: 1000 })));
+		});
+
 		it("does not hold a global slot while a capped spawn is queued", async () => {
 			const runs = mockGatedRuns();
 			const { spawn } = await setup({ "task.maxConcurrency": 2, "task.agentConcurrencyOverrides": { task: 1 } });
