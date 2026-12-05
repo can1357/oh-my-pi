@@ -191,6 +191,7 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 				sessionId,
 				session.getActiveModel?.()?.provider,
 				session.sessionManager,
+				session.getObfuscator?.(),
 			);
 	};
 }

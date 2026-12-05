@@ -276,10 +276,15 @@ import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
-import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
+import {
+	maskAssistantMessage,
+	obfuscateProviderError,
+	obfuscateProviderStream,
+	obfuscateRawSseEvent,
+} from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
-import { SessionSecrets } from "../secrets/session-secrets";
+import { collectRetainedInheritedSecrets, SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import {
@@ -289,6 +294,7 @@ import {
 	agentTranscriptStorage,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { obfuscateTextsWithBoundary } from "../secrets/side-completion";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
@@ -4281,6 +4287,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Secret obfuscator, when secrets are configured; /share redaction reuses it. */
 	get obfuscator(): SecretObfuscator | undefined {
 		return this.#obfuscator;
+	}
+	get secretKeyDir(): string | undefined {
+		return this.#secrets.keyDir;
 	}
 
 	/** Open the user's saved-secret store only when listing, saving, or introducing a reference. */
@@ -13871,7 +13880,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 			// Journaled where the billed message exists, so a fork that ends in a
 			// provider error still records its spend before rejecting.
-			onUsage: message => this.#reportTitleUsage(usageOwner, "title-fork", message),
+			onUsage: message => {
+				const obfuscator = this.#obfuscator;
+				const safeMessage = obfuscator?.obfuscates()
+					? obfuscator.withOutputRedaction(() => maskAssistantMessage(obfuscator, message))
+					: message;
+				this.#reportTitleUsage(usageOwner, "title-fork", safeMessage);
+			},
 			signal: AbortSignal.any([signal, AbortSignal.timeout(TITLE_FORK_TIMEOUT_MS)]),
 		})
 			.then(
@@ -14063,27 +14078,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (titleSignal.aborted || costGate.check()) return null;
 		// The title request carries user text, so it follows this session's own credential
 		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
+		const sendObfuscator = this.#obfuscator;
+		const wasObfuscating = sendObfuscator?.obfuscates() === true;
+		const rawSystemPrompt = customSystemPrompt ?? this.#titleSystemPrompt;
+		const [safeFirstMessage, safeSystemPrompt] = obfuscateTextsWithBoundary(sendObfuscator, [
+			firstMessage,
+			rawSystemPrompt,
+		]);
 		const title = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
 			generateSessionTitle(
-				this.#providerBoundary.obfuscateText(firstMessage) ?? firstMessage,
+				safeFirstMessage,
 				this.#modelRegistry,
 				this.settings,
 				sessionId,
 				this.model,
 				provider => buildSessionMetadata(sessionId, provider, this.#modelRegistry.authStorage),
-				customSystemPrompt ?? this.#titleSystemPrompt,
+				safeSystemPrompt,
 				titleSignal,
 				parentSessionId,
-				(message, prompt) => {
+				(message, promptText) => {
 					costGate.record(message.usage.cost.total);
-					this.#reportTitleUsage(usageOwner, "title", message, prompt);
+					const safeMessage =
+						wasObfuscating && sendObfuscator?.hasSecrets()
+							? sendObfuscator.withOutputRedaction(() => maskAssistantMessage(sendObfuscator, message))
+							: message;
+					const safePrompt =
+						wasObfuscating && sendObfuscator?.hasSecrets()
+							? sendObfuscator.withOutputRedaction(() => sendObfuscator.obfuscate(promptText))
+							: promptText;
+					this.#reportTitleUsage(usageOwner, "title", safeMessage, safePrompt);
 				},
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
-		return !titleSignal.aborted && this.sessionId === parentSessionId && title !== null
-			? (this.#providerBoundary.obfuscateText(title) ?? title)
-			: null;
+		if (titleSignal.aborted || this.sessionId !== parentSessionId || title === null) return null;
+		if (wasObfuscating && sendObfuscator?.hasSecrets()) {
+			return sendObfuscator.withOutputRedaction(() => sendObfuscator.obfuscate(title));
+		}
+		return this.#providerBoundary.obfuscateText(title) ?? title;
 	}
 
 	/**
@@ -17053,6 +17085,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
 			trigger: "rewind",
+			extraDrafts: [selectedEntry],
 		});
 		return { selectedText, selectedImages, cancelled: !completed };
 	}
@@ -17070,7 +17103,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
+		options: {
+			trigger: SessionForkTrigger;
+			copyArtifacts?: boolean;
+			requireIdleFor?: string;
+			extraDrafts?: readonly unknown[];
+		},
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
 		const requireIdleFor = options.requireIdleFor;
@@ -17151,7 +17189,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(this.#obfuscator, retainedBranch, options?.extraDrafts),
+				);
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -17271,6 +17313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
+			const safeQuestion = this.#providerBoundary.obfuscateText(question) ?? question;
 			try {
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
@@ -17280,7 +17323,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
 				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
-				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
+				const retainedBranch = this.sessionManager.getBranch();
+				await this.#secrets.load(
+					retainedBranch,
+					collectRetainedInheritedSecrets(this.#obfuscator, retainedBranch, [safeQuestion, assistantMessage]),
+				);
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -17294,7 +17341,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rehydrateCheckpointRewindState();
 			this.sessionManager.appendMessage({
 				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				content: [{ type: "text", text: safeQuestion }, ...(promotedImages ?? [])],
 				attribution: "user",
 				timestamp: Date.now(),
 			});
