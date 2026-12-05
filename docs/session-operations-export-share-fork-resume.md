@@ -539,8 +539,9 @@ session's turn and every running subagent, foreground or background, are cut off
 rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
 the CLI. `restartArgv()` preserves launch configuration flags but strips original
 prompts/`@file` positionals and one-shot session selectors (`--session`,
-`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). It adds
-`--restore <session-file>` only when the session actually exists on disk, so the
+`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). The relaunch
+puts `--restore <session-file>` right after the command, only when the session
+actually exists on disk, so the
 new process goes on with what the teardown cut off exactly as it would after a
 crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
 session restarts fresh.
