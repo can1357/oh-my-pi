@@ -18,6 +18,7 @@ import { ensureManagedVenv } from "../eval/py/venv";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { downloadFile } from "../downloads/file";
 import { ghidraHostSupported, ghidraNativesPlatform } from "./platform";
+import { windowedVenvPython } from "./windowed-python";
 
 /** Pinned release whose PyGhidra and Java APIs are supported by the worker. */
 export const GHIDRA_RELEASE = {
@@ -350,7 +351,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 		const version = wheel?.match(/^pyghidra-(.+)-py3-none-any\.whl$/)?.[1];
 		if (!version) throw new DisasmUnavailableError(`PyGhidra bundled wheel is missing: ${dist}`);
 		status = "installing PyGhidra (waiting for installation lock)";
-		return await withDownload(
+		const python = await withDownload(
 			"PyGhidra",
 			async tracker =>
 				ensureManagedVenv(
@@ -371,6 +372,8 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 				),
 			{ detail: "waiting for installation lock" },
 		);
+		// Windows: run workers without a console (see `windowedVenvPython`).
+		return process.platform === "win32" ? await windowedVenvPython(python) : python;
 	} catch (error) {
 		throw unavailable("PyGhidra", error);
 	} finally {
