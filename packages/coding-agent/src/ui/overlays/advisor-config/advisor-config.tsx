@@ -33,10 +33,12 @@ import {
 	ADVISOR_REVIEW_MODES,
 	ADVISOR_SYNC_BACKLOG_MODES,
 	ADVISOR_SYNC_END_MODES,
+	ADVISOR_SYNC_TIMEOUT_MAX_MS,
 	ADVISOR_SYNC_WAIT_CAP_MS,
 	type AdvisorConfig,
 	type AdvisorConfigScope,
 	formatCompactQuota,
+	isAdvisorSyncTimeoutMs,
 	type WatchdogConfigDoc,
 } from "../../../advisor/advisor-config-types";
 import { getThinkingLevelMetadata, parseThinkingLevel } from "../../../thinking/levels";
@@ -730,8 +732,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const submitSyncTimeout = (current: Extract<Screen, { k: "sync-timeout" }>): void => {
 		const text = current.line.text.trim();
 		const timeoutMs = text === "" ? undefined : Number(text);
-		if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)) {
-			cb.notify("Sync timeout must be a positive number of milliseconds, or empty to inherit.");
+		if (timeoutMs !== undefined && !isAdvisorSyncTimeoutMs(timeoutMs)) {
+			cb.notify(
+				`Sync timeout must be a whole number of milliseconds from 1 to ${ADVISOR_SYNC_TIMEOUT_MAX_MS}, or empty to inherit.`,
+			);
 			return;
 		}
 		edit(doc => {
@@ -1018,7 +1022,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					changed = true;
 				} else if (event.item === "syncTimeoutMs" && (typeof value === "number" || value === null)) {
 					// `null` clears the override: the advisor follows advisor.syncTimeoutMs.
-					if (value !== null && (!Number.isSafeInteger(value) || value < 1)) return;
+					if (value !== null && !isAdvisorSyncTimeoutMs(value)) return;
 					edit(() => {
 						advisor.syncTimeoutMs = value ?? undefined;
 					});
@@ -1209,6 +1213,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						k: "number",
 						value: advisor.syncTimeoutMs ?? deps.syncTimeoutMs ?? ADVISOR_SYNC_WAIT_CAP_MS,
 						min: 1,
+						max: ADVISOR_SYNC_TIMEOUT_MAX_MS,
 						step: 1000,
 					},
 				},

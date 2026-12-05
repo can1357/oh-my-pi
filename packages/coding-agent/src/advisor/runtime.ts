@@ -325,7 +325,9 @@ export class AdvisorRuntime {
 	#promptInFlight: Promise<void> | undefined;
 	/** True while the drain awaits batch collection (context maintenance). */
 	#collecting = false;
-	/** Set by {@link supersede} for the batch collecting or in flight: it is held, not reviewed. */
+	/** True while the drain awaits the host's recovery of a failed batch (credential rotation, model fallback, cooldown). */
+	#recovering = false;
+	/** Set by {@link supersede} for the batch collecting, in flight, or recovering: it is held, not reviewed. */
 	#superseded = false;
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
@@ -498,14 +500,16 @@ export class AdvisorRuntime {
 
 	/**
 	 * Cancel every review of the work captured so far that has not judged it:
-	 * queued, collecting, or in flight (its advisor turn is aborted and rolled
-	 * back, so it emits nothing). `keepInFlight` spares the review in flight —
-	 * the one whose verdict is being delivered. Cancelled deltas return to held,
-	 * so the next dispatching boundary reviews them together with newer work.
-	 * Returns whether a review was cancelled.
+	 * queued, collecting, in flight (its advisor turn is aborted and rolled
+	 * back, so it emits nothing), or failed and awaiting recovery (the recovery
+	 * wait is abandoned and the batch is not retried). `keepInFlight` spares the
+	 * review in flight — the one whose verdict is being delivered. Cancelled
+	 * deltas return to held, so the next dispatching boundary reviews them
+	 * together with newer work. Returns whether a review was cancelled.
 	 */
 	supersede(keepInFlight = false): boolean {
-		const inFlight = !keepInFlight && (this.#collecting || this.#promptInFlight !== undefined);
+		const recovering = !keepInFlight && this.#recovering;
+		const inFlight = recovering || (!keepInFlight && (this.#collecting || this.#promptInFlight !== undefined));
 		if (!inFlight && this.#pending.length === 0) return false;
 		this.#backlog = Math.max(0, this.#backlog - this.#pending.reduce((sum, delta) => sum + delta.turns, 0));
 		this.#held = [
@@ -519,6 +523,7 @@ export class AdvisorRuntime {
 				this.agent.abort("advisor review superseded");
 			} catch {}
 		}
+		if (recovering) this.#iterationAbort?.abort("advisor review superseded");
 		this.#notifyWaiters();
 		return true;
 	}
@@ -1644,6 +1649,7 @@ export class AdvisorRuntime {
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
+								this.#recovering = true;
 								refusalRecovered =
 									(await raceWithSignal(
 										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
@@ -1654,10 +1660,16 @@ export class AdvisorRuntime {
 							}
 						} catch (hookErr) {
 							logger.debug("advisor onTurnError hook failed after refusal", { err: String(hookErr) });
+						} finally {
+							this.#recovering = false;
 						}
 						if (this.#epoch !== epoch) continue;
 						if (this.#sessionTransitionPaused) {
 							this.#pending.unshift(...popped);
+							continue;
+						}
+						if (this.#superseded) {
+							this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 							continue;
 						}
 						if (refusalRecovered) {
@@ -1685,6 +1697,7 @@ export class AdvisorRuntime {
 						continue;
 					}
 					let recovered = false;
+					this.#recovering = true;
 					try {
 						recovered =
 							(await raceWithSignal(
@@ -1693,9 +1706,16 @@ export class AdvisorRuntime {
 							)) === true;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
+					} finally {
+						this.#recovering = false;
 					}
 					if (this.#sessionTransitionPaused) {
 						this.#pending.unshift(...popped);
+						continue;
+					}
+					// Superseded while recovering: the cancelled review is held, never retried.
+					if (this.#superseded && this.#epoch === epoch) {
+						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
 						continue;
 					}
 					if (err instanceof AdvisorOutputQuarantinedError) {

@@ -11,6 +11,17 @@ export const ADVISOR_SYNC_END_MODES = ["off", "on", "strict"] as const;
 /** Longest wall-clock wait of a capped advisor sync: `syncBacklog`'s numeric modes and `syncEnd: on`. */
 export const ADVISOR_SYNC_WAIT_CAP_MS = 30_000;
 
+/**
+ * Largest accepted sync wait cap: the longest delay `setTimeout` honors (2^31 - 1 ms, about 24.8 days).
+ * A longer one overflows and fires at once, ending the wait immediately.
+ */
+export const ADVISOR_SYNC_TIMEOUT_MAX_MS = 2_147_483_647;
+
+/** Whether `value` is an accepted sync wait cap: a whole number of ms from 1 to {@link ADVISOR_SYNC_TIMEOUT_MAX_MS}. */
+export function isAdvisorSyncTimeoutMs(value: unknown): value is number {
+	return Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= ADVISOR_SYNC_TIMEOUT_MAX_MS;
+}
+
 export const ADVISOR_SESSION_SCOPES = ["main", "subagent", "all"] as const;
 
 export type AdvisorReviewMode = (typeof ADVISOR_REVIEW_MODES)[number];
@@ -38,7 +49,7 @@ export interface AdvisorConfig {
 	syncBacklog?: AdvisorSyncBacklog;
 	/** Hold the final reply for this advisor's review; omitted inherits `advisor.syncEnd`, `off` opts out. */
 	syncEnd?: AdvisorSyncEnd;
-	/** Wall-clock cap in ms of this advisor's capped sync waits; omitted inherits `advisor.syncTimeoutMs`. */
+	/** Wall-clock cap in ms (1 to {@link ADVISOR_SYNC_TIMEOUT_MAX_MS}) of this advisor's capped sync waits; omitted inherits `advisor.syncTimeoutMs`. */
 	syncTimeoutMs?: number;
 	/** Which session kinds this advisor attaches to (`main`, `subagent`, or `all`; defaults to `all`). */
 	scope?: AdvisorSessionScope;
