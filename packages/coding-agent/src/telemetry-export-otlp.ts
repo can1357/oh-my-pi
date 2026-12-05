@@ -31,10 +31,12 @@ import {
 	type Logger as OtelLogger,
 	type Meter,
 	metrics,
+	propagation,
 	SeverityNumber,
 	trace,
 } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
@@ -178,6 +180,12 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 			});
 			trace.setGlobalTracerProvider(traceProvider);
 			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+			// Outbound provider requests carry the active span's `traceparent`
+			// (see `@oh-my-pi/pi-ai/utils/trace-propagation`), so one trace spans
+			// omp's `chat` span and whatever the gateway or relay records
+			// server-side. The default global propagator is a no-op composite, so
+			// installing W3C trace context is what activates propagation.
+			propagation.setGlobalPropagator(new W3CTraceContextPropagator());
 		}
 
 		if (signalConfig.metric) {
