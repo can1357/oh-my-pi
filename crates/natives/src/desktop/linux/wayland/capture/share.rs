@@ -504,7 +504,9 @@ impl KeptShare {
 	/// an output can move under a kept stream. So validation opens a new stream
 	/// and compares: on an unchanged layout the kept stream stays, with the
 	/// frame it holds, since a new one gets no frame on a still screen until
-	/// something changes; on a changed one the new stream replaces it.
+	/// something changes; on a changed one, or a kept stream that has closed,
+	/// the new stream replaces it. A kept stream that fails to answer stays:
+	/// its next capture closes it if it is broken.
 	fn geometry_with(
 		&mut self,
 		open: impl FnOnce() -> CoreResult<Live>,
@@ -512,15 +514,20 @@ impl KeptShare {
 		let fresh = open()?;
 		let frame = fresh.request(false)?.ok_or_else(stream_closed)?;
 		let geometry = PortalGeometry::new(fresh.position, fresh.size, frame.width, frame.height);
-		let unchanged = self.live.as_ref().is_some_and(|live| {
-			live.position == fresh.position
-				&& live.size == fresh.size
-				&& matches!(
-					live.request(false),
-					Ok(Some(kept)) if (kept.width, kept.height) == (frame.width, frame.height)
-				)
-		});
-		if !unchanged {
+		let changed = match self.live.as_ref() {
+			None => true,
+			Some(live) if live.closed() => true,
+			Some(live) => {
+				live.position != fresh.position
+					|| live.size != fresh.size
+					|| match live.request(false) {
+						Ok(Some(kept)) => (kept.width, kept.height) != (frame.width, frame.height),
+						Ok(None) => true,
+						Err(_) => false,
+					}
+			},
+		};
+		if changed {
 			self.live = (!fresh.closed()).then_some(fresh);
 		}
 		Ok(geometry)
@@ -775,6 +782,29 @@ mod tests {
 		let expected = PortalGeometry::new(Some((1920, 0)), Some((1, 1)), 1, 1);
 		assert_eq!(format!("{geometry:?}"), format!("{expected:?}"));
 		assert_eq!(share.live.as_ref().and_then(|live| live.position), Some((1920, 0)));
+	}
+
+	/// Coordinate validation keeps a kept stream that fails its geometry
+	/// request on an unchanged portal layout: a new stream on a still screen
+	/// holds no frame, so swapping it in would time out the next capture.
+	#[test]
+	fn validation_keeps_a_kept_stream_that_fails_to_answer() {
+		let mut share = KeptShare {
+			live: Some(replying((0, 0), |pixels| {
+				if pixels {
+					Ok(frame())
+				} else {
+					Err(DesktopError::capture_failed("busy"))
+				}
+			})),
+		};
+		share
+			.geometry_with(|| Ok(opened_on_a_still_screen((0, 0))))
+			.unwrap();
+		let (captured, _) = share
+			.capture_with(|| unreachable!("the kept stream answers"))
+			.expect("the kept stream's frame");
+		assert!(captured.image.is_some());
 	}
 
 	/// Coordinate validation on an unchanged layout keeps the kept stream, so
