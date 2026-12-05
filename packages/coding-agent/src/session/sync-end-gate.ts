@@ -8,11 +8,18 @@
  * reply also keeps its `turn_end` and stays unsaved until the advisor review
  * decides: {@link SyncEndGate.reveal} saves and replays it as if it had just
  * finished; {@link SyncEndGate.replace} saves it as a `replaced_draft` entry
- * and drops its events, so no listener ever sees the draft's text.
+ * and keeps its events back while the rewrite runs. A rewrite that ends
+ * complete leaves the draft unseen; a run that ends without one replays the
+ * draft as written ({@link SyncEndGate.endRun}), so the user always gets a reply.
+ *
+ * The loop's events carry copies of one message (`message_end` a snapshot,
+ * `turn_end` and `agent_end` the loop's own object), so a held or replaced
+ * reply is matched by its persistence key, never by reference.
  */
-import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
+import type { AgentEvent, AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
+import { sessionMessagePersistenceKey } from "./turn-persistence";
 
 /** What the working row says while a reply is held: written, reviewed, or rewritten. */
 export type SyncEndPhase = "writing" | "reviewing" | "revising";
@@ -34,7 +41,7 @@ export interface SyncEndHeldReply {
 export interface SyncEndGateHost {
 	/** Whether a final reply starting now could be held. */
 	armed(): boolean;
-	/** The session's transcript generation; a save never lands in a session that replaced it. */
+	/** The session's transcript identity: a held reply never lands in, or shows on, a transcript that replaced its own. */
 	generation(): number;
 	/** Deliver held events to every listener, in order, as if they had just happened. */
 	replay(events: readonly AgentEvent[]): void;
@@ -44,18 +51,49 @@ export interface SyncEndGateHost {
 	persistDraft(message: AssistantMessage, generation: number): void;
 }
 
+/**
+ * A reply that stands on its own: a clean stop with text and no tool call. A rewrite
+ * replaces its draft only once one exists; transcripts fold a draft only before one.
+ */
+export function isCompleteReply(message: AssistantMessage): boolean {
+	if (message.stopReason !== "stop") return false;
+	let text = false;
+	for (const block of message.content) {
+		if (block.type === "toolCall") return false;
+		if (block.type === "text" && block.text.trim().length > 0) text = true;
+	}
+	return text;
+}
+
 interface Held {
 	readonly events: AgentEvent[];
 	readonly generation: number;
 	reply?: SyncEndHeldReply;
 }
 
+/** A draft {@link SyncEndGate.replace} saved, while its rewrite runs. */
+interface Revising {
+	readonly draft: AssistantMessage;
+	readonly key: string | undefined;
+	/** The draft's events, replayed if the run ends without a complete rewrite. */
+	readonly events: AgentEvent[];
+	readonly generation: number;
+	/** A complete rewrite ended: the draft stays unseen. */
+	rewritten: boolean;
+}
+
+/** Whether `message` is (a copy of) `reply`. */
+function sameReply(message: AgentMessage, reply: AssistantMessage, key: string | undefined): boolean {
+	return message === reply || (key !== undefined && sessionMessagePersistenceKey(message) === key);
+}
+
 export class SyncEndGate {
 	readonly #host: SyncEndGateHost;
 	#held: Held | undefined;
+	#revising: Revising | undefined;
+	/** Keys of drafts replaced in the open run: run and loop ends list them for no listener. */
+	readonly #replacedKeys = new Set<string>();
 	#phase: SyncEndPhase | undefined;
-	/** The draft {@link replace} saved, while its rewrite runs. */
-	#revisingDraft: AssistantMessage | undefined;
 	readonly #listeners = new Set<(update: SyncEndUpdate) => void>();
 
 	constructor(host: SyncEndGateHost) {
@@ -67,9 +105,9 @@ export class SyncEndGate {
 		return this.#phase;
 	}
 
-	/** The draft a rewrite is replacing now; undefined once the run ends. */
+	/** The draft a rewrite is replacing now; undefined once the rewrite completes or the run ends. */
 	get revisingDraft(): AssistantMessage | undefined {
-		return this.#revisingDraft;
+		return this.#revising?.draft;
 	}
 
 	/** The ended final reply under review, if any. */
@@ -82,9 +120,10 @@ export class SyncEndGate {
 		return this.#held !== undefined;
 	}
 
-	/** Whether `message` is held: a reply listeners have not seen. */
-	holds(message: AssistantMessage): boolean {
-		return this.#held?.reply?.message === message;
+	/** Whether `message` (or a copy of it) is held: a reply listeners have not seen. */
+	holds(message: AgentMessage): boolean {
+		const reply = this.#held?.reply?.message;
+		return reply !== undefined && sameReply(message, reply, sessionMessagePersistenceKey(reply));
 	}
 
 	/**
@@ -93,6 +132,17 @@ export class SyncEndGate {
 	 * so the caller's event follows it in order.
 	 */
 	hold(event: AgentEvent): boolean {
+		const revising = this.#revising;
+		if (revising) {
+			// The replaced draft's own turn end stays with its events: no listener gets a turn without its message.
+			if (event.type === "turn_end" && sameReply(event.message, revising.draft, revising.key)) {
+				revising.events.push(event);
+				return true;
+			}
+			if (event.type === "message_end" && event.message.role === "assistant" && isCompleteReply(event.message)) {
+				revising.rewritten = true;
+			}
+		}
 		const held = this.#held;
 		if (!held) {
 			if (event.type !== "message_start" || event.message.role !== "assistant" || !this.#host.armed()) return false;
@@ -101,7 +151,10 @@ export class SyncEndGate {
 			return true;
 		}
 		if (held.reply) {
-			if (event.type !== "turn_end" || event.message !== held.reply.message) return false;
+			const reply = held.reply.message;
+			if (event.type !== "turn_end" || !sameReply(event.message, reply, sessionMessagePersistenceKey(reply))) {
+				return false;
+			}
 			held.events.push(event);
 			return true;
 		}
@@ -126,36 +179,92 @@ export class SyncEndGate {
 		return false;
 	}
 
-	/** Show what is held as written: an ended reply is saved first. */
+	/**
+	 * Show what is held as written: an ended reply is saved first. A hold from a transcript the
+	 * session has since replaced is dropped: it belongs to no conversation listeners now show.
+	 */
 	reveal(): void {
 		const held = this.#held;
 		if (!held) return;
 		this.#held = undefined;
+		this.setPhase(this.#revising ? "revising" : undefined);
+		if (held.generation !== this.#host.generation()) return;
 		if (held.reply) this.#host.persist(held.reply.message, held.generation);
-		this.setPhase(undefined);
 		this.#host.replay(held.events);
 	}
 
-	/** The review asked for a rewrite: save the held reply as a replaced draft and drop its events. */
+	/**
+	 * The review asked for a rewrite: save the held reply as a replaced draft, ahead of the
+	 * rewrite request, and keep its events back until the rewrite completes or the run ends.
+	 */
 	replace(): void {
-		const reply = this.#held?.reply;
-		const generation = this.#held?.generation;
-		if (!reply || generation === undefined) return;
+		const held = this.#held;
+		const reply = held?.reply;
+		if (!held || !reply) return;
 		this.#held = undefined;
-		this.#host.persistDraft(reply.message, generation);
+		const key = sessionMessagePersistenceKey(reply.message);
+		this.#host.persistDraft(reply.message, held.generation);
+		this.#revising = {
+			draft: reply.message,
+			key,
+			events: held.events,
+			generation: held.generation,
+			rewritten: false,
+		};
+		if (key !== undefined) this.#replacedKeys.add(key);
 		this.#phase = "revising";
-		this.#revisingDraft = reply.message;
 		this.#notify({ phase: "revising", replacedDraft: reply.message });
 	}
 
-	/** The run ended: anything still held shows as written, and the working row takes its default back. */
+	/** A model loop ended: anything still held shows as written; a completed rewrite ends its phase. */
 	end(): void {
 		this.reveal();
-		this.setPhase(undefined);
+		if (this.#revising?.rewritten) this.#revising = undefined;
+		this.setPhase(this.#revising ? "revising" : undefined);
+	}
+
+	/**
+	 * The run ended. A rewrite that never completed (an interrupt, a provider error, a request
+	 * that never ran) leaves the draft it replaced as the reply: it shows as written, before the
+	 * run's end. Returns the run end's `messages` without the drafts that stay replaced.
+	 */
+	endRun(messages: AgentMessage[]): AgentMessage[] {
+		this.end();
+		const revising = this.#revising;
+		if (revising) {
+			this.#revising = undefined;
+			if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
+			this.setPhase(undefined);
+			if (revising.generation === this.#host.generation()) this.#host.replay(revising.events);
+		}
+		const shown = this.shown(messages);
+		this.#replacedKeys.clear();
+		return shown;
+	}
+
+	/** `messages` as listeners see them: without a draft replaced in this run. */
+	shown(messages: AgentMessage[]): AgentMessage[] {
+		if (this.#replacedKeys.size === 0) return messages;
+		return messages.filter(message => {
+			const key = sessionMessagePersistenceKey(message);
+			return key === undefined || !this.#replacedKeys.has(key);
+		});
+	}
+
+	/**
+	 * The session stops hearing the loop (a session transition, `/compact`, disposal): no end
+	 * reaches the gate any more. The streaming reply and a running rewrite are dropped (the
+	 * transcript a transition rebuilds shows the saved draft as the reply). An ended reply stays
+	 * held: the abort that follows every detach shows it ({@link end}) before the transcript changes.
+	 */
+	detach(): void {
+		if (this.#held && !this.#held.reply) this.#held = undefined;
+		this.#revising = undefined;
+		this.#replacedKeys.clear();
+		if (!this.#held) this.setPhase(undefined);
 	}
 
 	setPhase(phase: SyncEndPhase | undefined): void {
-		if (phase !== "revising") this.#revisingDraft = undefined;
 		if (phase === this.#phase) return;
 		this.#phase = phase;
 		this.#notify({ phase });

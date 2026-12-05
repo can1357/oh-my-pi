@@ -203,7 +203,7 @@ export class SessionFocusController {
 			let shown: ShownByRebuild | undefined;
 			this.ctx.unsubscribe = target.subscribe(event => {
 				const arrival = ++arrivals;
-				const streamMessage = target.agent.state.streamMessage;
+				const streamMessage = target.shownStreamMessage;
 				return this.#runSerialized(generation, async () => {
 					if (shown?.(event, arrival)) return;
 					if (event.type === "message_start" && event.message.role === "assistant") {
@@ -329,7 +329,8 @@ export class SessionFocusController {
 		// Read and queued in one tick: every event up to `liveRead` runs before the restore, every
 		// later one after it.
 		const liveRead = arrivals();
-		const live = target.agent.state.streamMessage;
+		// The reply as listeners saw it: one `advisor.syncEnd` holds is drawn when its events replay.
+		const live = target.shownStreamMessage;
 		const running = target.activeToolExecutionUpdates();
 		const restored = this.#runSerialized(generation, async () => {
 			if (live?.role === "assistant") await restoreAssistant(live);

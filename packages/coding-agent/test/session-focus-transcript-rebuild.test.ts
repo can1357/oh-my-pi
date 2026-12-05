@@ -189,6 +189,9 @@ function makeSession(
 			return messages;
 		},
 		modelMentions: [],
+		get shownStreamMessage() {
+			return liveMessage;
+		},
 		agent: {
 			get state() {
 				return { streamMessage: liveMessage };

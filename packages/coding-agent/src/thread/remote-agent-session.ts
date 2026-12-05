@@ -567,6 +567,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#notify("emitIrcRelayObservation", record);
 	}
 
+	/** The mirror's stream follows forwarded session events and the home session's shown stream: already gated. */
+	get shownStreamMessage(): AgentMessage | null {
+		return this.#state.streamMessage;
+	}
+
 	activeToolExecutionUpdates(): readonly ToolExecutionUpdateEvent[] {
 		return [...this.#activeUpdates.values()];
 	}

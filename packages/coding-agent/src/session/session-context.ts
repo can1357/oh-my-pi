@@ -31,6 +31,7 @@ import {
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { isCompleteReply } from "./sync-end-gate";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
@@ -1008,8 +1009,9 @@ export function buildSessionContext(
 		}
 	}
 
-	// A replaced draft folds once a later reply on this branch replaces it, or while the live
-	// session rewrites it; a branch ending before the rewrite shows it as the reply it was.
+	// A replaced draft folds once a later complete reply on this branch replaces it, or while the
+	// live session rewrites it. A branch ending before the rewrite, or on a rewrite that never
+	// completed (interrupted, failed), shows it as the reply it was.
 	if (options?.transcript) {
 		let laterReply = false;
 		for (let i = messages.length - 1; i >= 0; i--) {
@@ -1019,7 +1021,7 @@ export function buildSessionContext(
 				const { replacedDraft: _folded, ...reply } = message;
 				messages[i] = reply;
 			}
-			laterReply = true;
+			if (isCompleteReply(message)) laterReply = true;
 		}
 	}
 	return {
