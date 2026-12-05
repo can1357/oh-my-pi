@@ -212,6 +212,10 @@ function listRows(
 	const ids: (string | undefined)[] = [];
 	const sessions = term.sessions;
 	const showDetails = budget >= 2;
+	/** Lines drawn above a row: its family heading and the splits it leads out of. */
+	const contextLines = (row: SessionsLookRow): number =>
+		(row.heading ? 1 + Number(showDetails) : 0) +
+		(row.splits?.reduce((sum, split) => sum + 1 + Number(showDetails && Boolean(split.detail)), 0) ?? 0);
 	const selectedIndex = Math.max(
 		0,
 		sessions.findIndex(row => row.path === selectedId),
@@ -235,10 +239,10 @@ function listRows(
 		last?.key === key ? last.start : undefined,
 		i => {
 			const row = at(i);
-			const splits = row.splits?.reduce((sum, split) => sum + 1 + Number(showDetails && Boolean(split.detail)), 0);
-			return (
-				1 + Number(showDetails && Boolean(row.detail)) + (row.heading ? 1 + Number(showDetails) : 0) + (splits ?? 0)
-			);
+			const main = 1 + Number(showDetails && Boolean(row.detail));
+			const context = contextLines(row);
+			// The selected row's context gives way to its own lines when it would not fit (see below).
+			return main + (i === selectedIndex ? Math.min(context, Math.max(0, budget - main)) : context);
 		},
 	);
 	if (last?.start !== start || last.key !== key) state.set({ start, key });
@@ -262,26 +266,29 @@ function listRows(
 	};
 	for (let i = start; i < end; i++) {
 		const row = at(i);
+		// The family heading and the splits the row leads out of, drawn above it.
+		const context: string[] = [];
 		if (row.heading) {
 			const heading = row.heading;
-			rows.push(`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`);
-			ids.push(row.id);
-			if (showDetails) {
-				rows.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
-				ids.push(row.id);
-			}
+			context.push(`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`);
+			if (showDetails) context.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
 		}
 		// A family's tree sits indented under its heading.
 		const indent = row.shape ? "  " : "";
 		for (const split of row.splits ?? []) {
 			const guide = graphRow(theme, split.shape.cells, false, true);
-			rows.push(`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`);
-			ids.push(row.id);
+			context.push(`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`);
 			if (showDetails && split.detail) {
 				const below = laneGuide(theme, split.shape);
-				rows.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
-				ids.push(row.id);
+				context.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
 			}
+		}
+		// A selected row taller than the list keeps its own lines and the context nearest them.
+		const own = 1 + Number(showDetails && Boolean(row.detail));
+		const kept = i === selectedIndex ? Math.min(context.length, Math.max(0, budget - own)) : context.length;
+		for (const line of context.slice(context.length - kept)) {
+			rows.push(line);
+			ids.push(row.id);
 		}
 		const lead = `${i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  "}${indent}`;
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";

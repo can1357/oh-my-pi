@@ -114,6 +114,51 @@ describe("session listing model", () => {
 		expect(turnSplit?.kind === "split" ? turnSplit.children[3] : undefined).not.toHaveProperty("first");
 	});
 
+	it("parts a fork that went back to the start from the family before any prompt", async () => {
+		const storage = new MemorySessionStorage();
+		const message = (id: string, parentId: string | null, role: "user" | "assistant", text: string): string =>
+			JSON.stringify({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2026-06-27T00:00:00.000Z",
+				message:
+					role === "user"
+						? { role, content: text, timestamp: 0 }
+						: { role, content: [{ type: "text", text }], stopReason: "stop", timestamp: 0 },
+			});
+		const write = (name: string, lines: string[]): string => {
+			storage.writeTextSync(`${SESSION_DIR}/${name}.jsonl`, `${[header(name), ...lines].join("\n")}\n`);
+			return `${SESSION_DIR}/${name}.jsonl`;
+		};
+		const start = [message("u1", null, "user", "start"), message("a1", "u1", "assistant", "ok")];
+		const base = write("base", [
+			...start,
+			message("u2", "a1", "user", "one"),
+			message("a2", "u2", "assistant", "ok"),
+		]);
+		const other = write("other", [
+			...start,
+			message("u3", "a1", "user", "two"),
+			message("a3", "u3", "assistant", "ok"),
+		]);
+		// Rewound to before the first prompt: it shares no entry with the others.
+		const restart = write("restart", [
+			message("u9", null, "user", "begin again"),
+			message("a9", "u9", "assistant", "ok"),
+		]);
+		const tree = await readFamilyTree([base, other, restart], storage);
+		// A regression files the restart under “after start”, a prompt it never saw.
+		expect(tree).toMatchObject({
+			kind: "split",
+			children: [
+				{ kind: "split", prompt: "start" },
+				{ kind: "leaf", sessions: [restart], first: "begin again" },
+			],
+		});
+		expect(tree).not.toHaveProperty("prompt");
+	});
+
 	it("names the last assistant reply's provider/model, not a later switch or a trailing prompt", async () => {
 		const sessions = await scan([
 			"pending",

@@ -165,6 +165,127 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
+	/** A leaf of a hand-built family tree. */
+	const leafOf = (
+		session: SessionSelectorEntry,
+		first: string,
+		more: SessionSelectorEntry[] = [],
+	): FamilyTreeNode => ({
+		kind: "leaf",
+		sessions: [session.path, ...more.map(other => other.path)],
+		first,
+		reply: `${first} reply`,
+		midTurn: false,
+	});
+
+	it("keeps the selected leaf's own line in sight when its splits outgrow the list", async () => {
+		// The root's branch leads out of seven splits, one per turn: more lines than a short terminal lists.
+		let deep: FamilyTreeNode = leafOf(base, "deep end");
+		for (let turn = 6; turn >= 1; turn--) deep = { kind: "split", prompt: `turn ${turn}`, children: [deep] };
+		const tree: FamilyTreeNode = {
+			kind: "split",
+			prompt: "turn 0",
+			children: [deep, leafOf(first, "first leaf"), leafOf(second, "second leaf"), leafOf(edited, "edited leaf")],
+		};
+		const loaded = Promise.resolve(tree);
+		const selector = mountSessionSelector({ sessions: ALL, loadFamilyTree: () => loaded }, { rows: 11 });
+		try {
+			selector.press("down", "alt+e");
+			await loaded;
+			selector.press("up", "up");
+			const cursor = selector
+				.screen()
+				.split("\n")
+				.find(line => line.includes("deep end"));
+			// A regression draws the heading and splits and cuts the session's own line, cursor and all.
+			expect(cursor).toContain("❯");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
+	it("folds a family with a pinned member back onto the row it stood on, not the pinned one", () => {
+		const selector = mountSessionSelector({ sessions: ALL, pinnedIds: new Set([first.id]) });
+		try {
+			// Pinned `first` lists on top; the family's row (newest unpinned: `second`) stays in place.
+			selector.press("down", "down", "alt+e", "alt+e");
+			expect(selector.enter()?.id).toBe("second");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
+	it("keeps the tree of a family's newest members when an older read lands last", async () => {
+		const complete = Promise.withResolvers<readonly SessionSelectorEntry[]>();
+		const reads: PromiseWithResolvers<FamilyTreeNode | undefined>[] = [];
+		const selector = mountSessionSelector({
+			sessions: ALL.filter(session => session !== second),
+			completeSessions: complete.promise,
+			loadFamilyTree: () => {
+				reads.push(Promise.withResolvers());
+				return reads.at(-1)!.promise;
+			},
+		});
+		try {
+			selector.press("down", "alt+e");
+			// The full listing adds `second` while the first read is in flight: the family is read again.
+			complete.resolve(ALL);
+			await complete.promise;
+			selector.screen();
+			expect(reads).toHaveLength(2);
+			const full: FamilyTreeNode = {
+				kind: "split",
+				prompt: "base ask",
+				children: [
+					leafOf(base, "base leaf"),
+					leafOf(first, "first leaf"),
+					leafOf(second, "second leaf"),
+					leafOf(edited, "edited leaf"),
+				],
+			};
+			reads[1]!.resolve(full);
+			await reads[1]!.promise;
+			const stale: FamilyTreeNode = {
+				...full,
+				children: (full.children as FamilyTreeNode[]).filter((_, i) => i !== 2),
+			};
+			reads[0]!.resolve(stale);
+			await reads[0]!.promise;
+			// A regression keeps the stale tree, which misses `second`, and falls back to the session tree.
+			expect(selector.screen()).toContain("second leaf");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
+	it("shows the current session for its copies on their shared leaf", async () => {
+		// `first` (the current session) and the newer `second` hold the same conversation.
+		const tree: FamilyTreeNode = {
+			kind: "split",
+			prompt: "base ask",
+			children: [leafOf(base, "base leaf"), leafOf(second, "shared leaf", [first]), leafOf(edited, "edited leaf")],
+		};
+		const loaded = Promise.resolve(tree);
+		const selector = mountSessionSelector({
+			sessions: ALL,
+			currentSessionPath: first.path,
+			loadFamilyTree: () => loaded,
+		});
+		try {
+			// The picker opens on the current session, which stands for the family.
+			selector.press("alt+e");
+			await loaded;
+			const shared = selector
+				.screen()
+				.split("\n")
+				.find(line => line.includes("shared leaf"));
+			// A regression shows the newest copy, so the current session drops out of the list.
+			expect(shared).toContain("current");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
 	it("dates a family's row by its newest branch when it stands for the older current session", () => {
 		const selector = mountSessionSelector({
 			sessions: ALL,
