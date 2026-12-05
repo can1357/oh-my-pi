@@ -883,3 +883,65 @@ async fn timeout_and_nohup_default_path_is_for_the_program_and_its_environment()
 	}
 	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// `execvp` runs in a new process, which has no shell hash table: with
+/// `PATH` absent from the program's environment, `timeout` and `nohup`
+/// search `execvp`'s default search path for a name the shell has hashed.
+/// Here the shell hashes a shadow `getconf` by running it once, then stops
+/// exporting `PATH`. Every case runs before the check, so a failure lists
+/// each one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_default_path_bypasses_the_hash_table() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let shadow = tempfile::tempdir().unwrap();
+	let getconf = shadow.path().join("getconf");
+	std::fs::write(&getconf, "#!/bin/sh\necho SHADOW\n").unwrap();
+	std::fs::set_permissions(&getconf, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let shadow_dir = shadow.path().display();
+	let want = "SHADOW\n/bin:/usr/bin\n";
+
+	let mut wrong = Vec::new();
+	for wrapper in ["timeout 5", "nohup"] {
+		let cmd = format!("PATH={shadow_dir}; getconf; export -n PATH; {wrapper} getconf PATH");
+		let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+		let ran = run(&mut s, &cmd).await;
+		let got = (ran.status, ran.stdout.as_str());
+		if got != (0, want) {
+			wrong.push(format!("{cmd}: {got:?}, stderr={:?}", ran.stderr));
+		}
+	}
+	assert!(wrong.is_empty(), "want (0, {want:?}), got:\n{}", wrong.join("\n"));
+}
+
+/// The wrapper's direct lookup uses `execvp`'s default search path once:
+/// when it finds `command` or `exec`, the name that builtin looks up next
+/// keeps the shell's rule, so with `PATH` unset `command mycmd` and
+/// `exec mycmd` under a wrapper run `./mycmd`, as they do outside one.
+/// Every case runs before the check, so a failure lists each one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_default_path_is_used_once_by_the_direct_lookup() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let mycmd = dir.path().join("mycmd");
+	std::fs::write(&mycmd, "#!/bin/sh\necho CWD\n").unwrap();
+	std::fs::set_permissions(&mycmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	let mut wrong = Vec::new();
+	for wrapper in ["timeout 5", "nohup"] {
+		for builtin in ["command", "exec"] {
+			let cmd = format!("unset PATH; {wrapper} {builtin} mycmd");
+			let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+			let ran = run(&mut s, &cmd).await;
+			let got = (ran.status, ran.stdout.as_str());
+			if got != (0, "CWD\n") {
+				wrong.push(format!("{cmd}: {got:?}, stderr={:?}", ran.stderr));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "want (0, \"CWD\\n\"), got:\n{}", wrong.join("\n"));
+}

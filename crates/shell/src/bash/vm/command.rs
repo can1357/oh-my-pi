@@ -2020,6 +2020,13 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				other => break other.into(),
 			}
 		};
+		// The run's direct lookup uses `execvp`'s default once
+		// ([`default_path_lookup`]): unless it searches for the name it was
+		// given, it clears the run's mark here, so the name that `command`,
+		// `builtin` or `exec` looks up next keeps bash's rule.
+		if !(via == Via::Plain && target.is_path_search()) && default_path_lookup(vp) {
+			default_path_used(vp);
+		}
 		let s = st(vp);
 		s.target = Some(target);
 		s.via_command = matches!(via, Via::Command | Via::CommandP);
@@ -2039,10 +2046,21 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			.assigns
 			.iter()
 			.any(|(n, _)| n.as_slice() == b"PATH" || (windows && n.as_slice() == b"PATHEXT"));
+		// The wrapper's own program, the lookup of its `"$@"`, with `PATH`
+		// absent from the program's environment
+		// ([`super::Script::default_path`]): `execvp`'s default search path,
+		// as GNU's `timeout` and `nohup` search, and no hash table (lookup
+		// and insertion), as for a temporary `PATH`: `execvp` runs in a new
+		// process, which has none. Only the run's direct lookup uses it, once
+		// ([`default_path_lookup`]): a name that `command`, `builtin` or
+		// `exec` looks up after it, and one in `eval`, `source`, a function
+		// or a trap the wrapper runs, keeps bash's rule. Windows has no
+		// `execvp` default.
+		let execvp_default = !windows && default_path_lookup(vp);
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
-			let hashed = if preferred || std_path || temp_path {
+			let hashed = if preferred || std_path || temp_path || execvp_default {
 				None
 			} else {
 				match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
@@ -2065,19 +2083,6 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
-					// The wrapper's own program, the lookup of its `"$@"`, with
-					// `PATH` absent from the program's environment
-					// ([`super::Script::default_path`]): `execvp`'s default
-					// search path, as GNU's `timeout` and `nohup` search. Only
-					// that lookup runs with no frame but its run's script: one
-					// in `eval`, `source`, a function or a trap the wrapper runs
-					// keeps bash's rule. Windows has no `execvp` default.
-					let execvp_default = !windows
-						&& vp.runs.front().is_some_and(|run| run.default_path)
-						&& vp
-							.frames
-							.iter()
-							.all(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }));
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
 					} else if execvp_default {
@@ -2121,15 +2126,21 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		} else {
 			None
 		};
+		// The direct lookup has used `execvp`'s default once its search ends;
+		// a search still pending keeps the mark for the turn that resumes it.
+		if execvp_default && !matches!(found, Some(Search::Pending(_))) {
+			default_path_used(vp);
+		}
 		let flow = match found {
 			None => None,
 			Some(Search::Found(path)) => {
 				sc.io().search = None;
 				// bash hashes every command it finds in PATH (not with a
-				// temporary PATH).
+				// temporary PATH, nor in `execvp`'s default).
 				// zsh `pathdirs` names (with a slash) are not hashed.
 				if !preferred
 					&& !temp_path
+					&& !execvp_default
 					&& (vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !name.contains(&b'/'))
 					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
 						.unwrap_or(true)
@@ -2202,6 +2213,27 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		k.emit_op_at(cx, vp, op.node, data, t_ns);
 	}
 	None
+}
+
+/// This lookup is the run's direct one, with `execvp`'s default still to use
+/// ([`super::Script::default_path`]): the run's mark is set, and no frame
+/// but the run's script is on the stack. `eval` and `source` push a script
+/// frame of their own, a function call a function frame and a trap a trap
+/// frame, while the scopes the subshell copies from its caller and a prefix
+/// assignment's or a builtin's temporary scope push none.
+fn default_path_lookup(vp: &Vproc) -> bool {
+	vp.runs.front().is_some_and(|run| run.default_path)
+		&& vp
+			.frames
+			.iter()
+			.all(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }))
+}
+
+/// The run's direct lookup is done: later lookups keep bash's rule.
+fn default_path_used(vp: &mut Vproc) {
+	if let Some(run) = vp.runs.front_mut() {
+		run.default_path = false;
+	}
 }
 
 /// Prefix assignments as variables of a temporary or function scope; in

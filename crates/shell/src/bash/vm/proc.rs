@@ -840,7 +840,8 @@ pub struct Run {
 	pub env:               Vec<(BString, BString)>,
 	pub started:           bool,
 	pub exit_trap_started: bool,
-	/// [`Script::default_path`](super::Script::default_path).
+	/// [`Script::default_path`](super::Script::default_path), cleared once the
+	/// run's direct lookup has used it.
 	pub default_path:      bool,
 }
 
