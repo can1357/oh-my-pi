@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `retry.fallbackRevertPolicy: cache-expiry`, which returns to the primary model only once the prompt cache the fallback's last turn left has gone cold, so the primary does not re-read the whole conversation uncached ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
