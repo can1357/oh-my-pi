@@ -23,6 +23,7 @@
 - Fixed auto-compaction, native compaction instructions, and advisor loops bypassing session secret boundaries ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
 - Fixed judge requests and Spotlight Cloud ranking payloads sending unredacted secrets ([#21860](https://github.com/can1357/oh-my-pi/pull/21860) by [@asuffield](https://github.com/asuffield))
 - Fixed secret leaks across eval egress, Cursor/MCP bridges, ACP approval events, local tool routing, and auxiliary LLM calls ([#21861](https://github.com/can1357/oh-my-pi/pull/21861) by [@asuffield](https://github.com/asuffield))
+- Fixed secret leaks in memory backends and preserved scoped secret grants across session lifecycle transitions ([#21862](https://github.com/can1357/oh-my-pi/pull/21862) by [@asuffield](https://github.com/asuffield))
 - Separated the automatic thinking marker from the resolved thinking-level icon in the status line ([#22512](https://github.com/can1357/oh-my-pi/pull/22512) by [@akainth015](https://github.com/akainth015)).
 - Corrected the environment variable guide: `PI_NO_SYNC_OUTPUT` disables synchronized terminal output only when set to `1`, and unused terminal flags are no longer listed ([#22538](https://github.com/can1357/oh-my-pi/pull/22538) by [@eggpeat](https://github.com/eggpeat)).
 - When a response stream stalls, recovery now preserves text already shown and discards unfinished tool calls ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).

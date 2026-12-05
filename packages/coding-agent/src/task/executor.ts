@@ -111,6 +111,9 @@ import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { buildSecretObfuscator, loadSecrets } from "../secrets";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -1585,6 +1588,7 @@ interface RunMonitorArgs {
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
 	journalTaskLabel?: CompletionJournal;
+	obfuscator?: SecretObfuscator;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
@@ -2183,6 +2187,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			args.parentActiveModelPattern,
 			args.parentActiveProvider,
 			args.journalTaskLabel,
+			args.obfuscator,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
@@ -5618,6 +5623,16 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
+	const secretsMode = cfgSecretsEnabled.get(settings);
+	const obfuscator = isSecretsPasteEnabled(secretsMode)
+		? await buildSecretObfuscator({
+				cwd,
+				agentDir: settings.getAgentDir(),
+				keyDir: options.inheritedSecretKeyDir,
+				includeScanner: isSecretsScannerEnabled(secretsMode),
+				namedSecrets: options.inheritedNamedSecrets,
+			})
+		: undefined;
 	const monitor = createSubagentRunMonitor({
 		index,
 		id,
@@ -5630,6 +5645,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,
+		obfuscator,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,
@@ -5993,6 +6009,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 								signal: abortSignal,
 								onUsage: usage => judgmentUsage.push(usage),
 								telemetry: subagentTelemetry,
+								obfuscator,
 							}),
 						));
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
@@ -6031,6 +6048,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Rebuilding an equivalent session from the same JSONL file re-invokes
 			// createAgentSession with this spec (same agent id, tools, model, system
 			// prompt, artifacts dir) — only the SessionManager and settings differ.
+			const inheritedSecretEntries =
+				worktree !== undefined && isSecretsScannerEnabled(cfgSecretsEnabled.get(settings))
+					? await loadSecrets(cwd, settings.getAgentDir())
+					: undefined;
 			const sessionSpec: SubagentSessionSpec = {
 				options: {
 					cwd: effectiveCwd,
@@ -6047,6 +6068,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
+					inheritedSecretEntries,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
