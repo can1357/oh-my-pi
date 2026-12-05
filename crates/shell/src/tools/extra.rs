@@ -732,7 +732,9 @@ fn failed(error: &io::Error) -> Option<Candidate> {
 /// search passed over it (`ENOTDIR`: an entry that is a file), else
 /// `ENOENT`. On Linux, a script's `#!` interpreter counts too, through
 /// [`executable`]. An entry of `PATH_MAX` bytes or more is passed over and
-/// leaves the search as it was ([`crate::sys::execvp_skips`]).
+/// leaves the search as it was ([`crate::sys::execvp_skips`]). A relative
+/// entry whose `cwd`-prefixed candidate reaches `PATH_MAX` only because of
+/// `cwd` is passed over as missing ([`cwd_overlong`]).
 fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf> {
 	let mut denied = false;
 	// The last candidate's error, unless it was a missing file.
@@ -741,7 +743,12 @@ fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf
 		if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
 			continue;
 		}
-		match executable(cwd.join(dir).join(name), cwd) {
+		let candidate = cwd.join(&dir).join(name);
+		if cwd_overlong(&dir, name, candidate.as_os_str().as_encoded_bytes().len()) {
+			last = None;
+			continue;
+		}
+		match executable(candidate, cwd) {
 			Some(Candidate::Runs(file)) => return Ok(file),
 			Some(Candidate::Denied) => denied = true,
 			Some(Candidate::Refused(errno)) => return Err(io::Error::from_raw_os_error(errno)),
@@ -750,6 +757,42 @@ fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf
 		}
 	}
 	Err(crate::sys::execvp_end(denied, last))
+}
+
+/// Whether `cwd.join(dir).join(name)` (of `joined_len` bytes) reached
+/// [`crate::sys::PATH_MAX`] only because this engine prefixed a relative
+/// `PATH` entry `dir` with `cwd`, while `dir.join(name)` itself neither
+/// reaches `PATH_MAX` nor holds a component over Unix's `NAME_MAX` (255). On
+/// Unix, `stat` on the joined path then fails with `ENAMETOOLONG` that
+/// `execvp` would not see; the search passes over the candidate as `main` did
+/// instead of ending at 126.
+#[cfg(unix)]
+fn cwd_overlong(dir: &std::path::Path, name: &OsStr, joined_len: usize) -> bool {
+	// Linux and macOS `NAME_MAX`.
+	const NAME_MAX: usize = 255;
+
+	if dir.is_absolute() || joined_len < crate::sys::PATH_MAX {
+		return false;
+	}
+	let dir_bytes = dir.as_os_str().as_encoded_bytes();
+	let name_bytes = name.as_encoded_bytes();
+	let rel_len = if dir_bytes.is_empty() {
+		name_bytes.len()
+	} else if dir_bytes.ends_with(b"/") {
+		dir_bytes.len() + name_bytes.len()
+	} else {
+		dir_bytes.len() + 1 + name_bytes.len()
+	};
+	rel_len < crate::sys::PATH_MAX
+		&& name_bytes.len() <= NAME_MAX
+		&& dir_bytes
+			.split(|&b| b == b'/')
+			.all(|part| part.len() <= NAME_MAX)
+}
+
+#[cfg(not(unix))]
+const fn cwd_overlong(_dir: &std::path::Path, _name: &OsStr, _joined_len: usize) -> bool {
+	false
 }
 
 /// The executable file `path` as Linux's `execve` takes its `#!`
