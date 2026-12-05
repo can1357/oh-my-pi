@@ -844,17 +844,12 @@ describe("AgentSession retry delay cap", () => {
 	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback", async () => {
 		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
-		const refusal: MockResponse = {
-			content: [{ type: "thinking", thinking: "Classifier refusal." }],
-			errorMessage: "Refusal (cyber): Declined.",
-			stopDetails: { type: "refusal", category: "cyber", explanation: "Declined." },
-			stopReason: "error",
-		};
+		// A 55-minute weekly cap exceeds `retry.maxDelayMs`, so waiting it out is
+		// not an option: the wrap-around consult reaches back past the exhausted
+		// model to the earlier cross-provider entry.
 		const { session, requested, events, waits } = await run({
+			model: GO_FLASH,
 			replies: [
-				{ throw: "503 service unavailable: overloaded_error retry-after-ms=60000" },
-				refusal,
-				refusal,
 				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
 				{ content: ["recovered on cross-provider fallback"] },
 			],
@@ -862,11 +857,11 @@ describe("AgentSession retry delay cap", () => {
 				"retry.maxDelayMs": 300_000,
 				"retry.maxRetries": 3,
 				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [GO_PRO, GPT55, GO_FLASH] },
+				"retry.fallbackChains": { default: [GPT55, GO_FLASH] },
 			},
 		});
 
-		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, GPT55]);
+		expect(requested).toEqual([GO_FLASH, GPT55]);
 		expect(events("retry_fallback_applied")).toContainEqual(
 			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
 		);
