@@ -28,9 +28,15 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(2);
 	// The split notes the branches leaving it, so the hidden one still shows: a regression drops the note.
 	expect(ui.node("el", `session-${fork}`).p.title).toContain("2 branches");
-	// The split parts after the first answer: a click outlines its turn. A regression ignores the click.
+	// It also marks them in the graph: a stub off its ring.
+	expect(ui.node("el", "stub")).toBeDefined();
+	const highlighted = () =>
+		ui.children(ui.node("el", "graph-rows")).findIndex(row => String(row.p.class).includes(" sel"));
+	expect(highlighted()).toBe(1);
+	// The split parts after the first answer: a click outlines its turn and the highlight follows it there.
 	ui.click("el", `session-${fork}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(1);
+	expect(highlighted()).toBe(0);
 	// The current branch's end outlines its own turn again.
 	ui.click("el", `session-${manager.getLeafId()}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(3);
