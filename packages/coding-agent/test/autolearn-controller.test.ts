@@ -18,7 +18,11 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type AutoLearnCaptureRunnerOptions, createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
+import {
+	type AutoLearnCaptureRunnerOptions,
+	type AutoLearnCaptureStop,
+	createAutoLearnCaptureRunner,
+} from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -271,7 +275,7 @@ describe("isolated auto-learn capture", () => {
 	}
 
 	type CaptureOptions = Partial<
-		Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "createSessionId" | "settings">
+		Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "onCaptureStopped" | "createSessionId" | "settings">
 	> & {
 		onCreate?: (options: AgentOptions) => void;
 	};
@@ -696,59 +700,47 @@ describe("isolated auto-learn capture", () => {
 
 	it("stops a capture whose model keeps repeating the same learn call", async () => {
 		const learnCall = { type: "toolCall", name: "learn", arguments: { memory: "Capture complete; stop." } } as const;
-		const watchdog = new AbortController();
-		const mock = createMockModel({
-			handler: () => {
-				if (mock.calls.length >= 20) watchdog.abort(new Error("capture never stopped"));
-				return { content: [".", learnCall] };
-			},
-		});
+		const mock = createMockModel({ handler: () => ({ content: [".", learnCall] }) });
 		const execute = spyFunction(async () => ({ content: text("Lesson stored.") }));
 		const learnTool = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }), execute });
-		const sourceAgent = source(mock, [learnTool, manageSkillTool]);
-		const runCapture = captureRunner(mock.stream, sourceAgent, [learnTool, manageSkillTool], {
+		const stops: AutoLearnCaptureStop[] = [];
+		const runCapture = captureRunner(mock.stream, source(mock, [learnTool]), [learnTool], {
 			settings: Settings.isolated({ "model.toolCallLoopGuard.threshold": 3 }),
+			onCaptureStopped: stop => stops.push(stop),
 		});
-
-		await runCapture("Automated capture prompt", watchdog.signal);
-
-		expect(watchdog.signal.aborted).toBe(false);
-		expect(mock.calls).toHaveLength(3);
-		expect(execute).toHaveBeenCalledTimes(3);
-	});
-
-	it("stops a capture at ten model turns even when its tool calls keep changing", async () => {
-		const lessons = ["Capture complete; stop.", "Capture done; stop.", "Capture done. No further action."];
-		let turn = 0;
-		const mock = createMockModel({
-			handler: () => {
-				const lesson = lessons[Math.floor(turn / 2) % lessons.length];
-				if (turn === 12) return { content: ["End of script."] };
-				const body = `Lesson revision ${++turn}`;
-				return {
-					content: [
-						turn % 2 === 1
-							? { type: "toolCall", name: "learn", arguments: { memory: `${lesson} ${body}` } }
-							: {
-									type: "toolCall",
-									name: "manage_skill",
-									arguments: { action: "update", name: "capture", body },
-								},
-					],
-				};
-			},
-		});
-		const learn = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }) });
-		const manage = tool("manage_skill", "Manage reusable skills", {
-			parameters: type({ action: "'update'", name: "string", body: "string" }),
-		});
-		const tools = [learn, manage];
-		const runCapture = captureRunner(mock.stream, source(mock, tools), tools);
 
 		await runCapture("Automated capture prompt");
 
-		expect(mock.calls).toHaveLength(10);
+		expect(mock.calls).toHaveLength(3);
+		expect(execute).toHaveBeenCalledTimes(3);
+		expect(stops).toEqual([{ reason: "repeated-tool-call", toolName: "learn", count: 3 }]);
 	});
+
+	it.each([
+		{ label: "the default ten", settings: {}, requests: 10 },
+		{ label: "autolearn.maxTurns", settings: { "autolearn.maxTurns": 4 }, requests: 4 },
+	])(
+		"stops a capture whose calls never repeat at $label model requests, with the loop guard off",
+		async ({ settings, requests }) => {
+			let turn = 0;
+			const mock = createMockModel({
+				handler: () => ({
+					content: [{ type: "toolCall", name: "learn", arguments: { memory: `Lesson ${++turn}` } }],
+				}),
+			});
+			const learn = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }) });
+			const stops: AutoLearnCaptureStop[] = [];
+			const runCapture = captureRunner(mock.stream, source(mock, [learn]), [learn], {
+				settings: Settings.isolated({ ...settings, "model.toolCallLoopGuard.enabled": false }),
+				onCaptureStopped: stop => stops.push(stop),
+			});
+
+			await runCapture("Automated capture prompt");
+
+			expect(mock.calls).toHaveLength(requests);
+			expect(stops).toEqual([{ reason: "turn-limit", turns: requests }]);
+		},
+	);
 });
 
 describe("buildAutoLearnInstructions", () => {
