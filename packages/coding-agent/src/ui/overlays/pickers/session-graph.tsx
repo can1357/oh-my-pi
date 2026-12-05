@@ -15,6 +15,12 @@ import css from "./session-graph.css" with { type: "text" };
 const GRAPH_LANES = 16;
 /** Lane colors in the stylesheet (Tern's git palette), cycled left to right. */
 const GRAPH_COLORS = 10;
+/**
+ * A row's click and double-click actions. Tern turns `select` and `activate` into events of their own
+ * rather than `action` events, so the row uses names of its own.
+ */
+const PICK_ACT = "pick-branch";
+const RESUME_ACT = "resume-branch";
 
 /** One session of the graph, top to bottom as the list shows the family. */
 export interface SessionGraphRow {
@@ -76,8 +82,10 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 							tag="div"
 							class={`sg-row c${node % GRAPH_COLORS}${row.path === selected ? " sel" : ""}`}
 							title={[row.prompt, row.reply].filter(Boolean).join(" → ") || row.title}
-							actions={{ click: "select", dblclick: "activate" }}
-							onAction={act => props.onPick(row.path, act === "activate")}
+							actions={{ click: PICK_ACT, dblclick: RESUME_ACT }}
+							onAction={act => {
+								if (act === PICK_ACT || act === RESUME_ACT) props.onPick(row.path, act === RESUME_ACT);
+							}}
 						>
 							<el key="lanes" tag="div" class={`sg-lanes n${lanes}`}>
 								{laneParts(row.shape, row.current)}

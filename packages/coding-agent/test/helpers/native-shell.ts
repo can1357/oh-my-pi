@@ -165,13 +165,16 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 			const sheets = tern.sent("s") as { name: string; css: string }[];
 			return new Map(sheets.map(sheet => [sheet.name, sheet.css]));
 		},
-		/** Only a click actually advertised by the rendered control can be dispatched. */
-		click(kind: string, key: string) {
+		/**
+		 * Only a click actually advertised by the rendered control can be dispatched. Like Tern, `select` and
+		 * `activate` arrive as events of their own, not `action` events.
+		 */
+		click(kind: string, key: string, trigger: "click" | "dblclick" = "click") {
 			const { id, p } = node(kind, key);
-			const actions = p.actions;
-			if (!actions || typeof actions !== "object" || !("click" in actions) || typeof actions.click !== "string")
-				throw new Error(`${id} has no click action`);
-			send({ ev: "action", sf, id, act: actions.click });
+			const act = (p.actions as Record<string, unknown> | undefined)?.[trigger];
+			if (typeof act !== "string") throw new Error(`${id} has no ${trigger} action`);
+			if (act === "select" || act === "activate") send({ ev: act, sf, id, item: "" });
+			else send({ ev: "action", sf, id, act });
 		},
 		type(text: string) {
 			term.feed(text);
