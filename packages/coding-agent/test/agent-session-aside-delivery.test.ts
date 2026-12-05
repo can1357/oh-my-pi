@@ -360,6 +360,23 @@ describe("AgentSession aside delivery", () => {
 		expect(sent(mock, 0)).toContain("IDLE_ASIDE_BODY");
 	});
 
+	// #21768: a kept-alive subagent's agent-initiated turn ran unobserved, so its result never reached the parent.
+	it("an agent-initiated turn on an idle session is observed until it ends", async () => {
+		const { session } = createSession();
+		const events: string[] = [];
+		session.setIrcWakeTurnObserver(records => {
+			events.push(`start:${JSON.stringify(records).includes("ADVISOR_NOTE")}`);
+			return async () => {
+				events.push("finish");
+			};
+		});
+		await session.sendCustomMessage(extAside("ADVISOR_NOTE"), { triggerTurn: true });
+		await session.waitForIdle();
+		await session.waitForTurnObservations();
+
+		expect(events).toEqual(["start:true", "finish"]);
+	});
+
 	it("two asides sent back to back to an idle session both reach the model, in order", async () => {
 		const { session, mock } = createSession();
 		await Promise.all([
