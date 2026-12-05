@@ -27,6 +27,7 @@ cp permission-gate.ts ~/.omp/agent/hooks/pre/
 | `qna.tsx`                | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
 | `status-line.ts`         | Shows plain-text turn progress in the footer via `ctx.ui.setStatus()`          |
 | `handoff.tsx`            | Transfer context to a new focused session via `/handoff <goal>`                |
+| `mergeseal.ts`           | Opt-in portable `Agent-Certificate-Portable` trailer on git commits (off by default; requires `OMP_MERGESEAL` and `mergeseal` on PATH) |
 
 ## Writing Hooks
 
