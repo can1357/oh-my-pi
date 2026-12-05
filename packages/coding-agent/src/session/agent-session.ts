@@ -17748,7 +17748,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param outputPath Optional output path
 	 * @param useUserThemes Bundle the dark and light TUI themes selected in settings
 	 */
-	async exportToHtml(outputPath?: string, useUserThemes = false): Promise<string> {
+	async exportToHtml(
+		outputPath?: string,
+		useUserThemes = false,
+		options?: { obfuscator?: SecretObfuscator },
+	): Promise<string> {
 		// Lazy import: the export module embeds the HTML template and pre-built
 		// tool renderers as text; only `/export` should pay that load.
 		const { exportSessionToHtml } = await import("../export/html");
@@ -17761,6 +17765,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						light: cfgThemeLight.get(this.settings),
 					}
 				: undefined,
+			obfuscator: options?.obfuscator,
 		});
 	}
 
