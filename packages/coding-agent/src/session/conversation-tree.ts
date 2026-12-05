@@ -102,79 +102,111 @@ export interface SessionTreeLike {
 	readonly children: readonly SessionTreeLike[];
 }
 
+const BOOKKEEPING_ENTRIES: Readonly<Record<string, true>> = {
+	label: true,
+	custom: true,
+	model_change: true,
+	model_usage: true,
+	thinking_level_change: true,
+	service_tier_change: true,
+	sampling_change: true,
+	title_change: true,
+	credential_pin: true,
+	session_init: true,
+	ttsr_injection: true,
+	mode_change: true,
+	reset_boundary: true,
+};
+
+/** Whether this entry records settings or accounting rather than continuing the conversation. */
+export function isBookkeepingEntry(type: string): boolean {
+	return BOOKKEEPING_ENTRIES[type] === true;
+}
+
+/** Raw entry lookup and conversation ends, excluding paths that only add bookkeeping. */
+export interface SessionConversationIndex<Node extends SessionTreeLike = SessionTreeLike> {
+	readonly nodes: ReadonlyMap<string, Node>;
+	readonly parentOf: ReadonlyMap<string, string | null>;
+	readonly bookkeepingOnly: ReadonlySet<string>;
+	readonly ends: readonly string[];
+	readonly activeEnd: string | null;
+	readonly currentLeafId: string | null;
+}
+
 /**
- * The conversation tree of one session's entry tree: every leaf of it (and the current leaf, when the session
- * moved back without a new entry), the current branch first, keyed by leaf entry id.
+ * Index the session's branches without treating bookkeeping-only subtrees as continuations.
+ * Bookkeeping on the way to a real entry stays in its path, so selectors can still land on it.
  */
-export function sessionConversationTree(
-	roots: readonly SessionTreeLike[],
+export function indexSessionConversation<Node extends SessionTreeLike & { readonly children: readonly Node[] }>(
+	roots: readonly Node[],
 	currentLeafId: string | null,
-): ConversationNode | undefined {
-	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
-}
-
-/** An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). */
-interface EntryTreeWalk {
-	readonly parentOf: Map<string, string | null>;
-	readonly entryOf: Map<string, ConversationEntry>;
-	readonly leaves: string[];
-}
-
-/** Walks an entry tree iteratively: a long linear session nests thousands of entries deep. */
-function walkEntryTree(roots: readonly SessionTreeLike[]): EntryTreeWalk {
+): SessionConversationIndex<Node> {
 	const parentOf = new Map<string, string | null>();
-	const entryOf = new Map<string, ConversationEntry>();
-	const leaves: string[] = [];
-	const unvisited = roots.map(root => ({ node: root, parent: null as string | null }));
-	for (let next = unvisited.pop(); next; next = unvisited.pop()) {
-		const { node, parent } = next;
-		parentOf.set(node.entry.id, parent);
-		entryOf.set(node.entry.id, node.entry);
-		if (node.children.length === 0) leaves.push(node.entry.id);
-		for (let index = node.children.length - 1; index >= 0; index--)
-			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
+	const ordered: Node[] = [];
+	const pending = [...roots].reverse();
+	for (const root of roots) parentOf.set(root.entry.id, null);
+	for (let node = pending.pop(); node; node = pending.pop()) {
+		ordered.push(node);
+		for (let index = node.children.length - 1; index >= 0; index--) {
+			const child = node.children[index]!;
+			parentOf.set(child.entry.id, node.entry.id);
+			pending.push(child);
+		}
 	}
-	return { parentOf, entryOf, leaves };
+
+	const nodes = new Map<string, Node>();
+	const bookkeepingOnly = new Set<string>();
+	const ends: string[] = [];
+	for (let index = ordered.length - 1; index >= 0; index--) {
+		const node = ordered[index]!;
+		const { id, type } = node.entry;
+		nodes.set(id, node);
+		if (node.children.some(child => !bookkeepingOnly.has(child.entry.id))) continue;
+		if (isBookkeepingEntry(type)) bookkeepingOnly.add(id);
+		else ends.push(id);
+	}
+
+	let activeEnd = currentLeafId;
+	while (activeEnd !== null) {
+		const node = nodes.get(activeEnd);
+		if (node && !isBookkeepingEntry(node.entry.type)) break;
+		activeEnd = parentOf.get(activeEnd) ?? null;
+	}
+	ends.reverse();
+	if (activeEnd !== null) {
+		const at = ends.indexOf(activeEnd);
+		if (at >= 0) ends.splice(at, 1);
+		ends.unshift(activeEnd);
+	}
+	return { nodes, parentOf, bookkeepingOnly, ends, activeEnd, currentLeafId };
 }
 
-/**
- * How many branch ends of an entry tree each entry has at or under it: its leaves, and the current leaf when the
- * session moved back onto an entry with descendants (an end of its own, as in {@link sessionConversationPaths}).
- */
-export function sessionLeafCounts(
-	roots: readonly SessionTreeLike[],
-	currentLeafId: string | null,
-): Map<string, number> {
-	const { parentOf, leaves } = walkEntryTree(roots);
-	if (currentLeafId !== null && parentOf.has(currentLeafId) && !leaves.includes(currentLeafId))
-		leaves.push(currentLeafId);
+/** How many conversation ends each entry has under it, including a current branch rewound to a split. */
+export function sessionLeafCounts({ parentOf, ends }: SessionConversationIndex): Map<string, number> {
 	const counts = new Map<string, number>();
-	for (const leaf of leaves)
-		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
+	for (const end of ends)
+		for (let id: string | null | undefined = end; id; id = parentOf.get(id))
 			counts.set(id, (counts.get(id) ?? 0) + 1);
 	return counts;
 }
 
-/** The paths of {@link sessionConversationTree}: one per leaf of the entry tree, the current branch first. */
-export function sessionConversationPaths(
-	roots: readonly SessionTreeLike[],
-	currentLeafId: string | null,
-): ConversationPath[] {
-	const { parentOf, entryOf, leaves } = walkEntryTree(roots);
-	if (currentLeafId !== null && entryOf.has(currentLeafId) && !leaves.includes(currentLeafId))
-		leaves.push(currentLeafId);
-	const current = new Set<string>();
-	for (let id: string | null | undefined = currentLeafId; id; id = parentOf.get(id)) current.add(id);
-	leaves.sort((a, b) => Number(current.has(b)) - Number(current.has(a)));
+/** One path per conversation end, with the current branch first and keyed by its actual session leaf. */
+export function sessionConversationPaths({
+	nodes,
+	parentOf,
+	ends,
+	activeEnd,
+	currentLeafId,
+}: SessionConversationIndex): ConversationPath[] {
 	const steps = new Map<string, ConversationStep>();
-	return leaves.map(leaf => {
+	return ends.map(end => {
 		const path: ConversationStep[] = [];
-		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id)) {
+		for (let id: string | null | undefined = end; id; id = parentOf.get(id)) {
 			let step = steps.get(id);
-			if (!step) steps.set(id, (step = conversationStep(entryOf.get(id)!)));
+			if (!step) steps.set(id, (step = conversationStep(nodes.get(id)!.entry)));
 			path.push(step);
 		}
-		return { key: leaf, steps: path.reverse() };
+		return { key: end === activeEnd ? (currentLeafId ?? end) : end, steps: path.reverse() };
 	});
 }
 

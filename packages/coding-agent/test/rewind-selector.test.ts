@@ -11,8 +11,11 @@ import { KeybindingsManager, setKeybindings } from "@oh-my-pi/pi-coding-agent/co
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BranchVariantPath } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/rewind-selector";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
+import { siblingBranchPaths } from "../src/modes/view-model/overlays/rewind-variants";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
 const UP = "\x1b[A";
@@ -219,6 +222,27 @@ describe("RewindSelector", () => {
 		// Up from the prompt reaches the reply above it; Down never lands on the empty turn.
 		rewind.press(ENTER, UP, DOWN, DOWN, ENTER);
 		expect(rewind.selected).toEqual(["u2", "u2"]);
+	});
+
+	it("shows a sibling's reply past a late model_usage leaf", () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+		const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
+		const siblingPrompt = manager.appendMessage({ role: "user", content: "sibling prompt", timestamp: 3 });
+		const sibling = { ...createAssistantMessage("sibling reply"), timestamp: 4 };
+		manager.appendMessage(sibling);
+		manager.branch(fork);
+		manager.appendMessage({ role: "user", content: "active prompt", timestamp: 5 });
+		manager.appendMessage({ ...createAssistantMessage("active reply"), timestamp: 6 });
+		const { api, provider, model, usage } = sibling;
+		manager.appendModelUsage(
+			{ purpose: "composer-prediction", api, provider, model, usage, stopReason: "stop" },
+			{ sessionId: manager.getSessionId(), parentId: siblingPrompt },
+		);
+		const entries = manager.getBranch().filter((entry): entry is SessionMessageEntry => entry.type === "message");
+		const rewind = mount({ entries, siblingPaths: id => siblingBranchPaths(manager.getTree(), id) });
+		rewind.press(UP, RIGHT);
+		expect(rewind.screen()).toContain("sibling reply");
 	});
 
 	it("outlines exactly the selected block with dotted verticals", () => {

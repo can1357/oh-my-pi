@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { SessionManager } from "../../../src/session/session-manager";
 import { mountTreeSelector, treeListRows } from "../../helpers/tree-selector";
-import { messageChain, messageNode } from "../../helpers/ucodingagen12";
+import { assistantMessage, messageChain, messageNode, treeNode } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -49,6 +50,45 @@ describe("/tree Branches tab", () => {
 		expect(rows.some(row => row.includes("user: add tests"))).toBe(true);
 	});
 
+	it("shows one flat conversation when composer predictions journal usage off the active path", () => {
+		const manager = SessionManager.inMemory();
+		for (let turn = 1; turn <= 4; turn++) {
+			const parentId = manager.appendMessage({ role: "user", content: "hi", timestamp: turn });
+			const reply = assistantMessage([{ type: "text", text: `hello ${turn}` }]);
+			const replyId = manager.appendMessage(reply);
+			const { api, provider, model, usage } = reply;
+			manager.appendModelUsage(
+				{ purpose: "composer-prediction", api, provider, model, usage, stopReason: "stop" },
+				{ sessionId: manager.getSessionId(), parentId: turn < 4 ? parentId : replyId },
+			);
+		}
+		const term = mountTreeSelector({ roots: manager.getTree(), currentLeafId: manager.getLeafId() });
+		try {
+			const defaultScreen = term.screen();
+			const columns = new Set(
+				defaultScreen.flatMap(row => {
+					const match = /(?:user: hi|assistant: hello)/.exec(row);
+					return match ? [match.index] : [];
+				}),
+			);
+			term.press("alt+b");
+			const branchScreen = term.screen();
+			expect({
+				entryColumns: columns.size,
+				forks: defaultScreen.filter(row => /[├└]─.*(?:user: hi|assistant: hello)/.test(row)),
+				branchRows: branchScreen.filter(row => /hello 4|after “hi”|nothing new yet/.test(row)),
+			}).toEqual({
+				entryColumns: 1,
+				forks: [],
+				branchRows: [expect.stringContaining("hello 4")],
+			});
+			term.press("alt+a");
+			expect(term.screen().join("\n")).toContain("[model usage: composer-prediction");
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("draws a leaf moved back onto a split as that split's row, opening no lane for it", () => {
 		const { root, answer } = branched();
 		const rows = treeListRows(
@@ -84,8 +124,62 @@ describe("/tree Branches tab", () => {
 		}
 	});
 
+	it("keeps a failed reply and both ask answers as selectable ends of the same turn", () => {
+		const root = messageNode("user", "pick an approach");
+		const failed = treeNode(
+			{ type: "message", message: assistantMessage([], { stopReason: "error", errorMessage: "Timed out" }) },
+			root,
+		);
+		const call = treeNode(
+			{
+				type: "message",
+				message: assistantMessage([{ type: "toolCall", id: "ask", name: "ask", arguments: {} }], {
+					stopReason: "toolUse",
+				}),
+			},
+			root,
+		);
+		const answer = (text: string) =>
+			treeNode(
+				{
+					type: "message",
+					message: {
+						role: "toolResult",
+						toolCallId: "ask",
+						toolName: "ask",
+						content: [{ type: "text", text }],
+						isError: false,
+						timestamp: 1,
+					},
+				},
+				call,
+			);
+		const original = answer("table-driven");
+		const current = answer("property tests");
+		const picked: string[] = [];
+		const term = mountTreeSelector({
+			roots: [root],
+			currentLeafId: current.entry.id,
+			initialFilterMode: "branches",
+			onSelect: id => picked.push(id),
+		});
+		try {
+			term.press("enter");
+			term.press("down");
+			term.press("enter");
+			term.press("end");
+			term.press("enter");
+			expect(picked).toEqual([current.entry.id, original.entry.id, failed.entry.id]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("Alt+B swaps the entry list for the graph and back, the selection following into its branch", () => {
 		const { root, runThem, table } = branched();
+		const tablePrompt = root.children[0]!.children.at(-1)!;
+		treeNode({ type: "model_usage", purpose: "composer-prediction" }, tablePrompt);
+		tablePrompt.children.reverse();
 		const picked: string[] = [];
 		const term = mountTreeSelector(
 			{

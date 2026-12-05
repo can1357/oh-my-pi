@@ -12,6 +12,7 @@ import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { SessionSelector } from "../src/ui/overlays/pickers/session-selector";
 import { TreeSelector } from "../src/ui/overlays/pickers/tree-selector";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { treeNode } from "./helpers/ucodingagen12";
 
 const CTRL_N = "\x0e";
 const CTRL_P = "\x10";
@@ -212,6 +213,13 @@ describe("selector navigation keybindings", () => {
 		expect(mountTree(roots(), "active-branch").press(CTRL_N)).toEqual(["sibling-branch"]);
 	});
 
+	it("does not jump to an earlier turn on a linear conversation with late model usage", () => {
+		setKeybindings(BRANCH_KEYBINDINGS);
+		const root = node("first-turn", [node("second-turn", [node("last-turn")])]);
+		treeNode({ type: "model_usage", purpose: "composer-prediction" }, root);
+		expect(mountTree([root], "last-turn").press(SHIFT_RIGHT, SHIFT_LEFT)).toEqual(["last-turn", "last-turn"]);
+	});
+
 	it.each([
 		[
 			"cycles visible branches through filtered heads",
@@ -253,13 +261,13 @@ describe("selector navigation keybindings", () => {
 	it("recomputes branch targets after the filter changes", () => {
 		setKeybindings(BRANCH_KEYBINDINGS);
 		const tree = mountTree(
-			[node("root", [node("active-branch"), node("model-branch", [], "model")])],
+			[node("root", [node("active-branch"), node("model-head", [node("continued-branch")], "model")])],
 			"active-branch",
 		);
-		tree.press(SHIFT_RIGHT);
-		// Alt+A reveals the model-change branch hidden by the default filter.
+		tree.press(SHIFT_RIGHT, SHIFT_LEFT);
+		// Alt+A reveals the model-change entry at the head of the same branch.
 		tree.layer.handleInput("\x1ba");
-		expect(tree.press(SHIFT_RIGHT)).toEqual(["active-branch", "model-branch"]);
+		expect(tree.press(SHIFT_RIGHT)).toEqual(["continued-branch", "active-branch", "model-head"]);
 	});
 
 	it("uses PageUp and PageDown to move by a visible page in the session tree", () => {

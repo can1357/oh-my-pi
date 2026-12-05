@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test, vi } from "bun:test";
 import { nativeShell } from "../../../helpers/native-shell";
-import { messageChain, messageNode } from "../../../helpers/ucodingagen12";
+import { messageChain, messageNode, treeNode } from "../../../helpers/ucodingagen12";
 import { sessionSelectorFocus } from "../../../../src/ui/overlays/pickers/session-selector";
 import { TreeSelector } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { Shell } from "../../../../src/ui/shell/shell";
@@ -11,7 +11,9 @@ test("in a Tern with program stylesheets, the Branches tab draws the conversatio
 	const root = messageNode("user", "refactor");
 	const fork = messageNode("assistant", "ok", root);
 	const current = messageChain(fork, ["user", "add tests"], ["assistant", "added tests"]);
-	const table = messageChain(fork, ["user", "table-driven"], ["assistant", "rewrote as a table"]);
+	const tablePrompt = messageNode("user", "table-driven", fork);
+	treeNode({ type: "model_usage", purpose: "composer-prediction" }, tablePrompt);
+	const table = messageNode("assistant", "rewrote as a table", tablePrompt);
 	const picked = vi.fn();
 	ui.shell.overlays.show(
 		() => (
@@ -37,4 +39,6 @@ test("in a Tern with program stylesheets, the Branches tab draws the conversatio
 	ui.type("\x1bd");
 	expect(ui.node("picker").p.tab).toBe("default");
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(3);
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: tablePrompt.entry.id });
+	expect(ui.node("el", `session-${table.entry.id}`).p.class).toMatch(/\bsel\b/);
 });
