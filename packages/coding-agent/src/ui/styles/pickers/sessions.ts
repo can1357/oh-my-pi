@@ -6,6 +6,8 @@
  * the fullscreen picker keeps its key hints on the last rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { SessionFamilyShape, SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
 import type { SessionSelectorEntry } from "../../../modes/view-model/overlays/session-selector";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import {
@@ -37,7 +39,10 @@ export type SessionsLookRow = {
 	readonly current: boolean;
 	readonly pinned: boolean;
 	readonly status?: string;
-	readonly fork: boolean;
+	/** What made the session a fork of its parent (`Fork` when unrecorded); absent when it has no parent. */
+	readonly fork?: string;
+	/** Its place in an unfolded family's fork tree. */
+	readonly shape?: SessionFamilyShape;
 };
 
 /** The look's term facts. */
@@ -128,6 +133,53 @@ function scrollColumn(
 	return Array.from({ length: height }, (_, row) => (row >= top && row < top + size ? thumb : track));
 }
 
+/** Lane colors of an unfolded family's graph, cycled left to right as a git graph colors its branches. */
+const LANE_TONES = ["accent", "success", "warning"] as const;
+
+function laneTone(lane: number): (typeof LANE_TONES)[number] {
+	return LANE_TONES[lane % LANE_TONES.length]!;
+}
+
+const GRAPH_GLYPHS: Readonly<Record<Exclude<SessionGraphCell, "node" | "rail" | "blank">, string>> = {
+	across: "boxRound.horizontal",
+	cross: "boxSharp.cross",
+	tee: "boxSharp.teeDown",
+	corner: "boxRound.topRight",
+};
+
+/**
+ * A row of a family's commit-style graph, two cells a lane: the session's node in its lane, rails down the
+ * lanes still running, and a branch-out (`─┬─╮`) from the node to the lanes its forks open, each in the color
+ * of the lane it opens. The current session's node is drawn strong.
+ */
+function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boolean): string {
+	const symbols = theme.symbols;
+	const horizontal = symbols.symbol("boxRound.horizontal");
+	const node = cells.indexOf("node");
+	let out = "";
+	for (let lane = 0; lane < cells.length; lane++) {
+		const cell = cells[lane]!;
+		// The branch-out right of the node takes the color of the next lane it opens.
+		let opens = lane + 1;
+		while (opens < cells.length && cells[opens] !== "tee" && cells[opens] !== "corner") opens++;
+		const spanTone = laneTone(opens < cells.length ? opens : lane);
+		let glyph: string;
+		if (cell === "node") {
+			const bullet = symbols.symbol("format.bullet");
+			glyph = theme.style(current ? "accent strong" : laneTone(lane), bullet);
+		} else if (cell === "rail") glyph = theme.style(laneTone(lane), symbols.symbol("boxRound.vertical"));
+		else if (cell === "blank") glyph = " ";
+		else
+			glyph = theme.style(
+				cell === "tee" || cell === "corner" ? laneTone(lane) : spanTone,
+				symbols.symbol(GRAPH_GLYPHS[cell]),
+			);
+		const joined = lane >= node && opens < cells.length;
+		out += `${glyph}${joined ? theme.style(spanTone, horizontal) : " "}`;
+	}
+	return out;
+}
+
 /** The session rows of the list at `width`, and which session each row belongs to. */
 function listRows(
 	node: UiNode,
@@ -189,7 +241,15 @@ function listRows(
 		const lead = i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
 		let badges = row.current ? ` ${theme.style("accent", "current")}` : "";
-		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} fork`)}`;
+		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} ${row.fork.toLowerCase()}`)}`;
+		const guide = row.shape ? graphRow(theme, row.shape.cells, row.current) : "";
+		// The detail line carries the lanes running on and keeps the graph's width, so it sits under the title.
+		let detailGuide = "";
+		for (let lane = 0; lane < Math.max(row.shape?.cells.length ?? 0, row.shape?.below.length ?? 0); lane++) {
+			detailGuide += row.shape?.below[lane]
+				? `${theme.style(laneTone(lane), theme.symbols.symbol("boxRound.vertical"))} `
+				: "  ";
+		}
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
@@ -207,13 +267,18 @@ function listRows(
 		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
-		const titleWidth = Math.max(4, mainWidth - gutter - visibleWidth(pin) - visibleWidth(badges));
+		const titleWidth = Math.max(
+			4,
+			mainWidth - gutter - visibleWidth(guide) - visibleWidth(pin) - visibleWidth(badges),
+		);
 		const title = theme.style("strong", mark(row.title, titleWidth, tokenHits(row.title, term.tokens)));
-		const main = `${lead}${pin}${title}${badges}`;
+		const main = `${lead}${guide}${pin}${title}${badges}`;
 		rows.push(withFacts ? `${truncate(main, mainWidth, "", true)} ${dim(trail)}` : truncate(main, rowWidth));
 		ids.push(row.id);
 		if (showDetails && row.detail) {
-			rows.push(`  ${dim(mark(row.detail, rowWidth - gutter, row.detailHits))}`);
+			rows.push(
+				`  ${detailGuide}${dim(mark(row.detail, rowWidth - gutter - visibleWidth(detailGuide), row.detailHits))}`,
+			);
 			ids.push(row.id);
 		}
 	}

@@ -66,6 +66,50 @@ describe("session listing model", () => {
 		expect(sessions.unanswered).not.toHaveProperty("model");
 	});
 
+	it("excerpts the last prompt and its text reply past tool calls, and no reply for a pending prompt", async () => {
+		const toolTurn = JSON.stringify({
+			type: "message",
+			message: {
+				role: "assistant",
+				provider: "anthropic",
+				model: "claude",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }],
+			},
+		});
+		const sessions = await scan(
+			[
+				"answered",
+				[
+					header("answered"),
+					JSON.stringify({ type: "message", message: { role: "user", content: "old prompt" } }),
+					assistant("anthropic", "claude"),
+					JSON.stringify({ type: "message", message: { role: "user", content: "add\ntests" } }),
+					toolTurn,
+					JSON.stringify({ type: "message", message: { role: "toolResult", toolCallId: "t1", content: "x" } }),
+					JSON.stringify({
+						type: "message",
+						message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Added three" }] },
+					}),
+				],
+			],
+			[
+				"waiting",
+				[
+					header("waiting"),
+					JSON.stringify({ type: "message", message: { role: "user", content: "first" } }),
+					assistant("anthropic", "claude"),
+					JSON.stringify({ type: "message", message: { role: "user", content: "second" } }),
+				],
+			],
+		);
+		// A regression leaves sibling branches with the same title indistinguishable in `/resume`,
+		// or pairs a pending prompt with the previous turn's reply.
+		expect(sessions.answered).toMatchObject({ lastPrompt: "add tests", lastReply: "Added three" });
+		expect(sessions.waiting).toMatchObject({ lastPrompt: "second" });
+		expect(sessions.waiting).not.toHaveProperty("lastReply");
+	});
+
 	it("leaves the model unknown when the newest assistant reply has no identity", async () => {
 		const sessions = await scan([
 			"anonymous",

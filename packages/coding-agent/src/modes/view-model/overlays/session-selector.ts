@@ -1,3 +1,4 @@
+import type { SessionForkTrigger } from "../../../session/session-entries";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
@@ -19,6 +20,14 @@ export interface SessionSelectorEntry {
 	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
+	/** What created this session from its parent; absent on sessions written before it was recorded. */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation. */
+	branchOf?: string;
+	/** One-line excerpt of the session's last prompt, when the listing read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the reply to that prompt, when it has one. */
+	lastReply?: string;
 }
 
 /**

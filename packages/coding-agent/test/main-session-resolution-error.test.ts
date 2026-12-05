@@ -269,7 +269,9 @@ describe("createSessionManager — missing session (#2084)", () => {
 					? { size: 8 * 1024 * 1024, mtimeMs: Date.now(), mtime: new Date() }
 					: realStatSync(filePath)) as typeof storage.statSync);
 		}
-		const caught = await SessionManager.forkFrom(missingPath, cwd, sessionDir, storage).catch((err: unknown) => err);
+		const caught = await SessionManager.forkFrom(missingPath, cwd, sessionDir, storage, { trigger: "fork" }).catch(
+			(err: unknown) => err,
+		);
 		expect(caught).toBeInstanceOf(ForkSourceNotFoundError);
 		expect(caught).toMatchObject({ message: `Session "${missingPath}" not found.` });
 		expect(await sessionFiles()).toEqual([]);

@@ -65,7 +65,7 @@ describe("SessionManager usage statistics", () => {
 		expect(buildSessionContext(session.getEntries()).messages.at(-1)).toMatchObject({ content: "successor" });
 
 		// Forking from the usage entry lands on that entry, not its captured leaf.
-		session.createBranchedSession(usageId);
+		session.createBranchedSession(usageId, "rewind");
 		expect(session.getBranch().map(entry => entry.id)).toEqual([owner, usageId]);
 		const next = session.appendMessage({ role: "user", content: "next", timestamp: 3 });
 		expect(session.getEntry(next)?.parentId).toBe(usageId);

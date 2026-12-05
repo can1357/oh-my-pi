@@ -13,7 +13,12 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
+import {
+	parseSessionForkTrigger,
+	parseSessionOrigin,
+	type SessionForkTrigger,
+	type SessionOrigin,
+} from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -52,6 +57,14 @@ export interface SessionInfo {
 	origin?: SessionOrigin;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** What created this session from its parent (header `forkTrigger`). */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation (header `branchOf`). */
+	branchOf?: string;
+	/** One-line excerpt of the last prompt in the tail window, when a status scan read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the text the last prompt got back, when a status scan read it. */
+	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
 	created: Date;
@@ -129,7 +142,7 @@ function createSessionScanCache(): SessionScanCache {
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
 				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
-				chars += info.firstMessage.length;
+				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
 			// Approximate object, map, date and string overhead plus UTF-16 payloads.
@@ -208,10 +221,16 @@ export function sessionDisplayName(info: SessionInfo): string {
 interface SessionTail {
 	status: SessionStatus;
 	model?: string;
+	lastPrompt?: string;
+	lastReply?: string;
 }
 
+/** Characters of the last prompt and reply a listing keeps: enough to tell sibling branches apart. */
+const LAST_EXCHANGE_CHARS = 240;
+
 /**
- * Derive {@link SessionStatus} and the newest assistant reply's `provider/model` from
+ * Derive {@link SessionStatus}, the newest assistant reply's `provider/model`, and the last
+ * prompt with the text of its reply (each a {@link LAST_EXCHANGE_CHARS} excerpt) from
  * a tail window of a session file. Entries are newline-terminated on write, so within
  * the window only the first line can be a partial fragment — it fails to parse and is
  * skipped. An assistant reply without an identity leaves the model unknown; nothing
@@ -220,7 +239,14 @@ interface SessionTail {
 function deriveSessionTail(suffix: string): SessionTail {
 	const tail: SessionTail = { status: "unknown" };
 	let statusFound = false;
+	let modelFound = false;
 	if (!suffix) return tail;
+	// Transcript text reaches the terminal row and the search haystack: strip controls
+	// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
+	const excerpt = (content: unknown): string | undefined => {
+		const text = singleLine(stripControl(textContent(content as Message["content"], " "))).trim();
+		return text ? text.slice(0, LAST_EXCHANGE_CHARS) : undefined;
+	};
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
@@ -228,6 +254,14 @@ function deriveSessionTail(suffix: string): SessionTail {
 		// cheaply rejects blank lines and the leading partial fragment without
 		// attempting to parse a multi-KB tail of a truncated line.
 		if (line.charCodeAt(0) !== 123) continue;
+		// Past the newest reply only the last prompt (and a text reply, when the newest had none) is wanted:
+		// skip tool results and the like unparsed.
+		if (
+			modelFound &&
+			!line.includes('"role":"user"') &&
+			(tail.lastReply !== undefined || !line.includes('"role":"assistant"'))
+		)
+			continue;
 		let entry: { type?: string; message?: TailMessage };
 		try {
 			entry = JSON.parse(line);
@@ -240,15 +274,22 @@ function deriveSessionTail(suffix: string): SessionTail {
 			tail.status = statusFromTailMessage(message);
 			statusFound = true;
 		}
+		if (message.role === "user") {
+			tail.lastPrompt ??= excerpt(message.content);
+			if (tail.lastPrompt && modelFound) break;
+			continue;
+		}
 		if (message.role !== "assistant") continue;
+		// Only a reply to the last prompt: a pending prompt has none.
+		if (!tail.lastPrompt) tail.lastReply ??= excerpt(message.content);
+		if (modelFound) continue;
+		modelFound = true;
 		const { provider, model } = message;
 		if (typeof provider === "string" && provider && typeof model === "string" && model) {
-			// Transcript text reaches the terminal row and the search haystack: strip controls
-			// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
 			const label = singleLine(stripControl(`${provider}/${model}`)).trim();
 			if (label) tail.model = label;
 		}
-		break;
+		if (tail.lastPrompt) break;
 	}
 	return tail;
 }
@@ -435,6 +476,8 @@ interface SessionListHeader {
 	title?: string;
 	origin?: SessionOrigin;
 	parentSession?: string;
+	forkTrigger?: SessionForkTrigger;
+	branchOf?: string;
 	continuationOf?: string;
 	timestamp?: string;
 }
@@ -459,6 +502,8 @@ function sessionListHeaderFromRecord(
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
+		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
+		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
@@ -475,6 +520,8 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		origin: parseSessionOrigin(extractStringProperty(line, "origin")),
 		title: titleOverride === null ? undefined : (titleOverride ?? extractStringProperty(line, "title")),
 		parentSession: extractStringProperty(line, "parentSession"),
+		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
+		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
@@ -674,6 +721,8 @@ async function scanSessionFile(
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
+			forkTrigger: header.forkTrigger,
+			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,

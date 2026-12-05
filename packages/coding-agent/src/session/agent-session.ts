@@ -565,6 +565,7 @@ import type {
 	SamplingOverrides,
 	SamplingParameter,
 	SessionEntry,
+	SessionForkTrigger,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
@@ -14008,7 +14009,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Either refusal throws {@link SessionBusyError} before any session state is discarded.
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
-	async fork(entryId?: string, options?: { requireIdle?: boolean }): Promise<boolean> {
+	async fork(entryId?: string, options?: { requireIdle?: boolean; trigger?: "fork" | "rewind" }): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -14022,6 +14023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Await inside the `using` scope so the transition stays open until it settles.
 			// Kept tool results may cite `local://N.log`, so the fork carries the spills too.
 			return await this.#branchIntoNewSession("fork", leafId, leafId, {
+				trigger: options?.trigger ?? "fork",
 				copyArtifacts: true,
 				requireIdleFor,
 			});
@@ -16169,6 +16171,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * @param entryId ID of the user request to branch before
 	 * @param options.requireIdle Refuse with {@link SessionBusyError} unless the session is idle
+	 * @param options.trigger What made the branch, recorded on the new session (default `rewind`)
 	 * @returns Object with:
 	 *   - selectedText: The request's editable text (for editor pre-fill)
 	 *   - selectedImages: Image attachments of the request (for editor draft restore)
@@ -16177,7 +16180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async branch(
 		entryId: string,
-		options?: { requireIdle?: boolean },
+		options?: { requireIdle?: boolean; trigger?: "rewind" | "edit" | "retry" },
 	): Promise<{
 		selectedText: string;
 		selectedRichText?: RichText;
@@ -16201,6 +16204,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
 			requireIdleFor: options?.requireIdle ? "branch the session" : undefined,
+			trigger: options?.trigger ?? "rewind",
 		});
 		const selectedRichText = request ? readMessageRichText(request) : undefined;
 		return { selectedText, selectedRichText, selectedImages, cancelled: !completed };
@@ -16210,7 +16214,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Shared {@link branch}/{@link fork}(entryId) transition: moves the live session onto a
 	 * new session file holding the root-to-`leafId` path (an empty one when `leafId` is
 	 * null), emitting `session_before_branch`/`session_branch` with `reason` for `entryId`.
-	 * `copyArtifacts` goes to {@link SessionManager.createBranchedSession}; `requireIdleFor`
+	 * `trigger` is recorded on the new session; `copyArtifacts` goes to
+	 * {@link SessionManager.createBranchedSession}; `requireIdleFor`
 	 * refuses with {@link SessionBusyError} naming that action unless the session is idle.
 	 * @returns false when a `session_before_branch` hook cancelled
 	 */
@@ -16218,10 +16223,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reason: "branch" | "fork",
 		entryId: string,
 		leafId: string | null,
-		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
+		options: { trigger: SessionForkTrigger; copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
 		const previousSessionFile = this.sessionFile;
-		const requireIdleFor = options?.requireIdleFor;
+		const requireIdleFor = options.requireIdleFor;
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let skipConversationRestore = false;
 
@@ -16276,6 +16281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const titleSource = this.sessionManager.titleSource;
 					await this.sessionManager.newSession({
 						parentSession: previousSessionFile,
+						forkTrigger: options.trigger,
 						providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(
 							this.sessionManager.getHeader() ?? undefined,
 						),
@@ -16285,12 +16291,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					const previousSessionId = this.sessionManager.getSessionId();
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
-					const subagentTree = options?.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
-					this.sessionManager.createBranchedSession(leafId, {
-						copyArtifacts: options?.copyArtifacts,
+					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
+					this.sessionManager.createBranchedSession(leafId, options.trigger, {
+						copyArtifacts: options.copyArtifacts,
 						subagentTree,
 					});
-					if (options?.copyArtifacts) this.#carrySubagentTree(previousSessionId);
+					if (options.copyArtifacts) this.#carrySubagentTree(previousSessionId);
 				}
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#recordActivation();
@@ -16419,7 +16425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, { subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, "btw", { subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
