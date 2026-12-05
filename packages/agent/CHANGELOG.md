@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed remote OpenAI and Anthropic compaction instructions bypassing transport credential redaction ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

@@ -508,7 +508,7 @@ import {
 } from "./session/context-settings";
 import { cfgTaskBatch, cfgTaskCrossInstance, cfgTaskDisabledAgents, cfgTaskEager, ovnfsCommand } from "./task/settings";
 
-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
+const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue", "advise"]);
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -5855,6 +5855,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onResponse,
 			sideStreamFn: settingsAwareStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
+			transformToolCallArguments,
+			prepareToolExecutionArguments,
+			transformToolResult,
+			sanitizeToolText,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,

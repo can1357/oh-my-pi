@@ -1,7 +1,10 @@
 import { scheduler } from "node:timers/promises";
+import { completeSimple } from "@oh-my-pi/pi-ai";
+import { completeWithSecretBoundary } from "../secrets";
 import {
 	Agent,
 	type AgentMessage,
+	type AgentOptions,
 	type AgentTool,
 	type AgentToolContext,
 	AppendOnlyContextManager,
@@ -14,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import {
 	canReplayRemoteCompaction,
+	type CompactionPreparation,
 	type CompactionResult,
 	compact,
 	compactionContextTokens,
@@ -38,7 +42,8 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -100,6 +105,8 @@ import type { PlanModeState } from "../plan-mode/state";
 import advisorBoundaryGuidance from "../prompts/advisor/boundary-guidance.md" with { type: "text" };
 import advisorSystemPrompt from "../prompts/advisor/system.md" with { type: "text" };
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { maskAssistantMessage, obfuscateProviderError } from "../secrets/provider-stream";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import {
 	AUTO_THINKING,
@@ -549,6 +556,12 @@ export interface SessionAdvisorsHost {
 	modelRegistry: ModelRegistry;
 	yieldQueue: YieldQueue;
 	obfuscator(): SecretObfuscator | undefined;
+	sideStreamFn?: StreamFn;
+	obfuscatePreparationForProvider?(preparation: CompactionPreparation): CompactionPreparation;
+	transformToolCallArguments?: AgentOptions["transformToolCallArguments"];
+	prepareToolExecutionArguments?: AgentOptions["prepareToolExecutionArguments"];
+	transformToolResult?: AgentOptions["transformToolResult"];
+	sanitizeToolText?: AgentOptions["sanitizeToolText"];
 	/** Input-image descriptions; an advisor model that cannot see images reads them in its transcript. */
 	imageDescriptions: ImageDescriptions | undefined;
 	providerSessionState: Map<string, ProviderSessionState>;
@@ -1583,8 +1596,17 @@ export class SessionAdvisors {
 				// Built per advisor: the transform keeps per-conversation state (the
 				// date/cwd reminder), and each advisor is a conversation of its own.
 				transformProviderContext: this.#createTransformProviderContext?.(),
+				transformToolCallArguments: this.#host.transformToolCallArguments,
+				prepareToolExecutionArguments: this.#host.prepareToolExecutionArguments,
+				transformToolResult: this.#host.transformToolResult,
+				sanitizeToolText: this.#host.sanitizeToolText,
 				intentTracing: false,
 				transformAssistantMessage: message => {
+					const obfuscator = this.#host.obfuscator();
+					if (obfuscator?.obfuscates()) {
+						const safe = maskAssistantMessage(obfuscator, message);
+						if (safe !== message) Object.assign(message, safe);
+					}
 					quarantinedAdvisorOutput = quarantineAdvisorUnsafeOutput(
 						message,
 						buildAdvisorQuarantineSourceText(currentAdvisorInput, advisorAgent.state.messages),
@@ -1905,6 +1927,10 @@ export class SessionAdvisors {
 	 * emitted, so a deferred flush replays the backlog without re-filtering.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
+		const obfuscator = this.#host.obfuscator();
+		const safeNote = obfuscator?.obfuscates()
+			? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(note))
+			: note;
 		// The implicit single ("default") advisor stamps no source name, so its
 		// agent-facing `<advisory>` bytes stay identical to the pre-multi-advisor path.
 		const source = advisor.slug ? advisor.name : undefined;
@@ -1919,14 +1945,14 @@ export class SessionAdvisors {
 		// the next user turn.
 		if (this.#advisorTerminalBoundaryOpen) {
 			this.#advisorBoundaryNotes.push({
-				note,
+				note: safeNote,
 				severity,
 				advisor: source,
 				turn: turn ?? this.#advisorPrimaryTurnsCompleted,
 			});
 			return;
 		}
-		const notes: AdvisorNote[] = [{ note, severity, advisor: source }];
+		const notes: AdvisorNote[] = [{ note: safeNote, severity, advisor: source }];
 		const terminalAnswerNoQueuedWork = this.#hasTerminalTextAnswerWithoutQueuedWork();
 		// A note that lands after the boundary window closed (catch-up off, or a
 		// review slower than its wait) gets exactly what the merged boundary flush
@@ -1955,7 +1981,7 @@ export class SessionAdvisors {
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
 		});
 		if (channel === "aside") {
-			this.#host.yieldQueue.enqueue("advisor", { note, severity, advisor: source });
+			this.#host.yieldQueue.enqueue("advisor", { note: safeNote, severity, advisor: source });
 			return;
 		}
 		this.#deliverAdvisorBatch(notes, formatAdvisorBatchContent(notes), channel === "steer", advisor);
@@ -2881,48 +2907,79 @@ export class SessionAdvisors {
 			const advisorMetadata = advisorProviderSessionId
 				? buildSessionMetadata(advisorProviderSessionId, candidate.provider, this.#host.modelRegistry.authStorage)
 				: undefined;
+			const wasObfuscating = this.#host.obfuscator()?.obfuscates() === true;
 			try {
-				compactResult = await compact(
-					candidatePreparation,
-					candidate,
-					this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
-					undefined,
-					signal,
-					{
-						thinkingLevel: advisorCompactionThinkingLevel,
-						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages, candidate),
-						isUserAuthored: isUserAuthoredMessage,
-						telemetry,
-						tools: agent.state.tools,
-						// The advisor's own live prompt, so a provider-native compaction
-						// re-issues the advisor's request shape and reads its cached prefix.
-						remoteSystemPrompt: agent.state.systemPrompt,
-						sessionId: advisorProviderSessionId,
-						promptCacheKey: advisorProviderSessionId,
-						metadata: advisorMetadata,
-						providerSessionState: this.#host.providerSessionState,
-						preferWebsockets: this.#host.preferWebsockets(candidate),
-						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
-						codexCompaction,
-						// The default transport, wrapped so every provider attempt is journaled.
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const message = await completeSimple(requestModel, requestContext, requestOptions);
-							journal?.(message);
-							return message;
-						},
-						onRemoteUsage: journal,
-					},
+				const obfuscatedPreparation =
+					this.#host.obfuscatePreparationForProvider?.(candidatePreparation) ?? candidatePreparation;
+				const streamFn = this.#host.sideStreamFn ?? this.#advisorStreamFn;
+				compactResult = await withCredentialRedaction(
+					isSecretsScannerEnabled(cfgSecretsEnabled.get(this.#host.settings)),
+					() =>
+						compact(
+							obfuscatedPreparation,
+							candidate,
+							this.#host.modelRegistry.resolver(candidate, advisorProviderSessionId),
+							undefined,
+							signal,
+							{
+								thinkingLevel: advisorCompactionThinkingLevel,
+								convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages, candidate),
+								isUserAuthored: isUserAuthoredMessage,
+								telemetry,
+								tools: agent.state.tools,
+								// The advisor's own live prompt, so a provider-native compaction
+								// re-issues the advisor's request shape and reads its cached prefix.
+								remoteSystemPrompt: this.#host.obfuscator()?.obfuscates()
+									? agent.state.systemPrompt.map(block => this.#host.obfuscator()!.obfuscate(block))
+									: agent.state.systemPrompt,
+								sessionId: advisorProviderSessionId,
+								promptCacheKey: advisorProviderSessionId,
+								metadata: advisorMetadata,
+								providerSessionState: this.#host.providerSessionState,
+								preferWebsockets: this.#host.preferWebsockets(candidate),
+								codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
+								codexCompaction,
+								completeImpl: async (requestModel, requestContext, requestOptions) => {
+									if (streamFn) {
+										const stream = await streamFn(requestModel, requestContext, requestOptions);
+										const message = await stream.result();
+										journal?.(message);
+										return message;
+									}
+									const message = await completeWithSecretBoundary(
+										requestContext,
+										{ obfuscator: this.#host.obfuscator(), settings: this.#host.settings },
+										safeContext => completeSimple(requestModel, safeContext, requestOptions),
+									);
+									journal?.(message);
+									return message;
+								},
+								onRemoteUsage: journal,
+							},
+						),
 				);
 				break;
 			} catch (error) {
 				if (signal.aborted) throw error;
-				const id = AIError.classify(error, candidate.api);
-				if (error instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
-					nativeCompactionFailure ??= { error, provider: candidate.provider };
+				const obfuscator = this.#host.obfuscator();
+				const redactError = (err: unknown) =>
+					wasObfuscating && obfuscator?.hasSecrets()
+						? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, err))
+						: obfuscateProviderError(obfuscator, err);
+				const safeError =
+					error instanceof NativeCompactionError
+						? new NativeCompactionError(redactError(error.cause))
+						: redactError(error);
+				const id = AIError.classify(
+					safeError instanceof NativeCompactionError ? safeError.cause : safeError,
+					candidate.api,
+				);
+				if (safeError instanceof NativeCompactionError && !AIError.is(id, AIError.Flag.AuthFailed)) {
+					nativeCompactionFailure ??= { error: safeError, provider: candidate.provider };
 					lastError = nativeCompactionFailure.error;
 					continue;
 				}
-				lastError = error;
+				lastError = safeError;
 			}
 		}
 
