@@ -6,9 +6,9 @@
  *   prose in the block's `tone` when set (`/live`'s spoken reply), else in
  *   `assistantMessageText` when the theme sets it.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
- *   by a blank row. Hidden thinking draws nothing; while it streams, a
- *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
- *   the reply.
+ *   by a blank row. Hidden thinking draws a muted "Thought for Xs" placeholder
+ *   line; while it streams, a pulsing `✻ Thinking` line (with tokens and speed
+ *   when known) follows the reply.
  * - Images: drawn one cell in where the terminal draws images, else
  *   `[Image: mime]` in `toolOutput`; after a blank row (tool-result images
  *   share one).
@@ -61,6 +61,7 @@ interface ProseTerm {
 
 interface SectionTerm {
 	hidden?: boolean;
+	placeholder?: string;
 	spaceAfter?: boolean;
 }
 
@@ -273,7 +274,11 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			rendered ||= frame.rows.length > 0;
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
-			if (term.hidden) continue;
+			if (term.hidden) {
+				// A hidden thought still marks its place with a muted label.
+				if (term.placeholder) rows.push(`${" ".repeat(terminalPaddingX())}${theme.fg("muted", term.placeholder)}`);
+				continue;
+			}
 			const body = child.children().find(c => c.kind === "md");
 			if (body) {
 				const frame = markdownRows(body, cx, true);

@@ -75,10 +75,10 @@ describe("assistant message block error rendering", () => {
 it.each([
 	[true, false],
 	[false, true],
-])("settled thinking with hideThinking=%p shows the reasoning: %p, never a placeholder", (hide, shown) => {
+])("settled thinking with hideThinking=%p shows the reasoning: %p", (hide, shown) => {
 	const text = settledLines(message([THINKING, ANSWER]), hide).join("\n");
 	expect(text.includes("private reasoning")).toBe(shown);
-	expect(text).not.toContain("Thinking...");
+	expect(text).toContain("Thought");
 	expect(text).toContain("Visible answer");
 });
 

@@ -11,8 +11,8 @@
  *   them itself.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
- *   (folded unless thinking stays expanded). Hidden thinking shows only the
- *   live head.
+ *   (folded unless thinking stays expanded). Hidden thinking shows the live head
+ *   while streaming and a muted "Thought for Xs" placeholder once settled.
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
@@ -214,6 +214,8 @@ type Part =
 			 */
 			took?: number;
 			hidden: boolean;
+			/** Muted label a terminal draws in place of the body when the thinking is hidden. */
+			placeholder?: string;
 			spaceAfter: boolean;
 	  }
 	| {
@@ -299,7 +301,7 @@ export function formatTurnUsage(summary: TurnUsageSummary): {
 }
 
 /** "Thought for 12s" once the thought's time is known, else "Thought". */
-function thoughtLabel(part: ThinkingPart | undefined): string {
+function thoughtLabel(part: { took?: number } | undefined): string {
 	const ms = part?.took;
 	if (ms === undefined) return "Thought";
 	return `Thought for ${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`;
@@ -516,7 +518,25 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else if (clock && clock.end === undefined) {
 					clock.end = untrack(now);
 				}
-				if (hide && !thinkingLive) continue;
+				if (hide && !thinkingLive) {
+					// Hidden thinking keeps a placeholder: the "Thought for Xs" label, no body.
+					const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
+					out.set(`k${i}`, {
+						kind: "thinking",
+						index: i,
+						text: "",
+						live: false,
+						stream: false,
+						collapsed: true,
+						tokens: clock?.tokens ?? tokens,
+						start: clock?.start,
+						took,
+						hidden: hide,
+						placeholder: thoughtLabel({ took }),
+						spaceAfter: visibleAfter(i),
+					});
+					continue;
+				}
 				const source = text.trim();
 				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
@@ -839,6 +859,7 @@ function ReplyPart(props: {
 				}}
 				term={() => ({
 					hidden: thinking()?.hidden,
+					placeholder: thinking()?.placeholder,
 					spaceAfter: thinking()?.spaceAfter,
 				})}
 			>
