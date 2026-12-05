@@ -1739,6 +1739,7 @@ const captureToolKeysSorted: [UnsortedCaptureToolKey] extends [never] ? true : U
 void captureToolKeysSorted;
 
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
+const MAX_AUTO_LEARN_CAPTURE_TURNS = 10;
 
 /** `tool` as the capture turn advertises it: the same request shape, and a call that runs nothing. */
 function refusedCaptureTool(tool: AgentTool): AgentTool {
@@ -1907,12 +1908,17 @@ export function createAutoLearnCaptureRunner(
 				if (mutation) report(mutation);
 			});
 		}
-		// The capture loop never passes through the primary's `LoopGuards`; without its own bound a
-		// model repeating one `learn` call re-sends the whole snapshot forever, invisibly (#21828).
-		// The capture is optional bookkeeping, so a repeat stops it instead of paying for a redirect.
+		// Stop repeats early, but bound the detached loop even when calls keep changing
+		// or the repetition guard is disabled.
 		const loopGuard = new SettingsToolCallLoopGuard();
+		let turns = 0;
 		captureAgent.setOnTurnEnd((_messages, turnSignal, context) => {
-			if (turnSignal?.aborted) return;
+			if (turnSignal?.aborted || !context?.willContinue) return;
+			if (++turns >= MAX_AUTO_LEARN_CAPTURE_TURNS) {
+				logger.warn("Auto-learn capture reached its model-turn limit; stopping capture", { turns });
+				captureAgent.abort(new Error("Auto-learn capture reached its model-turn limit"));
+				return;
+			}
 			const detection = loopGuard.recordTurn(options.settings, context);
 			if (!detection) return;
 			logger.warn("auto-learn capture tool-call loop detected; stopping capture", {

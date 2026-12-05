@@ -37,6 +37,7 @@
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
 - Fixed an Auto-Learn capture turn looping forever in the background when the model kept repeating the same `learn`/`manage_skill` call; the tool-call loop guard (`model.toolCallLoopGuard.*`) now stops the capture ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
+- Fixed Auto-Learn capture running indefinitely in the background. Repeated tool calls can stop capture early, and each capture stops after at most ten model turns even when the calls change ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
 
 ## [19.4.4] - 2026-12-04
 

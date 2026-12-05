@@ -716,6 +716,39 @@ describe("isolated auto-learn capture", () => {
 		expect(mock.calls).toHaveLength(3);
 		expect(execute).toHaveBeenCalledTimes(3);
 	});
+
+	it("stops a capture at ten model turns even when its tool calls keep changing", async () => {
+		const lessons = ["Capture complete; stop.", "Capture done; stop.", "Capture done. No further action."];
+		let turn = 0;
+		const mock = createMockModel({
+			handler: () => {
+				const lesson = lessons[Math.floor(turn / 2) % lessons.length];
+				if (turn === 12) return { content: ["End of script."] };
+				const body = `Lesson revision ${++turn}`;
+				return {
+					content: [
+						turn % 2 === 1
+							? { type: "toolCall", name: "learn", arguments: { memory: `${lesson} ${body}` } }
+							: {
+									type: "toolCall",
+									name: "manage_skill",
+									arguments: { action: "update", name: "capture", body },
+								},
+					],
+				};
+			},
+		});
+		const learn = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }) });
+		const manage = tool("manage_skill", "Manage reusable skills", {
+			parameters: type({ action: "'update'", name: "string", body: "string" }),
+		});
+		const tools = [learn, manage];
+		const runCapture = captureRunner(mock.stream, source(mock, tools), tools);
+
+		await runCapture("Automated capture prompt");
+
+		expect(mock.calls).toHaveLength(10);
+	});
 });
 
 describe("buildAutoLearnInstructions", () => {
