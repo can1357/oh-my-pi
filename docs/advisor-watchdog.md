@@ -254,12 +254,12 @@ advisors:
 
 While a reply could be the final one, the working row reads `Writing reply…`; while advisors review it, `Reviewing reply…`. Each participating advisor reviews the reply at once, whatever its cadence, as one review that also covers any review still queued or running. A side question such as `/btw` asked meanwhile is answered without the held reply.
 
-When the waits end:
+The reply is decided as soon as every participating advisor's wait ends. An advisor that opted out with `syncEnd: off` but uses `syncBacklog` may still hold the agent before it continues, but never keeps the reply hidden.
 
 - A note at or above `advisor.continueSeverity` replaces the reply before you see it. The agent gets the notes and writes one standalone reply (`Revising reply…`), which is not reviewed again. The draft stays in the session and in the model's context, and the transcript folds it to "Draft replaced after review". If the rewrite never completes (an interrupt, a provider error), the draft shows as written instead.
 - Otherwise the reply shows as written, and the notes follow as cards.
 
-Each advisor's deadline stands alone: a review still running when its own wait ends is cancelled, and nothing it would say counts or wakes the agent later. Its updates go to the advisor's next review. An interrupt, input you queue while the reply is under review, an advisor failure or quota pause, a session switch, or the run ending shows the reply as written. Plan mode, a headless drain, the run after an interrupt, and ACP clients that defer agent-started turns never hold a reply.
+Each advisor's deadline stands alone: a review still running when its own wait ends is cancelled, and nothing it says counts or wakes the agent later, including notes it sent before the wait ended. A review that fails is treated the same way, and it is not retried. Its updates go to the advisor's next review, not to a headless drain at shutdown. An interrupt, input you queue while the reply is under review, an advisor failure or quota pause, a session switch, or the run ending shows the reply as written. Plan mode, a headless drain, the run after an interrupt, and ACP clients that defer agent-started turns never hold a reply.
 
 In `/tree`, a branch that ends before the rewrite shows the draft as the reply it was; from the rewrite on it is folded.
 
@@ -398,7 +398,7 @@ Fields:
 - `advisors[].reviewInterval`: optional positive safe integer (at most `9007199254740991`), default `1`. Reviews every Nth eligible update; skipped updates accumulate and are sent in the next scheduled review. For a review every Nth completed run, combine `reviewMode: agent-end` with this field. Deferred advice still becomes eligible for delivery at final boundaries even when cadence skips that review.
 - `advisors[].syncBacklog`: optional `off`, `1`, `3`, `5`, or `strict`. Numeric thresholds may be unquoted YAML numbers. Omitted → inherit the current global `advisor.syncBacklog`; explicit `off` always disables waiting for this advisor. The editor shows the effective policy and offers `inherit` to remove an override.
 - `advisors[].syncEnd`: optional `off`, `on`, or `strict`. Omitted → inherit `advisor.syncEnd`; explicit `off` keeps this advisor from holding the final reply.
-- `advisors[].syncTimeoutMs`: optional positive integer. Omitted → inherit `advisor.syncTimeoutMs`. Caps this advisor's numeric `syncBacklog` waits and `syncEnd: on` waits.
+- `advisors[].syncTimeoutMs`: optional integer from 1 to 2147483647 (the longest timer delay, about 24.8 days). Omitted → inherit `advisor.syncTimeoutMs`; a global value outside that range uses the 30-second default. Caps this advisor's numeric `syncBacklog` waits and `syncEnd: on` waits.
 - `advisors[].scope`: optional `main`, `subagent`, or `all` (default `all`). Restricts which session kinds build this advisor: `main` attaches only to the top-level session, while `subagent` attaches only to advised spawned subagent sessions.
 - `advisors[].includeReasoning`: optional boolean, default `true`. When `false`, assistant `_thinking:_` blocks from the primary transcript are omitted from deltas sent to this advisor so reviews evaluate observable actions, tool I/O, and outputs without anchoring on the primary model's chain-of-thought.
 - `maxNotesPerUpdate` (top level or per advisor): accepted non-blocker notes per prompt update, default `4`. A per-advisor value overrides the top-level value, which overrides the `advisor.maxNotesPerUpdate` setting.

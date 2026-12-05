@@ -54,7 +54,15 @@ export const cfgAdvisorSyncTimeoutMs = register({
 		group: "Advisor",
 		label: "Advisor Sync Timeout",
 		description:
-			"Longest wait, in ms, of a capped advisor sync: Advisor Sync Backlog's numeric values and Advisor Sync End's on. Strict waits ignore it. A WATCHDOG.yml advisor's syncTimeoutMs overrides it.",
+			"Longest wait, in ms, of a capped advisor sync: Advisor Sync Backlog's numeric values and Advisor Sync End's on. Strict waits ignore it. A WATCHDOG.yml advisor's syncTimeoutMs overrides it. Accepts 1 to 2147483647; any other value uses the 30-second default.",
+		options: [
+			{ value: "5000", label: "5 seconds" },
+			{ value: "10000", label: "10 seconds" },
+			{ value: "30000", label: "30 seconds", description: "Default." },
+			{ value: "60000", label: "1 minute" },
+			{ value: "120000", label: "2 minutes" },
+			{ value: "300000", label: "5 minutes" },
+		],
 		condition: "advisorEnabled",
 	},
 });

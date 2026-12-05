@@ -46,6 +46,7 @@ import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import {
 	ADVISOR_SYNC_END_MODES,
 	ADVISOR_SYNC_WAIT_CAP_MS,
+	isAdvisorSyncTimeoutMs,
 	type AdvisorConfig,
 	type AdvisorSyncEnd,
 } from "../advisor/advisor-config-types";
@@ -640,6 +641,11 @@ interface SyncEndReview {
 	readonly userInput: AbortController;
 	/** Participants whose wait ended before their review did: cancelled, their later notes dropped. */
 	readonly expired: Set<ActiveAdvisor>;
+	/**
+	 * Notes each participant sent while its review runs. They count only once that review
+	 * completes within its wait; a review that times out, fails, or is stopped discards them.
+	 */
+	readonly provisional: Map<ActiveAdvisor, AdvisorNote[]>;
 }
 
 /**
@@ -738,6 +744,12 @@ export class SessionAdvisors {
 	 * rewrite and reviews the gate cancelled, so a headless drain does not send it for review.
 	 */
 	#rewriteEndedRun = false;
+	/**
+	 * Participants of the held reply's review settled since the last boundary. What they hold is
+	 * that review, cancelled once the reply was decided, so a headless drain does not send the
+	 * same reply for review again; the next boundary's review takes it instead.
+	 */
+	#settledReviewers: ReadonlySet<ActiveAdvisor> | undefined;
 
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
@@ -774,8 +786,12 @@ export class SessionAdvisors {
 		// final, so non-blocker notes must preserve instead of steering a fresh
 		// turn against completed work.
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
+		// A new boundary captures new work: held updates are again worth a headless review.
+		this.#settledReviewers = undefined;
 		/** The held final reply this boundary reviews (`advisor.syncEnd`). */
 		let syncEnd: SyncEndReview | undefined;
+		/** Whether `syncEnd` was decided before the boundary's other waits ended. */
+		let syncEndSettled = false;
 		try {
 			this.#retuneAutoThinkingAdvisors();
 			if (this.#advisors.some(advisor => advisor.runtime.quotaExhausted)) {
@@ -852,17 +868,18 @@ export class SessionAdvisors {
 			// transition, and disposal still release it) while an asynchronous
 			// turn reviewer never parks the primary.
 			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
-			const waits: Promise<boolean>[] = [];
+			const reviewWaits: Promise<boolean>[] = [];
+			const backlogWaits: Promise<boolean>[] = [];
 			for (const scheduled of scheduledAdvisors) {
 				if (syncEnd?.participants.has(scheduled)) {
-					waits.push(this.#awaitSyncEndReview(scheduled, syncEnd, signal));
+					reviewWaits.push(this.#awaitSyncEndReview(scheduled, syncEnd, signal));
 					continue;
 				}
 				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
 				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
-				waits.push(
+				backlogWaits.push(
 					scheduled.runtime.waitForCatchup(
 						strict ? undefined : this.#syncWaitTimeoutMs(scheduled),
 						threshold,
@@ -870,14 +887,25 @@ export class SessionAdvisors {
 					),
 				);
 			}
-			await Promise.all(waits);
+			// The held reply's visibility follows its participants alone: it is decided as soon as
+			// every participant's review finished or hit its own cap. Opted-out advisors' backlog
+			// waits still decide when the primary may continue, never when the user sees the reply.
+			const review = syncEnd;
+			const decided =
+				review &&
+				Promise.all(reviewWaits).then(() => {
+					syncEndSettled = true;
+					this.#settleSyncEndReview(review, signal);
+				});
+			await Promise.all([decided, ...backlogWaits]);
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card). A held
-			// reply settles first: its notes become the rewrite request or that message.
-			if (syncEnd) this.#settleSyncEndReview(syncEnd, signal);
-			else this.#flushAdvisorBoundaryNotes();
+			// reply not decided yet settles first: its notes become the rewrite request or that message.
+			if (syncEnd && !syncEndSettled) this.#settleSyncEndReview(syncEnd, signal);
+			// Notes buffered after the reply was decided (opted-out advisors) follow the usual delivery.
+			this.#flushAdvisorBoundaryNotes();
 			// The merge window covers only this callback. With advisor.syncBacklog
 			// off the review drain can still emit after it returns; those late notes
 			// deliver individually through #routeAdvice, and `#terminalUnwindActive`
@@ -924,7 +952,7 @@ export class SessionAdvisors {
 	#syncWaitTimeoutMs(advisor: ActiveAdvisor): number {
 		if (advisor.syncTimeoutMs !== undefined) return advisor.syncTimeoutMs;
 		const configured = cfgAdvisorSyncTimeoutMs.get(this.#host.settings);
-		return Number.isFinite(configured) && configured > 0 ? configured : ADVISOR_SYNC_WAIT_CAP_MS;
+		return isAdvisorSyncTimeoutMs(configured) ? configured : ADVISOR_SYNC_WAIT_CAP_MS;
 	}
 
 	/**
@@ -951,6 +979,7 @@ export class SessionAdvisors {
 			participants: new Set(participants),
 			userInput: new AbortController(),
 			expired: new Set(),
+			provisional: new Map(),
 		};
 		this.#syncEndReview = review;
 		review.userInput.signal.addEventListener(
@@ -967,7 +996,9 @@ export class SessionAdvisors {
 	 * Wait for `advisor`'s review of the held reply: `strict` until it is done, `on` until its
 	 * sync cap counted from the reply's end. An interrupt or queued user input stops the wait.
 	 * Each deadline stands alone: a review still running when its own wait ends is cancelled at
-	 * once, so a note it would send while other participants still review cannot count.
+	 * once, so a note it would send while other participants still review cannot count. Notes
+	 * the review already sent count only when it completed: a timeout, failure, or stop discards
+	 * them with the review.
 	 */
 	async #awaitSyncEndReview(
 		advisor: ActiveAdvisor,
@@ -978,9 +1009,14 @@ export class SessionAdvisors {
 		const strict = this.#syncEndOf(advisor) === "strict";
 		const remainingMs = Math.max(0, this.#syncWaitTimeoutMs(advisor) - (Date.now() - review.reply.endedAt));
 		const caughtUp = await advisor.runtime.waitForCatchup(strict ? undefined : remainingMs, 1, stop);
-		if (!caughtUp) {
+		const notes = review.provisional.get(advisor);
+		review.provisional.delete(advisor);
+		if (caughtUp) {
+			if (notes && this.#syncEndReview === review) this.#advisorBoundaryNotes.push(...notes);
+		} else {
 			review.expired.add(advisor);
 			advisor.runtime.supersede();
+			if (notes) logger.debug("advisor notes of an unfinished sync-end review dropped", { advisor: advisor.name });
 		}
 		return caughtUp;
 	}
@@ -997,6 +1033,7 @@ export class SessionAdvisors {
 	#settleSyncEndReview(review: SyncEndReview, signal: AbortSignal | undefined): void {
 		if (this.#syncEndReview === review) this.#syncEndReview = undefined;
 		for (const advisor of review.participants) advisor.runtime.supersede();
+		this.#settledReviewers = review.participants;
 		const notes = this.#takeAdvisorBoundaryNotes();
 		const userMovedOn =
 			signal?.aborted === true || review.userInput.signal.aborted || this.#host.hasQueuedUserInput();
@@ -1397,6 +1434,7 @@ export class SessionAdvisors {
 		review?.userInput.abort();
 		this.#syncEndRewriting = false;
 		this.#rewriteEndedRun = false;
+		this.#settledReviewers = undefined;
 		this.#advisorInterruptImmuneTurnStart = undefined;
 		this.#advisorAutoResumeSuppressed = false;
 		this.#advisorBoundaryNotes = [];
@@ -1532,7 +1570,8 @@ export class SessionAdvisors {
 				reviewInterval,
 				syncBacklog,
 				syncEnd,
-				syncTimeoutMs: config.syncTimeoutMs,
+				// Out of range (a timer that long fires at once) inherits `advisor.syncTimeoutMs`, as YAML rejects it.
+				syncTimeoutMs: isAdvisorSyncTimeoutMs(config.syncTimeoutMs) ? config.syncTimeoutMs : undefined,
 				autoThinking,
 				// An `auto` advisor's concrete level changes every turn; signing the
 				// resolved level would make each change look like a config edit and
@@ -2156,9 +2195,18 @@ export class SessionAdvisors {
 		// one merged continuation, otherwise one preserved card re-enters context on
 		// the next user turn.
 		if (this.#advisorTerminalBoundaryOpen) {
-			// A held reply's participant past its own deadline no longer counts toward the decision.
-			if (this.#syncEndReview?.expired.has(advisor)) {
-				logger.debug("advisor note after its sync-end deadline dropped", { advisor: advisor.name });
+			// A held reply's participant counts only through its review's verdict: past its own
+			// deadline nothing it sends counts, and before that its notes wait for the review to end.
+			const review = this.#syncEndReview;
+			if (review?.participants.has(advisor)) {
+				if (review.expired.has(advisor)) {
+					logger.debug("advisor note after its sync-end deadline dropped", { advisor: advisor.name });
+					return;
+				}
+				const provisional = review.provisional.get(advisor);
+				const entry = { note, severity, advisor: source, turn: turn ?? this.#advisorPrimaryTurnsCompleted };
+				if (provisional) provisional.push(entry);
+				else review.provisional.set(advisor, [entry]);
 				return;
 			}
 			this.#advisorBoundaryNotes.push({
@@ -3254,7 +3302,9 @@ export class SessionAdvisors {
 	prepareForHeadlessAdvisorDrain(): void {
 		this.#preserveAdvisorAdvice = true;
 		if (this.#rewriteEndedRun) return;
-		for (const advisor of this.#advisors) advisor.runtime.flushHeld();
+		for (const advisor of this.#advisors) {
+			if (!this.#settledReviewers?.has(advisor)) advisor.runtime.flushHeld();
+		}
 	}
 
 	/** Preserve advisor output for a terminal yield whose loop is unwinding. */
