@@ -9,6 +9,7 @@
  * Sentinels form a FIFO matched to replies in send order; stray DA1 replies
  * are swallowed all the same.
  */
+import * as os from "node:os";
 import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
@@ -130,6 +131,17 @@ const PROBE_GUARD_END = "\x1b[28m\x1b[?7h\x1b8";
  * exit so the shell after us does not inherit it either.
  */
 const NORMAL_KEYS = "\x1b[?1l\x1b>";
+
+/** Raw-mode restore failures of a revoked pty (terminal closed), which needs no restoring. */
+const REVOKED_TTY_ERRNOS = ["EIO", "EBADF", "ENXIO", "ENOTTY"] as const;
+
+/** Whether `error` is a revoked-pty errno, as `.code` or as Bun's codeless "setRawMode failed with errno: <n>". */
+function isRevokedTtyError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code) return (REVOKED_TTY_ERRNOS as readonly string[]).includes(code);
+	const errno = error instanceof Error ? /setRawMode failed with errno: (\d+)$/.exec(error.message)?.[1] : undefined;
+	return errno !== undefined && REVOKED_TTY_ERRNOS.some(name => os.constants.errno[name] === Number(errno));
+}
 /** OSC 9;4 progress: indeterminate, and cleared. */
 const PROGRESS_ACTIVE = "\x1b]9;4;3\x07";
 const PROGRESS_CLEAR = "\x1b]9;4;0;\x07";
@@ -658,9 +670,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		try {
 			stdin.setRawMode(this.#wasRaw);
 		} catch (error) {
-			// A revoked pty (terminal closed) cannot be restored and needs no restoring.
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "EIO" || code === "EBADF" || code === "ENXIO" || code === "ENOTTY") return;
+			if (isRevokedTtyError(error)) return;
 			throw error;
 		}
 	}
