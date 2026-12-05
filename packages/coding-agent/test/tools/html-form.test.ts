@@ -147,6 +147,43 @@ describe("html form table options", () => {
 		).toEqual(["Which db?"]);
 	});
 
+	it("labels row options by their rows when one row has no text cell, labeling that row's option by the text beside its other control, else its header", () => {
+		const form = parseHtmlForm(`<form><p>Which?</p><table>
+			<tr><th>Pick</th><th>Approach</th></tr>
+			<tr><td><input type=radio name=a value=r></td><td>Rewrite</td></tr>
+			<tr><td><input type=radio name=a value=p></td><td>Patch</td></tr>
+			<tr><td><input type=radio name=a value=o></td><td>Other: <input type=text name=other></td></tr>
+		</table></form>`);
+		const [field, other] = form.fields;
+		expect(field!.kind === "choice" && field!.options.map(option => [option.value, spansText(option.label)])).toEqual(
+			[
+				["r", "Rewrite"],
+				["p", "Patch"],
+				["o", "Other:"],
+			],
+		);
+		expect(fieldQuestions(form).get(field!)).toBe("Which?");
+		expect(spansText(other!.label)).toBe("Other:");
+		expect(
+			form.sections.flatMap(section =>
+				section.blocks.flatMap(block => (block.kind === "text" ? [spansText(block.spans)] : [])),
+			),
+		).toEqual(["Which?"]);
+		// A row with no text anywhere keeps its column header, as on main.
+		const bare = parseHtmlForm(`<form><p>Which?</p><table>
+			<tr><th>Pick</th><th>Approach</th></tr>
+			<tr><td><input type=radio name=a value=r></td><td>Rewrite</td></tr>
+			<tr><td><input type=radio name=a value=p></td><td>Patch</td></tr>
+			<tr><td><input type=radio name=a value=n></td></tr>
+		</table></form>`);
+		const choice = bare.fields[0]!;
+		expect(choice.kind === "choice" && choice.options.map(option => spansText(option.label))).toEqual([
+			"Rewrite",
+			"Patch",
+			"Pick",
+		]);
+	});
+
 	it("labels a row option by its aria-label or <label for> ahead of its row's text, without repeating one the row already shows", () => {
 		const form = parseHtmlForm(`<form><table>
 			<tr><td><input type="radio" name="r" value="1" aria-label="Rewrite"></td><td>2 days</td></tr>

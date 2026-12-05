@@ -175,6 +175,17 @@ function appendSpan(spans: FormSpan[], text: string, style: FormSpanStyle | unde
 	else spans.push(style ? { text, style } : { text });
 }
 
+/** Joins the non-empty parts into one line, separated by " · ". */
+function joinSpans(parts: FormSpan[][]): FormSpan[] {
+	const joined: FormSpan[] = [];
+	for (const part of parts) {
+		if (part.length === 0) continue;
+		if (joined.length > 0) appendSpan(joined, " · ", undefined);
+		for (const span of part) appendSpan(joined, span.text, span.style);
+	}
+	return joined;
+}
+
 /**
  * Collapse whitespace like HTML layout does: runs become one space, spaces
  * next to a hard break vanish, and the ends are trimmed. Empty spans drop.
@@ -512,13 +523,13 @@ class FormBuilder {
 		const hasText = rows.map(row =>
 			cellsOf(row).some(cell => !cell.querySelector(CONTROL_SELECTOR) && this.#spansOf(cell).length > 0),
 		);
-		// A row without text cannot label its option, so its group keeps the matrix rules.
+		// A row without text cannot label its option. Its group still lists its options by row when
+		// at least two of its rows have text; with fewer, a lone text cell is more likely a question
+		// spanning the rows, so the group keeps the matrix rules.
 		const isRowOption = (key: string | undefined): boolean =>
 			key !== undefined &&
-			rowKeys.filter(keys => keys.includes(key)).length > 1 &&
-			rowKeys.every(
-				(keys, at) => !keys.includes(key) || (hasText[at]! && keys.indexOf(key) === keys.lastIndexOf(key)),
-			);
+			rowKeys.every(keys => keys.indexOf(key) === keys.lastIndexOf(key)) &&
+			rowKeys.filter((keys, at) => hasText[at] && keys.includes(key)).length > 1;
 		let header: FormSpan[][] = [];
 		for (const [index, row] of rows.entries()) {
 			const cells = cellsOf(row);
@@ -526,20 +537,13 @@ class FormBuilder {
 				header = cells.map(cell => this.#spansOf(cell));
 				continue;
 			}
-			const text: FormSpan[] = [];
-			const cellTexts: string[] = [];
-			for (const cell of cells) {
-				if (cell.querySelector(CONTROL_SELECTOR)) continue;
-				const spans = this.#spansOf(cell);
-				if (spans.length === 0) continue;
-				cellTexts.push(spansText(spans));
-				if (text.length > 0) appendSpan(text, " · ", undefined);
-				for (const span of spans) appendSpan(text, span.text, span.style);
-			}
+			const plain = cells.filter(cell => !cell.querySelector(CONTROL_SELECTOR)).map(cell => this.#spansOf(cell));
+			const text = joinSpans(plain);
+			const cellTexts = plain.map(spansText);
 			const keys = rowKeys[index]!;
 			// A row that holds only row options adds no line of its own: its text joins their labels.
 			// A card drops its controls, so its rows stay text.
-			const optionRow = !this.#inCard && keys.length > 0 && keys.every(isRowOption);
+			const optionRow = !this.#inCard && hasText[index]! && keys.length > 0 && keys.every(isRowOption);
 			if (text.length > 0 && !optionRow) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
 			// A column header captions its group when several groups share the rows, or when no text
 			// or legend before the table asks the question.
@@ -553,14 +557,19 @@ class FormBuilder {
 					if (optionRow) {
 						// The option's own label comes first, unless one of the row's cells already reads the same.
 						const named = spans.length > 0 ? spans : this.#detachedLabel(control);
-						label = cellTexts.includes(spansText(named)) ? [] : named;
-						if (label.length > 0) appendSpan(label, " · ", undefined);
-						for (const span of text) appendSpan(label, span.text, span.style);
+						label = joinSpans([cellTexts.includes(spansText(named)) ? [] : named, text]);
 					} else if (spans.length === 0 && isRowOption(choiceGroupKey(control))) {
 						// A row option beside other controls takes its own label, else its row's text,
-						// which also shows above it.
+						// which also shows above it. A row without text, such as "Other: <input>", lends
+						// it the text beside its other controls, else it keeps the column header.
 						const named = this.#detachedLabel(control);
-						label = named.length > 0 ? named : text;
+						const rowLabel =
+							named.length > 0
+								? named
+								: text.length > 0
+									? text
+									: joinSpans(cells.map(other => (other === cell ? [] : this.#spansOf(other))));
+						if (rowLabel.length > 0) label = rowLabel;
 					}
 					const caption = header[column];
 					if (captioned && caption && caption.length > 0 && !this.#groups.has(choiceGroupKey(control)!)) {
