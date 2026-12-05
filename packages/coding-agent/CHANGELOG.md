@@ -21,6 +21,16 @@
 - `/settings` now explains that turning off Todo Reminders also turns off Mid-Run Todo Nudges ([#21649](https://github.com/can1357/oh-my-pi/pull/21649) by [@freeformz](https://github.com/freeformz))
 - `--help` lists OpenCode Zen and Umans AI Coding Plan under their new names, OpenCode Console and Umans AI
 - Model frontier charts color models assigned to a role as their own "Assigned" group and name the roles on hover; the smartest/cheapest/fastest labels are gone
+- The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
+- Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
+- Grep, AST grep, and LSP hover previews skip highlighting hidden output that cannot affect the visible rows. Expanded grep now shows the first match even when one file's context exceeds the preview limit ([#21200](https://github.com/can1357/oh-my-pi/pull/21200) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Folded shell output skips wrapping short hidden lines while preserving the displayed row count ([#21199](https://github.com/can1357/oh-my-pi/pull/21199) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- `statusLine.separator` now applies to the plain bottom bar and the `top-rule-chip` (claude shape); `none` joins segments with spaces ([#19084](https://github.com/can1357/oh-my-pi/issues/19084))
+- `tui.motion` `reduced`/`none` skips the setup splash, transition and outro (first launch and `/setup`) and suppresses `startup.showSplash` ([#18066](https://github.com/can1357/oh-my-pi/issues/18066))
+- New session-title prompt that gives more reliable titles with small local models ([#17386](https://github.com/can1357/oh-my-pi/issues/17386))
+- The "Could not restore model" warning now says to log in again with `/login <provider>` or set an API key when credentials are missing ([#12024](https://github.com/can1357/oh-my-pi/issues/12024))
+- The browser tool description notes that `requests()`/`request()` show credential header values as `[redacted]` ([#19582](https://github.com/can1357/oh-my-pi/issues/19582))
+- Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Fixed
 
