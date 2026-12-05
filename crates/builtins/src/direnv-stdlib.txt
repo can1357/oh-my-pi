@@ -210,14 +210,30 @@ realpath.basename() {
 realpath.absolute() {
   REPLY=$PWD
   local eg=extglob drive_path
-  if [[ $__direnv_path_sep == ';' ]]; then
+  if [[ $__direnv_path_sep == ';' && $REPLY != *://* ]]; then
     REPLY=${REPLY//\\//}
   fi
   ! shopt -q $eg || eg=
   ${eg:+shopt -s $eg}
   while (($#)); do
-    if [[ $__direnv_path_sep == ';' ]]; then
+    if [[ $__direnv_path_sep == ';' && $1 != *://* ]]; then
       set -- "${1//\\//}" "${@:2}"
+      # Resolve the shell's MSYS drive aliases before drive-root normalization.
+      if [[ $1 =~ ^/([a-zA-Z])/?$ ]]; then
+        REPLY=${BASH_REMATCH[1]^}:/
+        shift
+        continue
+      fi
+      if [[ $1 =~ ^/([a-zA-Z])/(.*)$ ]]; then
+        REPLY=${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}
+        shift
+        continue
+      fi
+      if [[ $1 =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
+        REPLY=${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}
+        shift
+        continue
+      fi
       if [[ $1 == [a-zA-Z]:/* ]]; then
         REPLY=${1:0:3}
         drive_path=${1:2}
@@ -669,7 +685,7 @@ path_add() {
   # prepend the passed paths in the right order
   for ((i = $#; i > 0; i--)); do
     path=$(expand_path "${!i}")
-    if [[ $__direnv_path_sep == ';' ]]; then
+    if [[ $__direnv_path_sep == ';' && $path != *://* ]]; then
       path=${path//\//\\}
     fi
     path_array=("$path" ${path_array[@]+"${path_array[@]}"})
@@ -698,7 +714,7 @@ MANPATH_add() {
   local old_paths="${MANPATH:-$(man -w)}"
   local dir
   dir=$(expand_path "$1")
-  if [[ $__direnv_path_sep == ';' ]]; then
+  if [[ $__direnv_path_sep == ';' && $dir != *://* ]]; then
     dir=${dir//\//\\}
   fi
   export "MANPATH=$dir$__direnv_path_sep$old_paths"
