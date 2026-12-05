@@ -984,30 +984,32 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		if (mapRows().length < 2 || !nativeSupports("el") || !nativeFeature("styles")) return null;
 		installNativeStylesheet("omp-rewind-map", mapCss);
 		return (
-			<el key="rewind-map" tag="div" class="rw-map" role="omp.rewind.map">
-				<el key="head" tag="div" class="rw-map-head" text="Branches" />
-				<SessionGraph
-					rows={() =>
-						mapRows().map((row, index) => ({
-							id: row.at ?? `root-${index}`,
-							path: row.at ?? `root-${index}`,
-							shape: row.shape,
-							split: row.kind === "split",
-							title: row.label,
-							...(row.detail ? { detail: row.detail } : {}),
-							age: "",
-							current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
-						}))
-					}
-					selected={() => mapRows()[mapHere()]?.at}
-					pickSplits
-					onPick={(id, activate) => {
-						if (outlineEntry(id) && activate) rewind();
-					}}
-				/>
+			<el key="rewind-map" tag="div" class="rw-map-pin" role="omp.rewind.map">
+				<el key="card" tag="div" class="rw-map">
+					<el key="head" tag="div" class="rw-map-head" text="Branches" />
+					<SessionGraph
+						rows={() =>
+							mapRows().map((row, index) => ({
+								id: row.at ?? `root-${index}`,
+								path: row.at ?? `root-${index}`,
+								shape: row.shape,
+								split: row.kind === "split",
+								title: row.label,
+								...(row.detail ? { detail: row.detail } : {}),
+								age: "",
+								current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
+							}))
+						}
+						selected={() => mapRows()[mapHere()]?.at}
+						pickSplits
+						onPick={(id, activate) => {
+							if (outlineEntry(id) && activate) rewind();
+						}}
+					/>
+				</el>
 			</el>
 		);
 	};
 	// The page: the turns stand before the bar, which docks under them.
-	return replay ? [() => layout().nodes, mapNode, bar] : bar;
+	return replay ? [mapNode, () => layout().nodes, bar] : bar;
 }

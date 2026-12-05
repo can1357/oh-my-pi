@@ -1,13 +1,19 @@
 /*
  * The rewind page's map of branches (`session-graph.css` draws its rows): a card held at the right edge over
- * the transcript, so the map stays in sight while the turns scroll under it. A click outlines a point of the
- * current branch, a double click rewinds there.
+ * the transcript, so the map stays in sight while the turns scroll under it. Tern drops `position: fixed` from
+ * program sheets, so a zero-height pin sticks to the top of the scrolling page and the card hangs from it.
+ * A click outlines a point of the current branch, a double click rewinds there.
  */
-.rw-map {
-	position: fixed;
-	top: 56px;
-	right: 16px;
+.rw-map-pin {
+	position: sticky;
+	top: 0;
+	height: 0;
 	z-index: 5;
+}
+.rw-map {
+	position: absolute;
+	top: 8px;
+	right: 16px;
 	width: min(440px, 36vw);
 	max-height: calc(100vh - 220px);
 	overflow: auto;
