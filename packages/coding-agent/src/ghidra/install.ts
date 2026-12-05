@@ -334,6 +334,18 @@ export async function ensureJdk(): Promise<string> {
 	}
 }
 
+/**
+ * Pick the managed venv's `pythonw.exe` on Windows, falling back to `python.exe` when it is absent.
+ * The worker logs to a file and talks over a socket, so it needs no console. uv's `Scripts\python.exe`
+ * trampoline relaunches the base interpreter without `CREATE_NO_WINDOW`; under the console-less daemon,
+ * that child gets a new visible console window (#21895).
+ */
+async function consolelessPython(python: string): Promise<string> {
+	if (process.platform !== "win32") return python;
+	const gui = path.join(path.dirname(python), "pythonw.exe");
+	return (await Bun.file(gui).exists()) ? gui : python;
+}
+
 /** Provision a Python 3.10–3.13 venv using only an installation's bundled PyGhidra wheels. */
 export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 	status = "locating PyGhidra wheels";
@@ -350,7 +362,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 		const version = wheel?.match(/^pyghidra-(.+)-py3-none-any\.whl$/)?.[1];
 		if (!version) throw new DisasmUnavailableError(`PyGhidra bundled wheel is missing: ${dist}`);
 		status = "installing PyGhidra (waiting for installation lock)";
-		return await withDownload(
+		const python = await withDownload(
 			"PyGhidra",
 			async tracker =>
 				ensureManagedVenv(
@@ -371,6 +383,7 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 				),
 			{ detail: "waiting for installation lock" },
 		);
+		return await consolelessPython(python);
 	} catch (error) {
 		throw unavailable("PyGhidra", error);
 	} finally {
