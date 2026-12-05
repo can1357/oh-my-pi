@@ -6,6 +6,7 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed RPC `waitForSettled()` waiting until its timeout when the session went quiet without a run, for example after a prompt was dropped before its turn started, and resolving while a session change was still running; every `false` from `get_state.isSettled` or `prompt_result.sessionSettled` is now followed by `session_settled`, and both answer `false` while a session change runs ([#21770](https://github.com/can1357/oh-my-pi/pull/21770) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
