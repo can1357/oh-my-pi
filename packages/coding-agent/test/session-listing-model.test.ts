@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { listSessions, readBranchStarts } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { listSessions, readFamilyTree } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SESSION_DIR = "/sessions/project";
@@ -30,9 +30,15 @@ async function scan(
 }
 
 describe("session listing model", () => {
-	it("places a fork by the first prompt it sent of its own and the last it copied, a retry by the latter alone", async () => {
+	it("merges a family into its conversation tree, splits snapped to their turn and copies sharing a leaf", async () => {
 		const storage = new MemorySessionStorage();
-		const entry = (id: string, parentId: string | null, role: "user" | "assistant", text: string): string =>
+		const entry = (
+			id: string,
+			parentId: string | null,
+			role: "user" | "assistant" | "toolResult",
+			text: string,
+			stopReason = "stop",
+		): string =>
 			JSON.stringify({
 				type: "message",
 				id,
@@ -41,32 +47,71 @@ describe("session listing model", () => {
 				message:
 					role === "user"
 						? { role, content: text, timestamp: 0 }
-						: { role, content: [{ type: "text", text }], stopReason: "stop", timestamp: 0 },
+						: role === "toolResult"
+							? { role, toolCallId: "t", toolName: "read", content: [{ type: "text", text }], timestamp: 0 }
+							: { role, content: [{ type: "text", text }], stopReason, timestamp: 0 },
 			});
-		const write = (name: string, lines: string[]) =>
+		const write = (name: string, lines: string[]): string => {
 			storage.writeTextSync(`${SESSION_DIR}/${name}.jsonl`, `${[header(name), ...lines].join("\n")}\n`);
-		const copied = [entry("u1", null, "user", "start"), entry("a1", "u1", "assistant", "ok")];
-		write("base", [...copied, entry("u2", "a1", "user", "first try"), entry("a2", "u2", "assistant", "done")]);
-		// Rewound to a1, then two prompts of its own: the first is what it went back and asked instead.
-		write("rewound", [
-			...copied,
-			entry("u3", "a1", "user", "second\ntry"),
-			entry("a3", "u3", "assistant", "done"),
-			entry("u4", "a3", "user", "later"),
+			return `${SESSION_DIR}/${name}.jsonl`;
+		};
+		const start = [entry("u1", null, "user", "start"), entry("a1", "u1", "assistant", "ok")];
+		// The second turn reads a file (a tool step) before its final reply.
+		const turn = [
+			entry("u2", "a1", "user", "first\ntry"),
+			entry("a2", "u2", "assistant", "reading", "toolUse"),
+			entry("t2", "a2", "toolResult", "file"),
+			entry("a2b", "t2", "assistant", "done"),
+		];
+		const base = write("base", [
+			...start,
+			...turn,
+			entry("u3", "a2b", "user", "next"),
+			entry("a3", "u3", "assistant", "ok"),
 		]);
-		// A retry keeps the prompt and only answers it again.
-		write("retried", [...copied, entry("u2", "a1", "user", "first try"), entry("a5", "u2", "assistant", "redo")]);
-		const parentPath = `${SESSION_DIR}/base.jsonl`;
-		const starts = await readBranchStarts(
-			[
-				{ path: `${SESSION_DIR}/rewound.jsonl`, parentPath },
-				{ path: `${SESSION_DIR}/retried.jsonl`, parentPath },
+		// Rewound to the turn's reply and asked something else; `copy` holds the same conversation.
+		const rewound = [...start, ...turn, entry("u4", "a2b", "user", "other"), entry("a4", "u4", "assistant", "ok")];
+		const rewoundPath = write("rewound", rewound);
+		const copyPath = write("copy", rewound);
+		// Rewound into the tool step: it branches mid-turn, inside the same turn as the rewind above.
+		const midTurn = write("mid", [
+			...start,
+			...turn.slice(0, 2),
+			entry("t5", "a2", "toolResult", "other file"),
+			entry("a5", "t5", "assistant", "read the other file"),
+		]);
+		// Retried the second prompt: same prompt, a new reply.
+		const retried = write("retried", [...start, turn[0]!, entry("a6", "u2", "assistant", "redo")]);
+		// Edited the second prompt: it splits after the first turn.
+		const edited = write("edited", [
+			...start,
+			entry("u7", "a1", "user", "edited try"),
+			entry("a7", "u7", "assistant", "ok"),
+		]);
+
+		const tree = await readFamilyTree([base, rewoundPath, copyPath, midTurn, retried, edited], storage);
+		// A regression lists each session on its own, splits a turn into several splits, or names a branch by a
+		// prompt it only copied.
+		expect(tree).toMatchObject({
+			kind: "split",
+			prompt: "start",
+			children: [
+				{
+					kind: "split",
+					prompt: "first try",
+					children: [
+						{ kind: "leaf", sessions: [base], first: "next", midTurn: false },
+						{ kind: "leaf", sessions: [rewoundPath, copyPath], first: "other", midTurn: false },
+						{ kind: "leaf", sessions: [midTurn], ownReply: "read the other file", midTurn: true },
+						{ kind: "leaf", sessions: [retried], ownReply: "redo", lastPrompt: "first try", midTurn: false },
+					],
+				},
+				{ kind: "leaf", sessions: [edited], first: "edited try" },
 			],
-			storage,
-		);
-		// A regression names every branch by the conversation's shared title, or by an inherited prompt.
-		expect(starts.get(`${SESSION_DIR}/rewound.jsonl`)).toEqual({ prompt: "second try", after: "start" });
-		expect(starts.get(`${SESSION_DIR}/retried.jsonl`)).toEqual({ after: "first try" });
+		});
+		// The retry sent no prompt of its own: it goes by its reply, never the prompt it copied.
+		const turnSplit = tree?.kind === "split" ? tree.children[0] : undefined;
+		expect(turnSplit?.kind === "split" ? turnSplit.children[3] : undefined).not.toHaveProperty("first");
 	});
 
 	it("names the last assistant reply's provider/model, not a later switch or a trailing prompt", async () => {

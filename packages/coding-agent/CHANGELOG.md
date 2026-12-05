@@ -11,7 +11,7 @@
 - Forked sessions record what created them (rewind, edit, retry, `/fork`, `/btw`, `/tan`, transfer, collab, task, or a linked new session), and the `/resume` picker badges each fork with it instead of a generic "Fork" ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - The `/resume` picker folds sessions made by rewinds, edits and retries into one row for their conversation, showing its title, how many branches it holds and when the newest moved, and Enter resumes that newest branch (or the current session); Alt+E shows how the selected family forks (in Tern a git-style graph in a popover over the list, whose rows ↑/↓, click or double-click pick and resume any member; in the terminal a commit-style lane graph unfolded in the list) and hides it again, and searching still lists every session on its own. Sessions forked before forks recorded what made them fold in too while they still carry the name of the session they came from. Forks and family members show their last prompt and reply under the shared title (a retry its reply alone) so branches can be told apart ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - `/resume` folds a conversation's rewinds, edits and retries into one row that resumes its newest branch ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
-- Alt+E in `/resume` shows how a folded conversation branches: a git-style graph in Tern, a lane graph in the terminal ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 
 ### Fixed
 

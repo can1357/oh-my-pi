@@ -27,14 +27,14 @@ export interface SessionGraphRow {
 	readonly id: string;
 	readonly path: string;
 	readonly shape: SessionFamilyShape;
-	/** What it goes by in the family: its branching prompt, or the turn it goes on after (see the picker). */
+	/** A split of the family's conversation, drawn hollow and not picked; else a session to resume. */
+	readonly split?: boolean;
+	/** What it goes by in the family: a leaf's branch, a split's closest prompt (see the picker). */
 	readonly title: string;
 	/** What made the session a fork; none for the family's root. */
 	readonly badge?: string;
-	/** Its last prompt; none when it repeats its parent's (a retry). */
-	readonly prompt?: string;
-	/** The reply to its last prompt. */
-	readonly reply?: string;
+	/** Dimmed after the title: where a leaf ended, or a nested split's own first prompt. */
+	readonly detail?: string;
 	readonly age: string;
 	readonly current: boolean;
 }
@@ -47,7 +47,7 @@ export interface SessionGraphProps {
 }
 
 /** The lane pieces of one row: rails past it, its node with the line into and out of it, and the forks it opens. */
-function laneParts(shape: SessionFamilyShape, current: boolean): JSXNode[] {
+function laneParts(shape: SessionFamilyShape, current: boolean, split: boolean): JSXNode[] {
 	const node = shape.cells.indexOf("node");
 	const color = (lane: number): string => `c${lane % GRAPH_COLORS}`;
 	const parts: JSXNode[] = [];
@@ -61,7 +61,13 @@ function laneParts(shape: SessionFamilyShape, current: boolean): JSXNode[] {
 	if (node < GRAPH_LANES) {
 		if (shape.depth > 0) parts.push(<el key="top" tag="div" class={`sg-top l${node} ${color(node)}`} />);
 		if (shape.below[node]) parts.push(<el key="bot" tag="div" class={`sg-bot l${node} ${color(node)}`} />);
-		parts.push(<el key="node" tag="div" class={`sg-node l${node} ${color(node)}${current ? " cur" : ""}`} />);
+		parts.push(
+			<el
+				key="node"
+				tag="div"
+				class={`sg-node l${node} ${color(node)}${current ? " cur" : ""}${split ? " split" : ""}`}
+			/>,
+		);
 	}
 	return parts;
 }
@@ -80,27 +86,24 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 						<el
 							key={`session-${row.id}`}
 							tag="div"
-							class={`sg-row c${node % GRAPH_COLORS}${row.path === selected ? " sel" : ""}`}
-							title={[row.prompt, row.reply].filter(Boolean).join(" → ") || row.title}
-							actions={{ click: PICK_ACT, dblclick: RESUME_ACT }}
-							onAction={act => {
-								if (act === PICK_ACT || act === RESUME_ACT) props.onPick(row.path, act === RESUME_ACT);
-							}}
+							class={`sg-row c${node % GRAPH_COLORS}${row.split ? " split" : row.path === selected ? " sel" : ""}`}
+							title={row.detail ? `${row.title} · ${row.detail}` : row.title}
+							{...(row.split
+								? {}
+								: {
+										actions: { click: PICK_ACT, dblclick: RESUME_ACT },
+										onAction: (act: string) => {
+											if (act === PICK_ACT || act === RESUME_ACT) props.onPick(row.path, act === RESUME_ACT);
+										},
+									})}
 						>
 							<el key="lanes" tag="div" class={`sg-lanes n${lanes}`}>
-								{laneParts(row.shape, row.current)}
+								{laneParts(row.shape, row.current, row.split === true)}
 							</el>
 							{row.badge ? <el key="badge" tag="span" class="sg-badge" text={row.badge} /> : null}
 							<el key="sum" tag="span" class="sg-sum">
 								<el key="name" tag="span" class="sg-name" text={row.title} />
-								{row.prompt || row.reply ? (
-									<el
-										key="last"
-										tag="span"
-										class="sg-last"
-										text={[row.prompt, row.reply && `→ ${row.reply}`].filter(Boolean).join(" ")}
-									/>
-								) : null}
+								{row.detail ? <el key="last" tag="span" class="sg-last" text={row.detail} /> : null}
 							</el>
 							<el key="when" tag="span" class="sg-when" text={row.age} />
 						</el>

@@ -81,6 +81,23 @@
 .sg-node.cur {
 	background: var(--lc);
 }
+/* A split is context, not a session: a smaller ring centered where a session's node sits, and no hover or pick. */
+.sg-node.split {
+	top: calc(50% - 4px);
+	width: 8px;
+	height: 8px;
+	margin-left: 3px;
+}
+.sg-row.split {
+	cursor: default;
+}
+.sg-row.split:hover {
+	background: none;
+}
+.sg-row.split .sg-name {
+	font-weight: 400;
+	color: var(--t2, inherit);
+}
 .sg-badge {
 	flex: none;
 	padding: 1px 6px;

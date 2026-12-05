@@ -29,6 +29,99 @@ export interface SessionFamilyShape {
 	readonly below: readonly boolean[];
 }
 
+/** A family's conversation as one tree (see `readFamilyTree`): where its sessions part, and where each ended. */
+export type FamilyTreeNode = FamilyTreeSplit | FamilyTreeLeaf;
+
+/** A point where branches of the conversation part, snapped to the user turn it lies in. */
+export interface FamilyTreeSplit {
+	readonly kind: "split";
+	/** The closest user prompt at or before the split; absent when it comes before any (back to the start). */
+	readonly prompt?: string;
+	/** A nested split's branch: the first prompt it sent of its own, when that is not `prompt`. */
+	readonly from?: string;
+	readonly children: readonly FamilyTreeNode[];
+}
+
+/** Where sessions of the family end: one resumable row, any further sessions identical copies of the first. */
+export interface FamilyTreeLeaf {
+	readonly kind: "leaf";
+	/** Paths of the sessions ending here. */
+	readonly sessions: readonly string[];
+	/** The first prompt its branch sent of its own: why it split. */
+	readonly first?: string;
+	/** The newest reply its branch wrote of its own (a retry's, when it sent no prompt). */
+	readonly ownReply?: string;
+	/** The last prompt on its path, and the newest reply: where it ended. */
+	readonly lastPrompt?: string;
+	readonly reply?: string;
+	/** Its branch left mid-turn: after a tool step, before that turn's final reply. */
+	readonly midTurn: boolean;
+}
+
+/** A split row drawn above the leaf row it leads into, in an unfolded family's conversation tree. */
+export interface FamilyTreeSplitRow {
+	readonly split: FamilyTreeSplit;
+	readonly shape: SessionFamilyShape;
+}
+
+/** A leaf row of an unfolded family's conversation tree, by the session it resumes (the newest copy). */
+export interface FamilyTreeLeafRow {
+	readonly leaf: FamilyTreeLeaf;
+	/** The leaf and the rest of its split's branches, which its name must tell it from. */
+	readonly siblings: readonly FamilyTreeNode[];
+	/** Sessions ending here, the shown one included. */
+	readonly copies: number;
+	/** The split rows drawn above it, top to bottom. */
+	readonly splits: readonly FamilyTreeSplitRow[];
+}
+
+/**
+ * Lays a tree out as a commit-style graph, one row per node in pre-order: a node's first child continues its
+ * lane, later ones open lanes to its right, each running down to that child's row.
+ */
+export function layoutForkTree<N>(
+	root: N,
+	children: (node: N) => readonly N[],
+): { order: N[]; shapes: Map<N, SessionFamilyShape> } {
+	const order: N[] = [];
+	const shapes = new Map<N, SessionFamilyShape>();
+	// Each lane holds the node it runs down to, null when idle.
+	const lanes: (N | null)[] = [];
+	const walk = (node: N, depth: number): void => {
+		if (shapes.has(node)) return;
+		order.push(node);
+		const forks = children(node).filter(fork => !shapes.has(fork) && fork !== node);
+		let column = lanes.indexOf(node);
+		if (column < 0) {
+			column = lanes.indexOf(null);
+			if (column < 0) column = lanes.push(null) - 1;
+		}
+		const opened: number[] = [];
+		lanes[column] = forks[0] ?? null;
+		for (const fork of forks.slice(1)) {
+			let lane = lanes.indexOf(null, column + 1);
+			if (lane < 0) lane = lanes.push(null) - 1;
+			lanes[lane] = fork;
+			opened.push(lane);
+		}
+		const reach = opened.at(-1) ?? column;
+		const cells: SessionGraphCell[] = [];
+		for (let lane = 0; lane < Math.max(lanes.length, reach + 1); lane++) {
+			const running = lanes[lane] != null;
+			if (lane === column) cells.push("node");
+			else if (opened.includes(lane)) cells.push(lane === reach ? "corner" : "tee");
+			else if (lane > column && lane < reach) cells.push(running ? "cross" : "across");
+			else cells.push(running ? "rail" : "blank");
+		}
+		while (lanes.length > 0 && lanes.at(-1) == null) lanes.pop();
+		while (cells.at(-1) === "blank") cells.pop();
+		shapes.set(node, { depth, parent: forks.length > 0, cells, below: lanes.map(lane => lane != null) });
+		for (const fork of forks) walk(fork, depth + 1);
+	};
+	walk(root, 0);
+	return { order, shapes };
+}
+
 /** The picker's rows with automatic-fork families folded or unfolded. */
 export interface SessionFamilies<T extends SessionSelectorEntry> {
 	readonly rows: T[];
@@ -40,6 +133,8 @@ export interface SessionFamilies<T extends SessionSelectorEntry> {
 	readonly shapes: ReadonlyMap<string, SessionFamilyShape>;
 	/** The session each family member branches off, by path to path. */
 	readonly parents: ReadonlyMap<string, string>;
+	/** Leaf rows of the unfolded families drawn from their conversation trees, by the path of the session shown. */
+	readonly treeRows: ReadonlyMap<string, FamilyTreeLeafRow>;
 }
 
 /**
@@ -47,13 +142,16 @@ export interface SessionFamilies<T extends SessionSelectorEntry> {
  * whose parent is listed), and by forks from before their trigger was recorded that look automatic (see
  * {@link looksAutomatic}). A folded family shows one row in its newest member's place: `current` when it is
  * a member, else the newest. An unfolded family (root path in `open`) shows its whole fork tree there,
- * root first, each session's forks oldest first. `keep` sessions (pinned) never fold away.
+ * root first, each session's forks oldest first; or, when `trees` holds its conversation tree (by root path)
+ * covering every member, that tree's leaves, each the newest of the sessions ending there.
+ * `keep` sessions (pinned) never fold away.
  */
 export function foldSessionFamilies<T extends SessionSelectorEntry>(
 	sessions: readonly T[],
 	open: ReadonlySet<string>,
 	keep: (session: T) => boolean,
 	current?: string,
+	trees?: ReadonlyMap<string, FamilyTreeNode>,
 ): SessionFamilies<T> {
 	const byPath = new Map<string, T>();
 	const byId = new Map<string, T>();
@@ -103,45 +201,57 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 	const rows: T[] = [];
 	const folded = new Map<string, number>();
 	const shapes = new Map<string, SessionFamilyShape>();
+	const treeRows = new Map<string, FamilyTreeLeafRow>();
 	const placed = new Set<T>();
-	// Each lane holds the session it runs down to, null when idle; one family's graph at a time.
-	let lanes: (T | null)[] = [];
-	const walk = (session: T, depth: number): void => {
-		if (placed.has(session)) return;
-		placed.add(session);
-		rows.push(session);
-		const forks = (children.get(session) ?? []).filter(fork => !placed.has(fork));
-		let column = lanes.indexOf(session);
-		if (column < 0) {
-			column = lanes.indexOf(null);
-			if (column < 0) column = lanes.push(null) - 1;
+	const placeSessions = (root: T): void => {
+		const layout = layoutForkTree(root, session => children.get(session) ?? []);
+		for (const session of layout.order) {
+			if (placed.has(session)) continue;
+			placed.add(session);
+			rows.push(session);
+			shapes.set(session.path, layout.shapes.get(session)!);
 		}
-		const opened: number[] = [];
-		lanes[column] = forks[0] ?? null;
-		for (const fork of forks.slice(1)) {
-			let lane = lanes.indexOf(null, column + 1);
-			if (lane < 0) lane = lanes.push(null) - 1;
-			lanes[lane] = fork;
-			opened.push(lane);
+	};
+	/** Places a family from its conversation tree; false when the tree misses a member (read before it existed). */
+	const placeTree = (tree: FamilyTreeNode, family: readonly T[]): boolean => {
+		const covered = new Set<string>();
+		const parentOf = new Map<FamilyTreeNode, FamilyTreeSplit>();
+		const visit = (node: FamilyTreeNode): void => {
+			if (node.kind === "leaf") for (const path of node.sessions) covered.add(path);
+			else
+				for (const child of node.children) {
+					parentOf.set(child, node);
+					visit(child);
+				}
+		};
+		visit(tree);
+		if (family.some(member => !covered.has(member.path))) return false;
+		const layout = layoutForkTree(tree, node => (node.kind === "split" ? node.children : []));
+		let pending: FamilyTreeSplitRow[] = [];
+		for (const node of layout.order) {
+			const shape = layout.shapes.get(node)!;
+			if (node.kind === "split") {
+				pending.push({ split: node, shape });
+				continue;
+			}
+			const present = node.sessions
+				.map(path => byPath.get(path))
+				.filter((session): session is T => session !== undefined && !placed.has(session))
+				.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+			const shown = present[0];
+			if (!shown) continue;
+			for (const session of present) placed.add(session);
+			rows.push(shown);
+			shapes.set(shown.path, shape);
+			treeRows.set(shown.path, {
+				leaf: node,
+				siblings: parentOf.get(node)?.children ?? [node],
+				copies: present.length,
+				splits: pending,
+			});
+			pending = [];
 		}
-		const reach = opened.at(-1) ?? column;
-		const cells: SessionGraphCell[] = [];
-		for (let lane = 0; lane < Math.max(lanes.length, reach + 1); lane++) {
-			const running = lanes[lane] != null;
-			if (lane === column) cells.push("node");
-			else if (opened.includes(lane)) cells.push(lane === reach ? "corner" : "tee");
-			else if (lane > column && lane < reach) cells.push(running ? "cross" : "across");
-			else cells.push(running ? "rail" : "blank");
-		}
-		while (lanes.length > 0 && lanes.at(-1) == null) lanes.pop();
-		while (cells.at(-1) === "blank") cells.pop();
-		shapes.set(session.path, {
-			depth,
-			parent: forks.length > 0,
-			cells,
-			below: lanes.map(lane => lane != null),
-		});
-		for (const fork of forks) walk(fork, depth + 1);
+		return true;
 	};
 	for (const session of sessions) {
 		if (placed.has(session)) continue;
@@ -152,8 +262,8 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 		}
 		const root = byPath.get(rootPath)!;
 		if (open.has(rootPath)) {
-			lanes = [];
-			walk(root, 0);
+			const tree = trees?.get(rootPath);
+			if (!tree || !placeTree(tree, members.get(root)!)) placeSessions(root);
 			continue;
 		}
 		if (keep(session)) {
@@ -176,5 +286,5 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 	}
 	const parents = new Map<string, string>();
 	for (const [child, parent] of parentOf) parents.set(child.path, parent.path);
-	return { rows, familyOf, folded, shapes, parents };
+	return { rows, familyOf, folded, shapes, parents, treeRows };
 }

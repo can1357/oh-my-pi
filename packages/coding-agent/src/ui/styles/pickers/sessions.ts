@@ -43,8 +43,14 @@ export type SessionsLookRow = {
 	readonly fork?: string;
 	/** Its place in an unfolded family's fork tree, drawn indented under the family's heading. */
 	readonly shape?: SessionFamilyShape;
-	/** On an unfolded family's root: the family's row as it reads folded, drawn above the tree. */
+	/** On an unfolded family's first row: the family's row as it reads folded, drawn above the tree. */
 	readonly heading?: { readonly title: string; readonly detail: string };
+	/** The splits of the family's conversation tree its branch leads out of, drawn above it top to bottom. */
+	readonly splits?: readonly {
+		readonly shape: SessionFamilyShape;
+		readonly label: string;
+		readonly detail?: string;
+	}[];
 };
 
 /** The look's term facts. */
@@ -154,7 +160,7 @@ const GRAPH_GLYPHS: Readonly<Record<Exclude<SessionGraphCell, "node" | "rail" | 
  * lanes still running, and a branch-out (`─┬─╮`) from the node to the lanes its forks open, each in the color
  * of the lane it opens. The current session's node is drawn strong.
  */
-function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boolean): string {
+function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boolean, split = false): string {
 	const symbols = theme.symbols;
 	const horizontal = symbols.symbol("boxRound.horizontal");
 	const node = cells.indexOf("node");
@@ -167,7 +173,8 @@ function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boo
 		const spanTone = laneTone(opens < cells.length ? opens : lane);
 		let glyph: string;
 		if (cell === "node") {
-			const bullet = symbols.symbol("format.bullet");
+			// A split is drawn hollow: it is context, not a session to resume.
+			const bullet = symbols.symbol(split ? "status.shadowed" : "format.bullet");
 			glyph = theme.style(current ? "accent strong" : laneTone(lane), bullet);
 		} else if (cell === "rail") glyph = theme.style(laneTone(lane), symbols.symbol("boxRound.vertical"));
 		else if (cell === "blank") glyph = " ";
@@ -178,6 +185,15 @@ function graphRow(theme: Theme, cells: readonly SessionGraphCell[], current: boo
 			);
 		const joined = lane >= node && opens < cells.length;
 		out += `${glyph}${joined ? theme.style(spanTone, horizontal) : " "}`;
+	}
+	return out;
+}
+
+/** The lanes running on under a graph row, as wide as its graph: the guide of the line beneath it. */
+function laneGuide(theme: Theme, shape: SessionFamilyShape): string {
+	let out = "";
+	for (let lane = 0; lane < Math.max(shape.cells.length, shape.below.length); lane++) {
+		out += shape.below[lane] ? `${theme.style(laneTone(lane), theme.symbols.symbol("boxRound.vertical"))} ` : "  ";
 	}
 	return out;
 }
@@ -219,7 +235,10 @@ function listRows(
 		last?.key === key ? last.start : undefined,
 		i => {
 			const row = at(i);
-			return 1 + Number(showDetails && Boolean(row.detail)) + (row.heading ? 1 + Number(showDetails) : 0);
+			const splits = row.splits?.reduce((sum, split) => sum + 1 + Number(showDetails && Boolean(split.detail)), 0);
+			return (
+				1 + Number(showDetails && Boolean(row.detail)) + (row.heading ? 1 + Number(showDetails) : 0) + (splits ?? 0)
+			);
 		},
 	);
 	if (last?.start !== start || last.key !== key) state.set({ start, key });
@@ -254,18 +273,22 @@ function listRows(
 		}
 		// A family's tree sits indented under its heading.
 		const indent = row.shape ? "  " : "";
+		for (const split of row.splits ?? []) {
+			const guide = graphRow(theme, split.shape.cells, false, true);
+			rows.push(`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`);
+			ids.push(row.id);
+			if (showDetails && split.detail) {
+				const below = laneGuide(theme, split.shape);
+				rows.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
+				ids.push(row.id);
+			}
+		}
 		const lead = `${i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  "}${indent}`;
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
 		let badges = row.current ? ` ${theme.style("accent", "current")}` : "";
 		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} ${row.fork.toLowerCase()}`)}`;
 		const guide = row.shape ? graphRow(theme, row.shape.cells, row.current) : "";
-		// The detail line carries the lanes running on and keeps the graph's width, so it sits under the title.
-		let detailGuide = "";
-		for (let lane = 0; lane < Math.max(row.shape?.cells.length ?? 0, row.shape?.below.length ?? 0); lane++) {
-			detailGuide += row.shape?.below[lane]
-				? `${theme.style(laneTone(lane), theme.symbols.symbol("boxRound.vertical"))} `
-				: "  ";
-		}
+		const detailGuide = row.shape ? laneGuide(theme, row.shape) : "";
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
