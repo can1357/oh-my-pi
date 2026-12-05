@@ -21,6 +21,7 @@ import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
+import { parseSessionRepository } from "./session-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
@@ -283,14 +284,30 @@ async function stageJournal(
 	const dirs = additional?.map(dir => (typeof dir === "string" ? rebase(dir) : dir));
 	const parentSession =
 		typeof header.parentSession === "string" ? moveFile(header.parentSession) : header.parentSession;
+	const repository = parseSessionRepository(header.repository);
+	const relocatedRepository = repository
+		? {
+				sessionWorktreeRoot: rebase(repository.sessionWorktreeRoot),
+				primaryWorktreeRoot: rebase(repository.primaryWorktreeRoot),
+			}
+		: undefined;
 	if (
 		cwd === header.cwd &&
 		parentSession === header.parentSession &&
-		!dirs?.some((dir, index) => dir !== additional?.[index])
+		!dirs?.some((dir, index) => dir !== additional?.[index]) &&
+		(!relocatedRepository ||
+			(relocatedRepository.sessionWorktreeRoot === repository?.sessionWorktreeRoot &&
+				relocatedRepository.primaryWorktreeRoot === repository?.primaryWorktreeRoot))
 	)
 		return undefined;
 	const updated = Buffer.from(
-		JSON.stringify({ ...header, cwd, parentSession, ...(dirs && { additionalDirectories: dirs }) }),
+		JSON.stringify({
+			...header,
+			cwd,
+			parentSession,
+			...(dirs && { additionalDirectories: dirs }),
+			...(relocatedRepository && { repository: relocatedRepository }),
+		}),
 	);
 	const delta = Math.max(0, updated.length - (end - start));
 	const edit = await stage(file, file, scratch, async (staged, mode) => {

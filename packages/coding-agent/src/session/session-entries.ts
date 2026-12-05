@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
@@ -70,6 +71,30 @@ export function parseSessionOrigin(value: unknown): SessionOrigin | undefined {
 	return value === "chrome" ? value : undefined;
 }
 
+/** Worktree roots recorded for a session's project; local-only and omitted from shares and HTML. */
+export interface SessionRepository {
+	sessionWorktreeRoot: string;
+	primaryWorktreeRoot: string;
+}
+
+/** Validated {@link SessionRepository} from a header value; undefined unless both roots are absolute. */
+export function parseSessionRepository(value: unknown): SessionRepository | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		typeof record.sessionWorktreeRoot !== "string" ||
+		!path.isAbsolute(record.sessionWorktreeRoot) ||
+		typeof record.primaryWorktreeRoot !== "string" ||
+		!path.isAbsolute(record.primaryWorktreeRoot)
+	) {
+		return undefined;
+	}
+	return {
+		sessionWorktreeRoot: record.sessionWorktreeRoot,
+		primaryWorktreeRoot: record.primaryWorktreeRoot,
+	};
+}
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -113,6 +138,8 @@ export interface SessionHeader {
 	providerPromptCacheKey?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
+	/** Local-only: omitted from shares and HTML exports. */
+	repository?: SessionRepository;
 	/**
 	 * Last entry a fork copied from its parent with the inherited spend reset (`forkFrom` with
 	 * `resetInheritedCost`). Model calls at or before it, in file order, are the parent's: billing
@@ -192,6 +219,8 @@ export interface NewSessionOptions {
 	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.
 	 */
 	sessionId?: string;
+	/** Repository roots for the new header; defaults to the destination cwd's. */
+	repository?: SessionRepository;
 }
 
 export interface SessionEntryBase {

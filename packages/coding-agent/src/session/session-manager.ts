@@ -97,6 +97,7 @@ import {
 	type SessionTitleSource,
 	type SessionSpend,
 	type SessionTreeNode,
+	parseSessionRepository,
 	TAN_FORK_BOUNDARY_CUSTOM_TYPE,
 	type ThinkingLevelChangeEntry,
 	TITLE_CHANGE_ENTRY_TYPE,
@@ -137,6 +138,7 @@ import { generateId, migrateToCurrentVersion } from "./session-migrations";
 import {
 	computeDefaultSessionDir,
 	computeDefaultSessionDirAsync,
+	getSessionRepository,
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
@@ -989,7 +991,7 @@ export type ReadonlySessionManager = Pick<
 	| "putBlobSync"
 >;
 
-interface SessionManagerStateSnapshot {
+export interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
 	sessionStorageDirs: readonly string[];
@@ -1137,6 +1139,7 @@ export class ForkSourceNotFoundError extends Error {
  * repointed.
  */
 export class SessionManager {
+	static #relocationSnapshots = new WeakMap<SessionManager, SessionManagerStateSnapshot>();
 	#cwd: string;
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
@@ -1581,6 +1584,7 @@ export class SessionManager {
 			continuationOf: previousSessionId,
 			...carried,
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
+			repository: parseSessionRepository(this.#header.repository) ?? getSessionRepository(this.#cwd),
 		};
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
@@ -2436,6 +2440,7 @@ export class SessionManager {
 			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
+			repository: parseSessionRepository(options?.repository) ?? getSessionRepository(this.#cwd),
 		};
 		const workspace = normalizeSessionWorkspace({
 			cwd: this.#cwd,
@@ -2983,6 +2988,7 @@ export class SessionManager {
 			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+			repository: parseSessionRepository(this.#header.repository) ?? getSessionRepository(this.#cwd),
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
 		};
@@ -4745,6 +4751,7 @@ export class SessionManager {
 			// discarded on partial sessions (see the catalog rules README).
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
+			repository: parseSessionRepository(this.#header.repository) ?? getSessionRepository(this.#cwd),
 			inheritedThroughEntryId: inheritedMarkerWithin(
 				entriesToKeep,
 				this.#entries,
@@ -4857,6 +4864,7 @@ export class SessionManager {
 			id,
 			timestamp,
 			cwd: path.resolve(cwd),
+			repository: getSessionRepository(cwd),
 		};
 		const file = path.join(sessionDir, `${fileSafeTimestamp(timestamp)}_${id}.jsonl`);
 		storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\n`);
@@ -4915,6 +4923,7 @@ export class SessionManager {
 				forkTrigger: options?.trigger ?? "fork",
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
+				repository: getSessionRepository(manager.#cwd) ?? parseSessionRepository(sourceHeader?.repository),
 				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
@@ -5097,14 +5106,25 @@ export class SessionManager {
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
-		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
+			initialCwd: recordedCwd,
+			throwIfMissing: true,
+		});
+		const snapshot = manager.captureState();
 		try {
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {
 			await manager.close();
 			throw error;
 		}
+		SessionManager.#relocationSnapshots.set(manager, snapshot);
 		return manager;
+	}
+
+	static takeRelocationSnapshot(manager: SessionManager): SessionManagerStateSnapshot | undefined {
+		const snapshot = SessionManager.#relocationSnapshots.get(manager);
+		SessionManager.#relocationSnapshots.delete(manager);
+		return snapshot;
 	}
 
 	/**

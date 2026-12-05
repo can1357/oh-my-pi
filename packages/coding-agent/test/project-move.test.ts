@@ -78,7 +78,10 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	const relocatedJournal = sessionFile(newCwd, id);
 	const sidecar = path.join(journal.slice(0, -6), "nested", "subagent.jsonl");
 	const artifact = path.join(journal.slice(0, -6), "local", "artifact.txt");
-	const initial = newJournal(cwd, id, body, { additionalDirectories: [source, root] });
+	const initial = newJournal(cwd, id, body, {
+		additionalDirectories: [source, root],
+		repository: { sessionWorktreeRoot: cwd, primaryWorktreeRoot: root },
+	});
 	await Bun.write(journal, initial);
 	await Bun.write(sidecar, newJournal(source, crypto.randomUUID(), body));
 	await Bun.write(artifact, witness);
@@ -127,7 +130,12 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	expect(await Bun.file(unrelated).text()).toContain(`${source}-neighbor`);
 	const current = await Bun.file(relocatedJournal).bytes();
 	const header = await readSessionHeaderPrefix(relocatedJournal);
-	expect(header?.header).toMatchObject({ id, cwd: newCwd, additionalDirectories: [destination, root] });
+	expect(header?.header).toMatchObject({
+		id,
+		cwd: newCwd,
+		additionalDirectories: [destination, root],
+		repository: { sessionWorktreeRoot: newCwd, primaryWorktreeRoot: root },
+	});
 	expect(Buffer.from(current.subarray(header?.end)).toString()).toBe(`\n${body}`);
 	expect(Buffer.from(current.subarray(0, header?.start)).toString()).toBe(initial.slice(0, initial.indexOf("\n") + 1));
 	const artifactRoot = relocatedJournal.slice(0, -6);

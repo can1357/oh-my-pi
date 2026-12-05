@@ -77,8 +77,9 @@ import {
 	readSessionInfo,
 	type SessionInfo,
 } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { SessionManager, type SessionManagerStateSnapshot } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
+import { resolveSessionRecovery, type SessionRecoveryDecision } from "../../session/session-recovery";
 import { FileSessionStorage } from "../../session/session-storage";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { connectedProviderName } from "../view-model/chrome/format";
@@ -117,10 +118,13 @@ import { listLiveToolRecords, liveToolRecordFromSession } from "../../extensibil
 import { createExtensionDashboardRuntime } from "../components/extensions/dashboard-runtime";
 import { type ModelRoleSelectionScope } from "../view-model/overlays/model-hub";
 import { createModelBrowserSource } from "../model-browser-source";
+import { moveDirectorySource, resolveEnterableDirectory } from "../move-directory-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
+import type { MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
 import { type BranchVariantPath } from "../view-model/overlays/rewind-selector";
 import type { SubmenuOption } from "../../config/settings-defs";
+import { moveOverlayView } from "./command-views";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
 import type { AdvisorConfigCallbacks, AdvisorConfigDeps } from "../../ui/overlays/advisor-config/model";
@@ -238,6 +242,17 @@ interface OpenMenu {
 	handle?: OverlayHandle;
 	/** The node holding the menu's keys. */
 	focus?: UiNode;
+}
+
+interface SessionRecoveryRelocation {
+	manager: SessionManager;
+	snapshot: SessionManagerStateSnapshot;
+}
+
+interface SessionRecoveryTarget {
+	sessionPath: string;
+	movedFrom?: string;
+	relocation?: SessionRecoveryRelocation;
 }
 
 /**
@@ -2285,17 +2300,13 @@ export class SelectorController {
 		const continuation =
 			options?.continuation ??
 			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
-		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
-		await this.ctx.prepareSessionSwitch();
-		// AgentSession owns the transaction. It restores the complete source state
-		// if applying the target project's cwd fails, including in-memory sessions.
+		const target = await this.#resolveSessionRecovery(continuation?.session.path ?? sessionPath);
+		if (!target) return false;
 		let modelFallbackWarning: string | undefined;
-		// The warning of the last cwd application, which names where the session ends up. Shown after the
-		// re-render below, which would clear it; a switch that does not commit renders nothing more, so a
-		// rollback's warning shows at once.
 		let memoryWarning: string | undefined;
 		let switched = false;
 		try {
+			await this.ctx.prepareSessionSwitch();
 			switched = await this.ctx.session.switchSession(target.sessionPath, {
 				onCwdChange: async (newCwd, sourceCwd) => {
 					memoryWarning = undefined;
@@ -2312,10 +2323,32 @@ export class SelectorController {
 					modelFallbackWarning = warning;
 				},
 			});
+		} catch (error) {
+			try {
+				await this.#rollbackSessionRecovery(target);
+			} catch (rollbackError) {
+				throw new Error(
+					`Session switch failed and rollback failed: ${
+						error instanceof Error ? error.message : String(error)
+					}; ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+					{ cause: rollbackError },
+				);
+			}
+			throw error;
 		} finally {
 			if (!switched && memoryWarning) this.ctx.showWarning(memoryWarning);
 		}
-		if (!switched) return false;
+		if (!switched) {
+			await this.#rollbackSessionRecovery(target);
+			return false;
+		}
+		if (target.relocation) {
+			await target.relocation.manager.close().catch(error => {
+				this.ctx.showWarning(
+					`Could not close the relocated session: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+		}
 		// Only now does the session manager name the resumed file: the reset points the main
 		// session at it and rebuilds the subagent tray from it. A failed switch keeps both.
 		this.ctx.resetObserverRegistry();
@@ -2333,7 +2366,7 @@ export class SelectorController {
 		await this.ctx.reloadTodos();
 		this.ctx.showStatus(
 			target.movedFrom
-				? `Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`
+				? `Resumed session, moved from ${shortenPath(target.movedFrom)} to ${shortenPath(newCwd)}`
 				: movedProject
 					? `Resumed session in ${shortenPath(newCwd)}`
 					: "Resumed session",
@@ -2349,31 +2382,88 @@ export class SelectorController {
 		return true;
 	}
 
-	/**
-	 * Move a session stranded under the current folder (see
-	 * {@link SessionManager.isStrandedIn}) into it before resuming: its recorded
-	 * directory is gone and cannot be entered.
-	 * Returns the session file to switch to.
-	 * @throws when the move fails, e.g. another omp process writes the session.
-	 */
-	async #relocateStranded(sessionPath: string): Promise<{ sessionPath: string; movedFrom?: string }> {
-		const sessionManager = this.ctx.sessionManager;
-		// Never move the live session out from under its own writer.
-		if (sessionManager.getSessionFile() === sessionPath) return { sessionPath };
-		const cwd = sessionManager.getCwd();
-		const sessionDir = sessionManager.getSessionDir();
-		const info = await readSessionInfo(sessionPath);
-		if (!info || !(await SessionManager.isStrandedIn(info, cwd, sessionDir, this.ctx.settings)))
-			return { sessionPath };
+	async #rollbackSessionRecovery(target: SessionRecoveryTarget): Promise<void> {
+		const relocation = target.relocation;
+		if (!relocation) return;
+
+		let failure: unknown;
 		try {
-			const relocated = await SessionManager.openRelocated(sessionPath, info.cwd, cwd, sessionDir);
-			const movedPath = relocated.getSessionFile() ?? sessionPath;
-			await relocated.close();
-			return { sessionPath: movedPath, movedFrom: info.cwd };
+			await relocation.manager.rollbackMove(relocation.snapshot);
+		} catch (error) {
+			failure = error;
+		}
+		try {
+			await relocation.manager.close();
+		} catch (error) {
+			failure ??= error;
+		}
+		if (failure) throw failure;
+	}
+
+	async #resolveSessionRecovery(sessionPath: string): Promise<SessionRecoveryTarget | undefined> {
+		const sessionManager = this.ctx.sessionManager;
+		if (sessionManager.getSessionFile() === sessionPath) return { sessionPath };
+
+		const currentCwd = sessionManager.getCwd();
+		const sessionDir = this.ctx.sessionDirOverride;
+		let info: SessionInfo | undefined;
+		try {
+			info = await readSessionInfo(sessionPath);
 		} catch (error) {
 			throw new Error(
-				`Could not move the session here from missing ${shortenPath(info.cwd)}: ${error instanceof Error ? error.message : String(error)}`,
-				{ cause: error },
+				`Could not inspect session ${shortenPath(sessionPath)}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		if (!info) {
+			throw new Error(`Could not find session ${shortenPath(sessionPath)}; refusing to create a replacement.`);
+		}
+
+		let decision: SessionRecoveryDecision;
+		try {
+			decision = await resolveSessionRecovery(info, currentCwd, sessionDir, this.ctx.settings);
+		} catch (error) {
+			throw new Error(
+				`Could not determine a recovery directory for ${shortenPath(info.cwd)}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		if (decision.kind === "unchanged") return { sessionPath };
+
+		let directory: string;
+		if (decision.kind === "relocate") {
+			directory = decision.directory;
+		} else {
+			const selection = await this.ctx.showHookCustom<MoveOverlayResult | undefined>(
+				(_ui, _theme, _keybindings, done) =>
+					moveOverlayView({ cwd: currentCwd, source: moveDirectorySource, onDone: done }),
+				{ overlay: true },
+			);
+			if (!selection) return undefined;
+			const resolved = await resolveEnterableDirectory(selection.directory, currentCwd);
+			if (!resolved) {
+				throw new Error(`Cannot resume session in "${selection.directory}": choose an enterable directory.`);
+			}
+			directory = resolved;
+		}
+
+		let relocated: SessionManager | undefined;
+		let snapshot: SessionManagerStateSnapshot | undefined;
+		try {
+			relocated = await SessionManager.openRelocated(sessionPath, info.cwd, directory, sessionDir);
+			snapshot = SessionManager.takeRelocationSnapshot(relocated);
+			const movedPath = relocated.getSessionFile();
+			if (!movedPath || !snapshot) throw new Error("Relocated session has no session file");
+			return {
+				sessionPath: movedPath,
+				movedFrom: info.cwd,
+				relocation: { manager: relocated, snapshot },
+			};
+		} catch (error) {
+			if (relocated) {
+				if (snapshot) await relocated.rollbackMove(snapshot).catch(() => {});
+				await relocated.close().catch(() => {});
+			}
+			throw new Error(
+				`Could not move session from ${shortenPath(info.cwd)} to ${shortenPath(directory)}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}
