@@ -9,6 +9,10 @@
 - Added `usage.refreshInterval` (`30s`, `1m`, `5m`, `off`): how often omp polls provider usage endpoints for the status-line quota and account ranking; `off` stops background polls ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
 - Added `fallbackImageCountBudget` to `models.yml`: the per-request image limit for models no catalog rule or `imageCountBudget` covers (default 5), or `off` to send every image ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
 
+### Changed
+
+- Bash results note when an allowed `.envrc` failed to load or timed out, so the model knows the command ran without the direnv environment, `pty` commands included; a blocked `.envrc` stays silent ([#19110](https://github.com/can1357/oh-my-pi/issues/19110), [#21220](https://github.com/can1357/oh-my-pi/pull/21220) by [@dev-dami](https://github.com/dev-dami))
+
 ### Fixed
 
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
@@ -312,13 +316,6 @@
 - `/fast` and `/ultrafast` TUI autocomplete again show whether Fast or Ultrafast is on, instead of only the static description ([#21404](https://github.com/can1357/oh-my-pi/pull/21404) by [@jchanghong023](https://github.com/jchanghong023))
 - `omp mv` no longer fails on a stale or partially written session draft marker left by a crashed session, and no longer reads dead sessions' markers ([#21398](https://github.com/can1357/oh-my-pi/pull/21398) by [@jchanghong023](https://github.com/jchanghong023))
 - The status line's active-time meter and spinner stop when the session reports idle, even if no `agent_end` reaches the UI, instead of counting up for the rest of the session ([#21399](https://github.com/can1357/oh-my-pi/pull/21399) by [@jchanghong023](https://github.com/jchanghong023))
-- Bash results note when an allowed `.envrc` failed to load or timed out, so the model knows the command ran without the direnv environment; a blocked `.envrc` stays silent ([#21220](https://github.com/can1357/oh-my-pi/pull/21220) by [@dev-dami](https://github.com/dev-dami))
-- The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
-- Background `bash` and `eval` jobs use two-token command/title slugs (e.g. `cargo-build`, `bun-test`, `eval-py`) with `-2`/`-3` suffixes on repeat instead of `bg_N`, and foreground commands that finish before auto-backgrounding no longer leave numbering gaps
-- `/resume` across all projects (Tab) lists sessions newest or best match first, each naming its folder, instead of grouping them by folder, so a large project no longer hides sessions from others
-- In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
-- Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
-- `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
 
 ## [19.4.1] - 2026-12-01
 

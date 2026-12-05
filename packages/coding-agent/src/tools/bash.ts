@@ -1307,13 +1307,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * (a service, a pty command) to start from: `env` holds what it exports (PATH included), as a
 	 * child of that shell would see in the host directory `cwd` (its direnv environment
 	 * included), and `script` defines its functions and aliases. Shell bookkeeping variables
-	 * stay with the process's own shell.
+	 * stay with the process's own shell. `direnvFailure` is set when that allowed `.envrc` failed
+	 * or timed out, so `env` lacks its environment.
 	 */
 	async #sessionSeed(
 		sessionId: string | undefined,
 		cwd: string,
 		signal: AbortSignal | undefined,
-	): Promise<{ env: Record<string, string>; script: string }> {
+	): Promise<{ env: Record<string, string>; script: string; direnvFailure?: DirenvLoadFailure }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
 		try {
@@ -1340,7 +1341,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (key === "PWD" || key === "OLDPWD" || key === "SHLVL" || key === "_") continue;
 				env[key] = entry.slice(eq + 1);
 			}
-			return { env, script };
+			return { env, script, ...(result.direnvFailure ? { direnvFailure: result.direnvFailure } : {}) };
 		} catch (error) {
 			logger.warn("Could not read the session shell's state for a shell process", {
 				error: error instanceof Error ? error.message : String(error),
@@ -1372,7 +1373,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
 		},
-	): Promise<BashInteractiveResult> {
+	): Promise<BashInteractiveResult & { direnvFailure?: DirenvLoadFailure }> {
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
 		const script = run.mounts + seed.script;
 		const source = script ? path.join(os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`) : undefined;
@@ -1380,7 +1381,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const board: { entry?: BoardEntry } = {};
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
-			return await runInteractiveBashPty(ui, {
+			const result = await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
 				cwd: run.hostCwd,
@@ -1399,6 +1400,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 				},
 			});
+			return seed.direnvFailure ? { ...result, direnvFailure: seed.direnvFailure } : result;
 		} finally {
 			// Resolves only after the pty program exited.
 			board.entry?.dispose();

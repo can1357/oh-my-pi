@@ -1,13 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as touchClient from "@oh-my-pi/pi-coding-agent/daemon/touch-client";
 import { applyDirenvPreflight, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { clearDirenvCachesForTests, findEnvrc, loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import * as bashInteractive from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import type { BashInteractiveResult } from "@oh-my-pi/pi-coding-agent/tools/bash-interactive";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const savedEnv = new Map<string, string | undefined>();
@@ -37,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+	mock.restore();
 	for (const [key, value] of savedEnv) {
 		if (value === undefined) delete Bun.env[key];
 		else Bun.env[key] = value;
@@ -448,6 +453,8 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 			}),
 			getClientBridge: () => undefined,
 		} as unknown as ToolSession;
+		// The temp HOME has no daemon: skip its touch route rather than wait out the connect.
+		spyOn(touchClient, "openDaemonTouch").mockResolvedValue(undefined);
 		const tool = new BashTool(session);
 		const run = async (cwd: string) => {
 			// A leading `cd` becomes the call's working directory, where the preflight looks for `.envrc`.
@@ -466,6 +473,51 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		await Bun.write(path.join(blocked, ".envrc"), "export PI_PROBE=loaded\n");
 		const quiet = await run(blocked);
 		expect(quiet).toContain("probe=unset");
+		expect(quiet).not.toContain("direnv");
+	});
+
+	it("tells the model when a pty command's allowed .envrc failed, and stays quiet once it loads", async () => {
+		const session = {
+			cwd: tmp(),
+			hasUI: true,
+			skills: [],
+			getSessionFile: () => null,
+			settings: Settings.isolated({
+				"async.enabled": false,
+				"bash.autoBackground.enabled": false,
+				"bashInterceptor.enabled": false,
+			}),
+			getClientBridge: () => undefined,
+		} as unknown as ToolSession;
+		// The terminal itself is out of scope: record the env the pty would start with.
+		const ptyEnvs: Record<string, string>[] = [];
+		spyOn(bashInteractive, "runInteractiveBashPty").mockImplementation(async (_ui, options) => {
+			ptyEnvs.push(options.env ?? {});
+			return { output: "ran\n", exitCode: 0, cancelled: false, timedOut: false } as BashInteractiveResult;
+		});
+		const tool = new BashTool(session);
+		const run = async (cwd: string) => {
+			// A leading `cd` becomes the host directory the pty's shell is seeded from.
+			const ctx = { hasUI: true, ui: { custom: async () => undefined } } as unknown as AgentToolContext;
+			const result = await tool.execute(
+				"call-direnv-pty",
+				{ command: `cd ${cwd} && true`, pty: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			return result.content.find(part => part.type === "text")?.text ?? "";
+		};
+		const failing = tmp();
+		await allowedEnvrc(failing, "export PI_PROBE=loaded\nexit 1\n");
+		const failed = await run(failing);
+		expect(ptyEnvs.at(-1)?.PI_PROBE).toBeUndefined();
+		expect(failed).toContain(`[direnv: ${path.join(failing, ".envrc")} failed to load; ran without its environment]`);
+
+		const loading = tmp();
+		await allowedEnvrc(loading, "export PI_PROBE=loaded\n");
+		const quiet = await run(loading);
+		expect(ptyEnvs.at(-1)?.PI_PROBE).toBe("loaded");
 		expect(quiet).not.toContain("direnv");
 	});
 });
