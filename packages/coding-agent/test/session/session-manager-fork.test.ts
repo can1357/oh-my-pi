@@ -361,23 +361,24 @@ describe("SessionManager.forkFrom", () => {
 		await reopened.close();
 	});
 
-	it("keeps a bounded lineage through a long run of continue-then-edit cycles", async () => {
-		using tempDir = TempDir.createSync("@omp-session-fork-lineage-");
-		const source = await writeSource(tempDir.path(), "lineage-source", [message("u1", null, user("start"))]);
+	it("branches a rewind off an ancestor several edits up, reading each ancestor's header", async () => {
+		using tempDir = TempDir.createSync("@omp-session-fork-ancestor-");
+		const source = await writeSource(tempDir.path(), "ancestor-source", [message("u1", null, user("start"))]);
 		const manager = await SessionManager.open(source.sourceFile, source.sessionDir, undefined, {
 			suppressBreadcrumb: true,
 		});
-		let previous = manager.getHeader()!.id;
-		for (let cycle = 0; cycle < 40; cycle++) {
+		// Three continue-then-edit cycles: each edit branches off the session before it.
+		const branches: { id: string; turn: string }[] = [];
+		for (let cycle = 0; cycle < 3; cycle++) {
 			const turn = manager.appendMessage({ role: "user", content: `turn ${cycle}`, timestamp: cycle });
+			const previous = manager.getHeader()!.id;
 			manager.createBranchedSession(turn, { trigger: "edit" });
-			// Each edit lands in the previous branch's own turn, so it branches off that branch.
 			expect(manager.getHeader()).toMatchObject({ forkedAt: turn, branchOf: previous });
-			previous = manager.getHeader()!.id;
+			branches.push({ id: manager.getHeader()!.id, turn });
 		}
-		// A header that kept every link would outgrow the listing's 4 KB prefix.
-		expect(manager.getHeader()!.branchLineage!.length).toBeLessThanOrEqual(16);
-		expect(JSON.stringify(manager.getHeader()).length).toBeLessThan(4096);
+		// Back to the second cycle's turn, written in the first edit's own session: past two copied prefixes.
+		manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind" });
+		expect(manager.getHeader()).toMatchObject({ forkedAt: branches[1]!.turn, branchOf: branches[0]!.id });
 		await manager.close();
 	});
 

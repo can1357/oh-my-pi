@@ -100,8 +100,6 @@ export interface SessionHeader {
 	 * conversation. `parentSession` is the session it was made from, which itself may have gone back past there.
 	 */
 	branchOf?: string;
-	/** `branchOf` and the sessions it branches off in turn, nearest first, each with its own `forkedAt`. */
-	branchLineage?: SessionBranchLink[];
 	/**
 	 * Set, to the `parentSession` id, when this session is that same conversation
 	 * continued in a new file because it could not keep writing its own (another
@@ -162,12 +160,6 @@ const SESSION_FORK_TRIGGERS = [
 	"task",
 	"linked",
 ] as const;
-
-/** One session on a branch's way back to the conversation it started in: its id and own `forkedAt` (none: the start). */
-export interface SessionBranchLink {
-	id: string;
-	forkedAt?: string | null;
-}
 
 /** Forks made by going back in a conversation (rewind, edit, retry), as opposed to deliberate ones. */
 export function isAutomaticForkTrigger(trigger: SessionForkTrigger | undefined): boolean {

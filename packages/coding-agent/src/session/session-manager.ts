@@ -23,6 +23,7 @@ import {
 	isFsError,
 	logger,
 	pathIsWithin,
+	peekFileSync,
 	spillIdOfFileName,
 	stringifyJson,
 	toError,
@@ -30,6 +31,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { sessionHeaderFromPrefix } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -80,7 +82,6 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	isAutomaticForkTrigger,
-	type SessionBranchLink,
 	type SessionForkTrigger,
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
@@ -175,12 +176,8 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
-/**
- * Links of {@link SessionHeader.branchLineage} a fork keeps: enough to place a rewind into any recent branch,
- * small enough that a header stays inside the listing's 4 KB prefix. A rewind past the oldest kept link
- * branches off that link's session.
- */
-const BRANCH_LINEAGE_LIMIT = 16;
+/** Bytes read from a session file to find its header when walking a rewind's `branchOf` chain. */
+const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -2881,35 +2878,44 @@ export class SessionManager {
 
 	/**
 	 * Where a rewind, edit or retry of this session keeping the conversation through `leafId` (null: nothing)
-	 * branches off: the nearest session along this one's automatic-fork lineage whose own turns, not the prefix
-	 * it copied, hold `leafId`. A copied prefix is written first, so an entry at or before a session's
-	 * `forkedAt` in file order is its parent's turn; a lineage `forkedAt` this file lacks lies past its prefix.
+	 * branches off: the nearest session up this one's `branchOf` chain whose own turns, not the prefix it
+	 * copied, hold `leafId`. A copied prefix is written first, so an entry at or before a session's `forkedAt`
+	 * in file order is its parent's turn; a `forkedAt` this file lacks lies past its prefix. Each step up reads
+	 * that session's header from the session directory; one that cannot be read ends the walk at its id.
 	 */
-	#branchOrigin(leafId: string | null): Pick<SessionHeader, "forkedAt" | "branchOf" | "branchLineage"> {
-		const header = this.#header;
-		const automatic = isAutomaticForkTrigger(header.forkTrigger);
-		const lineage: SessionBranchLink[] = [
-			automatic && header.forkedAt !== undefined
-				? { id: this.#sessionId, forkedAt: header.forkedAt }
-				: { id: this.#sessionId },
-			...(automatic ? (header.branchLineage ?? []) : []),
-		];
+	#branchOrigin(leafId: string | null): Pick<SessionHeader, "forkedAt" | "branchOf"> {
 		const position = (id: string): number => this.#entries.findIndex(entry => entry.id === id);
 		const target = leafId === null ? -1 : position(leafId);
-		let at = 0;
-		while (at < lineage.length - 1) {
-			const { forkedAt } = lineage[at]!;
-			if (forkedAt === undefined) break;
+		let id = this.#sessionId;
+		let header: SessionHeader | undefined = this.#header;
+		const seen = new Set<string>([id]);
+		while (header && isAutomaticForkTrigger(header.forkTrigger) && header.branchOf && header.forkedAt !== undefined) {
+			const forkedAt = header.forkedAt;
 			const end = forkedAt === null ? -1 : position(forkedAt);
 			const copied = leafId === null || (forkedAt !== null && (end < 0 || target <= end));
-			if (!copied) break;
-			at++;
+			if (!copied || seen.has(header.branchOf)) break;
+			id = header.branchOf;
+			seen.add(id);
+			header = this.#readSessionHeader(id);
 		}
-		return {
-			forkedAt: leafId,
-			branchOf: lineage[at]!.id,
-			branchLineage: lineage.slice(at, at + BRANCH_LINEAGE_LIMIT),
-		};
+		return { forkedAt: leafId, branchOf: id };
+	}
+
+	/** The header of session `id` in this session's directory, read from its file's prefix; undefined if absent. */
+	#readSessionHeader(id: string): SessionHeader | undefined {
+		if (!this.#persist) return undefined;
+		const file = this.#storage
+			.listFilesSync(this.#sessionDir, "*.jsonl")
+			.find(candidate => candidate.endsWith(`_${id}.jsonl`));
+		if (!file) return undefined;
+		try {
+			if (this.#storage instanceof FileSessionStorage)
+				return peekFileSync(file, SESSION_HEADER_PEEK_BYTES, prefix => sessionHeaderFromPrefix(prefix)?.header);
+			const text = this.#storage.readTextSync?.(file);
+			return text === undefined ? undefined : sessionHeaderFromPrefix(Buffer.from(text))?.header;
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**
