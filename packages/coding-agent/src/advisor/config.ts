@@ -12,6 +12,7 @@ import {
 	ADVISOR_SESSION_SCOPES,
 	ADVISOR_SYNC_BACKLOG_MODES,
 	ADVISOR_SYNC_END_MODES,
+	ADVISOR_SYNC_TIMEOUT_MAX_MS,
 	type AdvisorConfig,
 	type AdvisorConfigScope,
 	type AdvisorSyncBacklog,
@@ -64,7 +65,7 @@ const reviewIntervalSchema = type("1 <= number.integer <= 9007199254740991");
 const syncBacklogSchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES);
 const sessionScopeSchema = type.enumerated(...ADVISOR_SESSION_SCOPES);
 const syncEndSchema = type.enumerated(...ADVISOR_SYNC_END_MODES);
-const syncTimeoutMsSchema = type("1 <= number.integer <= 9007199254740991");
+const syncTimeoutMsSchema = type(`1 <= number.integer <= ${ADVISOR_SYNC_TIMEOUT_MAX_MS}` as const);
 const syncBacklogEntrySchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES, 1, 3, 5);
 const SYNC_BACKLOG_NUMERIC_THRESHOLDS = { 1: "1", 3: "3", 5: "5" } as const;
 
