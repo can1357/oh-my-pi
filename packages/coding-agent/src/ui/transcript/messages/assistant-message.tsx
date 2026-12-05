@@ -20,6 +20,9 @@
  *   usage line close the turn.
  * - A reply that opens with an emoji reacts on the prompt before it: the
  *   emoji leaves the prose (`onReaction`).
+ * - A draft `advisor.syncEnd` replaced is one muted collapsible section,
+ *   "Draft replaced after review", its Markdown inside; it opens with the
+ *   transcript's expansion (`expandDraft`) or a native fold toggle.
  *
  * Terminal look: `omp.assistant` (`src/ui/styles/messages/assistant.ts`).
  */
@@ -155,10 +158,14 @@ export interface AssistantMessageModel {
 	 * muted "Draft replaced after review" section with the draft inside.
 	 */
 	readonly replacedDraft?: boolean;
+	/** Open a {@link replacedDraft}'s section (the transcript's expansion toggle); a native fold toggle overrides it. */
+	readonly expandDraft?: Reactive<boolean>;
 }
 
 /** The folded line of a draft `advisor.syncEnd` replaced before the user saw it. */
 const REPLACED_DRAFT_LABEL = "Draft replaced after review";
+/** The node key of a replaced draft's section. */
+const REPLACED_DRAFT_SLOT = "replaced";
 
 /** Renderers that threw once: reported once, then their input is drawn. */
 const failedTextRenderers = new WeakSet<AssistantTextRenderer>();
@@ -235,7 +242,7 @@ type Part =
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart }
 	/** A draft `advisor.syncEnd` replaced: one folded line, the draft behind it. */
-	| { kind: "replaced"; draft: string };
+	| { kind: "replaced"; draft: string; collapsed: boolean };
 
 /** The turn-ending error part. */
 type ErrorPart =
@@ -322,6 +329,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const clocks = new Map<number, ThinkingClock>();
 	/** Thinking sections a native terminal folded or opened, by content index. */
 	const toggled = signal<ReadonlyMap<number, boolean>>(new Map());
+	/** A replaced draft's section as a native terminal folded or opened it. */
+	const draftToggled = signal<boolean | undefined>(undefined);
 	const flag = (value: Reactive<boolean> | undefined, fallback: boolean): boolean =>
 		value === undefined ? fallback : read(value);
 
@@ -392,7 +401,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						: [],
 				)
 				.join("\n\n");
-			out.set("replaced", { kind: "replaced", draft });
+			out.set(REPLACED_DRAFT_SLOT, {
+				kind: "replaced",
+				draft,
+				collapsed: draftToggled() ?? !flag(model.expandDraft, false),
+			});
 			return out;
 		}
 		const finalized = flag(model.finalized, false);
@@ -646,6 +659,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				} else model.onAction?.(act);
 			}}
 			onToggle={(collapsed, event) => {
+				if (event.key === REPLACED_DRAFT_SLOT) {
+					draftToggled.set(collapsed);
+					return;
+				}
 				if (!event.key.startsWith("k")) return;
 				const index = Number(event.key.slice(1));
 				if (!Number.isInteger(index)) return;
@@ -947,9 +964,9 @@ function ReplyPart(props: {
 		);
 	}
 	if (kind === "replaced") {
-		const draft = (): string => {
+		const replaced = (): Extract<Part, { kind: "replaced" }> | undefined => {
 			const part = props.part();
-			return part?.kind === "replaced" ? part.draft : "";
+			return part?.kind === "replaced" ? part : undefined;
 		};
 		return (
 			<section
@@ -957,10 +974,10 @@ function ReplyPart(props: {
 				role="omp.assistant.replaced"
 				head={[{ t: REPLACED_DRAFT_LABEL, s: "muted" }]}
 				collapsible
-				collapsed
+				collapsed={() => replaced()?.collapsed ?? true}
 				term={{ note: REPLACED_DRAFT_LABEL }}
 			>
-				<md key="body" text={draft} />
+				<md key="body" text={() => replaced()?.draft ?? ""} tone="muted" />
 			</section>
 		);
 	}

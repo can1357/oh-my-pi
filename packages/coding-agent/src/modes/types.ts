@@ -302,7 +302,10 @@ export interface PresentAssistantOptions {
 	readonly before?: TranscriptBlock;
 	/** Tone of the reply's prose (`/live`'s spoken reply: accent). */
 	readonly tone?: TspTone;
-	/** A draft `advisor.syncEnd` replaced: drawn folded (see `AssistantMessageModel.replacedDraft`). */
+	/**
+	 * A draft `advisor.syncEnd` replaced: drawn folded until the transcript's expansion opens it (see
+	 * `AssistantMessageModel.replacedDraft`); it never reacts on the prompt, which the rewrite does.
+	 */
 	readonly replacedDraft?: boolean;
 }
 

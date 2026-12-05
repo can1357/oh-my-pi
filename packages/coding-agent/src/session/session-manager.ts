@@ -576,8 +576,9 @@ function inheritedPrefixEnd(marker: string | undefined, entries: readonly Sessio
 	return end;
 }
 
+/** A model reply: an assistant message, or a draft `advisor.syncEnd` replaced (its turn ran and billed). */
 function isAssistantEntry(entry: SessionEntry): boolean {
-	return entry.type === "message" && entry.message.role === "assistant";
+	return (entry.type === "message" && entry.message.role === "assistant") || entry.type === "replaced_draft";
 }
 
 function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {

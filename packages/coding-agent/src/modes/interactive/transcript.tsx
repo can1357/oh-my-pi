@@ -325,9 +325,11 @@ export class TranscriptPresenter {
 
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		const { display } = this.#host;
-		// A reply reacts on the prompt right above it; a later reply has another before it.
-		const reactionTarget = this.#reactionTarget;
-		this.#reactionTarget = undefined;
+		const replacedDraft = options?.replacedDraft === true;
+		// A reply reacts on the prompt right above it; a later reply has another before it. A replaced
+		// draft was never shown: it leaves the prompt to the rewrite that follows it.
+		const reactionTarget = replacedDraft ? undefined : this.#reactionTarget;
+		if (!replacedDraft) this.#reactionTarget = undefined;
 		const signals = {
 			message: signal<AssistantMessage | undefined>(message),
 			transient: signal(false),
@@ -382,7 +384,7 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
-			...(options?.replacedDraft ? { replacedDraft: true } : {}),
+			...(replacedDraft ? { replacedDraft: true, expandDraft: display.toolOutputExpanded } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reactionTarget
 				? { onReaction: (emoji: string | undefined) => reactionTarget.set(emoji) }
@@ -395,6 +397,8 @@ export class TranscriptPresenter {
 				: {}),
 		};
 		const factory = () => {
+			// A draft already in scrollback opens or folds there too.
+			if (replacedDraft) this.#watchPresentation(() => view.block, display.toolOutputExpanded);
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (signals.finalized()) this.#settleSoon(() => view.block);
