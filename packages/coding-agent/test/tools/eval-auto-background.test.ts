@@ -144,7 +144,7 @@ describe("EvalTool auto-background", () => {
 		expect(text).toContain("[backgrounded as ");
 		// No `timeout` given, backgrounded after its foreground wait: the deadline is eval's 30 s
 		// default counted over the cell's whole run, not time left.
-		expect(text).toContain("killed at 30s total");
+		expect(text).toContain("still running; caller deadline 30s");
 		// The snapshot keeps the running cell (with its streamed tail) for the transcript.
 		expect(result.details?.cells?.[0]?.status).toBe("running");
 

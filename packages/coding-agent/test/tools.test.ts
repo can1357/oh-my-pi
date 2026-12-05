@@ -1387,7 +1387,7 @@ describe("Coding Agent Tools", () => {
 			expect(result.details?.async?.type).toBe("bash");
 			// Auto-backgrounded after its foreground wait: the deadline counts the job's whole run, not time left.
 			expect(getTextOutput(result)).toContain("[backgrounded as ");
-			expect(getTextOutput(result)).toContain("killed at 3600s total");
+			expect(getTextOutput(result)).toContain("still running; caller deadline 3600s");
 
 			const updatesAtBackground = updates.length;
 			const jobId = await settleBackgroundJob(asyncJobManager, result.details?.async?.jobId);
