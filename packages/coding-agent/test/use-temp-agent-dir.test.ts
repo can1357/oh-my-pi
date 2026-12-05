@@ -3,9 +3,10 @@
  * found. `setAgentDir` drops the active profile and `OMP_PROFILE`/`PI_PROFILE` and replaces the pre-profile agent dir.
  * A teardown that put back only `PI_CODING_AGENT_DIR` left the later tests of a run under a named profile on the
  * default profile's dirs; one that rebuilt the state from the env activated an `OMP_PROFILE` that was only written to
- * the env, and lost the agent dir `setProfile(undefined)` returns to.
+ * the env, and lost the agent dir `setProfile(undefined)` returns to. `useAgentDir` must do the same, through the
+ * cleanup stack of the test that calls it.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import {
 	__resetDirsFromEnvForTests,
 	__saveDirsForTests,
@@ -16,12 +17,12 @@ import {
 	TempDir,
 } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir as useSessionTempAgentDir } from "./helpers/session-dirs-3";
-import { restoreEnvValue } from "./helpers/settings-test-state";
+import { restoreEnvValue, useAgentDir } from "./helpers/settings-test-state";
 import { useTempAgentDir as useConfigTempAgentDir } from "./helpers/ucodingagen22";
 
 const PROFILE = "temp-agent-dir-test";
 
-/** A `useTempAgentDir` under test. */
+/** A helper under test that points each test's agent dir at a temp dir. */
 interface TempAgentDirHelper {
 	name: string;
 	/** Registers the helper's hooks in the current block; returns the getter of its temp agent dir. */
@@ -37,6 +38,21 @@ const HELPERS: TempAgentDirHelper[] = [
 		},
 	},
 	{ name: "helpers/ucodingagen22", use: () => useConfigTempAgentDir("@omp-temp-agent-dir-") },
+	{
+		name: "helpers/settings-test-state",
+		use() {
+			// As its callers use it: on the cleanup stack each test disposes after it.
+			let cleanup: AsyncDisposableStack | undefined;
+			let dir: TempDir | undefined;
+			beforeEach(() => {
+				cleanup = new AsyncDisposableStack();
+				dir = cleanup.adopt(TempDir.createSync("@omp-temp-agent-dir-"), created => created.remove());
+				useAgentDir(cleanup, dir.path());
+			});
+			afterEach(() => cleanup?.disposeAsync());
+			return () => dir!.path();
+		},
+	},
 ];
 
 /** What a test observes of the dirs state: the active profile, the agent dir and the env a child process inherits. */
