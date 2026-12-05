@@ -303,6 +303,10 @@ export class TanCommandController {
 								extensionRoots: () => parentExtensionRoots,
 								localProtocolOptions,
 								parentMnemopiSessionState,
+								inheritedNamedSecrets: session.obfuscator
+									? [...session.obfuscator.getNamedSecrets(), ...session.obfuscator.exportDynamicMappings()]
+									: undefined,
+								inheritedSecretKeyDir: session.secretKeyDir,
 							});
 							clone = created.session;
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);

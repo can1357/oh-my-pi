@@ -40,6 +40,7 @@
 - Fixed auto-compaction, native compaction instructions, and advisor loops bypassing secret obfuscation and credential redaction ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
 - Fixed judge requests and Spotlight Cloud ranking payloads sending unredacted session content ([#21860](https://github.com/can1357/oh-my-pi/pull/21860) by [@asuffield](https://github.com/asuffield))
 - Fixed secret leaks across eval egress, Cursor/MCP bridges, ACP approval events, local tool routing, and auxiliary LLM tools ([#21861](https://github.com/can1357/oh-my-pi/pull/21861) by [@asuffield](https://github.com/asuffield))
+- Fixed secret leaks in memory backends and preserved scoped secret grants across `/branch`, `/btw`, `/move`, and subagent spawners ([#21862](https://github.com/can1357/oh-my-pi/pull/21862) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.4] - 2026-12-04
 
