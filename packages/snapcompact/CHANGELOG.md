@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added `setFallbackProviderImageBudget()`: overrides the 5-image budget for deployments no catalog rule names, or lifts it with `"off"` ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
 - Added `readerTakesArchiveText()`: whether a model reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`) ([#21647](https://github.com/can1357/oh-my-pi/pull/21647) by [@will-bogusz](https://github.com/will-bogusz))
 - Added `archiveInShape()`, which tells whether an archive's frames are drawn in a given shape ([#19620](https://github.com/can1357/oh-my-pi/pull/19620) by [@will-bogusz](https://github.com/will-bogusz))
 

@@ -40,6 +40,7 @@ import {
 	plannedFrameTokens,
 	providerFrameBudget,
 	providerImageBudget,
+	setFallbackProviderImageBudget,
 	render,
 	renderMany,
 	resolveShape,
@@ -1059,6 +1060,21 @@ describe("frame data budget", () => {
 		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+	});
+
+	it("applies the configured fallback only to hosts no rule budgets", () => {
+		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
+		try {
+			setFallbackProviderImageBudget(50);
+			expect(providerImageBudget(ramp)).toBe(50);
+			expect(providerImageBudget(opus)).not.toBe(50);
+			setFallbackProviderImageBudget("off");
+			expect(providerImageBudget(ramp)).toBe(Number.POSITIVE_INFINITY);
+			expect(providerFrameBudget(ramp)).toBe(MAX_FRAMES_DEFAULT);
+		} finally {
+			setFallbackProviderImageBudget(undefined);
+		}
+		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 	});
 });
 
