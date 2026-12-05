@@ -183,20 +183,62 @@ describe("Shell", () => {
 		for (let i = 0; i < 10; i++) await Promise.resolve();
 	}
 
-	it("waits for a terminal hand-back that is already in progress", async () => {
+	/** A memory terminal whose final flush resolves only when `flush` (if set) does. */
+	function heldTerminal(): { driver: TerminalDriverOptions; flush: { current?: () => Promise<void> } } {
 		const term = memoryTerminal({ columns: 80, rows: 24 });
-		let held: PromiseWithResolvers<void> | undefined;
+		const flush: { current?: () => Promise<void> } = {};
 		const driver: TerminalDriverOptions = {
 			...term.options,
 			sink: {
 				write: data => term.options.sink!.write(data),
-				flush: () => held?.promise ?? Promise.resolve(),
+				flush: () => flush.current?.() ?? Promise.resolve(),
 			},
 		};
+		return { driver, flush };
+	}
+
+	it("a stop issued while a start waits on the previous hand-back stops the new host", async () => {
+		const { driver, flush } = heldTerminal();
 		const shell = new Shell();
 		await shell.start({ theme: currentTheme, native: false, driver });
 
-		held = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		flush.current = () => held.promise;
+		const first = shell.stop();
+		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		const stopped = shell.stop();
+		flush.current = undefined;
+		held.resolve();
+		await Promise.all([first, restarted, stopped]);
+
+		expect(shell.host).toBeUndefined();
+	});
+
+	it("starts a new host after a hand-back that failed", async () => {
+		const { driver, flush } = heldTerminal();
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver });
+
+		flush.current = () => {
+			flush.current = undefined;
+			return Promise.reject(new Error("EPIPE"));
+		};
+		const stopped = shell.stop();
+		const restarted = shell.start({ theme: currentTheme, native: false, driver });
+		await expect(stopped).rejects.toThrow("EPIPE");
+		await restarted;
+
+		expect(shell.host).toBeDefined();
+		await shell.stop();
+	});
+
+	it("waits for a terminal hand-back that is already in progress", async () => {
+		const { driver, flush } = heldTerminal();
+		const shell = new Shell();
+		await shell.start({ theme: currentTheme, native: false, driver });
+
+		const held = Promise.withResolvers<void>();
+		flush.current = () => held.promise;
 		const settled: string[] = [];
 		void shell.stop();
 		const stopped = shell.stop().then(() => settled.push("stop"));
@@ -204,8 +246,8 @@ describe("Shell", () => {
 		await flushMicrotasks();
 		expect(settled).toEqual([]);
 
+		flush.current = undefined;
 		held.resolve();
-		held = undefined;
 		await Promise.all([stopped, restarted]);
 		expect(settled).toEqual(["stop", "start"]);
 
