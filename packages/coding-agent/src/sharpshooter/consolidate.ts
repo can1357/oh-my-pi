@@ -252,11 +252,10 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
-						onAttempt: message => journal?.(message, input),
 					},
 				);
 			},
-			{ provider: model.provider },
+			{ provider: model.provider, onAttempt: message => journal?.(message, input) },
 		);
 		if (response.stopReason === "error") {
 			throw new Error(response.errorMessage || "sharpshooter consolidation model error");

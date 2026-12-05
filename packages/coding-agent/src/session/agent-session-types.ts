@@ -10,7 +10,6 @@ import type {
 import type {
 	AssistantMessage,
 	Context,
-	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -30,6 +29,7 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -41,16 +41,16 @@ import type { ExtensionRunner, PreparedExtension } from "../extensibility/extens
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
-import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ShellStream } from "../tools/shell-steps";
 import type { JobWidgetView } from "../tools/details/job-widget";
-import type { ShellTrace } from "@oh-my-pi/pi-wire";
+import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
 import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
@@ -60,11 +60,12 @@ import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
 
-/** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
+/** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
+	/** Bounds the shutdown memory writes: Mnemopi consolidation, Sharpshooter extraction and Hindsight's last retain. */
 	mnemopiConsolidateTimeoutMs?: number;
 	/**
 	 * Deadline for the settle/drain wait before the terminal memory release
@@ -230,7 +231,7 @@ export interface AgentSessionConfig {
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
-	thinkingLevelCeiling?: Effort;
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
 	/** Validate a candidate for a model change against the session's dispatch restrictions. */
 	assertDispatchModel?: (model: Model) => void;
 	/**
@@ -280,9 +281,7 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
-	/** Frozen routing hints shared with the system prompt and later skillful notices. */
-	skillDescriptions?: SkillDescriptionCatalog;
-	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them with the skill hints. */
+	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
 	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */
 	skillWarnings?: SkillWarning[];
@@ -293,6 +292,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
 	restrictToolNames?: boolean;
+	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
+	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
@@ -401,6 +402,8 @@ export interface AgentSessionConfig {
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
 	obfuscator?: SecretObfuscator;
+	/** Registry and vault lifecycle shared with the SDK's provider and tool boundaries. */
+	secrets?: SessionSecrets;
 	/** Logical owner for retained eval kernels created by this session. */
 	evalKernelOwnerId?: string;
 	/** Async job manager owned and disposed by this session. */
@@ -474,6 +477,8 @@ export interface AgentSessionConfig {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** The submitted document. The string input is only its routing projection. */
+	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -535,7 +540,7 @@ export interface PromptOptions {
 	 * {@link DroppedPrompt.followUps}. An extension command among them rejects the whole
 	 * prompt before anything is sent.
 	 */
-	followUps?: readonly string[];
+	followUps?: readonly PromptFollowUp[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -544,6 +549,8 @@ export interface PromptOptions {
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
+	/** Original structured draft, when supplied. */
+	richText?: readonly RichTextPart[];
 	/** The prompt exactly as typed, before template/command expansion. */
 	text: string;
 	/** Image attachments submitted with the prompt. */
@@ -551,11 +558,16 @@ export interface DroppedPrompt {
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 }
+
+/** One queued list item: plain SDK input or a complete structured composer draft. */
+export type PromptFollowUp = string | { text: string; richText: readonly RichTextPart[]; images?: ImageContent[] };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -568,6 +580,8 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -673,7 +687,15 @@ export interface ResetSessionContextResult {
 }
 
 /** Queued user content restored to the editor. */
-export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
+export type RestoredQueuedMessage = { text: string; richText?: RichText; images?: ImageContent[] };
+
+/** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
+export interface QueueSnapshot {
+	steering: readonly string[];
+	followUp: readonly string[];
+	liveSteered: number;
+	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
+}
 
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };

@@ -2,11 +2,11 @@ import { type } from "@oh-my-pi/omptype";
 
 export const githubSchema = type({
 	op: type(
-		"'repo_view' | 'file_read' | 'pr_create' | 'pr_checkout' | 'pr_push' | 'search_issues' | 'search_prs' | 'search_code' | 'search_commits' | 'search_repos' | 'run_watch'",
+		"'repo_view' | 'file_read' | 'pr_create' | 'pr_update' | 'pr_checkout' | 'pr_push' | 'search_issues' | 'search_prs' | 'search_code' | 'search_commits' | 'search_repos' | 'run_watch'",
 	).describe("github operation"),
 	"repo?": type("string").describe("owner/repo"),
 	"branch?": type("string").describe("branch"),
-	"path?": type("string").describe("repository-relative file path"),
+	"path?": type("string").describe("repository-relative file or directory path (optional :start-end line range)"),
 	"pr?": type("string | string[]").describe("pr number, url, or branch"),
 	"force?": type("boolean").describe("reset existing local branch"),
 	"forceWithLease?": type("boolean").describe("force-with-lease push"),
@@ -14,11 +14,12 @@ export const githubSchema = type({
 	"body?": type("string").describe("pr body markdown"),
 	"base?": type("string").describe("pr base branch"),
 	"head?": type("string").describe("pr head branch"),
-	"draft?": type("boolean").describe("open pr as draft"),
+	"draft?": type("boolean").describe("open pr as draft or toggle draft state on pr_update"),
 	"fill?": type("boolean").describe("auto-fill pr title/body from commits"),
 	"reviewer?": type("string[]").describe("reviewers"),
 	"assignee?": type("string[]").describe("assignees"),
 	"label?": type("string[]").describe("labels"),
+	"state?": type("'open' | 'closed'").describe("pr state"),
 	"query?": type("string").describe("search query"),
 	"since?": type("string").describe("lower-bound date filter"),
 	"until?": type("string").describe("upper-bound date filter"),
@@ -211,9 +212,10 @@ export interface GhSearchResult extends Pick<
 	repository?: GhSearchRepository | null;
 }
 
-interface GhSearchCodeTextMatch {
+export interface GhSearchCodeTextMatch {
 	fragment?: string;
 	property?: string;
+	matches?: Array<{ text?: string; indices?: [number, number] }>;
 }
 
 export interface GhSearchCodeResult {

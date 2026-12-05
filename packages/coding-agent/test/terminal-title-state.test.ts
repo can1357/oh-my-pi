@@ -9,7 +9,7 @@ import {
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -23,11 +23,12 @@ const LABEL = "my-project";
 // Plain π: window titles render in the OS UI font, so nerd-font glyphs are unusable.
 const BRAND = "π";
 const WSL = { WSL_DISTRO_NAME: "Ubuntu" };
+const VSCODE = { TERM_PROGRAM: "vscode" };
 
 describe("buildTerminalTitleWithState", () => {
 	type Platform = NodeJS.Platform | undefined;
 	type Style = TerminalTitleSpinnerStyle | undefined;
-	// [label, state, frame, enabled, platform, style, env, expected]; `{}` env hides host WSL markers.
+	// [label, state, frame, enabled, platform, style, env, expected]; `{}` env hides host WSL and VS Code markers.
 	it.each<
 		[
 			string | undefined,
@@ -46,8 +47,8 @@ describe("buildTerminalTitleWithState", () => {
 		// Working animates spinner frames in the separator slot.
 		[LABEL, "working", 0, true, "linux", "braille", {}, `${BRAND} ⠋ ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "braille", {}, `${BRAND} ⠙ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", undefined, undefined, `${BRAND} ⠙ ${LABEL}`],
-		[LABEL, "working", 1, true, "win32", undefined, undefined, `${BRAND} ⠸ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", undefined, {}, `${BRAND} ⠙ ${LABEL}`],
+		[LABEL, "working", 1, true, "win32", undefined, {}, `${BRAND} ⠸ ${LABEL}`],
 		[LABEL, "working", 0, true, "linux", "dots", {}, `${BRAND} ⠁ ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "dots", {}, `${BRAND} ⠂ ${LABEL}`],
 		[LABEL, "working", 0, true, "linux", "line", {}, `${BRAND} - ${LABEL}`],
@@ -55,14 +56,14 @@ describe("buildTerminalTitleWithState", () => {
 		[LABEL, "working", 0, true, "linux", "pulse", {}, `${BRAND} ○ ${LABEL}`],
 		[LABEL, "working", 4, true, "linux", "pulse", {}, `${BRAND} ● ${LABEL}`],
 		[LABEL, "working", 8, true, "linux", "pulse", {}, `${BRAND} ○ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "dots", undefined, `${BRAND} ⠁ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "pulse", undefined, `${BRAND} ○ ${LABEL}`],
-		[LABEL, "working", 0, true, "win32", "line", undefined, `${BRAND} - ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "dots", {}, `${BRAND} ⠁ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "pulse", {}, `${BRAND} ○ ${LABEL}`],
+		[LABEL, "working", 0, true, "win32", "line", {}, `${BRAND} - ${LABEL}`],
 		// Without a label the state stays visible as a trailing separator.
 		[undefined, "idle", 0, true, undefined, undefined, undefined, `${BRAND} >`],
 		[undefined, "attention", 0, true, undefined, undefined, undefined, `${BRAND} !`],
 		[undefined, "working", 0, true, "linux", "braille", {}, `${BRAND} ⠋`],
-		[undefined, "working", 1, true, "win32", undefined, undefined, `${BRAND} ⠸`],
+		[undefined, "working", 1, true, "win32", undefined, {}, `${BRAND} ⠸`],
 		// Disabled: the pre-state `π: label` layout regardless of state.
 		[LABEL, "working", 3, false, undefined, undefined, undefined, `${BRAND}: ${LABEL}`],
 		[LABEL, "idle", 0, false, undefined, undefined, undefined, `${BRAND}: ${LABEL}`],
@@ -72,6 +73,10 @@ describe("buildTerminalTitleWithState", () => {
 		[LABEL, "working", 0, true, "linux", "braille", WSL, `${BRAND} : ${LABEL}`],
 		[LABEL, "working", 1, true, "linux", "dots", WSL, `${BRAND} : ${LABEL}`],
 		[undefined, "working", 1, true, "linux", "line", WSL, `${BRAND} :`],
+		// VS Code keeps a static colon too.
+		[LABEL, "working", 1, true, "linux", "braille", VSCODE, `${BRAND} : ${LABEL}`],
+		[LABEL, "working", 1, true, "win32", undefined, VSCODE, `${BRAND} : ${LABEL}`],
+		[LABEL, "attention", 0, true, "linux", undefined, VSCODE, `${BRAND} ! ${LABEL}`],
 	])("(%p, %s, frame %d, enabled %p, %s, %s) → %#", (label, state, frame, enabled, platform, style, env, expected) => {
 		expect(buildTerminalTitleWithState(label, state, frame, enabled, platform, style, env)).toBe(expected);
 	});
@@ -92,8 +97,8 @@ describe("disposeTerminalTitleState", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let windowsTitleMock: WindowsConsoleTitleMock;
-	// Under WSL the working title is a static `:` by design; hide the host's WSL markers so the spinner ticks.
-	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP"] as const;
+	// WSL and VS Code keep the working title static; hide the host's markers so the spinner ticks.
+	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID"] as const;
 	let savedWslEnv: Record<string, string | undefined> = {};
 
 	/** Titles observed through either sink (OSC writes plus the native title mock). */
@@ -131,6 +136,7 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitlePrefix("");
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -169,22 +175,6 @@ describe("disposeTerminalTitleState", () => {
 			release();
 			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
 		}
-	});
-
-	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
-		// `setTerminalTitle` is exported and writes straight out, bypassing the composed state; a
-		// delayed caller after teardown would land in the tab `popTerminalTitle()` restored.
-		const writesFor = (title: string) => {
-			reset();
-			setTerminalTitle(title);
-			return titles();
-		};
-		expect(writesFor("live write").length).toBeGreaterThan(0);
-		disposeTerminalTitleState();
-		expect(writesFor("after teardown")).toEqual([]);
-		// The latch releases only on the explicit ownership path.
-		initTerminalTitleState();
-		expect(writesFor("owned again").length).toBeGreaterThan(0);
 	});
 
 	it.each([
@@ -270,6 +260,23 @@ describe("disposeTerminalTitleState", () => {
 		// Other states are unaffected by the static spinner.
 		setTerminalTitleState("idle");
 		expect(titles()).toEqual(["π > my-project"]);
+	});
+
+	it("puts the title prefix before the live title but not before an extension's title", () => {
+		setTerminalTitlePrefix(" 🔵 ");
+		expect(titles()).toEqual(["🔵 π > my-project"]);
+		reset();
+		setTerminalTitleState("working");
+		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		expect(ticks.length).toBeGreaterThan(0);
+		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
+		reset();
+		setExtensionTerminalTitle("owned");
+		expect(titles()).toEqual(["owned"]);
+		reset();
+		setSessionTerminalTitle("next");
+		setTerminalTitlePrefix("");
+		expect(titles().at(-1)).toMatch(/^π \S next$/);
 	});
 
 	it("clears the title before popping the saved one on shutdown", () => {

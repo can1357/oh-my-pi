@@ -780,7 +780,7 @@ describe("AuthStorage model usage health depletion cause", () => {
 		await storage.limits.markReached("anthropic", undefined, {
 			credentialId: 1,
 			modelId: "claude",
-			errorMessage: "You have reached the rate limit for this model. Please try again later.",
+			modelScoped: true,
 		});
 		expect(await claudeAccount(storage)).toMatchObject({ state: "depleted", depletedBy: "usage" });
 		const haiku = await storage.health.model("anthropic", { modelId: "haiku", reserveFraction: 0.1 });

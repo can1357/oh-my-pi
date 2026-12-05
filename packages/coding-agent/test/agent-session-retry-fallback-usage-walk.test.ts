@@ -30,6 +30,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 const MOCK_API_SOURCE = "agent-session-retry-fallback-usage-walk-test";
 const WAIT_MS = 4_000;
@@ -819,43 +820,53 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			// without the suffix, and then the next fallback. The walk must not go
 			// back to the primary while it is in cooldown: it passes over that entry
 			// and answers from the next fallback.
-			authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
-			const unsuffixed = "google-vertex/claude-opus-4-8";
-			const settings = walkSettings(VERTEX_PRIMARY, {
-				"retry.maxRetries": 2,
-				"retry.fallbackChains": {
-					default: [formatModelString(FALLBACK)],
-					[formatModelString(FALLBACK)]: [unsuffixed, formatModelString(NEXT_FALLBACK)],
-				},
-			});
-			// The entry names the primary, so only the primary's cooldown can pass it over.
-			const named = resolveModelOverride([unsuffixed], modelRegistry, settings).model;
-			expect(named && formatModelString(named)).toBe(formatModelString(VERTEX_PRIMARY));
-			const requestedModels: string[] = [];
-			const mock = createMockModel();
-			const failing = new Set([formatModelString(VERTEX_PRIMARY), formatModelString(FALLBACK)]);
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: VERTEX_PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (model, context, options) => {
-					requestedModels.push(formatModelString(model));
-					if (failing.has(formatModelString(model))) return providerErrorStream(model, SERVER_ERROR, 500);
-					mock.push({ content: ["answered"] });
-					return mock.stream(model, context, options);
-				},
-			});
-			const run = startSession(agent, settings);
+			// c28434de offers a Vertex partner-model row only when a project and a location fill its
+			// address, and the file's registry composed its catalog before this test set them.
+			await withEnv({ GOOGLE_CLOUD_PROJECT: "a-project", GOOGLE_CLOUD_LOCATION: "global" }, async () => {
+				const sharedRegistry = modelRegistry;
+				modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+				try {
+					authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
+					const unsuffixed = "google-vertex/claude-opus-4-8";
+					const settings = walkSettings(VERTEX_PRIMARY, {
+						"retry.maxRetries": 2,
+						"retry.fallbackChains": {
+							default: [formatModelString(FALLBACK)],
+							[formatModelString(FALLBACK)]: [unsuffixed, formatModelString(NEXT_FALLBACK)],
+						},
+					});
+					// The entry names the primary, so only the primary's cooldown can pass it over.
+					const named = resolveModelOverride([unsuffixed], modelRegistry, settings).model;
+					expect(named && formatModelString(named)).toBe(formatModelString(VERTEX_PRIMARY));
+					const requestedModels: string[] = [];
+					const mock = createMockModel();
+					const failing = new Set([formatModelString(VERTEX_PRIMARY), formatModelString(FALLBACK)]);
+					const agent = new Agent({
+						getApiKey: model => `${model.provider}-test-key`,
+						initialState: { model: VERTEX_PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
+						streamFn: (model, context, options) => {
+							requestedModels.push(formatModelString(model));
+							if (failing.has(formatModelString(model))) return providerErrorStream(model, SERVER_ERROR, 500);
+							mock.push({ content: ["answered"] });
+							return mock.stream(model, context, options);
+						},
+					});
+					const run = startSession(agent, settings);
 
-			await runTurn(run.session, "Fail on the primary and on the fallback");
+					await runTurn(run.session, "Fail on the primary and on the fallback");
 
-			expect(requestedModels).toEqual([
-				formatModelString(VERTEX_PRIMARY),
-				formatModelString(FALLBACK),
-				formatModelString(NEXT_FALLBACK),
-			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
+					expect(requestedModels).toEqual([
+						formatModelString(VERTEX_PRIMARY),
+						formatModelString(FALLBACK),
+						formatModelString(NEXT_FALLBACK),
+					]);
+					expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
+					expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
+					expect(lastAssistant(run.session).stopReason).toBe("stop");
+				} finally {
+					modelRegistry = sharedRegistry;
+				}
+			});
 		});
 
 		it("passes over an alias of a model that refused in the turn when the fallback refuses too, to the model after it", async () => {
@@ -899,35 +910,45 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			// refuses too. The fallback's own chain names the primary without the
 			// suffix, and then the next fallback: the walk passes over that entry and
 			// answers from the next fallback.
-			authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
-			stubUsageReads({});
-			const unsuffixed = "google-vertex/claude-opus-4-8";
-			const settings = walkSettings(VERTEX_PRIMARY, {
-				"retry.maxRetries": 1,
-				"retry.fallbackChains": {
-					default: [formatModelString(FALLBACK)],
-					[formatModelString(FALLBACK)]: [unsuffixed, formatModelString(NEXT_FALLBACK)],
-				},
+			// c28434de offers a Vertex partner-model row only when a project and a location fill its
+			// address, and the file's registry composed its catalog before this test set them.
+			await withEnv({ GOOGLE_CLOUD_PROJECT: "a-project", GOOGLE_CLOUD_LOCATION: "global" }, async () => {
+				const sharedRegistry = modelRegistry;
+				modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+				try {
+					authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
+					stubUsageReads({});
+					const unsuffixed = "google-vertex/claude-opus-4-8";
+					const settings = walkSettings(VERTEX_PRIMARY, {
+						"retry.maxRetries": 1,
+						"retry.fallbackChains": {
+							default: [formatModelString(FALLBACK)],
+							[formatModelString(FALLBACK)]: [unsuffixed, formatModelString(NEXT_FALLBACK)],
+						},
+					});
+					// The entry names the primary.
+					const named = resolveModelOverride([unsuffixed], modelRegistry, settings).model;
+					expect(named && formatModelString(named)).toBe(formatModelString(VERTEX_PRIMARY));
+					const requestedModels: string[] = [];
+					const run = startSession(
+						createRefusalAgent(VERTEX_PRIMARY, requestedModels, [VERTEX_PRIMARY, FALLBACK]),
+						settings,
+					);
+
+					await runTurn(run.session, "Recover from two refusals");
+
+					expect(requestedModels).toEqual([
+						formatModelString(VERTEX_PRIMARY),
+						formatModelString(FALLBACK),
+						formatModelString(NEXT_FALLBACK),
+					]);
+					expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
+					expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
+					expect(lastAssistant(run.session).stopReason).toBe("stop");
+				} finally {
+					modelRegistry = sharedRegistry;
+				}
 			});
-			// The entry names the primary.
-			const named = resolveModelOverride([unsuffixed], modelRegistry, settings).model;
-			expect(named && formatModelString(named)).toBe(formatModelString(VERTEX_PRIMARY));
-			const requestedModels: string[] = [];
-			const run = startSession(
-				createRefusalAgent(VERTEX_PRIMARY, requestedModels, [VERTEX_PRIMARY, FALLBACK]),
-				settings,
-			);
-
-			await runTurn(run.session, "Recover from two refusals");
-
-			expect(requestedModels).toEqual([
-				formatModelString(VERTEX_PRIMARY),
-				formatModelString(FALLBACK),
-				formatModelString(NEXT_FALLBACK),
-			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
 		it("passes over the same model on another provider as a model that refused in the turn, to the model after it", async () => {
@@ -940,32 +961,45 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			// The fallback's own chain names the Vertex model, and then the next
 			// fallback: the walk passes over the Vertex model and answers from the
 			// next fallback.
-			const opus = bundled("anthropic", "claude-opus-4-8");
-			expect(VERTEX_PRIMARY.identity).toEqual(opus.identity);
-			authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
-			stubUsageReads({});
-			const requestedModels: string[] = [];
-			const run = startSession(
-				createRefusalAgent(opus, requestedModels, [opus, FALLBACK]),
-				walkSettings(opus, {
-					"retry.maxRetries": 1,
-					"retry.fallbackChains": {
-						default: [formatModelString(FALLBACK)],
-						[formatModelString(FALLBACK)]: [formatModelString(VERTEX_PRIMARY), formatModelString(NEXT_FALLBACK)],
-					},
-				}),
-			);
+			// c28434de offers a Vertex partner-model row only when a project and a location fill its
+			// address, and the file's registry composed its catalog before this test set them.
+			await withEnv({ GOOGLE_CLOUD_PROJECT: "a-project", GOOGLE_CLOUD_LOCATION: "global" }, async () => {
+				const sharedRegistry = modelRegistry;
+				modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+				try {
+					const opus = bundled("anthropic", "claude-opus-4-8");
+					expect(VERTEX_PRIMARY.identity).toEqual(opus.identity);
+					authStorage.keys.setRuntime(VERTEX_PRIMARY.provider, `${VERTEX_PRIMARY.provider}-test-key`);
+					stubUsageReads({});
+					const requestedModels: string[] = [];
+					const run = startSession(
+						createRefusalAgent(opus, requestedModels, [opus, FALLBACK]),
+						walkSettings(opus, {
+							"retry.maxRetries": 1,
+							"retry.fallbackChains": {
+								default: [formatModelString(FALLBACK)],
+								[formatModelString(FALLBACK)]: [
+									formatModelString(VERTEX_PRIMARY),
+									formatModelString(NEXT_FALLBACK),
+								],
+							},
+						}),
+					);
 
-			await runTurn(run.session, "Recover from two refusals");
+					await runTurn(run.session, "Recover from two refusals");
 
-			expect(requestedModels).toEqual([
-				formatModelString(opus),
-				formatModelString(FALLBACK),
-				formatModelString(NEXT_FALLBACK),
-			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
+					expect(requestedModels).toEqual([
+						formatModelString(opus),
+						formatModelString(FALLBACK),
+						formatModelString(NEXT_FALLBACK),
+					]);
+					expect(run.fallbacks).toEqual([formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)]);
+					expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
+					expect(lastAssistant(run.session).stopReason).toBe("stop");
+				} finally {
+					modelRegistry = sharedRegistry;
+				}
+			});
 		});
 
 		it("passes over a model that refused in the turn in the step past a spent fallback, to the model after it", async () => {

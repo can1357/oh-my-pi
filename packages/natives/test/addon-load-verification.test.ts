@@ -14,15 +14,15 @@ import {
 	resolveTargetMembers,
 	verifyHostAddonLoads,
 } from "../../../scripts/bazel-natives";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "../../../scripts/host-detect";
+import { resolveLocalHostAddon } from "../../../scripts/host-detect";
 import { hasVersionStampSlot, stampNativeVersion } from "../../../scripts/stamp-native-version";
 import { failureOf, useTempDirs } from "./helpers/tnatives1";
 
-// x64 filenames carry an ISA suffix, so the name comes from the build's own resolver.
+// The name comes from the build's own resolver.
 const hostAddon = path.join(
 	import.meta.dir,
 	"../native",
-	resolveLocalHostAddon({ platform: process.platform, arch: process.arch, avx2: detectHostAvx2Support() }).filename,
+	resolveLocalHostAddon({ platform: process.platform, arch: process.arch }).filename,
 );
 const tempDir = useTempDirs();
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -76,38 +76,32 @@ describe("verifyHostAddonLoads", () => {
 });
 
 describe("hostProbeFilename", () => {
-	const host = (platform: string, arch: string, avx2 = false, musl = false): HostInfo => ({
-		platform,
-		arch,
-		avx2,
-		musl,
-	});
+	const host = (platform: string, arch: string, musl = false): HostInfo => ({ platform, arch, musl });
 	const glibcArm64 = host("linux", "arm64");
-	const glibcX64Baseline = host("linux", "x64");
-	const muslArm64 = host("linux", "arm64", false, true);
+	const glibcX64 = host("linux", "x64");
+	const muslArm64 = host("linux", "arm64", true);
 	const windowsArm64 = host("win32", "arm64");
 
 	test.each([
 		// The release matrix installs musl targets on a glibc runner under the host target's own filename;
 		// dlopening a musl image on glibc fails and would fail a valid release.
 		["a musl addon on a glibc host", ["linux-musl-arm64"], glibcArm64, null],
-		["a musl x64 addon on a glibc host", ["linux-musl-x64-baseline"], glibcX64Baseline, null],
+		["a musl x64 addon on a glibc host", ["linux-musl-x64"], glibcX64, null],
 		["the musl addon on a musl host", ["linux-musl-arm64"], muslArm64, "pi_natives.linux-arm64.node"],
 		["the gnu addon on a musl host", ["linux-arm64"], muslArm64, null],
 		["win32-arm64 on a Windows ARM64 host", ["win32-arm64"], windowsArm64, "pi_natives.win32-arm64.node"],
-		["win32-x64 on a Windows ARM64 host", ["win32-x64-baseline"], windowsArm64, null],
+		["win32-x64 on a Windows ARM64 host", ["win32-x64"], windowsArm64, null],
 		["the host's own target", ["linux-arm64"], glibcArm64, "pi_natives.linux-arm64.node"],
 		["the host target requested as `host`", ["host"], glibcArm64, "pi_natives.linux-arm64.node"],
-		["a baseline target", ["linux-x64-baseline"], glibcX64Baseline, "pi_natives.linux-x64-baseline.node"],
-		["cross-compiled targets", ["win32-x64-baseline", "darwin-arm64"], glibcArm64, null],
-		["an ISA the host cannot run", ["linux-x64-modern"], glibcX64Baseline, null],
+		["the host's own x64 target", ["linux-x64"], glibcX64, "pi_natives.linux-x64.node"],
+		["cross-compiled targets", ["win32-x64", "darwin-arm64"], glibcArm64, null],
 	])("%s probes %p", (_label, targets, info, expected) => {
 		expect(hostProbeFilename(targets, info)).toBe(expected);
 	});
 
 	test("resolves `host` to the addon the host's Bun can load", () => {
-		// A musl Bun cannot load a gnu addon, and there is no modern musl addon.
-		expect(resolveTargetMembers(["host"], host("linux", "x64", true, true))).toEqual(["linux-musl-x64-baseline"]);
+		// A musl Bun cannot load a gnu addon.
+		expect(resolveTargetMembers(["host"], host("linux", "x64", true))).toEqual(["linux-musl-x64"]);
 		expect(resolveTargetMembers(["host"], muslArm64)).toEqual(["linux-musl-arm64"]);
 		expect(resolveTargetMembers(["host"], windowsArm64)).toEqual(["win32-arm64"]);
 	});

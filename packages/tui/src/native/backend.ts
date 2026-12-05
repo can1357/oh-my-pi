@@ -7,6 +7,10 @@
  * before and the terminal lists `adopt`. A `gone` or the first unknown-surface
  * error reopens it fresh; another rejection before an ack pauses frames until
  * `gone` or restart. {@link NativeBackend.stop} closes a known surface (`x`).
+ * An `error` naming no surface is a message the terminal could not take whole
+ * (a corrupted frame, a dropped chunk sequence): the next frame deletes the
+ * regions and describes the surface again in place, at most once per
+ * {@link RESYNC_INTERVAL_MS}.
  *
  * Frames: large reconciliations go out as ordered, byte-bounded batches.
  * Each batch spends a credit and gets its own sequence number. Changes made
@@ -48,6 +52,8 @@ export const INPUT_STALLED_ACK_MS = 250;
 
 // APC chunking is separate: Tern still applies and draws each reassembled frame as one unit.
 const MAX_FRAME_BYTES = 24 * 1024 * 1024;
+/** The least time between two resends of the whole surface after lost messages ({@link NativeBackend}'s resync). */
+export const RESYNC_INTERVAL_MS = 1000;
 
 interface PendingOps {
 	readonly ops: TspOp[];
@@ -109,6 +115,8 @@ function toUiEvent(
 			return { type: "select", key, item: item(event.item) };
 		case "activate":
 			return { type: "activate", key, item: item(event.item) };
+		case "range":
+			return { type: "range", key, from: event.from, to: event.to };
 		case "action":
 			return {
 				type: "action",
@@ -171,6 +179,9 @@ export class NativeBackend {
 	#cancelFrame: (() => void) | undefined;
 	#cancelStall: (() => void) | undefined;
 	#stalledSince: number | undefined;
+	/** When the surface was last described again after a lost message. */
+	#resyncAt = Number.NEGATIVE_INFINITY;
+	#cancelResync: (() => void) | undefined;
 	#stallResets = 0;
 	/** Unsent changes echo user input (the next frame may overdraw the credits). */
 	#inputPending = false;
@@ -297,6 +308,8 @@ export class NativeBackend {
 		this.#unacked = [];
 		this.#stalledSince = undefined;
 		this.#stallResets = 0;
+		this.#cancelResync?.();
+		this.#cancelResync = undefined;
 	}
 
 	#open(adopt: boolean): void {
@@ -310,6 +323,30 @@ export class NativeBackend {
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
 		this.#connection!.sendJson("o", open);
+	}
+
+	/**
+	 * Describe the whole surface again in place: the terminal lost a message (a frame it could not
+	 * parse, a chunk sequence it dropped), and whatever a lost frame carried is missing from its
+	 * document for good, since later frames only send changes. At most once per
+	 * {@link RESYNC_INTERVAL_MS}; losses in between wait for the next one.
+	 */
+	#resync(): void {
+		if (!this.#running || !this.#opened || this.#surfaceState !== "open" || this.#cancelResync) return;
+		const clock = this.#clock!;
+		const wait = this.#resyncAt + RESYNC_INTERVAL_MS - clock.now();
+		if (wait > 0) {
+			this.#cancelResync = clock.setTimeout(() => {
+				this.#cancelResync = undefined;
+				this.#resync();
+			}, wait);
+			return;
+		}
+		this.#resyncAt = clock.now();
+		logger.warn("TSP: the terminal lost a message; describing the surface again", { sf: this.id });
+		this.#pending = undefined;
+		this.#reconciler!.resync();
+		this.requestFrame();
 	}
 
 	#reopen(): void {
@@ -499,8 +536,13 @@ export class NativeBackend {
 				this.#reopen();
 				return;
 			case "error":
+				// A message the terminal could not take whole names no surface: it may have been our frame.
+				if (event.sf === undefined) {
+					this.#resync();
+					return;
+				}
 				if (
-					(event.sf !== undefined && event.sf !== this.id) ||
+					event.sf !== this.id ||
 					event.msg !== `unknown surface ${this.id}` ||
 					(event.s !== undefined && !this.#isCurrentFrame(event.s))
 				)

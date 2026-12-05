@@ -1,8 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { CONPTY_CHUNK_BYTES, chunkForConPTY, streamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
+import { encodeTsp } from "@oh-my-pi/pi-tui/native/apc";
+import { KittyTerminal } from "kitty-vt-wasm";
 
 function fakeStream() {
 	const writes: string[] = [];
@@ -54,5 +57,161 @@ describe("streamSink", () => {
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"coalesces async fd writes in FIFO order, propagates fatal fd errors, and drops a stale backlog for sync writes",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-fd-"));
+			try {
+				const outPath = path.join(dir, "fifo.bin");
+				const fd = fs.openSync(outPath, "w");
+				try {
+					const errors: unknown[] = [];
+					const sink = streamSink(
+						{ write: () => true, once: () => {}, isTTY: true, fd },
+						{ conpty: () => false, onError: err => errors.push(err) },
+					);
+					sink.write("first-");
+					sink.write("second-");
+					sink.write("third");
+					let drainCalled = false;
+					sink.onDrain(() => {
+						drainCalled = true;
+					});
+					await sink.flush();
+					expect(drainCalled).toBe(true);
+					expect(sink.pending()).toBe(0);
+					expect(fs.readFileSync(outPath, "utf8")).toBe("first-second-third");
+					expect(errors).toEqual([]);
+
+					// Switching to sync writes drops unstarted async chunks and writes synchronously.
+					sink.write("A".repeat(80 * 1024));
+					sink.syncWrites?.("drop");
+					expect(sink.pending()).toBe(0);
+					await sink.flush();
+					sink.write("!RESTORE!");
+					const content = fs.readFileSync(outPath, "utf8");
+					expect(content).toContain(`${STREAM_RESET}!RESTORE!`);
+					// At most the single 64KB chunk already in-flight + reset prefix was written; the trailing 16KB was discarded.
+					expect(content.length).toBeLessThan(`first-second-third${STREAM_RESET}!RESTORE!`.length + 64 * 1024 + 1);
+					sink.write("!SYNC_TAIL!");
+					expect(fs.readFileSync(outPath, "utf8")).toEndWith("!SYNC_TAIL!");
+
+					// Even when a sync write runs immediately while an async write is still in-flight,
+					// reset prefix and payload are emitted in one writeSync call without interleaving.
+					sink.asyncWrites?.();
+					sink.write("B".repeat(70 * 1024));
+					sink.syncWrites?.("drop");
+					sink.write("!AFTER_DISCARD!");
+					await sink.flush();
+					const after = fs.readFileSync(outPath, "utf8");
+					expect(after).toContain(`${STREAM_RESET}!AFTER_DISCARD!`);
+					expect(after).toEndWith("!AFTER_DISCARD!");
+
+					// A flush() registered inside an onDrain callback for a second write must not resolve on the first drain.
+					sink.asyncWrites?.();
+					let secondFlushed = false;
+					let secondFlushPromise: Promise<void> | undefined;
+					sink.write("batch-one-");
+					sink.onDrain(() => {
+						sink.write("batch-two");
+						secondFlushPromise = sink.flush().then(() => {
+							secondFlushed = true;
+						});
+						expect(secondFlushed).toBe(false);
+					});
+					await sink.flush();
+					await secondFlushPromise;
+					expect(secondFlushed).toBe(true);
+					expect(fs.readFileSync(outPath, "utf8")).toEndWith("batch-one-batch-two");
+				} finally {
+					fs.closeSync(fd);
+				}
+
+				// "flush" delivers a teardown queued behind a backlog instead of dropping it. Appending keeps the
+				// in-flight async write and the sync remainder from overwriting each other, whichever lands first.
+				const flushPath = path.join(dir, "flush.bin");
+				const appendFd = fs.openSync(flushPath, "a");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+					sink.write("F".repeat(100 * 1024));
+					sink.write("!TEARDOWN!");
+					sink.syncWrites?.("flush");
+					expect(sink.pending()).toBe(0);
+					await sink.flush();
+					const flushed = fs.readFileSync(flushPath, "utf8");
+					expect(flushed.length).toBe(100 * 1024 + "!TEARDOWN!".length);
+					expect(flushed).toContain("!TEARDOWN!");
+					expect(flushed).not.toContain(STREAM_RESET);
+				} finally {
+					fs.closeSync(appendFd);
+				}
+
+				// Read-only fd triggers fatal EBADF via onError without racing on closed fd reuse.
+				const roPath = path.join(dir, "readonly.bin");
+				fs.writeFileSync(roPath, "");
+				const roFd = fs.openSync(roPath, "r");
+				try {
+					const errors: unknown[] = [];
+					const brokenSink = streamSink(
+						{ write: () => true, once: () => {}, isTTY: true, fd: roFd },
+						{ onError: err => errors.push(err) },
+					);
+					brokenSink.write("hello");
+					await brokenSink.flush();
+					expect(errors.length).toBe(1);
+					expect(() => brokenSink.write("after-error")).toThrow();
+				} finally {
+					fs.closeSync(roFd);
+				}
+			} finally {
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"ends asynchronous writes between escape sequences, never inside a TSP chunk another writer would corrupt",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-cut-"));
+			const write = spyOn(fs, "write");
+			try {
+				const outPath = path.join(dir, "out.bin");
+				const fd = fs.openSync(outPath, "w");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => false });
+					const frame = encodeTsp("f", JSON.stringify({ text: "é".repeat(100 * 1024) }), undefined, 15 * 1024);
+					sink.write("prompt\r\n");
+					sink.write(frame);
+					await sink.flush();
+					expect(fs.readFileSync(outPath, "utf8")).toBe(`prompt\r\n${frame}`);
+					const writes = write.mock.calls.map((call: unknown[]) => {
+						const [, buf, offset, length] = call;
+						if (!(buf instanceof Uint8Array) || typeof offset !== "number" || typeof length !== "number")
+							throw new Error("fs.write was called without a buffer slice");
+						return Buffer.from(buf).toString("latin1", offset, offset + length);
+					});
+					expect(writes.length).toBeGreaterThan(3);
+					for (const written of writes) expect(written.endsWith("\x1b\\") || written.endsWith("\r\n")).toBe(true);
+				} finally {
+					fs.closeSync(fd);
+				}
+			} finally {
+				write.mockRestore();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("closes a hyperlink a dropped backlog cut off without moving the cursor", () => {
+		const term = KittyTerminal.createSync({ columns: 20, rows: 6, scrollback: 0 });
+		term.write("\x1b[4;6H");
+		// A dropped backlog can end inside a hyperlink: its OSC never terminated.
+		term.write("\x1b]8;;https://example.com/a");
+		term.write(`${STREAM_RESET}X`);
+		expect({ x: term.cursor.x, y: term.cursor.y }).toEqual({ x: 6, y: 3 });
+		expect(term.line(3).trimEnd()).toBe("     X");
+		expect(term.cell(5, 3)?.hyperlinkId).toBe(0);
 	});
 });

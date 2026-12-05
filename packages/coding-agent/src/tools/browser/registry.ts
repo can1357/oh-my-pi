@@ -1,8 +1,9 @@
 import * as path from "node:path";
-import { errorMessage, isCompiledBinary, logger, untilAborted, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { errorMessage, isCompiledBinary, logger, postmortem, untilAborted, workerHostEntry } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
 import type { Browser, ConnectOptions } from "puppeteer-core";
 import { ToolAbortError, ToolError } from "../tool-errors";
+import { shortenPath } from "../../utils/render-utils";
 import {
 	buildSpawnArgs,
 	findFreeCdpPort,
@@ -25,6 +26,7 @@ import {
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import type { RelayKind } from "./relay/kind";
+import { canRunRelayNativeHostLauncher, relayNativeHostLauncher } from "./relay/native-host-manifest";
 import {
 	type RelayWaitOutcome,
 	requestRelayRestart,
@@ -111,9 +113,100 @@ export interface ReleaseBrowserOptions {
 	kill: boolean;
 	timeoutMs?: number;
 	resource?: string;
+	/** Session releasing the hold; a spawned app parked by its last release belongs to it (issue #15953). */
+	ownerId?: string;
 }
 
 const browsers = new Map<string, BrowserHandle>();
+
+/** Whether `subprocess` has ended; a signal-killed process (POSIX SIGTERM/SIGKILL) keeps a null `exitCode`. */
+function hasExited(subprocess: Subprocess): boolean {
+	return subprocess.exitCode !== null || (subprocess.signalCode ?? null) !== null;
+}
+
+/** An application omp spawned whose last tab closed without `kill`: still omp's to reattach to and to terminate. */
+interface ParkedSpawnedApp {
+	subprocess: Subprocess;
+	cdpUrl: string;
+	ownerId?: string;
+}
+
+/**
+ * Spawned apps kept running after their last tab, by browser key. A later open of the same app adopts the entry (and
+ * the duty to kill it) instead of borrowing it through CDP discovery; the owning session's dispose, `close({ all, kill
+ * })`, or process exit terminates it. Without this the process outlived every session that could reap it.
+ */
+const parkedSpawnedApps = new Map<string, ParkedSpawnedApp>();
+let cancelParkedAppsExitCleanup: (() => void) | undefined;
+
+function parkSpawnedApp(key: string, app: ParkedSpawnedApp): void {
+	const previous = parkedSpawnedApps.get(key);
+	parkedSpawnedApps.set(key, app);
+	// A replaced entry is a second launch of the same app: nothing could adopt it anymore.
+	if (previous && previous.subprocess !== app.subprocess) void killSpawnedApp(previous);
+	cancelParkedAppsExitCleanup ??= postmortem.register(
+		"browser-spawned-apps",
+		async () => {
+			await killParkedSpawnedApps();
+		},
+		{
+			exitOnly: true,
+		},
+	);
+}
+
+async function killSpawnedApp(app: ParkedSpawnedApp): Promise<void> {
+	if (hasExited(app.subprocess)) return;
+	await gracefulKillTreeOnce(app.subprocess.pid).catch(err => {
+		logger.debug("Failed to kill spawned browser app", { pid: app.subprocess.pid, error: errorMessage(err) });
+	});
+}
+
+/**
+ * Terminate spawned apps parked after their last tab closed: those `ownerId` released, or all of them when omitted.
+ * Returns how many were still running.
+ */
+export async function killParkedSpawnedApps(ownerId?: string): Promise<number> {
+	const doomed: ParkedSpawnedApp[] = [];
+	for (const [key, app] of parkedSpawnedApps) {
+		if (ownerId !== undefined && app.ownerId !== ownerId) continue;
+		parkedSpawnedApps.delete(key);
+		if (!hasExited(app.subprocess)) doomed.push(app);
+	}
+	if (parkedSpawnedApps.size === 0) {
+		cancelParkedAppsExitCleanup?.();
+		cancelParkedAppsExitCleanup = undefined;
+	}
+	await Promise.all(doomed.map(killSpawnedApp));
+	return doomed.length;
+}
+
+/** Adopt the parked app for `key` when it still answers CDP; a dead or unreachable one is killed and dropped. */
+async function adoptParkedSpawnedApp(
+	kind: Extract<PuppeteerBrowserKind, { kind: "spawned" }>,
+	key: string,
+): Promise<PuppeteerBrowserHandle | undefined> {
+	const parked = parkedSpawnedApps.get(key);
+	if (!parked) return undefined;
+	parkedSpawnedApps.delete(key);
+	if (hasExited(parked.subprocess)) return undefined;
+	try {
+		const browser = await connectCdp({ browserURL: parked.cdpUrl });
+		return puppeteerHandle(kind, browser, {
+			cdpUrl: parked.cdpUrl,
+			pid: parked.subprocess.pid,
+			subprocess: parked.subprocess,
+		});
+	} catch (err) {
+		logger.debug("Parked spawned app no longer answers CDP; relaunching", {
+			cdpUrl: parked.cdpUrl,
+			error: errorMessage(err),
+		});
+		await killSpawnedApp(parked);
+		return undefined;
+	}
+}
+
 /**
  * In-flight opens by browser key, so concurrent acquisitions share one launch instead of storming Chromium.
  * `settled` resolves once the open settles or its caller aborts, whichever comes first.
@@ -260,8 +353,14 @@ const RELAY_FAILURES: Partial<Record<RelayWaitOutcome, (cdpUrl: string) => strin
 
 async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
 	if (!kind.cdpUrl) {
+		// Discovery found no live relay, which omp cannot tell apart from Chrome being closed, the extension missing or
+		// its native host failing; every repair stays listed. A launcher that cannot run is the one cause omp can see.
+		const launcher = relayNativeHostLauncher();
+		const noLauncher = (await canRunRelayNativeHostLauncher(launcher))
+			? ""
+			: `, and no runnable native host launcher at ${shortenPath(launcher)}`;
 		throw new ToolError(
-			"No local omp browser relay found. Open Chrome with the omp extension, or configure browser.relayUrl.",
+			`No omp browser relay found: omp has no relay endpoint to use${noLauncher}. Chrome may be closed, the omp extension not loaded, or its native host unregistered or failing to start. Open Chrome if it is closed. If it is open with the omp extension, run \`omp browser-relay install --no-chrome\` to register its native host without restarting Chrome, then reload the extension. Without the extension, \`omp browser-relay install\` sets the relay up and tries to load it into Chrome, which can restart Chrome. Or configure browser.relayUrl.`,
 		);
 	}
 	const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
@@ -304,6 +403,8 @@ async function openSpawnedHandle(
 			`app must be an absolute executable path (got ${JSON.stringify(exe)}). Pass the binary inside Foo.app/Contents/MacOS/, not the .app bundle.`,
 		);
 	}
+	const adopted = await adoptParkedSpawnedApp(kind, browserKey(kind));
+	if (adopted) return adopted;
 	const appArgs = kind.args ?? [];
 	const reused = await findReusableCdp(exe, { signal: opts.signal, appArgs });
 	let cdpUrl: string;
@@ -439,9 +540,15 @@ async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserO
 	}
 	disconnect(handle, "spawned");
 	// A discovered CDP PID is borrowed, not ours to kill on close or abort.
-	if (opts.kill && handle.subprocess && handle.subprocess.exitCode === null) {
-		await gracefulKillTreeOnce(handle.subprocess.pid);
+	const { subprocess, cdpUrl } = handle;
+	if (!subprocess || hasExited(subprocess)) return;
+	if (opts.kill) {
+		await gracefulKillTreeOnce(subprocess.pid);
+		return;
 	}
+	// Left running for reattach, but still omp's: its session's end or process exit terminates it (issue #15953).
+	if (cdpUrl) parkSpawnedApp(handle.key, { subprocess, cdpUrl, ownerId: opts.ownerId });
+	else await gracefulKillTreeOnce(subprocess.pid);
 }
 
 /**
