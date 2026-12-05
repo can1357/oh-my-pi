@@ -7,6 +7,7 @@ import { cfgPtyNotify } from "../modes/settings";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "./streaming-output";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
+import type { DirenvLoadFailure } from "../exec/direnv";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
@@ -21,6 +22,8 @@ export interface BashInteractiveResult extends OutputSummary {
 	timedOut: boolean;
 	/** Terminal graphics extracted from raw PTY output before transcript sanitization. */
 	images?: ImageContent[];
+	/** The allowed `.envrc` that failed to load before this command ran, when it did. */
+	direnvFailure?: DirenvLoadFailure;
 }
 
 /**

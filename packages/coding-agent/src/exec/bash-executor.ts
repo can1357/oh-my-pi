@@ -39,7 +39,7 @@ import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
-import { loadDirenvEnv } from "./direnv";
+import { type DirenvLoadFailure, loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
@@ -206,6 +206,8 @@ export interface BashResult extends OutputSummary {
 	 * that command.
 	 */
 	fork?: ShellForkOutcome;
+	/** The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment. */
+	direnvFailure?: DirenvLoadFailure;
 }
 
 /** How a command that ran in a fork of the busy persistent shell ({@link BashResult.fork}) left the session. */
@@ -301,7 +303,8 @@ export interface DirenvPreflightOptions {
  * variables the `.envrc` removes (skipping any the caller re-supplied).
  *
  * Returns the possibly-prefixed command plus the merged env, or the inputs
- * unchanged (`env` = `callerEnv`) when direnv is off or no trusted environment loaded.
+ * unchanged (`env` = `callerEnv`) when direnv is off or no trusted environment loaded,
+ * with `direnvFailure` set when an allowed `.envrc` failed or timed out.
  * Pure transform: does NOT layer non-interactive env defaults — that stays the
  * caller's job (so interactive PTY/ACP paths keep their own env shape).
  */
@@ -309,7 +312,7 @@ export async function applyDirenvPreflight(
 	command: string,
 	cwd: string,
 	opts: DirenvPreflightOptions,
-): Promise<{ command: string; env: Record<string, string> | undefined }> {
+): Promise<{ command: string; env: Record<string, string> | undefined; direnvFailure?: DirenvLoadFailure }> {
 	const withPrefix = (line: string): string => (opts.commandPrefix ? `${opts.commandPrefix} ${line}` : line);
 	// A positive caller deadline clamps the direnv load below its full budget so
 	// a cold `.envrc` can't outlast a short-timeout command; `0`/undefined means
@@ -319,11 +322,13 @@ export async function applyDirenvPreflight(
 		opts.callerTimeoutMs !== undefined && opts.callerTimeoutMs > 0
 			? Math.min(opts.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default, opts.callerTimeoutMs)
 			: opts.timeoutMs;
-	const direnvDiff =
-		opts.direnvSetting === "off" ? null : await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
-	if (!direnvDiff) {
-		return { command: withPrefix(command), env: opts.callerEnv };
-	}
+	const load =
+		opts.direnvSetting === "off"
+			? undefined
+			: await loadDirenvEnv(cwd, { timeoutMs: loadTimeoutMs, signal: opts.signal });
+	if (!load || load.type === "skipped") return { command: withPrefix(command), env: opts.callerEnv };
+	if (load.type !== "loaded") return { command: withPrefix(command), env: opts.callerEnv, direnvFailure: load };
+	const direnvDiff = load.diff;
 	// The caller's explicit env still wins over direnv-provided values.
 	const mergedEnv = { ...direnvDiff.set, ...opts.callerEnv };
 	// direnv can also *remove* inherited variables (a `.envrc` doing
@@ -843,6 +848,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
+	// Rides on the completed and timed-out results, the ones the caller reports.
+	const direnvFailure = preflight.direnvFailure ? { direnvFailure: preflight.direnvFailure } : {};
 	const runCdInPersistentShell = options?.useUserShell === true && !prefix && isPersistentShellCdCommand(command);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
@@ -1133,6 +1140,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cancelled: true,
 				...(winner.kind === "timeout" ? { timedOut: true } : {}),
 				...settleTrace(),
+				...direnvFailure,
 				...(await dump(notice)),
 			};
 		}
@@ -1150,6 +1158,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				timedOut: true,
 				...settleTrace(),
 				...(await settleFork()),
+				...direnvFailure,
 				...(await dump(annotation)),
 			};
 		}
@@ -1213,6 +1222,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
+			...direnvFailure,
 			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
 		};
 	} catch (err) {

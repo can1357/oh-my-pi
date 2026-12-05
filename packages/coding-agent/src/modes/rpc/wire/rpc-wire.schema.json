@@ -2945,6 +2945,10 @@
 				"fork": {
 					"$ref": "#/$defs/ShellForkOutcome",
 					"description": "Set when the command overlapped another one on the session's persistent shell and ran in a fork of it."
+				},
+				"direnvFailure": {
+					"$ref": "#/$defs/DirenvLoadFailure",
+					"description": "The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment."
 				}
 			},
 			"required": [
@@ -2956,6 +2960,51 @@
 				"outputLines",
 				"outputBytes"
 			]
+		},
+		"DirenvLoadFailed": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "failed"
+				},
+				"envrc": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"type",
+				"envrc"
+			]
+		},
+		"DirenvLoadTimeout": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "timeout"
+				},
+				"envrc": {
+					"type": "string"
+				},
+				"timeoutMs": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type",
+				"envrc",
+				"timeoutMs"
+			]
+		},
+		"DirenvLoadFailure": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/DirenvLoadFailed"
+				},
+				{
+					"$ref": "#/$defs/DirenvLoadTimeout"
+				}
+			],
+			"description": "Why an allowed `.envrc` did not load, discriminated by `type`."
 		},
 		"ShellForkOutcome": {
 			"type": "object",

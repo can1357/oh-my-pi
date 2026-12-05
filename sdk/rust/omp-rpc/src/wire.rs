@@ -3254,6 +3254,57 @@ pub struct BashResult {
 	/// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub fork: Option<ShellForkOutcome>,
+	/// The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment.
+	#[serde(rename = "direnvFailure", default, skip_serializing_if = "Option::is_none")]
+	pub direnv_failure: Option<DirenvLoadFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirenvLoadFailed {
+	pub envrc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirenvLoadTimeout {
+	pub envrc: String,
+	#[serde(rename = "timeoutMs")]
+	pub timeout_ms: f64,
+}
+
+/// Why an allowed `.envrc` did not load, discriminated by `type`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DirenvLoadFailure {
+	Failed(DirenvLoadFailed),
+	Timeout(DirenvLoadTimeout),
+}
+
+impl DirenvLoadFailure {
+	/// Decodes from JSON, dispatching on `type`.
+	pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
+		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
+			Some("failed") => |value| serde_json::from_value(value).map(Self::Failed),
+			Some("timeout") => |value| serde_json::from_value(value).map(Self::Timeout),
+			other => {
+				return Err(serde_json::Error::custom(format!("unknown DirenvLoadFailure type {other:?}")));
+			}
+		};
+		decode(value)
+	}
+}
+
+impl Serialize for DirenvLoadFailure {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		match self {
+			Self::Failed(member) => serialize_tagged(member, &[("type", "failed")], serializer),
+			Self::Timeout(member) => serialize_tagged(member, &[("type", "timeout")], serializer),
+		}
+	}
+}
+
+impl<'de> Deserialize<'de> for DirenvLoadFailure {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		Self::from_value(Value::deserialize(deserializer)?).map_err(D::Error::custom)
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

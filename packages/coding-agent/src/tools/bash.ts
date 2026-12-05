@@ -34,7 +34,7 @@ import {
 	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
@@ -49,6 +49,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import type { DirenvLoadFailure } from "../exec/direnv";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -62,6 +63,7 @@ import {
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
+import bashDirenvFailureTemplate from "../prompts/tools/bash-direnv-failure.md" with { type: "text" };
 import type {
 	ClientBridgeTerminalExitStatus,
 	ClientBridgeTerminalHandle,
@@ -71,6 +73,7 @@ import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./s
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { shortenPath } from "../utils/render-utils";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
@@ -694,6 +697,16 @@ const FORK_JOBS_NOTICE = "[jobs invisible to later calls]";
  */
 const ENDED_BY_EXIT_NOTICE = "[ended by exit/errexit]";
 
+/** Tells the model the cwd's allowed `.envrc` failed or timed out, so the command ran without its environment. */
+function formatDirenvFailureNotice(failure: DirenvLoadFailure): string {
+	return prompt
+		.render(bashDirenvFailureTemplate, {
+			envrc: sanitizeText(shortenPath(failure.envrc)),
+			timeoutSeconds: failure.type === "timeout" ? Math.max(1, Math.round(failure.timeoutMs / 1000)) : undefined,
+		})
+		.trim();
+}
+
 /**
  * Names what a command changed in the session shell that the next call starts without: a `cd`
  * (calls start in `sessionCwd`) and `set -e`.
@@ -1295,13 +1308,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * (a service, a pty command) to start from: `env` holds what it exports (PATH included), as a
 	 * child of that shell would see in the host directory `cwd` (its direnv environment
 	 * included), and `script` defines its functions and aliases. Shell bookkeeping variables
-	 * stay with the process's own shell.
+	 * stay with the process's own shell. `direnvFailure` is set when that allowed `.envrc` failed
+	 * or timed out, so `env` lacks its environment.
 	 */
 	async #sessionSeed(
 		sessionId: string | undefined,
 		cwd: string,
 		signal: AbortSignal | undefined,
-	): Promise<{ env: Record<string, string>; script: string }> {
+	): Promise<{ env: Record<string, string>; script: string; direnvFailure?: DirenvLoadFailure }> {
 		const dumpPath = path.join(os.tmpdir(), `omp-shell-env-${crypto.randomUUID()}`);
 		const scriptPath = `${dumpPath}.sh`;
 		try {
@@ -1328,7 +1342,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (key === "PWD" || key === "OLDPWD" || key === "SHLVL" || key === "_") continue;
 				env[key] = entry.slice(eq + 1);
 			}
-			return { env, script };
+			return { env, script, ...(result.direnvFailure ? { direnvFailure: result.direnvFailure } : {}) };
 		} catch (error) {
 			logger.warn("Could not read the session shell's state for a shell process", {
 				error: error instanceof Error ? error.message : String(error),
@@ -1368,7 +1382,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const board: { entry?: BoardEntry } = {};
 		try {
 			if (source !== undefined) await fs.promises.writeFile(source, script, { mode: 0o600 });
-			return await runInteractiveBashPty(ui, {
+			const result = await runInteractiveBashPty(ui, {
 				command: run.sanitizeOutput?.(run.command) ?? run.command,
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
 				cwd: run.hostCwd,
@@ -1387,6 +1401,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 				},
 			});
+			return seed.direnvFailure ? { ...result, direnvFailure: seed.direnvFailure } : result;
 		} finally {
 			// Resolves only after the pty program exited.
 			board.entry?.dispose();
@@ -1476,6 +1491,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const wallTimeNoticeEmitted = wallTimeMs !== undefined && wallTimeMs >= WALL_TIME_NOTICE_MIN_MS;
 		if (wallTimeNoticeEmitted) {
 			notices.push(formatWallTimeNotice(wallTimeMs));
+		}
+		if (result.direnvFailure) {
+			notices.push(formatDirenvFailureNotice(result.direnvFailure));
 		}
 		if (options.notices) {
 			for (const notice of options.notices) {
@@ -2441,6 +2459,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					},
 				)
 			: undefined;
+		if (backendPreflight?.direnvFailure)
+			pendingNotices.push(formatDirenvFailureNotice(backendPreflight.direnvFailure));
 
 		// Route through the client terminal when the client advertises the terminal capability.
 		// Skip when pty=true (PTY needs the local terminal UI), the cwd is a URL
