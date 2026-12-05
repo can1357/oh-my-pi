@@ -527,6 +527,75 @@ async fn nohup_quotes_a_command_it_cannot_run_as_a_shell_word() {
 	}
 }
 
+/// `nohup` stays in the C locale when any category the environment names fails
+/// to load, as GNU's `setlocale(LC_ALL, "")` does: `LC_CTYPE=C.UTF-8` with an
+/// unloadable `LC_TIME` (or `LANG`) quotes a non-ASCII name in octal, while
+/// `LC_ALL=C.UTF-8` overrides it. Where `/usr/bin/nohup` is GNU's, it runs
+/// each case too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nohup_quotes_in_c_when_another_locale_category_does_not_load() {
+	use std::os::unix::process::CommandExt as _;
+
+	const MISSING: &str = "xx_YY.UTF-8";
+	const CATEGORIES: [&str; 12] = [
+		"LC_CTYPE",
+		"LC_NUMERIC",
+		"LC_TIME",
+		"LC_COLLATE",
+		"LC_MONETARY",
+		"LC_MESSAGES",
+		"LC_PAPER",
+		"LC_NAME",
+		"LC_ADDRESS",
+		"LC_TELEPHONE",
+		"LC_MEASUREMENT",
+		"LC_IDENTIFICATION",
+	];
+	let dir = tempfile::tempdir().unwrap();
+	let gnu_nohup = is_gnu_coreutils("/usr/bin/nohup");
+	let in_c = r"''$'\303\251''t'$'\303\251'";
+	let in_utf8 = "'été'";
+	for (lc_all, others, lang, own, quoted) in [
+		("", "C.UTF-8", "", Some(("LC_TIME", MISSING)), in_c),
+		("", "", MISSING, None, in_c),
+		("", "C.UTF-8", "", None, in_utf8),
+		("C.UTF-8", "C.UTF-8", "", Some(("LC_TIME", MISSING)), in_utf8),
+	] {
+		let mut vars: Vec<(&str, &str)> = vec![("LC_ALL", lc_all), ("LANG", lang)];
+		for category in CATEGORIES {
+			let value = match own {
+				Some((key, val)) if key == category => val,
+				_ if category == "LC_CTYPE" => "C.UTF-8",
+				_ => others,
+			};
+			vars.push((category, value));
+		}
+		let err = format!("nohup: failed to run command {quoted}: No such file or directory\n");
+		let expected = (127, "", err.as_str());
+		let case = format!("LC_ALL={lc_all:?} others={others:?} LANG={lang:?} own={own:?}");
+		let mut s = session_in(dir.path(), &vars);
+		let ran = run(&mut s, r#"nohup "$(printf '\303\251t\303\251')""#).await;
+		assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), expected, "{case}");
+		if !gnu_nohup {
+			continue;
+		}
+		let mut cmd = std::process::Command::new("/usr/bin/nohup");
+		cmd.arg0("nohup")
+			.arg(std::ffi::OsStr::from_bytes("été".as_bytes()))
+			.current_dir(dir.path())
+			.stdin(std::process::Stdio::null());
+		for &(key, value) in &vars {
+			cmd.env(key, value);
+		}
+		let gnu = cmd.output().unwrap();
+		let (gnu_out, gnu_err) =
+			(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
+		let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
+		assert_eq!(gnu, expected, "{case}: /usr/bin/nohup itself");
+	}
+}
+
 /// `timeout` and `nohup` find a command as `execvp` does: a file that cannot
 /// be run earlier on `PATH` is passed over for one that can, as by GNU's, and
 /// the shell's hash table is not consulted, so a program the session ran

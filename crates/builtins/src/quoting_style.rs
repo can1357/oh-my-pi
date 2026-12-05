@@ -5,7 +5,7 @@
 //! `ls` keeps its own table: it renders `locale`/`clocale` with typographic
 //! quotes, which uucore's styles cannot express.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, marker::PhantomData};
 
 use uucore::{
 	i18n::UEncoding,
@@ -42,19 +42,14 @@ pub(crate) fn quoting_style_by_name(name: &str) -> Option<QuotingStyle> {
 /// `name` quoted as GNU's `quoteaf` quotes a name in a message (gnulib
 /// quotearg's `shell-escape-always` style), as GNU `nohup` names a command it
 /// could not run: a shell word that reads back as `name`, such as `'a b'`,
-/// `"it's"`, `'a'$'\n''b'` or `'x'$'\377''y'`. `ctype` is the locale of the
-/// utility's `LC_CTYPE`: the first of `LC_ALL`, `LC_CTYPE` and `LANG` that is
-/// set and not empty. In a UTF-8 locale the system can load, a printable
-/// character that is not ASCII stays as itself (`'été'`); in any other, each
-/// of its bytes is an octal escape (`''$'\303\251''t'$'\303\251'`).
-pub fn quote_shell_word(ctype: Option<&str>, name: &[u8]) -> String {
-	let utf8 = ctype.is_some_and(|locale| {
-		#[cfg(unix)]
-		if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
-			return false;
-		}
-		crate::locale::codeset_is_utf8(locale)
-	});
+/// `"it's"`, `'a'$'\n''b'` or `'x'$'\377''y'`. `var` reads the utility's
+/// environment. Where its locale is UTF-8 as GNU reads it after
+/// `setlocale(LC_ALL, "")` ([`crate::locale::locale_is_utf8`]: `LC_CTYPE`
+/// names a UTF-8 locale and every category the environment names loads), a
+/// printable character that is not ASCII stays as itself (`'été'`); in any
+/// other, each of its bytes is an octal escape (`''$'\303\251''t'$'\303\251'`).
+pub fn quote_shell_word<'v>(var: impl Fn(&str) -> Option<&'v str>, name: &[u8]) -> String {
+	let utf8 = crate::locale::locale_is_utf8(&Vars(var, PhantomData));
 	let encoding = if utf8 { UEncoding::Utf8 } else { UEncoding::Ascii };
 	// Lossy only where the platform's strings cannot hold `name` (Windows).
 	let name = uucore::os_str_from_bytes(name)
@@ -64,4 +59,14 @@ pub fn quote_shell_word(ctype: Option<&str>, name: &[u8]) -> String {
 	escape_name(&name, QuotingStyle::SHELL_ESCAPE_QUOTE, encoding)
 		.into_string()
 		.unwrap_or_else(|quoted| quoted.to_string_lossy().into_owned())
+}
+
+/// An environment read through `var` ([`quote_shell_word`]); the marker ties
+/// the values it returns to the borrow they come from.
+struct Vars<'v, F>(F, PhantomData<&'v ()>);
+
+impl<'v, F: Fn(&str) -> Option<&'v str>> crate::locale::Environment for Vars<'v, F> {
+	fn var(&self, name: &str) -> Option<&str> {
+		(self.0)(name)
+	}
 }

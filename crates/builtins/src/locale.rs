@@ -27,13 +27,27 @@ use parking_lot::Mutex;
 
 use crate::host::Host;
 
+/// Variables a locale is read from: the shell's exported variables
+/// ([`Host`]), or the environment the embedding shell runs one of its own
+/// tools with (its `nohup`). "The shell's" below means either.
+pub trait Environment {
+	/// The value of variable `name`; `None` when it is unset.
+	fn var(&self, name: &str) -> Option<&str>;
+}
+
+impl Environment for Host {
+	fn var(&self, name: &str) -> Option<&str> {
+		Host::var(self, name)
+	}
+}
+
 /// The shell's value for locale category `category` (`"LC_CTYPE"`, …):
 /// `LC_ALL`, then the category, then `LANG`, with empty values treated as
 /// unset (POSIX). `None` means the C locale.
-pub(crate) fn shell_locale<'h>(host: &'h Host, category: &str) -> Option<&'h str> {
+pub(crate) fn shell_locale<'e>(env: &'e impl Environment, category: &str) -> Option<&'e str> {
 	["LC_ALL", category, "LANG"]
 		.into_iter()
-		.find_map(|key| host.var(key).filter(|value| !value.is_empty()))
+		.find_map(|key| env.var(key).filter(|value| !value.is_empty()))
 }
 
 /// Whether a `language_TERRITORY[.codeset][@modifier]` name has a UTF-8
@@ -47,8 +61,8 @@ pub(crate) fn codeset_is_utf8(name: &str) -> bool {
 
 /// Whether the shell's `LC_CTYPE` is a UTF-8 locale the system can load: the
 /// multibyte character rules GNU utilities switch on after `setlocale`.
-pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
-	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+pub(crate) fn ctype_is_utf8(env: &impl Environment) -> bool {
+	let Some(name) = shell_locale(env, "LC_CTYPE") else {
 		return false;
 	};
 	#[cfg(unix)]
@@ -58,12 +72,13 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
-/// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
-/// its locale once with `setlocale(LC_ALL, "")`, which changes nothing when
-/// any category the environment names fails to load: the process then stays
-/// in the C locale whatever `LC_CTYPE` names.
-pub(crate) fn locale_is_utf8(host: &Host) -> bool {
-	ctype_is_utf8(host) && named_categories_load(host)
+/// Whether the shell's locale is a UTF-8 one as a GNU utility reads it (GNU
+/// grep's matching, and the shell words GNU `nohup` quotes). GNU sets its
+/// locale once with `setlocale(LC_ALL, "")`, which changes nothing when any
+/// category the environment names fails to load: the process then stays in
+/// the C locale whatever `LC_CTYPE` names.
+pub(crate) fn locale_is_utf8(env: &impl Environment) -> bool {
+	ctype_is_utf8(env) && named_categories_load(env)
 }
 
 /// The categories `setlocale(LC_ALL, "")` loads, with their `newlocale` masks.
@@ -95,14 +110,14 @@ const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
 /// `LC_CTYPE` (already checked by [`ctype_is_utf8`]) is trusted, so a locale
 /// only the shell's `LOCPATH` holds is not taken for a missing one.
 #[cfg(unix)]
-fn named_categories_load(host: &Host) -> bool {
-	if !newlocale_searches_shells_locpath(host) {
+fn named_categories_load(env: &impl Environment) -> bool {
+	if !newlocale_searches_shells_locpath(env) {
 		return true;
 	}
 	let mut groups: [(&str, libc::c_int); LOCALE_CATEGORIES.len()] = [("", 0); LOCALE_CATEGORIES.len()];
 	let mut used = 0;
 	for &(category, mask) in LOCALE_CATEGORIES {
-		let Some(name) = shell_locale(host, category) else {
+		let Some(name) = shell_locale(env, category) else {
 			continue;
 		};
 		match groups[..used].iter_mut().find(|(group, _)| *group == name) {
@@ -119,18 +134,18 @@ fn named_categories_load(host: &Host) -> bool {
 /// Whether the shell's `LOCPATH` is the one `newlocale` searches (the
 /// process's). Only glibc reads `LOCPATH`.
 #[cfg(unix)]
-fn newlocale_searches_shells_locpath(host: &Host) -> bool {
+fn newlocale_searches_shells_locpath(env: &impl Environment) -> bool {
 	if !cfg!(all(target_os = "linux", target_env = "gnu")) {
 		return true;
 	}
 	let process = std::env::var_os("LOCPATH").filter(|path| !path.is_empty());
-	let shell = host.var("LOCPATH").filter(|path| !path.is_empty());
+	let shell = env.var("LOCPATH").filter(|path| !path.is_empty());
 	shell.map(std::ffi::OsStr::new) == process.as_deref()
 }
 
 /// Windows has no system locale to load.
 #[cfg(not(unix))]
-fn named_categories_load(_: &Host) -> bool {
+fn named_categories_load(_: &impl Environment) -> bool {
 	true
 }
 
