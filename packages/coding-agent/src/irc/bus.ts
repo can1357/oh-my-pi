@@ -155,6 +155,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastSent = new Map<string, Map<string, SendMark>>();
 	/** The latest non-broadcast, non-progress reply per `from` → `to`, including wake relays. */
 	readonly #lastReply = new Map<string, Map<string, SendMark>>();
+	/** The latest notice per `from` → `to`: it ends a wait of `to`'s but is no reply; see {@link lastMessageAt}. */
+	readonly #lastNotice = new Map<string, Map<string, SendMark>>();
 	/** The latest direct (non-broadcast, non-progress, non-relay) send per `from` → `to`; see {@link unansweredSends}. */
 	readonly #lastDirect = new Map<string, Map<string, SendMark>>();
 	/** The latest progress message per `from` → `to`: a promise that a reply will follow. */
@@ -189,7 +191,11 @@ export class IrcBus implements IrcBusApi {
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
+		// A notice asks nothing and answers nothing: it owes no reply and settles no question. It still ends the
+		// recipient's wait, which lastMessageAt reports.
+		if (receipt.outcome !== "failed" && message.notice)
+			this.#record(this.#lastNotice, message.from, message.to, mark);
+		if (receipt.outcome !== "failed" && !message.notice) {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
 			} else {
@@ -207,6 +213,10 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
+		if (message.notice) {
+			this.#record(this.#lastNotice, message.from, message.to, mark);
+			return message;
+		}
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
 		if (message.progress) {
 			this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -273,11 +283,13 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * When `from` last sent `to` a message that ends a wait of `to`'s: a
-	 * non-broadcast message that is not progress (wake relays included). A
+	 * non-broadcast message that is not progress (wake relays and notices included). A
 	 * block `to` took before then is ending, however long its release takes.
 	 */
 	lastMessageAt(from: string, to: string): number | undefined {
-		return this.#lastReply.get(from)?.get(to)?.ts;
+		const reply = this.#lastReply.get(from)?.get(to);
+		const notice = this.#lastNotice.get(from)?.get(to);
+		return (notice && (!reply || notice.seq > reply.seq) ? notice : reply)?.ts;
 	}
 
 	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {

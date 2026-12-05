@@ -17,6 +17,7 @@ import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { stalledWaiters } from "@oh-my-pi/pi-coding-agent/session/stalled-waiters";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -927,6 +928,27 @@ describe("wait", () => {
 			// The subagent's question stays owed: answering it ends its wait.
 			expect(await blocksUntilAnswer(waiting, child)).toMatchObject([answered]);
 			childRun.resolve("done");
+		});
+
+		test("a parent's notice ends its subagent's wait for it: the parent's wait on the subagent's job blocks, and no stall is reported", async () => {
+			const { registry } = registerParentAndChild({ subagent: true });
+			const manager = quietManager();
+			const childRun = registerChildJob(manager);
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+			// The subagent's wait for its parent's next message, still held: it is released only once that wait wakes.
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			expect(await idleText(waitAs("Main", manager))).toContain("`Child` is waiting on you");
+			expect(stalledWaiters(registry, "Main").map(waiter => waiter.id)).toEqual(["Child"]);
+			clock.mockReturnValue(2_000);
+			await send("Main", "Child", "watcher: job ended", { notice: true });
+			clock.mockRestore();
+			// The notice is no answer, but it ends the subagent's wait: neither reader sees it blocked any more.
+			expect(stalledWaiters(registry, "Main")).toEqual([]);
+			const parentWait = waitAs("Main", manager);
+			expect(await stillPending(parentWait)).toBe(true);
+			childRun.resolve("done");
+			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
+			release();
 		});
 
 		test("keeps waiting while the agent asked waits on the caller or other work, whichever ends first", async () => {
