@@ -47,14 +47,15 @@ export type UsageRequestDescriptor = {
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 /** Cached value and its logical expiry; used by UsageService. */
-export type UsageCacheEntry<T> = { value: T; expiresAt: number };
+export type UsageCacheEntry<T> = { value: T; expiresAt: number; state?: "fallback" | "reset" };
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
-		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown };
+		const parsed = JSON.parse(raw) as { value?: T; expiresAt?: unknown; state?: unknown };
 		const expiresAt = typeof parsed.expiresAt === "number" ? parsed.expiresAt : undefined;
 		if (!expiresAt || !Number.isFinite(expiresAt)) return undefined;
-		return { value: parsed.value as T, expiresAt };
+		const state = parsed.state === "fallback" || parsed.state === "reset" ? parsed.state : undefined;
+		return { value: parsed.value as T, expiresAt, state };
 	} catch {
 		return undefined;
 	}
@@ -236,7 +237,7 @@ export class UsageCache {
 		const deadline = value === null ? undefined : retentionDeadline(value);
 		// Failure cooldowns must not make a last-good report fresh beyond retention.
 		const expiresAt = deadline === undefined ? entry.expiresAt : Math.min(entry.expiresAt, deadline);
-		const payload = JSON.stringify({ value, expiresAt });
+		const payload = JSON.stringify({ value, expiresAt, state: entry.state });
 		this.#store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor((deadline ?? expiresAt) / 1000));
 	}
 
@@ -337,11 +338,8 @@ export class UsageCache {
 	}
 
 	/**
-	 * Force the next usage fetch for `provider` to bypass the 5-min cache, so
-	 * `/usage` reflects a freshly-redeemed reset instead of stale numbers.
-	 * `resetSpentCredentialId` also forgets that credential's cached saved-reset
-	 * block, so a failed follow-up reset probe cannot carry the pre-spend
-	 * inventory forward.
+	 * Expire a provider's reports without losing last-good usage. An outstanding
+	 * reset probe is kept even if a separate update invalidates the provider.
 	 */
 	invalidate(provider: string, baseUrl?: string, options?: { resetSpentCredentialId?: number }): void {
 		this.#epoch += 1;
@@ -349,7 +347,9 @@ export class UsageCache {
 		for (const entry of this.#pool.entries(provider)) {
 			if (entry.credential.type !== "oauth") continue;
 			const cacheKey = this.reportKey(oauthUsageRequest(provider, entry.credential, baseUrl));
-			let value = this.getStale<UsageReport | null>(cacheKey)?.value ?? null;
+			const cached = this.getStale<UsageReport | null>(cacheKey);
+			if (cached?.state === "reset" && cached.expiresAt > expired) continue;
+			let value = cached?.value ?? null;
 			if (value?.resetCredits && entry.id === options?.resetSpentCredentialId) {
 				const { resetCredits: _spent, ...rest } = value;
 				value = rest;
@@ -362,6 +362,21 @@ export class UsageCache {
 	invalidateAfterReset(provider: Provider, baseUrl?: string, options?: { resetSpentCredentialId?: number }): void {
 		this.#recoveryEpochs.set(provider, this.recoveryEpoch(provider) + 1);
 		this.#bumpRefreshEpoch(provider);
+		if (provider === "anthropic" && options?.resetSpentCredentialId !== undefined) {
+			const entry = this.#pool.entries(provider).find(entry => entry.id === options.resetSpentCredentialId);
+			if (entry?.credential.type === "oauth") {
+				this.#epoch += 1;
+				const request = oauthUsageRequest(provider, entry.credential, baseUrl);
+				const key = this.reportKey(request);
+				this.set(this.failureKey(key), { value: null, expiresAt: 0 });
+				// Replace the pre-reset snapshot, including its saved-reset inventory.
+				// Only this credential may probe through the shared endpoint hold.
+				const holdUntil = this.get<null>(this.throttleKey(request))?.expiresAt ?? 0;
+				const expiresAt = Math.max(Date.now() + USAGE_FORCE_REFRESH_TTL_MS, holdUntil);
+				this.set(key, { value: null, state: "reset", expiresAt });
+				return;
+			}
+		}
 		if (!this.deletePrefix(`failure:report:${this.#usageCacheProviderKey(provider)}:`)) {
 			const keys = new Set(this.#usageReportCacheKeysByProvider.get(provider));
 			for (const entry of this.#pool.entries(provider)) {

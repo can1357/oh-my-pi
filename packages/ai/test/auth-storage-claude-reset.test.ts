@@ -50,6 +50,7 @@ async function fixture(initial?: Partial<ResetState>) {
 	};
 	const posts: ResetPost[] = [];
 	const usageRequests: string[] = [];
+	const usageBearers: (string | null)[] = [];
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -65,6 +66,7 @@ async function fixture(initial?: Partial<ResetState>) {
 			}
 			if (url.pathname === "/api/oauth/usage") {
 				usageRequests.push(url.search);
+				if (!url.search) usageBearers.push(request.headers.get("authorization"));
 				state.usageArrived?.();
 				await state.usageGate;
 				// The incident's generic broker usage path is unavailable; live reset discovery still answers.
@@ -157,6 +159,7 @@ async function fixture(initial?: Partial<ResetState>) {
 		posts,
 		state,
 		usageRequests,
+		usageBearers,
 		target,
 		baseUrlResolver,
 		list: (options?: ListResetCreditsOptions) =>
@@ -240,9 +243,39 @@ describe("Claude saved reset account safety", () => {
 		expect(f.usageRequests).toContain("");
 		const outcome = await f.redeem();
 		expect(outcome.ok).toBe(true);
+		f.usageBearers.length = 0;
 		f.state.genericUsageEnabled = true;
 		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
-		expect(reports?.some(report => report.metadata?.orgId === "org-b")).toBe(true);
+		expect(reports?.map(report => report.metadata?.orgId)).toEqual(["org-b"]);
+		expect(f.usageBearers).toEqual(["Bearer token-org-b"]);
+	});
+
+	it("routes through the recovered credential when the first post-reset usage probe returns 429", async () => {
+		const f = await fixture({ genericUsageEnabled: true });
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const before = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(before?.limits.find(limit => limit.id === "anthropic:5h")?.amount?.usedFraction).toBe(1);
+
+		const sibling = f.storage.oauth.accounts("anthropic").find(account => account.orgId === "org-a");
+		if (!sibling) throw new Error("Expected sibling credential");
+		f.storage.blocks.upsert({
+			credentialId: sibling.credentialId,
+			providerKey: "anthropic:oauth",
+			blockScope: "",
+			blockedUntilMs: Date.now() + 3_600_000,
+		});
+		expect((await f.redeem()).ok).toBe(true);
+
+		f.state.genericUsageEnabled = false;
+		f.usageBearers.length = 0;
+		expect(
+			await f.storage.keys.get("anthropic", "post-reset", {
+				baseUrl: f.baseUrlResolver(),
+				modelId: "claude-opus-4-7",
+			}),
+		).toBe("token-org-b");
+		expect(f.usageBearers).toContain("Bearer token-org-b");
+		expect(f.storage.blocks.list([f.target.credentialId]).map(block => block.blockScope)).toEqual(["tier:fable"]);
 	});
 
 	it("does not spend a new offer under an old confirmation", async () => {
