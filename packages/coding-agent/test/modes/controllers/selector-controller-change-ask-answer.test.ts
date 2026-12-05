@@ -157,4 +157,11 @@ describe("SelectorController.changeAskAnswer", () => {
 		expect(execute).not.toHaveBeenCalled();
 		expect(navigateTree).not.toHaveBeenCalled();
 	});
+
+	it("takes the newest call for a card drawn before its message (no message time)", async () => {
+		vi.spyOn(AskTool.prototype, "execute").mockResolvedValue(NEW_ANSWER as never);
+		const { change, navigateTree } = controller();
+		await change.changeAskAnswer("call-1", undefined);
+		expect(navigateTree).toHaveBeenCalledWith("answer-2", expect.anything());
+	});
 });
