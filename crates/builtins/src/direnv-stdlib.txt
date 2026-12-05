@@ -226,11 +226,15 @@ realpath.absolute() {
       fi
       if [[ $1 =~ ^/([a-zA-Z])/(.*)$ ]]; then
         REPLY=${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}
+        REPLY=${REPLY%/.}
+        [[ $REPLY == ?:/ ]] || REPLY=${REPLY%/}
         shift
         continue
       fi
       if [[ $1 =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
         REPLY=${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}
+        REPLY=${REPLY%/.}
+        [[ $REPLY == ?:/ ]] || REPLY=${REPLY%/}
         shift
         continue
       fi
