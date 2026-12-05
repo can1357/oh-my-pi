@@ -505,12 +505,6 @@ describe("beam recall free functions", () => {
 		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
 	});
 
-	it("previews with synonyms only when the caller recalls with them", () => {
-		const row = `${"Steady detail. ".repeat(10)}The new headline is final. ${"Steady detail. ".repeat(10)}`;
-		expect(clipRecallContent(row, 60, "branding").content).toContain("headline");
-		expect(clipRecallContent(row, 60, "branding", { useSynonyms: false }).content).toBe(`${row.slice(0, 59)}…`);
-	});
-
 	it("counts the window a long row previews, not its head, when covering the query", async () => {
 		using beam = makeBeam();
 		const filler = "Steady background detail. ".repeat(30);

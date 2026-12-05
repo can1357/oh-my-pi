@@ -122,16 +122,13 @@ export const RECALL_CONTENT_PREVIEW_CHARS = 500;
  * The preview is the head of the row unless `query` is given and another
  * stretch of the row matches more of its words: then it is the window around
  * that stretch, so a row recalled for a passage past its head shows the passage.
- * Query words match through their synonyms unless `options.useSynonyms` is
- * `false`, as in {@link recall}.
  */
 export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
 	query?: string,
-	options: Pick<RecallOptions, "useSynonyms"> = {},
 ): { content: string; truncated: boolean; fullLength: number } {
-	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query, options.useSynonyms !== false) : []);
+	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query) : []);
 }
 
 function clipToQueryGroups(

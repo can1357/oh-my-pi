@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added a `useSynonyms` option to `clipRecallContent`, so a preview re-clipped for a recall made with `useSynonyms: false` matches the recall's own preview ([#21851](https://github.com/can1357/oh-my-pi/pull/21851) by [@itskaism](https://github.com/itskaism)).
-
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
