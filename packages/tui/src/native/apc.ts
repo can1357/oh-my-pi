@@ -99,10 +99,35 @@ export function encodeTsp(
 
 /** Encode `value` as a JSON-bodied message. */
 export function encodeTspJson(verb: TspVerb | "t", value: unknown, limit?: number): string {
-	return encodeTsp(verb, JSON.stringify(value), undefined, limit);
+	return encodeTsp(verb, sanitizeSurrogateEscapes(JSON.stringify(value)), undefined, limit);
 }
 
 const PARAM = /^([A-Za-z0-9_]+)=([^;]*);/;
+
+/**
+ * JSON.stringify escapes lone UTF-16 surrogates as `\ud800`-style hex escapes,
+ * and terminals' JSON decoders reject them, dropping the whole frame (Tern
+ * renders an empty transcript on resume). Rewrite every unpaired surrogate
+ * escape to U+FFFD (`\ufffd`) while leaving valid surrogate pairs alone.
+ * Backslash runs are checked for parity so a literal `\\u...` in JSON string
+ * data is never rewritten.
+ */
+export function sanitizeSurrogateEscapes(body: string): string {
+	return body.replace(/(\\+)u([0-9a-fA-F]{4})/g, (match, slashes: string, hex: string, at: number) => {
+		const code = Number.parseInt(hex, 16);
+		if (slashes.length % 2 === 0 || code < 0xd800 || code > 0xdfff) return match;
+		const isHigh = code <= 0xdbff;
+		if (isHigh) {
+			// A following real (odd-slash) low-surrogate escape keeps the pair intact.
+			const rest = /^\\+u([0-9a-fA-F]{4})/.exec(body.slice(at + match.length));
+			if (rest && rest[1]!.length % 2 === 1) {
+				const low = Number.parseInt(rest[1], 16);
+				if (low >= 0xdc00 && low <= 0xdfff) return match;
+			}
+		}
+		return `${slashes}ufffd`;
+	});
+}
 
 /** Split the text after `tsp;` into verb, parameters and body. */
 export function splitTspPayload(payload: string): RawTspMessage | null {

@@ -4,8 +4,10 @@ import {
 	decodeTspReply,
 	encodeHelloQuery,
 	encodeTsp,
+	encodeTspJson,
 	parseTspApc,
 	type RawTspMessage,
+	sanitizeSurrogateEscapes,
 	TspChunkReader,
 } from "@oh-my-pi/pi-tui/native/apc";
 
@@ -140,5 +142,54 @@ describe("TSP framing", () => {
 			kinds: ["col"],
 			x: 2,
 		} as never);
+	});
+});
+
+describe("surrogate escape sanitization", () => {
+	it("rewrites lone surrogate escapes to U+FFFD", () => {
+		expect(sanitizeSurrogateEscapes('"before \\ud800 after"')).toBe('"before \\ufffd after"');
+		expect(sanitizeSurrogateEscapes('"\\udfff"')).toBe('"\\ufffd"');
+	});
+
+	it("keeps valid surrogate pair escapes", () => {
+		const pair = JSON.stringify("🙂");
+		expect(sanitizeSurrogateEscapes(pair)).toBe(pair);
+	});
+
+	it("keeps non-surrogate and non-escape sequences", () => {
+		expect(sanitizeSurrogateEscapes('"\\u0041 \\n \\t \\\\ end"')).toBe('"\\u0041 \\n \\t \\\\ end"');
+	});
+
+	it("does not rewrite a literal backslash followed by u in JSON string data", () => {
+		// JSON for the text `\ud800` (a literal backslash, then u-d-8-0-0).
+		const body = JSON.stringify("\\ud800");
+		expect(body).toBe('"\\\\ud800"');
+		expect(sanitizeSurrogateEscapes(body)).toBe(body);
+	});
+
+	it("rewrites an escaped backslash plus a real lone surrogate escape", () => {
+		// JSON body: literal `\\` pair (a real backslash) followed by a real lone-surrogate escape.
+		const body = '"\\\\\\ud800"';
+		expect(sanitizeSurrogateEscapes(body)).toBe('"\\\\\\ufffd"');
+	});
+
+	it("keeps a pair split by a literal escaped backslash between the halves", () => {
+		// high escape, literal backslash, low escape: high becomes unpaired, low too.
+		const body = '"\\ud800\\\\\\udc00"';
+		expect(sanitizeSurrogateEscapes(body)).toBe('"\\ufffd\\\\\\ufffd"');
+	});
+
+	it("encodeTspJson sanitizes lone surrogates before framing, chunked and not", () => {
+		const value = { text: `before ${String.fromCharCode(0xd800)} after` };
+		const plain = encodeTspJson("f", value);
+		expect(plain).toContain("\\ufffd");
+		expect(plain).not.toMatch(/\\ud[89ab][0-9a-f]/i);
+		const chunked = encodeTspJson("f", value, 24);
+		const joined = messages(chunked);
+		const reader = new TspChunkReader();
+		let whole: RawTspMessage | null = null;
+		for (const chunk of joined) whole = reader.feed(chunk);
+		expect(whole?.body).toContain("\\ufffd");
+		expect(whole?.body).not.toMatch(/\\ud[89ab][0-9a-f]/i);
 	});
 });
