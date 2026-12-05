@@ -12,7 +12,7 @@
 ### Fixed
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
-- Fixed local request-dump paths and provider-specific display rewrites steering error classification, overflow checks, retry timing, or credential rotation; `finalize()` now populates `errorClassificationMessage` whenever display-only text differs from the provider text ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+- Fixed local request-dump paths and provider-specific display rewrites steering error classification, overflow checks, retry timing, or credential rotation; `finalize()` now returns the provider's text as `classificationMessage`, which `applyFinalizeResult()` stores as `errorClassificationMessage`, whenever display-only text differs ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 

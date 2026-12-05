@@ -2861,7 +2861,9 @@ function retainCompletedToolCalls(
 				: {
 						type: STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL,
 						category: message.stopDetails?.type ?? null,
-						explanation: message.stopDetails?.explanation ?? message.errorMessage ?? null,
+						// Recovery below reads this explanation, so it carries the classification
+						// text; `errorMessage` keeps what the user is shown.
+						explanation: message.stopDetails?.explanation ?? AIError.errorClassificationText(message) ?? null,
 					},
 	};
 }

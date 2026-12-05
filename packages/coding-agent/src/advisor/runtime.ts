@@ -1563,7 +1563,12 @@ export class AdvisorRuntime {
 					const failedStart = reviewStart();
 					const failedMessages = this.agent.state.messages.slice(failedStart);
 					const terminalFailure = this.#terminalAssistantFailure(failedStart);
-					const rawErrorId = AIError.classify(err);
+					// `err` carries the text the user sees (`Agent.state.error`), which can
+					// name a local request dump; decisions read the failed turn's
+					// classification text instead.
+					const decisionText = AIError.errorClassificationText(terminalFailure);
+					const decisionError = decisionText === undefined ? err : new Error(decisionText);
+					const rawErrorId = AIError.classify(decisionError);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
 					const classifierRefusal =
@@ -1711,7 +1716,7 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err)) {
+					if (AIError.isUsageLimit(decisionError)) {
 						// Host recovery declined. Keep the failed review queued without
 						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });
@@ -1749,7 +1754,7 @@ export class AdvisorRuntime {
 						// The dropped batch may carry primary-context we never delivered; drop
 						// the seen-state too so queued raw deltas re-expand before delivery.
 						this.#clearSeenContext();
-						this.#noteDroppedBacklog(err);
+						this.#noteDroppedBacklog(decisionError);
 						success = true;
 					} else if (contextOverflow) {
 						this.#consecutiveFailures = 0;
@@ -1789,7 +1794,7 @@ export class AdvisorRuntime {
 							// The dropped batch may carry primary-context we never delivered; drop
 							// the seen-state too so queued raw deltas re-expand before delivery.
 							this.#clearSeenContext();
-							this.#noteDroppedBacklog(err);
+							this.#noteDroppedBacklog(decisionError);
 							success = true;
 						} else {
 							this.#pending.unshift({
@@ -1800,10 +1805,9 @@ export class AdvisorRuntime {
 								wip,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
-							const failureText = AIError.errorClassificationText(terminalFailure) ?? "";
 							const retryDelayMs = this.#retryDelayFor(
 								this.#consecutiveFailures,
-								`${err instanceof Error ? err.message : String(err)} ${failureText}`,
+								decisionError instanceof Error ? decisionError.message : String(decisionError),
 							);
 							if (retryDelayMs <= 0) {
 								await Bun.sleep(0);

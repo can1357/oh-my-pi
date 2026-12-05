@@ -2299,9 +2299,11 @@ export class SessionAdvisors {
 		}
 
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		// `error` carries the shown text, which can name a local request dump; a failed
+		// turn's status is read from its classification text, as `message` is.
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+			isUsageLimitOutcome(extractHttpStatusFromError(assistantFailure ? { message } : error), message);
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;

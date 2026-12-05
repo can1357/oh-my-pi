@@ -2382,7 +2382,10 @@ export class AcpAgent implements Agent {
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const { errorMessage = "", stopDetails } = lastAssistant;
+				// The shown `errorMessage` can name a local request dump; the stop reason reads the
+				// failed turn's classification text.
+				const errorMessage = AIError.errorClassificationText(lastAssistant) ?? "";
+				const { stopDetails } = lastAssistant;
 				// A refused connection is a transport failure, not a model refusal.
 				if (
 					stopDetails?.type === "refusal" ||
