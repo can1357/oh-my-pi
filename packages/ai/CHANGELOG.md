@@ -6,6 +6,16 @@
 
 - Google Vertex `openai-responses` ADC auth now applies only to Vertex AI hosts, so a custom proxy on a `/publishers/meta/v1` or `/publishers/openai/v1` path no longer receives the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Google Vertex `openai-responses` models on the `/publishers/meta/v1` and `/publishers/openai/v1` Responses URLs now attach the ADC Bearer token ([#19009](https://github.com/can1357/oh-my-pi/issues/19009), [#21548](https://github.com/can1357/oh-my-pi/pull/21548) by [@JamieJ5926](https://github.com/JamieJ5926))
+## [19.4.5] - 2026-12-05
+
+### Added
+
+- Added `AuthStorage.usage.setRefreshInterval()`: sets how long fetched usage reports stay fresh, or turns background usage polling off with `null` ([#21208](https://github.com/can1357/oh-my-pi/issues/21208), [#20812](https://github.com/can1357/oh-my-pi/issues/20812))
+- Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
 
 ## [19.4.4] - 2026-12-04
 

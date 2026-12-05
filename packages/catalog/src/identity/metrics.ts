@@ -92,6 +92,12 @@ function metricCandidateKeys(modelId: string, firstKey: string): string[] {
 	return keys;
 }
 
+/** Check expanded keys so provider prefixes, routing markers and version suffixes cannot hide a date. */
+function hasDatedSnapshotId(id: string): boolean {
+	const keys = candidateCache.get(id) ?? metricCandidateKeys(id, canonicalKey(id.trim()));
+	return keys.some(key => SNAPSHOT_SUFFIX_PATTERN.test(key));
+}
+
 const kResolvedMetrics = Symbol("metrics.resolved");
 
 /** A row tagged with its last {@link CatalogMetricsIndex.resolve} result. */
@@ -170,6 +176,9 @@ export class CatalogMetricsIndex {
 		if (direct?.int !== undefined && direct.tps !== undefined) return direct;
 		const identity = model.identity;
 		if (!this.#scoredClasses.has(identity.class)) return direct;
+		// Snapshot inheritance is for undated aliases only. Stripping a requested
+		// date would otherwise let a different snapshot fill the missing metrics.
+		if (hasDatedSnapshotId(model.id) || (identity.logicalId && hasDatedSnapshotId(identity.logicalId))) return direct;
 		const snapshot =
 			this.#resolveId(model.id, identity, true) ??
 			(identity.logicalId ? this.#resolveId(identity.logicalId, identity, true) : undefined);
