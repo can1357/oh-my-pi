@@ -1,0 +1,34 @@
+auth "fireworks-nexus" {
+	name "Fireworks Nexus (Pro, Team or Enterprise)"
+	logo "fireworks"
+	login "oauth-code" {
+		// The Nexus CLI web sign-in (https://docs.fireworks.ai/nexus/cli-reference):
+		// PKCE over a loopback redirect, no client secret. The token route answers
+		// with a new `fw_…` API key for this machine that expires after 7 days;
+		// signing in again replaces it. `client` is the only client the page accepts.
+		authorize-url "https://app.fireworks.ai/nexus/cli/authorize"
+		pkce #true
+		authorize-params {
+			client "nexus-cli"
+			host "omp"
+		}
+		// The registered redirect is http://localhost:18000/callback; any loopback port is accepted.
+		callback port=18000 path="/callback"
+		token url="https://app.fireworks.ai/api/v2/nexus/cli/token" body="json" {
+			params {
+				display_name "omp"
+			}
+		}
+		credential {
+			access "api_key"
+			expires "timestamp" path="expire_time"
+			account-id "parent"
+		}
+		// `/v1/serverless/models` authenticates the key (401 for a bad one) and lists the plan's models.
+		// Meant for keys created in Nexus settings (the documented manual-setup path). A pasted key
+		// carries no readable expiry, so it is stored as non-expiring; a 7-day key minted by browser
+		// sign-in should come through the browser flow, which records `expire_time`.
+		paste-key prefix="fw_" validate-url="https://api.fireworks.ai/v1/serverless/models"
+	}
+	refresh "none"
+}
