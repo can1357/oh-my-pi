@@ -378,7 +378,13 @@ describe("restoreSession (omp --restore)", () => {
 
 		manager = new AsyncJobManager({});
 		const session = {
-			sessionManager: { getSessionFile: () => mainFile, getEntries: () => main.getEntries() },
+			sessionManager: {
+				getSessionFile: () => mainFile,
+				getEntries: () => main.getEntries(),
+				appendCustomEntry: () => {},
+				ensureOnDisk: async () => {},
+				flush: async () => {},
+			},
 			asyncJobManager: manager,
 			restoreInterruptedTurn: async () => true,
 		} as unknown as AgentSession;
