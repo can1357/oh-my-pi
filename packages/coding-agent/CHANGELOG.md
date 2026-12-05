@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `ctx.judge(purpose)` so extensions can ask the session's judge, billed to the session and sharing its answer cache
+- Added `ctx.judge(purpose)` so extensions can ask the session's judge, billed to the session and sharing its answer cache ([#21823](https://github.com/can1357/oh-my-pi/pull/21823) by [@byhow](https://github.com/byhow))
 
 ### Fixed
 
