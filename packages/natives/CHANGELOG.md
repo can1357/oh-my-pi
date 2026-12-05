@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `PowerAssertion` on Linux blocking the screensaver, screen lock and monitor power-off during every agent turn: `idle` and `system` now take a login1 `sleep` inhibitor, and screen inhibition is left to `display` ([#21908](https://github.com/can1357/oh-my-pi/issues/21908))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

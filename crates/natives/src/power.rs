@@ -376,24 +376,36 @@ mod platform {
 	#[cfg(test)]
 	mod tests {
 		use std::{
+			fs::File,
 			os::{
+				fd,
 				linux::net::SocketAddrExt,
 				unix::net::{SocketAddr, UnixListener},
 			},
-			sync::mpsc,
+			sync::{
+				atomic::{AtomicUsize, Ordering},
+				mpsc,
+			},
 			thread,
 		};
 
 		use futures::StreamExt;
-		use zbus::{Guid, MessageStream};
+		use zbus::{Guid, Message, MessageStream, zvariant::Fd};
 
 		use super::*;
+		use crate::power::PowerAssertion;
 
-		/// Serve a bus that answers `Hello` and swallows every other call, like
-		/// a `systemd-logind` stuck in uninterruptible sleep. Returns its
-		/// D-Bus address.
-		fn hung_bus() -> String {
-			let name = format!("omp-power-hung-bus-{}", std::process::id());
+		/// Serve a bus that answers `Hello` and hands every other call to
+		/// `respond`, replying with the descriptor it returns; `None` swallows
+		/// the call, like a `systemd-logind` stuck in uninterruptible sleep.
+		/// Returns its D-Bus address.
+		fn fake_bus(respond: impl Fn(&Message) -> Option<fd::OwnedFd> + Send + 'static) -> String {
+			static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+			let name = format!(
+				"omp-power-fake-bus-{}-{}",
+				std::process::id(),
+				NEXT_ID.fetch_add(1, Ordering::Relaxed)
+			);
 			let listener =
 				UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
 			thread::spawn(move || {
@@ -417,6 +429,8 @@ mod platform {
 						let header = message.header();
 						if header.member().is_some_and(|member| member == "Hello") {
 							server.reply(&header, &":1.1").await.unwrap();
+						} else if let Some(inhibitor) = respond(&message) {
+							server.reply(&header, &Fd::from(inhibitor)).await.unwrap();
 						}
 					}
 				});
@@ -426,10 +440,10 @@ mod platform {
 
 		#[test]
 		fn an_unanswered_login1_inhibit_fails_as_unresponsive_and_drops_the_bus() {
-			*SYSTEM_BUS.lock() = Some(connect(Builder::address(hung_bus().as_str())).unwrap());
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(fake_bus(|_| None).as_str())).unwrap());
 			let (sender, receiver) = mpsc::channel();
 			thread::spawn(move || {
-				let result = AssertionInner::start(Some("idle"), false, "test");
+				let result = AssertionInner::start(Some("sleep"), false, "test");
 				sender
 					.send(result.map(drop).map_err(|error| error.reason))
 					.unwrap();
@@ -440,6 +454,24 @@ mod platform {
 			let reason = result.expect_err("a swallowed Inhibit cannot yield an inhibitor");
 			assert!(reason.starts_with("PowerBackendUnresponsive: login1 Inhibit failed"), "{reason}");
 			assert!(SYSTEM_BUS.lock().is_none(), "the hung system bus stays cached");
+		}
+
+		/// A login1 `idle` inhibitor makes desktops (KDE's power daemon, among
+		/// others) suppress screen dimming, DPMS and auto-lock, so the default
+		/// assertion must inhibit only `sleep`.
+		#[test]
+		fn the_default_assertion_inhibits_only_sleep() {
+			let (sender, receiver) = mpsc::channel();
+			let address = fake_bus(move |message| {
+				let (what, ..): (String, String, String, String) =
+					message.body().deserialize().unwrap();
+				sender.send(what).unwrap();
+				Some(File::open("/dev/null").unwrap().into())
+			});
+			*SYSTEM_BUS.lock() = Some(connect(Builder::address(address.as_str())).unwrap());
+			let assertion = PowerAssertion::start(None).unwrap();
+			assert_eq!(receiver.try_recv().as_deref(), Ok("sleep"));
+			drop(assertion);
 		}
 	}
 }
@@ -571,12 +603,10 @@ impl PowerAssertion {
 		#[cfg(target_os = "linux")]
 		{
 			let _ = user;
-			let what = match (effective_idle, system) {
-				(true, true) => Some("idle:sleep"),
-				(true, false) => Some("idle"),
-				(false, true) => Some("sleep"),
-				(false, false) => None,
-			};
+			// login1 `idle` is a screen inhibitor to desktops (KDE maps it to
+			// dimming, DPMS and auto-lock), not a sleep one: only `sleep` keeps
+			// the system awake. Display inhibition stays with `display`.
+			let what = (effective_idle || system).then_some("sleep");
 			Ok(Self { inners: vec![platform::AssertionInner::start(what, display, reason)?] })
 		}
 		#[cfg(target_os = "windows")]
