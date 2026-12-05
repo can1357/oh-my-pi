@@ -473,8 +473,18 @@ export function spendTotals(facts: SegInput["facts"]): { paid: number; subscript
 	return totals;
 }
 
+/** The advisors' reported quota windows, one span group each. */
+function advisorWindows(usage: SegInput["facts"]["advisorUsage"]): TspSpan[][] {
+	const groups: TspSpan[][] = [];
+	if (usage?.fiveHour) groups.push(quotaWindow("5h", usage.fiveHour.percent, usage.fiveHour.resetMinutes, "m"));
+	if (usage?.sevenDay) groups.push(quotaWindow("7d", usage.sevenDay.percent, usage.sevenDay.resetHours, "h"));
+	return groups;
+}
+
 function costSeg(input: SegInput): SegView | null {
 	const { facts, symbols } = input;
+	// Quota windows replace the advisor's dollar figure: on a subscription it is imputed from list prices.
+	const windows = advisorWindows(facts.advisorUsage);
 	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
@@ -484,14 +494,27 @@ function costSeg(input: SegInput): SegView | null {
 			premiumRequests: facts.usage.premiumRequests,
 			digits: 2,
 			pricingPeriod: facts.pricingPeriod,
-			advisor: facts.advisorCost,
+			advisor: windows.length > 0 ? undefined : facts.advisorCost,
 			aiu,
 			forkBaseline: facts.forkBaseline,
 		},
 		symbols,
 	);
-	if (!text) return null;
-	return view(input, [span(text, "statusLineCost")], [{ t: text, s: "statusLineCost" }]);
+	if (!text && windows.length === 0) return null;
+	const spans: TspSpan[] = text ? [span(text, "statusLineCost")] : [];
+	if (windows.length > 0) {
+		if (text) spans.push(span(" + ", "statusLineCost"));
+		windows.forEach((group, index) => {
+			if (index > 0) spans.push(span(glyph(input, "sep.dot"), "dim"));
+			spans.push(...group);
+		});
+		spans.push(span(" (adv)", "statusLineCost"));
+	}
+	return view(
+		input,
+		spans,
+		spans.map(part => ({ t: part.t, s: part.s })),
+	);
 }
 
 function contextSeg(input: SegInput): SegView {
@@ -540,6 +563,19 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 	return hours > 0 ? `${Math.floor(value / 24)}d ${hours}h` : `${Math.floor(value / 24)}d`;
 }
 
+function quotaWindow(
+	label: string,
+	percent: number,
+	reset: number | undefined,
+	unit: "m" | "h",
+	floor = false,
+): TspSpan[] {
+	const whole = floor ? Math.floor(percent) : Math.round(percent);
+	const spans = [span(`${label} `), span(`${whole}%`, quotaColor(percent))];
+	if (reset !== undefined) spans.push(span(` (${resetSpan(reset, unit)})`, "muted"));
+	return spans;
+}
+
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
@@ -552,16 +588,10 @@ function usageSeg(input: SegInput): SegView | null {
 		const tier = sanitizeStatusText(quota.tier);
 		if (tier) groups.push([span(tier.length > 40 ? `${tier.slice(0, 39)}…` : tier, nativeAccent(input, "accent"))]);
 	}
-	const window = (label: string, percent: number, reset: number | undefined, unit: "m" | "h", floor: boolean) => {
-		const whole = floor ? Math.floor(percent) : Math.round(percent);
-		const spans = [span(`${label} `), span(`${whole}%`, quotaColor(percent))];
-		if (reset !== undefined) spans.push(span(` (${resetSpan(reset, unit)})`, "muted"));
-		groups.push(spans);
-	};
-	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
-	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
-	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	if (quota.fiveHour) groups.push(quotaWindow("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m"));
+	if (quota.daily) groups.push(quotaWindow("1d", quota.daily.percent, quota.daily.resetMinutes, "m"));
+	if (quota.sevenDay) groups.push(quotaWindow("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h"));
+	if (quota.monthly) groups.push(quotaWindow("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true));
 	if (limited) {
 		const spans = [
 			span("limited "),

@@ -95,6 +95,9 @@ export interface StatusQuota {
 	};
 }
 
+/** Provider-reported subscription windows of the advisors' own accounts. */
+export type StatusAdvisorUsage = Pick<StatusQuota, "fiveHour" | "sevenDay">;
+
 /** Advisor roster summary (the eye after the model name). */
 export interface StatusAdvisor {
 	/** Worst status in the roster. */
@@ -130,6 +133,8 @@ export interface StatusFacts {
 	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
 	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };
+	/** Shown by the cost segment in place of `advisorCost` when the provider reports it. */
+	readonly advisorUsage?: StatusAdvisorUsage;
 	readonly pricingPeriod?: "peak" | "off-peak";
 	readonly tokensPerSecond?: number | null;
 	readonly context: StatusContext;
