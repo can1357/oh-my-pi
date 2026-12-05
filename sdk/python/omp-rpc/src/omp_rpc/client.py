@@ -450,6 +450,9 @@ class RpcClient(WireClient):
     Command methods and per-frame `on_<type>` listeners come from the generated
     `WireClient`; this class owns the transport, prompt lifecycle, extension UI,
     and host tool/URI dispatch.
+
+    The process starts with this process's environment updated by ``env``; a
+    ``None`` value there removes that variable.
     """
 
     def __init__(
@@ -461,7 +464,7 @@ class RpcClient(WireClient):
         model: str | None = None,
         session_dir: str | Path | None = None,
         cwd: str | Path | None = None,
-        env: Mapping[str, str] | None = None,
+        env: Mapping[str, str | None] | None = None,
         user: int | str | None = None,
         group: int | str | None = None,
         extra_groups: Sequence[int | str] | None = None,
@@ -630,7 +633,11 @@ class RpcClient(WireClient):
         process = subprocess.Popen(
             list(self._build_command()),
             cwd=str(self._cwd) if self._cwd is not None else None,
-            env={**os.environ, **self._env},
+            env={
+                name: value
+                for name, value in {**os.environ, **self._env}.items()
+                if value is not None
+            },
             user=self._user,
             group=self._group,
             extra_groups=self._extra_groups,

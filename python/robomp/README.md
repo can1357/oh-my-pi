@@ -172,11 +172,14 @@ lifecycle commands (`robomp:dev`, `robomp:build`, `robomp:up`, `robomp:down`,
 ```bash
 pytest -x tests/                              # unit suite, no network
 ROBOMP_INTEGRATION=1 pytest -x tests/test_worker_smoke.py
+ROBOMP_TEST_OMP_COMMAND=omp pytest -x tests/test_agent_launch_e2e.py
 ```
 
 The integration test spawns a real `omp --mode rpc` against an
 `httpx.MockTransport` GitHub and a local bare repo, so it needs `omp` on
-`PATH`. `bun run test:py` runs the unit suite.
+`PATH`. `test_agent_launch_e2e.py` launches a real agent, through
+`ROBOMP_TEST_OMP_COMMAND`, against a scripted local model. `bun run test:py`
+runs the unit suite.
 
 ## Security posture
 
@@ -190,8 +193,13 @@ The integration test spawns a real `omp --mode rpc` against an
 - gh-proxy has no host port. The `robomp_internal` network is
   `internal: true` (no ingress, no egress); gh-proxy joins `default`
   only to reach `api.github.com`.
-- Agent subprocess env is scrubbed of `GITHUB_TOKEN` /
-  `ROBOMP_GH_PROXY_HMAC_KEY` / friends via `worker._SCRUBBED_ENV_KEYS`.
+- The agent and the repo commands get only the variables of robomp's env
+  that `host_tools._LAUNCH_ENV_NAMES` lists, with or without an agent home;
+  the agent also gets the variables `ROBOMP_AGENT_ENV` names. A run whose
+  model access reads robomp's env lists every variable that access reads:
+  the key and any base URL, region or header variable (`ANTHROPIC_API_KEY`
+  with its gateway's `ANTHROPIC_BASE_URL`). Only a variable set in robomp's
+  env passes.
 - Webhook signatures: bad sig → `401` (so GitHub stops retrying), never
   `5xx`.
 - `git` errors flow through `git_ops.GitCommandError` which redacts
@@ -257,7 +265,7 @@ The integration test spawns a real `omp --mode rpc` against an
 | `bun check failed before PR creation`                         | Fix the reported failure and retry `gh_open_pr`.                                                                                                                                          |
 | `refusing to open PR: \`bun run test\` failed before open PR` | The repo suite is red at HEAD. Fix and commit, or `skip_checks=true` if the failure pre-exists on the default branch.                                                                     |
 | `Failed to load pi_natives`                                   | Wrong arch / missing native. `bun run pi:image` then `bun run robomp:build`.                                                                                                              |
-| `No API key found for <provider>`                             | `~/.omp/agent/models.container.yml` mount missing or provider id mismatch with `ROBOMP_MODEL`.                                                                                            |
+| `No API key found for <provider>`                             | `~/.omp/agent/models.container.yml` mount missing, provider id mismatch with `ROBOMP_MODEL`, or the provider's key is not set in robomp's env and listed in `ROBOMP_AGENT_ENV` (with any base URL, region or header variable it needs). |
 
 ## Layout
 
