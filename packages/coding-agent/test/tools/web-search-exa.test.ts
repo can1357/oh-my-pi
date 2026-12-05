@@ -8,7 +8,6 @@ import {
 	ExaProvider,
 	resetExaSearchThrottleForTest,
 	searchExa,
-	synthesizeAnswer,
 } from "@oh-my-pi/pi-coding-agent/web/search/providers/exa";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -37,7 +36,7 @@ function fixture(reply = (_request: { id?: string }) => Response.json({ requestI
 }
 
 const url = "https://example.com";
-const hit = { title: "Result", url, text: "raw text", summary: "summary" };
+const hit = { title: "Result", url, text: "raw text", highlights: ["first passage", "second passage"] };
 const payload = { requestId: "req-123", results: [hit] };
 
 function mcpReply(result: unknown, sse = false) {
@@ -52,46 +51,31 @@ function mcpReply(result: unknown, sse = false) {
 	};
 }
 
-describe("Exa request and summary helpers", () => {
-	it("omits empty filters and defaults to auto search", () => {
+describe("Exa request body", () => {
+	it("omits empty filters and requests lite search with highlights", () => {
 		expect(buildExaRequestBody({ query: "q", include_domains: [], exclude_domains: [] })).toEqual({
 			query: "q",
 			numResults: 10,
-			type: "auto",
-			contents: { summary: { query: "q" } },
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
 		});
 	});
 
-	it("renames keyword search and translates populated filters", () => {
+	it("translates populated filters", () => {
 		expect(
 			buildExaRequestBody({
 				query: "q",
-				type: "keyword",
 				include_domains: ["example.com"],
 				exclude_domains: ["bad.com"],
 				start_published_date: "2024-01-01",
 				end_published_date: "2024-12-31",
 			}),
 		).toMatchObject({
-			type: "fast",
 			includeDomains: ["example.com"],
 			excludeDomains: ["bad.com"],
 			startPublishedDate: "2024-01-01",
 			endPublishedDate: "2024-12-31",
 		});
-	});
-
-	it("formats nonblank summaries with title, URL, and untitled fallback", () => {
-		expect(
-			synthesizeAnswer([
-				{ title: "A", summary: "  first  " },
-				{ title: "Blank", summary: "   " },
-				{ title: "Null", summary: null },
-				{ url, summary: "second" },
-				{ summary: "third" },
-			]),
-		).toBe(`**A**: first\n\n**${url}**: second\n\n**Untitled**: third`);
-		expect(synthesizeAnswer([{ summary: "   " }, {}])).toBeUndefined();
 	});
 });
 
@@ -117,39 +101,38 @@ async function delay(ms: number): Promise<void> {
 describe("Exa REST", () => {
 	beforeEach(() => delay(0));
 
-	it("posts explicit options and maps results, excluding URL-less entries even from the answer", async () => {
-		const f = fixture(() => Response.json({ ...payload, results: [{ summary: "orphan" }, hit] }));
-		const result = await searchExa({ query: "q", num_results: 5, type: "neural", fetch: f.fetch });
+	it("posts explicit options and maps highlights to snippets, excluding URL-less entries", async () => {
+		const f = fixture(() => Response.json({ ...payload, results: [{ highlights: ["orphan"] }, hit] }));
+		const result = await searchExa({ query: "q", num_results: 5, fetch: f.fetch });
 		expect(f.request().body).toEqual({
 			query: "q",
 			numResults: 5,
-			type: "neural",
-			contents: { summary: { query: "q" } },
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
 		});
 		expect(result).toMatchObject({
 			provider: "exa",
 			requestId: "req-123",
-			answer: "**Result**: summary",
-			sources: [{ title: "Result", url, snippet: "summary" }],
+			sources: [{ title: "Result", url, snippet: "first passage second passage" }],
 		});
+		expect(result.answer).toBeUndefined();
 	});
 
 	it.each([
-		[{ ...hit, summary: null }, "raw text"],
-		[{ ...hit, summary: "" }, "raw text"],
-		[{ url, summary: null, text: null, highlights: ["one", "two"] }, "one two"],
+		[{ ...hit, highlights: null }, "raw text"],
+		[{ ...hit, highlights: [] }, "raw text"],
+		[{ url, highlights: null, text: null, summary: "summary" }, "summary"],
 	])("falls back to available result text (%j)", async (result, snippet) => {
 		const f = fixture(() => Response.json({ results: [result] }));
 		const search = await searchExa({ query: "q", fetch: f.fetch });
-		expect(search.answer).toBeUndefined();
 		expect(search.sources[0]?.snippet).toBe(snippet);
 	});
 
 	it("caps long snippets at 500 characters", async () => {
-		const summary = "x".repeat(800);
-		const f = fixture(() => Response.json({ results: [{ ...hit, summary }] }));
+		const passage = "x".repeat(800);
+		const f = fixture(() => Response.json({ results: [{ ...hit, highlights: [passage] }] }));
 		const result = await searchExa({ query: "q", fetch: f.fetch });
-		expect(result.sources[0]?.snippet).toBe(summary.slice(0, 500));
+		expect(result.sources[0]?.snippet).toBe(passage.slice(0, 500));
 	});
 
 	it("handles a result object without a results array", async () => {
@@ -184,8 +167,8 @@ describe("Exa REST", () => {
 		expect(f.request().body).toEqual({
 			query: cleanQuery,
 			numResults: 10,
-			type: "auto",
-			contents: { summary: { query: cleanQuery } },
+			type: "lite",
+			contents: { highlights: { maxCharacters: 500 } },
 			...filters,
 		});
 	});
