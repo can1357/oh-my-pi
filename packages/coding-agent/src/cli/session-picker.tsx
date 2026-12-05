@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import type { SessionPickerOptions } from "../modes/view-model/apps/session-picker";
 import type {
+	SessionBranchPromptLoader,
 	SessionHistoryMatcher,
 	SessionListing,
 	SessionSelectorEntry,
@@ -23,6 +24,7 @@ export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelec
 	renameSession?(session: T, title: string): Promise<string | null>;
 	setSessionPinned?(session: T, pinned: boolean): Promise<void>;
 	loadAllSessions?(): Promise<SessionListing<T>>;
+	loadBranchPrompts?: SessionBranchPromptLoader;
 }
 
 /**
@@ -88,6 +90,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 						host.setSessionPinned ? (session, pinned) => host.setSessionPinned!(session as T, pinned) : undefined
 					}
 					loadAllSessions={loadAll}
+					loadBranchPrompts={host.loadBranchPrompts}
 				/>
 			),
 			focus: sessionSelectorFocus,

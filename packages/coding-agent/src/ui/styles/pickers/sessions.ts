@@ -41,8 +41,10 @@ export type SessionsLookRow = {
 	readonly status?: string;
 	/** What made the session a fork of its parent (`Fork` when unrecorded); absent when it has no parent. */
 	readonly fork?: string;
-	/** Its place in an unfolded family's fork tree. */
+	/** Its place in an unfolded family's fork tree, drawn indented under the family's heading. */
 	readonly shape?: SessionFamilyShape;
+	/** On an unfolded family's root: the family's row as it reads folded, drawn above the tree. */
+	readonly heading?: { readonly title: string; readonly detail: string };
 };
 
 /** The look's term facts. */
@@ -215,7 +217,10 @@ function listRows(
 		selectedIndex,
 		budget,
 		last?.key === key ? last.start : undefined,
-		i => 1 + Number(showDetails && Boolean(at(i).detail)),
+		i => {
+			const row = at(i);
+			return 1 + Number(showDetails && Boolean(row.detail)) + (row.heading ? 1 + Number(showDetails) : 0);
+		},
 	);
 	if (last?.start !== start || last.key !== key) state.set({ start, key });
 	const overflow = start > 0 || end < sessions.length;
@@ -238,7 +243,18 @@ function listRows(
 	};
 	for (let i = start; i < end; i++) {
 		const row = at(i);
-		const lead = i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
+		if (row.heading) {
+			const heading = row.heading;
+			rows.push(`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`);
+			ids.push(row.id);
+			if (showDetails) {
+				rows.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
+				ids.push(row.id);
+			}
+		}
+		// A family's tree sits indented under its heading.
+		const indent = row.shape ? "  " : "";
+		const lead = `${i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  "}${indent}`;
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
 		let badges = row.current ? ` ${theme.style("accent", "current")}` : "";
 		if (row.fork) badges += ` ${dim(`${theme.symbols.icon("branch")} ${row.fork.toLowerCase()}`)}`;
@@ -269,7 +285,7 @@ function listRows(
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
 		const titleWidth = Math.max(
 			4,
-			mainWidth - gutter - visibleWidth(guide) - visibleWidth(pin) - visibleWidth(badges),
+			mainWidth - gutter - indent.length - visibleWidth(guide) - visibleWidth(pin) - visibleWidth(badges),
 		);
 		const title = theme.style("strong", mark(row.title, titleWidth, tokenHits(row.title, term.tokens)));
 		const main = `${lead}${guide}${pin}${title}${badges}`;
@@ -277,7 +293,7 @@ function listRows(
 		ids.push(row.id);
 		if (showDetails && row.detail) {
 			rows.push(
-				`  ${detailGuide}${dim(mark(row.detail, rowWidth - gutter - visibleWidth(detailGuide), row.detailHits))}`,
+				`  ${indent}${detailGuide}${dim(mark(row.detail, rowWidth - gutter - indent.length - visibleWidth(detailGuide), row.detailHits))}`,
 			);
 			ids.push(row.id);
 		}

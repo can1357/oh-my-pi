@@ -25,7 +25,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { OverlayHandle, OverlayOptions } from "../../shell/overlays";
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatBytes, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
@@ -35,6 +35,7 @@ import { foldSessionFamilies } from "../../../modes/view-model/overlays/session-
 import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
+	type SessionBranchPromptLoader,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
@@ -73,6 +74,8 @@ export interface SessionSelectorProps {
 	showOverlay?(view: () => JSXNode, options: OverlayOptions): OverlayHandle;
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
+	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
+	readonly loadBranchPrompts?: SessionBranchPromptLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
 	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
@@ -290,6 +293,34 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					props.currentSessionPath,
 				),
 	);
+	/** The prompts family members branched with, by path, as {@link SessionSelectorProps.loadBranchPrompts} read them. */
+	const branchPrompts = signal<ReadonlyMap<string, string>>(new Map());
+	/**
+	 * What names a session in its family's tree or graph, where every member shares the family's title: the root's
+	 * first prompt, a fork's branching prompt (what it went back and asked instead), else its title.
+	 */
+	const branchTitle = (session: SessionSelectorEntry): string => {
+		const forked = families()?.parents.has(session.path) ?? false;
+		const text = forked ? branchPrompts().get(session.path) : session.firstMessage;
+		return (text ? flattenLine(sanitizeText(text)) : "") || sessionLabel(session);
+	};
+	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
+	const familyHeadings = structural(() => {
+		const view = families();
+		const out = new Map<string, { count: number; newest: SessionSelectorEntry }>();
+		if (!view) return out;
+		for (const [member, root] of view.familyOf) {
+			const session = byPath()(member);
+			if (!session) continue;
+			const known = out.get(root);
+			if (!known) out.set(root, { count: 1, newest: session });
+			else {
+				known.count++;
+				if (session.modified > known.newest.modified) known.newest = session;
+			}
+		}
+		return out;
+	});
 	const visible = structural(() => {
 		const plan = matches();
 		if (!plan) return families()?.rows ?? pinnedFirst(all());
@@ -769,12 +800,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	 * its title repeats its parent's, and sibling branches differ there. A retry asks its parent's last prompt
 	 * again, so only its reply tells them apart: it leads alone, the prompt dropped where narrow rows cut it.
 	 */
-	const exchangePassage = (session: SessionSelectorEntry): Passage | undefined => {
+	const exchangePassage = (session: SessionSelectorEntry, named?: string): Passage | undefined => {
 		if (!session.lastPrompt) return undefined;
 		if (session.parentSessionPath === undefined && !families()?.familyOf.has(session.path)) return undefined;
 		const reply = session.lastReply ? sanitizeText(session.lastReply) : undefined;
 		const parent = session.parentSessionPath === undefined ? undefined : byPath()(session.parentSessionPath);
-		if (reply && parent?.lastPrompt === session.lastPrompt) {
+		// A prompt the row already names it by (its branching prompt in a family's tree) leaves only the reply.
+		const repeated = named !== undefined && flattenLine(sanitizeText(session.lastPrompt)) === named;
+		if (repeated && !reply) return undefined;
+		if (reply && (repeated || parent?.lastPrompt === session.lastPrompt)) {
 			const text = `${EXCHANGE_SEPARATOR.trimStart()}${reply}`;
 			return { text, hits: [], spans: [{ t: EXCHANGE_SEPARATOR.trimStart(), s: "dim" }, { t: reply }] };
 		}
@@ -863,14 +897,19 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const shape = view.shapes.get(row.path);
 			if (!shape || view.familyOf.get(row.path) !== root) return [];
 			const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
+			const named = branchTitle(row);
 			const prompt =
-				row.lastPrompt && parent?.lastPrompt !== row.lastPrompt ? sanitizeText(row.lastPrompt) : undefined;
+				row.lastPrompt &&
+				parent?.lastPrompt !== row.lastPrompt &&
+				flattenLine(sanitizeText(row.lastPrompt)) !== named
+					? sanitizeText(row.lastPrompt)
+					: undefined;
 			return [
 				{
 					id: row.id,
 					path: row.path,
 					shape,
-					title: truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE),
+					title: truncateToWidth(named, TRUNCATE_LENGTHS.LINE),
 					...(row.forkTrigger && row.parentSessionPath !== undefined
 						? { badge: FORK_BADGES[row.forkTrigger] }
 						: {}),
@@ -880,6 +919,33 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					current: row.path === props.currentSessionPath,
 				},
 			];
+		});
+	});
+	/**
+	 * Reads the branching prompts of the families now unfolded (the list's trees, or the graph's family in Tern)
+	 * once per member; rows go by their titles until they arrive.
+	 */
+	const requestedPrompts = new Set<string>();
+	effect(() => {
+		const load = props.loadBranchPrompts;
+		const view = families();
+		const roots = graphMode() ? [graphRoot()] : [...openFamilies()];
+		if (!load || !view) return;
+		untrack(() => {
+			const pairs: { path: string; parentPath: string }[] = [];
+			for (const [member, parentPath] of view.parents) {
+				const root = view.familyOf.get(member);
+				if (root === undefined || !roots.includes(root) || requestedPrompts.has(member)) continue;
+				requestedPrompts.add(member);
+				pairs.push({ path: member, parentPath });
+			}
+			if (pairs.length === 0) return;
+			load(pairs).then(
+				found => {
+					if (found.size > 0) branchPrompts.set(new Map([...branchPrompts.peek(), ...found]));
+				},
+				err => logger.debug("Branch prompts unavailable", { error: String(err) }),
+			);
 		});
 	});
 	const graphShown = computed(() => graphRoot() !== undefined);
@@ -1066,11 +1132,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			sessions: visible(),
 			tokens: matches()?.tokens ?? [],
 			describe: session => {
-				const title = replaceTabs(sessionLabel(session));
 				const hidden = view?.folded.get(session.path);
+				const shape = view?.shapes.get(session.path);
+				// In an unfolded family's tree every member shares the family's title: a row goes by its branch.
+				const named = shape ? branchTitle(session) : undefined;
+				const title = replaceTabs(named ?? sessionLabel(session));
 				const passage =
 					lookupPassage(session, title) ??
-					(hidden ? familyPassage(session, hidden, at) : exchangePassage(session));
+					(hidden ? familyPassage(session, hidden, at) : exchangePassage(session, named));
+				const root = shape && !view?.parents.has(session.path) ? familyHeadings().get(session.path) : undefined;
 				const folder = withFolder ? sessionFolder(session) : "";
 				// The passage follows the folder, its hits moved along with it.
 				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
@@ -1090,7 +1160,15 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						session.parentSessionPath === undefined || hidden
 							? undefined
 							: FORK_BADGES[session.forkTrigger ?? "fork"],
-					shape: view?.shapes.get(session.path),
+					shape,
+					...(root
+						? {
+								heading: {
+									title: replaceTabs(sessionLabel(session)),
+									detail: familyPassage(root.newest, root.count - 1, at).text,
+								},
+							}
+						: {}),
 				};
 			},
 			message: message(),
