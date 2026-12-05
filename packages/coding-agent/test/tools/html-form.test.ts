@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { cardQuestion, fieldQuestions, formAnswers } from "../../src/tools/html-form/data";
-import { parseHtmlForm, spansText } from "../../src/tools/html-form/parse";
+import { type HtmlForm, parseHtmlForm, spansText } from "../../src/tools/html-form/parse";
 
 const DECK = `<form>
   <p>Which findings should I fix?</p>
@@ -280,6 +280,48 @@ describe("html form table options", () => {
 		);
 		expect(fieldQuestions(titled).get(titled.fields[0]!)).toBe("Which tests?");
 		expect(titled.sections.flatMap(section => section.blocks.map(block => block.kind))).toEqual(["field"]);
+	});
+
+	it("labels row options by row when each row also holds a hidden input or a button, which add no field", () => {
+		const rows = `<tr><th>Pick</th><th>Approach</th></tr>
+			<tr><td><input type="hidden" name="row" value="1"><input type="radio" name="approach" value="rewrite"></td><td>Rewrite the cache</td></tr>
+			<tr><td><input type="hidden" name="row" value="2"><input type="radio" name="approach" value="ttl"><input type="button" value="Details"></td><td>Patch the TTL</td></tr>`;
+		const texts = (form: HtmlForm) =>
+			form.sections.flatMap(section =>
+				section.blocks.flatMap(block => (block.kind === "text" ? [spansText(block.spans)] : [])),
+			);
+		const asked = parseHtmlForm(`<form><p>Which approach?</p><table>${rows}</table></form>`);
+		const field = asked.fields[0]!;
+		expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
+			"Rewrite the cache",
+			"Patch the TTL",
+		]);
+		expect(asked.hidden).toEqual([
+			["row", "1"],
+			["row", "2"],
+		]);
+		expect(texts(asked)).toEqual(["Which approach?"]);
+		// Without a question before the table, the header captions the group once, not once more for the hidden input.
+		const bare = parseHtmlForm(`<form><table>${rows}</table></form>`);
+		expect(texts(bare)).toEqual(["Pick"]);
+		expect(fieldQuestions(bare).get(bare.fields[0]!)).toBe("Pick");
+	});
+
+	it("captions a row option group by its header when its first row has no text of its own", () => {
+		const form = parseHtmlForm(`<form><table>
+			<tr><th>Fix</th><th>Test</th></tr>
+			<tr><td><input type="checkbox" name="tests" value="all"></td><td></td></tr>
+			<tr><td><input type="checkbox" name="tests" value="t1"></td><td>session refresh</td></tr>
+			<tr><td><input type="checkbox" name="tests" value="t2"></td><td>login redirect</td></tr>
+		</table></form>`);
+		const field = form.fields[0]!;
+		expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
+			"Fix",
+			"session refresh",
+			"login redirect",
+		]);
+		expect(fieldQuestions(form).get(field)).toBe("Fix");
+		expect(form.sections.flatMap(section => section.blocks.map(block => block.kind))).toEqual(["text", "field"]);
 	});
 
 	it("keeps a card's table rows as text, since a card drops their options", () => {
