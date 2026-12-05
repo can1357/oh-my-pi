@@ -516,6 +516,12 @@ export class Agent {
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
+	 * Called when a dequeue that ran the before-dequeue hooks ends without a batch to prepare: the queue was cleared
+	 * while the hooks awaited, the gate vetoed every message, or the run was aborted. Whatever the hooks left for that
+	 * batch ends with it.
+	 */
+	onEmptyQueuedMessageDequeue?: () => void;
+	/**
 	 * Consulted synchronously whenever queued messages are removed for delivery and
 	 * told about claimed messages that went back undelivered (see {@link QueuedMessageGate}).
 	 * Unset, batches are taken as they are.
@@ -1076,11 +1082,17 @@ export class Agent {
 		const laps = new Laps();
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
 		laps.lap("hooksMs");
-		if (signal.aborted) return [];
+		if (signal.aborted) {
+			this.onEmptyQueuedMessageDequeue?.();
+			return [];
+		}
 		const messages = await this.#prepareQueuedMessageBatch(queue, signal);
 		laps.lap("prepareMs");
-		if (messages.length > 0)
+		if (messages.length > 0) {
 			logger.debug("Queued messages dequeued", { queue, count: messages.length, ...laps.record() });
+		} else {
+			this.onEmptyQueuedMessageDequeue?.();
+		}
 		return messages;
 	}
 
@@ -1623,6 +1635,15 @@ export class Agent {
 	peekFollowUpQueue(): readonly AgentMessage[] {
 		const claim = this.#queuedMessageClaims.followUp;
 		return claim ? [...claim.messages, ...this.#followUpQueue] : this.#followUpQueue;
+	}
+
+	/**
+	 * Non-consuming view of the batch the next dequeue of `queue` takes in its delivery mode (one-at-a-time grouping
+	 * included), before any {@link queuedMessageGate} veto.
+	 */
+	peekNextQueuedBatch(queue: QueuedMessageQueue): AgentMessage[] {
+		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
+		return this.#dequeueMessages(queue === "steering" ? this.peekSteeringQueue() : this.peekFollowUpQueue(), mode);
 	}
 
 	/** Nonblocking snapshot of the latest results, including provisional payloads while transforms are pending. */

@@ -12,8 +12,9 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { assistantMessage, inlineExtensionRunner, useSessionHarness } from "./helpers/agent-session-8";
 
 /**
  * Streams an `edit` call whose native preview fails (the diff context cannot match the file), then stays
@@ -31,6 +32,22 @@ function openFailingEditStream(): AssistantMessageEventStream {
 	return stream;
 }
 
+/** The patch-mode `edit` tool, working in `cwd`. */
+function patchEditTool(cwd: string, settings: Settings): AgentTool {
+	return new EditTool(
+		{
+			cwd,
+			enableLsp: false,
+			settings,
+			getSessionFile: () => null,
+			getArtifactsDir: () => null,
+			getSessionId: () => null,
+			getPlanModeState: () => undefined,
+		} as unknown as ToolSession,
+		"patch",
+	) as AgentTool;
+}
+
 describe("AgentSession streaming edit preview recovery", () => {
 	const harness = useSessionHarness();
 
@@ -42,18 +59,7 @@ describe("AgentSession streaming edit preview recovery", () => {
 			"todo.enabled": false,
 			"advisor.enabled": false,
 		});
-		const editTool = new EditTool(
-			{
-				cwd: harness.cwd,
-				enableLsp: false,
-				settings,
-				getSessionFile: () => null,
-				getArtifactsDir: () => null,
-				getSessionId: () => null,
-				getPlanModeState: () => undefined,
-			} as unknown as ToolSession,
-			"patch",
-		) as AgentTool;
+		const editTool = patchEditTool(harness.cwd, settings);
 		const mock = createMockModel({ responses: [{ content: ["Recovered."] }] });
 		let calls = 0;
 		const { session } = harness.create({
@@ -97,5 +103,68 @@ describe("AgentSession streaming edit preview recovery", () => {
 			stopReason: "stop",
 			content: [{ text: "Recovered." }],
 		});
+	}, 20_000);
+
+	it("ends the hook prompt of a batch prepared in the recovery run with that run", async () => {
+		await Bun.write(path.join(harness.cwd, "sample.txt"), "alpha\n");
+		const settings = Settings.isolated({
+			"edit.mode": "patch",
+			"edit.streamingAbort": true,
+			"todo.enabled": false,
+			"advisor.enabled": false,
+		});
+		const hookPrompt = "Hook prompt for the queued follow-up.";
+		let base = "First base.";
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		const extensionRunner = await inlineExtensionRunner(harness, sessionManager, pi => {
+			pi.on("before_agent_start", () => ({ systemPrompt: [hookPrompt] }));
+		});
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					// The recovery run is streaming: a user follow-up arrives, and the reply ends once it is queued.
+					await session.prompt("Follow up.", { streamingBehavior: "followUp" });
+					return { content: ["Recovered."] };
+				},
+				{ content: ["Followed up."] },
+			],
+		});
+		let calls = 0;
+		const { session } = harness.create({
+			mock,
+			tools: [patchEditTool(harness.cwd, settings)],
+			agent: {
+				convertToLlm,
+				streamFn: (model, context, options) =>
+					calls++ === 0 ? openFailingEditStream() : mock.stream(model, context, options),
+			},
+			config: {
+				settings,
+				sessionManager,
+				extensionRunner,
+				rebuildSystemPrompt: async () => ({ systemPrompt: [base] }),
+			},
+		});
+		// An idle delivery starts the run the preview fails in; it does not wait out the recovery it schedules.
+		session.yieldQueue.register<string>("delivery", {
+			build: ([text]) => ({
+				role: "custom",
+				customType: "delivery",
+				content: text ?? "",
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		session.yieldQueue.enqueue("delivery", "Fix sample.txt");
+		await session.waitForIdle();
+
+		expect(calls).toBe(3);
+		// The follow-up was prepared in the recovery run, with the hook prompt.
+		expect(mock.calls[1]?.context.systemPrompt).toEqual([hookPrompt]);
+		// That run has ended, so a rebuild applies the new base.
+		base = "Second base.";
+		await session.refreshBaseSystemPrompt();
+		expect(session.systemPrompt).toEqual(["Second base."]);
 	}, 20_000);
 });

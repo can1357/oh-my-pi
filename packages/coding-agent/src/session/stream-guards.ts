@@ -49,6 +49,8 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
+	/** Continues the agent loop as a run of the session's own, which ends what that run prepared with it. */
+	continueAgent(): Promise<void>;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -175,7 +177,7 @@ export class StreamingEditGuard {
 				STREAMING_EDIT_NOTICE_SOURCE,
 			);
 			try {
-				await this.#host.agent.continue();
+				await this.#host.continueAgent();
 			} catch (error) {
 				logger.warn("streaming edit recovery continue failed", { error: String(error) });
 			}

@@ -1,7 +1,7 @@
 /**
  * A parked subagent is rebuilt on revival: its extensions are bound again and see `session_start`,
- * but its turns are agent-initiated (IRC wakes), which skip `before_agent_start`. A tool an extension
- * registers from that hook must still reach the revived session's first request.
+ * but its turns are agent-initiated (IRC wakes), which fire `before_agent_start` only as a wake. A tool
+ * an extension registers from that hook must still reach the revived session's first request.
  */
 import { expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -197,8 +197,8 @@ it("warm-revives with the tools an extension registered at its first turn", asyn
 		expect(wake.tools).toEqual(run.parked.tools);
 		expect(wake.systemPrompt).toEqual(run.parked.systemPrompt);
 		expect(lateToolOutput(revived)).toBe("late_tool ok");
-		// The spawn's prompt, then the revive's replay; the wake turn fires none.
-		expect(turnStartReasons).toEqual(["prompt", "revive"]);
+		// The spawn's prompt, the revive's replay, then the wake turn's preparation.
+		expect(turnStartReasons).toEqual(["prompt", "revive", "wake"]);
 	} finally {
 		run.close();
 	}

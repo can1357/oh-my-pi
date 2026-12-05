@@ -379,6 +379,367 @@ describe("AgentSession aside delivery", () => {
 		expect(persisted).toEqual(["FIRST_ASIDE", "SECOND_ASIDE"]);
 	});
 
+	/**
+	 * Delivers a job result while another run takes the agent during the preparation of the result's own turn, so the
+	 * result goes to that run as an aside. `firstResponse` answers that run's first request, and `duringPreparation`
+	 * runs in the preparation once that run has taken the agent. With `laterWake`, the preparation of each later wake
+	 * awaits it instead of starting another run. Returns once the delivery's flush has ended, with the outcome of the
+	 * delivery's receipt so far.
+	 */
+	async function deliverJobResultDuringAnotherRun(
+		firstResponse: MockHandler,
+		duringPreparation?: (current: AgentSession) => void,
+		laterWake?: () => Promise<void>,
+	) {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		let wakes = 0;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("before_agent_start", async event => {
+					if (event.reason !== "wake" || !session) return;
+					if (wakes++ > 0 && laterWake) {
+						await laterWake();
+						return;
+					}
+					// Another run takes the agent while the result's turn is prepared, as a scheduled continue can.
+					void session.agent.prompt("other work").catch(() => {});
+					duringPreparation?.(session);
+				});
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"run-starting-hook",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const { session: current, mock } = createSession({
+			responses: [firstResponse, { content: ["done"] }],
+			config: { sessionManager, extensionRunner, agentId: "Main", ownedAsyncJobManager: manager },
+		});
+		const flushed = Promise.withResolvers<void>();
+		const flush = current.yieldQueue.flush.bind(current.yieldQueue);
+		spyOn(current.yieldQueue, "flush").mockImplementation(async (mode, signal) => {
+			try {
+				await flush(mode, signal);
+			} finally {
+				if (mode === "idle") flushed.resolve();
+			}
+		});
+		const enqueue = spyOn(current.yieldQueue, "enqueueWithReceipt");
+
+		manager.register("bash", "build", async () => "BUILD_RESULT_TEXT", { id: "job-1", ownerId: "Main" });
+		await flushed.promise;
+		const receipt = enqueue.mock.results[0]?.value as Promise<void> | undefined;
+		if (!receipt) throw new Error("Expected the job result's delivery");
+		let outcome: "delivered" | "discarded" | undefined;
+		let discardError: Error | undefined;
+		const settled = receipt.then(
+			() => {
+				outcome = "delivered";
+			},
+			(error: Error) => {
+				outcome = "discarded";
+				discardError = error;
+			},
+		);
+		for (let turn = 0; turn < 50; turn++) await setImmediate();
+		return { current, mock, settled, outcome: () => outcome, discardError: () => discardError };
+	}
+
+	it("keeps a job result's receipt pending while its aside waits for the running turn, and discards it when newSession clears the aside first", async () => {
+		const { current, settled, outcome } = await deliverJobResultDuringAnotherRun({
+			content: ["working"],
+			delayMs: 60_000,
+		});
+		// The running turn has not written the aside yet, so its receipt still waits.
+		expect(outcome()).toBeUndefined();
+		expect(transcriptCount(current, "BUILD_RESULT_TEXT")).toBe(0);
+
+		// newSession() aborts that turn before it writes the aside, and clears it with the outgoing session.
+		expect(await current.newSession()).toBe(true);
+		await settled;
+		expect(outcome()).toBe("discarded");
+	});
+
+	it("settles a job result's receipt when the running turn writes its aside", async () => {
+		const release = Promise.withResolvers<void>();
+		const { current, mock, settled, outcome } = await deliverJobResultDuringAnotherRun(async () => {
+			await release.promise;
+			return { content: ["working"] };
+		});
+		expect(outcome()).toBeUndefined();
+
+		// The turn ends its first reply, takes the aside at that boundary and sends it in its next request.
+		release.resolve();
+		await settled;
+		await current.waitForIdle();
+		expect(outcome()).toBe("delivered");
+		expect(mock.calls).toHaveLength(2);
+		expect(sent(mock, 0)).not.toContain("BUILD_RESULT_TEXT");
+		expect(sent(mock, 1)).toContain("BUILD_RESULT_TEXT");
+	});
+
+	it("discards a job result's receipt that waits as an aside when the session is disposed during the preparation of the result's turn", async () => {
+		const release = Promise.withResolvers<void>();
+		let disposed: Promise<void> | undefined;
+		const { settled, outcome, discardError } = await deliverJobResultDuringAnotherRun(
+			// The other run streams until released, through the dispose's abort too.
+			async () => {
+				await release.promise;
+				return { content: ["working"] };
+			},
+			current => {
+				disposed = current.dispose();
+			},
+		);
+		if (!disposed) throw new Error("Expected the dispose to start during the preparation");
+		// The preparation ends with the session disposed, so the asides it would hand the running turn are discarded
+		// there and then, with the dispose's reason, instead of waiting for the dispose's own discard of the IRC queues.
+		expect({ outcome: outcome(), reason: discardError()?.message }).toEqual({
+			outcome: "discarded",
+			reason: "Session disposed before the records reached it",
+		});
+
+		// The dispose ends, once the other run is released, with the receipt still discarded rather than pending.
+		release.resolve();
+		await disposed;
+		for (let turn = 0; turn < 50 && outcome() === undefined; turn++) await setImmediate();
+		expect(outcome()).toBe("discarded");
+		await settled;
+		// Without the discard, the job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
+	}, 15_000);
+
+	it("discards a job result's receipt that an IRC wake carries when the session is disposed while the wake's preparation waits on a handler", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { current, settled, outcome, discardError } = await deliverJobResultDuringAnotherRun(
+			{ content: ["working"], delayMs: 60_000 },
+			undefined,
+			async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		);
+		expect(outcome()).toBeUndefined();
+
+		// A non-user abort skips the running turn's last aside poll: the aside strands and resumes as an IRC wake,
+		// whose preparation waits on the handler.
+		await current.abort({ reason: "internal" });
+		await entered.promise;
+		// The dispose does not end that wait; the handler returns only once the dispose is done.
+		await current.dispose();
+		release.resolve();
+		for (let turn = 0; turn < 50 && outcome() === undefined; turn++) await setImmediate();
+		expect({ outcome: outcome(), reason: discardError()?.message }).toEqual({
+			outcome: "discarded",
+			reason: "Session disposed before the records reached it",
+		});
+		await settled;
+		// The job manager's dispose waits up to 3 s for the delivery while its receipt is pending.
+	}, 15_000);
+
+	it("rejects an idle delivery after dispose returns while its deferred extension loader is held", async () => {
+		const { session, mock } = createSession();
+		const loadStarted = Promise.withResolvers<void>();
+		const releaseLoad = Promise.withResolvers<void>();
+		session.setDeferredExtensionLoader(async () => {
+			loadStarted.resolve();
+			await releaseLoad.promise;
+		});
+		const body = "LATE_RESULT";
+		session.yieldQueue.register<string>("late-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "late-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const outcome = session.yieldQueue.enqueueWithReceipt("late-result", body).then(
+			() => "delivered",
+			(error: Error) => error.message,
+		);
+		await loadStarted.promise;
+
+		// Dispose's bounded drain returns while extension loading still blocks the idle flush.
+		let streaming: boolean;
+		let entries: number;
+		try {
+			await session.dispose();
+			streaming = session.agent.state.isStreaming;
+			entries = session.sessionManager.getEntries().length;
+		} finally {
+			releaseLoad.resolve();
+		}
+		expect({
+			outcome: await outcome,
+			streaming,
+			recorded: transcriptCount(session, body),
+			entriesAppended: session.sessionManager.getEntries().length - entries,
+			calls: mock.calls.length,
+		}).toEqual({
+			outcome: "Session disposed before the records reached it",
+			streaming: false,
+			recorded: 0,
+			entriesAppended: 0,
+			calls: 0,
+		});
+	}, 15_000);
+
+	const heldResult = "HELD_BACKGROUND_RESULT";
+
+	async function holdIdleDelivery(awaitReceipt?: (receipt: Promise<void>) => Promise<void>) {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		let held = false;
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				pi.on("before_agent_start", async event => {
+					if (event.reason !== "wake" || held) return;
+					held = true;
+					entered.resolve();
+					await release.promise;
+				});
+				if (awaitReceipt) {
+					pi.registerCommand("await-result", { handler: () => awaitReceipt(receipt) });
+				}
+			},
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"held-delivery",
+		);
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		const { session, mock } = createSession({ config: { sessionManager, extensionRunner } });
+		session.yieldQueue.register<string>("held-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "held-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const receipt = session.yieldQueue.enqueueWithReceipt("held-result", heldResult);
+		await entered.promise;
+		return { session, mock, receipt, release: release.resolve };
+	}
+
+	it("a custom send with pending image normalization does not take an idle delivery's turn", async () => {
+		const { session, mock, receipt, release } = await holdIdleDelivery();
+		const normalize = holdNormalize();
+		const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+		const card = "AGENT_CARD";
+		const sending = session.sendCustomMessage(
+			{ ...extAside(card, true), content: [{ type: "text", text: card }, image] },
+			{ triggerTurn: true },
+		);
+		try {
+			await normalize.started.promise;
+			release();
+			await session.waitForIdle();
+		} finally {
+			release();
+			normalize.release.resolve();
+		}
+		expect(await sending).toBe(true);
+		await receipt;
+		await session.waitForIdle();
+
+		// The first request must carry the result, either on its own or with the card, not on a later turn.
+		const firstRequest = sent(mock, 0);
+		expect([heldResult, card].filter(body => firstRequest.includes(body))).toContain(heldResult);
+		expect(sent(mock, -1)).toContain(card);
+		expect(transcriptCount(session, heldResult)).toBe(1);
+	});
+
+	it("a local command that awaits a delivery's receipt does not stall the delivery's preparation", async () => {
+		const entered = Promise.withResolvers<void>();
+		const trace: string[] = [];
+		let settlements = 0;
+		const { session, mock, release } = await holdIdleDelivery(async receipt => {
+			trace.push("command entered");
+			entered.resolve();
+			await receipt.finally(() => settlements++);
+			trace.push("receipt delivered");
+		});
+		const command = session.prompt("/await-result").then(ranTurn => {
+			trace.push(`command returned ${ranTurn}`);
+		});
+		await entered.promise;
+		release();
+		// Wait out the original window and any replacement. If the replacement waits on admission,
+		// the session is now idle but neither the receipt nor the command has finished.
+		await session.waitForIdle();
+		await setImmediate();
+		expect({ trace, settlements, calls: mock.calls.length }).toEqual({
+			trace: ["command entered", "receipt delivered", "command returned false"],
+			settlements: 1,
+			calls: 1,
+		});
+		await command;
+		expect(sent(mock, 0)).toContain(heldResult);
+		expect(transcriptCount(session, heldResult)).toBe(1);
+	});
+
+	it("discards a cancelled idle delivery if disposal starts during generation revalidation", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
+		const { session, mock } = createSession({ config: { sessionManager, extensionRunner: runner } });
+		const controller = new AbortController();
+		let disposal: Promise<void> | undefined;
+		spyOn(runner, "emitBeforeAgentStart").mockImplementation(() => {
+			// Return an already-fulfilled hook result. This queues preparation's continuation behind the
+			// first microtask, which queues cancellation behind that continuation but ahead of injectIdle.
+			queueMicrotask(() => {
+				queueMicrotask(() => {
+					controller.abort();
+					// The cancelled commit makes injectIdle await generation validation. With no session
+					// switch that wait is one microtask, with this disposal queued just ahead of its resume.
+					queueMicrotask(() => {
+						disposal = session.dispose();
+					});
+				});
+			});
+			return Promise.resolve(undefined);
+		});
+		const body = "CANCELLED_RESULT";
+		session.yieldQueue.register<string>("cancelled-result", {
+			build: ([content]) => ({
+				role: "custom",
+				customType: "cancelled-result",
+				content,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		const outcome = session.yieldQueue.enqueueWithReceipt("cancelled-result", body).then(
+			() => "delivered",
+			(error: Error) => error.message,
+		);
+		await session.yieldQueue.flush("idle", controller.signal);
+		const recorded = transcriptCount(session, body);
+		await disposal;
+		const persisted = sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "cancelled-result").length;
+		expect({ outcome: await outcome, recorded, persisted, calls: mock.calls.length }).toEqual({
+			outcome: "Session disposed before the records reached it",
+			recorded: 0,
+			persisted: 0,
+			calls: 0,
+		});
+	});
+
 	it.each([
 		["newSession", (s: AgentSession, _target: string) => s.newSession()],
 		["switchSession", (s: AgentSession, target: string) => s.switchSession(target)],
