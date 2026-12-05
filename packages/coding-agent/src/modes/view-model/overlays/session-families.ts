@@ -240,18 +240,21 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 				.map(path => byPath.get(path))
 				.filter((session): session is T => session !== undefined && !placed.has(session))
 				.sort((a, b) => rank(b) - rank(a));
-			const shown = present[0];
+			// Copies share the leaf's row, except a pinned one: it keeps a row of its own (on the same node).
+			const shown = present.find(session => !keep(session)) ?? present[0];
 			if (!shown) continue;
+			const copies = present.filter(session => session === shown || !keep(session));
 			for (const session of present) placed.add(session);
+			const siblings = parentOf.get(node)?.children ?? [node];
 			rows.push(shown);
 			shapes.set(shown.path, shape);
-			treeRows.set(shown.path, {
-				leaf: node,
-				siblings: parentOf.get(node)?.children ?? [node],
-				copies: present.length,
-				splits: pending,
-			});
+			treeRows.set(shown.path, { leaf: node, siblings, copies: copies.length, splits: pending });
 			pending = [];
+			for (const pinned of present.filter(session => !copies.includes(session))) {
+				rows.push(pinned);
+				shapes.set(pinned.path, shape);
+				treeRows.set(pinned.path, { leaf: node, siblings, copies: 1, splits: [] });
+			}
 		}
 		return true;
 	};

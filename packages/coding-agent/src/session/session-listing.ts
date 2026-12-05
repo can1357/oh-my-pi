@@ -303,10 +303,16 @@ export async function readFamilyTree(
 	);
 	const nodes = new Map<string, FamilyEntry>();
 	const roots: string[] = [];
+	/** Sessions that went back before the first entry and sent nothing since: their path is empty. */
+	const empty: string[] = [];
 	for (const file of files) {
 		if (!file) continue;
+		if (file.leaf === null) {
+			empty.push(file.path);
+			continue;
+		}
 		const chain: SessionEntry[] = [];
-		for (let id = file.leaf; id !== null && chain.length <= file.entries.size;) {
+		for (let id: string | null = file.leaf; id !== null && chain.length <= file.entries.size;) {
 			const entry = file.entries.get(id);
 			if (!entry) break;
 			chain.push(entry);
@@ -347,15 +353,19 @@ export async function readFamilyTree(
 		parent?.ends.push(file.path);
 	}
 
-	/** The nearest value of `field` at or above `id`: the closest prompt, or the newest reply. */
-	const above = (id: string, field: "prompt" | "reply"): string | undefined => {
+	/** The closest prompt at or above `id`. */
+	const above = (id: string): string | undefined => exchangeAt(id).prompt;
+	/** The last exchange at `id`: the closest prompt at or above it, and the reply to it, if one came yet. */
+	const exchangeAt = (id: string): { prompt?: string; reply?: string } => {
+		let reply: string | undefined;
 		for (let at: string | null = id; at !== null;) {
 			const node = nodes.get(at);
-			if (!node) return undefined;
-			if (node[field] !== undefined) return node[field];
+			if (!node) break;
+			if (node.prompt !== undefined) return { prompt: node.prompt, ...(reply !== undefined ? { reply } : {}) };
+			reply ??= node.reply;
 			at = node.parentId;
 		}
-		return undefined;
+		return reply !== undefined ? { reply } : {};
 	};
 	/** Walks a branch down from `start` to where it ends or parts: the first prompt and newest reply on the way. */
 	const follow = (start: string): { end: string; first?: string; ownReply?: string } => {
@@ -369,15 +379,19 @@ export async function readFamilyTree(
 			id = node.children[0]!;
 		}
 	};
-	const leafAt = (id: string, branch: { first?: string; ownReply?: string }, midTurn: boolean): FamilyTreeLeaf => ({
-		kind: "leaf",
-		sessions: nodes.get(id)!.ends,
-		...(branch.first !== undefined ? { first: branch.first } : {}),
-		...(branch.ownReply !== undefined ? { ownReply: branch.ownReply } : {}),
-		...(above(id, "prompt") !== undefined ? { lastPrompt: above(id, "prompt") } : {}),
-		...(above(id, "reply") !== undefined ? { reply: above(id, "reply") } : {}),
-		midTurn,
-	});
+	const leafAt = (id: string, branch: { first?: string; ownReply?: string }, midTurn: boolean): FamilyTreeLeaf => {
+		// A leaf ending on a pending prompt has no reply yet: never the turn's before it.
+		const last = exchangeAt(id);
+		return {
+			kind: "leaf",
+			sessions: nodes.get(id)!.ends,
+			...(branch.first !== undefined ? { first: branch.first } : {}),
+			...(branch.ownReply !== undefined ? { ownReply: branch.ownReply } : {}),
+			...(last.prompt !== undefined ? { lastPrompt: last.prompt } : {}),
+			...(last.reply !== undefined ? { reply: last.reply } : {}),
+			midTurn,
+		};
+	};
 	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for sessions ending at it. */
 	const branches = (id: string): FamilyTreeNode[] => {
 		const node = nodes.get(id)!;
@@ -388,7 +402,7 @@ export async function readFamilyTree(
 			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.midTurn));
 			else if (branch.first === undefined) out.push(...branches(branch.end));
 			else {
-				const prompt = above(branch.end, "prompt");
+				const prompt = above(branch.end);
 				out.push({
 					kind: "split",
 					...(prompt !== undefined ? { prompt } : {}),
@@ -403,10 +417,13 @@ export async function readFamilyTree(
 	const top = (root: string): FamilyTreeNode => {
 		const branch = follow(root);
 		if (nodes.get(branch.end)!.children.length === 0) return leafAt(branch.end, branch, false);
-		const prompt = above(branch.end, "prompt");
+		const prompt = above(branch.end);
 		return { kind: "split", ...(prompt !== undefined ? { prompt } : {}), children: branches(branch.end) };
 	};
-	const [main, ...others] = roots.map(top);
+	const [main, ...others] = [
+		...roots.map(top),
+		...(empty.length > 0 ? [{ kind: "leaf", sessions: empty, midTurn: false } satisfies FamilyTreeLeaf] : []),
+	];
 	if (!main) return undefined;
 	// Branches sharing no turn with the first (a fork back to the start, a copy that renumbered its entries)
 	// part from it before any prompt.

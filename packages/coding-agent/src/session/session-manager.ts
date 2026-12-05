@@ -116,6 +116,7 @@ import {
 	listSessions,
 	listSessionsForPicker,
 	movesConversation,
+	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
 	type SessionContinuation,
@@ -2925,19 +2926,26 @@ export class SessionManager {
 		return copied ? branchOf : undefined;
 	}
 
-	/** The header of session `id` in this session's directory, read from its file's prefix; undefined if absent. */
+	/**
+	 * The header of session `id` in this session's directory, read from its file's prefix; undefined if absent.
+	 * A session file is named `<time>_<id>.jsonl`, except one a resume by path kept writing (`current.jsonl`):
+	 * files with other names are read only when that name misses.
+	 */
 	async #readSessionHeader(id: string): Promise<SessionHeader | undefined> {
 		if (!this.#persist) return undefined;
-		const file = this.#storage
-			.listFilesSync(this.#sessionDir, "*.jsonl")
-			.find(candidate => candidate.endsWith(`_${id}.jsonl`));
-		if (!file) return undefined;
-		try {
-			const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
-			return sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
-		} catch {
-			return undefined;
+		const files = this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
+		const named = files.filter(file => parseSessionFileName(file)?.id === id);
+		const others = files.filter(file => !parseSessionFileName(file));
+		for (const file of [...named, ...others]) {
+			try {
+				const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
+				const header = sessionHeaderFromPrefix(Buffer.from(prefix))?.header;
+				if (header?.id === id) return header;
+			} catch {
+				// An unreadable file is not the one.
+			}
 		}
+		return undefined;
 	}
 
 	/**

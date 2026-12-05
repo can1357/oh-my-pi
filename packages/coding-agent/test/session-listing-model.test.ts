@@ -147,16 +147,53 @@ describe("session listing model", () => {
 			message("u9", null, "user", "begin again"),
 			message("a9", "u9", "assistant", "ok"),
 		]);
-		const tree = await readFamilyTree([base, other, restart], storage);
+		const empty = write("empty", []);
+		const tree = await readFamilyTree([base, other, restart, empty], storage);
 		// A regression files the restart under “after start”, a prompt it never saw.
+		// (`empty` went back before the first entry and sent nothing: a leaf of its own, not a missing member.)
 		expect(tree).toMatchObject({
 			kind: "split",
 			children: [
 				{ kind: "split", prompt: "start" },
 				{ kind: "leaf", sessions: [restart], first: "begin again" },
+				{ kind: "leaf", sessions: [empty] },
 			],
 		});
 		expect(tree).not.toHaveProperty("prompt");
+	});
+
+	it("gives a leaf ending on a pending prompt no reply, not the turn's before it", async () => {
+		const storage = new MemorySessionStorage();
+		const message = (id: string, parentId: string | null, role: "user" | "assistant", text: string): string =>
+			JSON.stringify({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2026-06-27T00:00:00.000Z",
+				message:
+					role === "user"
+						? { role, content: text, timestamp: 0 }
+						: { role, content: [{ type: "text", text }], stopReason: "stop", timestamp: 0 },
+			});
+		const write = (name: string, lines: string[]): string => {
+			storage.writeTextSync(`${SESSION_DIR}/${name}.jsonl`, `${[header(name), ...lines].join("\n")}\n`);
+			return `${SESSION_DIR}/${name}.jsonl`;
+		};
+		const start = [message("u1", null, "user", "start"), message("a1", "u1", "assistant", "first answer")];
+		const answered = write("answered", [
+			...start,
+			message("u2", "a1", "user", "one"),
+			message("a2", "u2", "assistant", "two"),
+		]);
+		const pending = write("pending", [...start, message("u3", "a1", "user", "still waiting")]);
+		const tree = await readFamilyTree([answered, pending], storage);
+		// A regression pairs “still waiting” with “first answer”, the reply to the prompt before it.
+		const leaf =
+			tree?.kind === "split"
+				? tree.children.find(child => child.kind === "leaf" && child.sessions[0] === pending)
+				: undefined;
+		expect(leaf).toMatchObject({ lastPrompt: "still waiting" });
+		expect(leaf).not.toHaveProperty("reply");
 	});
 
 	it("names the last assistant reply's provider/model, not a later switch or a trailing prompt", async () => {
