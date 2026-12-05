@@ -1,3 +1,4 @@
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -105,6 +106,7 @@ import {
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
 import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
+import { markMissingCopilotUsageFrame, parseCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { getNativeFinishReasonError } from "./native-finish-reason";
 import {
@@ -153,7 +155,7 @@ import {
 	joinTextWithImagePlaceholder,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
-import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
+import { applyFinalizeResult, createInitialAssistantMessage, stampStreamTiming } from "./assistant-stream";
 
 export { applyOpenRouterRoutingVariant } from "./openai-shared";
 
@@ -1002,6 +1004,23 @@ function createOpenAICompletionsStreamError(chunk: unknown, provider: string): E
 	return new AIError.ProviderHttpError(`${status} ${detail}`, status, { code: parsed.code });
 }
 
+function parseChatCompletionsAiu(frame: unknown, terminal: boolean): AssistantMessage["usage"]["aiu"] {
+	if (!isRecord(frame)) return undefined;
+	// Gemini sends zero-valued billing placeholders before the finish chunk.
+	// A zero charge with reported tokens, or on a terminal frame, is real.
+	if (
+		!terminal &&
+		frame.total_nano_aiu === 0 &&
+		!(
+			Array.isArray(frame.token_details) &&
+			frame.token_details.some(row => isRecord(row) && typeof row.token_count === "number" && row.token_count > 0)
+		)
+	) {
+		return undefined;
+	}
+	return parseCopilotUsageFrame(frame);
+}
+
 const streamOpenAICompletionsOnce = (
 	model: Model<"openai-completions">,
 	context: Context,
@@ -1535,7 +1554,9 @@ const streamOpenAICompletionsOnce = (
 			/** Server-declared repetition stop; classified after the finalization sweep. */
 			let repetitionStop: string | undefined;
 			let nativeFinishError: string | undefined;
+			const reportsAiu = resolveCatalogPolicy(model).reportsAiu === true;
 			const applyUsagePayload = (rawUsage: object): void => {
+				const { aiu } = output.usage;
 				output.usage = parseChunkUsage(
 					rawUsage,
 					model,
@@ -1543,6 +1564,7 @@ const streamOpenAICompletionsOnce = (
 					output.timestamp,
 					parseFireworksCachedPromptTokens(responseHeaders),
 				);
+				if (aiu) output.usage.aiu = aiu;
 				sawUsagePayload = true;
 				awaitTrailingUsageDetails = !hasPositiveCacheReadTokenField(rawUsage);
 			};
@@ -1605,6 +1627,13 @@ const streamOpenAICompletionsOnce = (
 				}
 
 				const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
+				if (reportsAiu && "copilot_usage" in chunk) {
+					const aiu = parseChatCompletionsAiu(
+						chunk.copilot_usage,
+						streamFinishedAt !== undefined || Boolean(choice?.finish_reason),
+					);
+					if (aiu) output.usage.aiu = aiu;
+				}
 				if (!choice) {
 					// Trailing usage-only chunk (`stream_options.include_usage`) after
 					// `finish_reason`: the response is complete — stop pulling instead
@@ -2096,7 +2125,6 @@ const streamOpenAICompletionsOnce = (
 			}
 
 			output.errorMessage = undefined;
-			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			// Close open blocks first so consumers tracking text_/thinking_/toolcall_
 			// lifecycles never see orphaned starts on the error path. Best-effort: a
@@ -2117,9 +2145,19 @@ const streamOpenAICompletionsOnce = (
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
-			failStream(stream, output, failure, startTime, firstTokenTime);
+			applyFinalizeResult(
+				output,
+				rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result,
+			);
 		}
+		stampStreamTiming(output, startTime, firstTokenTime);
+		markMissingCopilotUsageFrame(model, output);
+		if (output.stopReason === "error" || output.stopReason === "aborted") {
+			stream.push({ type: "error", reason: output.stopReason, error: output });
+		} else {
+			stream.push({ type: "done", reason: output.stopReason, message: output });
+		}
+		stream.end();
 	})();
 
 	return stream;

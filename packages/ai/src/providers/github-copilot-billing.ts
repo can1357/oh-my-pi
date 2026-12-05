@@ -18,8 +18,7 @@ function finiteNonNegative(value: unknown): number | undefined {
 }
 
 /**
- * Parse the `copilot_usage` billing frame GitHub Copilot attaches to terminal
- * SSE events (`message_delta` on Messages, `response.completed` on Responses).
+ * Parse the `copilot_usage` billing frame GitHub Copilot attaches to SSE events.
  * Returns undefined unless the frame carries a valid `total_nano_aiu`: a
  * missing or malformed frame is unknown, never zero.
  */

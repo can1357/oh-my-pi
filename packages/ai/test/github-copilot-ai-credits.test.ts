@@ -224,28 +224,106 @@ describe("premium-request estimate follows the account's billing mode", () => {
 	});
 });
 
-describe("Chat Completions on Copilot (endpoint never captured, not marked reports-aiu)", () => {
-	it("finishes on the token-usage chunk and records no credits, so no frame is awaited or reported", async () => {
-		const id = "chatcmpl_1";
-		const usage = {
-			prompt_tokens: 4,
-			completion_tokens: 2,
-			total_tokens: 6,
-			prompt_tokens_details: { cached_tokens: 1 },
-		};
-		const chunks = [
-			{ id, choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }] },
-			{ id, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
-			{ id, choices: [], copilot_usage: COPILOT_USAGE },
-		];
-		const output = await streamOpenAICompletions(completionsModel(), context, {
-			apiKey: "ghu_credits_test_token",
-			fetch: respond(() => sse(chunks, true)),
-		}).result();
+describe("Chat Completions: copilot_usage on streamed chunks", () => {
+	const id = "chatcmpl_1";
+	const placeholder = {
+		id,
+		choices: [{ index: 0, delta: { content: "ok" }, finish_reason: null }],
+		usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+		copilot_usage: {
+			total_nano_aiu: 0,
+			token_details: [row("input", 0, 400_000_000_000)],
+		},
+	};
+	const finish = {
+		id,
+		choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+		usage: {
+			prompt_tokens: 20_928,
+			completion_tokens: 35,
+			total_tokens: 20_963,
+			prompt_tokens_details: { cached_tokens: 10_936 },
+		},
+	};
+	const geminiBilling = {
+		token_details: [
+			row("input", 9_992, 400_000_000_000),
+			row("cache_read", 10_936, 20_000_000_000),
+			row("output", 35, 2_000_000_000_000),
+		],
+		total_nano_aiu: 4_285_520_000,
+	};
+	const reply = (
+		chunks: readonly Record<string, unknown>[],
+		{ done = true, modelId = "gemini-4-carbon", provider = "github-copilot" } = {},
+	) =>
+		streamOpenAICompletions(
+			copilotModel({
+				api: "openai-completions",
+				id: modelId,
+				provider,
+				baseUrl:
+					provider === "github-copilot" ? "https://api.enterprise.githubcopilot.com" : "https://api.openai.com",
+			}),
+			context,
+			{ apiKey: "ghu_credits_test_token", fetch: respond(() => sse(chunks, done)) },
+		).result();
 
+	it("records the terminal Gemini charge alongside cache and token usage", async () => {
+		const output = await reply([placeholder, { ...finish, copilot_usage: geminiBilling }], { done: false });
 		expect(output.stopReason).toBe("stop");
-		expect(output.usage.input).toBe(3);
-		expect(output.usage.output).toBe(2);
+		expect(output.usage).toMatchObject({
+			input: 9_992,
+			cacheRead: 10_936,
+			output: 35,
+			totalTokens: 20_963,
+			aiu: {
+				nano: 4_285_520_000,
+				nanoByType: { input: 3_996_800_000, cacheRead: 218_720_000, output: 70_000_000 },
+			},
+		});
+		expect(output.usage.aiuMissing).toBeUndefined();
+	});
+
+	it("preserves the billing frame when a trailing usage chunk adds cache counts", async () => {
+		const output = await reply([
+			placeholder,
+			{ ...finish, copilot_usage: geminiBilling, usage: { ...finish.usage, prompt_tokens_details: undefined } },
+			{ id, choices: [], usage: finish.usage },
+		]);
+		expect(output.usage.cacheRead).toBe(10_936);
+		expect(output.usage.aiu?.nano).toBe(4_285_520_000);
+	});
+
+	it.each([
+		["ends normally without billing", [placeholder, finish], true, "stop"],
+		["disconnects after the zero placeholder", [placeholder], false, "error"],
+	] as const)("marks spend unknown when the reply %s", async (_name, chunks, done, stopReason) => {
+		const output = await reply(chunks, { done });
+		expect(output.stopReason).toBe(stopReason);
 		expect(output.usage.aiu).toBeUndefined();
+		expect(output.usage.aiuMissing).toBe(true);
+	});
+
+	it("records a real zero charge on a legacy model's finish chunk", async () => {
+		const output = await reply(
+			[
+				{ id, choices: placeholder.choices },
+				{ ...finish, copilot_usage: { total_nano_aiu: 0, token_details: [row("input", 9_992, 0)] } },
+			],
+			{ modelId: "gpt-4.1" },
+		);
+		expect(output.usage.aiu?.nano).toBe(0);
+		expect(output.usage.aiuMissing).toBeUndefined();
+	});
+
+	it("ignores Copilot billing fields from other providers", async () => {
+		const output = await reply([placeholder, { ...finish, copilot_usage: geminiBilling }], {
+			modelId: "gpt-4.1",
+			provider: "openai",
+		});
+		expect(output.stopReason).toBe("stop");
+		expect(output.usage.aiu).toBeUndefined();
+		expect(output.usage.aiuMissing).toBeUndefined();
 	});
 });

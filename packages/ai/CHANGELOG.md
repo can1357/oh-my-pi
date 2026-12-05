@@ -11,6 +11,7 @@
 ### Fixed
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
+- Fixed missing GitHub Copilot AI credits for models served through Chat Completions, including Gemini and Kimi; an interrupted reply without a billing frame shows unknown spend rather than zero ([#21875](https://github.com/can1357/oh-my-pi/issues/21875))
 
 ## [19.4.4] - 2026-12-04
 
