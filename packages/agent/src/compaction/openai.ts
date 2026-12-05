@@ -39,7 +39,7 @@ import {
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { redactSensitiveCredentials, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -1108,8 +1108,10 @@ export async function requestOpenAiRemoteCompaction(
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
+		maskError?: (message: string) => string;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
+	instructions = redactSensitiveCredentials(instructions);
 	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
@@ -1238,11 +1240,12 @@ export async function requestOpenAiRemoteCompaction(
 
 	if (!response.ok) {
 		const cause = await captureOpenAIHttpError(response);
+		const rawErrorText = cause.captured.bodyText ?? "";
 		logger.warn("OpenAI remote compaction failed", {
 			endpoint,
 			status: response.status,
 			statusText: response.statusText,
-			errorText: cause.captured.bodyText ?? "",
+			errorText: redactSensitiveCredentials(opts?.maskError ? opts.maskError(rawErrorText) : rawErrorText),
 		});
 		throw new ProviderHttpError(
 			`Remote compaction failed (${response.status} ${response.statusText})`,
@@ -1310,6 +1313,7 @@ export async function requestRemoteCompaction(
 		model?: Model;
 		apiKey?: string;
 		onPayload?: SimpleStreamOptions["onPayload"];
+		maskError?: (message: string) => string;
 	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
@@ -1334,13 +1338,17 @@ export async function requestRemoteCompaction(
 		? {
 				model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
 				messages: [
-					{ role: "system", content: request.systemPrompt },
-					{ role: "user", content: request.prompt },
+					{ role: "system", content: redactSensitiveCredentials(request.systemPrompt) },
+					{ role: "user", content: redactSensitiveCredentials(request.prompt) },
 				],
 				stream: false,
 				max_tokens: request.maxTokens,
 			}
-		: { systemPrompt: request.systemPrompt, prompt: request.prompt, maxTokens: request.maxTokens };
+		: {
+				systemPrompt: redactSensitiveCredentials(request.systemPrompt),
+				prompt: redactSensitiveCredentials(request.prompt),
+				maxTokens: request.maxTokens,
+			};
 	const replacement = await opts?.onPayload?.(body, opts.model, signal);
 	if (replacement !== undefined) body = replacement;
 
@@ -1357,7 +1365,7 @@ export async function requestRemoteCompaction(
 			endpoint,
 			status: response.status,
 			statusText: response.statusText,
-			errorText,
+			errorText: redactSensitiveCredentials(opts?.maskError ? opts.maskError(errorText) : errorText),
 		});
 		throw new ProviderHttpError(
 			`Remote compaction failed (${response.status} ${response.statusText})`,

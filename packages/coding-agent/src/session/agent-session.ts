@@ -60,6 +60,7 @@ import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
 	AudioContent,
+	AssistantMessageEventStream,
 	CodexCompactionContext,
 	Context,
 	ImageContent,
@@ -3075,7 +3076,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
-		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		const sideStreamFn = config.sideStreamFn ?? streamSimple;
+		// Side requests over this history (native compaction, handoff) send it as
+		// the live turns do: once this session leaves other models' reasoning out,
+		// so do they. Enforce the session secret boundary here too so direct
+		// `AgentSession` callers without a secret-wrapping `sideStreamFn` override
+		// still obfuscate outbound messages and mask streamed replies/errors.
+		this.#sideStreamFn = (model, context, options) => {
+			const effectiveOptions = this.#recovery.omitsDemotedReasoning(model)
+				? { ...options, omitDemotedReasoning: true }
+				: options;
+			const obfuscator = this.#obfuscator?.obfuscates() ? this.#obfuscator : undefined;
+			const safeContext = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
+			const maskError = (error: unknown) =>
+				obfuscator ? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error)) : error;
+			let stream: AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+			try {
+				stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)), () =>
+					sideStreamFn(model, safeContext, effectiveOptions),
+				);
+			} catch (error) {
+				throw maskError(error);
+			}
+			if (!obfuscator) return stream;
+			const scrub = (inner: AssistantMessageEventStream) =>
+				obfuscator.withOutputRedaction(() => obfuscateProviderStream(obfuscator, inner));
+			return stream instanceof Promise
+				? stream.then(scrub, error => {
+						throw maskError(error);
+					})
+				: scrub(stream);
+		};
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -3558,6 +3589,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
+			sideStreamFn: config.sideStreamFn ? this.#sideStreamFn : undefined,
+			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			transformToolCallArguments: config.transformToolCallArguments,
+			prepareToolExecutionArguments: config.prepareToolExecutionArguments,
+			transformToolResult: config.transformToolResult,
+			sanitizeToolText: config.sanitizeToolText,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
@@ -3732,6 +3769,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			obfuscator: () => this.#obfuscator,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
