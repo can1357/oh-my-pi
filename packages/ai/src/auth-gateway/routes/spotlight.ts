@@ -84,7 +84,6 @@ export async function handleSpotlight(
 		return spotlightError(classified.status, classified.type, classified.message);
 	}
 	if (controller.signal.aborted) return aborted();
-	if ("status" in apiKey) return spotlightError(apiKey.status, apiKey.type, apiKey.message);
 	logger.info("auth-gateway request", {
 		requestId,
 		format: "spotlight",
