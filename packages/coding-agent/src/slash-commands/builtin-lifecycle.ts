@@ -537,12 +537,20 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		name: "resume",
 		icon: "history",
 		description: "Resume a different session",
-		inlineHint: "[session id|@claude|@codex]",
+		inlineHint: "[session id|@claude|@codex|@agy]",
 		allowArgs: true,
 		handleTui: clearThen(async (ctx, command) => {
 			const sessionArg = command.args.trim();
-			if (sessionArg === "@claude" || sessionArg === "@codex") {
-				ctx.showSessionSelector(sessionArg === "@claude" ? "claude" : "codex");
+			const foreignSource =
+				sessionArg === "@claude"
+					? "claude"
+					: sessionArg === "@codex"
+						? "codex"
+						: sessionArg === "@agy"
+							? "agy"
+							: undefined;
+			if (foreignSource) {
+				ctx.showSessionSelector(foreignSource);
 				return;
 			}
 			if (!sessionArg) {

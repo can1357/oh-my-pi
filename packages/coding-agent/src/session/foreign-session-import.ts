@@ -1,4 +1,5 @@
 import { directoryExists } from "@oh-my-pi/pi-utils";
+import { AgySessionStore } from "./agy-session-store";
 import type * as ClaudeStore from "./claude-session-store";
 import type * as CodexStore from "./codex-session-store";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./foreign-session-store";
@@ -7,6 +8,7 @@ import type { SessionManager } from "./session-manager";
 
 /** Construct the importer for a supported foreign session source. */
 export function createForeignSessionStore(source: ForeignSessionSource): ForeignSessionStore {
+	if (source === "agy") return new AgySessionStore();
 	if (source === "claude") {
 		const { ClaudeSessionStore } = require("./claude-session-store") as typeof ClaudeStore;
 		return new ClaudeSessionStore();
@@ -17,7 +19,7 @@ export function createForeignSessionStore(source: ForeignSessionSource): Foreign
 
 /** Display name for a supported foreign session source. */
 export function foreignSessionSourceName(source: ForeignSessionSource): string {
-	return source === "claude" ? "Claude" : "Codex";
+	return source === "claude" ? "Claude" : source === "codex" ? "Codex" : "Antigravity";
 }
 
 /** Convert lightweight foreign metadata for the existing session picker. */
