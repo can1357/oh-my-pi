@@ -46,6 +46,7 @@ import type {
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { journalJudgmentUsage, resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
 	deobfuscateToolArguments,
@@ -63,7 +64,8 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -732,48 +734,96 @@ describe("ExtensionRunner", () => {
 					state: event.payload,
 					questions: { risky: { type: "noul", instructions: "Does this payload look risky?" } },
 				});
-				return { judged: true, label: judge.label, risky: result.answers.risky.noul };
+				return { judged: true, risky: result.answers.risky.noul };
+			});`);
+		const keepingExtension = ext(`
+			pi.on("before_provider_request", (_event, ctx) => {
+				globalThis.__rec.push(ctx.judge?.("payload-review"));
 			});`);
 
-		it("answers a handler through the session's judge, resolved for the handler's purpose", async () => {
-			const { runner } = await setup({ "judging.ts": judgingExtension });
-			const resolved: { purpose: string; settings: Settings | undefined }[] = [];
-			const sessionJudge: Judge = {
-				label: "session-judge",
-				judge: (async request => ({
-					api: "typesafe",
-					provider: "typesafe",
-					model: "jev-latest",
-					answers: { risky: { type: "noul", noul: (request.state as { risk: number }).risk } },
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-				})) as Judge["judge"],
-			};
+		/** Wires the runner's judge the way `AgentSession` does: a native judge journaling to the session current at resolve time. */
+		const preflightJudge = (runner: ExtensionRunner) => {
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("typesafe", "ts-key");
+			const registry = new ModelRegistry(authStorage, "/nonexistent/ctx-judge-models.yml");
+			const settings = Settings.isolated({ modelRoles: { judge: "typesafe/jev-latest" } });
 			runner.setToolCallPreflight({
-				judge: (purpose, settings) => {
-					resolved.push({ purpose, settings });
-					return sessionJudge;
-				},
+				judge: purpose =>
+					resolveJudge({ settings, registry, purpose, onUsage: journalJudgmentUsage(sessionManager) }),
+			});
+		};
+
+		/** Serves `risky` as every native judgment's answer. */
+		const serveJudgment = (risky: number) =>
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async () =>
+					Response.json({
+						model: "jev-latest",
+						answers: { risky: { type: "noul", noul: risky } },
+						usage: { input_tokens: 8, output_tokens: 2 },
+					}),
+				),
+			);
+
+		const journaledPurposes = () =>
+			sessionManager.getEntries().flatMap(entry => (entry.type === "model_usage" ? [entry.purpose] : []));
+
+		it("answers a handler through the session's native judge and journals the call under its purpose", async () => {
+			const { runner } = await setup({ "judging.ts": judgingExtension });
+			preflightJudge(runner);
+			serveJudgment(0.8);
+
+			expect(await runner.emitBeforeProviderRequest({ risk: "high" })).toEqual({ judged: true, risky: 0.8 });
+			expect(journaledPurposes()).toEqual(["payload-review"]);
+		});
+
+		it("journals a judge kept across a session switch to the session that is active when it is called", async () => {
+			const { runner } = await setup({ "keeping.ts": keepingExtension });
+			preflightJudge(runner);
+			serveJudgment(0.3);
+			await runner.emitBeforeProviderRequest({});
+			const [kept] = rec as Judge[];
+			await sessionManager.newSession();
+
+			const result = await kept!.judge({
+				state: { risk: "low" },
+				questions: { risky: { type: "noul", instructions: "Does this payload look risky?" } },
 			});
 
-			expect(await runner.emitBeforeProviderRequest({ risk: 0.8 })).toEqual({
-				judged: true,
-				label: "session-judge",
-				risky: 0.8,
-			});
-			expect(resolved).toEqual([{ purpose: "payload-review", settings: undefined }]);
+			expect(result.answers.risky).toEqual({ type: "noul", noul: 0.3 });
+			expect(journaledPurposes()).toEqual(["payload-review"]);
+		});
+
+		it.each(["aborted", "timed out"] as const)("cancels a pending judgment when its handler is %s", async ending => {
+			const { runner } = await setup({ "judging.ts": judgingExtension });
+			preflightJudge(runner);
+			const sent = Promise.withResolvers<AbortSignal>();
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch((_url, init) => {
+					const signal = init?.signal;
+					if (!signal) throw new Error("judgment sent without a signal");
+					sent.resolve(signal);
+					return new Promise((_resolve, reject) => {
+						signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+					});
+				}),
+			);
+			const controller = new AbortController();
+			if (ending === "timed out") testSetExtensionHandlerTimeoutMs(50);
+
+			const emission = runner.emitBeforeProviderRequest({ risk: "slow" }, undefined, controller.signal);
+			const transport = await sent.promise;
+			expect(transport.aborted).toBe(false);
+			if (ending === "aborted") controller.abort();
+			await emission;
+
+			expect(transport.aborted).toBe(true);
 		});
 
 		it("gives a handler no judge when the session has none", async () => {
 			const { runner } = await setup({ "judging.ts": judgingExtension });
 			runner.setToolCallPreflight({ judge: () => undefined });
-			expect(await runner.emitBeforeProviderRequest({ risk: 0.8 })).toEqual({ judged: false });
+			expect(await runner.emitBeforeProviderRequest({ risk: "high" })).toEqual({ judged: false });
 		});
 	});
 

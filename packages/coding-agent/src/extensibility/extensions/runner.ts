@@ -2158,6 +2158,17 @@ export class ExtensionRunner {
 		};
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
+		// The caller's signal plus the running handler's or tool call's, resolved at call time so a
+		// saved context never inherits a completed handler's stale signal.
+		const callSignal = (callerSignal: AbortSignal | undefined): AbortSignal | undefined => {
+			const registrationScope = this.#toolRegistrationScope.getStore();
+			const signals = [
+				callerSignal,
+				delegation?.signal,
+				registrationScope && !registrationScope.closed ? registrationScope.signal : undefined,
+			].filter((signal): signal is AbortSignal => signal !== undefined);
+			return signals.length ? AbortSignal.any(signals) : undefined;
+		};
 		return {
 			ui: delegation?.extensionPath ? this.#uiForPath(delegation.extensionPath) : this.#uiContext,
 			mode: this.#mode,
@@ -2175,7 +2186,19 @@ export class ExtensionRunner {
 				return getModel();
 			},
 			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
-			judge: purpose => this.getJudge(purpose),
+			judge: purpose => {
+				const judge = this.getJudge(purpose);
+				if (!judge) return undefined;
+				return {
+					label: judge.label,
+					// Re-resolved per call: a judge kept across `/new` or `/resume` spends against the active session.
+					judge: (request, options) => {
+						const active = this.getJudge(purpose);
+						if (!active) throw new Error(`${purpose}: the session has no native judge`);
+						return active.judge(request, { ...options, signal: callSignal(options?.signal) });
+					},
+				};
+			},
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
@@ -2201,14 +2224,6 @@ export class ExtensionRunner {
 						if (this.#ephemeralTurnBlocker.getStore()) {
 							throw new Error("runEphemeralTurn cannot be called recursively from an ephemeral turn hook");
 						}
-						// Resolve at call time so a running handler's cancellation is inherited.
-						// A saved context must not retain a completed handler's stale signal.
-						const registrationScope = this.#toolRegistrationScope.getStore();
-						const signals = [
-							options.signal,
-							delegation?.signal,
-							registrationScope && !registrationScope.closed ? registrationScope.signal : undefined,
-						].filter((signal): signal is AbortSignal => signal !== undefined);
 						// Only hooks reached inside the side-turn pipeline are blocked. The caller's own
 						// delivery callback runs outside the guard so work it starts (lazy subscriptions,
 						// timers) does not inherit a permanent block on later consultations.
@@ -2220,7 +2235,7 @@ export class ExtensionRunner {
 							onTextDelta: onTextDelta
 								? (delta: string) => this.#ephemeralTurnBlocker.exit(() => onTextDelta(delta))
 								: undefined,
-							signal: signals.length ? AbortSignal.any(signals) : undefined,
+							signal: callSignal(options.signal),
 						};
 						return await this.#ephemeralTurnBlocker.run("ephemeral turn", () => runEphemeralTurn(request));
 					}
