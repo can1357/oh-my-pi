@@ -296,3 +296,13 @@ describe("editing", () => {
 		}
 	});
 });
+
+describe("ghost text", () => {
+	test("is drawn faint, apart from the typed text", () => {
+		const row = field("editor", "run", 3, { ghost: " the tests" }).node;
+		const painted = paintNode(staticEnvironment(theme, { focus: row }), row, 40).rows.join("\n");
+		const faint = painted.indexOf("\x1b[2m");
+		expect(faint).toBeGreaterThan(painted.indexOf("run"));
+		expect(painted.indexOf(" the tests")).toBeGreaterThan(faint);
+	});
+});
