@@ -410,6 +410,25 @@ describe("AsyncJobManager", () => {
 		await manager.dispose({ timeoutMs: 100 });
 	});
 
+	test("counts the holders past the listed eight when the job limit refuses a job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 10, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		for (let i = 0; i < 10; i++) manager.register("bash", `job${i}`, hold, { ownerId: `Agent${i}` });
+
+		let refusal = "";
+		try {
+			manager.register("bash", "over", async () => "over", { ownerId: "Main" });
+		} catch (error) {
+			refusal = error instanceof Error ? error.message : String(error);
+		}
+		const holders = refusal.match(/Running: (.*?)\./)?.[1]?.split(", ");
+		expect(holders).toEqual([...Array.from({ length: 8 }, (_, i) => `Agent${i} 1`), "2 more"]);
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
 	test("evicts completed jobs after retention period", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");

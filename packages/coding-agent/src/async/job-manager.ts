@@ -463,14 +463,21 @@ function distinctJobIds(jobIds: string[]): string[] {
 	return Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 }
 
-/** Holders shown in a job-limit refusal before the rest are counted as "N more". */
+/**
+ * Holders a job-limit refusal names before the rest are only counted as "N more": enough for the main agent and its
+ * busiest subagents, short enough that the refusal stays one readable line however many agents run.
+ */
 const MAX_LISTED_JOB_HOLDERS = 8;
 
 /** Label of jobs registered without an owner; an agent id never holds a space, so it cannot collide with one. */
 const NO_OWNER_LABEL = "no owner";
 
-/** `Main 20, Scout 12, 3 more`: running jobs per owner, most first, then by name. */
-function formatJobHolders(holders: Map<string | undefined, number>): string {
+/** `Main 20, Scout 12, 3 more`: running jobs per owner, most first, then by name. Built only for a refusal. */
+function formatJobHolders(jobs: Iterable<AsyncJob>): string {
+	const holders = new Map<string | undefined, number>();
+	for (const job of jobs) {
+		if (job.status === "running" && !job.queued) holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
+	}
 	const sorted = [...holders]
 		.map(([holder, count]) => [holder ?? NO_OWNER_LABEL, count] as const)
 		.sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
@@ -625,17 +632,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// Queued jobs hold no execution slot yet — only count jobs that are
 		// actually running so a large parked batch cannot starve registration.
 		let activeCount = 0;
-		const holders = new Map<string | undefined, number>();
 		for (const existing of this.#jobs.values()) {
-			if (existing.status !== "running" || existing.queued) continue;
-			activeCount++;
-			holders.set(existing.ownerId, (holders.get(existing.ownerId) ?? 0) + 1);
+			if (existing.status === "running" && !existing.queued) activeCount++;
 		}
 		const maxRunningJobs = this.#maxRunningJobs;
 		if (activeCount >= maxRunningJobs) {
 			// Subagents' jobs share this cap but are not listed to their parent: name who holds the slots.
 			throw new Error(
-				`Background job limit reached (${maxRunningJobs}). Running: ${formatJobHolders(holders)}. Wait for running jobs to finish or cancel one.`,
+				`Background job limit reached (${maxRunningJobs}). Running: ${formatJobHolders(this.#jobs.values())}. Wait for running jobs to finish or cancel one.`,
 			);
 		}
 
