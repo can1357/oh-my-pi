@@ -16027,8 +16027,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			return true;
 		} catch (error) {
-			// Before restoreState, so a throw there cannot leave the outgoing lease detached.
-			if (claimTaken) this.sessionManager.restoreSessionClaim(previousSessionClaim);
+			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
+			// only while the file the rollback returns to still holds the outgoing session.
+			if (claimTaken) {
+				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+			}
 			this.sessionManager.restoreState(previousSessionState);
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();

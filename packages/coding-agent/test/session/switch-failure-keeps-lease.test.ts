@@ -9,6 +9,8 @@
  * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
+ * After a refused reload of a journal that a writer without the lease replaced with another session, the next write
+ * leaves the replacement untouched and moves to a sibling.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fsp from "node:fs/promises";
@@ -18,7 +20,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { findActiveSessionDraft, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -545,6 +547,56 @@ describe("switchSession failure keeps the current session's lease", () => {
 			otherProcessClaim: "refused",
 			ownedAfterDispose: false,
 			claimAfterDispose: "claimed",
+		});
+	});
+
+	it("moves the next write to a sibling after a refused reload of a journal another writer replaced", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-replaced-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// A writer that does not hold the lease (an older omp, an external tool) replaces the journal at the same path
+		// with another valid session from another project.
+		const other = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const replacement = await Bun.file(other.file).text();
+		const staged = `${currentFile}.replacing`;
+		await Bun.write(staged, replacement);
+		await fsp.rename(staged, currentFile);
+
+		// The reload reads the replacement, then `onCwdChange` refuses its project change and the reload rolls back.
+		const notices: SessionPersistenceNotice[] = [];
+		session.sessionManager.onPersistenceNotice(notice => notices.push(notice));
+		const reloaded = await session.switchSession(currentFile, { onCwdChange: async () => false });
+		const sessionIdAfterRollback = session.sessionId;
+		session.sessionManager.appendMessage({
+			role: "user",
+			content: "after the refused reload",
+			timestamp: Date.now(),
+		});
+		const writtenTo = session.sessionFile!;
+		const writtenText = await Bun.file(writtenTo).text();
+
+		expect({
+			reloaded,
+			ownedBefore,
+			sessionIdAfterRollback,
+			replacementUnchanged: (await Bun.file(currentFile).text()) === replacement,
+			notices: notices.map(({ reason, from, to }) => ({ reason, from, to })),
+			entryInSibling: writtenTo !== currentFile && writtenText.includes("after the refused reload"),
+		}).toEqual({
+			reloaded: false,
+			ownedBefore: true,
+			sessionIdAfterRollback: currentId,
+			replacementUnchanged: true,
+			notices: [{ reason: "open-elsewhere", from: currentFile, to: writtenTo }],
+			entryInSibling: true,
 		});
 	});
 
