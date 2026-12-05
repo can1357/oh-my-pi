@@ -9,7 +9,7 @@ import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/sess
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
-import { persistedVibeChildIds } from "../vibe/lifecycle";
+import { persistedVibeChildIds, VIBE_LIFECYCLE_CUSTOM_TYPE } from "../vibe/lifecycle";
 import {
 	type AgentHistorySummary,
 	type AgentMetricsSummary,
@@ -429,21 +429,149 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: () => boolean): Promise<Set<string>> {
-	const ids = new Set<string>();
+/** Bytes per positional read of a root transcript while indexing its Vibe children. */
+const VIBE_INDEX_READ_BYTES = 1024 * 1024;
+/** Bytes before an index's offset that must still be there for the indexed prefix to count as unchanged. */
+const VIBE_INDEX_BOUNDARY_BYTES = 64;
+/** Root transcripts whose Vibe children stay indexed; the least recently scanned are forgotten first. */
+const MAX_VIBE_CHILD_INDEXES = 32;
+/** The type tag as the session writer serializes it: only lines holding it are parsed. */
+const VIBE_LIFECYCLE_MARKER = Buffer.from(JSON.stringify(VIBE_LIFECYCLE_CUSTOM_TYPE));
+
+/**
+ * Vibe child ids recorded in the first `offset` bytes of one root transcript. Apart from the title
+ * slot on its first line, the session writer changes a file in place only by appending (and by
+ * truncating a failed append), and replaces it by rename; so while the file keeps its identity, is at
+ * least `offset` long and still ends that prefix with `boundary`, only the bytes past `offset` can hold
+ * new spawn records.
+ */
+interface VibeChildIndex {
+	dev: bigint;
+	ino: bigint;
+	/** Bytes indexed, always just past a newline. */
+	offset: number;
+	/** The bytes just before `offset`. */
+	boundary: Buffer;
+	ids: ReadonlySet<string>;
+}
+
+/** One scan's Vibe child ids, and the index the next scan extends. */
+interface VibeChildScan {
+	index: VibeChildIndex | undefined;
+	/** The index's ids, plus any named by a final record not yet ended by a newline. */
+	ids: ReadonlySet<string>;
+}
+
+/** Each root transcript's index after its latest scan; a scan extends the one before it, so concurrent scans take turns. */
+const vibeChildIndexes = new Map<string, Promise<VibeChildIndex | undefined>>();
+
+/** Add the Vibe children named by spawn records among `lines` (newline-separated, no trailing newline). */
+function collectVibeChildIds(lines: Buffer, ids: Set<string>): void {
+	for (let at = lines.indexOf(VIBE_LIFECYCLE_MARKER); at !== -1;) {
+		const start = lines.lastIndexOf(0x0a, at) + 1;
+		const newline = lines.indexOf(0x0a, at);
+		const end = newline === -1 ? lines.length : newline;
+		try {
+			for (const id of persistedVibeChildIds([JSON.parse(lines.toString("utf8", start, end))])) ids.add(id);
+		} catch {
+			// A malformed record is skipped, as the session stream visitor skips it.
+		}
+		at = lines.indexOf(VIBE_LIFECYCLE_MARKER, end);
+	}
+}
+
+/**
+ * `previous` extended with the records appended to `sessionFile` since, or the whole file indexed
+ * afresh once it no longer starts with what `previous` indexed. A stopped scan leaves `previous` as
+ * it was.
+ */
+async function indexVibeChildIds(
+	sessionFile: string,
+	previous: VibeChildIndex | undefined,
+	shouldContinue: () => boolean,
+): Promise<VibeChildScan> {
+	let handle: fs.promises.FileHandle;
 	try {
-		await visitEntriesFromFileStream(
-			sessionFile,
-			entry => {
-				for (const id of persistedVibeChildIds([entry])) ids.add(id);
-			},
-			{ shouldContinue },
-		);
-		return ids;
+		handle = await fs.promises.open(sessionFile, "r");
 	} catch (error) {
 		if (isFilesystemError(error)) throw error;
-		return new Set();
+		return { index: undefined, ids: new Set() };
 	}
+	try {
+		const stat = await handle.stat({ bigint: true });
+		const size = Number(stat.size);
+		let base = previous;
+		if (base && (base.dev !== stat.dev || base.ino !== stat.ino || size < base.offset)) base = undefined;
+		if (base && base.boundary.length > 0) {
+			const boundary = Buffer.allocUnsafe(base.boundary.length);
+			const { bytesRead } = await handle.read(boundary, 0, boundary.length, base.offset - boundary.length);
+			if (bytesRead !== boundary.length || !boundary.equals(base.boundary)) base = undefined;
+		}
+		if (base?.offset === size) return { index: base, ids: base.ids };
+		const ids = new Set(base?.ids);
+		let offset = base?.offset ?? 0;
+		let position = offset;
+		// The line the last read ended inside, piece by piece.
+		const pending: Buffer[] = [];
+		const chunk = Buffer.allocUnsafe(VIBE_INDEX_READ_BYTES);
+		while (position < size) {
+			if (!shouldContinue()) return { index: previous, ids: previous?.ids ?? new Set() };
+			const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position);
+			if (bytesRead === 0) break;
+			const bytes = chunk.subarray(0, bytesRead);
+			position += bytesRead;
+			const first = bytes.indexOf(0x0a);
+			if (first === -1) {
+				pending.push(Buffer.from(bytes));
+				continue;
+			}
+			pending.push(bytes.subarray(0, first));
+			collectVibeChildIds(Buffer.concat(pending), ids);
+			pending.length = 0;
+			const last = bytes.lastIndexOf(0x0a);
+			collectVibeChildIds(bytes.subarray(first + 1, last), ids);
+			offset = position - bytesRead + last + 1;
+			if (last + 1 < bytesRead) pending.push(Buffer.from(bytes.subarray(last + 1)));
+		}
+		const boundary = Buffer.allocUnsafe(Math.min(offset, VIBE_INDEX_BOUNDARY_BYTES));
+		const { bytesRead } =
+			boundary.length > 0
+				? await handle.read(boundary, 0, boundary.length, offset - boundary.length)
+				: { bytesRead: 0 };
+		const index = { dev: stat.dev, ino: stat.ino, offset, boundary: boundary.subarray(0, bytesRead), ids };
+		if (pending.length === 0) return { index, ids };
+		// The stream visitor also reads a final record that has no newline yet. It counts for this scan; the
+		// index stops before it, so the next scan reads it again once it is complete or gone.
+		const scanIds = new Set(ids);
+		collectVibeChildIds(Buffer.concat(pending), scanIds);
+		return { index, ids: scanIds };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Vibe child ids the root transcript's spawn records name, reading only what it appended since the last scan. */
+async function readPersistedVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+): Promise<ReadonlySet<string>> {
+	const key = path.resolve(sessionFile);
+	const previous = vibeChildIndexes.get(key);
+	const next = (async () => indexVibeChildIds(key, await previous, shouldContinue))();
+	// Re-inserted as the most recent. A failed read is rethrown to this scan and leaves the file to be indexed afresh.
+	vibeChildIndexes.delete(key);
+	vibeChildIndexes.set(
+		key,
+		next.then(
+			scan => scan.index,
+			() => undefined,
+		),
+	);
+	for (const oldest of vibeChildIndexes.keys()) {
+		if (vibeChildIndexes.size <= MAX_VIBE_CHILD_INDEXES) break;
+		vibeChildIndexes.delete(oldest);
+	}
+	return (await next).ids;
 }
 
 export async function scanPersistedSubagents(
@@ -454,8 +582,8 @@ export async function scanPersistedSubagents(
 	const shouldContinue = options.shouldContinue ?? (() => true);
 	const hydrateHistory = options.hydrateHistory ?? true;
 	if (!shouldContinue()) return;
-	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
-	let vibeOwnedIds: Promise<Set<string>> | undefined;
+	// The main transcript can be large: index it at most once per scan, and only for a transcript the registry does not hold yet.
+	let vibeOwnedIds: Promise<ReadonlySet<string>> | undefined;
 	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.

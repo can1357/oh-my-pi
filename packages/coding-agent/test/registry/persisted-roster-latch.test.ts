@@ -279,3 +279,123 @@ describe("persisted roster latch semantics", () => {
 		expect(r.scans("a/main.jsonl")).toBe(3);
 	}, 10_000);
 });
+
+describe("persisted roster refresh of the root's Vibe children", () => {
+	const vibeSpawn = (id: string) =>
+		JSON.stringify({
+			type: "custom",
+			customType: "vibe-session-lifecycle",
+			id: `spawn-${id}`,
+			parentId: null,
+			timestamp: "2026-08-25T10:00:02.000Z",
+			data: {
+				version: 1,
+				ownerId: "Main",
+				parentSessionId: "main",
+				action: "spawn",
+				id,
+				cli: "fast",
+				agent: "sonic",
+				childSessionFile: `${id}.jsonl`,
+				createdAt: 1,
+			},
+		});
+	const filler = (length: number) =>
+		JSON.stringify({
+			type: "message",
+			id: "long",
+			parentId: null,
+			timestamp: "2026-08-25T10:00:03.000Z",
+			message: { role: "user", content: [{ type: "text", text: "x".repeat(length) }] },
+		});
+	const FILLER = filler(256 * 1024);
+
+	/** Bytes read from `file` through `Bun.file` streams and `fs.promises` handles. */
+	function countReads(file: string): () => number {
+		let bytes = 0;
+		const realFile = Bun.file;
+		vi.spyOn(Bun, "file").mockImplementation(((target: string, options?: BlobPropertyBag) => {
+			const blob = realFile(target, options);
+			if (target !== file) return blob;
+			const stream = blob.stream.bind(blob);
+			blob.stream = () =>
+				stream().pipeThrough(
+					new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+						transform(chunk, out) {
+							bytes += chunk.byteLength;
+							out.enqueue(chunk);
+						},
+					}),
+				);
+			return blob;
+		}) as typeof Bun.file);
+		const realOpen = fsp.open;
+		vi.spyOn(fs.promises, "open").mockImplementation((async (target: fs.PathLike, flags?: string) => {
+			const handle = await realOpen(target, flags);
+			if (target !== file) return handle;
+			const read = handle.read.bind(handle);
+			handle.read = (async (...args: Parameters<typeof read>) => {
+				const result = await read(...args);
+				bytes += result.bytesRead;
+				return result;
+			}) as typeof handle.read;
+			return handle;
+		}) as typeof fsp.open);
+		return () => bytes;
+	}
+
+	/** A root with one Vibe child and a live `Worker` the first scan records as this root's, already scanned. */
+	async function scannedRoot() {
+		const r = await roster({
+			"main.jsonl": `${header("main")}\n${vibeSpawn("EarlyVibe")}\n${FILLER}\n`,
+			"main/Worker.jsonl": transcript(),
+			"main/EarlyVibe.jsonl": transcript(),
+		});
+		r.registry.register({
+			id: "Worker",
+			displayName: "Worker",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			sessionFile: r.at("main/Worker.jsonl"),
+			status: "running",
+		});
+		await r.ensure("main.jsonl");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		await Bun.write(r.at("main/LateVibe.jsonl"), transcript());
+		return r;
+	}
+
+	it("reads only what the root appended when a finished subagent's refresh rescans it", async () => {
+		const r = await scannedRoot();
+		await fsp.appendFile(r.at("main.jsonl"), `${vibeSpawn("LateVibe")}\n`);
+		const rootReads = countReads(r.at("main.jsonl"));
+		// The one-shot worker finishes: the next refresh rescans the root's tree to park its transcript.
+		r.registry.unregister("Worker");
+		await r.ensure("main.jsonl");
+
+		expect(r.scans("main.jsonl")).toBe(2);
+		expect(r.registry.get("Worker")?.status).toBe("parked");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		expect(r.registry.get("LateVibe")).toBeUndefined();
+		expect(rootReads()).toBeLessThan(FILLER.length);
+	});
+
+	it("reads a root replaced by a rename afresh", async () => {
+		const r = await scannedRoot();
+		// A rewrite of the same length and ending moves a spawn record before where the last scan stopped reading.
+		const late = vibeSpawn("LateVibe");
+		const staged = r.at("main.jsonl.tmp");
+		await Bun.write(
+			staged,
+			`${header("main")}\n${vibeSpawn("EarlyVibe")}\n${late}\n${filler(256 * 1024 - late.length - 1)}\n`,
+		);
+		await fsp.rename(staged, r.at("main.jsonl"));
+		r.registry.unregister("Worker");
+		await r.ensure("main.jsonl");
+
+		expect(r.registry.get("Worker")?.status).toBe("parked");
+		expect(r.registry.get("EarlyVibe")).toBeUndefined();
+		expect(r.registry.get("LateVibe")).toBeUndefined();
+	});
+});
