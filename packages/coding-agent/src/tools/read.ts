@@ -2980,7 +2980,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						| undefined;
 					let emittedHashlineHeader = false;
 					const formatText = (text: string, startNum: number): string => {
-						const lineCount = countTextLines(text);
+						const lineCount =
+							rawSelector && !firstLineExceedsLimit && text.length > 0
+								? displayLines.length
+								: countTextLines(text);
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,

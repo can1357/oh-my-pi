@@ -66,7 +66,11 @@ describe("read truncation metadata", () => {
 		const result = persistedResult(await tool.execute("local-bytes", { path: "bytes.txt:raw:1-100" }));
 		const expectedBody = `${lines.slice(0, 49).join("\n")}\n`;
 		expect(textOutput(result)).toBe(expectedBody);
-		expect(result.details?.displayContent?.text).toBe(expectedBody);
+		expect(result.details?.displayContent).toEqual({
+			text: expectedBody,
+			startLine: 1,
+			lineNumbers: Array.from({ length: 49 }, (_, index) => index + 1),
+		});
 		expect(result.details?.truncation).toMatchObject({
 			truncated: true,
 			truncatedBy: "bytes",

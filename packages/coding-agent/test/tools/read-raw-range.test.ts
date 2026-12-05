@@ -13,6 +13,7 @@ import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/streaming-out
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 
 import { resultText as getTextOutput, toolSession } from "../helpers/Ucodingagen5";
+import { toolText } from "../helpers/tool-text";
 
 function makeSession(cwd: string, bridge?: ClientBridge) {
 	return toolSession(cwd, {
@@ -221,20 +222,37 @@ describe("read tool raw range exactness", () => {
 		expect(getTextOutput(await read(selector))).toBe(expected);
 	});
 
-	it("returns only a closed raw range from a newline-terminated file and counts its lines", async () => {
-		const lines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
-		await Bun.write(filePath, `${lines.join("\n")}\n`);
+	it.each(["disk", "in-memory"])("numbers only returned %s raw lines, including a real blank line", async source => {
+		const lines = Array.from({ length: 40 }, (_, index) => (index === 7 ? "" : `line ${index + 1}`));
+		const body = `${lines.join("\n")}\n`;
+		const target = source === "disk" ? filePath : "verbatim://fixture";
+		if (source === "disk") await Bun.write(filePath, body);
+		else registerBody(body);
 
-		const result = await read("raw:5-8");
-		expect(getTextOutput(result)).toBe(`${lines.slice(4, 8).join("\n")}\n`);
+		const result = await read("raw:5-8", target);
+		const text = `${lines.slice(4, 8).join("\n")}\n`;
+		expect(getTextOutput(result)).toBe(text);
+		expect(result.details?.displayContent).toEqual({ text, startLine: 5, lineNumbers: [5, 6, 7, 8] });
 		expect(result.details?.totalLines).toBe(40);
 
-		const last = await read("raw:-1");
+		const whole = await read("raw", target);
+		expect(getTextOutput(whole)).toBe(body);
+		expect(whole.details?.displayContent?.lineNumbers).toEqual(lines.map((_, index) => index + 1));
+
+		const last = await read("raw:-1", target);
 		expect(getTextOutput(last)).toBe("line 40\n");
 
-		const open = await read("raw:40-");
+		const open = await read("raw:40-", target);
 		expect(getTextOutput(open)).toBe("line 40\n");
 		expect(open.details?.totalLines).toBe(40);
+	});
+
+	it("does not show an expand hint for a raw range whose lines already fit", async () => {
+		const selector = "raw:2-13";
+		const result = await read(selector);
+		const rendered = toolText({ name: "read", args: { path: `${filePath}:${selector}` }, result });
+		expect(rendered).toMatch(/\b13 L13\b/);
+		expect(rendered).not.toContain("more line");
 	});
 
 	it("returns a closed raw range without a paging footer when the file is streamed", async () => {
@@ -243,6 +261,7 @@ describe("read tool raw range exactness", () => {
 
 		const result = await wrappedRead("raw:2-3", streamedFile);
 		expect(getTextOutput(result)).toBe("line 2\nline 3\n");
+		expect(result.details?.displayContent?.lineNumbers).toEqual([2, 3]);
 	});
 
 	it("reads an empty archive member verbatim in raw mode, matching an empty disk file", async () => {

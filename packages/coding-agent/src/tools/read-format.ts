@@ -482,9 +482,8 @@ export async function buildInMemoryTextResult(
 	let emittedHashlineHeader = false;
 	let seenLines: number[] | undefined;
 	let rawSeenLines: number[] | undefined;
-	const formatText = (content: string, startNum: number): string => {
+	const formatText = (content: string, startNum: number, lineCount = countTextLines(content)): string => {
 		startNum += (options.sourceStartLine ?? 1) - 1;
-		const lineCount = countTextLines(content);
 		details.displayContent = {
 			text: content,
 			startLine: startNum,
@@ -550,7 +549,7 @@ export async function buildInMemoryTextResult(
 		const endLineDisplay = startLineDisplay + Math.max(0, outputLines - 1);
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, outputLines);
-			outputText = formatText(truncation.content, startLineDisplay);
+			outputText = formatText(truncation.content, startLineDisplay, outputLines);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLineDisplay), startLineDisplay);
 		}
@@ -565,21 +564,17 @@ export async function buildInMemoryTextResult(
 				maxBytes,
 			},
 		};
-	} else if (!rawDisplay && userLimitedLines !== undefined && startLine + userLimitedLines < totalLines) {
+	} else if (allLines && userLimitedLines !== undefined && startLine + userLimitedLines < totalLines) {
 		const remaining = totalLines - (startLine + userLimitedLines);
 		const nextOffset = startLine + userLimitedLines + 1;
 
-		if (!allLines) {
-			rawSeenLines = contiguousLineNumbers(startLineDisplay, userLimitedLines);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
-		} else {
-			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
-		}
+		outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		outputText += `\n\n[${remaining} more lines in ${options.entityLabel}. Use :${nextOffset}- to continue]`;
 	} else {
 		if (!allLines) {
-			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
+			const lineCount = endLine - startLine;
+			rawSeenLines = contiguousLineNumbers(startLineDisplay, lineCount);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, selectedRange.length > 0 ? lineCount : 0);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}

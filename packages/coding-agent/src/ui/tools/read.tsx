@@ -11,7 +11,7 @@
  *
  * Terminal look: `read` (`src/ui/styles/tools/read.ts`), fed by {@link ReadTerm}.
  */
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import { countNewlines, formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
@@ -209,6 +209,16 @@ function ErrorText(props: { readonly message: string }): JSXNode {
 	return <text spans={[{ t: body, s: "error" }]} wrap="word" role="omp.tool.error" />;
 }
 
+/** Convert verbatim line terminators to row separators for read previews. */
+export function readPreviewText(details: ReadToolDetails | undefined): string | undefined {
+	if (!details?.displayContent) return undefined;
+	const { text, lineNumbers } = details.displayContent;
+	if (details.raw && text.endsWith("\n") && lineNumbers?.length === countNewlines(text)) {
+		return text.slice(0, text.endsWith("\r\n") ? -2 : -1);
+	}
+	return text;
+}
+
 /** One numbered code block of read content (gaps where numbers jump; `null` numbers dropped). */
 export function ContentCode(props: {
 	readonly content: string;
@@ -355,7 +365,7 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 			meta={firstLineTooLong ? { artifactError: details?.meta?.artifactError } : details?.meta}
 		/>
 	);
-	const content = details?.displayContent?.text ?? stripOutputNotice(resultText(result), details?.meta);
+	const content = readPreviewText(details) ?? stripOutputNotice(resultText(result), details?.meta);
 	const split = splitTarget(rawPath);
 	const warnings = readWarnings(details);
 	const mediaPath = details?.mediaPath;

@@ -29,7 +29,7 @@ import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 import { fileHref, fileNames } from "../tools/file-common";
-import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
+import { ContentCode, firstSelectorLine, readLinkPath, readPreviewText, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
@@ -542,7 +542,7 @@ export class ReadGroup {
 				...(details?.contentType ? { contentType: details.contentType } : {}),
 				...(hasContent
 					? {
-							contentText: display?.text ?? text,
+							contentText: readPreviewText(details) ?? text,
 							...(display?.startLine !== undefined ? { codeStartLine: display.startLine } : {}),
 							...(display?.lineNumbers ? { codeLineNumbers: display.lineNumbers } : {}),
 						}
