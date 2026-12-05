@@ -30,8 +30,8 @@ export class StencilCredential {
 			if (key) return key;
 			this.#storage ??= await discoverAuthStorage();
 			const oauth = await resolveSpotlightCloudOAuth(this.#storage);
-		if (oauth) return oauth.accessToken;
-		return isPublicStencilIssuer() ? await ternStencilToken() : null;
+			if (oauth) return oauth.accessToken;
+			return isPublicStencilIssuer() ? await ternStencilToken() : null;
 		}
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
 		if (fromEnv) return fromEnv;
