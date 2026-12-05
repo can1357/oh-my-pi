@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
-- Fixed resuming sessions of 8 MB or more being slow on Windows; they now load about 40% faster
+- Fixed resuming large sessions being slow on Windows
 
 ## [19.4.5] - 2026-12-05
 

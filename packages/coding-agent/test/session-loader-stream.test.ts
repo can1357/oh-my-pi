@@ -154,6 +154,16 @@ describe("visitEntriesFromFileStream", () => {
 		expect(malformed).toBe(1);
 	});
 
+	it("leaves records appended while visiting for the next load", async () => {
+		const file = writeTemp(`${HEADER_LINE}\n${msg("m1", "s1", "first")}\n`);
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => {
+			visited.push(entry);
+			if (entry.id === "m1") fs.appendFileSync(file, `${msg("m2", "m1", "appended")}\n`);
+		});
+		expect(ids(visited)).toEqual(["s1", "m1"]);
+	});
+
 	it("bounds visitor scans by physical records, including malformed lines", async () => {
 		const content = [HEADER_LINE, "{ bad one", "{ bad two", "{ bad three", msg("after-bad", "s1", "x")].join("\n");
 		expect(ids((await visit(content, { maxRecords: 2 })).visited)).toEqual(["s1"]);
