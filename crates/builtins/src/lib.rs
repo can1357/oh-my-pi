@@ -302,6 +302,12 @@ pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global
 /// same snapshot its `ps`/`pgrep` builtins use.
 #[cfg(feature = "util.procs")]
 pub use proc_snapshot::{ProcInfo, ProcessStatus};
+/// Whether a process a recorded parent pid names now is a later process at a
+/// recycled pid: by the kernel's fork numbers where both are known, else by
+/// start time. The ancestor walks of `pkill` and of an embedding shell's `kill`
+/// stop at it.
+#[cfg(feature = "util.procs")]
+pub use proc_snapshot::started_after;
 /// The OS process primitives under those snapshots. `omp-shell` builds its
 /// identity-pinned process references on them, so each platform query has one
 /// implementation.

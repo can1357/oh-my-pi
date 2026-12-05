@@ -618,6 +618,33 @@ pub mod sys {
 	// proc_pidinfo flavors missing from libc. Short BSD info is readable for
 	// other users; the unique identifier pins those records against PID reuse.
 	const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+	// The BSD record and the unique identifiers of one process, in one call.
+	const PROC_PIDT_BSDINFOWITHUNIQID: libc::c_int = 18;
+
+	/// XNU's `proc_uniqidentifierinfo` (`bsd/sys/proc_info_private.h`).
+	#[repr(C)]
+	struct UniqIdentifierInfo {
+		p_uuid:             [u8; 16],
+		p_uniqueid:         u64,
+		p_puniqueid:        u64,
+		p_idversion:        i32,
+		p_orig_ppidversion: i32,
+		p_reserve2:         u64,
+		p_reserve3:         u64,
+	}
+
+	/// XNU's `proc_bsdinfowithuniqid`, the answer to
+	/// `PROC_PIDT_BSDINFOWITHUNIQID`.
+	#[repr(C)]
+	struct BsdInfoWithUniqId {
+		pbsd:             libc::proc_bsdinfo,
+		p_uniqidentifier: UniqIdentifierInfo,
+	}
+
+	// XNU asserts the 56 bytes (`_Static_assert` in `proc_info_private.h`).
+	const _: () = assert!(size_of::<UniqIdentifierInfo>() == 56);
+	const _: () =
+		assert!(size_of::<BsdInfoWithUniqId>() == size_of::<libc::proc_bsdinfo>() + 56);
 
 	/// Capacity `proc_pidpath` needs (`PROC_PIDPATHINFO_MAXSIZE`).
 	pub const PATH_CAPACITY: usize = 4096;
@@ -714,6 +741,34 @@ pub mod sys {
 			)
 		};
 		(actual >= size_of::<libc::proc_bsdinfo>() as i32).then_some(info)
+	}
+
+	/// The BSD record of `pid` and its kernel unique id, read in one call
+	/// (`PROC_PIDT_BSDINFOWITHUNIQID`, in XNU since OS X 10.9), so a pid reused
+	/// between two reads cannot pair one process's start time with another's
+	/// id. The kernel checks the caller as for `PROC_PIDTBSDINFO`. `None` when
+	/// the call fails or returns less than the whole record.
+	pub fn bsdinfo_with_unique_id(
+		pid: i32,
+		include_zombies: bool,
+	) -> Option<(libc::proc_bsdinfo, u64)> {
+		if pid <= 0 {
+			return None;
+		}
+		// SAFETY: the record is C integers and arrays, valid when zeroed.
+		let mut info = unsafe { std::mem::zeroed::<BsdInfoWithUniqId>() };
+		// SAFETY: info is writable for the exact supplied size.
+		let actual = unsafe {
+			libc::proc_pidinfo(
+				pid,
+				PROC_PIDT_BSDINFOWITHUNIQID,
+				u64::from(include_zombies),
+				(&raw mut info).cast(),
+				size_of::<BsdInfoWithUniqId>() as i32,
+			)
+		};
+		(actual >= size_of::<BsdInfoWithUniqId>() as i32)
+			.then_some((info.pbsd, info.p_uniqidentifier.p_uniqueid))
 	}
 
 	/// Darwin's 64-bit `struct kinfo_proc` (arm64 and x86_64) as raw bytes;
@@ -896,13 +951,17 @@ mod proc_snapshot {
 
 	#[derive(Clone)]
 	pub struct ProcInfo {
-		pid:      i32,
-		info:     libc::proc_bsdinfo,
+		pid:       i32,
+		info:      libc::proc_bsdinfo,
+		// Pin full records with the kernel unique process ID, read in the same
+		// call as the BSD record; `None` for short records, which pin by
+		// `short_id` (`live_info` fails closed without either).
+		unique_id: Option<u64>,
 		// Pin short records with the unique process ID; zero means the ID was
 		// unavailable (display only).
-		short_id: Option<u64>,
-		task:     Option<libc::proc_taskinfo>,
-		args:     Vec<String>,
+		short_id:  Option<u64>,
+		task:      Option<libc::proc_taskinfo>,
+		args:      Vec<String>,
 	}
 
 	#[allow(
@@ -915,10 +974,11 @@ mod proc_snapshot {
 		}
 
 		fn from_pid(pid: i32) -> Option<Self> {
-			if let Some(info) = sys::bsdinfo_including_zombies(pid) {
+			if let Some((info, unique_id)) = sys::bsdinfo_with_unique_id(pid, true) {
 				return Some(Self {
 					pid,
 					info,
+					unique_id: Some(unique_id),
 					short_id: None,
 					task: read_taskinfo(pid),
 					args: sys::args(pid),
@@ -941,6 +1001,7 @@ mod proc_snapshot {
 			Some(Self {
 				pid,
 				info,
+				unique_id: None,
 				short_id: Some(short_id.unwrap_or(0)),
 				task: None,
 				args: Vec::new(),
@@ -953,14 +1014,22 @@ mod proc_snapshot {
 				return (id != 0 && sys::unique_id(self.pid()) == Some(id))
 					.then(|| bsdinfo_from_short(&short));
 			}
-			let info = sys::bsdinfo_including_zombies(self.pid())?;
+			let unique_id = self.unique_id?;
+			let (info, live_id) = sys::bsdinfo_with_unique_id(self.pid(), true)?;
 			(info.pbi_start_tvsec == self.info.pbi_start_tvsec
-				&& info.pbi_start_tvusec == self.info.pbi_start_tvusec)
+				&& info.pbi_start_tvusec == self.info.pbi_start_tvusec
+				&& live_id == unique_id)
 				.then_some(info)
 		}
 
 		pub const fn pid(&self) -> i32 {
 			self.pid
+		}
+
+		/// The kernel's unique process id, when it could be read: a count of
+		/// forks, so a step of the wall clock cannot reorder two processes by it.
+		pub fn unique_id(&self) -> Option<u64> {
+			self.unique_id.or(self.short_id.filter(|id| *id != 0))
 		}
 
 		pub fn ppid(&self) -> Option<i32> {
@@ -1294,9 +1363,12 @@ mod proc_snapshot {
 
 	#[cfg(test)]
 	mod tests {
-		use std::time::{Duration, Instant};
+		use std::{
+			process::Command,
+			time::{Duration, Instant},
+		};
 
-		use super::{CpuTimes, ProcInfo};
+		use super::{CpuTimes, ProcInfo, ProcessStatus};
 
 		fn process_cpu() -> Duration {
 			ProcInfo::from_pid(std::process::id() as i32)
@@ -1330,6 +1402,69 @@ mod proc_snapshot {
 				delta.abs_diff(usage_delta) < Duration::from_millis(40).max(usage_delta / 4),
 				"process CPU time {delta:?} differs from getrusage {usage_delta:?}"
 			);
+		}
+
+		#[test]
+		fn pin_tracks_live_child_and_rejects_mismatched_unique_id() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).expect("child pid fits in i32");
+			let process = ProcInfo::from_pid(child_pid).expect("snapshot live child");
+
+			assert_eq!(process.status(), ProcessStatus::Running);
+			assert!(process.live_info().is_some());
+			assert!(process.unique_id.is_some());
+
+			// Same pid and wall-clock start time, different kernel unique ID
+			// (the state after PID reuse across a clock rollback).
+			let mut wrong_id = process.clone();
+			wrong_id.unique_id = wrong_id.unique_id.map(|id| id.wrapping_add(1));
+			assert!(wrong_id.live_info().is_none());
+			assert_eq!(wrong_id.status(), ProcessStatus::Exited);
+			assert!(!wrong_id.signal(0, None));
+
+			// A full record whose unique ID was unavailable fails closed too.
+			let mut missing_id = process.clone();
+			missing_id.unique_id = None;
+			assert!(missing_id.live_info().is_none());
+			assert_eq!(missing_id.status(), ProcessStatus::Exited);
+			assert!(!missing_id.signal(0, None));
+
+			// Once the child exits and is reaped, the handle reads exited.
+			let _ = child.kill();
+			let _ = child.wait();
+			assert!(process.live_info().is_none());
+			assert_eq!(process.status(), ProcessStatus::Exited);
+			assert!(!process.signal(0, None));
+		}
+
+		/// `PROC_PIDT_BSDINFOWITHUNIQID` gives, in one call, the start time
+		/// `PROC_PIDTBSDINFO` gives and the unique id `PROC_PIDUNIQIDENTIFIERINFO`
+		/// gives, for this process and for a child it spawned.
+		#[test]
+		fn one_call_reads_the_start_time_and_unique_id_of_the_two_flavors() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).expect("child pid fits in i32");
+			let own_pid = i32::try_from(std::process::id()).expect("own pid fits in i32");
+			for pid in [own_pid, child_pid] {
+				let (info, id) =
+					super::sys::bsdinfo_with_unique_id(pid, true).expect("the combined read");
+				let bsd = super::sys::bsdinfo_including_zombies(pid).expect("the BSD read");
+				assert_eq!(info.pbi_pid, bsd.pbi_pid, "pid {pid}");
+				assert_eq!(
+					(info.pbi_start_tvsec, info.pbi_start_tvusec),
+					(bsd.pbi_start_tvsec, bsd.pbi_start_tvusec),
+					"start time of pid {pid}"
+				);
+				assert_eq!(Some(id), super::sys::unique_id(pid), "unique id of pid {pid}");
+			}
+			let _ = child.kill();
+			let _ = child.wait();
 		}
 	}
 }
@@ -2141,6 +2276,23 @@ pub struct HostProcesses {
 	pub pgids: smallvec::SmallVec<[i32; 16]>,
 }
 
+/// Whether a process that a pid recorded as another's parent names now started
+/// after it, which makes it a later process at a recycled pid: a real parent
+/// existed before its child's fork.
+///
+/// Each side is `(fork, start)`. `fork` is the kernel's count of forks at which
+/// the process was made, where it numbers them (macOS: the unique process id).
+/// When both are known they decide, as a step of the wall clock cannot reorder
+/// them. Otherwise the platform start times decide, and equal ones are not
+/// "after": a fork within one clock tick gives parent and child the same.
+#[must_use]
+pub const fn started_after(parent: (Option<u64>, u64), child: (Option<u64>, u64)) -> bool {
+	match (parent.0, child.0) {
+		(Some(parent_fork), Some(child_fork)) => parent_fork > child_fork,
+		_ => parent.1 > child.1,
+	}
+}
+
 /// One process as the chain walk sees it.
 ///
 /// Keeping the walk over this rather than over [`ProcInfo`] lets the recycling
@@ -2151,9 +2303,25 @@ pub struct HostProcesses {
 struct ChainNode {
 	ppid:  Option<i32>,
 	pgid:  Option<i32>,
-	/// Platform start time. Monotonic on all three supported platforms, so a
-	/// larger value means the process started later.
+	/// Platform start time: a larger value means the process started later
+	/// (a step of the wall clock can break that on macOS, which `fork` then
+	/// settles).
 	start: u64,
+	/// The kernel's count of forks at which the process was made, where it
+	/// numbers them (macOS: the unique process id). A step of the wall clock
+	/// can reorder `start`, never this.
+	fork:  Option<u64>,
+}
+
+/// The kernel's fork number of `process`, where it numbers forks.
+#[cfg(target_os = "macos")]
+fn fork_order(process: &ProcInfo) -> Option<u64> {
+	process.unique_id()
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn fork_order(_process: &ProcInfo) -> Option<u64> {
+	None
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -2194,6 +2362,7 @@ impl HostProcesses {
 					ppid:  process.ppid(),
 					pgid:  process.group_id(),
 					start: process.start_time(),
+					fork:  fork_order(process),
 				})
 		})
 	}
@@ -2207,7 +2376,9 @@ impl HostProcesses {
 	/// immunity to an unrelated process. A real parent cannot have started after
 	/// its child, so a later start time identifies the impostor. Equal start times
 	/// are accepted, since a `fork` within one clock tick is indistinguishable at
-	/// this resolution.
+	/// this resolution. Where the kernel numbers forks (macOS), both processes'
+	/// numbers decide instead: a step of the wall clock can give a real parent
+	/// the later start time, or an impostor the earlier one.
 	fn walk(self_pid: i32, lookup: impl Fn(i32) -> Option<ChainNode>) -> Self {
 		let mut pids = smallvec::SmallVec::new();
 		let mut pgids = smallvec::SmallVec::new();
@@ -2232,7 +2403,7 @@ impl HostProcesses {
 			let Some(found) = lookup(parent) else {
 				break;
 			};
-			if found.start > current.start {
+			if started_after((found.fork, found.start), (current.fork, current.start)) {
 				break;
 			}
 			pids.push(parent);
@@ -2246,7 +2417,9 @@ impl HostProcesses {
 mod tests {
 	use super::{HostProcesses, ProcInfo};
 
-	use super::{ChainNode, macos_pid_buffer_size, parse_procargs2, procargs2_env};
+	use super::{
+		ChainNode, fork_order, macos_pid_buffer_size, parse_procargs2, procargs2_env, started_after,
+	};
 
 	#[test]
 	fn macos_pid_buffer_size_preserves_count_and_checks_byte_capacity() {
@@ -2418,8 +2591,66 @@ mod tests {
 			nodes
 				.iter()
 				.find(|(candidate, ..)| *candidate == pid)
-				.map(|(_, ppid, pgid, start)| ChainNode { ppid: *ppid, pgid: *pgid, start: *start })
+				.map(|(_, ppid, pgid, start)| ChainNode {
+					ppid:  *ppid,
+					pgid:  *pgid,
+					start: *start,
+					fork:  None,
+				})
 		}
+	}
+
+	/// Where the kernel numbers forks (macOS), the numbers decide the chain, not
+	/// the start times a step of the wall clock can reorder: a real parent whose
+	/// start time reads later than its child's is followed, and an impostor
+	/// forked after us is not, whatever its start time says.
+	#[test]
+	fn fork_numbers_decide_the_chain_where_the_kernel_has_them() {
+		let node = |ppid: Option<i32>, pgid: i32, start: u64, fork: Option<u64>| {
+			Some(ChainNode { ppid, pgid: Some(pgid), start, fork })
+		};
+		// 42 is our real parent, forked first; the clock was set back after it
+		// started, so its start time reads later than ours.
+		let host = HostProcesses::walk(100, |pid| match pid {
+			100 => node(Some(42), 7, 50, Some(900)),
+			42 => node(Some(1), 9, 90, Some(500)),
+			1 => node(None, 1, 0, Some(1)),
+			_ => None,
+		});
+		assert_eq!(host.pids.as_slice(), [100, 42, 1], "a real parent is followed through a clock step");
+
+		// 42 is a recycled pid: forked after us, though its start time reads
+		// earlier than ours.
+		let host = HostProcesses::walk(100, |pid| match pid {
+			100 => node(Some(42), 7, 50, Some(500)),
+			42 => node(Some(1), 9, 10, Some(900)),
+			_ => None,
+		});
+		assert_eq!(host.pids.as_slice(), [100], "a later-forked impostor must not join the chain");
+
+		// With one number missing the start times decide, as on other platforms.
+		let host = HostProcesses::walk(100, |pid| match pid {
+			100 => node(Some(42), 7, 50, Some(500)),
+			42 => node(Some(1), 9, 90, None),
+			_ => None,
+		});
+		assert_eq!(host.pids.as_slice(), [100], "without both numbers a later start time is an impostor");
+	}
+
+	/// The rule `walk` and the shell's `kill` guard stop at: fork numbers where
+	/// both are known, else start times.
+	#[test]
+	fn started_after_orders_by_fork_numbers_where_both_are_known() {
+		// A real parent forked first whose start time reads later than its
+		// child's, as after the clock was set back.
+		assert!(!started_after((Some(500), 90), (Some(900), 50)), "an earlier fork number is not later");
+		// A recycled pid forked after the child, whatever its start time says.
+		assert!(started_after((Some(900), 10), (Some(500), 50)), "a later fork number is later");
+		// With a number missing, the start times decide.
+		assert!(started_after((None, 90), (Some(500), 50)), "without both numbers a later start is later");
+		assert!(!started_after((Some(500), 10), (None, 50)), "without both numbers an earlier start is not");
+		// A fork within one clock tick: an equal start time is not later.
+		assert!(!started_after((None, 50), (None, 50)), "an equal start time is not later");
 	}
 
 	/// The case presence alone cannot catch: our recorded parent exited and its pid
@@ -2531,7 +2762,10 @@ mod tests {
 		};
 		let candidate = all.iter().find(|process| process.pid() == next);
 		let younger = match (last_entry, candidate) {
-			(Some(child), Some(parent)) => parent.start_time() > child.start_time(),
+			(Some(child), Some(parent)) => started_after(
+				(fork_order(parent), parent.start_time()),
+				(fork_order(child), child.start_time()),
+			),
 			_ => false,
 		};
 		assert!(

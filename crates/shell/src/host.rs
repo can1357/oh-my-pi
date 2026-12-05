@@ -965,7 +965,9 @@ pub fn check_signal_target(pid: i32) -> io::Result<()> {
 
 /// This process and its ancestors with their process groups, nearest first.
 /// A recorded parent is followed only while it started no later than its
-/// child: a younger process holding the number is a recycled pid.
+/// child ([`crate::sys::proc::ProcInfo::started_after`]: by the kernel's fork
+/// numbers where both are known, on macOS, else by start time): a younger
+/// process holding the number is a recycled pid.
 #[cfg(unix)]
 fn protected_processes() -> Vec<(i32, i32)> {
 	let Ok(me) = i32::try_from(std::process::id()) else {
@@ -985,7 +987,7 @@ fn protected_processes() -> Vec<(i32, i32)> {
 		let Some(parent) = crate::sys::proc::info(cur.ppid) else {
 			break;
 		};
-		if parent.start > cur.start {
+		if parent.started_after(&cur) {
 			break;
 		}
 		chain.push((parent.pid, parent.pgid));
