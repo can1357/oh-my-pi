@@ -120,14 +120,19 @@ describe("local text in omp's request-dump path", () => {
 		["an overflow phrase", "prompt is too long"],
 		// The rate-limit reason raised the wait to the capacity backoff.
 		["a capacity marker", "MODEL_CAPACITY_EXHAUSTED"],
-	])("retries a decode-fault 400 as the plain path does when the logs path carries %s", async (_label, localText) => {
-		const reply = (n: number) => (n === 1 ? Response.json(DECODE_FAULT_BODY, { status: 400 }) : recoveredResponse());
-		const plain = await promptWithDumpsUnder("plain", reply);
-		expect(plain).toMatchObject({ requests: 2, stopReason: "stop" });
-		expect(plain.retryDelays).toHaveLength(1);
+	])(
+		"retries a decode-fault 400 as the plain path does when the logs path carries %s",
+		async (_label, localText) => {
+			const reply = (n: number) =>
+				n === 1 ? Response.json(DECODE_FAULT_BODY, { status: 400 }) : recoveredResponse();
+			const plain = await promptWithDumpsUnder("plain", reply);
+			expect(plain).toMatchObject({ requests: 2, stopReason: "stop" });
+			expect(plain.retryDelays).toHaveLength(1);
 
-		expect(await promptWithDumpsUnder(localText, reply)).toEqual(plain);
-	}, 30_000);
+			expect(await promptWithDumpsUnder(localText, reply)).toEqual(plain);
+		},
+		30_000,
+	);
 
 	it.each([
 		["no decision text", "plain"],
@@ -135,9 +140,15 @@ describe("local text in omp's request-dump path", () => {
 		["a concurrency cap", "Concurrent requests limit reached"],
 		["an empty-response marker", "thought-only response without final output"],
 		["a decode-fault marker", "floating point nan detected in generation"],
-	])("fails a request-validation 400 at once when the logs path carries %s", async (_label, localText) => {
-		const outcome = await promptWithDumpsUnder(localText, () => Response.json(INVALID_REQUEST_BODY, { status: 400 }));
+	])(
+		"fails a request-validation 400 at once when the logs path carries %s",
+		async (_label, localText) => {
+			const outcome = await promptWithDumpsUnder(localText, () =>
+				Response.json(INVALID_REQUEST_BODY, { status: 400 }),
+			);
 
-		expect(outcome).toEqual({ requests: 1, retryDelays: [], stopReason: "error" });
-	}, 30_000);
+			expect(outcome).toEqual({ requests: 1, retryDelays: [], stopReason: "error" });
+		},
+		30_000,
+	);
 });

@@ -2928,9 +2928,7 @@ export class TurnRecovery {
 		this.#retryAttempt++;
 		const abortText = AIError.errorClassificationText(message);
 		this.#genericAbortStreak =
-			abortText !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, abortText)
-				? this.#genericAbortStreak + 1
-				: 0;
+			abortText !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, abortText) ? this.#genericAbortStreak + 1 : 0;
 
 		// Create retry promise on first attempt so waitForRetry() can await it
 		// Ensure only one promise exists (avoid orphaned promises from concurrent calls)
