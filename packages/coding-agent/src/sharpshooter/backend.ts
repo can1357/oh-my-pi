@@ -90,6 +90,7 @@ export const sharpshooterBackend: MemoryBackend = {
 				sessionId: session.sessionId,
 				getSessionProvider: () => session.model?.provider,
 				usageLedger: session.sessionManager,
+				getObfuscator: () => session.obfuscator,
 			});
 			try {
 				const unsubscribe = session.subscribe(event => {
@@ -153,6 +154,7 @@ export const sharpshooterBackend: MemoryBackend = {
 			getSessionProvider: () => session.model?.provider,
 			force: true,
 			usageLedger: session.sessionManager,
+			obfuscator: session.obfuscator,
 		});
 	},
 

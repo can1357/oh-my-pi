@@ -1350,6 +1350,8 @@ export class VibeSessionRegistry {
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
+			inheritedNamedSecrets: session.getNamedSecrets?.(),
+			inheritedSecretKeyDir: session.secretKeyDir,
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,
 			contextFiles: session.contextFiles,

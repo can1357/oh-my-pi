@@ -39,6 +39,10 @@ async function coordinatorFor(runtime: SlashCommandRuntime): Promise<SecurityCoo
 		rootSessionId: runtime.session.getSpawnRootSessionId(),
 		agentId: runtime.session.getAgentId(),
 		asyncJobManager: runtime.session.asyncJobManager,
+		inheritedNamedSecrets: runtime.session.obfuscator
+			? [...runtime.session.obfuscator.getNamedSecrets(), ...runtime.session.obfuscator.exportDynamicMappings()]
+			: undefined,
+		inheritedSecretKeyDir: runtime.session.secretKeyDir,
 	});
 }
 
