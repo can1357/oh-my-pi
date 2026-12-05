@@ -4444,11 +4444,14 @@ export class SessionManager {
 		return lazyImageDataSync(this.#blobs, data);
 	}
 
-	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries. */
+	/** Strip stale OpenAI Responses replay metadata from loaded assistant entries, replaced drafts included. */
 	sanitizeLoadedOpenAIResponsesReplayMetadata(): boolean {
 		let changed = false;
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			// A replaced draft goes back into the model context as the assistant turn it was.
+			if ((entry.type !== "message" && entry.type !== "replaced_draft") || entry.message.role !== "assistant") {
+				continue;
+			}
 			const sanitized = sanitizeRehydratedOpenAIResponsesAssistantMessage(entry.message);
 			if (sanitized === entry.message) continue;
 

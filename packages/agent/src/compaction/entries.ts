@@ -1,4 +1,10 @@
-import type { ImageContent, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	MessageAttribution,
+	ServiceTierByFamily,
+	TextContent,
+} from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "../types";
 
 export interface SessionEntryBase {
@@ -131,6 +137,16 @@ export interface ResetBoundaryEntry extends SessionEntryBase {
 	type: "reset_boundary";
 }
 
+/**
+ * A final reply that `advisor.syncEnd` replaced before the user saw it. It stays in
+ * the model context as the assistant turn it was, so summaries must see it too: the
+ * advisor notes and rewrite after it refer to it.
+ */
+export interface ReplacedDraftEntry extends SessionEntryBase {
+	type: "replaced_draft";
+	message: AssistantMessage;
+}
+
 export interface CustomCompactionSessionEntries {}
 
 export type SessionEntry =
@@ -148,6 +164,7 @@ export type SessionEntry =
 	| SessionInitEntry
 	| ModeChangeEntry
 	| ResetBoundaryEntry
+	| ReplacedDraftEntry
 	| CustomCompactionSessionEntries[keyof CustomCompactionSessionEntries];
 
 export interface ReadonlySessionManager {

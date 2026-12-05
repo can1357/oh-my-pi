@@ -21,6 +21,7 @@ import type {
 	SessionEntry,
 	SessionMessageEntry,
 	SessionModelUsageEntry,
+	SessionReplacedDraftEntry,
 	SessionServiceTierChangeEntry,
 	SessionTypedEntry,
 	SnapcompactCompactionStats,
@@ -95,6 +96,14 @@ function isModelUsage(entry: SessionEntry): entry is SessionModelUsageEntry {
 	if (entry.type !== "model_usage") return false;
 	const usageEntry = entry as SessionModelUsageEntry;
 	return typeof usageEntry.id === "string" && usageEntry.id.length > 0;
+}
+
+/** A draft `advisor.syncEnd` replaced: a billed request, though the rewrite after it answers the user. */
+function isReplacedDraft(entry: SessionEntry): entry is SessionReplacedDraftEntry {
+	if (entry.type !== "replaced_draft") return false;
+	const draftEntry = entry as SessionReplacedDraftEntry;
+	if (typeof draftEntry.id !== "string" || draftEntry.id.length === 0) return false;
+	return draftEntry.message?.role === "assistant";
 }
 
 /**
@@ -326,7 +335,7 @@ export function resolveUsageTotal(usage: UsageBucketView | null | undefined): nu
 function extractStats(
 	sessionFile: string,
 	folder: string,
-	entry: SessionMessageEntry,
+	entry: SessionMessageEntry | SessionReplacedDraftEntry,
 	currentServiceTier: ServiceTierByFamily | undefined,
 	agentType: AgentType,
 ): MessageStatsInput | null {
@@ -450,7 +459,10 @@ function extractModelUsageStats(
 }
 
 /** Message timestamp, falling back to the entry's ISO timestamp, then 0. */
-function coerceEntryTimestamp(timestamp: number | undefined, entry: SessionMessageEntry): number {
+function coerceEntryTimestamp(
+	timestamp: number | undefined,
+	entry: SessionMessageEntry | SessionReplacedDraftEntry,
+): number {
 	// A stored zero is the "no timestamp" sentinel, not 1970: fall through to
 	// the entry envelope so a recoverable ISO time still selects its tariff.
 	if (typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0) return timestamp;
@@ -912,6 +924,14 @@ export async function parseSessionFile(
 		if (isModelUsage(entry)) {
 			const modelUsageStats = inheritedCall ? null : extractModelUsageStats(sessionPath, folder, entry, agentType);
 			if (modelUsageStats) stats.push(modelUsageStats);
+			return;
+		}
+		if (isReplacedDraft(entry)) {
+			// Text-only and not the reply: no tool calls to record, and the rewrite takes the user's reply link.
+			const draftStats = inheritedCall
+				? null
+				: extractStats(sessionPath, folder, entry, currentServiceTier, agentType);
+			if (draftStats) stats.push(draftStats);
 			return;
 		}
 		if (isAssistantMessage(entry)) {

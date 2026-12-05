@@ -929,6 +929,22 @@
       display: block;
     }
 
+    /* A draft advisor.syncEnd replaced: one muted line, the draft behind it */
+    .replaced-draft-label {
+      color: var(--muted);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .replaced-draft-content {
+      display: none;
+      margin-top: 8px;
+    }
+
+    .replaced-draft.expanded .replaced-draft-content {
+      display: block;
+    }
+
     .branch-summary {
       background: color-mix(in srgb, var(--customMessageBg, var(--container-bg)) 70%, var(--body-bg));
       border: 1px solid var(--hairline);

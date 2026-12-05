@@ -113,6 +113,18 @@ export interface SessionMessageEntry {
 	message: AssistantMessage | { role: "user" | "toolResult" };
 }
 
+/**
+ * A final reply `advisor.syncEnd` replaced before the user saw it. Its request was
+ * billed like any reply; the rewrite after it is the reply the user got.
+ */
+export interface SessionReplacedDraftEntry {
+	type: "replaced_draft";
+	id: string;
+	parentId: string | null;
+	timestamp: string;
+	message: AssistantMessage;
+}
+
 export interface SessionServiceTierChangeEntry {
 	type: "service_tier_change";
 	id: string;
@@ -169,6 +181,7 @@ export interface SessionTypedEntry {
 export type SessionEntry =
 	| SessionHeader
 	| SessionMessageEntry
+	| SessionReplacedDraftEntry
 	| SessionServiceTierChangeEntry
 	| SessionModelUsageEntry
 	| SessionCustomEntry
