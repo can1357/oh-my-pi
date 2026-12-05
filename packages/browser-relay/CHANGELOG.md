@@ -16,7 +16,13 @@
 
 ### Fixed
 
+### Unreleased
+
+- Routed overlay Open and Stop by the tab's current session owner ([#21820](https://github.com/can1357/oh-my-pi/pull/21820) by [@jchanghong023](https://github.com/jchanghong023)).
 - Tabs that open a PDF or another extension’s page no longer stay hidden until their URL changes. Once the page loads, omp reports the tab’s destination to the agent.
+### Fixed
+
+- Page overlay Stop and Open now target the chat that currently owns the tab after a new chat takes it over.
 
 ## [19.4.0] - 2026-11-30
 
