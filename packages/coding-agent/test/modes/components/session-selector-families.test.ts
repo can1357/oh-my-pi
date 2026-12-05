@@ -121,6 +121,22 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
+	it("dates a family's row by its newest branch when it stands for the older current session", () => {
+		const selector = mountSessionSelector({
+			sessions: ALL,
+			currentSessionPath: first.path,
+			now: () => Date.parse("2024-01-01T13:00:00Z"),
+		});
+		try {
+			const screen = selector.screen();
+			// `first` (11:00) stands for the family; `second` (12:00) moved last. A regression dates it by `first`.
+			expect(rows(selector).map(row => row.id)).toEqual(["fresh", "first", "kept"]);
+			expect(screen).toContain("4 branches · latest 1h ago");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
 	it("tells a retry from its parent by the reply, since both end on the same prompt", () => {
 		const retried = sessionEntry("retried", "retried title", "2024-01-01T12:00:00Z", {
 			parentSessionPath: base.path,

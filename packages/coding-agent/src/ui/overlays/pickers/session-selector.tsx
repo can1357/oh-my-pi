@@ -1046,7 +1046,10 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	 * ago`). The row stands for the family; Enter resumes that newest branch.
 	 */
 	const familyPassage = (session: SessionSelectorEntry, hidden: number, at: number): Passage => {
-		const age = pickerAge(session.modified.getTime(), at);
+		// The row may stand for an older member (the current session): `latest` is the family's newest.
+		const root = families()?.familyOf.get(session.path);
+		const newest = (root === undefined ? undefined : familyHeadings().get(root)?.newest) ?? session;
+		const age = pickerAge(newest.modified.getTime(), at);
 		const text = `${hidden + 1} branches · latest ${age === "now" ? "just now" : `${age} ago`}`;
 		return { text, hits: [], spans: [{ t: text }] };
 	};
@@ -1169,7 +1172,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						? {
 								heading: {
 									title: replaceTabs(sessionLabel(session)),
-									detail: familyPassage(root.newest, root.count - 1, at).text,
+									detail: familyPassage(session, root.count - 1, at).text,
 								},
 							}
 						: {}),
