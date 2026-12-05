@@ -1285,8 +1285,9 @@ export class AdvisorRuntime {
 					// finalTurns stays accurate for backlog accounting and their raw
 					// messages join the bounded re-render. On the initial round the
 					// popped batch stays bounded exactly as dispatched — later arrivals
-					// remain queued and ship as their own subsequent batch.
-					if (round > 0) {
+					// remain queued and ship as their own subsequent batch. A superseded
+					// batch is held, not reviewed: what arrived since stays queued too.
+					if (round > 0 && !this.#superseded) {
 						const lateItems = this.#pending.splice(0);
 						initial.push(...lateItems);
 						turns += lateItems.reduce((sum, b) => sum + b.turns, 0);
@@ -1329,6 +1330,12 @@ export class AdvisorRuntime {
 			// Overflow-recovery batches retry exactly the bounded batch that
 			// overflowed; pending updates stay queued behind them.
 			if (recoveringOverflow) break;
+
+			// A superseded batch is held, not reviewed: deltas queued after the
+			// supersede (the held final reply's review, under `advisor.syncEnd`) stay
+			// queued, so the drain sends them with the held batch folded in front
+			// instead of holding them with it.
+			if (this.#superseded) break;
 
 			// On the final round stop here — any late arrivals would ship without
 			// a subsequent maintainContext budget check. Leave them in #pending for
