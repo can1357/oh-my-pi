@@ -263,19 +263,20 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 			continue;
 		}
 		const root = byPath.get(rootPath)!;
-		// A pinned member keeps its own row: an unfolded family opens where its first unpinned member stands.
+		const family = members.get(root)!;
+		if (open.has(rootPath)) {
+			// An unfolded family opens whole where its first unpinned member stands, its pinned members in it.
+			if (keep(session) && !family.every(keep)) continue;
+			const tree = trees?.get(rootPath);
+			if (!tree || !placeTree(tree, family)) placeSessions(root);
+			continue;
+		}
 		if (keep(session)) {
 			placed.add(session);
 			rows.push(session);
 			continue;
 		}
-		if (open.has(rootPath)) {
-			const tree = trees?.get(rootPath);
-			if (!tree || !placeTree(tree, members.get(root)!)) placeSessions(root);
-			continue;
-		}
 		// Recency order: the first unkept member seen is the newest.
-		const family = members.get(root)!;
 		const shown = family.find(member => member.path === current && !keep(member)) ?? session;
 		let hidden = 0;
 		for (const member of family) {

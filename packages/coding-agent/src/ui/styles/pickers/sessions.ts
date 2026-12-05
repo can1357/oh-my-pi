@@ -212,10 +212,21 @@ function listRows(
 	const ids: (string | undefined)[] = [];
 	const sessions = term.sessions;
 	const showDetails = budget >= 2;
-	/** Lines drawn above a row: its family heading and the splits it leads out of. */
-	const contextLines = (row: SessionsLookRow): number =>
-		(row.heading ? 1 + Number(showDetails) : 0) +
-		(row.splits?.reduce((sum, split) => sum + 1 + Number(showDetails && Boolean(split.detail)), 0) ?? 0);
+	/** Line counts of what is drawn above a row, top to bottom: its family heading, then each split it leads out of. */
+	const contextGroups = (row: SessionsLookRow): number[] => [
+		...(row.heading ? [1 + Number(showDetails)] : []),
+		...(row.splits ?? []).map(split => 1 + Number(showDetails && Boolean(split.detail))),
+	];
+	/**
+	 * How many of `groups` stay above the selected row when only `room` lines are left: a row taller than the list
+	 * keeps its own lines and the context nearest them, dropping whole groups (a split keeps its label) from the top.
+	 */
+	const keptGroups = (groups: readonly number[], room: number): number => {
+		let lines = groups.reduce((sum, size) => sum + size, 0);
+		let drop = 0;
+		while (lines > room && drop < groups.length) lines -= groups[drop++]!;
+		return groups.length - drop;
+	};
 	const selectedIndex = Math.max(
 		0,
 		sessions.findIndex(row => row.path === selectedId),
@@ -240,9 +251,9 @@ function listRows(
 		i => {
 			const row = at(i);
 			const main = 1 + Number(showDetails && Boolean(row.detail));
-			const context = contextLines(row);
-			// The selected row's context gives way to its own lines when it would not fit (see below).
-			return main + (i === selectedIndex ? Math.min(context, Math.max(0, budget - main)) : context);
+			const groups = contextGroups(row);
+			const kept = i === selectedIndex ? groups.slice(groups.length - keptGroups(groups, budget - main)) : groups;
+			return main + kept.reduce((sum, size) => sum + size, 0);
 		},
 	);
 	if (last?.start !== start || last.key !== key) state.set({ start, key });
@@ -266,27 +277,34 @@ function listRows(
 	};
 	for (let i = start; i < end; i++) {
 		const row = at(i);
-		// The family heading and the splits the row leads out of, drawn above it.
-		const context: string[] = [];
+		// The family heading and the splits the row leads out of, drawn above it, one group each.
+		const context: string[][] = [];
 		if (row.heading) {
 			const heading = row.heading;
-			context.push(`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`);
-			if (showDetails) context.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
+			const group = [`  ${theme.style("strong", truncate(heading.title, rowWidth - gutter))}`];
+			if (showDetails) group.push(`  ${dim(truncate(heading.detail, rowWidth - gutter))}`);
+			context.push(group);
 		}
 		// A family's tree sits indented under its heading.
 		const indent = row.shape ? "  " : "";
 		for (const split of row.splits ?? []) {
 			const guide = graphRow(theme, split.shape.cells, false, true);
-			context.push(`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`);
+			const group = [`    ${guide}${truncate(split.label, rowWidth - 4 - visibleWidth(guide))}`];
 			if (showDetails && split.detail) {
 				const below = laneGuide(theme, split.shape);
-				context.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
+				group.push(`    ${below}${dim(truncate(split.detail, rowWidth - 4 - visibleWidth(below)))}`);
 			}
+			context.push(group);
 		}
-		// A selected row taller than the list keeps its own lines and the context nearest them.
 		const own = 1 + Number(showDetails && Boolean(row.detail));
-		const kept = i === selectedIndex ? Math.min(context.length, Math.max(0, budget - own)) : context.length;
-		for (const line of context.slice(context.length - kept)) {
+		const kept =
+			i === selectedIndex
+				? keptGroups(
+						context.map(group => group.length),
+						budget - own,
+					)
+				: context.length;
+		for (const line of context.slice(context.length - kept).flat()) {
 			rows.push(line);
 			ids.push(row.id);
 		}
