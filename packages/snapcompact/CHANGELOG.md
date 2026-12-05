@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Snapcompact frame shapes now follow the catalog's classification of the reading model instead of matching its id: every catalog model keeps its shape, and a custom model gets its lineage's (one classified as Gemini gets Gemini's 2048px frames) ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

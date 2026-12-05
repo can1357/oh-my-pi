@@ -392,8 +392,12 @@ describe("shape resolution", () => {
 		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
 		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
 		[bedrockHaiku, { frameTokenEstimate: 1521 }],
-		// A built model's identity wins over re-parsing its id.
+		// A built model's identity wins over re-parsing its id, for its shape as for its price.
 		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		[
+			{ ...compat("house-vision-model"), identity: { class: "gemini", revision: "3.5.0" } },
+			{ cellHeight: 22, frameSize: 2048, frameTokenEstimate: 1120 },
+		],
 		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
 		[
 			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
@@ -443,6 +447,11 @@ describe("shape resolution", () => {
 		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
 		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
 		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		// A GLM row the taxonomy leaves unclassified, on Bedrock's Anthropic-family wire: the residue
+		// rule keeps GLM's grid instead of the wire's `11on16-bw`.
+		const bedrockGlm = getBundledModel("amazon-bedrock", "global.zai.glm-5.3");
+		expect(bedrockGlm.identity?.class).toBe("unknown");
+		expect(resolveShape(bedrockGlm)).toEqual(resolveShape(bedrockGlm, "8on16-bw"));
 		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
 		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
