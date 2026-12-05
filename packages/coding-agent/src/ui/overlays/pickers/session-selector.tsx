@@ -15,6 +15,7 @@ import {
 	type JSXNode,
 	type KeyEvent,
 	nativeFeature,
+	nativeRendering,
 	nativeSupports,
 	onCleanup,
 	type Reactive,
@@ -525,8 +526,13 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			if (open.delete(root)) {
 				openFamilies.set(open);
-				const shown = visible().findIndex(row => families()?.familyOf.get(row.path) === root);
-				if (shown >= 0 && visible()[shown]!.path !== session.path) {
+				// Stay on the session while it is still listed (pinned, or the family's row); else land on the row
+				// the family folded onto, not a pinned member above it.
+				const view = families();
+				const shown = visible().some(row => row.path === session.path)
+					? -1
+					: visible().findIndex(row => view?.folded.has(row.path) && view.familyOf.get(row.path) === root);
+				if (shown >= 0) {
 					ensureWindow(shown);
 					selectedPath.set(visible()[shown]!.path);
 				}
@@ -990,27 +996,32 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	 * Reads the conversation trees of the families now unfolded (the list's, or the graph's family in Tern), again
 	 * when a family gains members; until one arrives its rows show the session tree.
 	 */
-	const requestedTrees = new Set<string>();
+	/** The member set last requested per family root: only that request's tree is kept. */
+	const latestTrees = new Map<string, string>();
 	effect(() => {
 		const load = props.loadFamilyTree;
 		const view = families();
-		const roots = graphMode() ? [graphRoot()] : [...openFamilies()];
+		// A native list without the graph draws no split rows: it keeps the session tree.
+		const roots = graphMode() ? [graphRoot()] : nativeRendering() ? [] : [...openFamilies()];
 		if (!load || !view) return;
 		untrack(() => {
 			for (const root of roots) {
 				if (root === undefined) continue;
 				const created = (session: SessionSelectorEntry): number =>
 					session.path === root ? -Infinity : (session.created ?? session.modified).getTime();
-				const members = [...view.familyOf]
+				const paths = [...view.familyOf]
 					.filter(([, family]) => family === root)
 					.flatMap(([path]) => byPath()(path) ?? [])
-					.sort((a, b) => created(a) - created(b));
-				const key = `${root}\0${members.length}`;
-				if (requestedTrees.has(key)) continue;
-				requestedTrees.add(key);
-				load(members.map(member => member.path)).then(
+					.sort((a, b) => created(a) - created(b))
+					.map(member => member.path);
+				const key = paths.join("\0");
+				if (latestTrees.get(root) === key) continue;
+				latestTrees.set(root, key);
+				load(paths).then(
 					tree => {
-						if (tree) familyTrees.set(new Map(familyTrees.peek()).set(root, tree));
+						// A family that changed meanwhile has a newer request in flight; this tree would not cover it.
+						if (tree && latestTrees.get(root) === key)
+							familyTrees.set(new Map(familyTrees.peek()).set(root, tree));
 					},
 					err => logger.debug("Family tree unavailable", { root, error: String(err) }),
 				);
@@ -1214,7 +1225,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				const passage =
 					lookupPassage(session, title) ??
 					(leaf
-						? { text: leaf.detail, hits: [], spans: [] }
+						? leaf.detail
+							? { text: leaf.detail, hits: [], spans: [] }
+							: undefined
 						: hidden
 							? familyPassage(session, hidden, at)
 							: exchangePassage(session));

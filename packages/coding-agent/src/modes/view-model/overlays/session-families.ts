@@ -234,10 +234,12 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 				pending.push({ split: node, shape });
 				continue;
 			}
+			// The current session stands for its copies, else the newest.
+			const rank = (session: T): number => (session.path === current ? Infinity : session.modified.getTime());
 			const present = node.sessions
 				.map(path => byPath.get(path))
 				.filter((session): session is T => session !== undefined && !placed.has(session))
-				.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+				.sort((a, b) => rank(b) - rank(a));
 			const shown = present[0];
 			if (!shown) continue;
 			for (const session of present) placed.add(session);
@@ -261,14 +263,15 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 			continue;
 		}
 		const root = byPath.get(rootPath)!;
-		if (open.has(rootPath)) {
-			const tree = trees?.get(rootPath);
-			if (!tree || !placeTree(tree, members.get(root)!)) placeSessions(root);
-			continue;
-		}
+		// A pinned member keeps its own row: an unfolded family opens where its first unpinned member stands.
 		if (keep(session)) {
 			placed.add(session);
 			rows.push(session);
+			continue;
+		}
+		if (open.has(rootPath)) {
+			const tree = trees?.get(rootPath);
+			if (!tree || !placeTree(tree, members.get(root)!)) placeSessions(root);
 			continue;
 		}
 		// Recency order: the first unkept member seen is the newest.

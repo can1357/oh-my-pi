@@ -20,7 +20,7 @@ import {
 	type SessionEntry,
 	type SessionForkTrigger,
 	type SessionOrigin,
-	sessionEntryLeafId,
+	resolveSessionLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
@@ -269,7 +269,8 @@ interface FamilyEntry {
  * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first): where its
  * branches part, each snapped to the user turn it lies in (splits within one turn merge), and where each
  * session ended. Sessions ending on the same entry share one leaf. A session that cannot be read is left out;
- * one sharing no entries with the first (a copy that renumbered them) joins the top split as a branch of its own.
+ * those sharing no turn with the first (a fork back to the start, a copy that renumbered its entries) part from it
+ * at a split before any prompt.
  */
 export async function readFamilyTree(
 	paths: readonly string[],
@@ -279,15 +280,12 @@ export async function readFamilyTree(
 		singleLine(stripControl(text)).trim().slice(0, LAST_EXCHANGE_CHARS) || undefined;
 	const files = await Promise.all(
 		paths.map(async path => {
-			const entries = new Map<string, SessionEntry>();
-			let last: SessionEntry | undefined;
+			const ordered: SessionEntry[] = [];
 			try {
 				await visitEntriesFromFile(
 					path,
 					entry => {
-						if (entry.type === "session") return;
-						entries.set(entry.id, entry);
-						last = entry;
+						if (entry.type !== "session") ordered.push(entry);
 					},
 					storage,
 				);
@@ -295,7 +293,12 @@ export async function readFamilyTree(
 				logger.debug("Family session unreadable", { path, error: String(err) });
 				return undefined;
 			}
-			return { path, entries, leaf: last ? sessionEntryLeafId(last) : null };
+			// The leaf a resume continues from, by the same rule as the session manager's load.
+			return {
+				path,
+				entries: new Map(ordered.map(entry => [entry.id, entry])),
+				leaf: resolveSessionLeafId(ordered),
+			};
 		}),
 	);
 	const nodes = new Map<string, FamilyEntry>();
@@ -405,10 +408,9 @@ export async function readFamilyTree(
 	};
 	const [main, ...others] = roots.map(top);
 	if (!main) return undefined;
-	if (others.length === 0) return main;
-	return main.kind === "split"
-		? { ...main, children: [...main.children, ...others] }
-		: { kind: "split", children: [main, ...others] };
+	// Branches sharing no turn with the first (a fork back to the start, a copy that renumbered its entries)
+	// part from it before any prompt.
+	return others.length === 0 ? main : { kind: "split", children: [main, ...others] };
 }
 
 /**
