@@ -284,7 +284,14 @@ class FakeNativeSession implements NativeDesktopSession {
 		if (this.dragSelection) return { selection: this.dragSelection };
 		return this.dragNote ? { note: this.dragNote } : null;
 	}
-	async scroll(): Promise<void> {}
+	async scroll(
+		_target: string,
+		_x: number,
+		_y: number,
+		_dx: number,
+		_dy: number,
+		_opts?: PointerOptions | null,
+	): Promise<void> {}
 	async typeText(_target: string, _text: string, _opts?: PointerOptions | null): Promise<DesktopTypeResult | void> {}
 	async keyChord(_target: string, _keys: string[], _opts?: PointerOptions | null): Promise<void> {}
 	async raiseWindow(_windowId: string): Promise<void> {}
@@ -3487,6 +3494,33 @@ describe("computer background fallback", () => {
 			native.refusal = `BackgroundUnavailable: ${reason}${unsent}`;
 			expect(await texts(native, clickTarget), unsent).toEqual([`${ran}focus returned to Notes`]);
 		}
+	});
+
+	it("drops the unsent clause of a WPF scroll refused before its first step", async () => {
+		/** Refuses the background scroll as Windows' WPF scroll route does before it sends a step. */
+		class ScrollSession extends RefusingSession {
+			override refusal = "BackgroundUnavailable: UI Automation unavailable (provider gone); nothing was sent";
+			override async scroll(
+				_target: string,
+				_x: number,
+				_y: number,
+				_dx: number,
+				_dy: number,
+				opts?: PointerOptions | null,
+			): Promise<void> {
+				this.sent.push(opts);
+				if (opts?.takeover !== true) throw new Error(this.refusal);
+			}
+		}
+		const native = new ScrollSession();
+		const result = await run(native, 'await (await desktop.window("42")).scroll(1, 2, { dy: 3 })', "fallback");
+		const [text, ...rest] = textsOf(result);
+		expect(rest).toEqual([]);
+		// One notice: the refusal's reason, the rerun delivered, no unsent claim.
+		expect(text).toContain("UI Automation unavailable (provider gone)");
+		expect(text).toContain("delivered");
+		expect(text).not.toContain("was sent");
+		expect(native.sent).toEqual([{}, { takeover: true, returnFocus: true }]);
 	});
 
 	it("says when typed text went out but the target was not seen reading it, through the fallback and directly", async () => {
