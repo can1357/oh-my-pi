@@ -1836,8 +1836,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			// a collab guest's (the host owns that session's tree), offer none.
 			get onToolAction() {
 				if (host.#focusController.target !== undefined || host.collabGuest) return undefined;
-				return (act: string, toolCallId: string) => {
-					if (act === ASK_REANSWER_ACTION) void host.#selectorController.changeAskAnswer(toolCallId);
+				return (act: string, toolCallId: string, calledAt: number) => {
+					if (act === ASK_REANSWER_ACTION) void host.#selectorController.changeAskAnswer(toolCallId, calledAt);
 				};
 			},
 			messages: this.#messageEnv,

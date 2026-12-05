@@ -2038,23 +2038,37 @@ export class SelectorController {
 	 * Change answer on an `ask` card: reopens the form of call `toolCallId` and branches the new answer
 	 * beside the old one, as `/tree` does on that answer (issue #5642), after `/tree`'s "Summarize branch?"
 	 * choice; the agent then continues from it. The old answer and what followed it stay in the tree.
-	 * Refused while the agent works, and nothing moves unless a new answer was given.
+	 * Refused while the agent works, and nothing moves unless a new answer was given. Providers may reuse
+	 * a call id in a later turn: `calledAt`, the time of the message that made the card's call, tells them
+	 * apart.
 	 */
-	async changeAskAnswer(toolCallId: string): Promise<void> {
+	async changeAskAnswer(toolCallId: string, calledAt: number): Promise<void> {
 		if (this.#changingAnswer) return;
 		if (this.ctx.session.isBusyForSnapshot) {
 			this.ctx.showStatus("Stop the turn to change this answer");
 			return;
 		}
-		const answer = this.ctx.sessionManager
-			.getBranch()
-			.findLast(
-				e =>
-					e.type === "message" &&
-					e.message.role === "toolResult" &&
-					e.message.toolName === "ask" &&
-					e.message.toolCallId === toolCallId,
-			);
+		const branch = this.ctx.sessionManager.getBranch();
+		const calls = branch.flatMap((e, i) =>
+			e.type === "message" &&
+			e.message.role === "assistant" &&
+			e.message.content.some(block => block.type === "toolCall" && block.id === toolCallId && block.name === "ask")
+				? [{ at: i, timestamp: e.message.timestamp }]
+				: [],
+		);
+		const call = calls.length > 1 ? calls.find(c => c.timestamp === calledAt) : calls[0];
+		// The call's answer: the first `ask` result for its id after it.
+		const answer =
+			call &&
+			branch
+				.slice(call.at + 1)
+				.find(
+					e =>
+						e.type === "message" &&
+						e.message.role === "toolResult" &&
+						e.message.toolName === "ask" &&
+						e.message.toolCallId === toolCallId,
+				);
 		if (!answer) {
 			this.ctx.showStatus("That answer is no longer on this branch");
 			return;

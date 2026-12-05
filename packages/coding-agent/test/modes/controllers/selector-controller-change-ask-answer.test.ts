@@ -22,19 +22,34 @@ function entry(id: string, parentId: string | null, message: object): SessionEnt
 	return { type: "message", id, parentId, timestamp: "", message } as unknown as SessionEntry;
 }
 
-/** A branch where entry `answer-1` answered call `call-1`. */
-const BRANCH = [
-	entry("answer-1", "ask-1", {
+function askCall(id: string, timestamp: number): SessionEntry {
+	return entry(id, null, {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-1", name: "ask", arguments: {} }],
+		timestamp,
+	});
+}
+
+function askAnswer(id: string, parentId: string): SessionEntry {
+	return entry(id, parentId, {
 		role: "toolResult",
 		toolCallId: "call-1",
 		toolName: "ask",
 		content: [{ type: "text", text: "User answers: staging" }],
 		isError: false,
 		timestamp: 0,
-	}),
+	});
+}
+
+/** Two turns whose provider reused the call id `call-1`: made at 1000 and at 2000. */
+const BRANCH = [
+	askCall("ask-1", 1000),
+	askAnswer("answer-1", "ask-1"),
+	askCall("ask-2", 2000),
+	askAnswer("answer-2", "ask-2"),
 ];
 
-function controller(options: { busy?: boolean; html?: string | null; summaryChoice?: string } = {}) {
+function controller(options: { busy?: boolean; html?: null; summaryChoice?: string } = {}) {
 	const order: string[] = [];
 	const navigateTree = vi.fn(async () => ({ cancelled: false, askReanswerCommitted: true }) as never);
 	const ctx = {
@@ -48,8 +63,7 @@ function controller(options: { busy?: boolean; html?: string | null; summaryChoi
 		session: {
 			isBusyForSnapshot: options.busy === true,
 			navigateTree,
-			askReanswerHtml: (id: string) =>
-				id === "answer-1" && options.html !== null ? (options.html ?? HTML) : undefined,
+			askReanswerHtml: () => (options.html === null ? undefined : HTML),
 			buildAskReanswerContext: () => ({}),
 			getPlanModeState: () => undefined,
 			resumeAfterAskReanswer: vi.fn(() => order.push("resume")),
@@ -70,10 +84,10 @@ function controller(options: { busy?: boolean; html?: string | null; summaryChoi
 }
 
 describe("SelectorController.changeAskAnswer", () => {
-	it("reopens the card's form, branches the new answer, and resumes the agent after the rebuild", async () => {
+	it("reopens the form of the card's own turn (its provider reused the call id later), branches the new answer, and resumes the agent after the rebuild", async () => {
 		const execute = vi.spyOn(AskTool.prototype, "execute").mockResolvedValue(NEW_ANSWER as never);
 		const { change, ctx, navigateTree, order } = controller();
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(execute).toHaveBeenCalledWith("tree-reanswer", { html: HTML }, undefined, undefined, {});
 		expect(navigateTree).toHaveBeenCalledTimes(1);
 		expect(navigateTree).toHaveBeenCalledWith("answer-1", {
@@ -89,7 +103,7 @@ describe("SelectorController.changeAskAnswer", () => {
 	it("opens no form while the agent works", async () => {
 		const execute = vi.spyOn(AskTool.prototype, "execute");
 		const { change, ctx, navigateTree } = controller({ busy: true });
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(execute).not.toHaveBeenCalled();
 		expect(navigateTree).not.toHaveBeenCalled();
 		expect(ctx.showStatus).toHaveBeenCalledWith("Stop the turn to change this answer");
@@ -98,7 +112,7 @@ describe("SelectorController.changeAskAnswer", () => {
 	it("moves nothing when the call's form cannot be recovered", async () => {
 		const execute = vi.spyOn(AskTool.prototype, "execute");
 		const { change, ctx, navigateTree } = controller({ html: null });
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(execute).not.toHaveBeenCalled();
 		expect(navigateTree).not.toHaveBeenCalled();
 		expect(ctx.showStatus).toHaveBeenCalledWith("This form can no longer be reopened");
@@ -109,7 +123,7 @@ describe("SelectorController.changeAskAnswer", () => {
 			new ToolAbortError("Ask tool was cancelled by the user"),
 		);
 		const { change, ctx, navigateTree } = controller();
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(navigateTree).not.toHaveBeenCalled();
 		expect(ctx.showStatus).toHaveBeenCalledWith("Re-answer cancelled");
 	});
@@ -118,8 +132,8 @@ describe("SelectorController.changeAskAnswer", () => {
 		const pending = Promise.withResolvers<never>();
 		const execute = vi.spyOn(AskTool.prototype, "execute").mockReturnValue(pending.promise);
 		const { change, navigateTree } = controller();
-		const first = change.changeAskAnswer("call-1");
-		await change.changeAskAnswer("call-1");
+		const first = change.changeAskAnswer("call-1", 1000);
+		await change.changeAskAnswer("call-1", 1000);
 		expect(execute).toHaveBeenCalledTimes(1);
 		pending.resolve(NEW_ANSWER as never);
 		await first;
@@ -130,7 +144,7 @@ describe("SelectorController.changeAskAnswer", () => {
 		vi.spyOn(cfgBranchSummaryEnabled, "get").mockReturnValue(true);
 		vi.spyOn(AskTool.prototype, "execute").mockResolvedValue(NEW_ANSWER as never);
 		const { change, ctx, navigateTree } = controller({ summaryChoice: "Summarize" });
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(ctx.showHookSelector).toHaveBeenCalledWith("Summarize branch?", expect.anything());
 		expect(navigateTree).toHaveBeenCalledWith("answer-1", expect.objectContaining({ summarize: true }));
 	});
@@ -139,7 +153,7 @@ describe("SelectorController.changeAskAnswer", () => {
 		vi.spyOn(cfgBranchSummaryEnabled, "get").mockReturnValue(true);
 		const execute = vi.spyOn(AskTool.prototype, "execute");
 		const { change, navigateTree } = controller({ summaryChoice: undefined });
-		await change.changeAskAnswer("call-1");
+		await change.changeAskAnswer("call-1", 1000);
 		expect(execute).not.toHaveBeenCalled();
 		expect(navigateTree).not.toHaveBeenCalled();
 	});

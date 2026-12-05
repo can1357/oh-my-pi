@@ -29,7 +29,7 @@ function presenter(onToolAction: PresenterHost["onToolAction"]): TranscriptPrese
 	} as unknown as PresenterHost);
 }
 
-const SPEC = { name: "ask", args: { html: "<form></form>" }, tool: undefined, cwd: "/" };
+const SPEC = { name: "ask", args: { html: "<form></form>" }, tool: undefined, cwd: "/", timestamp: 1000 };
 
 describe("ask card Change answer in the transcript", () => {
 	it("names the call by its id after a rename", () => {
@@ -37,7 +37,7 @@ describe("ask card Change answer in the transcript", () => {
 		const pending = presenter(onToolAction).presentToolCall({ ...SPEC, id: "provisional" });
 		pending.rename?.("call-1");
 		pending.call?.onAction?.(ASK_REANSWER_ACTION);
-		expect(onToolAction).toHaveBeenCalledWith(ASK_REANSWER_ACTION, "call-1");
+		expect(onToolAction).toHaveBeenCalledWith(ASK_REANSWER_ACTION, "call-1", 1000);
 	});
 
 	it("gives the card no action without a host that runs it", () => {
