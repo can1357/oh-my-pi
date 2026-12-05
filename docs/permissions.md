@@ -9,17 +9,24 @@ For a full guide to building, packaging, and testing permission policy plugins, 
 
 ## Quick Start: Zero-Rego Capabilities
 
-Capability classifiers (from plugin policy libraries or custom Rego rules) tag tool and bash calls with capability IDs without imposing decisions on their own. You can map any capability ID to an action in `~/.omp/agent/config.yml` without writing Rego:
+Built-in and plugin capability classifiers tag commands with capability IDs (such as `git.read` or `rust.check`) without imposing decisions on their own. You can map any capability ID to an action in `~/.omp/agent/config.yml` without writing Rego:
 
 ```yaml
 permissions:
   capabilities:
-    gitlab.read: approve
-    gitlab.mr.create:
+    fs.read: approve
+    git.read: approve
+    git.destructive: deny
+    rust.check: approve
+    go.check: approve
+    k8s.secrets:
+      action: deny
+      reason: "Reading Kubernetes secrets via kubectl is disabled."
+    git.push:
       action: nudge
-      nudge_key: gitlab_mr_create
-      reason: "About to create a GitLab merge request."
-      directions: "Run CI lint and verify the diff first. Repeat to request approval."
+      nudge_key: git_push_verify
+      reason: "About to push commits to a remote repository."
+      directions: "Verify git status, diff, and tests first. Repeat git push to request approval."
 ```
 
 Each entry in `permissions.capabilities` accepts:
@@ -90,6 +97,33 @@ Within a single layer, the candidate with the highest `priority * 100 + action_w
 1. **Provider safety checks:** if `provider_safety_checks` is non-empty and the action is not `deny`, the decision is forced to an uncacheable `prompt` (`override: true`, `options: []`).
 2. **Nudge loop-breaker:** if the decision is `nudge` and its `nudge_key` is already in the session's nudge store, the runtime escalates it to `prompt`.
 3. **Named secrets (`private_approval`):** when a tool call carries named secrets, OMP omits `input.grants` during evaluation and forces `cacheable: false`, `tool_wide_reusable: false`, and `options: []` on any prompt so secret-bearing calls never consume or record cached grants.
+
+---
+
+## Built-in Bash Capabilities
+
+`crates/permissions/policies/bash_capabilities.rego` provides **35 built-in bash capability IDs** (28 leaf + 7 aggregate groups) that opt in via `permissions.capabilities` or custom Rego rules:
+
+| Group | Capability IDs | Notes |
+|---|---|---|
+| Aggregate | `builtin.read` | Matches every built-in `*.read` capability (`fs.read`, `shell.read`, `git.read`, `gh.read`, `glab.read`, `docker.read`, `k8s.read`, `brew.read`, `apk.read`, `ssh.read`). Stricter per-capability rules (e.g. `k8s.read: prompt`, `docker.read: deny`) still override `builtin.read: approve`. |
+| Aggregate | `builtin.check` | Matches every built-in `*.check` capability (`go.check`, `rust.check`, `js.check`, `python.check`). |
+| Aggregate | `builtin.secrets` | Matches every built-in `*.secrets` capability (`shell.secrets`, `gh.secrets`, `glab.secrets`, `js.secrets`, `k8s.secrets`). |
+| Aggregate | `builtin.destructive` | Matches every built-in destructive capability (`fs.delete`, `git.destructive`). |
+| Aggregate | `builtin.remote_read` | Matches built-in remote/network read capabilities (`gh.read`, `glab.read`, `k8s.read`, `net.dns`, `net.probe`). |
+| Aggregate | `builtin.write` | Matches local non-destructive write capabilities (`fs.write`, `git.write`). |
+| Aggregate | `builtin.remote_write` | Matches remote non-destructive write capabilities (`git.push`, `gh.write`, `glab.write`). |
+| Filesystem / shell / net | `fs.read`, `fs.write`, `fs.delete`, `shell.read`, `shell.secrets`, `net.dns`, `net.probe` | `fs.read` excludes `sort -o`/`--output`; `shell.read` includes `bash`/`sh`/`zsh -n`; `shell.secrets` covers `env`/`printenv`. |
+| Git | `git.read`, `git.write`, `git.push`, `git.destructive` | Rejects unsafe global flags (`-c`, `--git-dir`, `--exec-path`, etc.); isolates destructive ops (`clean`, `reset --hard/--merge`, force/delete/`+ref` `push`, `branch -D/-f/-M`, `tag -d/-f`, `checkout -f/--/.`, worktree `restore`, `stash drop/clear/pop`, `worktree remove -f`); excludes `rebase -x/-i`, `clone -c/-u`, `apply --unsafe-paths`, and credential/alias config reads. |
+| GitHub / GitLab | `gh.read`, `gh.write`, `gh.secrets`, `glab.read`, `glab.write`, `glab.secrets` | `gh.secrets` covers `auth token` / `auth status -t`; `glab.write` excludes `--push`; `glab.secrets` covers `auth status -t` and secret `config get` keys. |
+| Toolchains | `go.check`, `rust.check`, `js.check`, `js.secrets`, `python.check` | Covers `go` (incl. `mise exec --`, excludes `go get`/`env -w/-u`), `cargo`/`rustfmt --check`/`rustup target list`, `bun`/`oxlint`/`oxfmt --check`/`tsc --noEmit`/`node -v/-c`/`npm`/`yarn`, and `pytest`/`pyright`/`ruff` (via `uv run`/`uvx`). `js.secrets` isolates secret `npm config get` keys. |
+| Infra / misc | `docker.read`, `k8s.read`, `k8s.secrets`, `brew.read`, `apk.read`, `ssh.read` | `k8s.secrets` isolates `secret`/`secrets`/`sec`/`secrets.v1` and `kubectl config view --raw`; `ssh.read` covers `ssh -G`, `ssh-add -l`, `ssh-keygen -lf`. |
+
+### Security Invariants
+
+- **Clean single commands only:** positive (`approve`) single-command capabilities fire only on expansion-free, non-reinterpretable commands (`is_simple_allow_eligible`) with no redirections/pipes/substitutions, and only when every leading env assignment is listed in operator `bash.allowedEnvVars`.
+- **Strict isolation:** secret-exposing or destructive invocations emit only their stricter capability (`*.secrets`, `git.destructive`, `fs.delete`), never `.read`/`.write`.
+- **Compound `&&` safety:** positive capabilities emit on an `&&` chain only when `compound_clauses_eligible` holds **and** every clause has at least one approved (`approve`) capability in `permissions.capabilities` (preventing an unconfigured clause from piggybacking on an approved capability). Any clause whose capability is configured as `deny`, `prompt`, or `nudge` always emits.
 
 ---
 
