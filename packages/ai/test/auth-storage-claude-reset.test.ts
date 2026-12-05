@@ -359,4 +359,18 @@ describe("Claude saved reset account safety", () => {
 		f.state.resetProbeFailing = true;
 		expect(await savedResetsByOrg()).toStrictEqual({ "org-a": 2, "org-b": undefined });
 	});
+
+	it("routes to the reset account when the post-reset usage refresh is throttled", async () => {
+		const f = await fixture({ genericUsageEnabled: true });
+		const keyOptions = { baseUrl: f.baseUrlResolver() };
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		expect((await f.redeem()).ok).toBe(true);
+
+		// The usage endpoint throttles the refresh that should observe the reset.
+		f.state.genericUsageEnabled = false;
+		expect(await f.storage.keys.get("anthropic", "after-reset", keyOptions)).toBe("token-org-b");
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+	});
 });
