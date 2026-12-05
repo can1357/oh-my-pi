@@ -21,6 +21,7 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { urlMatcher } from "./network";
 import { clickOpTimeout } from "./op-timeouts";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
@@ -161,8 +162,25 @@ export function noFrameError(query: string, children: readonly Pick<BrowserFrame
 	const quoted = JSON.stringify(query);
 	if (children.length === 0) return new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
 	return new ToolError(
-		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or exact frame URL; iframe[src*="…"] selects a frame by part of its src. The page's child frames:\n${frameList(children)}`,
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or part of a frame URL; the page's child frames:\n${frameList(children)}`,
 	);
+}
+
+/**
+ * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
+ * whose URL contains `query` or matches its `*` glob, as `tab.waitForUrl()` reads it. Several matches, or none,
+ * throw a {@link ToolError} listing the frames it could have meant.
+ */
+export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(children: readonly T[], query: string): T {
+	const matches = typeof query === "string" && query.trim() ? urlMatcher(query) : undefined;
+	const found = matches ? children.filter(frame => matches(frame.url)) : [];
+	if (found.length === 1) return found[0]!;
+	if (found.length > 1) {
+		throw new ToolError(
+			`tab.frame(${JSON.stringify(query)}) matches ${found.length} frame URLs; pass more of the URL, the frame name, or its <iframe> selector:\n${frameList(found)}`,
+		);
+	}
+	throw noFrameError(query, children);
 }
 
 /** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
@@ -199,22 +217,22 @@ function filePathOf(url: string): string {
 	}
 }
 
-/** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
+/** Resolve a frame by owning-element selector, exact frame name or URL, else as {@link pickFrame} reads a URL. */
 export async function resolveFrame(
 	page: Page,
 	selectorOrNameOrUrl: string,
 	normalizeSelector: (selector: string) => string,
 	signal?: AbortSignal,
 ): Promise<Frame> {
-	const quoted = JSON.stringify(selectorOrNameOrUrl);
 	let element: ElementHandle | null = null;
 	try {
 		const selector = normalizeSelector(selectorOrNameOrUrl);
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			if (!frame) throw new ToolError(`tab.frame(${quoted}) matched an element without a frame`);
-			return frame;
+			// A selector that finds an element holding no frame leaves the string to the lookups below, and so does one
+			// finding the root element (whose frame is the main frame) when it holds a `*`, which is CSS as well as a glob.
+			if (frame && !(selectorOrNameOrUrl.includes("*") && frame === page.mainFrame())) return frame;
 		}
 	} catch (error) {
 		throwIfAborted(signal);
@@ -224,17 +242,15 @@ export async function resolveFrame(
 		await element?.dispose().catch(() => undefined);
 	}
 	const frames = page.frames();
-	const frame = frames.find(
+	const exact = frames.find(
 		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
 	);
-	if (frame) return frame;
+	if (exact) return exact;
 	const mainFrame = page.mainFrame();
-	throw noFrameError(
-		selectorOrNameOrUrl,
-		frames
-			.filter(candidate => candidate !== mainFrame)
-			.map(candidate => ({ name: candidate.name(), url: candidate.url() })),
-	);
+	const children = frames
+		.filter(frame => frame !== mainFrame)
+		.map(frame => ({ frame, name: frame.name(), url: frame.url() }));
+	return pickFrame(children, selectorOrNameOrUrl).frame;
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
