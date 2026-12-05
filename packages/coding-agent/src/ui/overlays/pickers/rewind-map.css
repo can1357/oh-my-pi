@@ -1,34 +1,24 @@
 /*
- * The rewind page's map of branches (`session-graph.css` draws its rows): a column at the page's right, beside
- * the turns as `/tree`'s preview pane stands beside its list, kept in sight while the turns scroll. A program
- * sheet can neither restyle the page region (into a grid) nor use `position: fixed`, so a zero-height pin first
- * in the page sticks to its top, the card hangs from it, and every turn after the pin leaves the column free.
- * A click outlines a point of the current branch, a double click rewinds there.
+ * The rewind page's map of branches (`session-graph.css` draws its rows): a card docked above the bar at the
+ * page's right, so it stays in sight and never covers the turns. A click outlines a point of the current
+ * branch, a double click rewinds there.
  */
-.rw-map-pin ~ .sf {
-	margin-right: calc(min(440px, 36vw) + 32px);
-}
-.rw-map-pin {
-	position: sticky;
-	top: 0;
-	height: 0;
-	z-index: 5;
+.rw-map-dock {
+	display: flex;
+	justify-content: flex-end;
+	padding: 0 12px 6px;
 }
 .rw-map {
-	position: absolute;
-	top: 8px;
-	right: 16px;
-	width: min(440px, 36vw);
-	max-height: calc(100vh - 220px);
+	width: min(480px, 100%);
+	max-height: 40vh;
 	overflow: auto;
 	padding: 6px 4px;
 	border-radius: 10px;
-	background: var(--bg, Canvas);
 	border: 1px solid rgb(127 127 127 / 22%);
-	box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+	background: rgb(127 127 127 / 6%);
 }
 .rw-map-head {
 	padding: 2px 10px 4px;
 	font-size: 12px;
-	color: var(--t3, inherit);
+	opacity: 0.7;
 }
