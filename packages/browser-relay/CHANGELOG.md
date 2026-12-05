@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.5] - 2026-12-05
+
 ### Fixed
 
 - Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
