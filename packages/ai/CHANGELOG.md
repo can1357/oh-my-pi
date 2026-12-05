@@ -11,6 +11,7 @@
 ### Fixed
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
+- Requests on Bun's `fetch` (OpenAI, Codex, xAI, Gemini, Anthropic-compatible and others) that lose the connection before any response now say whether a body of 1 MB or more was still uploading, and its size, instead of a bare `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
