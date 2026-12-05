@@ -22,7 +22,7 @@ use super::{
 	Cx, Kernel, builtins,
 	command::command_probe,
 	exec::{self, Flow, push_script},
-	imported_function, is_ident, probe,
+	exported_function_name, imported_function, is_ident, probe,
 	proc::{
 		Awaited, ExecState, Frame, FrameKind, PendingWrite, Probe, ProbeResult, ScriptKind, Stage,
 		Vproc,
@@ -524,11 +524,18 @@ fn fresh_shell(
 	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
+	// Both spellings can carry one function; `%%` wins regardless of order.
+	let modern_funcs: Vec<BString> = env
+		.iter()
+		.filter(|(name, _)| name.ends_with(b"%%"))
+		.filter_map(|(name, _)| exported_function_name(name))
+		.map(BString::from)
+		.collect();
 	for (name, value) in env {
-		if let Some(func) = name
-			.strip_prefix(b"BASH_FUNC_")
-			.and_then(|n| n.strip_suffix(b"%%"))
-		{
+		if let Some(func) = exported_function_name(name) {
+			if name.ends_with(b"()") && modern_funcs.iter().any(|n| n.as_slice() == func) {
+				continue;
+			}
 			if let Some(rec) = imported_function(k, func, value) {
 				if let Record::Func { unit, .. } = &rec
 					&& let Some(unit) = k.engine.cached(unit)
