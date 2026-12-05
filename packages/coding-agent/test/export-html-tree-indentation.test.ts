@@ -60,9 +60,11 @@ test("a real conversation fork still opens a branch", () => {
 	];
 
 	const { document } = renderExportViewer(entries, "a2");
-	const prefixes = Array.from(
-		document.querySelectorAll("#tree-container .tree-node .tree-prefix"),
-		node => node.textContent ?? "",
-	);
-	expect(prefixes.some(prefix => prefix.includes("├─") || prefix.includes("└─"))).toBe(true);
+	const rows = Array.from(document.querySelectorAll("#tree-container .tree-node"), node => ({
+		text: node.textContent ?? "",
+		prefix: node.querySelector(".tree-prefix")?.textContent ?? "",
+	}));
+	// The newest branch is active and renders first: it must take ├─, leaving └─ for the sibling below it.
+	expect(rows.find(row => row.text.includes("branch two"))?.prefix).toBe("├─ ");
+	expect(rows.find(row => row.text.includes("branch one"))?.prefix).toBe("└─ ");
 });

@@ -67,7 +67,7 @@ import {
 } from "../../session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource } from "../../session/foreign-session-store";
 import { previewModelCompactionPoint, setModelCompactionPoint } from "../../session/model-compaction-threshold";
-import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-context";
+import { isTranscriptEntry } from "../../session/session-context";
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
@@ -133,6 +133,7 @@ import { createModelBrowserSource } from "../model-browser-source";
 import { formatSessionContinuationNotice } from "../persistence-failure";
 import { type ResetUsageAccount } from "../view-model/overlays/reset-usage-selector";
 import { type BranchVariantPath } from "../view-model/overlays/rewind-selector";
+import { siblingBranchPaths } from "../view-model/overlays/rewind-variants";
 import type { SubmenuOption } from "../../config/settings-defs";
 import { renderUsageReports } from "./command-controller";
 import type { SessionObserverRegistry } from "../../task/session-observer-registry";
@@ -1598,36 +1599,11 @@ export class SelectorController {
 
 	/**
 	 * Alternate branches of `entryId`'s turn for the rewind selector's strip:
-	 * every other child of its parent, each unrolled along its most-recent
-	 * descendants (children are timestamp-ordered, so the last child chain is
-	 * the branch's latest continuation) and filtered to message entries.
+	 * every other child of its parent, each unrolled along its newest child that
+	 * still leads to transcript rather than ending on a late bookkeeping leaf.
 	 */
 	#siblingBranchPaths(entryId: string): BranchVariantPath[] {
-		const entry = this.ctx.sessionManager.getEntry(entryId);
-		if (!entry) return [];
-		const forest = this.ctx.sessionManager.getTree();
-		const byId = new Map<string, SessionTreeNode>();
-		const stack = [...forest];
-		while (stack.length > 0) {
-			const node = stack.pop()!;
-			byId.set(node.entry.id, node);
-			stack.push(...node.children);
-		}
-		const siblings =
-			entry.parentId === null
-				? forest.filter(node => node.entry.id !== entryId)
-				: (byId.get(entry.parentId)?.children ?? []).filter(node => node.entry.id !== entryId);
-		const paths: BranchVariantPath[] = [];
-		for (const sibling of siblings) {
-			const entries: TranscriptEntry[] = [];
-			let node: SessionTreeNode | undefined = sibling;
-			while (node) {
-				if (isTranscriptEntry(node.entry)) entries.push(node.entry);
-				node = node.children.at(-1);
-			}
-			if (entries.length > 0) paths.push({ rootId: sibling.entry.id, entries });
-		}
-		return paths;
+		return siblingBranchPaths(this.ctx.sessionManager.getTree(), entryId);
 	}
 
 	/**

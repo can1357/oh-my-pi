@@ -175,12 +175,26 @@
         return path;
       }
 
-      /** Conversation entries: messages and branch state (same rule as src/session/conversation-tree.ts). */
+      /** Bookkeeping entries: settings/accounting, not conversation (same list as src/session/conversation-tree.ts). */
+      const BOOKKEEPING_ENTRIES = new Set([
+        'label',
+        'custom',
+        'model_change',
+        'model_usage',
+        'thinking_level_change',
+        'service_tier_change',
+        'sampling_change',
+        'title_change',
+        'credential_pin',
+        'session_init',
+        'ttsr_injection',
+        'mode_change',
+        'reset_boundary',
+      ]);
+
+      /** Conversation entries: anything that is not bookkeeping (unknown types count as conversation). */
       function isConversationEntry(entry) {
-        return entry.type === 'message'
-          || entry.type === 'custom_message'
-          || entry.type === 'branch_summary'
-          || entry.type === 'compaction';
+        return !BOOKKEEPING_ENTRIES.has(entry.type);
       }
 
       /**
@@ -227,7 +241,7 @@
         const orderedRoots = [...roots].sort((a, b) => 
           Number(containsActive.get(b)) - Number(containsActive.get(a))
         );
-        const lastStructuralRoot = structuralRoots[structuralRoots.length - 1];
+        const lastStructuralRoot = orderedRoots.filter(root => leadsToConversation.get(root)).at(-1);
         for (let i = orderedRoots.length - 1; i >= 0; i--) {
           const root = orderedRoots[i];
           const structural = leadsToConversation.get(root);
@@ -262,7 +276,7 @@
             ? [...gutters, { position: connectorPosition, show: !isLast }]
             : gutters;
 
-          const lastStructuralChild = structuralChildren[structuralChildren.length - 1];
+          const lastStructuralChild = orderedChildren.filter(child => leadsToConversation.get(child)).at(-1);
           // Add children in reverse order for stack
           for (let i = orderedChildren.length - 1; i >= 0; i--) {
             const child = orderedChildren[i];
