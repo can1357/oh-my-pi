@@ -147,6 +147,41 @@ describe("html form table options", () => {
 		).toEqual(["Which db?"]);
 	});
 
+	it("asks a rowspan cell's text as the question of the row options beside it, in any column", () => {
+		for (const [pick, ask, kind] of [
+			[0, 1, 2],
+			[1, 0, 2],
+			[2, 1, 0],
+		]) {
+			const order = (cells: string[]) => [pick, ask, kind].map(at => cells[at!]).join("");
+			const form = parseHtmlForm(`<form><table>
+				<tr>${order(["<th>Pick</th>", "<th>Q</th>", "<th>Kind</th>"])}</tr>
+				<tr>${order(["<td><input type=radio name=db value=pg></td>", "<td rowspan=2>Which database?</td>", "<td>Relational</td>"])}</tr>
+				<tr>${order(["<td><input type=radio name=db value=sqlite></td>", "", "<td>Embedded</td>"])}</tr>
+			</table></form>`);
+			const field = form.fields[0]!;
+			expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
+				"Relational",
+				"Embedded",
+			]);
+			expect(fieldQuestions(form).get(field)).toBe("Which database?");
+		}
+		// A spanning cell is not text of the row it starts in, so that row's option keeps its column header, as on main.
+		const form = parseHtmlForm(`<form><table>
+			<tr><th>Pick</th><th>Q</th><th>Kind</th></tr>
+			<tr><td><input type=radio name=db value=pg></td><td rowspan=3>Which database?</td><td></td></tr>
+			<tr><td><input type=radio name=db value=sqlite></td><td>Embedded</td></tr>
+			<tr><td><input type=radio name=db value=duck></td><td>In-process</td></tr>
+		</table></form>`);
+		const field = form.fields[0]!;
+		expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
+			"Pick",
+			"Embedded",
+			"In-process",
+		]);
+		expect(fieldQuestions(form).get(field)).toBe("Which database?");
+	});
+
 	it("labels row options by their rows when one row has no text cell, labeling that row's option by the text beside its other control, else its header", () => {
 		const form = parseHtmlForm(`<form><p>Which?</p><table>
 			<tr><th>Pick</th><th>Approach</th></tr>
