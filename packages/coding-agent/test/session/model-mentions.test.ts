@@ -73,8 +73,17 @@ afterEach(async () => {
 	auth.close();
 });
 
-const mentionRegistry = (sessionManager: SessionManager, scopedModels = (): Model[] => []) =>
-	new ModelMentionRegistry({ sessionManager, modelRegistry: registry, scopedModels });
+const mentionRegistry = (
+	sessionManager: SessionManager,
+	scopedModels = (): Model[] => [],
+	roles: Record<string, string> = {},
+) =>
+	new ModelMentionRegistry({
+		sessionManager,
+		modelRegistry: registry,
+		scopedModels,
+		roleLookup: { getModelRole: role => roles[role] },
+	});
 
 function createSession(replies: string[] = [], config: Partial<AgentSessionConfig> = {}) {
 	const agent = new Agent({
@@ -267,5 +276,169 @@ describe("model mentions", () => {
 		session.resetLeaf();
 		mentions.syncFromBranch();
 		expect(projectMentions(mentions, "^b/y")).toBe(tag("m1", "Y"));
+	});
+
+	test("role mentions resolve the role's configured model with its configured effort; mention modifiers override per kind", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { swe: "d/r:xhigh" });
+		// Bare role inherits the configured `:xhigh`; an explicit effort overrides it, while levels
+		// the model cannot run stay literal.
+		expect(projectMentions(roleRegistry, "^@swe")).toBe(tag("m1", "R One · xhigh"));
+		expect(projectMentions(roleRegistry, "^@swe:high")).toBe(tag("m2", "R One · high"));
+		expect(projectMentions(roleRegistry, "^@swe:minimal")).toBe("^@swe:minimal");
+		// Unknown roles and role-less registries stay literal.
+		expect(projectMentions(roleRegistry, "^@bogus")).toBe("^@bogus");
+		expect(projectMentions(mentions, "^@swe")).toBe("^@swe");
+		// The persisted agent carries the concrete selector and effort, not the role alias.
+		const [persisted] = readModelMentions(session.getBranch());
+		expect(persisted).toMatchObject({ selector: "d/r:xhigh", thinkingLevel: Effort.XHigh });
+	});
+
+	test("an unsupported override never switches to a later model", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { multi: "d/r,openai/g" });
+		expect(projectMentions(roleRegistry, "^@multi")).toBe(tag("m1", "R One"));
+		expect(projectMentions(roleRegistry, "^@multi:minimal")).toBe("^@multi:minimal");
+	});
+
+	test("a hop suffix stays literal when its canonical selector collides with a model id", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { leaf: "d/r", worker: "@leaf:max" });
+		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
+	});
+
+	test("a five-deep role chain resolves with the outermost effort winning", () => {
+		const roleRegistry = mentionRegistry(session, () => [], {
+			a: "@b:high",
+			b: "@c:high",
+			c: "@d:high",
+			d: "@e:high",
+			e: "d/r:low",
+		});
+		expect(projectMentions(roleRegistry, "^@a")).toBe(tag("m1", "R One · high"));
+	});
+
+	test("an override applies to the first available base without changing models", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { fb: "d/r:xhigh,openai/g:low" });
+		expect(projectMentions(roleRegistry, "^@fb:high")).toBe(tag("m1", "R One · high"));
+		expect(projectMentions(roleRegistry, "^@fb")).toBe(tag("m2", "R One · xhigh"));
+	});
+
+	test("aliases in comma lists expand in their original order", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { ordered: "@inner,nope/z", inner: "d/r:low" });
+		expect(projectMentions(roleRegistry, "^@ordered")).toBe(tag("m1", "R One · low"));
+	});
+
+	test("`:auto` clears the role's configured effort instead of inheriting it", () => {
+		const roleRegistry = mentionRegistry(session, () => [], { swe: "d/r:xhigh" });
+		// `:auto` parses to an effort kind with no concrete level; it must still count as an
+		// override, stripping the configured `:xhigh` back to automatic thinking.
+		expect(projectMentions(roleRegistry, "^@swe:auto")).toBe(tag("m1", "R One"));
+	});
+
+	test("final-form validation: a stale configured effort never blocks a typed supported one", () => {
+		const roleRegistry = mentionRegistry(session, () => [], {
+			// `:minimal` is unsupported on R One, so the bare role stays literal — but typing
+			// `:high` must validate the FINAL form and resolve.
+			stale: "d/r:minimal",
+		});
+		expect(projectMentions(roleRegistry, "^@stale")).toBe("^@stale");
+		expect(projectMentions(roleRegistry, "^@stale:high")).toBe(tag("m1", "R One · high"));
+		// A final level the model cannot run fails the whole pattern, no matter what was typed.
+		expect(projectMentions(roleRegistry, "^@stale:minimal")).toBe("^@stale:minimal");
+	});
+
+	test("literal ids ending in modifier spellings resolve to themselves through role values", () => {
+		const roleRegistry = mentionRegistry(session, () => [], {
+			// `d/r:max` is a literal catalog id beside base `d/r`: the role must tag the literal
+			// model, never the base at a peeled `:max` effort. A modifier after it sticks to the
+			// literal model too.
+			lit: "d/r:max",
+			litmod: "d/r:max:high",
+		});
+		expect(projectMentions(roleRegistry, "^@lit")).toBe(tag("m1", "R Max"));
+		// R Max supports no levels in this fixture, so the modified form stays literal — crucially
+		// it must NOT fall back to base `d/r` at `:high`.
+		expect(projectMentions(roleRegistry, "^@litmod")).toBe("^@litmod");
+	});
+
+	test("role mentions expand chains, first-available patterns, and refuse upstream-pinned values", () => {
+		const roleRegistry = mentionRegistry(session, () => [], {
+			// Chain: worker points at another role; the referring role's explicit suffix wins.
+			worker: "@swe:high",
+			swe: "d/r:xhigh",
+			// First pattern is unavailable, second resolves.
+			fallback: "nope/z,d/r:low",
+			// Upstream-pinned values never resolve: no scoped id matches the pinned spelling —
+			// proven because `d/r` IS in the catalog, so an implementation that silently strips
+			// the pin would wrongly resolve.
+			pinned: "d/r@cerebras",
+			// Role aliases inside comma lists expand too.
+			aliased: "@swe,b/y",
+		});
+		expect(projectMentions(roleRegistry, "^@worker")).toBe(tag("m1", "R One · high"));
+		expect(projectMentions(roleRegistry, "^@fallback")).toBe(tag("m2", "R One · low"));
+		expect(projectMentions(roleRegistry, "^@pinned")).toBe("^@pinned");
+		expect(projectMentions(roleRegistry, "^@aliased")).toBe(tag("m3", "R One · xhigh"));
+	});
+
+	test("role chains collapse duplicate modifiers rightmost-wins even when the expansion stacks suffixes", () => {
+		const roleRegistry = mentionRegistry(session, () => [], {
+			// `@swe:high` over `swe: "@base:xhigh"` over `base: "d/r:low"` expands with three stacked
+			// effort suffixes (`d/r:low:xhigh:high`); the referring role's rightmost `:high` must win —
+			// a round-capped collapse leaves `xhigh` or `low` standing instead.
+			worker: "@swe:high",
+			swe: "@base:xhigh",
+			base: "d/r:low",
+		});
+		expect(projectMentions(roleRegistry, "^@worker")).toBe(tag("m1", "R One · high"));
+	});
+
+	test("unconfigured built-in roles without resolvable priority defaults stay literal", () => {
+		const bare = mentionRegistry(session, () => [], {});
+		expect(projectMentions(bare, "^@slow")).toBe("^@slow");
+	});
+
+	test("a fallback branch's hop effort never leaks into the winning leaf", () => {
+		// `d/r:low` resolves first and carries no hop effort of its own; the `:high` on the
+		// unused `@later` branch must not apply to it. Inverse order: the winning fallback
+		// keeps its own hop effort.
+		const leaking = mentionRegistry(session, () => [], { worker: "d/r:low,@later:high", later: "nope/z" });
+		expect(projectMentions(leaking, "^@worker")).toBe(tag("m1", "R One · low"));
+		const winning = mentionRegistry(session, () => [], { worker: "nope/z,@later:high", later: "d/r" });
+		expect(projectMentions(winning, "^@worker")).toBe(tag("m1", "R One · high"));
+	});
+
+	test("hop modifiers survive unconfigured built-in fallbacks instead of binding literal ids", () => {
+		// `worker` chains through the unconfigured built-in `memory` into `tiny: "@leaf:max"`.
+		// Flattening the hop onto leaf text would spell `d/r:max` — a literal catalog model —
+		// and silently tag the wrong model, whereas a direct `^@tiny` mention correctly stays
+		// literal on the collision. The fallback-routed chain must behave identically.
+		const roleRegistry = mentionRegistry(session, () => [], { worker: "@memory", tiny: "@leaf:max", leaf: "d/r" });
+		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
+		expect(projectMentions(roleRegistry, "^@tiny")).toBe("^@tiny");
+	});
+
+	test("the `*` default shorthand and legacy `pi/` spellings resolve inside role values", () => {
+		const starred = mentionRegistry(session, () => [], { worker: "*", default: "d/r:high" });
+		expect(projectMentions(starred, "^@worker")).toBe(tag("m1", "R One · high"));
+		const legacy = mentionRegistry(session, () => [], { worker: "pi/leaf", leaf: "d/r:low" });
+		expect(projectMentions(legacy, "^@worker")).toBe(tag("m1", "R One · low"));
+	});
+
+	test("a typed effort override settles chains with unrepresentable hop levels", () => {
+		// `off` hops have no mention representation, so the bare mention stays literal — but
+		// typing `:high` settles the final effort by itself, and the hop never needs
+		// representing. Without the precedence, the typed override would wrongly stay literal.
+		const roleRegistry = mentionRegistry(session, () => [], { worker: "@leaf:off", leaf: "d/r" });
+		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
+		expect(projectMentions(roleRegistry, "^@worker:high")).toBe(tag("m1", "R One · high"));
+	});
+
+	test("leaves bind in the configured-selector grammar before any override settles", () => {
+		// `off` is a valid configured thinking level but no mention modifier: the leaf must
+		// still bind its base model. Typing `:high` then settles the effort on `d/r` rather
+		// than skipping to the fallback model the user ordered second; the bare mention
+		// stays literal because `off` cannot be represented, never switching models either.
+		const roleRegistry = mentionRegistry(session, () => [], { worker: "d/r:off,openai/g:high" });
+		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
+		expect(projectMentions(roleRegistry, "^@worker:high")).toBe(tag("m1", "R One · high"));
 	});
 });
