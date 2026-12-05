@@ -286,6 +286,33 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
+	it("keeps a pinned copy as a row of its own on its shared leaf", async () => {
+		const tree: FamilyTreeNode = {
+			kind: "split",
+			prompt: "base ask",
+			children: [leafOf(base, "base leaf"), leafOf(second, "shared leaf", [first]), leafOf(edited, "edited leaf")],
+		};
+		const loaded = Promise.resolve(tree);
+		const selector = mountSessionSelector({
+			sessions: ALL,
+			pinnedIds: new Set([first.id]),
+			loadFamilyTree: () => loaded,
+		});
+		try {
+			// Pinned `first` lists on top; the family's row is the one below `fresh`.
+			selector.press("down", "down", "alt+e");
+			await loaded;
+			const shared = selector
+				.screen()
+				.split("\n")
+				.filter(line => line.includes("shared leaf") && !line.includes("shared leaf reply"));
+			// A regression folds the pinned copy into the leaf's row, so it can be neither picked nor unpinned.
+			expect(shared).toHaveLength(2);
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
 	it("dates a family's row by its newest branch when it stands for the older current session", () => {
 		const selector = mountSessionSelector({
 			sessions: ALL,

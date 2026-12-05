@@ -392,23 +392,28 @@ describe("SessionManager.forkFrom", () => {
 	};
 
 	it.each([
-		{ name: "file", storage: async () => new FileSessionStorage() },
-		{ name: "indexed", storage: indexedStorage },
+		{ name: "file", storage: async () => new FileSessionStorage(), renameFirst: false },
+		{ name: "indexed", storage: indexedStorage, renameFirst: false },
+		// A session resumed by path keeps writing a file of another name (`current.jsonl`).
+		{ name: "file, ancestor under another name", storage: async () => new FileSessionStorage(), renameFirst: true },
 	])(
 		"branches a rewind off an ancestor several edits up, reading each ancestor's header ($name storage)",
-		async ({ storage }) => {
+		async ({ storage, renameFirst }) => {
 			using tempDir = TempDir.createSync("@omp-session-fork-ancestor-");
 			const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"), await storage());
 			manager.appendMessage({ role: "user", content: "start", timestamp: 0 });
 			// Three continue-then-edit cycles: each edit branches off the session before it.
-			const branches: { id: string; turn: string }[] = [];
+			const branches: { id: string; turn: string; file: string }[] = [];
 			for (let cycle = 0; cycle < 3; cycle++) {
 				const turn = manager.appendMessage({ role: "user", content: `turn ${cycle}`, timestamp: cycle + 1 });
 				const previous = manager.getHeader()!.id;
 				manager.createBranchedSession(turn, { trigger: "edit", origin: await manager.resolveBranchOrigin(turn) });
 				expect(manager.getHeader()).toMatchObject({ forkedAt: turn, branchOf: previous });
-				branches.push({ id: manager.getHeader()!.id, turn });
+				branches.push({ id: manager.getHeader()!.id, turn, file: manager.getSessionFile()! });
 			}
+			await manager.flush();
+			if (renameFirst)
+				await fs.rename(branches[0]!.file, path.join(path.dirname(branches[0]!.file), "current.jsonl"));
 			// Back to the second cycle's turn, written in the first edit's own session: past two copied prefixes.
 			const origin = await manager.resolveBranchOrigin(branches[1]!.turn);
 			manager.createBranchedSession(branches[1]!.turn, { trigger: "rewind", origin });
