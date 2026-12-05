@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed one invalid entry in `models.yml` (such as a declared model with no `api` under a built-in provider) discarding the whole file: every provider lost its `baseUrl`, key and headers and fell back to its vendor endpoint. Only the invalid entry is skipped now, and the error names it ([#21837](https://github.com/can1357/oh-my-pi/pull/21837) by [@sjawhar](https://github.com/sjawhar))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
 - Fixed a saved reset the provider applied being recorded and reported as an error when omp then failed to write its reset marker
 - Fixed isolated runs outside Git rejecting their own patch when a file's timestamp changed but its contents did not ([#21818](https://github.com/can1357/oh-my-pi/pull/21818) by [@jchanghong023](https://github.com/jchanghong023))
