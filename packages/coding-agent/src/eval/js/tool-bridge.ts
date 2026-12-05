@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
+import { NON_DEOBFUSCATED_TOOLS, isNonDeobfuscatedWritePath } from "../../sdk";
 import { committedTodoPhases } from "../../tools/todo";
 import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
 import { parseMCPProgress } from "../../tools/mcp-progress";
@@ -192,6 +193,7 @@ export function bridgeValueFromToolResult(
 	result: AgentToolResult,
 	emitStatus?: (event: JsStatusEvent) => void,
 	summarize: StatusSummarizer = summarizeToolResult,
+	sanitizeText?: (text: string) => string,
 ): ToolValue {
 	const textBlocks = result.content.filter(
 		(content): content is { type: "text"; text: string } =>
@@ -204,10 +206,10 @@ export function bridgeValueFromToolResult(
 	const text = textBlocks.map(block => block.text).join("");
 	const hasError = toolResultHasError(result);
 	if (emitStatus) {
-		const event = summarize(name, args, result, text, hasError);
+		const safeText = sanitizeText ? sanitizeText(text) : text;
+		const event = summarize(name, args, result, safeText, hasError);
 		if (event) emitStatus(event);
 	}
-	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
 	const value: Exclude<ToolValue, string> = { text, details: result.details };
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
@@ -318,11 +320,14 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 				result,
 				options.emitStatus,
 				summarizePreludeResult(options.session),
+				options.session.getToolContext?.()?.toolSecrets?.sanitizeText,
 			);
 		} catch (error) {
+			const rawError = error instanceof Error ? error.message : String(error);
+			const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 			options.emitStatus?.({
 				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
+				error: sanitize ? sanitize(rawError) : rawError,
 			});
 			throw error;
 		}
@@ -364,7 +369,16 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return await runEvalMcpCall(args, options);
 	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
-	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+	const secrets = options.session.getToolContext?.()?.toolSecrets;
+	const safeArgs = secrets && isRecord(call.args) ? secrets.sanitizeArguments(call.args, call.name) : call.args;
+	return bridgeValueFromToolResult(
+		call.name,
+		safeArgs,
+		call.result,
+		options.emitStatus,
+		summarizeToolResult,
+		secrets?.sanitizeText,
+	);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
@@ -417,16 +431,41 @@ async function runSessionTool(
 			"payload",
 		);
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: sanitize ? sanitize(rawError) : rawError,
 		});
 		throw error;
 	}
-	// The transcript draws a direct `write out://` from its args; a bridged one only reaches the user through `onReply`.
+	const context = options.session.getToolContext?.();
+	const secrets = context?.toolSecrets;
+	let effectiveArgs = validatedArgs;
+	if (secrets && isRecord(validatedArgs)) {
+		if (secrets.prepareEvalBridgeArguments) {
+			try {
+				effectiveArgs = secrets.prepareEvalBridgeArguments(validatedArgs, name);
+			} catch (error) {
+				throw new ToolError(error instanceof Error ? error.message : String(error));
+			}
+		} else if (
+			NON_DEOBFUSCATED_TOOLS.has(name) ||
+			(name === "write" && isNonDeobfuscatedWritePath(validatedArgs.path))
+		) {
+			effectiveArgs = secrets.sanitizeArguments(validatedArgs, name);
+		} else if (name === "bash" && typeof validatedArgs.name === "string") {
+			const sanitized = secrets.sanitizeArguments(validatedArgs, "bash");
+			if (JSON.stringify(sanitized) !== JSON.stringify(validatedArgs)) {
+				throw new ToolError(
+					"Secret placeholders cannot be substituted in a persistent shell service. Use a foreground or session job.",
+				);
+			}
+		}
+	}
 	const reply =
-		isReplyWrite(name, validatedArgs) === true && isRecord(validatedArgs) && typeof validatedArgs.content === "string"
-			? validatedArgs.content
+		isReplyWrite(name, effectiveArgs) === true && isRecord(effectiveArgs) && typeof effectiveArgs.content === "string"
+			? effectiveArgs.content
 			: undefined;
 	if (reply !== undefined && !options.onReply) {
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
@@ -450,10 +489,9 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
 				return await tool.execute(
 					toolCallId,
-					validatedArgs,
+					effectiveArgs,
 					options.signal,
 					onUpdate,
 					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
@@ -472,13 +510,14 @@ async function runSessionTool(
 		const replies = reply === undefined ? toolResultReplies(result.details) : [reply];
 		if (replies.length > 0) {
 			if (!options.onReply) throw new ToolError(NO_REPLY_SINK);
-			for (const text of replies) options.onReply(text);
+			for (const text of replies) options.onReply(secrets?.sanitizeText(text) ?? text);
 		}
-		return { name, args: validatedArgs, result };
+		return { name, args: effectiveArgs, result };
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: secrets ? secrets.sanitizeText(rawError) : rawError,
 		});
 		throw error;
 	}
