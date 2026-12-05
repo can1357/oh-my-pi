@@ -587,6 +587,7 @@ impl Win32Ax {
 			.join(", ");
 		Err(selection_mismatch(text, &truncate(names), closed))
 	}
+
 	/// WPF drops posted wheels, and `ScrollPattern` can activate its window.
 	/// Only a foreground container under the point may receive these steps.
 	/// `Ok(false)` and `BackgroundUnavailable` send nothing: the caller refuses
@@ -747,7 +748,6 @@ impl Win32Ax {
 	}
 }
 
-
 /// A sent write whose result cannot be observed must not invite a blind retry.
 fn readback_error(
 	written: std::fmt::Arguments<'_>,
@@ -826,7 +826,6 @@ fn pick(items: Vec<SelectionItem>, text: &str) -> CoreResult<SelectionItem> {
 		.find(|item| item.name == text)
 		.expect("one item has the name"))
 }
-
 
 fn bind_scroll_candidate<T>(
 	candidate: T,
