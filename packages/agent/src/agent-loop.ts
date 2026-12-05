@@ -2137,6 +2137,8 @@ async function prepareProviderCall(
 	signal: AbortSignal | undefined,
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
+	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
+	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2149,7 +2151,7 @@ async function prepareProviderCall(
 	const toolOptions: NormalizeToolsOptions = {
 		injectIntent: !!config.intentTracing,
 		intentDescription: config.intentDescription,
-		pruneDescriptions: !!config.pruneToolDescriptions && !ownedDialect,
+		pruneDescriptions: pruneToolDescriptions && !ownedDialect,
 		inheritedDescriptions: config.inheritedToolDescriptions,
 	};
 	let llmContext: Context;
