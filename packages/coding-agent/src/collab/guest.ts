@@ -48,7 +48,7 @@ import {
 } from "./protocol";
 import { CollabSocket } from "./relay-client";
 
-/** Commands a guest may run locally; everything else is host-only. */
+/** Commands a guest runs locally; the rest are host-only, sent to a host that runs guest commands. */
 export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
 	dump: true,
 	export: true,
@@ -89,6 +89,7 @@ interface PendingSnapshot {
 	state: WelcomeFrame["state"];
 	agents: AgentSnapshot[];
 	readOnly: boolean;
+	commands: boolean;
 	entryCount: number;
 	entries: SessionEntry[];
 	isResync: boolean;
@@ -227,6 +228,8 @@ export class CollabGuestLink {
 	#writeToken: string | undefined;
 	/** True when the host marked this peer read-only (view link). */
 	#readOnly = false;
+	/** True when the host runs this guest's slash commands (welcome `commands`). */
+	#hostRunsCommands = false;
 	/** False until the first assistant message_start (real or synthesized) since (re)sync. */
 	#assistantStreamSynced = false;
 	/** Last snapshot received for the streaming assistant message; diffed against the next update. */
@@ -283,6 +286,11 @@ export class CollabGuestLink {
 	/** True when this guest joined through a read-only (view) link. */
 	get readOnly(): boolean {
 		return this.#readOnly;
+	}
+
+	/** True when the host runs the slash commands this guest sends instead of prompting with them. */
+	get hostRunsCommands(): boolean {
+		return this.#hostRunsCommands && !this.#readOnly;
 	}
 
 	/** Shows the read-only status hint when applicable; true when the action must be dropped. */
@@ -481,6 +489,7 @@ export class CollabGuestLink {
 			state: frame.state,
 			agents: frame.agents,
 			readOnly: frame.readOnly === true,
+			commands: frame.commands === true,
 			entryCount: frame.entryCount,
 			entries: [],
 			isResync,
@@ -600,6 +609,7 @@ export class CollabGuestLink {
 		if (this.#left) return;
 		this.#updateStatusSegment();
 		this.#readOnly = pending.readOnly;
+		this.#hostRunsCommands = pending.commands;
 		this.#welcomed = true;
 		const suffix = this.#readOnly ? " (read-only)" : "";
 		this.#ctx.showStatus(

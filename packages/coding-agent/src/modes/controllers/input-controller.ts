@@ -1639,8 +1639,9 @@ export class InputController {
 			// Collab guest: prompts execute on the host; local slash/skill/bash/
 			// python execution is host-only (builtins are gated inside
 			// executeBuiltinSlashCommand, which already consumed allowed ones).
+			// A host that runs guest commands takes the remaining slash commands.
 			if (this.ctx.collabGuest) {
-				if (text.startsWith("/")) {
+				if (text.startsWith("/") && !this.ctx.collabGuest.hostRunsCommands) {
 					this.ctx.showStatus(`${text.split(/\s+/, 1)[0]} is host-only during a collab session`);
 					this.ctx.composer.setText("");
 					return;

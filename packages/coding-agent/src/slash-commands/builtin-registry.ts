@@ -154,8 +154,15 @@ export async function executeBuiltinSlashCommand(
 	if (!command) return false;
 	if (parsed.args.length > 0 && !command.allowArgs) return false;
 	// Collab guests run a read-mostly replica: session-mutating builtins are
-	// host-only; the allowlist covers purely local/read-only commands.
-	if (runtime.ctx.collabGuest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
+	// host-only; the allowlist covers purely local/read-only commands. A host
+	// that runs guest commands gets the rest, and answers with its output.
+	const guest = runtime.ctx.collabGuest;
+	if (guest && !COLLAB_GUEST_ALLOWED_COMMANDS[command.name]) {
+		if (guest.hostRunsCommands) {
+			guest.sendPrompt(text, runtime.input?.images);
+			clearSubmittedText(runtime);
+			return true;
+		}
 		runtime.ctx.showStatus(`/${command.name} is host-only during a collab session`);
 		// A detached draft already left the editor: give it back, images included.
 		if (runtime.draftDetached) {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Full-control collab guests (omp, the browser client, and other remote clients) can run the host's slash commands — builtins, `/skill:` commands, prompt templates, file, extension and custom commands — and every participant sees who ran them; terminal-only commands are refused by name, and `collab.guestCommands: false` turns it off
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
