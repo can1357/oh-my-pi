@@ -120,6 +120,7 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
+	#starting: Promise<void> | undefined;
 	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
@@ -184,8 +185,17 @@ export class Shell {
 	}
 
 	/** Start rendering on the process terminal. */
-	async start(options: ShellStartOptions): Promise<void> {
-		if (this.#stopping) await this.#stopping;
+	start(options: ShellStartOptions): Promise<void> {
+		const starting = this.#start(options).finally(() => {
+			if (this.#starting === starting) this.#starting = undefined;
+		});
+		this.#starting = starting;
+		return starting;
+	}
+
+	async #start(options: ShellStartOptions): Promise<void> {
+		// A failed hand-back already rejected its own stop() callers; it must not block the next host.
+		await this.#stopping?.catch(() => {});
 		const host = await startHost({
 			surface: this.surface,
 			theme: options.theme,
@@ -269,6 +279,8 @@ export class Shell {
 
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
+		// A start still awaiting its host would install it after this stop returned.
+		if (this.#starting) await this.#starting.catch(() => {});
 		if (this.#stopping) return this.#stopping;
 		const host = this.#host;
 		this.#host = undefined;
