@@ -334,17 +334,18 @@ const textContentFull = (root, cache) => {
 	cache.set(root, value);
 	return value;
 };
-const textQueryAll = (root, query, cache, out) => {
+// The deepest elements below root whose text satisfies matches.
+const textQueryAll = (root, matches, cache, out) => {
 	let yielded = false;
 	for (const node of Array.from(root.childNodes)) {
 		if (node.nodeType === Node.ELEMENT_NODE && textSuitable(node)) {
 			const before = out.length;
-			textQueryAll(node.shadowRoot || node, query, cache, out);
+			textQueryAll(node.shadowRoot || node, matches, cache, out);
 			if (out.length > before) yielded = true;
 		}
 	}
 	if (yielded) return;
-	if (root.nodeType === Node.ELEMENT_NODE && textSuitable(root) && textContentFull(root, cache).includes(query)) {
+	if (root.nodeType === Node.ELEMENT_NODE && textSuitable(root) && matches(textContentFull(root, cache))) {
 		out.push(root);
 	}
 };
@@ -372,7 +373,14 @@ const resolveAll = sel => {
 			return pierceAll(sel.query);
 		case "text": {
 			const out = [];
-			textQueryAll(document, sel.query, new Map(), out);
+			const cache = new Map();
+			textQueryAll(document, text => text.includes(sel.query), cache, out);
+			if (out.length > 0 || !sel.query.trim()) return out;
+			// No exact match: ignore case and read each whitespace run, no-break spaces included, as one space, as the
+			// Chromium handler does (queryByLooseText), lower then upper case.
+			const fold = text => text.replace(/\s+/g, " ").toLowerCase().toUpperCase();
+			const wanted = fold(sel.query);
+			textQueryAll(document, text => fold(text).includes(wanted), cache, out);
 			return out;
 		}
 		case "xpath": {
