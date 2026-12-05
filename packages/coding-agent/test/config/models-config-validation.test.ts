@@ -40,6 +40,26 @@ describe("validateProviderConfiguration (models-config auth)", () => {
 	});
 });
 
+describe("validateProviderConfiguration maxQuestions", () => {
+	const validate = (maxQuestions: unknown, mode: "models-config" | "runtime-register") =>
+		validateProviderConfiguration(
+			"custom",
+			{ baseUrl, apiKey: "K", models: [{ id: "judge-a", api: "typesafe", maxQuestions: maxQuestions as number }] },
+			mode,
+		);
+
+	test.each(["models-config", "runtime-register"] as const)("%s accepts a positive integer", mode => {
+		expect(() => validate(16, mode)).not.toThrow();
+		expect(() => validate(undefined, mode)).not.toThrow();
+	});
+
+	test.each(["models-config", "runtime-register"] as const)("%s rejects a non-positive-integer cap", mode => {
+		for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => validate(bad, mode)).toThrow(/Provider custom, model judge-a: invalid maxQuestions/);
+		}
+	});
+});
+
 describe("ModelsConfigSchema compat overrides", () => {
 	const compatConfig = (api: string, at: "provider" | "model", compat: Record<string, unknown>) =>
 		providerWith(at === "provider" ? { api, compat, models: [{ id: "m" }] } : { models: [{ id: "m", api, compat }] });
@@ -67,12 +87,10 @@ describe("ModelsConfigSchema model fields", () => {
 		expect(ModelsConfigSchema(config("cl200k"))).toBeInstanceOf(OmpErrors);
 	});
 
-	test("accepts a positive integer maxQuestions in models and modelOverrides and rejects others", () => {
-		const config = (maxQuestions: unknown) =>
-			providerWith({
-				models: [{ id: "judge-a", api: "typesafe", maxQuestions }],
-				modelOverrides: { "judge-b": { maxQuestions } },
-			});
+	test.each<[string, (maxQuestions: unknown) => Record<string, unknown>]>([
+		["models", maxQuestions => providerWith({ models: [{ id: "judge-a", api: "typesafe", maxQuestions }] })],
+		["modelOverrides", maxQuestions => providerWith({ modelOverrides: { "judge-b": { maxQuestions } } })],
+	])("accepts a positive integer maxQuestions in %s and rejects others", (_location, config) => {
 		expect(ModelsConfigSchema(config(16))).not.toBeInstanceOf(OmpErrors);
 		expect(getModelsConfigSchema()(config(16))).not.toBeInstanceOf(OmpErrors);
 		for (const bad of [0, -1, 1.5, "16"]) {

@@ -40,3 +40,13 @@ test("a model's own maxQuestions replaces the catalog cap", () => {
 test("an unset maxQuestions leaves an unidentified judge uncapped", () => {
 	expect(resolveJudgmentQuestionsMax(buildModel(spec("typesafe", "my-gateway", "vendor-internal-7")))).toBeUndefined();
 });
+
+test.each<[string, unknown]>([
+	["zero", 0],
+	["negative", -1],
+	["fractional", 1.5],
+	["NaN", Number.NaN],
+])("an invalid %s maxQuestions falls back to the catalog cap", (_label, bad) => {
+	const model = buildModel(spec("typesafe", "my-openjev", "openjev-4b", { maxQuestions: bad as number }));
+	expect(resolveJudgmentQuestionsMax(model)).toBe(16);
+});

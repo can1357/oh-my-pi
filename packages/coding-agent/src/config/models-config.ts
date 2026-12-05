@@ -32,6 +32,7 @@ export interface ProviderValidationModel {
 	contextWindow?: number;
 	supportsTools?: boolean;
 	maxTokens?: number;
+	maxQuestions?: number;
 }
 
 export interface ProviderValidationConfig {
@@ -48,7 +49,7 @@ export interface ProviderValidationConfig {
 	disableStrictTools?: boolean;
 	guardrailIdentifier?: string;
 	requestMetadata?: Record<string, string>;
-	modelOverrides?: Record<string, { api?: Api; kind?: ModelKind }>;
+	modelOverrides?: Record<string, { api?: Api; kind?: ModelKind; maxQuestions?: number }>;
 	models: ProviderValidationModel[];
 }
 
@@ -245,6 +246,12 @@ export function validateProviderConfiguration(
 			`Provider ${providerName}, ${subject}: kind "${kind}" does not match api "${api}", which serves kind ${KIND_LIST.format(served.map(k => `"${k}"`))}.`,
 		);
 	};
+	const checkMaxQuestions = (subject: string, maxQuestions: number) => {
+		if (Number.isSafeInteger(maxQuestions) && maxQuestions > 0) return;
+		throw new Error(
+			`Provider ${providerName}, ${subject}: invalid maxQuestions ${maxQuestions}; it must be a positive integer.`,
+		);
+	};
 	for (const modelDef of models) {
 		if (!providerApi && !modelDef.api) {
 			throw new Error(
@@ -257,6 +264,7 @@ export function validateProviderConfiguration(
 			throw new Error(`Provider ${providerName}: model missing "id"`);
 		}
 		const api = modelDef.api ?? providerApi;
+		if (modelDef.maxQuestions !== undefined) checkMaxQuestions(`model ${modelDef.id}`, modelDef.maxQuestions);
 		if (modelDef.kind !== undefined && api !== undefined) checkKind(`model ${modelDef.id}`, modelDef.kind, api);
 		if (mode === "models-config") {
 			if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0) {
@@ -271,6 +279,7 @@ export function validateProviderConfiguration(
 	// Only an api this file names is known here. Built-in, discovered, and `kind-apis`
 	// rows get their api later, so `applyModelOverride` checks their kind against it.
 	for (const [modelId, override] of Object.entries(config.modelOverrides ?? {})) {
+		if (override.maxQuestions !== undefined) checkMaxQuestions(`modelOverrides.${modelId}`, override.maxQuestions);
 		if (override.kind === undefined) continue;
 		const declared = models.find(model => model.id === modelId);
 		const api = override.api ?? (declared ? (declared.api ?? providerApi) : undefined);
