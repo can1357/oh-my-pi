@@ -15,6 +15,7 @@
 - OpenCode Zen's free-tier error now uses its new name, OpenCode Console
 
 ### Fixed
+- Fixed reading an image with the `read` tool failing with `422 Provider returned error` on OpenRouter Responses models; the image now follows the tool results as a user message instead of inside the tool output ([#13486](https://github.com/can1357/oh-my-pi/issues/13486), [#19966](https://github.com/can1357/oh-my-pi/pull/19966) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 - Fixed requests through OpenAI-compatible relays that crash with HTTP 500 on reasoning fields: the thinking probe now settles on plain requests when only the plain check succeeds ([#21656](https://github.com/can1357/oh-my-pi/issues/21656))
 - Classify `EPROTO` and TLS handshake failures as transient transport errors so provider streams and OAuth refreshes retry instead of failing immediately ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
