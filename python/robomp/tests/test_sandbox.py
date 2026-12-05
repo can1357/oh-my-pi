@@ -11,6 +11,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -44,6 +45,9 @@ from robomp.sandbox import (
     rename_workspace_branch,
     workspace_key,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -178,12 +182,12 @@ def test_rename_workspace_branch_refreshes_shared_metadata(tmp_path: Path, monke
     calls: list[tuple[Path, int | None]] = []
     monkeypatch.setattr(
         "robomp.sandbox._share_git_metadata_with_slots",
-        lambda repo_dir, slot_uid: calls.append((repo_dir, slot_uid)),
+        lambda repo_dir, slot_uid, *, repo: calls.append((repo_dir, slot_uid, repo)),
     )
 
     rename_workspace_branch(ws, "fix-json-bom", slot_uid=2004)
 
-    assert calls == [(repo_dir, 2004)]
+    assert calls == [(repo_dir, 2004, "octo/widget")]
 
 
 def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
@@ -213,7 +217,7 @@ def test_rename_workspace_branch_runs_git_as_slot_when_permissions_active(
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", fake_run)
-    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
 
     new_branch = rename_workspace_branch(ws, "fix-json-bom", slot_uid=2004)
 
@@ -786,6 +790,33 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
     assert (tmp_path / ".omp-xdg" / "cache" / "bun-install").is_dir()
 
 
+@pytest.mark.parametrize(
+    "make_runtime_dirs",
+    [
+        pytest.param(_provision_runtime_dirs, id="provision"),
+        pytest.param(lambda ws_root: _prepare_slot_runtime_env(_workspace(ws_root), None), id="runtime-env"),
+    ],
+)
+def test_runtime_dirs_create_nothing_through_a_planted_xdg_link(
+    tmp_path: Path, make_runtime_dirs: Callable[[Path], object]
+) -> None:
+    # Unprivileged stand-in: directories appearing in `outside` are ones root
+    # would create, as root, wherever a slot pointed `.omp-xdg`.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    (ws_root / ".omp-xdg").symlink_to(outside, target_is_directory=True)
+    refused = False
+    try:
+        make_runtime_dirs(ws_root)
+    except OSError:
+        refused = True
+
+    assert list(outside.iterdir()) == []
+    assert refused
+
+
 def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
 
@@ -865,6 +896,7 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     git_dir.mkdir(parents=True)
     (repo_dir / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
     (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (git_dir / "gitdir").write_text(f"{repo_dir / '.git'}\n", encoding="utf-8")
 
     object_dir = common_dir / "objects" / "ab"
     object_dir.mkdir(parents=True)
@@ -888,12 +920,16 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     index_file.write_text("index\n", encoding="utf-8")
     index_file.chmod(0o600)
 
-    chowns: list[tuple[Path, int, int]] = []
+    # (inode, uid, gid) per group change, whether it goes by path or by descriptor.
+    chowns: list[tuple[int, int, int]] = []
     monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
-    monkeypatch.setattr("robomp.sandbox.os.chown", lambda path, uid, gid: chowns.append((Path(path), uid, gid)))
+    monkeypatch.setattr(
+        "robomp.sandbox.os.chown", lambda path, uid, gid: chowns.append((os.stat(path).st_ino, uid, gid))
+    )
+    monkeypatch.setattr("robomp.sandbox.os.fchown", lambda fd, uid, gid: chowns.append((os.fstat(fd).st_ino, uid, gid)))
 
-    _share_git_metadata_with_slots(repo_dir, 2002)
+    _share_git_metadata_with_slots(repo_dir, 2002, repo="octo/widget")
 
     assert object_dir.stat().st_mode & stat.S_IWGRP
     assert object_dir.stat().st_mode & stat.S_ISGID
@@ -902,7 +938,313 @@ def test_share_git_metadata_keeps_pool_writable_for_retry_slot(tmp_path: Path, m
     assert ref_file.stat().st_mode & stat.S_IWGRP
     assert log_file.stat().st_mode & stat.S_IWGRP
     assert index_file.stat().st_mode & stat.S_IWGRP
-    assert (git_dir, -1, 2000) in chowns
+    assert (git_dir.stat().st_ino, -1, 2000) in chowns
+
+
+def _register(clone_git: Path, name: str, checkout: Path) -> Path:
+    """Write worktree registration ``name`` in ``clone_git`` for ``checkout``, as `git worktree add` does."""
+    git_dir = clone_git / "worktrees" / name
+    git_dir.mkdir(parents=True)
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (git_dir / "gitdir").write_text(f"{checkout / '.git'}\n", encoding="utf-8")
+    return git_dir
+
+
+def _pool_checkout(tmp_path: Path) -> SimpleNamespace:
+    """A workspace checkout registered in its pool clone, and a directory outside both."""
+    repo_dir = tmp_path / "workspaces" / "octo__widget__43" / "repo"
+    repo_dir.mkdir(parents=True)
+    common_dir = tmp_path / "workspaces" / "_pool" / "octo__widget" / ".git"
+    git_dir = _register(common_dir, "repo", repo_dir)
+    (repo_dir / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    (common_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    for name in ("a", "b"):
+        (common_dir / "refs" / "heads" / name).mkdir(parents=True)
+        (common_dir / "refs" / "heads" / name / "ref").write_text("sha\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "secret").write_text("secret\n", encoding="utf-8")
+    outside.chmod(0o700)
+    (outside / "sub").chmod(0o700)
+    (outside / "secret").chmod(0o600)
+    return SimpleNamespace(root=tmp_path, repo_dir=repo_dir, git_dir=git_dir, common_dir=common_dir, outside=outside)
+
+
+def _swap_for_link(path: Path, target: Path, parking: Path) -> None:
+    path.rename(parking)
+    path.symlink_to(target, target_is_directory=target.is_dir())
+
+
+def _race(
+    monkeypatch: pytest.MonkeyPatch, funcs: tuple[str, ...], inodes: set[int], swap: Callable[[int], None]
+) -> list[int]:
+    """Run `swap` once, when one of `funcs` first acts on an inode in `inodes`.
+
+    Stands in for a slot process that changes the pool while the root walk
+    runs: the swap lands after the walk has checked an entry and before it
+    acts on it, or before it enters a sibling directory it already listed.
+    """
+    fired: list[int] = []
+    for func in funcs:
+        real = getattr(os, func)
+
+        def hooked(target: object, *args: object, _real: Callable[..., object] = real, **kwargs: object) -> object:
+            if not fired:
+                try:
+                    if isinstance(target, int):
+                        inode = os.fstat(target).st_ino
+                    else:
+                        inode = os.stat(
+                            target,  # type: ignore[arg-type]
+                            dir_fd=kwargs.get("dir_fd"),  # type: ignore[arg-type]
+                            follow_symlinks=bool(kwargs.get("follow_symlinks", True)),
+                        ).st_ino
+                except OSError:
+                    inode = -1
+                if inode in inodes:
+                    fired.append(inode)
+                    swap(inode)
+            return _real(target, *args, **kwargs)
+
+        monkeypatch.setattr(os, func, hooked)
+    return fired
+
+
+def _plant_gitfile_outside(ws: SimpleNamespace, _monkeypatch: pytest.MonkeyPatch) -> None:
+    (ws.repo_dir / ".git").write_text(f"gitdir: {ws.outside}\n", encoding="utf-8")
+
+
+def _plant_gitfile_link(ws: SimpleNamespace, _monkeypatch: pytest.MonkeyPatch) -> None:
+    (ws.repo_dir / ".git").unlink()
+    (ws.repo_dir / ".git").symlink_to(ws.outside, target_is_directory=True)
+
+
+def _plant_commondir_outside(ws: SimpleNamespace, _monkeypatch: pytest.MonkeyPatch) -> None:
+    (ws.git_dir / "commondir").write_text(f"{ws.outside}\n", encoding="utf-8")
+
+
+def _plant_top_level_link(ws: SimpleNamespace, _monkeypatch: pytest.MonkeyPatch) -> None:
+    shutil.rmtree(ws.common_dir / "refs")
+    (ws.common_dir / "refs").symlink_to(ws.outside, target_is_directory=True)
+
+
+def _plant_nested_link(ws: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    # Whichever of refs/heads/{a,b} the walk enters first, the other becomes a
+    # link to `outside` while the walk grants the first one's file.
+    heads = ws.common_dir / "refs" / "heads"
+    sibling = {(heads / "a" / "ref").stat().st_ino: heads / "b", (heads / "b" / "ref").stat().st_ino: heads / "a"}
+    return _race(
+        monkeypatch,
+        ("chmod", "fchmod"),
+        set(sibling),
+        lambda inode: _swap_for_link(sibling[inode], ws.outside, ws.root / "parked"),
+    )
+
+
+def _plant_file_swap(ws: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    head = ws.common_dir / "HEAD"
+    return _race(
+        monkeypatch,
+        ("chown", "fchown"),
+        {head.stat().st_ino},
+        lambda _inode: _swap_for_link(head, ws.outside / "secret", ws.root / "parked"),
+    )
+
+
+def _plant_hardlink(ws: SimpleNamespace, _monkeypatch: pytest.MonkeyPatch) -> None:
+    os.link(ws.outside / "secret", ws.common_dir / "refs" / "heads" / "linked")
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        pytest.param(_plant_gitfile_outside, id="checkout-gitfile-outside"),
+        pytest.param(_plant_gitfile_link, id="checkout-gitfile-link"),
+        pytest.param(_plant_commondir_outside, id="commondir-outside"),
+        pytest.param(_plant_top_level_link, id="top-level-link"),
+        pytest.param(_plant_nested_link, id="nested-link-race"),
+        pytest.param(_plant_file_swap, id="file-swapped-after-check"),
+        pytest.param(_plant_hardlink, id="hardlink"),
+    ],
+)
+def test_share_git_metadata_grants_nothing_outside_the_pool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plant: Callable[[SimpleNamespace, pytest.MonkeyPatch], list[int] | None],
+) -> None:
+    # Runs unprivileged: the grant uses the test user's own group, so the real
+    # chown/chmod calls succeed on files the test owns. Root takes the same
+    # path with gid 2000, so a mode change on `outside` here is a group grant
+    # root would make on whatever the slot pointed it at.
+    ws = _pool_checkout(tmp_path)
+    fired = plant(ws, monkeypatch)
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/widget")
+
+    if fired is not None:
+        assert fired, "the planted race never ran"
+    modes = {
+        path.name: oct(stat.S_IMODE(path.stat().st_mode))
+        for path in (ws.outside, ws.outside / "sub", ws.outside / "secret")
+    }
+    assert modes == {"outside": "0o700", "sub": "0o700", "secret": "0o600"}
+
+
+def _point_at_another_clone(ws: SimpleNamespace) -> None:
+    # A registration in another repository's clone that even claims this checkout.
+    other_git = ws.root / "workspaces" / "_pool" / "other__clone" / ".git"
+    git_dir = _register(other_git, "repo", ws.repo_dir)
+    (other_git / "refs" / "heads").mkdir(parents=True)
+    (other_git / "refs" / "heads" / "main").write_text("sha\n", encoding="utf-8")
+    (ws.repo_dir / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+
+
+def _point_at_another_checkout(ws: SimpleNamespace) -> None:
+    # A registration in this workspace's own clone that belongs to another checkout.
+    git_dir = _register(ws.common_dir, "repo1", ws.root / "workspaces" / "octo__widget__44" / "repo")
+    (ws.repo_dir / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        pytest.param(_point_at_another_clone, id="another-clone"),
+        pytest.param(_point_at_another_checkout, id="another-checkout"),
+    ],
+)
+def test_share_git_metadata_refuses_a_registration_that_is_not_this_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plant: Callable[[SimpleNamespace], None]
+) -> None:
+    # Same unprivileged stand-in as above: any mode change in the pool is a
+    # group grant root would make on a clone or registration the slot chose.
+    ws = _pool_checkout(tmp_path)
+    plant(ws)
+    pool = tmp_path / "workspaces" / "_pool"
+    for path in pool.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    before = {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")}
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/widget")
+
+    assert {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")} == before
+
+
+def test_share_git_metadata_grants_nothing_in_the_clone_of_another_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The caller names the repository it checked out: `octo__widget__43`'s
+    # registration in `_pool/octo__widget` is not one of `octo/other`'s.
+    ws = _pool_checkout(tmp_path)
+    pool = tmp_path / "workspaces" / "_pool"
+    for path in pool.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    before = {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")}
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(ws.repo_dir, 2002, repo="octo/other")
+
+    assert {str(path.relative_to(pool)): oct(path.stat().st_mode) for path in pool.rglob("*")} == before
+
+
+def test_share_git_metadata_finds_the_clone_by_the_callers_repo_not_the_workspace_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nothing is read back from the workspace directory's name: a checkout of
+    # `octo/widget` at `issue-43/repo`, registered in its clone, is shared.
+    ws = _pool_checkout(tmp_path)
+    checkout = tmp_path / "workspaces" / "issue-43" / "repo"
+    checkout.parent.mkdir()
+    ws.repo_dir.rename(checkout)
+    (ws.git_dir / "gitdir").write_text(f"{checkout / '.git'}\n", encoding="utf-8")
+    ref = ws.common_dir / "refs" / "heads" / "a" / "ref"
+    ref.chmod(0o600)
+    monkeypatch.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+    monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+    monkeypatch.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+    _share_git_metadata_with_slots(checkout, 2002, repo="octo/widget")
+
+    assert oct(stat.S_IMODE(ref.stat().st_mode)) == "0o660"
+
+
+def test_workspace_under_a_symlinked_root_is_shared_and_refuses_links_below(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A symlinked directory above the configured workspace root is the
+    # operator's (macOS `/tmp`, a linked `/home`); a link below it is the slot's.
+    (tmp_path / "real").mkdir()
+    (tmp_path / "linked").symlink_to(tmp_path / "real", target_is_directory=True)
+    workspaces = tmp_path / "linked" / "workspaces"
+    mgr = SandboxManager(workspaces)
+    args = {
+        "repo": "octo/widget",
+        "number": 48,
+        "title": "linked root",
+        "clone_url": str(upstream_repo),
+        "default_branch": "main",
+        "author_name": "robomp-bot",
+        "author_email": "robomp-bot@example.invalid",
+    }
+    ws = mgr.ensure_workspace(**args)  # type: ignore[arg-type]
+    head = workspaces / "_pool" / "octo__widget" / ".git" / "HEAD"
+    head.chmod(0o600)
+    # Context-scoped so this undoes only its own patches, not an autouse fixture's.
+    with monkeypatch.context() as mp:
+        mp.setattr("robomp.sandbox.platform.system", lambda: "Linux")
+        mp.setattr("robomp.sandbox.os.geteuid", lambda: 0)
+        mp.setattr("robomp.sandbox._SHARED_OMP_GID", os.getgid())
+
+        # Reached through the link, as a caller holding the configured path would.
+        _share_git_metadata_with_slots(workspaces / ws.root.name / "repo", 2002, repo="octo/widget")
+
+    assert oct(stat.S_IMODE(head.stat().st_mode)) == "0o660"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(ws.context_dir)
+    ws.context_dir.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        mgr.ensure_workspace(**args)  # type: ignore[arg-type]
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("release", [pytest.param(False, id="issue"), pytest.param(True, id="release")])
+def test_ensure_workspace_creates_nothing_through_a_planted_context_link(
+    tmp_path: Path, upstream_repo: Path, release: bool
+) -> None:
+    # Unprivileged stand-in: a directory appearing in `outside` is one root
+    # would create, as root, wherever a slot pointed `context`.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_root = mgr.workspace_root("octo/widget", "release" if release else 49)
+    ws_root.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ws_root / "context").symlink_to(outside, target_is_directory=True)
+    common = {
+        "repo": "octo/widget",
+        "clone_url": str(upstream_repo),
+        "default_branch": "main",
+        "author_name": "robomp-bot",
+        "author_email": "robomp-bot@example.invalid",
+    }
+    refused = False
+    try:
+        if release:
+            mgr.ensure_release_workspace(tag="v1.2.3", **common)
+        else:
+            mgr.ensure_workspace(number=49, title="planted context", **common)
+    except OSError:
+        refused = True
+
+    assert list(outside.iterdir()) == []
+    assert refused
 
 
 def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
@@ -918,9 +1260,9 @@ def test_ensure_workspace_refreshes_permissions_for_retry_slot_and_session(
         # Delegate so subsequent slot-identity git ops can stat the tree.
         real_chown(root, slot_uid)
 
-    def record_share(repo_dir: Path, slot_uid: int | None) -> None:
+    def record_share(repo_dir: Path, slot_uid: int | None, *, repo: str) -> None:
         shared.append((repo_dir, slot_uid))
-        real_share(repo_dir, slot_uid)
+        real_share(repo_dir, slot_uid, repo=repo)
 
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
     monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", record_share)
@@ -1029,7 +1371,7 @@ def test_ensure_workspace_runs_existing_worktree_git_as_slot_after_chown(
     monkeypatch.setattr("robomp.sandbox.os.geteuid", lambda: 0)
     monkeypatch.setattr("robomp.sandbox.subprocess.run", fake_run)
     monkeypatch.setattr("robomp.sandbox._chown_workspace", record_chown)
-    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid: None)
+    monkeypatch.setattr("robomp.sandbox._share_git_metadata_with_slots", lambda _repo_dir, _slot_uid, *, repo: None)
 
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
@@ -1805,7 +2147,7 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
     (native_dir1 / "index.js").write_text("export const X = 1;\n")
     (native_dir1 / "embedded-addon.js").write_text("export const embeddedAddon = null;\n")
     key = compute_key(ws1.repo_dir)  # default target = target_triple()
-    assert cache.capture("octo/widget", key, native_dir1) is not None
+    assert cache.capture("octo/widget", key, native_dir1, trusted_root=ws1.root.parent) is not None
 
     # Second workspace on the same source HEAD: ensure_workspace auto-populates.
     # compute_key uses target_triple() at call time. To make the test
