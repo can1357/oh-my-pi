@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -109,6 +110,7 @@ exit "$code"`;
 			let screenWritten = Promise.resolve();
 			let wire = "";
 			const decoder = new TextDecoder();
+			using production = createProductionChildEnv();
 			await using terminal = new Bun.Terminal({
 				cols: COLUMNS,
 				rows: ROWS,
@@ -126,11 +128,10 @@ exit "$code"`;
 			try {
 				const proc = Bun.spawn([process.execPath, `${import.meta.dir}/fixtures/fatal-tui.ts`, `--${mode}`], {
 					cwd: process.cwd(),
-					// Real-terminal contract: shed test-runtime markers so the fixture's ProcessTerminal paints.
+					// Real-terminal contract: the fixture runs as production, in a home of its own, so its
+					// ProcessTerminal paints instead of going headless (a test child is headless).
 					env: {
-						...process.env,
-						OMP_TUI_DEBUG: undefined,
-						PI_TEST_RUNTIME: undefined,
+						...production.env,
 						BUN_ENV: undefined,
 						NODE_ENV: undefined,
 						// Bun's PTY and the VT parser lack native TSP surfaces; a Tern parent must not turn rows into APC.
