@@ -125,7 +125,7 @@ import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } fr
 import {
 	findSessionContinuation,
 	type PickerListing,
-	readBranchPrompts,
+	readBranchStarts,
 	readSessionInfo,
 	resolveExplicitSessionId,
 	resolveResumeTarget,
@@ -249,7 +249,7 @@ async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionP
 						renameSession: (session: SessionInfo, title: string) =>
 							SessionManager.renameSessionTitle(session.path, title, { cwd: session.cwd }),
 						setSessionPinned: (session: SessionInfo, pinned: boolean) => setSessionPinned(session.id, pinned),
-						loadBranchPrompts: pairs => readBranchPrompts(pairs, storage),
+						loadBranchStarts: pairs => readBranchStarts(pairs, storage),
 					}),
 			loadAllSessions: () => SessionManager.listAllForPicker(storage),
 		});

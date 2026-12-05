@@ -47,8 +47,16 @@ export interface SessionBranchPair {
 	parentPath: string;
 }
 
-/** Reads the prompts family members branched with (see `readBranchPrompts`), by path. */
-export type SessionBranchPromptLoader = (pairs: readonly SessionBranchPair[]) => Promise<ReadonlyMap<string, string>>;
+/** Where a family member branches off: the first prompt it sent of its own, and the last one it inherited. */
+export interface SessionBranchStart {
+	readonly prompt?: string;
+	readonly after?: string;
+}
+
+/** Reads where family members branch off (see `readBranchStarts`), by path. */
+export type SessionBranchStartLoader = (
+	pairs: readonly SessionBranchPair[],
+) => Promise<ReadonlyMap<string, SessionBranchStart>>;
 
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;

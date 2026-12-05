@@ -27,7 +27,7 @@ export interface SessionGraphRow {
 	readonly id: string;
 	readonly path: string;
 	readonly shape: SessionFamilyShape;
-	/** Its name, shown only when it has no exchange to tell it from the family it shares the name with. */
+	/** What it goes by in the family: its branching prompt, or the turn it goes on after (see the picker). */
 	readonly title: string;
 	/** What made the session a fork; none for the family's root. */
 	readonly badge?: string;
@@ -92,10 +92,15 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 							</el>
 							{row.badge ? <el key="badge" tag="span" class="sg-badge" text={row.badge} /> : null}
 							<el key="sum" tag="span" class="sg-sum">
-								{row.prompt || !row.reply ? (
-									<el key="prompt" tag="span" class="sg-prompt" text={row.prompt ?? row.title} />
+								<el key="name" tag="span" class="sg-name" text={row.title} />
+								{row.prompt || row.reply ? (
+									<el
+										key="last"
+										tag="span"
+										class="sg-last"
+										text={[row.prompt, row.reply && `→ ${row.reply}`].filter(Boolean).join(" ")}
+									/>
 								) : null}
-								{row.reply ? <el key="reply" tag="span" class="sg-reply" text={`→ ${row.reply}`} /> : null}
 							</el>
 							<el key="when" tag="span" class="sg-when" text={row.age} />
 						</el>
