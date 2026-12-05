@@ -56,7 +56,6 @@ export async function touchHookDir(): Promise<string> {
 		try {
 			await fs.promises.rename(staging, target);
 		} catch (error) {
-			await fs.promises.rm(staging, { force: true });
 			// Windows may refuse to replace the file another caller just published.
 			if (process.platform !== "win32" || !hasFsCode(error, "EPERM")) throw error;
 			const published = await fs.promises.readFile(target, "utf8").catch(readError => {
@@ -64,6 +63,7 @@ export async function touchHookDir(): Promise<string> {
 			});
 			if (published !== HOOK_FILES[name]) throw error;
 		}
+		await fs.promises.rm(staging, { force: true }).catch(() => {});
 	}
 	return dir;
 }
