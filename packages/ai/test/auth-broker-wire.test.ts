@@ -14,7 +14,8 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
+import * as utils from "@oh-my-pi/pi-utils";
+import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
 import {
 	BROKER_TOKEN,
@@ -480,6 +481,9 @@ describe("auth-broker wire surface", () => {
 		fx = await startBrokerFixture({ store: new SqliteAuthCredentialStore(db), version: VERSION });
 		const warn = vi.spyOn(logger, "warn");
 		const skewWarnings = () => warn.mock.calls.filter(([, context]) => context?.brokerVersion !== undefined);
+		// The store names its own reports by install id; a fixed one keeps the test off the real `~/.omp/install-id`.
+		const installId = "00000000-0000-4000-8000-000000000001";
+		vi.spyOn(utils, "getInstallId").mockReturnValue(installId);
 		const current = fx.client();
 		await current.healthz();
 		await current.fetchSnapshot();
@@ -508,7 +512,7 @@ describe("auth-broker wire surface", () => {
 		// caller's under the gateway's own install id; only the sender's own usage
 		// may stamp the sender's version.
 		const remote = new RemoteAuthCredentialStore({ client: skewed, observedUsageFlushMs: 10 });
-		const caller = { installId: getInstallId(), hostname: os.hostname(), app: "omp" };
+		const caller = { installId, hostname: os.hostname(), app: "omp" };
 		// The store flushes on its own timer over real HTTP and exposes no flush
 		// promise, so wait for the broker row to reach the expected request count.
 		const row = () =>
@@ -516,7 +520,7 @@ describe("auth-broker wire surface", () => {
 				.query(
 					"SELECT c.version, SUM(u.requests) requests FROM clients c JOIN client_usage u USING (install_id) WHERE c.install_id = ?",
 				)
-				.get(getInstallId()) as { version: string | null; requests: number | null };
+				.get(installId) as { version: string | null; requests: number | null };
 		try {
 			remote.recordObservedUsage([entry], caller);
 			await waitUntil(() => row().requests === 1);
