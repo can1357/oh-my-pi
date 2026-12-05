@@ -2398,7 +2398,7 @@ public static class Fixture {
 		assert!(legacy_window(wpf_window, None));
 		assert!(!legacy_window(hosting, None), "a WebView2 or CEF child");
 		assert!(!legacy_window(other, None));
-		// A click qualifies only where no other window, enabled or not, covers it.
+		// A click qualifies only where no window, even disabled, covers it.
 		let behind = topmost("HwndWrapper[omp-test;;legacy]", rect(450, 100, 550, 200));
 		let front = topmost("HwndWrapper[omp-test;;legacy]", rect(500, 100, 600, 200));
 		let (shown, covered) = (POINT { x: 475, y: 150 }, POINT { x: 525, y: 150 });
