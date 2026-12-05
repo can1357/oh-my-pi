@@ -310,7 +310,8 @@ fn admit_with(
 			return Ok(user);
 		}
 		if now >= limit {
-			if holding || last_held.is_some_and(|held| held + QUIET > limit) {
+			let recent = before_limit.filter(|&active| active + QUIET > limit);
+			if holding || (recent.is_none() && last_held.is_some_and(|held| held + QUIET > limit)) {
 				return Err(DesktopError::user_intervened(
 					"a mouse button or modifier read as held down, so no takeover started; nothing was \
 					 sent; try again once it is released",
@@ -318,7 +319,7 @@ fn admit_with(
 			}
 			// Input within the quiet period before the deadline stopped it;
 			// otherwise the deadline did, whatever came after it.
-			return Err(match before_limit.filter(|&active| active + QUIET > limit) {
+			return Err(match recent {
 				Some(active) => DesktopError::user_intervened(format!(
 					"the session's last input from any source (a key, click or pointer move) before \
 					 the call's deadline was {:.1} s before it, so no takeover started; nothing was \
