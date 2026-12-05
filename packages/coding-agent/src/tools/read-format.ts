@@ -484,7 +484,11 @@ export async function buildInMemoryTextResult(
 	let rawSeenLines: number[] | undefined;
 	const formatText = (content: string, startNum: number): string => {
 		startNum += (options.sourceStartLine ?? 1) - 1;
-		const lineCount = countTextLines(content);
+		// Raw output keeps the last shown line's terminator; that newline closes
+		// it rather than opening an unreturned line, so drop the phantom
+		// trailing entry from the count.
+		const lineCount =
+			rawDisplay && content.endsWith("\n") ? countTextLines(content) - 1 : countTextLines(content);
 		details.displayContent = {
 			text: content,
 			startLine: startNum,
