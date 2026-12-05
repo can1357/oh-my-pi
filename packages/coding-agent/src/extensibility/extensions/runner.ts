@@ -2167,13 +2167,15 @@ export class ExtensionRunner {
 		const getSkills = () => this.#skillsView();
 		// The caller's signal plus the signal of the handler or tool call that is running when the call
 		// starts, so a judge saved in one call follows the call that uses it. Async work that outlives
-		// its call still reads that call's signal.
+		// its call still reads that call's signal. A closed handler scope still counts when its signal
+		// aborted, so a handler that keeps running past its timeout cannot start an uncancelled call.
 		const callSignal = (callerSignal: AbortSignal | undefined): AbortSignal | undefined => {
 			const registrationScope = this.#toolRegistrationScope.getStore();
+			const scopeSignal = registrationScope?.signal;
 			const signals = [
 				callerSignal,
 				this.#toolInvocationSignal.getStore(),
-				registrationScope && !registrationScope.closed ? registrationScope.signal : undefined,
+				registrationScope && (!registrationScope.closed || scopeSignal?.aborted) ? scopeSignal : undefined,
 			].filter((signal): signal is AbortSignal => signal !== undefined);
 			return signals.length ? AbortSignal.any(signals) : undefined;
 		};

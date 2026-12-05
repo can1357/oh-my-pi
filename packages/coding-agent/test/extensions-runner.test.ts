@@ -883,6 +883,41 @@ describe("ExtensionRunner", () => {
 			await expect(execution).rejects.toBeDefined();
 		});
 
+		it("cancels a judgment a handler starts after its own timeout", async () => {
+			const gate = Promise.withResolvers<void>();
+			Reflect.set(globalThis, "__lateGate", gate.promise);
+			try {
+				const { runner } = await setup({
+					"late.ts": ext(`
+						pi.on("before_provider_request", async (event, ctx) => {
+							await globalThis.__lateGate;
+							const judge = ctx.judge?.("payload-review");
+							await judge
+								?.judge({ state: {}, questions: { risky: { type: "noul", instructions: "Risky?" } } })
+								.catch(() => undefined);
+						});`),
+				});
+				preflightJudge(runner);
+				const sent: AbortSignal[] = [];
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					asGlobalFetch((_url, init) => {
+						if (init?.signal) sent.push(init.signal);
+						const pending = Promise.withResolvers<Response>();
+						init?.signal?.addEventListener("abort", () => pending.reject(init.signal?.reason), { once: true });
+						return pending.promise;
+					}),
+				);
+				testSetExtensionHandlerTimeoutMs(50);
+				await runner.emitBeforeProviderRequest({ risk: "late" });
+				gate.resolve();
+				await Bun.sleep(20);
+
+				expect(sent.every(signal => signal.aborted)).toBe(true);
+			} finally {
+				Reflect.deleteProperty(globalThis, "__lateGate");
+			}
+		});
+
 		it("rejects, not throws, when a kept judge's session loses its native judge", async () => {
 			const { runner } = await setup({
 				"losing.ts": ext(`
