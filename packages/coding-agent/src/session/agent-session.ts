@@ -12073,6 +12073,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		let turnError: unknown;
+		let observation: TurnObservation | undefined;
 		try {
 			if (!(await this.#runUsageAwarePreflightForNextModelCall())) return false;
 			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
@@ -12082,6 +12084,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			// Like a user prompt on a kept-alive subagent, this turn has no task executor
+			// watching it: observe it so a consumed parent steer reaches the parent (#21768).
+			// A pooled turn owns the worker's yield contract.
+			observation =
+				this.#workPoolYieldItems.length === 0
+					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
+					: undefined;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -12090,12 +12099,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await run;
 			await this.#waitForPostPromptRecovery();
 			return true;
+		} catch (error) {
+			turnError = error;
+			throw error;
 		} finally {
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
+			// Release the in-flight bracket BEFORE settling owned async work,
+			// matching the idle-delivery and wake paths.
+			void this.#finishTurnObservation(observation, turnError);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
 	}
