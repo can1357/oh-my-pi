@@ -1,8 +1,10 @@
 /**
  * Caller-chosen session ids (`--session-id`, RPC `new_session.sessionId`): the id names the new session, and an id
- * that is malformed or that a session already carries is refused before anything changes.
+ * that is malformed, that a session already carries, or that another process claims or saves first is refused before
+ * anything changes.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -13,12 +15,17 @@ import { createSessionManager, SessionResolutionError } from "@oh-my-pi/pi-codin
 import { handleRpcSessionChange } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveExplicitSessionId, SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { readTerminalBreadcrumbEntry, sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getTerminalId } from "@oh-my-pi/pi-coding-agent/utils/ttyid";
+import { getCustomSessionFilesDir, getTerminalSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
+
+const holdLease = path.join(import.meta.dir, "fixtures", "hold-session-lease.ts");
 
 const ID = "019ea530-5e55-7000-8000-00000000a001";
 const OTHER_ID = "019ea530-5e55-7000-8000-00000000a002";
@@ -62,6 +69,35 @@ async function launch(overrides: Partial<Args>): Promise<SessionManager> {
 	if (!manager) throw new Error("expected a session manager");
 	opened.push(manager);
 	return manager;
+}
+
+/**
+ * Launches with `--session-id` {@link ID}, and `--fork <fork>` when given, while another launch saves a session under
+ * the id once this launch's last check passed, just before this launch claims it, and exits: the id's lease is free
+ * again, and the file it wrote names another path. Returns this launch's refusal and the other launch's file.
+ */
+async function launchRacedBySavedSession(fork: string | undefined): Promise<{ refusal: unknown; winnerFile: string }> {
+	const winnerFile = path.join(sessionDir, `2026-12-04T00-00-00-000Z_${ID}.jsonl`);
+	const saveWinner = () => {
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const header = { type: "session", version: 3, id: ID, timestamp: new Date().toISOString(), cwd };
+		fs.writeFileSync(winnerFile, `${JSON.stringify(header)}\n`);
+	};
+	const createWithSessionId = SessionManager.createWithSessionId.bind(SessionManager);
+	const forkFrom = SessionManager.forkFrom.bind(SessionManager);
+	vi.spyOn(SessionManager, "createWithSessionId").mockImplementation((createCwd, dir, id, storage) => {
+		if (id === ID) saveWinner();
+		return createWithSessionId(createCwd, dir, id, storage);
+	});
+	vi.spyOn(SessionManager, "forkFrom").mockImplementation((sourcePath, forkCwd, dir, storage, options) => {
+		if (options?.sessionId === ID) saveWinner();
+		return forkFrom(sourcePath, forkCwd, dir, storage, options);
+	});
+	try {
+		return { refusal: await rejectionOf(launch({ sessionId: ID, fork })), winnerFile };
+	} finally {
+		vi.restoreAllMocks();
+	}
 }
 
 describe("--session-id", () => {
@@ -145,6 +181,22 @@ describe("--session-id", () => {
 		expect(await fsp.readdir(sessionDir).catch(() => [])).toEqual(before);
 	});
 
+	it.each([
+		{ label: "a new session", fork: false },
+		{ label: "a --fork", fork: true },
+	])("refuses $label under an id another launch saved a session under after the check", async ({ fork }) => {
+		const source = fork ? await saveUnder(OTHER_ID) : undefined;
+		const before = await fsp.readdir(sessionDir).catch(() => []);
+		const { refusal, winnerFile } = await launchRacedBySavedSession(source);
+		expect(refusal).toBeInstanceOf(SessionResolutionError);
+		// Nothing of this launch is left: only the other launch's file carries the id, and the id's lease is free.
+		expect({
+			message: (refusal as Error).message,
+			files: (await fsp.readdir(sessionDir)).sort(),
+			leaseHeld: isSessionLeaseHeld(ID),
+		}).toEqual({ message: taken, files: [...before, path.basename(winnerFile)].sort(), leaseHeld: false });
+	});
+
 	it.each<Partial<Args>>([{ resume: OTHER_ID }, { resume: true }, { continue: true }])(
 		"refuses to resume beside it: %o",
 		async overrides => {
@@ -181,6 +233,120 @@ describe("--session-id project lookup", () => {
 		await expect(launch({ sessionId: ID })).rejects.toThrow(`Session id ${ID} is already in use.`);
 		const reopened = await launch({ sessionId: ID, sessionDir: undefined });
 		expect(reopened.getSessionFile()).toBe(file);
+	});
+});
+
+describe("caller-chosen session ids and the terminal's breadcrumb", () => {
+	useTempAgentDir("omp-explicit-id-crumb-");
+	const paneBefore = process.env.ZELLIJ_PANE_ID;
+	let stdinIsTTYBefore: PropertyDescriptor | undefined;
+	beforeEach(() => {
+		// A test process has no terminal of its own, and without one no breadcrumb is written. The terminal id comes from
+		// `ZELLIJ_PANE_ID` only while stdin is no TTY: run from a terminal, the TTY device would name it.
+		stdinIsTTYBefore = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+		Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
+	});
+	afterEach(() => {
+		if (stdinIsTTYBefore) Object.defineProperty(process.stdin, "isTTY", stdinIsTTYBefore);
+		else Reflect.deleteProperty(process.stdin, "isTTY");
+		if (paneBefore === undefined) delete process.env.ZELLIJ_PANE_ID;
+		else process.env.ZELLIJ_PANE_ID = paneBefore;
+	});
+
+	/** The custom-files registry: each record's name and the session file it names. */
+	const customRecords = async () => {
+		const dir = getCustomSessionFilesDir();
+		const names = (await fsp.readdir(dir).catch(() => [])).sort();
+		return Promise.all(names.map(async name => [name, await Bun.file(path.join(dir, name)).text()]));
+	};
+
+	it.each([
+		{ label: "a new session", fork: false },
+		{ label: "a --fork", fork: true },
+	])("refuses $label and leaves the terminal's --continue on its last session", async ({ fork }) => {
+		const terminalId = getTerminalId();
+		expect(terminalId).not.toBeNull();
+		const breadcrumbFile = path.join(getTerminalSessionsDir(), terminalId!);
+		// The terminal's last session, outside the managed root, so it also has a custom-file record.
+		const last = await persistAndClose(SessionManager.create(cwd, sessionDir));
+		const before = { breadcrumb: await Bun.file(breadcrumbFile).text(), records: await customRecords() };
+		expect(before.breadcrumb).toContain(last);
+		expect(before.records).toEqual([[expect.any(String), last]]);
+
+		const { refusal } = await launchRacedBySavedSession(fork ? last : undefined);
+		expect(refusal).toBeInstanceOf(SessionResolutionError);
+		// The refused launch wrote no breadcrumb and no custom-file record, so --continue still resumes the last session.
+		const after = {
+			breadcrumb: await Bun.file(breadcrumbFile).text(),
+			records: await customRecords(),
+			breadcrumbSession: (await readTerminalBreadcrumbEntry())?.sessionFile,
+		};
+		const resumed = await SessionManager.continueRecent(cwd, sessionDir);
+		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
+		await resumed.close();
+		expect({ ...after, resumedSession }).toEqual({
+			...before,
+			breadcrumbSession: last,
+			resumedSession: { sessionFile: last, entries: 1 },
+		});
+	});
+
+	it("writes the breadcrumb of a session created under a caller-chosen id, so --continue in its terminal resumes it", async () => {
+		expect(getTerminalId()).not.toBeNull();
+		const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID });
+		const file = manager.getSessionFile();
+		const named = (await readTerminalBreadcrumbEntry())?.sessionFile;
+		await persistAndClose(manager);
+		// A newer session saved in another terminal: without this terminal's breadcrumb, --continue would resume it.
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb-other";
+		await persistAndClose(SessionManager.create(cwd, sessionDir));
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
+		const resumed = await SessionManager.continueRecent(cwd, sessionDir);
+		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
+		await resumed.close();
+		expect({ named, resumedSession }).toEqual({ named: file, resumedSession: { sessionFile: file, entries: 1 } });
+	});
+});
+
+describe("a caller-chosen id whose saved-session lookup fails after the claim", () => {
+	/** File storage whose listing of the sessions saved under `failingId` fails, as an I/O error would. */
+	class FailingLookupStorage extends FileSessionStorage {
+		#failingId: string;
+		constructor(failingId: string) {
+			super();
+			this.#failingId = failingId;
+		}
+		override listFilesSync(dir: string, pattern: string): string[] {
+			if (pattern === `*_${this.#failingId}.jsonl`) {
+				throw Object.assign(new Error(`EIO: i/o error, scandir '${dir}'`), { code: "EIO" });
+			}
+			return super.listFilesSync(dir, pattern);
+		}
+	}
+
+	it("gives up the launch's claim, so a later launch can use the id", async () => {
+		const id = crypto.randomUUID();
+		const failure = await rejectionOf(
+			SessionManager.createWithSessionId(cwd, sessionDir, id, new FailingLookupStorage(id)),
+		);
+		expect({ failure, leaseHeld: isSessionLeaseHeld(id) }).toMatchObject({
+			failure: { code: "EIO" },
+			leaseHeld: false,
+		});
+		expect((await launch({ sessionId: id })).getSessionId()).toBe(id);
+	});
+
+	it("gives up a direct claim, so the id stays available", async () => {
+		const id = crypto.randomUUID();
+		const manager = SessionManager.create(cwd, sessionDir, new FailingLookupStorage(id));
+		opened.push(manager);
+		const failure = await rejectionOf(manager.claimSessionIdForNewSession(id, { sessionDir }));
+		expect({ failure, leaseHeld: isSessionLeaseHeld(id) }).toMatchObject({
+			failure: { code: "EIO" },
+			leaseHeld: false,
+		});
+		expect(await resolveExplicitSessionId(id, { sessionDir, resume: "never" })).toBe("create");
 	});
 });
 
@@ -238,5 +404,92 @@ describe("RPC new_session sessionId", () => {
 		expect(session.sessionId).toBe(ID);
 		expect(session.sessionFile).toBe(sessionFile);
 		expect(session.messages).toHaveLength(1);
+	});
+
+	it("refuses a direct newSession whose new id another process claims after the check", async () => {
+		const session = liveSession();
+		session.sessionManager.appendMessage({ role: "user", content: "keep me", timestamp: Date.now() });
+		await session.sessionManager.rewriteEntries();
+		const former = { sessionId: session.sessionId, sessionFile: session.sessionFile! };
+		const formerText = await Bun.file(former.sessionFile).text();
+		const id = crypto.randomUUID();
+		// Another process claims the id once the check passed, before this session claims it. It gets this test's env, so
+		// it meets the same session-owner directory.
+		let holder: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
+		const check = session.sessionManager.assertSessionIdAvailable.bind(session.sessionManager);
+		session.sessionManager.assertSessionIdAvailable = async (sessionId, dir) => {
+			await check(sessionId, dir);
+			const proc = Bun.spawn([process.execPath, holdLease, sessionId], {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "pipe",
+				env: process.env,
+			});
+			holder = proc;
+			let printed = "";
+			for await (const chunk of proc.stdout) {
+				printed += new TextDecoder().decode(chunk);
+				if (printed.includes("held\n")) return;
+			}
+			throw new Error(`hold-session-lease exited: ${await new Response(proc.stderr).text()}`);
+		};
+		try {
+			const refusal = await rejectionOf(session.newSession({ sessionId: id }));
+			expect(refusal).toBeInstanceOf(SessionIdError);
+			expect({
+				message: (refusal as Error).message,
+				sessionId: session.sessionId,
+				sessionFile: session.sessionFile,
+				formerLeaseHeld: isSessionLeaseHeld(former.sessionId),
+				formerFileUnchanged: (await Bun.file(former.sessionFile).text()) === formerText,
+				messages: session.messages.length,
+			}).toEqual({
+				message: `Session id ${id} is already in use.`,
+				...former,
+				formerLeaseHeld: true,
+				formerFileUnchanged: true,
+				messages: 1,
+			});
+		} finally {
+			holder?.stdin.end();
+			await holder?.exited;
+		}
+	});
+
+	it("refuses a direct newSession whose new id another process saves a session under after the check", async () => {
+		const session = liveSession();
+		session.sessionManager.appendMessage({ role: "user", content: "keep me", timestamp: Date.now() });
+		await session.sessionManager.rewriteEntries();
+		const former = { sessionId: session.sessionId, sessionFile: session.sessionFile! };
+		const formerText = await Bun.file(former.sessionFile).text();
+		const id = crypto.randomUUID();
+		// Another process saves a session under the id once the check passed, before this session claims it, and exits:
+		// it leaves the id's lease free.
+		let winnerFile: string | undefined;
+		const check = session.sessionManager.assertSessionIdAvailable.bind(session.sessionManager);
+		session.sessionManager.assertSessionIdAvailable = async (sessionId, dir) => {
+			await check(sessionId, dir);
+			winnerFile = await persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId }));
+		};
+		const refusal = await rejectionOf(session.newSession({ sessionId: id }));
+		expect(refusal).toBeInstanceOf(SessionIdError);
+		expect({
+			message: (refusal as Error).message,
+			sessionId: session.sessionId,
+			sessionFile: session.sessionFile,
+			formerLeaseHeld: isSessionLeaseHeld(former.sessionId),
+			formerFileUnchanged: (await Bun.file(former.sessionFile).text()) === formerText,
+			messages: session.messages.length,
+			filesUnderId: (await fsp.readdir(sessionDir)).filter(name => name.endsWith(`_${id}.jsonl`)),
+			leaseHeld: isSessionLeaseHeld(id),
+		}).toEqual({
+			message: `Session id ${id} is already in use.`,
+			...former,
+			formerLeaseHeld: true,
+			formerFileUnchanged: true,
+			messages: 1,
+			filesUnderId: [path.basename(winnerFile!)],
+			leaseHeld: false,
+		});
 	});
 });

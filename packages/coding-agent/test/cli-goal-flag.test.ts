@@ -8,6 +8,8 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TERMINAL_OWNER_ENV } from "@oh-my-pi/pi-coding-agent/tools/browser/terminal-owner";
 import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -31,13 +33,26 @@ function writeSourceSession(dir: string): string {
 	return file;
 }
 
-/** Run the root command as an interactive launch, recording which session-resolution side channels it touched. */
-async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; touched: string[] }> {
+/** A session the launch constructed: its id and how many entries it opened with. */
+interface Constructed {
+	sessionId: string;
+	entries: number;
+}
+
+/**
+ * Run the root command as an interactive launch, recording which session-resolution side channels it touched and the
+ * session it constructed, if it got that far.
+ */
+async function launchInteractive(
+	rawArgs: string[],
+): Promise<{ thrown: unknown; touched: string[]; constructed: Constructed[] }> {
 	using authDir = TempDir.createSync("@omp-goal-auth-");
 	const authStorage = await AuthStorage.create(path.join(authDir.path(), "auth.db"));
 	const touched: string[] = [];
+	const constructed: Constructed[] = [];
 	const parsed = { ...parseArgs(rawArgs), noExtensions: true, noSkills: true, noRules: true, noLsp: true };
 	const previousHost = setInteractiveHost(false);
+	const previousTerminalOwner = process.env[TERMINAL_OWNER_ENV];
 	const originalIsTTY = process.stdin.isTTY;
 	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
 	vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
@@ -47,7 +62,7 @@ async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; 
 	vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 	try {
 		await runRootCommand(parsed, rawArgs, {
-			settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off", "goal.enabled": true }),
 			discoverAuthStorage: async () => authStorage,
 			selectSession: async () => {
 				touched.push("picker");
@@ -57,20 +72,37 @@ async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; 
 				touched.push("import");
 				throw new Error("foreign store opened");
 			},
-			createAgentSession: async () => {
+			createAgentSession: async options => {
 				touched.push("session");
+				const manager = options?.sessionManager;
+				if (manager) {
+					constructed.push({ sessionId: manager.getSessionId(), entries: manager.getEntries().length });
+					await manager.close();
+				}
 				throw new Error("session constructed");
 			},
 		});
-		return { thrown: undefined, touched };
+		return { thrown: undefined, touched, constructed };
 	} catch (error) {
-		return { thrown: error, touched };
+		return { thrown: error, touched, constructed };
 	} finally {
 		vi.restoreAllMocks();
 		Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
 		setInteractiveHost(previousHost);
+		// The interactive launch claimed the terminal (`claimTerminal`) in this process's env.
+		if (previousTerminalOwner === undefined) delete process.env[TERMINAL_OWNER_ENV];
+		else process.env[TERMINAL_OWNER_ENV] = previousTerminalOwner;
 		authStorage.close();
 	}
+}
+
+/** Stores a one-turn session under `sessionId` in `sessionDir`, as a launch that exited would leave it. */
+async function storeSession(cwd: string, sessionDir: string, sessionId: string): Promise<string> {
+	const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId });
+	manager.appendMessage({ role: "user", content: "an earlier conversation", timestamp: Date.now() });
+	await manager.rewriteEntries();
+	await manager.close();
+	return manager.getSessionFile()!;
 }
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
@@ -156,4 +188,70 @@ describe("--goal launch option", () => {
 			await previous.close();
 		}
 	});
+
+	it("starts a fresh goal session under an unused --session-id", async () => {
+		using dir = TempDir.createSync("@omp-goal-session-id-new-");
+		const id = crypto.randomUUID();
+		const { thrown, constructed } = await launchInteractive([
+			"--session-dir",
+			dir.path(),
+			"--session-id",
+			id,
+			"--goal",
+			"x",
+		]);
+		expect(thrown instanceof Error ? thrown.message : thrown).toBe("session constructed");
+		expect(constructed).toEqual([{ sessionId: id, entries: 0 }]);
+	}, 30_000);
+
+	it("rejects --goal when --session-id resolves to a stored session", async () => {
+		using dir = TempDir.createSync("@omp-goal-session-id-stored-");
+		const id = crypto.randomUUID();
+		await storeSession(dir.path(), dir.path(), id);
+		const { thrown, constructed } = await launchInteractive([
+			"--session-dir",
+			dir.path(),
+			"--session-id",
+			id,
+			"--goal",
+			"x",
+		]);
+		expect({ thrown: thrown instanceof Error ? thrown.message : thrown, constructed }).toEqual({
+			thrown: "--goal requires a fresh session (no resume, continue, fork, or import).",
+			constructed: [],
+		});
+		expect(thrown).toBeInstanceOf(CliUsageError);
+	}, 30_000);
+
+	it("rejects --goal when a session saved under --session-id appears before the lookup that selects it", async () => {
+		using dir = TempDir.createSync("@omp-goal-session-id-race-");
+		const id = crypto.randomUUID();
+		await storeSession(dir.path(), dir.path(), id);
+		// Startup's first lookup of the id does not see the session, as if another launch saved it just after; every
+		// later lookup does.
+		const listFiles = FileSessionStorage.prototype.listFilesSync;
+		let lookups = 0;
+		vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+			this: FileSessionStorage,
+			listed: string,
+			pattern: string,
+		) {
+			if (pattern === `*_${id}.jsonl` && ++lookups === 1) return [];
+			return listFiles.call(this, listed, pattern);
+		});
+		const { thrown, constructed } = await launchInteractive([
+			"--session-dir",
+			dir.path(),
+			"--session-id",
+			id,
+			"--goal",
+			"x",
+		]);
+		expect({ thrown: thrown instanceof Error ? thrown.message : thrown, constructed, lookups }).toEqual({
+			thrown: "--goal requires a fresh session (no resume, continue, fork, or import).",
+			constructed: [],
+			lookups: 2,
+		});
+		expect(thrown).toBeInstanceOf(CliUsageError);
+	}, 30_000);
 });

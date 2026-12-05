@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `--session-id` now exits with a usage error, before a `--fork` copy is written or the ACP server starts, when given without a value or a flag-looking value, when paired with `--mode acp` / `omp acp`, or when paired with `--goal` for an already-stored session ID; an extension flag named `session-id` no longer takes its value ([#21659](https://github.com/can1357/oh-my-pi/pull/21659) by [@sjawhar](https://github.com/sjawhar))
+- A launch with a new `--session-id` (also with `--fork`), or an RPC `new_session` or `open_session` with a new `sessionId`, that another omp process claims first, or saves a session under and exits, now fails with `Session id <id> is already in use.`, as one that finds the ID claimed does, instead of saving the conversation under a random ID or in a second file under the same ID; a refused RPC call changes nothing, the current session, its side question, and dictation included ([#21659](https://github.com/can1357/oh-my-pi/pull/21659) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

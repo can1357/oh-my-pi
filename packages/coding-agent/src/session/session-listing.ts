@@ -2037,6 +2037,20 @@ export function assertSessionIdFormat(sessionId: string): void {
 }
 
 /**
+ * Where a saved session carrying exactly `sessionId` is: in `sessionDir` (`"local"`), else in any project's sessions
+ * (`"global"`), else nowhere.
+ */
+export async function findSavedSessionId(
+	sessionId: string,
+	sessionDir: string | undefined,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<"local" | "global" | undefined> {
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) return "local";
+	if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) return "global";
+	return undefined;
+}
+
+/**
  * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
  * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
@@ -2048,9 +2062,10 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+	const saved = await findSavedSessionId(sessionId, sessionDir, storage);
+	if (saved === "local") {
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+	} else if (saved === "global") {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";

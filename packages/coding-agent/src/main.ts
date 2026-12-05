@@ -27,10 +27,12 @@ import {
 	type Args,
 	reportInvalidFlagValues,
 	reportUnrecognizedFlags,
+	validateGoalFreshSession,
 	validateGoalLaunch,
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSessionIdLaunch,
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
@@ -1006,10 +1008,12 @@ const SESSION_ID_HINT =
  * Makes `--session-id <id>` naming a saved session a `--resume <id>`, so the launch opens that session as `--resume`
  * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
  * to start a new session under it, as it always does with `--fork` and `--no-session`. Runs before startup reads
- * which session the launch selects; repeated calls change nothing.
+ * which session the launch selects; repeated calls change nothing. Each call that turns the id into a resume
+ * checks `--goal`'s fresh-session rule, since a later call can find a session saved after an earlier one.
  * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
  *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
  *   or a running process before its first write already carries it.
+ * @throws CliUsageError beside `--goal` when the id names a saved session.
  */
 export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<void> {
 	const { sessionId } = parsed;
@@ -1020,18 +1024,20 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 			SESSION_ID_HINT,
 		);
 	}
+	let action: "resume" | "create";
 	try {
-		const action = await resolveExplicitSessionId(sessionId, {
+		action = await resolveExplicitSessionId(sessionId, {
 			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
 			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
 		});
-		if (action === "resume") {
-			parsed.resume = sessionId;
-			parsed.sessionId = undefined;
-		}
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 		throw err;
+	}
+	if (action === "resume") {
+		parsed.resume = sessionId;
+		parsed.sessionId = undefined;
+		validateGoalFreshSession(parsed);
 	}
 }
 
@@ -1328,6 +1334,7 @@ export async function createSessionManager(
 				sessionId,
 			});
 		} catch (err) {
+			if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 			if (!(err instanceof ForkSourceNotFoundError)) throw err;
 			throw isPath ? new SessionResolutionError(err.message, SESSION_NOT_FOUND_HINT) : sessionNotFound(forkSource);
 		}
@@ -1378,12 +1385,14 @@ export async function createSessionManager(
 	}
 	// A named session is new: it never auto-resumes.
 	if (sessionDir || sessionId !== undefined) {
-		return SessionManager.create(
-			cwd,
-			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
-			undefined,
-			{ sessionId },
-		);
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd));
+		if (sessionId === undefined) return SessionManager.create(cwd, dir);
+		try {
+			return await SessionManager.createWithSessionId(cwd, dir, sessionId);
+		} catch (err) {
+			if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
+			throw err;
+		}
 	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
 	// an explicit startup goal starts fresh.
@@ -1842,6 +1851,7 @@ export async function runRootCommand(
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
+		validateSessionIdLaunch(parsedArgs, mode);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.
 		const autoPrintNeedsArgPrompt = autoPrint && pipedInput === undefined;
 		if (
