@@ -74,7 +74,7 @@ it("injects all autoloaded skills silently and in order before the task prompt",
 				display: false,
 				details: { name, path: filePath },
 			},
-			{ triggerTurn: false },
+			{ triggerTurn: false, role: "developer" },
 		]),
 	);
 });
@@ -145,7 +145,7 @@ it("delivers a skill added after the parent session's skill list was loaded", as
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
 				content: expect.stringContaining("Late skill body."),
 			}),
-			{ triggerTurn: false },
+			{ triggerTurn: false, role: "developer" },
 		);
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });

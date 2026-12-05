@@ -367,7 +367,7 @@ export class LiveSessionController {
 					display: true,
 					attribution: "agent",
 				},
-				{ triggerTurn: true },
+				{ triggerTurn: true, role: "developer" },
 			)
 			.catch(cause => this.#reportFailure(toError(cause)));
 	}

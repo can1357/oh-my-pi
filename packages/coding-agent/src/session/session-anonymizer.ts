@@ -216,6 +216,7 @@ const FIELD_RULES: Record<string, Rule> = {
 	...fields("enum", [
 		"type",
 		"role",
+		"llmRole",
 		"titleSource",
 		"thinkingLevel",
 		"perCallThinkingLevel",
