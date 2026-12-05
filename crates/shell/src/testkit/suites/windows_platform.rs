@@ -252,3 +252,36 @@ fn binary_and_shebang_inspection_bounds_header_reads_without_truncating_scripts(
 		assert_eq!((st, out.as_str(), err.as_str()), (0, "full-script-ran\n", ""));
 	}
 }
+
+/// The program a wrapper runs with `PATH` absent from its environment
+/// ([`Script::default_path`], as `timeout` and `nohup` start it) searches
+/// `execvp`'s default search path on a POSIX engine, and on a Windows engine,
+/// which has no such default, the current directory as without a wrapper:
+/// the engine's `Platform` decides, as it decides how `PATH` splits.
+#[test]
+fn a_wrappers_program_searches_the_default_path_on_posix_engines_only() {
+	let spawned = |platform: Platform| -> Vec<String> {
+		let fs = crate::testkit::MemFs::new();
+		fs.add_file("/mycmd.exe", b"", 0o755);
+		fs.add_file("/usr/bin/mycmd", b"", 0o755);
+		let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = std::sync::Arc::clone(&paths);
+		let host = FakeHost::new()
+			.with_fs(fs)
+			.with_spawner(Box::new(move |spec| {
+				seen.lock().unwrap().push(spec.path.to_string());
+				Err(std::io::ErrorKind::PermissionDenied.into())
+			}));
+		let init = ShellInit { mode: ModeId::Bash, argv0: "bash".into(), ..ShellInit::default() };
+		let cfg = EngineConfig { platform, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		rig.run(Script::command(b"unset PATH".to_vec()), Fault::None);
+		let mut wrapped = Script::command(b"\"$@\"".to_vec());
+		wrapped.args = Some(vec![BString::from("mycmd")]);
+		wrapped.default_path = true;
+		rig.run(wrapped, Fault::None);
+		paths.lock().unwrap().clone()
+	};
+	assert_eq!(spawned(Platform::Windows), ["/mycmd.exe"]);
+	assert_eq!(spawned(Platform::Linux), ["/usr/bin/mycmd"]);
+}

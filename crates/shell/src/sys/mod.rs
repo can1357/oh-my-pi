@@ -73,8 +73,15 @@ pub const PATH_MAX: usize = libc::PATH_MAX as usize;
 #[cfg(not(unix))]
 pub const PATH_MAX: usize = 4096;
 
-/// `execvp`'s search path when a command's environment has no `PATH`.
-pub(crate) const DEFAULT_PATH: &str = if cfg!(any(target_os = "linux", target_os = "android")) {
+/// `execvp`'s search path when a command's environment has no `PATH`: musl's
+/// (`src/process/execvp.c:21`), glibc's `CS_PATH` on other Linux targets
+/// (`posix/execvpe.c:92-94`, `sysdeps/unix/confstr.h:1`) and on Android, and
+/// `_PATH_DEFPATH` elsewhere (Apple Libc `gen/FreeBSD/exec.c:324-325`,
+/// `include/paths.h:65`). Windows has no such default; the wrappers' lookup
+/// uses none there.
+pub(crate) const DEFAULT_PATH: &str = if cfg!(target_env = "musl") {
+	"/usr/local/bin:/bin:/usr/bin"
+} else if cfg!(any(target_os = "linux", target_os = "android")) {
 	"/bin:/usr/bin"
 } else {
 	"/usr/bin:/bin"

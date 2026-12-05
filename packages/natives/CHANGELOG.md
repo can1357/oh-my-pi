@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory when `PATH` is unset (`env -u PATH timeout 5 getconf PATH`): they now search `execvp`'s default search path (`/bin:/usr/bin` on Linux, `/usr/bin:/bin` on macOS) without setting `PATH` in the child, while an explicitly empty `PATH=` still searches the current directory ([#21808](https://github.com/can1357/oh-my-pi/pull/21808) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory for their program when `PATH` is absent from its environment (`env -u PATH timeout 5 getconf PATH`, or a `PATH` set but not exported): the program they run now searches `execvp`'s default search path (`/bin:/usr/bin` with glibc, `/usr/local/bin:/bin:/usr/bin` with musl, `/usr/bin:/bin` on macOS; none on Windows) without setting `PATH` in the child, while an explicitly empty `PATH=` still searches the current directory and commands run by `eval`, `source` or a function under them keep the shell's rule. On musl builds `env`, `xargs` and `find -exec` also search musl's default when the command has no `PATH` ([#21808](https://github.com/can1357/oh-my-pi/pull/21808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.4] - 2026-12-04
 

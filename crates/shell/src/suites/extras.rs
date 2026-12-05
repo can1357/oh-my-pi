@@ -755,8 +755,8 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 }
 
 /// When `PATH` is absent (`unset PATH` or `env -u PATH`), `timeout` and
-/// `nohup` search `execvp`'s default search path (`/bin:/usr/bin` on
-/// Linux) as GNU's do, without adding `PATH` to the child's
+/// `nohup` search `execvp`'s default search path (`/bin:/usr/bin` with
+/// glibc) as GNU's do, without adding `PATH` to the child's
 /// environment and without running a same-named file in the working
 /// directory, also when called from a function or with a prefix assignment.
 /// An explicitly empty `PATH=` still searches the working directory, and a
@@ -831,4 +831,55 @@ async fn timeout_and_nohup_use_default_path_when_path_is_absent() {
 		}
 	}
 	assert!(wrong.is_empty(), "want (0, \"/bin:/usr/bin\\n\"), got:\n{}", wrong.join("\n"));
+}
+
+/// `execvp`'s default search path is for the wrapper's own program only, and
+/// "`PATH` absent" means absent from that program's environment, as `execvp`
+/// reads it: commands that `eval` or `source` runs under a wrapper keep the
+/// shell's rule (an unset `PATH` searches the current directory), and a
+/// `PATH` the shell has set but not exported is absent. An exported empty
+/// `PATH=` searches the current directory, and a per-command `PATH=` names
+/// the directories searched. Every case runs before the check, so a failure
+/// lists each one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_default_path_is_for_the_program_and_its_environment() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let script = |path: &Path, body: &str| {
+		std::fs::write(path, body).unwrap();
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+	};
+	let dir = tempfile::tempdir().unwrap();
+	script(&dir.path().join("mycmd"), "#!/bin/sh\necho CWD\n");
+	std::fs::write(dir.path().join("f"), "mycmd\n").unwrap();
+	std::fs::create_dir(dir.path().join("bin")).unwrap();
+	script(&dir.path().join("bin/bincmd"), "#!/bin/sh\necho BIN\n");
+	let shadow = tempfile::tempdir().unwrap();
+	script(&shadow.path().join("getconf"), "#!/bin/sh\necho SHADOW\n");
+	let bin = dir.path().join("bin");
+
+	let mut wrong = Vec::new();
+	for wrapper in ["timeout 5", "nohup"] {
+		let cases = [
+			(dir.path(), format!("unset PATH; {wrapper} eval mycmd"), "CWD\n"),
+			(dir.path(), format!("unset PATH; {wrapper} source ./f"), "CWD\n"),
+			(
+				shadow.path(),
+				format!("PATH=.; export -n PATH; {wrapper} getconf PATH"),
+				"/bin:/usr/bin\n",
+			),
+			(dir.path(), format!("export PATH=; {wrapper} mycmd"), "CWD\n"),
+			(dir.path(), format!("unset PATH; PATH={} {wrapper} bincmd", bin.display()), "BIN\n"),
+		];
+		for (cwd, cmd, want) in cases {
+			let mut s = session_in(cwd, &[("LC_ALL", "C")]);
+			let ran = run(&mut s, &cmd).await;
+			let got = (ran.status, ran.stdout.as_str());
+			if got != (0, want) {
+				wrong.push(format!("{cmd}: {got:?}, want (0, {want:?}), stderr={:?}", ran.stderr));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

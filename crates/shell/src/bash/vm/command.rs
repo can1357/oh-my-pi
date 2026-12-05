@@ -2065,27 +2065,29 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					sc.exec.as_mut().expect("exec").target = Some(Target::External(target));
 				},
 				hashed => {
-					// The wrapper subshell's own commands, not those of a
-					// function it runs: a call pushes a function frame, while
-					// the scopes the subshell copied from its caller and a
-					// builtin's temporary scope (`exec`) push none.
-					let default_path = vp.runs.front().is_some_and(|run| run.default_path)
-						&& !vp
+					// The wrapper's own program, the lookup of its `"$@"`, with
+					// `PATH` absent from the program's environment
+					// ([`super::Script::default_path`]): `execvp`'s default
+					// search path, as GNU's `timeout` and `nohup` search. Only
+					// that lookup runs with no frame but its run's script: one
+					// in `eval`, `source`, a function or a trap the wrapper runs
+					// keeps bash's rule. Windows has no `execvp` default.
+					let execvp_default = !windows
+						&& vp.runs.front().is_some_and(|run| run.default_path)
+						&& vp
 							.frames
 							.iter()
-							.any(|f| matches!(f.kind, FrameKind::Function { .. }));
+							.all(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Run, .. }));
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
+					} else if execvp_default {
+						BString::from(crate::sys::DEFAULT_PATH)
 					} else {
-						match state::lookup(&k.root, cx.store, vp, b"PATH")
+						state::lookup(&k.root, cx.store, vp, b"PATH")
 							.ok()
 							.flatten()
 							.and_then(|v| v.as_scalar().map(BString::from))
-						{
-							Some(value) => value,
-							None if default_path => BString::from(crate::sys::DEFAULT_PATH),
-							None => BString::default(),
-						}
+							.unwrap_or_default()
 					};
 					// `checkhash`: the hashed path first, if it is still an
 					// executable file.

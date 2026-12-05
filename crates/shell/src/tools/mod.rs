@@ -693,10 +693,12 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
-		// External wrappers (`timeout`, `nohup`, `time`) search `execvp`'s
-		// default search path (`crate::sys::DEFAULT_PATH`), not the current
-		// directory, when `PATH` is absent.
-		script.default_path = true;
+		// GNU's wrappers (`timeout`, `nohup`, `time`) `execvp` their operand,
+		// which searches `execvp`'s default search path
+		// (`crate::sys::DEFAULT_PATH`) when `PATH` is absent from the
+		// operand's environment, also when the shell has it set but not
+		// exported.
+		script.default_path = call.env.get(b"PATH").is_none();
 		self.status = None;
 		let lineage = Lineage { label: self.label, detached };
 		// `nohup` (the detached tool) execs its operand: its subshell stands
