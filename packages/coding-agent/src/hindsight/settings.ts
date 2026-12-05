@@ -5,6 +5,8 @@
 import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_STRING_RECORD: Record<string, string> = {};
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
 function parseEnvInteger(raw: string): number | undefined {
@@ -151,13 +153,14 @@ export const cfgHindsightRetainMode = register({
 	id: "hindsight.retainMode",
 	env: "HINDSIGHT_RETAIN_MODE",
 	type: "enum",
-	values: ["full-session", "last-turn"] as const,
+	values: ["full-session", "last-turn", "append"] as const,
 	default: "full-session",
 	ui: {
 		tab: "memory",
 		group: "Hindsight",
 		label: "Hindsight Retain Mode",
-		description: "full-session = upsert one document per session, last-turn = chunked",
+		description:
+			"full-session = upsert one document per session, last-turn = chunked, append = one document per session, appended to",
 		options: [
 			{
 				value: "full-session",
@@ -165,6 +168,11 @@ export const cfgHindsightRetainMode = register({
 				description: "Upsert one document per session (recommended)",
 			},
 			{ value: "last-turn", label: "Last turn", description: "Chunked retention sliced by turn boundaries" },
+			{
+				value: "append",
+				label: "Append",
+				description: "One document per session, appended to; tool calls are sent as action turns",
+			},
 		],
 		condition: "hindsightActive",
 	},
@@ -184,6 +192,30 @@ export const cfgHindsightRetainOverlapTurns = register({
 });
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
+
+/**
+ * Append mode: metadata key to source, where a source is `env:<NAME>`, `repository` (the
+ * `origin` remote's `owner/name`) or `commit` (the working directory's head commit).
+ */
+export const cfgHindsightRetainMetadata = register({
+	id: "hindsight.retainMetadata",
+	type: "record",
+	default: EMPTY_STRING_RECORD,
+});
+
+/** Append mode: metadata keys whose values are also sent as entities (`{ text: value, type: key }`). */
+export const cfgHindsightRetainEntityKeys = register({
+	id: "hindsight.retainEntityKeys",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
+/** Append mode: regular-expression sources (flags `gm`) whose matches are cut from every text sent. */
+export const cfgHindsightRetainExcludePatterns = register({
+	id: "hindsight.retainExcludePatterns",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
 
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",
@@ -218,6 +250,13 @@ export const cfgHindsightRecallTypes = register({
 	id: "hindsight.recallTypes",
 	type: "array",
 	default: HINDSIGHT_RECALL_TYPES_DEFAULT,
+});
+
+/** Metadata keys whose values the recall output shows after each memory; empty shows none. */
+export const cfgHindsightRecallReferenceKeys = register({
+	id: "hindsight.recallReferenceKeys",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
 });
 
 export const cfgHindsightDebug = register({

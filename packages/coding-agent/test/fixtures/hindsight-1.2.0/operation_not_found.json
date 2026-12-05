@@ -1,0 +1,27 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/default/banks/alpha/operations/99999999-9999-4999-8999-999999999999",
+    "body": null
+  },
+  "status": 200,
+  "response": {
+    "operation_id": "99999999-9999-4999-8999-999999999999",
+    "status": "not_found",
+    "operation_type": null,
+    "id": "99999999-9999-4999-8999-999999999999",
+    "task_type": null,
+    "mental_model_id": null,
+    "created_at": null,
+    "updated_at": null,
+    "completed_at": null,
+    "error_message": null,
+    "retry_count": null,
+    "next_retry_at": null,
+    "progress": null,
+    "result_metadata": null,
+    "details": null,
+    "child_operations": null,
+    "task_payload": null
+  }
+}
