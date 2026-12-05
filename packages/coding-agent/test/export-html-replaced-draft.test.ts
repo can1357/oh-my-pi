@@ -65,4 +65,24 @@ describe("HTML export replaced draft folding", () => {
 			expect(shown.text).toContain("DRAFT");
 		},
 	);
+
+	it("shows the draft as the reply after an errored rewrite when a later /skill: request's reply completes", () => {
+		const skillPrompt = {
+			type: "custom_message",
+			customType: "skill-prompt",
+			content: "run the skill",
+			display: true,
+			attribution: "user",
+		};
+		const shown = renderDraft([
+			user("go"),
+			draft,
+			note,
+			reply("partial rewrite", "error"),
+			skillPrompt,
+			reply("skill reply"),
+		]);
+		expect(shown.folded).toBe(false);
+		expect(shown.text).toContain("DRAFT");
+	});
 });

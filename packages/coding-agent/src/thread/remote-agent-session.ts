@@ -216,6 +216,7 @@ function emptyViewState(): SessionViewState {
 		builtInTools: [],
 		pendingToolResults: [],
 		runToolCallIds: [],
+		revisingDraftTimestamp: undefined,
 		systemPrompt: [],
 		skills: [],
 		rules: null,
@@ -629,6 +630,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			collapseCompactedHistory: options?.collapseCompactedHistory,
 			includeLiveTranscript: options?.includeLiveTranscript,
 			inFlightToolCallIds: keepLive ? this.#runToolCallIds : undefined,
+			revisingDraftTimestamp: this.#view.revisingDraftTimestamp,
 			resolveFrameData: data => lazyImageDataSync(blobs(), data),
 		});
 	}
