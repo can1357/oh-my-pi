@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `omp auth-broker refresh [provider]` to force-refresh the stored OAuth credentials of one provider, or all, on demand; it reports each credential and exits non-zero when any refresh fails ([#21594](https://github.com/can1357/oh-my-pi/pull/21594) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
