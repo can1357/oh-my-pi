@@ -20,13 +20,14 @@ import {
 	isRecord,
 	logger,
 	pathIsWithinLexical,
+	ptree,
 	VERSION,
 	WhichCachePolicy,
 } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { type FileLockHandle, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { $ } from "bun";
 import { Settings, settings } from "../config/settings";
+import * as evalSpawnOptions from "../eval/py/spawn-options";
 import {
 	isTimeoutError,
 	isUnsupportedProxyError,
@@ -218,57 +219,96 @@ export interface BinaryReplacementOptions {
 	verifyInstalledVersion: (expectedVersion: string) => Promise<InstalledVersionVerification>;
 }
 
-async function getBunGlobalBinDir(): Promise<string | undefined> {
-	if (!$which("bun")) return undefined;
+interface QuietCommandOptions {
+	cwd?: string;
+	env?: Record<string, string | undefined>;
+}
+
+interface QuietCommandResult {
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+}
+
+function envSearchPath(env: Record<string, string | undefined>): string | undefined {
+	if (env.PATH !== undefined) return env.PATH;
+	if (process.platform === "win32" && env.Path !== undefined) return env.Path;
+	return undefined;
+}
+
+function resolveCommandBinary(name: string, env: Record<string, string | undefined>): string | undefined {
+	if (path.isAbsolute(name) || name.includes("/") || name.includes("\\")) return name;
+	const searchPath = env === process.env ? undefined : envSearchPath(env);
+	return $which(name, searchPath === undefined ? undefined : { PATH: searchPath }) ?? undefined;
+}
+
+/**
+ * Run a short-lived probe or helper command without allocating a Windows
+ * console window.
+ *
+ * Bun Shell (`$`) does not pass `CREATE_NO_WINDOW` on Windows, so commands run
+ * from the detached auto-update worker still allocate a console host.
+ * Delegating to `ptree.exec` uses piped stdio and `windowsHide: true`
+ * (`CREATE_NO_WINDOW`) while matching Bun Shell's PATH-only lookup and live
+ * `process.env`.
+ */
+async function runQuietCommand(
+	[name, ...args]: [string, ...string[]],
+	options: QuietCommandOptions = {},
+): Promise<QuietCommandResult> {
+	const env = options.env ?? process.env;
+	const bin = resolveCommandBinary(name, env);
+	if (!bin) return { exitCode: 127, stdout: "", stderr: `${name} not found in PATH` };
 	try {
-		const result = await $`bun pm bin -g`.quiet().nothrow();
-		if (result.exitCode !== 0) return undefined;
-		const output = result.text().trim();
-		return output.length > 0 ? output : undefined;
-	} catch {
-		return undefined;
+		const result = await ptree.exec([bin, ...args], {
+			cwd: options.cwd,
+			env,
+			allowNonZero: true,
+			stderr: "full",
+		});
+		return {
+			exitCode: result.exitCode ?? (result.ok ? 0 : 1),
+			stdout: result.stdout,
+			stderr: result.stderr,
+		};
+	} catch (error) {
+		return { exitCode: 127, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
 	}
 }
 
+async function getBunGlobalBinDir(): Promise<string | undefined> {
+	const result = await runQuietCommand(["bun", "pm", "bin", "-g"]);
+	if (result.exitCode !== 0) return undefined;
+	const output = result.stdout.trim();
+	return output.length > 0 ? output : undefined;
+}
+
 async function getNpmGlobalBinDir(): Promise<string | undefined> {
-	if (!$which("npm")) return undefined;
-	try {
-		const result = await $`npm prefix -g`.quiet().nothrow();
-		if (result.exitCode !== 0) return undefined;
-		const prefix = result.text().trim();
-		if (prefix.length === 0) return undefined;
-		return process.platform === "win32" ? prefix : path.join(prefix, "bin");
-	} catch {
-		return undefined;
-	}
+	const result = await runQuietCommand(["npm", "prefix", "-g"]);
+	if (result.exitCode !== 0) return undefined;
+	const prefix = result.stdout.trim();
+	if (prefix.length === 0) return undefined;
+	return process.platform === "win32" ? prefix : path.join(prefix, "bin");
 }
 
 async function getHomebrewFormulaPrefix(): Promise<string | undefined> {
 	if (!$which("brew")) return undefined;
 	for (const formula of [HOMEBREW_FORMULA, APP_NAME]) {
-		try {
-			const result = await $`brew --prefix ${formula}`.quiet().nothrow();
-			if (result.exitCode !== 0) continue;
-			const output = result.text().trim();
-			if (output.length > 0) return output;
-		} catch {}
+		const result = await runQuietCommand(["brew", "--prefix", formula]);
+		if (result.exitCode !== 0) continue;
+		const output = result.stdout.trim();
+		if (output.length > 0) return output;
 	}
 	return undefined;
 }
 
 async function getMiseBinDirs(): Promise<string[]> {
-	if (!$which("mise")) return [];
-	try {
-		const result = await $`mise bin-paths ${MISE_TOOL}`.quiet().nothrow();
-		if (result.exitCode !== 0) return [];
-		return result
-			.text()
-			.split(/\r?\n/)
-			.map(line => line.trim())
-			.filter(line => line.length > 0);
-	} catch {
-		return [];
-	}
+	const result = await runQuietCommand(["mise", "bin-paths", MISE_TOOL]);
+	if (result.exitCode !== 0) return [];
+	return result.stdout
+		.split(/\r?\n/)
+		.map(line => line.trim())
+		.filter(line => line.length > 0);
 }
 
 function getMiseDataDir(): string {
@@ -886,14 +926,10 @@ export async function pruneBunInstallCache(
 }
 
 async function resolveBunInstallCacheDir(): Promise<string | undefined> {
-	try {
-		const result = await $`bun pm cache`.quiet().nothrow();
-		if (result.exitCode !== 0) return undefined;
-		const output = result.text().trim();
-		return output.length > 0 ? output : undefined;
-	} catch {
-		return undefined;
-	}
+	const result = await runQuietCommand(["bun", "pm", "cache"]);
+	if (result.exitCode !== 0) return undefined;
+	const output = result.stdout.trim();
+	return output.length > 0 ? output : undefined;
 }
 
 interface BunGlobalInstallLocations {
@@ -919,20 +955,13 @@ export function resolveBunGlobalNodeModulesDirFromLocations({
 }
 
 async function resolveBunGlobalNodeModulesDir(cacheDir: string): Promise<string | undefined> {
-	try {
-		const result = await $`bun pm bin -g`.quiet().nothrow();
-		const globalBinDir = result.exitCode === 0 ? result.text().trim() : undefined;
-		return resolveBunGlobalNodeModulesDirFromLocations({
-			globalDir: process.env.BUN_INSTALL_GLOBAL_DIR,
-			globalBinDir,
-			cacheDir,
-		});
-	} catch {
-		return resolveBunGlobalNodeModulesDirFromLocations({
-			globalDir: process.env.BUN_INSTALL_GLOBAL_DIR,
-			cacheDir,
-		});
-	}
+	const result = await runQuietCommand(["bun", "pm", "bin", "-g"]);
+	const globalBinDir = result.exitCode === 0 ? result.stdout.trim() : undefined;
+	return resolveBunGlobalNodeModulesDirFromLocations({
+		globalDir: process.env.BUN_INSTALL_GLOBAL_DIR,
+		globalBinDir,
+		cacheDir,
+	});
 }
 
 async function collectInstalledPackageNames(nodeModulesDir: string): Promise<Set<string>> {
@@ -982,13 +1011,9 @@ export function parseReportedVersion(output: string): string | undefined {
 }
 
 async function reportedVersionAtPath(binaryPath: string): Promise<string | undefined> {
-	try {
-		const result = await $`${binaryPath} --version`.quiet().nothrow();
-		if (result.exitCode !== 0) return undefined;
-		return parseReportedVersion(result.text().trim());
-	} catch {
-		return undefined;
-	}
+	const result = await runQuietCommand([binaryPath, "--version"]);
+	if (result.exitCode !== 0) return undefined;
+	return parseReportedVersion(result.stdout.trim());
 }
 
 /** Whether `filePath` starts like an ELF, PE, or Mach-O executable rather than a script. */
@@ -1074,17 +1099,13 @@ function formatVerificationFailure(result: InstalledVersionVerification, expecte
 /** Publish extension assets from a verified launcher, not from the process that updated it. */
 export async function syncRelayAfterVerifiedUpdate(launcher: string | undefined): Promise<void> {
 	if (!launcher) return;
-	try {
-		const result = await $`${launcher} browser-relay sync`.quiet().nothrow();
-		if (result.exitCode !== 0) {
-			logger.warn("browser relay sync after update failed", {
-				launcher,
-				exitCode: result.exitCode,
-				error: result.stderr.toString().trim(),
-			});
-		}
-	} catch (error) {
-		logger.warn("browser relay sync after update failed", { launcher, error: String(error) });
+	const result = await runQuietCommand([launcher, "browser-relay", "sync"]);
+	if (result.exitCode !== 0) {
+		logger.warn("browser relay sync after update failed", {
+			launcher,
+			exitCode: result.exitCode,
+			error: result.stderr.trim(),
+		});
 	}
 }
 
@@ -1130,13 +1151,8 @@ async function removeBackupBestEffort(filePath: string): Promise<boolean> {
 		// empty stdout and stderr is the only result that proves the file is
 		// unused. Live users, a missing lsof, or diagnostics on stderr all
 		// retain the file for a later sweep.
-		let provenUnused = false;
-		try {
-			const result = await $`/usr/sbin/lsof -t -- ${filePath}`.quiet().nothrow();
-			provenUnused = result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
-		} catch {
-			// lsof missing or failed to spawn — retain conservatively.
-		}
+		const result = await runQuietCommand(["/usr/sbin/lsof", "-t", "--", filePath]);
+		const provenUnused = result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
 		if (!provenUnused) return false;
 	}
 	try {
@@ -1395,23 +1411,154 @@ export function buildMiseForceInstallArgs(expectedVersion: string): string[] {
 	return ["install", "--force", `${MISE_TOOL}@${expectedVersion}`];
 }
 
+/** Resolved `Bun.spawn` I/O and window-visibility options for package-manager installs. */
+export interface InstallerSpawnOptions {
+	stdin: "inherit" | "ignore";
+	stdout: "inherit" | "pipe";
+	stderr: "inherit" | "pipe";
+	windowsHide: boolean;
+}
+
+/**
+ * Resolve `Bun.spawn` options for {@link runInstaller}.
+ *
+ * Interactive invocations (`hostHasInheritableConsole: true`) and POSIX runs
+ * inherit every stdio stream without `windowsHide`: on Windows with a console,
+ * this keeps the parent console attached so installers redraw TTY progress bars
+ * in place and receive Ctrl+C (PR #18874); on POSIX, preserving inherited stdin
+ * keeps piped/redirected manual `omp update` working while detached background
+ * workers already start with `stdin: "ignore"`.
+ *
+ * Headless Windows invocations (`platform === "win32"` and
+ * `hostHasInheritableConsole: false`, such as the detached auto-update worker)
+ * drop stdin and pipe stdout/stderr with `windowsHide: true`: Bun/libuv only
+ * passes `CREATE_NO_WINDOW` when no stdio handle is inherited, whereas
+ * `windowsHide: true` with inherited stdio only sets `SW_HIDE` and still
+ * allocates a console host.
+ */
+export function resolveInstallerSpawnOptions(opts: {
+	platform: NodeJS.Platform;
+	hostHasInheritableConsole: boolean;
+}): InstallerSpawnOptions {
+	if (opts.platform === "win32" && !opts.hostHasInheritableConsole) {
+		return {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			windowsHide: true,
+		};
+	}
+	return {
+		stdin: "inherit",
+		stdout: "inherit",
+		stderr: "inherit",
+		windowsHide: false,
+	};
+}
+
+function writeChunkWithBackpressure(target: NodeJS.WritableStream, chunk: Uint8Array): Promise<void> {
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	let settled = false;
+	let writeReturned = false;
+	let writeDone = false;
+	let needsDrain = false;
+	let drained = false;
+
+	const cleanup = (): void => {
+		target.off("drain", onDrain);
+		target.off("error", onError);
+		target.off("close", onClose);
+	};
+	const finish = (err?: Error | null): void => {
+		if (settled) return;
+		settled = true;
+		cleanup();
+		if (err) reject(err);
+		else resolve();
+	};
+	const maybeResolve = (): void => {
+		if (writeReturned && writeDone && (!needsDrain || drained)) finish();
+	};
+	const onDrain = (): void => {
+		drained = true;
+		maybeResolve();
+	};
+	const onError = (err: Error): void => {
+		finish(err);
+	};
+	const onClose = (): void => {
+		finish(new Error("Target stream closed before write completed"));
+	};
+
+	target.on("drain", onDrain);
+	target.on("error", onError);
+	target.on("close", onClose);
+	let ok: boolean;
+	try {
+		ok = target.write(chunk, err => {
+			if (err) {
+				finish(err);
+				return;
+			}
+			writeDone = true;
+			maybeResolve();
+		});
+	} catch (err) {
+		finish(err instanceof Error ? err : new Error(String(err)));
+		return promise;
+	}
+	needsDrain = !ok;
+	writeReturned = true;
+	maybeResolve();
+	return promise;
+}
+
+async function forwardStream(
+	stream: ReadableStream<Uint8Array> | number | null | undefined,
+	target: NodeJS.WritableStream,
+): Promise<void> {
+	if (!stream || typeof stream === "number") return;
+	try {
+		for await (const chunk of stream) {
+			if (chunk.byteLength === 0) continue;
+			await writeChunkWithBackpressure(target, chunk);
+		}
+	} catch (error) {
+		// Best-effort log forwarding; the installer exit code remains authoritative.
+		logger.debug("Failed to forward installer output stream", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 /**
  * Run a package-manager install on this process's stdio and return its exit
- * code. Bun Shell pipes child output, so installers see no TTY and print every
- * progress-bar frame as a new line instead of redrawing it in place.
+ * code. Interactive runs inherit the terminal so progress bars redraw in place;
+ * headless runs on Windows hide the console window via piped stdio +
+ * `windowsHide: true` and forward output into the worker log.
  *
  * Matches Bun Shell otherwise: the binary resolves from PATH only (Bun.spawn
  * searches the cwd first on Windows), and the child gets the live
  * `process.env` (Bun.spawn without `env` gets the startup environment).
  */
-async function runInstaller(
-	[name, ...args]: string[],
+export async function runInstaller(
+	[name, ...args]: [string, ...string[]],
 	env: Record<string, string | undefined> = process.env,
+	stdio: { stdout?: NodeJS.WritableStream; stderr?: NodeJS.WritableStream } = {},
 ): Promise<number> {
-	const bin = $which(name);
+	const bin = resolveCommandBinary(name, env);
 	if (!bin) throw new Error(`${name} not found in PATH`);
-	const child = Bun.spawn({ cmd: [bin, ...args], env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
-	return await child.exited;
+	const spawnOptions = resolveInstallerSpawnOptions({
+		platform: process.platform,
+		hostHasInheritableConsole: evalSpawnOptions.hostHasInheritableConsole(),
+	});
+	const child = Bun.spawn({ cmd: [bin, ...args], env, ...spawnOptions });
+	const [exitCode] = await Promise.all([
+		child.exited,
+		forwardStream(child.stdout, stdio.stdout ?? process.stdout),
+		forwardStream(child.stderr, stdio.stderr ?? process.stderr),
+	]);
+	return exitCode;
 }
 
 /**
@@ -1473,8 +1620,8 @@ function packageManagerMigrationSteps(manager: "bun" | "npm", release: ReleaseIn
 			for (const pkg of buildRenameCleanupPackages(release.packages, nativeTag)) {
 				const result =
 					manager === "bun"
-						? await $`bun remove -g ${pkg}`.quiet().nothrow()
-						: await $`npm uninstall -g ${pkg}`.quiet().nothrow();
+						? await runQuietCommand(["bun", "remove", "-g", pkg])
+						: await runQuietCommand(["npm", "uninstall", "-g", pkg]);
 				if (pkg === PACKAGE) agentExit = result.exitCode;
 			}
 			return agentExit;
@@ -1527,8 +1674,8 @@ export async function migrateRenamedInstall(release: ReleaseInfo, steps: RenameM
 
 /** Older bun releases predate `--minimum-release-age` and reject unknown flags, so probe the installed help output before passing it. */
 async function bunSupportsReleaseAgeOverride(): Promise<boolean> {
-	const help = await $`bun install --help`.quiet().nothrow();
-	return help.exitCode === 0 && /--minimum-release-age\b/.test(help.text());
+	const help = await runQuietCommand(["bun", "install", "--help"]);
+	return help.exitCode === 0 && /--minimum-release-age\b/.test(help.stdout);
 }
 
 /**
@@ -1538,8 +1685,8 @@ async function bunSupportsReleaseAgeOverride(): Promise<boolean> {
  * ENOWORKSPACES before it ever reads the key.
  */
 async function npmSupportsReleaseAgeOverride(): Promise<boolean> {
-	const probe = await $`npm config get min-release-age`.cwd(os.tmpdir()).quiet().nothrow();
-	return probe.exitCode === 0 && probe.text().trim() !== "undefined";
+	const probe = await runQuietCommand(["npm", "config", "get", "min-release-age"], { cwd: os.tmpdir() });
+	return probe.exitCode === 0 && probe.stdout.trim() !== "undefined";
 }
 
 /**
@@ -1722,8 +1869,8 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 async function updateViaMise(expectedVersion: string, force: boolean): Promise<void> {
 	console.log(chalk.dim("Updating via mise..."));
 	const env = buildMiseUpdateEnv();
-	const help = await $`mise upgrade --help`.env(env).quiet().nothrow();
-	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.text());
+	const help = await runQuietCommand(["mise", "upgrade", "--help"], { env });
+	const supportsReleaseAgeOverride = help.exitCode === 0 && /(?:--minimum-release-age|--before)\b/.test(help.stdout);
 	const args = buildMiseUpgradeArgs(supportsReleaseAgeOverride);
 	const exitCode = await runInstaller(["mise", ...args], env);
 	if (exitCode !== 0) {
