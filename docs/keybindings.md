@@ -78,6 +78,7 @@ app.history.search: []
 | `app.session.family`         | `Alt+E`                                                               | Show or hide how the selected session's rewinds, edits and retries fork in the resume picker: a graph in a popover over the list in Tern, unfolded in the list elsewhere |
 | `app.tree.previousBranch`    | Unbound                                                               | Jump to the previous visible branch in `/tree` ([details](./tree.md))                                                                                  |
 | `app.tree.nextBranch`        | Unbound                                                               | Jump to the next visible branch in `/tree` ([details](./tree.md))                                                                                      |
+| `app.tree.graph`             | `Alt+B`                                                               | Swap `/tree` between its Branches graph and its entry list ([details](./tree.md))                                                                      |
 
 To disable push-to-talk while keeping speech-to-text available through a separate toggle binding:
 

@@ -32,13 +32,9 @@ import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { excerptAround, wordQuery } from "../../../session/search-query";
 import type { SessionForkTrigger } from "../../../session/session-entries";
-import {
-	type FamilyTreeLeaf,
-	type FamilyTreeLeafRow,
-	type FamilyTreeNode,
-	type FamilyTreeSplit,
-	foldSessionFamilies,
-} from "../../../modes/view-model/overlays/session-families";
+import { type FamilyTreeLeafRow, foldSessionFamilies } from "../../../modes/view-model/overlays/session-families";
+import type { ConversationNode } from "../../../session/conversation-tree";
+import { conversationLeafText, conversationSplitText } from "../../../modes/view-model/overlays/conversation-rows";
 import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
@@ -290,7 +286,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		return found?.query === query() ? found.excerpts : undefined;
 	});
 	/** Conversation trees of unfolded families, by root path, as {@link SessionSelectorProps.loadFamilyTree} read them. */
-	const familyTrees = signal<ReadonlyMap<string, FamilyTreeNode>>(new Map());
+	const familyTrees = signal<ReadonlyMap<string, ConversationNode>>(new Map());
 	/** The unsearched list with its automatic-fork families folded; a search lists every session on its own. */
 	const families = structural(() =>
 		query()
@@ -823,32 +819,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	};
 	/** One line of transcript text, as excerpts reach a row. */
 	const line = (text: string): string => flattenLine(sanitizeText(text));
-	/** What a leaf of a family's tree goes by on its own: its first prompt, else its own reply, else nothing new. */
-	const leafOwnName = (leaf: FamilyTreeLeaf): string =>
-		leaf.first ?? (leaf.ownReply !== undefined ? `→ ${leaf.ownReply}` : "nothing new yet");
-	/**
-	 * A leaf row's name and detail. It goes by why its branch split (its first prompt of its own), or by its newest
-	 * reply where a sibling would go by the same name (a retry, an identical edit, two forks that sent nothing).
-	 * The detail says where it ended (its last prompt → reply), whether it left mid-turn, and its copies.
-	 */
-	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } => {
-		const { leaf } = row;
-		const own = leafOwnName(leaf);
-		const clash = row.siblings.some(other => other !== leaf && other.kind === "leaf" && leafOwnName(other) === own);
-		const name = clash && leaf.reply !== undefined ? `→ ${leaf.reply}` : own;
-		const reply = leaf.reply !== undefined && name !== `→ ${leaf.reply}` ? leaf.reply : undefined;
-		const prompt = leaf.lastPrompt !== undefined && leaf.lastPrompt !== leaf.first ? leaf.lastPrompt : undefined;
-		const exchange = prompt && reply ? `${prompt}${EXCHANGE_SEPARATOR}${reply}` : (prompt ?? (reply && `→ ${reply}`));
-		const detail = [exchange, leaf.midTurn ? "from mid-turn" : "", row.copies > 1 ? `${row.copies} copies` : ""]
-			.filter(Boolean)
-			.join(FOLDER_SEPARATOR);
-		return { name: line(name), detail: line(detail) };
-	};
-	/** A split row's label (the closest prompt before it) and detail (a nested branch's own first prompt). */
-	const splitText = (split: FamilyTreeSplit): { label: string; detail?: string } => ({
-		label: split.prompt !== undefined ? `after “${line(split.prompt)}”` : "from the start",
-		...(split.from !== undefined ? { detail: `branched with “${line(split.from)}”` } : {}),
-	});
+	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } =>
+		conversationLeafText(row.leaf, row.siblings, row.copies);
 	/** The first row of each unfolded family in the list, which carries the family's heading. */
 	const familyFirstRows = structural(() => {
 		const view = families();
@@ -977,7 +949,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			const leaf = leafText(tree);
 			return [
 				...tree.splits.map(({ split, shape: splitShape }, index): SessionGraphRow => {
-					const text = splitText(split);
+					const text = conversationSplitText(split);
 					return {
 						id: `${row.id}:split${index}`,
 						path: `${row.path}#split${index}`,
@@ -1267,7 +1239,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 						? {
 								splits: tree.splits.map(({ split, shape: splitShape }) => ({
 									shape: splitShape,
-									...splitText(split),
+									...conversationSplitText(split),
 								})),
 							}
 						: {}),

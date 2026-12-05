@@ -100,13 +100,13 @@ describe("session listing model", () => {
 					kind: "split",
 					prompt: "first try",
 					children: [
-						{ kind: "leaf", sessions: [base], first: "next", midTurn: false },
-						{ kind: "leaf", sessions: [rewoundPath, copyPath], first: "other", midTurn: false },
-						{ kind: "leaf", sessions: [midTurn], ownReply: "read the other file", midTurn: true },
-						{ kind: "leaf", sessions: [retried], ownReply: "redo", lastPrompt: "first try", midTurn: false },
+						{ kind: "leaf", keys: [base], first: "next", midTurn: false },
+						{ kind: "leaf", keys: [rewoundPath, copyPath], first: "other", midTurn: false },
+						{ kind: "leaf", keys: [midTurn], ownReply: "read the other file", midTurn: true },
+						{ kind: "leaf", keys: [retried], ownReply: "redo", lastPrompt: "first try", midTurn: false },
 					],
 				},
-				{ kind: "leaf", sessions: [edited], first: "edited try" },
+				{ kind: "leaf", keys: [edited], first: "edited try" },
 			],
 		});
 		// The retry sent no prompt of its own: it goes by its reply, never the prompt it copied.
@@ -155,8 +155,8 @@ describe("session listing model", () => {
 			kind: "split",
 			children: [
 				{ kind: "split", prompt: "start" },
-				{ kind: "leaf", sessions: [restart], first: "begin again" },
-				{ kind: "leaf", sessions: [empty] },
+				{ kind: "leaf", keys: [restart], first: "begin again" },
+				{ kind: "leaf", keys: [empty] },
 			],
 		});
 		expect(tree).not.toHaveProperty("prompt");
@@ -190,7 +190,7 @@ describe("session listing model", () => {
 		// A regression pairs “still waiting” with “first answer”, the reply to the prompt before it.
 		const leaf =
 			tree?.kind === "split"
-				? tree.children.find(child => child.kind === "leaf" && child.sessions[0] === pending)
+				? tree.children.find(child => child.kind === "leaf" && child.keys[0] === pending)
 				: undefined;
 		expect(leaf).toMatchObject({ lastPrompt: "still waiting" });
 		expect(leaf).not.toHaveProperty("reply");

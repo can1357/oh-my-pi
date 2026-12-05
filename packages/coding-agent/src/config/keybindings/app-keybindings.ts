@@ -67,6 +67,7 @@ interface AppKeybindings {
 	"app.session.family": true;
 	"app.tree.previousBranch": true;
 	"app.tree.nextBranch": true;
+	"app.tree.graph": true;
 	"app.plan.toggle": true;
 	"app.history.search": true;
 	"app.links.hint": true;
@@ -348,6 +349,10 @@ export const KEYBINDINGS = {
 	"app.tree.nextBranch": {
 		defaultKeys: [],
 		description: "Jump to the next branch in /tree",
+	},
+	"app.tree.graph": {
+		defaultKeys: "alt+b",
+		description: "Swap /tree between its branch graph and its entry list",
 	},
 	"app.plan.toggle": {
 		defaultKeys: "alt+shift+p",
