@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelCycleTrack } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
+import { until } from "./helpers/tcodingagen21";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode model-cycle track", () => {
@@ -26,6 +27,8 @@ describe("InteractiveMode model-cycle track", () => {
 		await using ui = await nativeShell(h.mode.shell);
 		h.mode.composer.setText("unsent draft");
 		ui.click("meter", "context");
+		// The report opens once its snapcompact savings estimate settles.
+		await until(() => h.mode.shell.overlays.open(), "context report never opened");
 		expect(ui.node("list", "categories").c).toContain(ui.node("item", "free").id);
 		ui.click("button", "close");
 		expect(h.mode.shell.overlays.open()).toBe(false);

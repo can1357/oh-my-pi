@@ -748,6 +748,10 @@ pub enum BangStage {
 	/// `nohup`); unless it does, the alias settles virtual when the host
 	/// steps the shell again.
 	Callout,
+	/// A [`Self::Callout`] whose utility hands its one command over on a
+	/// later turn (`env`, [`crate::bash::ShellApi::hold_callout`]): it stays
+	/// open until that handoff, a release, or the call's answer.
+	CalloutHeld,
 	/// The job's body is a pipeline: its last stage, once started, decides
 	/// as a job body of its own would (`$!` names the last process).
 	Pipeline,
@@ -1418,7 +1422,9 @@ pub enum Probe {
 	Access { path: BString, mode: u8 },
 	/// PATH search for a command name over `$PATH` = `path`.
 	Path { name: BString, path: BString },
-	/// Whole-file read (`source`).
+	/// Whole-file read (`source`); past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes it answers `Bytes(Err(_))`.
 	Read { path: BString },
 	/// Bounded prefix read (shebang and binary-header inspection): at most
 	/// `max` bytes from the start of `path`. An fd path (`/dev/stdin`,
@@ -1435,12 +1441,16 @@ pub enum Probe {
 	/// bytes as one: bash's `read` drops NULs (a `\` before a run still
 	/// takes the first), so an endless NUL source (`/dev/zero`) is not kept.
 	/// `span_parts` makes the parts of one read share the deadline the first
-	/// sets: bash's `read -t` limits the whole command, whose parts end at
-	/// each continuation line and each NUL `-n` drops.
+	/// sets and the bound on input: bash's `read -t` limits the whole
+	/// command, whose parts end at each continuation line and each NUL `-n`
+	/// drops, and `mapfile` with a count or a callback reads its lines in
+	/// parts.
 	/// Nothing past the end is consumed: a regular file's read-ahead is given
 	/// back, other fds are read a byte at a time. `fd`
 	/// [`Probe::TERMINAL_FD`] reads the shell's terminal
-	/// ([`super::jobctl::open_key_terminal`]).
+	/// ([`super::jobctl::open_key_terminal`]). Input past
+	/// [`EngineConfig::input_limit`](crate::bash::EngineConfig::input_limit)
+	/// bytes answers `Bytes(Err(_))`.
 	Input {
 		fd:          i32,
 		delim:       Option<u8>,

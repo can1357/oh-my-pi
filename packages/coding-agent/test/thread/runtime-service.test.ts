@@ -86,7 +86,7 @@ describe("runtime thread services: async jobs", () => {
 		await probe("sink", manager, "Worker");
 
 		const id = await jobId(probe, manager, "Worker");
-		expect(id).toBe("bg_1");
+		expect(id).toBe("fixture-job");
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");

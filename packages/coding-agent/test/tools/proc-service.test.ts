@@ -10,6 +10,8 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import { SessionManager } from "../../src/session/session-manager";
 import * as daemonClient from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp, UnitRef } from "../../src/daemon/protocol";
+import { adoptService } from "../../src/launch/services";
+import { cfgLaunchOwnerNotifications } from "../../src/tools/settings";
 import { BashTool } from "../../src/tools/bash";
 import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
@@ -672,6 +674,83 @@ describe("bash services via proc://", () => {
 		expect(result.details?.service).toBeUndefined();
 		expect(text).toContain("PLAIN\n");
 		expect(text.includes("[ready ignored:")).toBe(ignored);
+	});
+
+	it("retakes the lease of a service adopted without an owner after a daemon reconnect, still without an owner", async () => {
+		// `launch.ownerNotifications: false`: no owner events track the unit, yet its lease must survive a reconnect.
+		const adopted = serviceUnit("quiet-service", { owner: undefined, pids: [4321] });
+		let reconnect: (() => void) | undefined;
+		const open = vi.fn(async (_request: { key: string; owner?: string }) => ({
+			unit: adopted,
+			lease: "lease-2",
+			created: false,
+		}));
+		const client = {
+			...stubClient(async operation => {
+				if (operation.op === "open") return { unit: adopted, lease: "lease-1", created: true };
+				throw new Error(`Unexpected daemon op ${operation.op}`);
+			}),
+			onReconnect: (sink: () => void) => {
+				reconnect = sink;
+				return () => {};
+			},
+			open,
+		} as unknown as DaemonClient;
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const session = toolSession();
+			cfgLaunchOwnerNotifications.set(session.settings, false);
+			await adoptService(session, "quiet-service", 4321);
+			reconnect?.();
+			await open.mock.results[0]?.value;
+			expect(open).toHaveBeenCalledTimes(1);
+			const retake = open.mock.calls[0]?.[0];
+			expect(retake?.key).toBe("quiet-service");
+			expect(retake?.owner).toBeUndefined();
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("gives back a retaken lease when the name now holds another ownerless service", async () => {
+		const adopted = serviceUnit("quiet-service", { owner: undefined, pids: [4321] });
+		const replacement = { ...adopted, id: "replacement-id" };
+		let reconnect: (() => void) | undefined;
+		const open = vi.fn(async (_request: { key: string; owner?: string }) => ({
+			unit: replacement,
+			lease: "lease-2",
+			created: false,
+		}));
+		const released: string[] = [];
+		const client = {
+			...stubClient(async operation => {
+				if (operation.op === "open") return { unit: adopted, lease: "lease-1", created: true };
+				if (operation.op === "release") {
+					released.push(operation.lease);
+					return {};
+				}
+				throw new Error(`Unexpected daemon op ${operation.op}`);
+			}),
+			onReconnect: (sink: () => void) => {
+				reconnect = sink;
+				return () => {};
+			},
+			open,
+		} as unknown as DaemonClient;
+		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
+		try {
+			const session = toolSession();
+			cfgLaunchOwnerNotifications.set(session.settings, false);
+			await adoptService(session, "quiet-service", 4321);
+			reconnect?.();
+			await open.mock.results[0]?.value;
+			expect(released).toEqual(["lease-2"]);
+			// The key is forgotten: a second reconnect does not retake it.
+			reconnect?.();
+			expect(open).toHaveBeenCalledTimes(1);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	it("refuses to detach the project-shared browser, which the daemon would relaunch on an unprepared profile", async () => {

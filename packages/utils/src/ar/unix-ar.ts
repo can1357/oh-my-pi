@@ -3,7 +3,7 @@ import { ensureParentDirectories, upsertArchiveEntry } from "./entries";
 import { ArchiveError } from "./error";
 import { type ArchiveLimits, assertArchiveMemberSizeField, assertEntryCount, assertIndexSize } from "./limits";
 import { assertArchivePathBytes, normalizeArchiveEntryPath } from "./paths";
-import { type ByteSource, memoryByteSource, readMemoryRange } from "./source";
+import { type ByteSource } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const SIGNATURE = "!<arch>\n";
@@ -256,19 +256,6 @@ function* scanArMembers(size: number, options: FormatReadOptions): Generator<ArR
 		if (position > size) throw new ArchiveError("Invalid ar archive: missing alignment byte");
 	}
 	return { records, longNames };
-}
-
-/** Parse a fully materialized Unix ar archive for composition by formats such as deb. */
-export function readUnixArEntriesFromBuffer(bytes: Uint8Array, options: FormatReadOptions): ArchiveIndexEntry[] {
-	readSignatureFromBuffer(bytes);
-	const scan = scanArMembers(bytes.byteLength, options);
-	let step = scan.next();
-	while (!step.done) {
-		const { start, end, what } = step.value;
-		if (end > bytes.byteLength) throw new ArchiveError(`Invalid ar archive: truncated ${what}`);
-		step = scan.next(readMemoryRange(bytes, start, end));
-	}
-	return materializeEntries(step.value.records, step.value.longNames, memoryByteSource(bytes), options);
 }
 
 async function readExact(source: ByteSource, start: number, end: number, what: string): Promise<Uint8Array> {

@@ -14,6 +14,7 @@ import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runO2ctlCommand } from "@oh-my-pi/pi-coding-agent/o2ctl/index";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as ternUserPage from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 
 const SHELL_CWD = path.resolve("/work/project");
 const BOTH = { services: true, mcp: true };
@@ -179,6 +180,8 @@ describe("o2ctl mcp mount", () => {
 			return { config: found.config, persisted: false, oauth: {} as never, credentialId: "mcp_oauth:h.test" };
 		});
 		const opened = Promise.withResolvers<string>();
+		// Outside a Tern pane: run from one, the page would open in the user's real Tern instead.
+		vi.spyOn(ternUserPage, "openTernPage").mockResolvedValue(null);
 		vi.spyOn(openUtils, "openPath").mockImplementation(url => opened.resolve(url));
 		vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
 		let attempts = 0;

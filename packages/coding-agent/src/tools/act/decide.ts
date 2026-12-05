@@ -24,7 +24,14 @@ import questionFile from "../../prompts/judge/act.json" with { type: "json" };
 import type { ToolSession } from "../index";
 import { cfgActEnabled } from "../settings";
 import { ToolError } from "../tool-errors";
-import { type ActCandidate, destinationOf, picturedBy, shortlistCandidates, unresolvedLookAlikes } from "./candidates";
+import {
+	type ActCandidate,
+	destinationOf,
+	picturedBy,
+	shortlistCandidates,
+	unresolvedLookAlikes,
+	withinParent,
+} from "./candidates";
 
 const QUESTIONS = judgeQuestions(questionFile);
 
@@ -87,6 +94,8 @@ export interface ActAlternative {
 	role: string;
 	label: string;
 	near?: string;
+	/** The menu items it sits under, outermost first. */
+	menu?: string;
 }
 
 /**
@@ -148,7 +157,8 @@ export const CONFIRMED_FLOOR = 0.6;
 
 function describeAlternative(choice: ActAlternative): string {
 	const near = choice.near ? ` · near: ${choice.near}` : "";
-	return `${choice.ref} ${choice.probability.toFixed(2)} ${choice.role} ${JSON.stringify(choice.label)}${near}`;
+	const menu = choice.menu ? ` · menu: ${choice.menu}` : "";
+	return `${choice.ref} ${choice.probability.toFixed(2)} ${choice.role} ${JSON.stringify(choice.label)}${menu}${near}`;
 }
 
 function centerWithin(inner: BoxEdges, outer: BoxEdges): boolean {
@@ -196,11 +206,14 @@ export async function pickTarget(
 	const { intent, candidates, handle, verb } = request;
 	const call = `${handle}.act(${JSON.stringify(intent)})`;
 	if (candidates.length === 0) throw new ToolError(`${call}: nothing on screen takes an action`);
-	const shortlist = shortlistCandidates(candidates, intent, ACT_SHORTLIST);
+	// An intent naming the menu or section its element sits in ("under the Accounts menu", "Cards › Credit card")
+	// chooses among what is inside it, so the parent item does not win.
+	const pool = withinParent(candidates, intent);
+	const shortlist = shortlistCandidates(pool, intent, ACT_SHORTLIST);
 	const byRef = new Map(shortlist.map(candidate => [candidate.ref, candidate]));
 	const criteria: ChoiceQuestion["criteria"] = { ...QUESTIONS.target.criteria };
-	const listed: Record<string, Omit<ActCandidate, "ref" | "box">> = {};
-	for (const { ref, box: _box, ...fields } of shortlist) {
+	const listed: Record<string, Omit<ActCandidate, "ref" | "box" | "hidden">> = {};
+	for (const { ref, box: _box, hidden: _hidden, ...fields } of shortlist) {
 		criteria[ref] = null;
 		listed[ref] = fields;
 	}
@@ -214,8 +227,15 @@ export async function pickTarget(
 		for (const [ref, probability] of ranked) {
 			const candidate = byRef.get(ref);
 			if (!candidate) continue;
-			const { role, label, near } = candidate;
-			choices.push({ ref, probability, role, label, ...(near === undefined ? {} : { near }) });
+			const { role, label, near, menu } = candidate;
+			choices.push({
+				ref,
+				probability,
+				role,
+				label,
+				...(near === undefined ? {} : { near }),
+				...(menu === undefined ? {} : { menu }),
+			});
 		}
 		const best = choices[0];
 		if (!best) throw new ToolError(`${call}: the judge answered none of the ${shortlist.length} candidates`);
@@ -241,7 +261,7 @@ export async function pickTarget(
 			alternatives: rivals.slice(0, 3),
 			candidates: candidates.length,
 		};
-		const lookAlikes = unresolvedLookAlikes(pick, candidates, intent);
+		const lookAlikes = unresolvedLookAlikes(pick, pool, intent);
 		return { decision, pick, none, rivals, lookAlikes, picture: picturedBy(pick, intent) };
 	};
 	let weighed = weigh((await judge.judge({ state, questions: { target } }, { signal })).answers.target);
@@ -285,7 +305,7 @@ export async function pickTarget(
 				`${call} acted on nothing: ${lookAlikes.length + 1} elements read ${pick.role} ${JSON.stringify(pick.label)}, the intent names nothing that tells them apart${unconfirmed}:`,
 				...[pick, ...lookAlikes].map(
 					candidate =>
-						`  ${candidate.ref}${candidate.near ? ` near: ${candidate.near}` : ""}${candidate.in ? ` in ${candidate.in}` : ""}${candidate.under ? ` under: ${candidate.under}` : ""}`,
+						`  ${candidate.ref}${candidate.menu ? ` menu: ${candidate.menu}` : ""}${candidate.near ? ` near: ${candidate.near}` : ""}${candidate.in ? ` in ${candidate.in}` : ""}${candidate.under ? ` under: ${candidate.under}` : ""}`,
 				),
 				`Name what sets yours apart (its card, section or heading), or act on one with ${onRef}.`,
 			].join("\n"),
@@ -300,7 +320,9 @@ export async function pickTarget(
 			...[decision, ...rivals.slice(0, 3)].map(choice => `  ${describeAlternative(choice)}`),
 			declined
 				? "Name the element more precisely, or look at the screen: it may not show it yet."
-				: `Act on one with ${handle}.ref("${decision.ref}").${verb}(), or name the element more precisely.`,
+				: pick.hidden
+					? `${decision.ref} is in a closed menu: name its menu in the intent ("${pick.label}" under the ${pick.menu ?? "…"} menu), or name another element more precisely.`
+					: `Act on one with ${handle}.ref("${decision.ref}").${verb}(), or name the element more precisely.`,
 		].join("\n"),
 	);
 }

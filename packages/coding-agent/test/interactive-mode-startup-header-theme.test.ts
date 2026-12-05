@@ -17,6 +17,7 @@ const DARK_TRUECOLOR = {
 	dark: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 } as const;
 // Auto theme resolves dark before the terminal's appearance reply arrives.
 const initDarkGuess = () => themeService.initTheme({ dark: "dark", light: "light", capabilities: DARK_TRUECOLOR });

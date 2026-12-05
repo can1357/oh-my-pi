@@ -219,8 +219,10 @@ fn so_error(fd: RawFd) -> io::Result<()> {
 
 /// A non-blocking connect waiting for writability.
 struct Connecting {
-	fd:    Option<OwnedFd>,
+	/// Declared first: forgotten before the socket closes, so the readiness
+	/// thread's wait never holds a descriptor this struct closed.
 	watch: Option<ready::Watch>,
+	fd:    Option<OwnedFd>,
 }
 
 impl FsPending<Box<dyn File>> for Connecting {
@@ -231,10 +233,8 @@ impl FsPending<Box<dyn File>> for Connecting {
 		match ready::now(fd, ready::WRITE) {
 			Ok(true) => {},
 			Ok(false) => {
-				self.watch = None;
-				match ready::watch(fd, ready::WRITE, cx.waker()) {
-					Ok(w) => self.watch = Some(w),
-					Err(e) => return Poll::Ready(Err(e)),
+				if let Err(e) = ready::rewatch(&mut self.watch, fd, ready::WRITE, cx.waker()) {
+					return Poll::Ready(Err(e));
 				}
 				if !matches!(ready::now(fd, ready::WRITE), Ok(true)) {
 					return Poll::Pending;
@@ -254,8 +254,9 @@ impl FsPending<Box<dyn File>> for Connecting {
 
 /// An accept waiting for readability of (a duplicate of) the listener.
 struct Accepting {
-	listener: OwnedFd,
+	/// Declared first: forgotten before the duplicate closes.
 	watch:    Option<ready::Watch>,
+	listener: OwnedFd,
 }
 
 /// `accept(2)` on `fd`, retried on `EINTR`; the new socket is
@@ -288,10 +289,8 @@ impl FsPending<Accepted> for Accepting {
 		match ready::now(fd, ready::READ) {
 			Ok(true) => {},
 			Ok(false) => {
-				self.watch = None;
-				match ready::watch(fd, ready::READ, cx.waker()) {
-					Ok(w) => self.watch = Some(w),
-					Err(e) => return Poll::Ready(Err(e)),
+				if let Err(e) = ready::rewatch(&mut self.watch, fd, ready::READ, cx.waker()) {
+					return Poll::Ready(Err(e));
 				}
 				if !matches!(ready::now(fd, ready::READ), Ok(true)) {
 					return Poll::Pending;
@@ -571,5 +570,39 @@ mod tests {
 			let (ss, len) = to_c(&addr);
 			assert_eq!(from_c(&ss, len).unwrap(), addr);
 		}
+	}
+
+	/// Drops `pending` once it waits on the readiness thread, and returns how
+	/// many watches were forgotten after their descriptor had closed meanwhile.
+	fn forgotten_after_close<T>(mut pending: impl FsPending<T>) -> u64 {
+		let waker = std::task::Waker::noop();
+		let mut cx = Context::from_waker(waker);
+		assert!(pending.poll(&mut cx).is_pending(), "nothing to accept or write yet");
+		let before = ready::FORGOTTEN_AFTER_CLOSE.load(std::sync::atomic::Ordering::Relaxed);
+		drop(pending);
+		ready::FORGOTTEN_AFTER_CLOSE.load(std::sync::atomic::Ordering::Relaxed) - before
+	}
+
+	/// A dropped accept forgets its readiness watch before it closes its
+	/// duplicate of the listener: closed first, the number is free while the
+	/// readiness thread may still poll it.
+	#[test]
+	fn a_dropped_accept_forgets_its_watch_before_its_descriptor_closes() {
+		let dir = tempfile::tempdir().unwrap();
+		let listener = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+		let pending = Accepting { watch: None, listener: OwnedFd::from(listener) };
+		assert_eq!(forgotten_after_close(pending), 0);
+	}
+
+	/// The same for a connect still waiting for writability (here a stream
+	/// whose send buffer is full).
+	#[test]
+	fn a_dropped_connect_forgets_its_watch_before_its_descriptor_closes() {
+		let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+		a.set_nonblocking(true).unwrap();
+		let chunk = [0u8; 4096];
+		while std::io::Write::write(&mut &a, &chunk).is_ok() {}
+		let pending = Connecting { watch: None, fd: Some(OwnedFd::from(a)) };
+		assert_eq!(forgotten_after_close(pending), 0);
 	}
 }

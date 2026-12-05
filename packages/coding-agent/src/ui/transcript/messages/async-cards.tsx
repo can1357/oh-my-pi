@@ -3,8 +3,8 @@
  * Background activity the session reports into the transcript, each a status
  * block hidden with tool activity, plus the IRC coordination cards:
  *
- * - `AsyncResult` (`async-result`): one `✔ Background job completed [type] id
- *   (duration)` row per finished job, its artifact-error and minimizer rows
+ * - `AsyncResult` (`async-result`): one `✔ Background job completed|failed|cancelled
+ *   [type] id (duration)` row per finished job, its artifact-error and minimizer rows
  *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
  *   agent leaves) over those notes, task jobs left to their agents' receipts
  *   and task cards. A registered extension renderer owns the card (#14131);
@@ -53,7 +53,7 @@ export function statusFacts(values: readonly (string | undefined)[]): TspSpan[] 
 /** Status rows hidden with tool activity. */
 function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boolean> }): JSXNode {
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<StatusBlock rows={props.rows} />
 		</ToolActivity>
 	);
@@ -116,25 +116,38 @@ function deliveryNote(details: AsyncResultDetails | undefined, indent: number | 
 	return error ? noteRow(formatArtifactErrorNotice(error), "warning", indent) : undefined;
 }
 
+interface JobOutcome {
+	readonly tone: "success" | "warning" | "error";
+	readonly symbol: string;
+	readonly label: string;
+}
+/** How a finished job's row reads; any other status (or none, from older sessions) reads as completed. */
+const JOB_COMPLETED: JobOutcome = { tone: "success", symbol: "status.success", label: "Background job completed" };
+const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
+	failed: { tone: "error", symbol: "status.error", label: "Background job failed" },
+	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
+};
+
 /** Rows of an `async-result` message; `indent` pads them (default 1). */
 export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
-	const success = currentTheme().symbols.symbol("status.success");
+	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+		const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
 		rows.push({
 			parts: [
-				{ text: `${success} Background job completed`, color: "success" },
+				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
 				{ text: `[${type}]`, color: "dim" },
 				{ text: jobId, color: "accent" },
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
 			indent,
 			native: {
-				tone: "success",
-				message: [{ t: "Background job completed" }, ...statusFacts([type, jobId, duration])],
+				tone: outcome.tone,
+				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
 			},
 		});
 		rows.push(...jobNotes(job, indent));
@@ -180,7 +193,7 @@ function AsyncResultBlock(props: {
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
 	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
+		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
 			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
@@ -416,7 +429,7 @@ export function IrcMessageBlock(props: {
 		timestamp,
 	};
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
 		</ToolActivity>
 	);
