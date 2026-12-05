@@ -295,10 +295,14 @@ fn admit_with(
 	// The newest input seen dated before the deadline: a later reading can show
 	// only input after it.
 	let mut before_limit = None;
+	let mut last_held = None;
 	loop {
 		let user = last_input()?;
 		let holding = held();
 		let now = now();
+		if holding && now < limit {
+			last_held = Some(now);
+		}
 		let active = if holding { Some(now) } else { user };
 		before_limit = before_limit.max(user.filter(|&user| user < limit));
 		let idle = active.map_or(Duration::MAX, |active| now.saturating_sub(active));
@@ -306,7 +310,8 @@ fn admit_with(
 			return Ok(user);
 		}
 		if now >= limit {
-			if holding {
+			let recent = before_limit.filter(|&active| active + QUIET > limit);
+			if holding || (recent.is_none() && last_held.is_some_and(|held| held + QUIET > limit)) {
 				return Err(DesktopError::user_intervened(
 					"a mouse button or modifier read as held down, so no takeover started; nothing was \
 					 sent; try again once it is released",
@@ -314,7 +319,7 @@ fn admit_with(
 			}
 			// Input within the quiet period before the deadline stopped it;
 			// otherwise the deadline did, whatever came after it.
-			return Err(match before_limit.filter(|&active| active + QUIET > limit) {
+			return Err(match recent {
 				Some(active) => DesktopError::user_intervened(format!(
 					"the session's last input from any source (a key, click or pointer move) before \
 					 the call's deadline was {:.1} s before it, so no takeover started; nothing was \
@@ -589,5 +594,15 @@ mod tests {
 		let (result, waits) = admit(10_000, 12_000, Some(9_000), 0, 12_016, 32);
 		assert_eq!(result.unwrap_err().code, ErrorCode::UserIntervened);
 		assert_eq!(waits, [ms(2_000)]);
+		// A button or modifier held across the deadline, then released before
+		// the final poll, still stopped admission. A release at the limit too.
+		for released in [12_000, 12_016] {
+			let (result, _) = admit(11_990, 12_000, Some(4_000), released, 0, 32);
+			assert_eq!(result.unwrap_err().code, ErrorCode::UserIntervened);
+		}
+		// An old held reading does not override a full quiet period by the
+		// deadline, even when the next poll arrives too late to admit.
+		let (result, _) = admit(6_990, 12_000, Some(1_000), 7_000, 0, 5_000);
+		assert_eq!(result.unwrap_err().code, ErrorCode::Timeout);
 	}
 }
