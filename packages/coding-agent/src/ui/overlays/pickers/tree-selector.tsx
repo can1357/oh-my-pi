@@ -347,10 +347,15 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		Math.min(Math.max(5, Math.floor(props.terminalHeight / 2)), props.terminalHeight - 8),
 	);
 
-	const filter = signal<TreeFilterMode>(props.initialFilterMode ?? "default");
-	/** The entry list's filter the graph swaps back to (Alt+B). */
+	/** The entry list's filter the graph swaps back to (`app.tree.graph`). */
 	let entryFilter: TreeFilterMode =
 		props.initialFilterMode && props.initialFilterMode !== "branches" ? props.initialFilterMode : "default";
+	// A session that never branched has no graph to show: it opens on the entry list.
+	const filter = signal<TreeFilterMode>(
+		props.initialFilterMode === "branches" && branches.length < 2
+			? entryFilter
+			: (props.initialFilterMode ?? "default"),
+	);
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const labels = signal(new Map(rows.filter(row => row.node.label).map(row => [row.node.entry.id, row.node.label!])));
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
@@ -442,7 +447,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		});
 		settle();
 	};
-	/** Alt+B: the graph of branches, or back to the entry list as it was filtered. */
+	/** `app.tree.graph`: the graph of branches, or back to the entry list as it was filtered. */
 	const swapGraph = (): void => setFilter(filter() === "branches" ? entryFilter : "branches");
 	const setSearch = (line: LineState): void => {
 		search.set(line);
@@ -619,7 +624,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				cycleFilter(1);
 				return true;
 		}
-		if (key.id === "alt+b") {
+		if (keybindings.matches(key, "app.tree.graph")) {
 			swapGraph();
 			return true;
 		}

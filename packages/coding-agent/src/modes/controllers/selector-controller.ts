@@ -73,6 +73,7 @@ import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-a
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
+	listSessionsReadOnly,
 	readFamilyTree,
 	readSessionInfo,
 	readSessionPaths,
@@ -83,6 +84,7 @@ import {
 	type ConversationNode,
 	type ConversationPath,
 	sessionConversationPaths,
+	sessionLeafCounts,
 } from "../../session/conversation-tree";
 import { conversationGraphShown } from "../../ui/overlays/pickers/conversation-graph";
 import { foldSessionFamilies } from "../view-model/overlays/session-families";
@@ -1512,34 +1514,27 @@ export class SelectorController {
 		const forest = sessionManager.getTree();
 		// The map of branches, only where Tern draws it: the session's own at once, then the sessions forked from
 		// it once read from disk.
+		let closed = false;
 		let conversation: Accessor<ConversationNode | undefined> | undefined;
 		if (this.ctx.shell.native() && conversationGraphShown()) {
 			const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
 			const tree = signal(buildConversationTree(ownPaths));
 			conversation = tree;
-			void this.#forkFamilyPaths().then(
+			void this.#forkFamilyPaths(() => closed).then(
 				family => {
-					if (family.length > 0) tree.set(buildConversationTree([...ownPaths, ...family]));
+					if (!closed && family.length > 0) tree.set(buildConversationTree([...ownPaths, ...family]));
 				},
 				err => logger.debug("Rewind map: fork family unavailable", { error: String(err) }),
 			);
 		}
-		// Leaves under each entry, walked up from every leaf: iterative, as a long session nests thousands deep.
-		const leavesUnder = new Map<string, number>();
-		const parentOf = new Map<string, string | null>();
-		const leaves: string[] = [];
-		const unvisited = forest.map(node => ({ node, parent: null as string | null }));
-		for (let next = unvisited.pop(); next; next = unvisited.pop()) {
-			parentOf.set(next.node.entry.id, next.parent);
-			if (next.node.children.length === 0) leaves.push(next.node.entry.id);
-			for (const child of next.node.children) unvisited.push({ node: child, parent: next.node.entry.id });
-		}
-		for (const leaf of leaves)
-			for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
-				leavesUnder.set(id, (leavesUnder.get(id) ?? 0) + 1);
+		// Fork column heads count the branches under their turn: counted on the first head drawn.
+		let leavesUnder: Map<string, number> | undefined;
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
-			const done = () => overlay?.close();
+			const done = () => {
+				closed = true;
+				overlay?.close();
+			};
 			// Fullscreen alternate-screen overlay: the replica draws over the live
 			// transcript, and the normal screen stays untouched until the rewind
 			// itself rewrites it.
@@ -1554,7 +1549,7 @@ export class SelectorController {
 							...(conversation ? { conversation } : {}),
 							leafId: sessionManager.getLeafId() ?? undefined,
 							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
-							branchCount: entryId => leavesUnder.get(entryId) ?? 1,
+							branchCount: entryId => (leavesUnder ??= sessionLeafCounts(forest)).get(entryId) ?? 1,
 							startAt,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
@@ -1575,17 +1570,13 @@ export class SelectorController {
 	 * The current paths of the other sessions in this session's fork family (the rewinds, edits and retries made
 	 * from it or that it was made from, as `/resume` folds them), root first, then oldest first; none outside one.
 	 */
-	async #forkFamilyPaths(): Promise<ConversationPath[]> {
+	async #forkFamilyPaths(closed: () => boolean): Promise<ConversationPath[]> {
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
 		if (!sessionFile) return [];
-		const listing = await SessionManager.listForPicker(
-			this.ctx.sessionManager.getCwd(),
-			this.ctx.sessionManager.getSessionDir(),
-			undefined,
-			cfgSessionWorktreeScope.get(this.ctx.settings),
-			this.ctx.settings,
-		);
-		const sessions = (await listing.complete) ?? listing.sessions;
+		// A fork family lives in its session's own directory (forks keep the cwd): read only that, without repairs.
+		const storage = new FileSessionStorage();
+		const sessions = await listSessionsReadOnly(this.ctx.sessionManager.getSessionDir(), storage);
+		if (closed()) return [];
 		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
 		const root = families.familyOf.get(sessionFile);
 		if (root === undefined) return [];
@@ -1594,7 +1585,10 @@ export class SelectorController {
 		const members = sessions
 			.filter(session => session.path !== sessionFile && families.familyOf.get(session.path) === root)
 			.sort((a, b) => created(a) - created(b));
-		return readSessionPaths(members.map(session => session.path));
+		return readSessionPaths(
+			members.map(session => session.path),
+			storage,
+		);
 	}
 
 	/**

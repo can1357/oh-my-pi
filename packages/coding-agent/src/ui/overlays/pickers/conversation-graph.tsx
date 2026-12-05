@@ -6,8 +6,6 @@
  * program stylesheets: see {@link conversationGraphShown}.
  */
 import { type JSXNode, nativeFeature, nativeSupports } from "@oh-my-pi/pi-tui";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ConversationRow } from "../../../modes/view-model/overlays/conversation-rows";
 import { SessionGraph, type SessionGraphRow } from "./session-graph";
 
@@ -26,21 +24,20 @@ export function conversationGraphShown(): boolean {
 	return nativeSupports("el") && nativeFeature("styles");
 }
 
-const oneLine = (text: string): string => replaceTabs(sanitizeText(text.replace(/[\r\n\u2028\u2029]/g, " ")));
-
 /** A conversation row as a graph row; a split before any entry (several roots) gets an id of its own. */
 function graphRow(row: ConversationRow, index: number, currentLeaf: string | undefined): SessionGraphRow {
 	const id = row.at ?? `root-${index}`;
 	// A split whose other branches are left off still shows they leave: a stub off its ring and their count.
 	const parting = row.parting !== undefined && row.parting > 1 ? `${row.parting} branches` : undefined;
-	const detail = [row.detail && oneLine(row.detail), parting].filter(Boolean).join(" · ");
+	// Row text is already one sanitized line (`conversationRows`).
+	const detail = [row.detail, parting].filter(Boolean).join(" · ");
 	return {
 		id,
 		path: id,
 		shape: row.shape,
 		split: row.kind === "split",
 		...(parting ? { stub: true } : {}),
-		title: oneLine(row.label),
+		title: row.label,
 		...(detail ? { detail } : {}),
 		age: "",
 		current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
