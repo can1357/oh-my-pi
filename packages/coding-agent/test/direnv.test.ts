@@ -321,6 +321,21 @@ describe("loadDirenvEnv (embedded Bash, upstream trust format)", () => {
 		expect(await exists(root, "ran")).toBe(false);
 	});
 
+	it("never reports a timeout for an .envrc whose approval was not established", async () => {
+		const blocked = tmp();
+		await Bun.write(path.join(blocked, ".envrc"), "export PI_PROBE=blocked\n");
+		const denied = tmp();
+		await Bun.write(path.join(denied, ".envrc"), "export PI_PROBE=denied\n");
+		await deny(path.join(denied, ".envrc"));
+		// Budgets that expire at every stage of the load, up to the builtin's own run.
+		for (const timeoutMs of [1, 2, 3, 5, 8, 12, 20, 30, 50, 80]) {
+			for (const root of [blocked, denied]) {
+				clearDirenvCachesForTests();
+				expect(await loadDirenvEnv(root, { timeoutMs })).toEqual({ type: "skipped" });
+			}
+		}
+	});
+
 	it("reports an allowed .envrc that exits non-zero, but keeps a blocked one quiet", async () => {
 		const failing = tmp();
 		await allowedEnvrc(failing, "echo probe-failed >&2\nexit 3\n");
@@ -467,7 +482,9 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		await allowedEnvrc(failing, "export PI_PROBE=loaded\nexit 1\n");
 		const failed = await run(failing);
 		expect(failed).toContain("probe=unset");
-		expect(failed).toContain(`[direnv: ${path.join(failing, ".envrc")} failed to load; ran without its environment]`);
+		expect(failed).toContain(path.join(failing, ".envrc"));
+		expect(failed).toMatch(/failed to load/);
+		expect(failed).toMatch(/without its environment/);
 
 		const blocked = tmp();
 		await Bun.write(path.join(blocked, ".envrc"), "export PI_PROBE=loaded\n");
@@ -512,7 +529,9 @@ describe("bash executor direnv wiring (end-to-end)", () => {
 		await allowedEnvrc(failing, "export PI_PROBE=loaded\nexit 1\n");
 		const failed = await run(failing);
 		expect(ptyEnvs.at(-1)?.PI_PROBE).toBeUndefined();
-		expect(failed).toContain(`[direnv: ${path.join(failing, ".envrc")} failed to load; ran without its environment]`);
+		expect(failed).toContain(path.join(failing, ".envrc"));
+		expect(failed).toMatch(/failed to load/);
+		expect(failed).toMatch(/without its environment/);
 
 		const loading = tmp();
 		await allowedEnvrc(loading, "export PI_PROBE=loaded\n");

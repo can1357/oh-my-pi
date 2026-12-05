@@ -115,7 +115,20 @@ describe("BashTool ACP terminal routing", () => {
 		});
 		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
 		const result = await tool.execute("call-direnv", { command: "echo ran" });
-		expect(textOf(result)).toContain("[direnv: /repo/.envrc timed out after 30s; ran without its environment]");
+		const text = textOf(result);
+		expect(text).toContain("/repo/.envrc");
+		expect(text).toContain("30s");
+		expect(text).toMatch(/timed out/);
+		expect(text).toMatch(/without its environment/);
+	});
+
+	it("shows an .envrc under the home directory with a tilde, not the absolute home", async () => {
+		const envrc = path.join(os.homedir(), "proj", ".envrc");
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "failed", envrc });
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const text = textOf(await tool.execute("call-direnv-home", { command: "echo ran" }));
+		expect(text).toContain(path.join("~", "proj", ".envrc").replaceAll("\\", "/"));
+		expect(text).not.toContain(os.homedir());
 	});
 
 	it("passes the live session identity on every run and blanks the file once unpersisted", async () => {

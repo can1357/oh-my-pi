@@ -292,10 +292,10 @@ export async function loadDirenvEnv(
 		const config = await configWatches(base);
 		signal.throwIfAborted();
 		const shell = new Shell({ sessionEnv: { ...base, [UTILITY_GATE]: "0" } });
-		// Only the builtin knows whether load_dotenv is enabled. A nearer .env
-		// must not mask a parent's .envrc or change its startup directory.
-		const envrc =
-			path.basename(candidate) === ".env" ? await allowedFile(shell, candidateDir, signal, base) : candidate;
+		// Only the builtin knows whether load_dotenv is enabled, and whether the file is approved.
+		// A nearer .env must not mask a parent's .envrc or change its startup directory, and a
+		// budget that runs out before approval is known reports nothing.
+		const envrc = await allowedFile(shell, candidateDir, signal, base);
 		if (!envrc) return SKIPPED;
 		loading = envrc;
 		const dir = path.dirname(envrc);

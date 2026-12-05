@@ -73,6 +73,7 @@ import { DEFAULT_MAX_BYTES, enforceInlineByteCap, saveOutputArtifact } from "./s
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
+import { shortenPath } from "../utils/render-utils";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
@@ -700,7 +701,7 @@ const ENDED_BY_EXIT_NOTICE = "[ended by exit/errexit]";
 function formatDirenvFailureNotice(failure: DirenvLoadFailure): string {
 	return prompt
 		.render(bashDirenvFailureTemplate, {
-			envrc: failure.envrc,
+			envrc: shortenPath(failure.envrc),
 			timeoutSeconds: failure.type === "timeout" ? Math.max(1, Math.round(failure.timeoutMs / 1000)) : undefined,
 		})
 		.trim();
@@ -1373,7 +1374,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
 		},
-	): Promise<BashInteractiveResult & { direnvFailure?: DirenvLoadFailure }> {
+	): Promise<BashInteractiveResult> {
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
 		const script = run.mounts + seed.script;
 		const source = script ? path.join(os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`) : undefined;
@@ -1491,7 +1492,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (wallTimeNoticeEmitted) {
 			notices.push(formatWallTimeNotice(wallTimeMs));
 		}
-		if ("direnvFailure" in result && result.direnvFailure) {
+		if (result.direnvFailure) {
 			notices.push(formatDirenvFailureNotice(result.direnvFailure));
 		}
 		if (options.notices) {
