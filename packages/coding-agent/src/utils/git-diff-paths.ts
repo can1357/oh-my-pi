@@ -223,5 +223,14 @@ export function patchSectionPaths(section: string): string[] {
 }
 
 export function splitPatchSections(patch: string): string[] {
-	return patch.split(/^(?=diff --git )/m);
+	const sections: string[] = [];
+	let start = 0;
+	for (let at = patch.indexOf("diff --git "); at !== -1; at = patch.indexOf("diff --git ", at + 1)) {
+		if (at !== 0 && patch[at - 1] !== "\n") continue;
+		if (at === start) continue;
+		sections.push(patch.slice(start, at));
+		start = at;
+	}
+	sections.push(patch.slice(start));
+	return sections;
 }
