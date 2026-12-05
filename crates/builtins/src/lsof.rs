@@ -2109,7 +2109,7 @@ mod tests {
 
 		#[tokio::test]
 		async fn command_prefix_and_exclusion() {
-			let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+			let mut child = crate::host::sleeper("30");
 			let pid = child.id().to_string();
 			let (code, out, _) = lsof(&["-c", "slee", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;
 			let (excluded_code, excluded_out, _) = lsof(&["-c", "^sleep", "-a", "-p", &pid, "-d", "cwd", "-t"]).await;
