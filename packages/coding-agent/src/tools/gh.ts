@@ -31,6 +31,7 @@ import {
 	resolveGitHubRepo,
 } from "./gh-common";
 import { executePrCheckout, executePrCreate, executePrPush } from "./gh-pr-checkout";
+import { executeRunLogs } from "./gh-run-logs";
 import { executeRunWatch } from "./gh-run-watch";
 import {
 	executeSearchCode,
@@ -75,11 +76,12 @@ const GITHUB_READONLY_OPS: ReadonlySet<string> = new Set([
 	"search_commits",
 	"search_repos",
 	"run_watch",
+	"run_logs",
 ]);
 
 const githubSchema = type({
 	op: type(
-		"'repo_view' | 'file_read' | 'pr_create' | 'pr_checkout' | 'pr_push' | 'search_issues' | 'search_prs' | 'search_code' | 'search_commits' | 'search_repos' | 'run_watch'",
+		"'repo_view' | 'file_read' | 'pr_create' | 'pr_checkout' | 'pr_push' | 'search_issues' | 'search_prs' | 'search_code' | 'search_commits' | 'search_repos' | 'run_watch' | 'run_logs'",
 	).describe("github operation"),
 	"repo?": type("string").describe("owner/repo"),
 	"branch?": type("string").describe("branch"),
@@ -102,7 +104,8 @@ const githubSchema = type({
 	"dateField?": type("'created' | 'updated'").describe("date field"),
 	"limit?": type("number").describe("max results"),
 	"run?": type("string").describe("actions run id or url"),
-	"tail?": type("number").describe("log lines per failed job"),
+	"job?": type("string").describe("actions job name, id, or name prefix"),
+	"tail?": type("number").describe("log lines per failed job, or trailing lines for run_logs"),
 });
 
 type GithubInput = typeof githubSchema.infer;
@@ -187,6 +190,8 @@ export class GithubTool implements AgentTool<typeof githubSchema, GhToolDetails>
 					return executeSearchRepos(this.session, params, signal);
 				case "run_watch":
 					return executeRunWatch(this.session, this.name, params, signal, onUpdate);
+				case "run_logs":
+					return executeRunLogs(this.session, params, signal);
 			}
 		});
 	}

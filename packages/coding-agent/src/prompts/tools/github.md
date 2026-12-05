@@ -13,6 +13,7 @@ Select via `op`.
 - Boolean `AND`/`OR`/`NOT` combine text terms, not qualifiers; never place them between qualifiers.
 - `since`/`until`: relative `<n>` + `m`/`h`/`d`/`w`/`mo`/`y` (e.g. `3d`, `2w`), ISO date `YYYY-MM-DD`, or ISO datetime. `dateField: "updated"`: update time (issues/PRs), push time (repos), never creation.
 - `run_watch`: omit `run` → every run for current HEAD; `branch` defaults current. Fast-fails first job failure.
+- `run_logs`: `run` + `job` (name, id, or unique name prefix) → that job's log text for a queued, running, or finished run; `tail` keeps the last N lines. Fails naming the run's jobs when none or several match.
 </instruction>
 
 <output>

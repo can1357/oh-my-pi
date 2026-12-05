@@ -10,7 +10,8 @@ export interface GithubInput {
 		| "search_code"
 		| "search_commits"
 		| "search_repos"
-		| "run_watch";
+		| "run_watch"
+		| "run_logs";
 	repo?: string;
 	branch?: string;
 	path?: string;
@@ -32,6 +33,7 @@ export interface GithubInput {
 	dateField?: "created" | "updated";
 	limit?: number;
 	run?: string;
+	job?: string;
 	tail?: number;
 }
 
