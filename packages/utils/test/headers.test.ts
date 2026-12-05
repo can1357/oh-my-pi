@@ -68,6 +68,16 @@ it("honors locale preferences and explicit header overrides", () => {
 	});
 });
 
+it("replaces generated fields case-insensitively when passed to Fetch", () => {
+	const generator = new HeaderGenerator({ rng: () => 0 });
+	const overrides = { Accept: "application/json", "X-Foo": "first", "x-foo": "last" };
+	const generated = generator.getHeaders({}, overrides);
+	expect(generated["X-Foo"]).toBe("last");
+	const headers = new Headers(generated);
+	expect(headers.get("accept")).toBe("application/json");
+	expect(headers.get("x-foo")).toBe("last");
+});
+
 it("draws a reproducible sequence spanning all configured browsers", () => {
 	const options = { browserListQuery: "last 3 versions" };
 	const first = new HeaderGenerator({ ...options, rng: seeded(0xc0ffee) });
