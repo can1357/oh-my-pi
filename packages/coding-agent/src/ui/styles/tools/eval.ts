@@ -407,6 +407,9 @@ function callNotes(theme: Theme, term: EvalTerm): string[] {
 	const notes: string[] = [];
 	if (typeof term.timeout === "number") notes.push(theme.fg("dim", bracketed(theme, `Timeout: ${term.timeout}s`)));
 	if (term.notice) notes.push(theme.fg("dim", bracketed(theme, term.notice)));
+	if (term.changesOmittedNote) {
+		notes.push(theme.fg("dim", bracketed(theme, term.changesOmittedNote)));
+	}
 	if (term.jobId) notes.push(theme.fg("dim", bracketed(theme, `Backgrounded: ${term.jobId}`)));
 	const meta = term.meta;
 	if (meta?.truncation || meta?.artifactError) {

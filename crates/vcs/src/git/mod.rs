@@ -201,11 +201,29 @@ fn walk_up(mut current: PathBuf) -> Result<Option<GitRepoInfo>> {
 	}
 }
 
+/// Resolved git metadata directories for a worktree root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeDirs {
+	pub git_dir:    PathBuf,
+	pub common_dir: PathBuf,
+}
+
 /// Probe just `dir` for a worktree root, without climbing its ancestors,
-/// reading the index or opening a repository. Linked worktrees return the
-/// shared metadata directory containing `info/exclude`.
-pub fn worktree_common_dir_at(dir: &Path) -> std::io::Result<Option<PathBuf>> {
-	Ok(git_dir_at(&dir.join(".git"), metadata_at)?.map(|git_dir| resolve_common_dir(&git_dir)))
+/// reading the index or opening a repository.
+///
+/// Linked worktrees return their own `git_dir` alongside the shared
+/// `common_dir` containing `info/exclude`. Bare-repository containers whose
+/// `.git` file points to a bare repository (`core.bare = true`, with no
+/// `commondir`) return `Ok(None)`.
+pub fn worktree_dirs_at(dir: &Path) -> std::io::Result<Option<WorktreeDirs>> {
+	let Some(git_dir) = git_dir_at(&dir.join(".git"), metadata_at)? else {
+		return Ok(None);
+	};
+	let common_dir = resolve_common_dir(&git_dir);
+	if git_dir == common_dir && read::is_explicitly_bare_common_dir(&common_dir) {
+		return Ok(None);
+	}
+	Ok(Some(WorktreeDirs { git_dir, common_dir }))
 }
 
 fn metadata_at(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
@@ -430,7 +448,7 @@ mod tests {
 		fs::create_dir(&nested).unwrap();
 		std::os::unix::fs::symlink(".git", nested.join(".git")).unwrap();
 
-		assert!(worktree_common_dir_at(&nested).is_err());
+		assert!(worktree_dirs_at(&nested).is_err());
 		let info = discover_info(&nested).unwrap().expect("enclosing checkout");
 		assert_eq!(info.repo_root, std::path::absolute(temp.path()).unwrap());
 	}
@@ -572,5 +590,33 @@ mod tests {
 				opened.head_id().expect("HEAD resolves");
 			}
 		}
+	}
+
+	#[test]
+	fn worktree_dirs_at_skips_bare_container_and_accepts_its_linked_worktree() {
+		let temp = tempfile::tempdir().unwrap();
+		let container = temp.path().join("repo");
+		let bare = container.join(".bare");
+		fs::create_dir_all(&bare).unwrap();
+		run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+		fs::write(container.join(".git"), "gitdir: ./.bare\n").unwrap();
+
+		assert_eq!(worktree_dirs_at(&container).unwrap(), None);
+
+		let main_wt = container.join("main");
+		run_git(&container, &[
+			"worktree",
+			"add",
+			"-q",
+			"--orphan",
+			"-b",
+			"main",
+			main_wt.to_str().unwrap(),
+		]);
+		let dirs = worktree_dirs_at(&main_wt)
+			.unwrap()
+			.expect("linked worktree");
+		assert_eq!(fs::canonicalize(&dirs.common_dir).unwrap(), fs::canonicalize(&bare).unwrap());
+		assert_ne!(dirs.git_dir, dirs.common_dir);
 	}
 }

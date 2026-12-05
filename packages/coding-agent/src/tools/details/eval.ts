@@ -80,6 +80,8 @@ export interface EvalToolDetails {
 	 * edit or write call that would have made the change; transcripts draw each as that card after the call.
 	 */
 	changes?: ToolCommandRenderDispatch[];
+	/** Changed files omitted from {@link changes} once the per-call card cap was reached. */
+	changesOmitted?: number;
 	isError?: boolean;
 	meta?: OutputMeta;
 	/** First backend that produced cells. Kept for transcript compatibility. */

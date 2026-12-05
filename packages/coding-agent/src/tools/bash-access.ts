@@ -49,12 +49,13 @@ export class BashRunAccess {
 		return access ? { access } : {};
 	}
 
-	/** `details.access` and `details.changes` of the settled run. */
+	/** `details.access`, `details.changes` and `details.changesOmitted` of the settled run. */
 	async details(toolCommands: readonly ToolCommandDispatch[] = []): Promise<{
 		access?: BashAccess;
 		changes?: ToolCommandDispatch[];
+		changesOmitted?: number;
 	}> {
-		const changes = await this.#changes.dispatches();
-		return { ...this.access(toolCommands), ...(changes ? { changes } : {}) };
+		const summary = await this.#changes.collect();
+		return { ...this.access(toolCommands), ...summary };
 	}
 }
