@@ -10,6 +10,7 @@
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";
+import { readBoundedBody } from "./bounded-json";
 
 type InMask = "pipe" | "ignore" | Buffer | Uint8Array | null;
 
@@ -524,6 +525,31 @@ export class ChildProcess<In extends InMask = InMask> {
 		const [text] = await Promise.all([p, this.exitedCleanly]);
 		await this.#throwIfAborted();
 		return text;
+	}
+
+	/**
+	 * Read stdout up to `maxBytes`, keeping the read registered with process-tree
+	 * cleanup while it is open. Reading `stdout` directly leaves `kill()` unable to
+	 * see a descendant that still holds the pipe after the wrapper exited.
+	 * Truncation kills the tree while the reader is still registered: unread output
+	 * cannot be drained, and a dead leader's descendant would otherwise survive.
+	 */
+	async stdoutBounded(
+		maxBytes: number,
+		options: { signal?: AbortSignal; stopSignal?: AbortSignal } = {},
+	): Promise<{ bytes: Uint8Array; truncated: boolean } | null> {
+		this.#openPipeReaders++;
+		this.#syncAbortListeners();
+		try {
+			const body = await readBoundedBody(new Response(this.proc.stdout), maxBytes, options);
+			if (body?.truncated) {
+				this.kill(new AbortError("stdout exceeded the size limit.", this.#stderrTail));
+			}
+			return body;
+		} finally {
+			this.#openPipeReaders--;
+			this.#syncAbortListeners();
+		}
 	}
 
 	/**

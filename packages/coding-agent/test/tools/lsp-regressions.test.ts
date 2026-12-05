@@ -9,7 +9,7 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { preloadPluginRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
-import { createLspWritethrough, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
+import { createLspWritethrough, getLspStatus, LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
@@ -395,9 +395,10 @@ function startClient(overrides: Partial<ServerConfig> = {}, root = cwd): Promise
 	return lspClient.getOrCreateClient({ ...FAKE_TS, ...overrides }, root, 1_000);
 }
 
-/** Make `loadConfig` (and so the LSP tool) see exactly `servers`. */
+/** Supply server configs to both the LSP tool and the client's idle checker. */
 function useServers(servers: Record<string, ServerConfig>): void {
 	vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers });
+	vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers });
 }
 
 /** Run one LSP tool action rooted at `root` and return its text output. */
@@ -754,6 +755,52 @@ describe("lsp regressions", () => {
 		expect(await waiting).toBe(await starting);
 		expect(server.messages("initialize")).toHaveLength(1);
 	});
+
+	it.each(["deadline", "caller abort"] as const)(
+		"bounds writethrough joining an in-flight initializer by %s without cancelling it",
+		async stop => {
+			const initialize = Promise.withResolvers<void>();
+			const server = fakeServer({}, async message => {
+				if (message.method === "initialize") await initialize.promise;
+			});
+			useServers({ fake: FAKE_TS });
+			const original = lspClient.getOrCreateClient;
+			const starting = original(FAKE_TS, cwd, 10_000);
+			const joined = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			try {
+				await server.waitFor("initialize");
+				vi.spyOn(lspClient, "getOrCreateClient").mockImplementation((...args) => {
+					const pending = original(...args);
+					joined.resolve();
+					return pending;
+				});
+				const dst = path.join(cwd, "written.ts");
+				const write = createLspWritethrough(cwd, { enableDiagnostics: true });
+				const result = write(dst, "const value = 1;\n", controller.signal);
+				await joined.promise;
+				if (stop === "caller abort") {
+					controller.abort();
+					await expect(piUtils.untilAborted(AbortSignal.timeout(1_000), result)).rejects.toBeInstanceOf(
+						ToolAbortError,
+					);
+					expect(await Bun.file(dst).exists()).toBe(false);
+				} else {
+					expect(await piUtils.untilAborted(AbortSignal.timeout(6_500), result)).toMatchObject({
+						finalContent: "const value = 1;\n",
+						diagnostics: { unreported: ["fake"], summary: "no diagnostics report yet from fake" },
+					});
+					expect(await Bun.file(dst).text()).toBe("const value = 1;\n");
+				}
+				expect(server.killed).toBe(false);
+			} finally {
+				initialize.resolve();
+				expect((await starting).status).toBe("ready");
+			}
+			expect(server.messages("initialize")).toHaveLength(1);
+		},
+		8_000,
+	);
 
 	it("advertises workspace folders and abort-on-failure workspace edits, but not snippet text edits", async () => {
 		const server = fakeServer();
@@ -3191,16 +3238,15 @@ describe("lsp regressions", () => {
 	});
 
 	it("reload invalidates the per-cwd config cache so a newly written lsp.json is observed (#3546)", async () => {
-		// `getConfig` caches the first `loadConfig` per cwd; creating `.omp/lsp.json` afterwards left the tool
+		// The first config is cached per cwd; creating `.omp/lsp.json` afterwards left the tool
 		// stuck on "No language servers configured". Both `reload *` and a bare `reload` must re-read config.
 		const server = { ...FAKE_TS, resolvedCommand: "/bin/true" };
-		const loadConfigSpy = vi.spyOn(lspConfig, "loadConfig").mockImplementation((): LspConfig => ({
+		const loadConfigSpy = vi.spyOn(lspConfig, "loadConfigAsync").mockImplementation(async (): Promise<LspConfig> => ({
 			servers: loadConfigSpy.mock.calls.length === 1 ? {} : { "fake-lsp": server },
 		}));
 		const client = { proc: { kill: vi.fn() }, config: server, openFiles: new Map() } as unknown as LspClient;
 		const getClient = vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
 		vi.spyOn(lspClient, "sendNotification").mockResolvedValue(undefined);
-		vi.spyOn(lspClient, "getActiveClients").mockReturnValue([]);
 
 		expect(await runLsp({ action: "status" })).toContain("No language servers configured for this project");
 		// A second status hits the cache, so the counts below measure invalidation, not a missing cache.
@@ -3217,19 +3263,24 @@ describe("lsp regressions", () => {
 		expect(loadConfigSpy).toHaveBeenCalledTimes(3);
 	});
 
-	it("status distinguishes configured servers from started clients", async () => {
-		// Claiming rust-analyzer 'active' when only tsls was ever spawned was the original bug.
-		useServers({
-			"rust-analyzer": { command: "rust-analyzer", fileTypes: [".rs"], rootMarkers: ["Cargo.toml"] },
-			"typescript-language-server": { command: "typescript-language-server", fileTypes: [".ts"], rootMarkers: [] },
-		});
-		vi.spyOn(lspClient, "getActiveClients").mockReturnValue([
-			{ name: "typescript-language-server", status: "ready", fileTypes: [".ts"] },
-		]);
+	it("status distinguishes started clients with the same command by arguments and cwd", async () => {
+		const taplo = { ...FAKE_TS, command: "harbor-llm-lsp", args: ["taplo"], fileTypes: [".toml"] };
+		const pkl = { ...taplo, args: ["pkl"], fileTypes: [".pkl"] };
+		useServers({ taplo, pkl });
+		fakeServer();
+		await lspClient.getOrCreateClient(taplo, cwd, 1_000);
+		const otherCwd = path.join(cwd, "other");
+		await fsp.mkdir(otherCwd);
+		fakeServer();
+		await lspClient.getOrCreateClient(pkl, otherCwd, 1_000);
 
-		const output = await runLsp({ action: "status" }, process.cwd());
-		expect(output).toContain("rust-analyzer (configured, not started)");
-		expect(output).toContain("typescript-language-server (ready)");
+		const output = await runLsp({ action: "status" });
+		expect(output).toContain("taplo (ready)");
+		expect(output).toContain("pkl (configured, not started)");
+		expect(getLspStatus().filter(server => server.name === "harbor-llm-lsp")).toEqual([
+			{ name: "harbor-llm-lsp", status: "ready", fileTypes: [".toml"] },
+			{ name: "harbor-llm-lsp", status: "ready", fileTypes: [".pkl"] },
+		]);
 	});
 
 	it.skipIf(process.platform === "win32")("status reports a rustup proxy missing the component", async () => {
@@ -3246,7 +3297,6 @@ describe("lsp regressions", () => {
 			useServers({
 				"rust-analyzer": { ...FAKE_TS, command: "rust-analyzer", resolvedCommand: proxy, fileTypes: [".rs"] },
 			});
-			vi.spyOn(lspClient, "getActiveClients").mockReturnValue([]);
 			expect(await runLsp({ action: "status" })).toContain(
 				"rust-analyzer (unusable: error: Unknown binary 'rust-analyzer'",
 			);
@@ -3308,6 +3358,7 @@ describe("lsp regressions", () => {
 					};
 					const name = scope === "workspace" ? config.command : "custom-typescript";
 					vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: { [name]: config } });
+					vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: { [name]: config } });
 
 					const oldClient = await lspClient.getOrCreateClient(config, cwd, 5_000);
 					const tool = new LspTool(makeLspSession(cwd));

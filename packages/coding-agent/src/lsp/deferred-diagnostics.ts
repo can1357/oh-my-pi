@@ -1,5 +1,6 @@
 import type { DeferredDiagnosticsEntry, ToolSession } from "../tools";
 import { getDiagnosticsLedger } from "./diagnostics-ledger";
+import { isUnverifiedOnly } from "./diagnostics";
 import type { FileDiagnosticsResult } from "../tools/details/lsp";
 import type { WritethroughDeferredHandle } from "./index";
 
@@ -29,7 +30,8 @@ export class DeferredDiagnostics {
 			},
 			signal: controller.signal,
 			finalize: diagnostics => {
-				if (!diagnostics) {
+				// An inline unverified result can still have a late report in flight.
+				if (!diagnostics || isUnverifiedOnly(diagnostics)) {
 					this.#pendingFetches.set(path, controller);
 				} else {
 					controller.abort();

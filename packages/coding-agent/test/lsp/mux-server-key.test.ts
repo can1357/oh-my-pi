@@ -29,8 +29,15 @@ describe("muxServerKey", () => {
 		["args only", {}, { args: ["--stdio", "--log-level", "4"] }],
 		["split and joined arguments", { args: ["--log-level", "4"] }, { args: ["--log-level 4"] }],
 		["env only", {}, { env: { NODE_OPTIONS: "--max-old-space-size=8192" } }],
+		["provider fingerprint", { fingerprint: "old" }, { fingerprint: "new" }],
+		["provider fingerprint presence", {}, { fingerprint: "new" }],
 	])("separates servers by %s", (_label, a, b) => {
 		expect(muxServerKey({ ...base, ...a })).not.toBe(muxServerKey({ ...base, ...b }));
+	});
+
+	it("keeps the legacy identity when no fingerprint is supplied", () => {
+		const legacyIdentity = JSON.stringify([base.command, base.args, base.cwd, {}, {}]);
+		expect(muxServerKey(base)).toBe(`sha256:${Bun.SHA256.hash(legacyIdentity, "hex")}`);
 	});
 
 	it("does not expose environment values in the externally visible key", () => {

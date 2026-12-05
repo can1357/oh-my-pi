@@ -25,10 +25,10 @@ import {
 	clearInitializationFailure,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
-	getActiveClients,
+	getActiveOrPendingClient,
+	getClientStatus,
 	getOrCreateClient,
 	isRustAnalyzerClient,
-	type LspServerStatus,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -47,7 +47,13 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
+import {
+	describeMissingServers,
+	getConfigAsync,
+	getReloadNestedServers,
+	getServersForFile,
+	invalidateConfigCache,
+} from "./config";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -448,7 +454,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
-		const config = getConfig(this.session.cwd, sourcePolicy);
+		const reloadWorkspace = action === "reload" && (!file || file === "*");
+		if (reloadWorkspace) invalidateConfigCache(this.session.cwd);
+		const config = await getConfigAsync(this.session.cwd, signal, sourcePolicy).catch(error => {
+			rethrowAbort(error);
+			throw error;
+		});
+		throwIfAborted(signal);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -466,32 +478,21 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// component) still appears here. Distinguish "configured" from
 			// "started" (have a live in-process client) so callers cannot mistake
 			// presence-on-PATH for a working server.
-			const startedClients = getActiveClients();
-			const startedByConfigName = new Map<string, LspServerStatus>();
-			// getActiveClients() reports `name = client.config.command` (the
-			// unresolved binary name from defaults.json), so match against
-			// `serverConfig.command`, not the resolved path.
-			for (const [name, serverConfig] of Object.entries(config.servers)) {
-				const matched = startedClients.find(c => c.name === serverConfig.command);
-				if (matched) startedByConfigName.set(name, matched);
-			}
-
 			const lines: string[] = [];
 			if (configuredNames.length === 0) {
 				lines.push("No language servers configured for this project");
 			} else {
 				const labelled = await Promise.all(
 					configuredNames.map(async name => {
-						const started = startedByConfigName.get(name);
-						if (started) {
+						const serverConfig = config.servers[name]!;
+						// Identity-aware: same command with other args or in another cwd is not this server.
+						const status = getClientStatus(serverConfig, this.session.cwd);
+						if (status) {
 							const state =
-								started.status === "ready" && started.progress
-									? `indexing: ${started.progress}`
-									: started.status;
-							const split = started.identitySplit ? `; ${describeIdentitySplit(started.identitySplit)}` : "";
+								status.status === "ready" && status.progress ? `indexing: ${status.progress}` : status.status;
+							const split = status.identitySplit ? `; ${describeIdentitySplit(status.identitySplit)}` : "";
 							return `${name} (${state}${split})`;
 						}
-						const serverConfig = config.servers[name]!;
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
 						const proxyError = await probeRustupProxy(command, signal);
 						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
@@ -1442,26 +1443,33 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd, sourcePolicy);
+		if (reloadWorkspace) {
+			// The config loaded above already dropped the per-cwd cache entry and
+			// re-read every source, including the provider (#3546).
 			reconcileIdleChecker();
-			const servers = getLspServers(refreshedConfig);
+			const servers = getLspServers(config);
+			const nestedServers = getReloadNestedServers(config);
 			// Identity-aware client keys make a changed server resolve to a fresh
 			// client below, but the process spawned from the superseded config
-			// would stay registered and running otherwise (#8384). This also
-			// clears every old client when the refreshed config removes all servers.
+			// would stay registered and running otherwise (#8384). Include valid
+			// nested candidates so reload preserves unchanged subproject servers
+			// without tombstoning their keys.
 			const stopped = await shutdownStaleClients(
 				this.session.cwd,
-				servers.map(([, serverConfig]) => serverConfig),
+				[
+					...servers.map(([, serverConfig]) => serverConfig),
+					...nestedServers.map(([, serverConfig]) => serverConfig),
+				],
 				signal,
 			);
-			if (servers.length === 0) {
+			const activeNested: Array<[string, ServerConfig]> = [];
+			for (const [nestedName, nestedConfig] of nestedServers) {
+				if (getClientStatus(nestedConfig, this.session.cwd)) {
+					activeNested.push([nestedName, nestedConfig]);
+				}
+			}
+			const reloadTargets: Array<[string, ServerConfig]> = [...servers, ...activeNested];
+			if (reloadTargets.length === 0 && stopped.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
 					details: { action, success: false, request: params },
@@ -1471,16 +1479,16 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
-			for (const [workspaceServerName, workspaceServerConfig] of servers) {
+			const reloadedClients = new Set<LspClient>();
+			for (const [workspaceServerName, workspaceServerConfig] of reloadTargets) {
 				throwIfAborted(signal);
 				clearInitializationFailure(workspaceServerConfig, this.session.cwd);
 				try {
-					const workspaceClient = await getOrCreateClient(
-						workspaceServerConfig,
-						this.session.cwd,
-						undefined,
-						signal,
-					);
+					const workspaceClient = servers.some(([, candidate]) => candidate === workspaceServerConfig)
+						? await getOrCreateClient(workspaceServerConfig, this.session.cwd, undefined, signal)
+						: await getActiveOrPendingClient(workspaceServerConfig, this.session.cwd, signal);
+					if (!workspaceClient || reloadedClients.has(workspaceClient)) continue;
+					reloadedClients.add(workspaceClient);
 					outputs.push(await reloadServer(workspaceClient, workspaceServerName, signal));
 				} catch (err) {
 					if (err instanceof ToolAbortError || signal?.aborted) {
@@ -1492,7 +1500,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			return {
 				content: [{ type: "text", text: outputs.join("\n") }],
-				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
+				details: {
+					action,
+					serverName: reloadTargets.map(([name]) => name).join(", "),
+					success: true,
+					request: params,
+				},
 			};
 		}
 

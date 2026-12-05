@@ -47,7 +47,7 @@ describe("write tool shebang chmod", () => {
 		["LSP without format or diagnostics", { "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false }],
 	] as const)("adds executable bits for a shebang on %s", async (_name, lsp) => {
 		if (lsp) {
-			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+			vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
 		}
 		await using dir = await TempDir.create("@omp-write-shebang-");

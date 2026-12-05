@@ -16,7 +16,7 @@ import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-frami
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { getIdleTimeoutMs } from "./config";
+import { abortInFlightConfigLoads, getIdleTimeoutMs } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
 import { daemonClient } from "../daemon/client";
@@ -26,6 +26,7 @@ import { isTimeoutError } from "../utils/fetch-timeout";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
+	LSP_MODULE_LEGACY_VERSION,
 	LSP_MODULE_VERSION,
 	LSP_STARTUP_MAX_MS,
 	LSP_UNRESERVE_METHOD,
@@ -276,17 +277,22 @@ async function connectSharedLspTransport(opts: {
 	cwd: string;
 	env?: Record<string, string>;
 	initializationOptions: unknown;
+	fingerprint?: string;
 	signal?: AbortSignal;
 }): Promise<LspTransport | null> {
 	try {
 		const daemon = await daemonClient();
-		if (daemon.welcome.caps[LSP_MODULE_KIND] !== LSP_MODULE_VERSION) return null;
+		const version = daemon.welcome.caps[LSP_MODULE_KIND];
+		if (version !== LSP_MODULE_VERSION && (version !== LSP_MODULE_LEGACY_VERSION || opts.fingerprint)) {
+			return null;
+		}
 		const params: LspUnitParams = {
 			command: opts.command,
 			args: opts.args,
 			cwd: opts.cwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
+			...(opts.fingerprint ? { fingerprint: opts.fingerprint } : {}),
 			spawnEnv: workerEnvFromParent(opts.env),
 		};
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
@@ -1587,6 +1593,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		...(config.fingerprint ? [config.fingerprint] : []),
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1745,17 +1752,26 @@ export async function getOrCreateClient(
 			? { clangdFileStatus: true, ...config.initOptions }
 			: (config.initOptions ?? {});
 
-		// Wrap with lspmux if available and supported
-		const { command, args, env } = isLspmuxSupported(baseCommand)
-			? await getLspmuxCommand(baseCommand, baseArgs)
-			: { command: baseCommand, args: baseArgs };
+		// External lspmux cannot distinguish provider fingerprints.
+		const { command, args, env } =
+			!config.fingerprint && isLspmuxSupported(baseCommand)
+				? await getLspmuxCommand(baseCommand, baseArgs)
+				: { command: baseCommand, args: baseArgs };
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						command,
+						args,
+						cwd,
+						env,
+						initializationOptions,
+						signal,
+						...(config.fingerprint ? { fingerprint: config.fingerprint } : {}),
+					})
 				: null;
 		const proc =
 			sharedProc ??
@@ -1927,7 +1943,7 @@ export async function getActiveOrPendingClient(
  * Signature of the document text last handed to the server, used to detect when
  * disk contents have diverged (e.g. an external edit) from the server's copy.
  */
-function documentSignature(content: string): number | bigint {
+export function documentSignature(content: string): number | bigint {
 	return Bun.hash(content);
 }
 
@@ -1940,6 +1956,11 @@ function documentSignature(content: string): number | bigint {
 export function beginPendingDiskWrite(filePath: string): void {
 	const uri = fileToUri(filePath);
 	pendingDiskWrites.set(uri, (pendingDiskWrites.get(uri) ?? 0) + 1);
+}
+
+/** Whether an OMP write is between its overlay sync and its disk commit. */
+export function hasPendingDiskWrite(filePath: string): boolean {
+	return pendingDiskWrites.has(fileToUri(filePath));
 }
 
 /** Release a mark set by {@link beginPendingDiskWrite}; the overlay is authoritative until then. */
@@ -2030,6 +2051,63 @@ function trackOpenedFile(client: LspClient, uri: string, languageId: string, ver
 }
 
 /**
+ * Serialize per-client, per-document operations so concurrent disk reads and
+ * in-memory syncs cannot interleave on the same overlay.
+ */
+async function withFileOperationLock<T>(
+	lockKey: string,
+	signal: AbortSignal | undefined,
+	fn: () => Promise<T>,
+): Promise<T> {
+	while (true) {
+		throwIfAborted(signal);
+		const existingLock = fileOperationLocks.get(lockKey);
+		if (!existingLock) break;
+		await untilAborted(signal, () => existingLock);
+	}
+	throwIfAborted(signal);
+	const { promise: lock, resolve: release } = Promise.withResolvers<void>();
+	fileOperationLocks.set(lockKey, lock);
+	try {
+		return await fn();
+	} finally {
+		if (fileOperationLocks.get(lockKey) === lock) {
+			fileOperationLocks.delete(lockKey);
+		}
+		release();
+	}
+}
+
+async function openFileFromDiskUnlocked(
+	client: LspClient,
+	filePath: string,
+	uri: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	throwIfAborted(signal);
+	if (client.openFiles.has(uri) || pendingDiskWrites.has(uri)) {
+		return;
+	}
+
+	let content: string;
+	try {
+		content = await readTextFromDisk(filePath);
+		throwIfAborted(signal);
+	} catch (err) {
+		if (isEnoent(err)) return;
+		throw err;
+	}
+	if (pendingDiskWrites.has(uri)) return;
+	await ensureWorkspaceFolder(client, filePath, signal);
+	const languageId = client.config.languageId ?? detectLanguageId(filePath);
+	throwIfAborted(signal);
+	if (pendingDiskWrites.has(uri)) return;
+
+	closeIdleFiles(client, signal);
+	await openTrackedDocument(client, uri, languageId, content, signal);
+}
+
+/**
  * Ensure a file is opened in the LSP client.
  * Sends didOpen notification if the file is not already tracked.
  */
@@ -2045,43 +2123,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 		return;
 	}
 
-	// Check if another operation is already opening this file
-	const existingLock = fileOperationLocks.get(lockKey);
-	if (existingLock) {
-		await untilAborted(signal, () => existingLock);
-		return;
-	}
-
-	// Lock and open file
-	const openPromise = (async () => {
-		throwIfAborted(signal);
-		// Double-check after acquiring lock
-		if (client.openFiles.has(uri)) {
-			return;
-		}
-
-		let content: string;
-		try {
-			content = await readTextFromDisk(filePath);
-			throwIfAborted(signal);
-		} catch (err) {
-			if (isEnoent(err)) return;
-			throw err;
-		}
-		await ensureWorkspaceFolder(client, filePath, signal);
-		const languageId = client.config.languageId ?? detectLanguageId(filePath);
-		throwIfAborted(signal);
-
-		closeIdleFiles(client, signal);
-		await openTrackedDocument(client, uri, languageId, content, signal);
-	})();
-
-	fileOperationLocks.set(lockKey, openPromise);
-	try {
-		await openPromise;
-	} finally {
-		fileOperationLocks.delete(lockKey);
-	}
+	await withFileOperationLock(lockKey, signal, () => openFileFromDiskUnlocked(client, filePath, uri, signal));
 }
 
 /**
@@ -2107,17 +2149,20 @@ export async function reconcileFileFromDisk(
 	client: LspClient,
 	filePath: string,
 	signal?: AbortSignal,
+	openIfMissing = true,
 ): Promise<boolean> {
 	throwIfAborted(signal);
 	const uri = fileToUri(filePath);
+	if (pendingDiskWrites.has(uri)) return false;
 	const openFile = client.openFiles.get(uri);
 	if (!openFile) {
+		if (!openIfMissing) return false;
 		const reopening = client.idleClosedFiles?.has(uri) === true;
 		await ensureFileOpen(client, filePath, signal);
 		return reopening && client.openFiles.has(uri);
 	}
 	openFile.lastUsedAt = Date.now();
-	return syncOpenFileFromDisk(client, filePath, uri, "throw", signal);
+	return syncOpenFileFromDisk(client, filePath, uri, "throw", signal, openIfMissing);
 }
 
 /** What a sync does with an open document whose file can no longer be read as text. */
@@ -2146,6 +2191,7 @@ async function syncOpenFileFromDisk(
 	uri: string,
 	unreadable: UnreadableOpenFile,
 	signal?: AbortSignal,
+	openIfMissing = true,
 ): Promise<boolean> {
 	// An in-flight OMP write has already synced newer (possibly formatted) text to
 	// the server ahead of committing it to disk; the on-disk file is the stale side,
@@ -2155,25 +2201,26 @@ async function syncOpenFileFromDisk(
 	}
 
 	const lockKey = `${client.name}:${uri}`;
-	const existingLock = fileOperationLocks.get(lockKey);
-	if (existingLock) {
-		await untilAborted(signal, () => existingLock);
-	}
-
-	let didChange = false;
-	const reconcilePromise = (async () => {
+	return withFileOperationLock(lockKey, signal, async () => {
 		throwIfAborted(signal);
+		// Re-check after acquiring the exclusive lock: a writer queued ahead of or
+		// alongside this reconcile may now own the overlay.
+		if (pendingDiskWrites.has(uri)) return false;
+
 		const info = client.openFiles.get(uri);
 		if (!info) {
-			await ensureFileOpen(client, filePath, signal);
-			return;
+			if (!openIfMissing) return false;
+			const reopening = client.idleClosedFiles?.has(uri) === true;
+			await openFileFromDiskUnlocked(client, filePath, uri, signal);
+			return reopening && client.openFiles.has(uri);
 		}
 
 		// A file whose stat is unchanged since a sync that left the server holding its text needs
 		// no read: the sweep over every open document then costs one stat each.
 		const stamp = await diskStamp(filePath);
 		throwIfAborted(signal);
-		if (stamp !== undefined && info.disk?.stamp === stamp && info.disk.hash === info.syncedHash) return;
+		if (pendingDiskWrites.has(uri)) return false;
+		if (stamp !== undefined && info.disk?.stamp === stamp && info.disk.hash === info.syncedHash) return false;
 
 		let content: string;
 		try {
@@ -2183,16 +2230,16 @@ async function syncOpenFileFromDisk(
 			if (!isEnoent(err) && (unreadable === "throw" || signal?.aborted)) throw err;
 			// Deleted (or unreadable) outside OMP; a write that started meanwhile owns the overlay instead.
 			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
-			return;
+			return false;
 		}
 
 		// Re-check after the (awaited) disk read: a write may have started and
 		// synced its overlay in the meantime, making this disk snapshot stale.
-		if (pendingDiskWrites.has(uri)) return;
+		if (pendingDiskWrites.has(uri)) return false;
 		const signature = documentSignature(content);
 		// Stat before read: a change in between leaves an older stamp, which only forces a later re-read.
 		if (stamp !== undefined) info.disk = { stamp, hash: signature };
-		if (signature === info.syncedHash) return;
+		if (signature === info.syncedHash) return false;
 
 		// Drop cached diagnostics computed against the stale document before the
 		// server recomputes them for the reconciled content.
@@ -2211,16 +2258,8 @@ async function syncOpenFileFromDisk(
 		);
 		info.syncedHash = signature;
 		client.lastActivity = Date.now();
-		didChange = true;
-	})();
-
-	fileOperationLocks.set(lockKey, reconcilePromise);
-	try {
-		await reconcilePromise;
-	} finally {
-		fileOperationLocks.delete(lockKey);
-	}
-	return didChange;
+		return true;
+	});
 }
 
 /**
@@ -2251,7 +2290,7 @@ export async function reconcileOpenFilesFromDisk(
 		if (uri === excludeUri || !uri.startsWith("file://")) continue;
 		throwIfAborted(signal);
 		if (client.openFiles.get(uri) !== info) continue;
-		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal)) reconciled++;
+		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal, false)) reconciled++;
 	}
 	return reconciled;
 }
@@ -2288,12 +2327,7 @@ export async function syncContent(
 	const lockKey = `${client.name}:${uri}`;
 	throwIfAborted(signal);
 
-	const existingLock = fileOperationLocks.get(lockKey);
-	if (existingLock) {
-		await untilAborted(signal, () => existingLock);
-	}
-
-	const syncPromise = (async () => {
+	await withFileOperationLock(lockKey, signal, async () => {
 		// Clear stale diagnostics before syncing new content
 		client.diagnostics.delete(uri);
 		client.pulledDiagnostics.delete(uri);
@@ -2324,14 +2358,7 @@ export async function syncContent(
 		);
 		info.syncedHash = documentSignature(content);
 		client.lastActivity = Date.now();
-	})();
-
-	fileOperationLocks.set(lockKey, syncPromise);
-	try {
-		await syncPromise;
-	} finally {
-		fileOperationLocks.delete(lockKey);
-	}
+	});
 }
 
 /**
@@ -2349,15 +2376,26 @@ function saveIncludesText(client: LspClient): boolean {
  * Assumes content was already synced via syncContent; the saved text is read
  * back only for servers that asked for it.
  */
-export async function notifySaved(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
+export async function notifySaved(
+	client: LspClient,
+	filePath: string,
+	signal?: AbortSignal,
+	skipIfPendingWrite = false,
+): Promise<void> {
 	const uri = fileToUri(filePath);
+	if (skipIfPendingWrite && pendingDiskWrites.has(uri)) return;
 	const info = client.openFiles.get(uri);
 	if (!info) return; // File not open, nothing to notify
+	const versionBeforeRead = info.version;
 	info.lastUsedAt = Date.now();
 
 	throwIfAborted(signal);
 	const text = saveIncludesText(client) ? await Bun.file(filePath).text() : undefined;
 	throwIfAborted(signal);
+	if (skipIfPendingWrite) {
+		const currentInfo = client.openFiles.get(uri);
+		if (pendingDiskWrites.has(uri) || currentInfo !== info || currentInfo.version !== versionBeforeRead) return;
+	}
 	await sendNotification(
 		client,
 		"textDocument/didSave",
@@ -2498,17 +2536,11 @@ async function refreshDocument(
 	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 
-	const existingLock = fileOperationLocks.get(lockKey);
-	if (existingLock) {
-		await untilAborted(signal, () => existingLock);
-	}
-
-	let rebuilt = false;
-	const refreshPromise = (async () => {
+	return withFileOperationLock(lockKey, signal, async () => {
 		throwIfAborted(signal);
 		// A pending OMP write's overlay leads disk; reopening or rebuilding from disk would revert it.
 		const fromDisk = purpose === "reopen" || purpose === "rebuild";
-		if (fromDisk && pendingDiskWrites.has(uri)) return;
+		if (fromDisk && pendingDiskWrites.has(uri)) return false;
 		// Drop cached diagnostics for this URI before asking the server to recompute.
 		// Otherwise an unrelated publishDiagnostics notification can advance the global
 		// diagnostics version and cause waiters to accept stale unversioned diagnostics.
@@ -2517,8 +2549,8 @@ async function refreshDocument(
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
-			return;
+			if (purpose !== "resync") await openFileFromDiskUnlocked(client, filePath, uri, signal);
+			return false;
 		}
 		if (purpose !== "resync") info.lastUsedAt = Date.now();
 
@@ -2530,9 +2562,9 @@ async function refreshDocument(
 			if (!isEnoent(err)) throw err;
 			// The file is gone; a pending write's overlay still leads disk (new file not yet committed).
 			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
-			return;
+			return false;
 		}
-		if (fromDisk && pendingDiskWrites.has(uri)) return;
+		if (fromDisk && pendingDiskWrites.has(uri)) return false;
 		const version = ++info.version;
 		throwIfAborted(signal);
 
@@ -2555,7 +2587,7 @@ async function refreshDocument(
 				saveIncludesText(client) ? { textDocument: { uri }, text: content } : { textDocument: { uri } },
 				signal,
 			);
-			return;
+			return false;
 		}
 
 		if (purpose === "rebuild") {
@@ -2581,8 +2613,7 @@ async function refreshDocument(
 			);
 			info.syncedHash = documentSignature(content);
 			client.lastActivity = Date.now();
-			rebuilt = true;
-			return;
+			return true;
 		}
 
 		await sendNotification(
@@ -2605,15 +2636,8 @@ async function refreshDocument(
 
 		info.syncedHash = documentSignature(content);
 		client.lastActivity = Date.now();
-	})();
-
-	fileOperationLocks.set(lockKey, refreshPromise);
-	try {
-		await refreshPromise;
-	} finally {
-		fileOperationLocks.delete(lockKey);
-	}
-	return rebuilt;
+		return false;
+	});
 }
 
 /**
@@ -2898,6 +2922,7 @@ function writeNotification(client: LspClient, method: string, params: unknown, s
  */
 export async function shutdownAll(): Promise<void> {
 	stopIdleChecker();
+	abortInFlightConfigLoads();
 	invalidatedClientKeys.clear();
 	clientReloadBarriers.clear();
 	const clientsToShutdown = Array.from(clients.values());
@@ -2932,17 +2957,27 @@ export interface LspServerStatus {
 	identitySplit?: LspIdentitySplit;
 }
 
-/**
- * Get status of all active LSP clients.
- */
-export function getActiveClients(): LspServerStatus[] {
-	return Array.from(clients.values()).map(client => ({
+function toClientStatus(client: LspClient): LspServerStatus {
+	return {
 		name: client.config.command,
 		status: client.status,
 		fileTypes: client.config.fileTypes,
 		progress: describeActiveProgress(client),
 		identitySplit: client.proc.identitySplit,
-	}));
+	};
+}
+
+/** Look up a running client by its exact configuration and cwd without starting it. */
+export function getClientStatus(config: ServerConfig, cwd: string): LspServerStatus | undefined {
+	const client = clients.get(clientKey(config, cwd));
+	return client && toClientStatus(client);
+}
+
+/**
+ * Get status of all active LSP clients.
+ */
+export function getActiveClients(): LspServerStatus[] {
+	return Array.from(clients.values(), toClientStatus);
 }
 
 // =============================================================================

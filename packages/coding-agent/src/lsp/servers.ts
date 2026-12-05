@@ -16,8 +16,9 @@ import {
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getConfig, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
-import type { LspClient, ServerConfig } from "./types";
+import { getConfig, getConfigAsync, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
+import type { LspClient, OpenFile, ServerConfig } from "./types";
+import { fileToUri } from "./uri";
 
 /**
  * LSP actions that do not mutate the workspace or language-server state.
@@ -52,6 +53,8 @@ export interface LspWarmupResult {
 export interface LspWarmupOptions {
 	/** Called when starting to connect to servers */
 	onConnecting?: (serverNames: string[]) => void;
+	/** Cancels this warmup waiter without aborting shared config discovery. */
+	signal?: AbortSignal;
 }
 
 export function discoverStartupLspServers(
@@ -80,7 +83,10 @@ export async function warmupLspServers(
 	sourcePolicy: LspSourcePolicy,
 	options?: LspWarmupOptions,
 ): Promise<LspWarmupResult> {
-	const config = getConfig(cwd, sourcePolicy);
+	const signal = options?.signal;
+	throwIfAborted(signal);
+	const config = await getConfigAsync(cwd, signal, sourcePolicy);
+	throwIfAborted(signal);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -93,10 +99,17 @@ export async function warmupLspServers(
 	// Servers that don't respond quickly will be initialized lazily on first use
 	const results = await Promise.allSettled(
 		lspServers.map(async ([name, serverConfig]) => {
-			const client = await getOrCreateClient(serverConfig, cwd, serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS);
+			throwIfAborted(signal);
+			const client = await getOrCreateClient(
+				serverConfig,
+				cwd,
+				serverConfig.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS,
+				signal,
+			);
 			return { name, client, fileTypes: serverConfig.fileTypes };
 		}),
 	);
+	throwIfAborted(signal);
 
 	for (let i = 0; i < results.length; i++) {
 		const result = results[i];
@@ -129,9 +142,19 @@ export function getLspStatus(): LspServerStatus[] {
 	return getActiveClients();
 }
 
+/** Document overlay and pre-sync diagnostic baseline captured after a successful inline sync. */
+export interface SyncedDocumentSnapshot {
+	info: OpenFile;
+	version: number;
+	minDiagnosticsVersion: number;
+}
+
 /**
  * Sync in-memory file content to all applicable LSP servers.
  * Sends didOpen (if new) or didChange (if already open).
+ *
+ * When `snapshots` is provided, any prior entries for `servers` are cleared before
+ * syncing and repopulated only for servers whose sync succeeds.
  *
  * @param absolutePath - Absolute path to the file
  * @param content - The new file content
@@ -145,10 +168,24 @@ export async function syncFileContent(
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
 	createMissing = true,
+	snapshots?: Map<string, SyncedDocumentSnapshot>,
 ): Promise<void> {
-	await forEachServerClient(servers, cwd, signal, createMissing, async client => {
+	if (snapshots) {
+		for (const [serverName] of servers) {
+			snapshots.delete(serverName);
+		}
+	}
+	const documentUri = snapshots ? fileToUri(absolutePath) : undefined;
+	await forEachServerClient(servers, cwd, signal, createMissing, async (client, serverName) => {
 		throwIfAborted(signal);
+		const minDiagnosticsVersion = client.diagnosticsVersion;
 		await syncContent(client, absolutePath, content, signal);
+		if (snapshots && documentUri) {
+			const info = client.openFiles.get(documentUri);
+			if (info) {
+				snapshots.set(serverName, { info, version: info.version, minDiagnosticsVersion });
+			}
+		}
 	});
 }
 
@@ -179,11 +216,11 @@ async function forEachServerClient(
 	cwd: string,
 	signal: AbortSignal | undefined,
 	createMissing: boolean,
-	action: (client: LspClient) => Promise<void>,
+	action: (client: LspClient, serverName: string) => Promise<void>,
 ): Promise<void> {
 	throwIfAborted(signal);
 	await Promise.allSettled(
-		servers.map(async ([_serverName, serverConfig]) => {
+		servers.map(async ([serverName, serverConfig]) => {
 			throwIfAborted(signal);
 			if (serverConfig.createClient) {
 				return;
@@ -192,7 +229,7 @@ async function forEachServerClient(
 				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
 				: await getActiveOrPendingClient(serverConfig, cwd, signal);
 			if (!client) return;
-			await action(client);
+			await action(client, serverName);
 		}),
 	);
 	throwIfAborted(signal);
