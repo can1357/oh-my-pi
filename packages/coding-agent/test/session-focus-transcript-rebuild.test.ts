@@ -10,8 +10,9 @@
  * delivered through the newly installed subscription.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
@@ -19,11 +20,28 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SyncEndUpdate } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { RemoteAgentSession, SessionHostClient } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import {
+	type PublishedSessionState,
+	SessionBridgeClient,
+	type SessionBridgeProtocol,
+	type SessionEntriesDelta,
+	type SessionHostProtocol,
+	type SessionMessagesDelta,
+	type SessionOpened,
+	type SessionRunState,
+	type SessionViewState,
+} from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { createTestRegistry, harnessDir, sonnet } from "./helpers/t-agent-session-7";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -922,13 +940,13 @@ describe("advisor.syncEnd across a focus rebuild", () => {
 		expect(rendered(ctx)).toContain("Draft replaced after review");
 		expect(rendered(ctx)).not.toContain("DRAFT_REPLY");
 
-		// The rewrite fails; the gate shows the draft as written: the restore, then its own events.
+		// The rewrite fails; the gate shows the draft as written: its phase ends, then its own events replay.
 		await main.emit({ type: "message_start", message: reply("", 3) });
 		await main.emit({
 			type: "message_end",
 			message: reply("HALF_REWRITE", 3, { stopReason: "error", errorMessage: "rewrite failed" }),
 		});
-		main.notifySyncEnd({ phase: undefined, restoredDraft: draft });
+		main.notifySyncEnd({ phase: undefined });
 		await ctx.eventController.runSerialized(async () => {});
 		await main.emit({ type: "message_start", message: reply("", 2) });
 		await main.emit({ type: "message_end", message: { ...draft } });
@@ -940,5 +958,116 @@ describe("advisor.syncEnd across a focus rebuild", () => {
 		expect(shown.indexOf("DRAFT_REPLY")).toBeLessThan(shown.indexOf("HALF_REWRITE"));
 		// Its replayed end finished the row: nothing is left streaming for a later reply to displace.
 		expect(ctx.streaming).toBeUndefined();
+	});
+
+	it("turns a worker-hosted draft its focus rebuild drew folded back into the reply when its rewrite fails", async () => {
+		// The worker's own session, reviewed by an advisor that asks for a rewrite.
+		const rewriting = Promise.withResolvers<void>();
+		const failRewrite = Promise.withResolvers<void>();
+		const primary = createMockModel({
+			responses: [
+				{ content: ["DRAFT_REPLY"] },
+				async () => {
+					rewriting.resolve();
+					await failRewrite.promise;
+					return { throw: "rewrite failed" };
+				},
+			],
+		});
+		const advisor = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "a1", name: "advise", arguments: { note: "WRONG", severity: "blocker" } },
+					],
+				},
+			],
+			handler: { content: [] },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: sonnet(), systemPrompt: ["worker"], tools: [] },
+			convertToLlm,
+			streamFn: primary.stream,
+		});
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "off",
+			"advisor.syncEnd": "on",
+			"retry.enabled": false,
+		});
+		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.create(harnessDir().path(), harnessDir().path()),
+			settings,
+			modelRegistry: createTestRegistry().modelRegistry,
+			advisorStreamFn: advisor.stream,
+		});
+		cleanups.push(() => void session.dispose());
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		// Main's mirror of it: watches and persistence settles reach the worker, every notification crosses as on the wire.
+		let mirror: RemoteAgentSession | undefined;
+		const host = {
+			id: 2,
+			call: async (method: string) =>
+				method === "settleInFlightMessagePersistence" ? session.settleInFlightMessagePersistence() : undefined,
+			notify: (method: string, ...args: unknown[]) => {
+				if (method === "watch") publisher.watch(args[0] as boolean);
+			},
+		} as unknown as RemoteObject<SessionHostProtocol>;
+		const bridge: RemoteObject<SessionBridgeProtocol> = {
+			id: 1,
+			call: () => Promise.reject(new Error("unexpected call")),
+			callSync: (() => []) as RemoteObject<SessionBridgeProtocol>["callSync"],
+			notify: (method, ...args) => {
+				if (method === "opened") {
+					const opened = args[0] as SessionOpened;
+					mirror = new RemoteAgentSession({
+						// Keys lead with their home thread: this session lives on a worker's.
+						key: opened.key.replace(/^[^:]*:/, "worker-1:"),
+						home: "w1",
+						agentId: opened.agentId,
+						host: new SessionHostClient(host),
+						state: opened.state,
+						messages: opened.messages,
+					});
+					return;
+				}
+				// Every other notification leads with the session key.
+				const [, ...wire] = structuredClone(args) as unknown[];
+				const apply = mirror!;
+				if (method === "view") apply.applyView(...(wire as Parameters<RemoteAgentSession["applyView"]>));
+				else if (method === "viewPatch") apply.applyViewPatch(wire[0] as Partial<SessionViewState>);
+				else if (method === "entries") apply.applyEntries(wire[0] as SessionEntriesDelta);
+				else if (method === "event") apply.applyEvent(...(wire as Parameters<RemoteAgentSession["applyEvent"]>));
+				else if (method === "messages") apply.applyMessages(wire[0] as SessionMessagesDelta);
+				else if (method === "patch") apply.applyPatch(wire[0] as Partial<PublishedSessionState>);
+				else if (method === "runState") apply.applyRunState(wire[0] as SessionRunState);
+			},
+		};
+		const publisher = new SessionPublisher(session, new SessionBridgeClient(bridge));
+		const { ctx, focus } = createFixture(makeSession([user("MAIN_ASK", 1)], false), {
+			session: mirror as unknown as AgentSession,
+		} as SessionStub);
+		await ctx.renderInitialMessages();
+
+		// Focused while the worker's rewrite runs: the rebuild draws the draft folded.
+		const ran = session.prompt("ship it?").then(() => session.waitForIdle());
+		await rewriting.promise;
+		await focus.focusAgent("Worker");
+		expect(rendered(ctx)).toContain("Draft replaced after review");
+		expect(rendered(ctx)).not.toContain("DRAFT_REPLY");
+
+		// The rewrite fails: the worker replays the draft, and no gate update crosses the wire.
+		failRewrite.resolve();
+		await ran;
+		await flushMicrotasks();
+		await ctx.eventController.runSerialized(async () => {});
+
+		expect(rendered(ctx)).not.toContain("Draft replaced after review");
+		expect(count(ctx, "DRAFT_REPLY")).toBe(1);
+		contextDisplay(ctx).toolOutputExpanded.set(true);
+		expect(count(ctx, "DRAFT_REPLY")).toBe(1);
 	});
 });

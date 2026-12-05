@@ -22,7 +22,6 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
 import type { SyncEndPhase, SyncEndUpdate } from "../../session/sync-end-gate";
-import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -426,11 +425,12 @@ export class EventController {
 	#syncEndLabel: string | undefined;
 	#syncEndUnsubscribe: (() => void) | undefined;
 	/**
-	 * Folded rows of drafts rewrites replaced, by persistence key: drawn live or by a transcript rebuild
-	 * during the rewrite. A rewrite that never completes shows its draft in that row.
+	 * Folded rows of drafts rewrites replaced, by draft timestamp (its identity from stream start on):
+	 * drawn live or by a transcript rebuild during the rewrite. A rewrite that never completes replays
+	 * the draft's events, and they show it in that row.
 	 */
-	readonly #foldedDrafts = new Map<string, AssistantView>();
-	/** A folded draft the gate now shows as written: the draft's replayed events finish this row instead of a new one. */
+	readonly #foldedDrafts = new Map<number, AssistantView>();
+	/** A folded draft shown as written again: the draft's replayed events finish this row instead of a new one. */
 	#restoredDraft: AssistantView | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
@@ -1127,39 +1127,25 @@ export class EventController {
 
 	/**
 	 * `advisor.syncEnd` changed what the main session holds: the working row names the phase,
-	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it. A
-	 * rewrite that never completed turns that row back into the reply, as a reload draws it.
+	 * and a draft a rewrite replaced draws folded ahead of the advisor note that follows it.
 	 */
 	#onSyncEnd(update: SyncEndUpdate): void {
 		// The working row and transcript show the viewed session; the gate is the main session's.
 		if (this.ctx.viewSession !== this.ctx.session) return;
 		this.#setSyncEndLabel(update.phase ? SYNC_END_LABELS[update.phase] : undefined);
-		const { replacedDraft: draft, restoredDraft: restored } = update;
-		if (draft) {
-			void this.runSerialized(async () => {
-				if (this.ctx.viewSession !== this.ctx.session) return;
-				const view = this.ctx.presentAssistant(draft, { replacedDraft: true });
-				view.finalized.set(true);
-				this.noteFoldedDraft(draft, view);
-			}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
-		}
-		if (restored) {
-			// Queued ahead of the draft's replayed events, which follow this update at once.
-			void this.runSerialized(async () => {
-				const key = sessionMessagePersistenceKey(restored);
-				const view = key === undefined ? undefined : this.#foldedDrafts.get(key);
-				if (key !== undefined) this.#foldedDrafts.delete(key);
-				if (!view || this.ctx.viewSession !== this.ctx.session) return;
-				view.replacedDraft.set(false);
-				this.#restoredDraft = view;
-			}).catch(err => logger.warn("restored draft presentation failed", { error: String(err) }));
-		}
+		const draft = update.replacedDraft;
+		if (!draft) return;
+		void this.runSerialized(async () => {
+			if (this.ctx.viewSession !== this.ctx.session) return;
+			const view = this.ctx.presentAssistant(draft, { replacedDraft: true });
+			view.finalized.set(true);
+			this.noteFoldedDraft(draft, view);
+		}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
 	}
 
 	/** The transcript drew `draft`, a draft a rewrite replaced, folded as `view` (live, or rebuilt during the rewrite). */
 	noteFoldedDraft(draft: AssistantMessage, view: AssistantView): void {
-		const key = sessionMessagePersistenceKey(draft);
-		if (key !== undefined) this.#foldedDrafts.set(key, view);
+		this.#foldedDrafts.set(draft.timestamp, view);
 	}
 
 	/**
@@ -1695,8 +1681,14 @@ export class EventController {
 			this.#sealOrphanedToolCards(event.message.content.length === 0);
 			this.#lastVisibleBlockCount = 0;
 			this.#streamedToolCallIdByIndex.clear();
-			// A draft whose rewrite never completed: its unfolded row already holds the whole reply.
-			const restored = this.#restoredDraft;
+			// A draft whose rewrite never completed replays its own events: its folded row (drawn live, or by
+			// a rebuild of any session's transcript) turns back into the reply and already holds all of it.
+			const restored = this.#foldedDrafts.get(event.message.timestamp);
+			if (restored) {
+				this.#foldedDrafts.delete(event.message.timestamp);
+				restored.replacedDraft.set(false);
+				this.#restoredDraft = restored;
+			}
 			const view = restored ?? this.ctx.presentAssistant();
 			this.ctx.streaming = view;
 			this.ctx.streamingMessage = event.message;
