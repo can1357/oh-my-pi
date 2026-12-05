@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Requests on Bun's `fetch` (OpenAI, Codex, xAI, Gemini, Anthropic-compatible and others) that lose the connection before any response now say whether a body of 1 MB or more was still uploading, and its size, instead of a bare `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
@@ -12,10 +16,6 @@
 ### Fixed
 
 - Fixed account selection skipping a Claude or Codex account after a saved reset was spent on it when the follow-up usage refresh failed: the pre-reset quota no longer gates the recovered account ([#21839](https://github.com/can1357/oh-my-pi/issues/21839))
-
-### Fixed
-
-- Requests to OpenAI, Codex, xAI, Gemini, Factory Droid, Anthropic-compatible endpoints, Anthropic through a proxy and other providers on Bun's `fetch` whose connection drops before any response now say when, and whether a request body of 1 MB or more was still uploading or all written, with its size, instead of a bare `ECONNRESET` socket error or `Connection error.` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
