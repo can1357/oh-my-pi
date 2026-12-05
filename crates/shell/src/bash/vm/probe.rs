@@ -423,7 +423,10 @@ pub fn perform(
 				Live::ReadTimer(armed) => Some(armed.0),
 				_ => None,
 			};
-			let (at, check_first) = match (*timeout_ns, kept) {
+			// `-t` has no effect when reading from regular files (bash's
+			// `read`): such a read runs to its delimiter or end of file.
+			let timeout_ns = if seekable { None } else { *timeout_ns };
+			let (at, check_first) = match (timeout_ns, kept) {
 				(None, _) => (None, false),
 				(Some(_), Some(at)) => (Some(at), true),
 				(Some(t), None) => {
