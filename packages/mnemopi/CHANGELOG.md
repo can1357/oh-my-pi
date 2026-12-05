@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `MNEMOPI_DENSE_MIN_COSINE`, which overrides the raw-cosine floor a memory must clear to pass recall on the dense (vector) signal alone when it shares no lexical relevance with the query. Cosine ranges differ per embedding model (Qwen3-style embedders score well below the historical 0.65), so the floor can now be tuned to the configured `mnemopi.embeddingModel`; non-positive values are ignored and keep the 0.65 default ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
