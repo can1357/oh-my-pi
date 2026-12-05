@@ -59,11 +59,16 @@ import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
 import { stopPendingStartupComposer } from "./modes/startup-frame";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import type * as WorkerClient from "./subprocess/worker-client";
-import { captureProgramResumeToken, getProgramResumeToken } from "./utils/program-resume-token";
+import {
+	captureProgramResumePrefix,
+	captureProgramResumeToken,
+	programResumeChildEnv,
+} from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN into memory and remove it from process.env before any
-// subprocess, worker, or tool can inherit it.
+// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and remove them from process.env and
+// the OS environment. A `Bun.spawn` without an explicit env still passes Bun's launch snapshot.
 captureProgramResumeToken();
+captureProgramResumePrefix();
 
 if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 	process.stderr.write(
@@ -581,7 +586,7 @@ export async function runCli(argv: string[]): Promise<void> {
 		const cmd = resolveCliEntryCmd();
 		if (cmd.length > 1) cmd.splice(1, 0, ...runtimeFlagsForRespawn(process.execArgv));
 		cmd.push(...argv);
-		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
+		process.exitCode = await superviseRestarts(cmd, programResumeChildEnv());
 		return;
 	}
 

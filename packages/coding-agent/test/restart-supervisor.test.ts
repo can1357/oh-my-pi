@@ -5,6 +5,14 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "../src/session/session-manager";
 
 const answer = "Saved answer for the restart regression";
+const resumePrefix = ["omp-wrapper", "--"];
+
+/** Decoded argv of the newest OSC 7577 report in `text`. */
+function lastReportArgv(text: string): string[] | undefined {
+	const report = text.match(/\x1b\]7577;[^\x1b]*\x1b\\/g)?.at(-1);
+	const argv = report?.match(/[;:]argv=([^:]*)/)?.[1];
+	return argv?.split(",").map(part => Buffer.from(part, "base64").toString("utf8"));
+}
 
 async function createJournal(cwd: string): Promise<string> {
 	const session = SessionManager.create(cwd, path.join(cwd, "sessions"));
@@ -36,7 +44,7 @@ async function createJournal(cwd: string): Promise<string> {
 	}
 }
 
-test("two terminal restarts reopen the journal without retaining either previous runtime", async () => {
+test("two terminal restarts reopen the journal, keep the launcher resume prefix, and retain no previous runtime", async () => {
 	using dir = TempDir.createSync("omp-supervised-restart-");
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
@@ -61,7 +69,12 @@ test("two terminal restarts reopen the journal without retaining either previous
 				application: process.execPath,
 				args,
 				cwd,
-				env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(cwd, "agent") },
+				env: {
+					TERM: "xterm-256color",
+					PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+					OSC7577_TOKEN: "supervised-restart-token-0123",
+					OMP_RESUME_PREFIX: JSON.stringify(resumePrefix),
+				},
 				cols: 100,
 				rows: 40,
 				timeoutMs: 20_000,
@@ -81,11 +94,12 @@ test("two terminal restarts reopen the journal without retaining either previous
 	try {
 		let previous: Process | undefined;
 		for (const command of ["/restart", "/restart", "/quit"]) {
-			while (!output.includes(answer) && !settled) {
+			while (!(output.includes(answer) && lastReportArgv(output)) && !settled) {
 				await changed.promise;
 				changed = Promise.withResolvers<void>();
 			}
 			if (!output.includes(answer)) throw new Error(`Saved answer did not appear: ${output.slice(-1200)}`);
+			expect(lastReportArgv(output)?.slice(0, 2)).toEqual(resumePrefix);
 			const launcher = Process.fromPid(pty.pid() ?? 0);
 			const children = launcher?.children().filter(child => child.status() === ProcessStatus.Running);
 			expect(children).toHaveLength(1);

@@ -1,23 +1,11 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { parseEnv } from "node:util";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
+import { dotenvFileNames, foldEnvName, isSafeEnvValue, parseEnvFile, readLaunchEnv } from "./launch-env";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
 export * from "./worker-host";
-
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/**
- * Strict shell-identifier shape. Used for dotenv keys we accept into
- * `Bun.env` — those should be referenceable as `$NAME` from POSIX shells,
- * so we reject anything outside `[A-Za-z_][A-Za-z0-9_]*`.
- */
-export function isValidEnvName(name: string): boolean {
-	return ENV_NAME_RE.test(name);
-}
 
 /**
  * The only names that are genuinely unsafe to forward to a native `execve`
@@ -29,10 +17,6 @@ export function isValidEnvName(name: string): boolean {
  */
 export function isSafeEnvName(name: string): boolean {
 	return name.length > 0 && !name.includes("=") && !name.includes("\0");
-}
-
-export function isSafeEnvValue(value: string): boolean {
-	return !value.includes("\0");
 }
 
 export function isMacosMallocStackLoggingEnvName(name: string): boolean {
@@ -109,30 +93,6 @@ export function stripGitRepoLocationEnv(
 	}
 }
 
-// Bun autoloads the project's dotenv files into `process.env` before user code
-// runs — including inside `bun build --compile` binaries — so a snapshot of
-// `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux
-// keeps the original exec environment in procfs, which is authoritative.
-function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
-	if (process.platform === "linux") {
-		try {
-			const values = new Map<string, string>();
-			for (const entry of fs.readFileSync("/proc/self/environ", "utf8").split("\0")) {
-				const separator = entry.indexOf("=");
-				if (separator > 0) values.set(entry.slice(0, separator), entry.slice(separator + 1));
-			}
-			return values;
-		} catch {}
-	}
-	if (!process.execArgv.includes("--no-env-file")) return undefined;
-	const values = new Map<string, string>();
-	for (const key in Bun.env) {
-		const value = Bun.env[key];
-		if (value !== undefined) values.set(key, value);
-	}
-	return values;
-}
-
 const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
 
@@ -152,6 +112,9 @@ function expandDotenvValues(values: Record<string, string>, env: Record<string, 
 	return expanded;
 }
 
+/** Mode and mode-local dotenv file names Bun loads when `NODE_ENV` is unset. */
+const [, fallbackModeName, , fallbackModeLocalName] = dotenvFileNames(undefined);
+
 function filterChildShellEnvInternal(
 	env: Record<string, string | undefined>,
 	cwd: string,
@@ -159,12 +122,12 @@ function filterChildShellEnvInternal(
 ): Record<string, string> {
 	const runtimeLaunchEnvValues = env === Bun.env || env === process.env ? launchEnvValues : undefined;
 	const result = filterProcessEnv(env);
-	const projectEnv = parseEnvFile(path.join(cwd, ".env"));
 	const launchNodeEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("NODE_ENV") : env.NODE_ENV;
-	const nodeEnvName = `.env.${launchNodeEnv || "development"}`;
+	const [projectName, nodeEnvName, localName, modeLocalName] = dotenvFileNames(launchNodeEnv);
+	const projectEnv = parseEnvFile(path.join(cwd, projectName));
 	const modeEnv = parseEnvFile(path.join(cwd, nodeEnvName));
-	const localEnv = parseEnvFile(path.join(cwd, ".env.local"));
-	const modeLocalEnv = parseEnvFile(path.join(cwd, `${nodeEnvName}.local`));
+	const localEnv = parseEnvFile(path.join(cwd, localName));
+	const modeLocalEnv = parseEnvFile(path.join(cwd, modeLocalName));
 	const launchEnv = { ...projectEnv, ...modeEnv, ...localEnv, ...modeLocalEnv };
 	const expandedLaunchEnv = {
 		...expandDotenvValues(projectEnv, result),
@@ -174,9 +137,9 @@ function filterChildShellEnvInternal(
 	};
 	let fallbackLaunchEnv: Record<string, string> | undefined;
 	let expandedFallbackLaunchEnv: Record<string, string> | undefined;
-	if (!runtimeLaunchEnvValues && nodeEnvName !== ".env.development") {
-		const fallbackModeEnv = parseEnvFile(path.join(cwd, ".env.development"));
-		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, ".env.development.local"));
+	if (!runtimeLaunchEnvValues && nodeEnvName !== fallbackModeName) {
+		const fallbackModeEnv = parseEnvFile(path.join(cwd, fallbackModeName));
+		const fallbackModeLocalEnv = parseEnvFile(path.join(cwd, fallbackModeLocalName));
 		const candidate = { ...projectEnv, ...fallbackModeEnv, ...localEnv, ...fallbackModeLocalEnv };
 		const expandedCandidate = {
 			...expandDotenvValues(projectEnv, result),
@@ -199,7 +162,7 @@ function filterChildShellEnvInternal(
 		for (const key in expandedLaunchEnv) onDotenvValue(expandedLaunchEnv[key]!);
 	}
 	for (const key in allLaunchEnv) {
-		const launchValue = runtimeLaunchEnvValues?.get(key);
+		const launchValue = runtimeLaunchEnvValues?.get(foldEnvName(key));
 		if (launchValue !== undefined) {
 			// Launcher-owned name: it keeps the launcher's own value. Bun overwrites
 			// an empty launcher value with the dotenv one, so restore the launcher
@@ -259,33 +222,6 @@ export function getDotenvEnvValues(
 	return [...values];
 }
 
-/**
- * Parses a complete .env file with the runtime's dotenv grammar, then retains
- * only shell-identifier names and spawn-safe values before mirroring valid
- * `OMP_` variables to their `PI_` aliases.
- */
-export function parseEnvFile(filePath: string): Record<string, string> {
-	const result: Record<string, string> = {};
-	try {
-		const parsed = parseEnv(fs.readFileSync(filePath, "utf-8"));
-		for (const key in parsed) {
-			const value = parsed[key];
-			if (value !== undefined && isValidEnvName(key) && isSafeEnvValue(value)) result[key] = value;
-		}
-	} catch {
-		// File doesn't exist or can't be read - return empty result
-	}
-
-	// OMP_ overrides PI_
-	for (const k in result) {
-		if (k.startsWith("OMP_")) {
-			result[`PI_${k.slice(4)}`] = result[k];
-		}
-	}
-
-	return result;
-}
-
 // Eagerly parse the user's $HOME/.env and the launch project's .env
 const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
@@ -307,19 +243,9 @@ for (const key of Object.keys(Bun.env)) {
  * inherits them. Read through {@link $otelEnv}; {@link withOmpOtelEnv} exposes
  * them to the OpenTelemetry SDK for the synchronous span of its construction.
  *
- * Keys are folded with {@link foldOtelEnvName}.
+ * Keys are folded with {@link foldEnvName} (upper case on Windows, exact elsewhere).
  */
 const ompOtelEnvFileValues = new Map<string, string>();
-
-/**
- * Environment names compare case-insensitively on Windows, so a file that spells
- * `otel_exporter_otlp_headers` configures the same variable as the upper-case
- * name; match and key them folded there, exactly on POSIX (names are
- * case-sensitive).
- */
-function foldOtelEnvName(name: string, platform: NodeJS.Platform): string {
-	return platform === "win32" ? name.toUpperCase() : name;
-}
 
 /**
  * @internal Loader seam, exported for tests only. Claims an `OTEL_*` entry from one of OMP's own dotenv files: the value is
@@ -337,7 +263,7 @@ export function claimOmpOtelEnvFileEntry(
 	value: string,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	const key = foldOtelEnvName(name, platform);
+	const key = foldEnvName(name, platform);
 	if (!key.startsWith("OTEL_")) return false;
 	if (!Bun.env[name] && !ompOtelEnvFileValues.get(key)) ompOtelEnvFileValues.set(key, value);
 	return true;
@@ -351,7 +277,7 @@ export function claimOmpOtelEnvFileEntry(
 export function $otelEnv(name: string): string | undefined {
 	const live = Bun.env[name];
 	if (live) return live;
-	return ompOtelEnvFileValues.get(foldOtelEnvName(name, process.platform)) ?? live;
+	return ompOtelEnvFileValues.get(foldEnvName(name, process.platform)) ?? live;
 }
 
 /**
