@@ -119,6 +119,35 @@ pub(crate) const fn execvp_skips(dir: &[u8]) -> bool {
 	cfg!(unix) && dir.len() >= PATH_MAX
 }
 
+/// Whether the candidate for `name` in the `PATH` entry `dir`, `joined_len`
+/// bytes long as this engine joins it to the shell's working directory, is
+/// too long only because of that join: `joined_len` is [`PATH_MAX`] bytes or
+/// more, while `dir/name`, the relative path `execvp` hands `execve` (which
+/// resolves it from the working directory itself), is shorter, with no
+/// component over `NAME_MAX` (255 bytes). A `stat` of the joined candidate
+/// fails with an `ENAMETOOLONG` that `execvp` never meets, so a search that
+/// stands for `execvp`'s passes over the candidate as a missing file. An
+/// absolute entry or a URL path is not joined, so its candidate is no longer
+/// than `dir/name` and is never passed over here: like a relative candidate
+/// that is itself too long, it keeps its `ENAMETOOLONG`, as in `execvp`. Off
+/// Unix no search stands for `execvp`'s.
+pub(crate) fn cwd_overlong(dir: &[u8], name: &[u8], joined_len: usize) -> bool {
+	// Linux's and macOS's `NAME_MAX`.
+	const NAME_MAX: usize = 255;
+
+	if !cfg!(unix) || joined_len < PATH_MAX {
+		return false;
+	}
+	let relative_len = match dir {
+		[] => name.len(),
+		[.., b'/'] => dir.len() + name.len(),
+		_ => dir.len() + 1 + name.len(),
+	};
+	relative_len < PATH_MAX
+		&& name.len() <= NAME_MAX
+		&& dir.split(|&b| b == b'/').all(|part| part.len() <= NAME_MAX)
+}
+
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.
 #[cfg(unix)]
