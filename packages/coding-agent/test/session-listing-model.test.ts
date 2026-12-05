@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { listSessions, readBranchPrompts } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { listSessions, readBranchStarts } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SESSION_DIR = "/sessions/project";
@@ -30,7 +30,7 @@ async function scan(
 }
 
 describe("session listing model", () => {
-	it("names a fork by the first prompt it sent after the turns it copied, and a retry that sent none by nothing", async () => {
+	it("places a fork by the first prompt it sent of its own and the last it copied, a retry by the latter alone", async () => {
 		const storage = new MemorySessionStorage();
 		const entry = (id: string, parentId: string | null, role: "user" | "assistant", text: string): string =>
 			JSON.stringify({
@@ -57,7 +57,7 @@ describe("session listing model", () => {
 		// A retry keeps the prompt and only answers it again.
 		write("retried", [...copied, entry("u2", "a1", "user", "first try"), entry("a5", "u2", "assistant", "redo")]);
 		const parentPath = `${SESSION_DIR}/base.jsonl`;
-		const prompts = await readBranchPrompts(
+		const starts = await readBranchStarts(
 			[
 				{ path: `${SESSION_DIR}/rewound.jsonl`, parentPath },
 				{ path: `${SESSION_DIR}/retried.jsonl`, parentPath },
@@ -65,7 +65,8 @@ describe("session listing model", () => {
 			storage,
 		);
 		// A regression names every branch by the conversation's shared title, or by an inherited prompt.
-		expect([...prompts]).toEqual([[`${SESSION_DIR}/rewound.jsonl`, "second try"]]);
+		expect(starts.get(`${SESSION_DIR}/rewound.jsonl`)).toEqual({ prompt: "second try", after: "start" });
+		expect(starts.get(`${SESSION_DIR}/retried.jsonl`)).toEqual({ after: "first try" });
 	});
 
 	it("names the last assistant reply's provider/model, not a later switch or a trailing prompt", async () => {

@@ -96,12 +96,12 @@
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
-.sg-prompt {
+.sg-name {
 	margin-right: 6px;
 	font-weight: 550;
 	color: var(--t1, inherit);
 }
-.sg-reply {
+.sg-last {
 	color: var(--t3, inherit);
 }
 .sg-when {

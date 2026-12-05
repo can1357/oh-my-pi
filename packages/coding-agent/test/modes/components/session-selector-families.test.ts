@@ -63,15 +63,21 @@ describe("session selector automatic-fork families", () => {
 	});
 
 	it("unfolds the selected family under its heading as a lane graph named by branch, and folds it back", async () => {
-		// Each fork goes by the prompt it branched with, read when its family unfolds.
-		let loaded: Promise<ReadonlyMap<string, string>> | undefined;
-		const loadBranchPrompts = (pairs: readonly { path: string }[]) => {
+		// Each fork goes by the prompt it branched with, read when its family unfolds; `second` sent nothing new
+		// yet, so it goes by the turn it carries on after.
+		let loaded: Promise<ReadonlyMap<string, { prompt?: string; after?: string }>> | undefined;
+		const loadBranchStarts = (pairs: readonly { path: string }[]) => {
 			loaded = Promise.resolve(
-				new Map(pairs.map(pair => [pair.path, `${pair.path.slice("/work/".length, -".jsonl".length)} branch`])),
+				new Map(
+					pairs.map(pair => {
+						const id = pair.path.slice("/work/".length, -".jsonl".length);
+						return [pair.path, id === "second" ? { after: "base ask" } : { prompt: `${id} branch` }];
+					}),
+				),
 			);
 			return loaded;
 		};
-		const selector = mountSessionSelector({ sessions: ALL, loadBranchPrompts });
+		const selector = mountSessionSelector({ sessions: ALL, loadBranchStarts });
 		try {
 			selector.press("down", "alt+e");
 			// The picker's own handler on this promise ran first: it subscribed before the test awaits it.
@@ -81,7 +87,12 @@ describe("session selector automatic-fork families", () => {
 			// The family's row stays as its heading; the tree sits under it, the root named by its first prompt.
 			const heading = lines.findIndex(line => line.includes("base title"));
 			expect(lines[heading + 1]).toContain("4 branches · latest");
-			const names = { base: "base prompt", first: "first branch", edited: "edited branch", second: "second branch" };
+			const names = {
+				base: "base prompt",
+				first: "first branch",
+				edited: "edited branch",
+				second: "continues after “base ask”",
+			};
 			const at = (id: keyof typeof names): string => lines.find(line => line.includes(names[id]))!;
 			expect(Object.values(names).map(name => lines.findIndex(line => line.includes(name)))).toEqual(
 				[...Object.values(names)].map((_, index) => heading + 2 + index * 2),

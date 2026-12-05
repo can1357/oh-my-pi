@@ -35,7 +35,8 @@ import { foldSessionFamilies } from "../../../modes/view-model/overlays/session-
 import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
-	type SessionBranchPromptLoader,
+	type SessionBranchStart,
+	type SessionBranchStartLoader,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
@@ -75,7 +76,7 @@ export interface SessionSelectorProps {
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
 	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
-	readonly loadBranchPrompts?: SessionBranchPromptLoader;
+	readonly loadBranchStarts?: SessionBranchStartLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
 	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
@@ -293,16 +294,19 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					props.currentSessionPath,
 				),
 	);
-	/** The prompts family members branched with, by path, as {@link SessionSelectorProps.loadBranchPrompts} read them. */
-	const branchPrompts = signal<ReadonlyMap<string, string>>(new Map());
+	/** Where family members branch off, by path, as {@link SessionSelectorProps.loadBranchStarts} read them. */
+	const branchStarts = signal<ReadonlyMap<string, SessionBranchStart>>(new Map());
 	/**
 	 * What names a session in its family's tree or graph, where every member shares the family's title: the root's
-	 * first prompt, a fork's branching prompt (what it went back and asked instead), else its title.
+	 * first prompt; a fork's branching prompt (what it went back and asked instead), else the turn it goes on
+	 * after (a fork that sent nothing new yet); else its title.
 	 */
 	const branchTitle = (session: SessionSelectorEntry): string => {
-		const forked = families()?.parents.has(session.path) ?? false;
-		const text = forked ? branchPrompts().get(session.path) : session.firstMessage;
-		return (text ? flattenLine(sanitizeText(text)) : "") || sessionLabel(session);
+		const line = (text: string | undefined): string => (text ? flattenLine(sanitizeText(text)) : "");
+		if (!families()?.parents.has(session.path)) return line(session.firstMessage) || sessionLabel(session);
+		const start = branchStarts().get(session.path);
+		const after = line(start?.after);
+		return line(start?.prompt) || (after ? `continues after “${after}”` : sessionLabel(session));
 	};
 	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
 	const familyHeadings = structural(() => {
@@ -927,7 +931,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	 */
 	const requestedPrompts = new Set<string>();
 	effect(() => {
-		const load = props.loadBranchPrompts;
+		const load = props.loadBranchStarts;
 		const view = families();
 		const roots = graphMode() ? [graphRoot()] : [...openFamilies()];
 		if (!load || !view) return;
@@ -942,7 +946,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			if (pairs.length === 0) return;
 			load(pairs).then(
 				found => {
-					if (found.size > 0) branchPrompts.set(new Map([...branchPrompts.peek(), ...found]));
+					if (found.size > 0) branchStarts.set(new Map([...branchStarts.peek(), ...found]));
 				},
 				err => logger.debug("Branch prompts unavailable", { error: String(err) }),
 			);

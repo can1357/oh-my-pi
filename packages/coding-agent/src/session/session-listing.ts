@@ -5,7 +5,11 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
-import type { SessionBranchPair, SessionListing } from "../modes/view-model/overlays/session-selector";
+import type {
+	SessionBranchPair,
+	SessionBranchStart,
+	SessionListing,
+} from "../modes/view-model/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -245,44 +249,57 @@ function recordText(content: unknown): string {
 }
 
 /**
- * The prompt each session in `pairs` branched with: its first user message not inherited from the session it
- * branches off, as a one-line excerpt (what a rewind or edit sent instead). A session without one (a retry
- * that asked nothing new yet) or one that cannot be read is left out. Each parent is read once.
+ * Where each session in `pairs` branches off the session it was made from, by path: the first user message it
+ * did not inherit (`prompt`: what a rewind or edit sent instead) and the last one it did (`after`: the turn it
+ * goes on from), each a one-line excerpt. A fork that sent nothing new yet (a retry, a fresh continuation) has
+ * only `after`; a session that cannot be read is left out. Each parent is read once.
  */
-export async function readBranchPrompts(
+export async function readBranchStarts(
 	pairs: readonly SessionBranchPair[],
 	storage: SessionStorage = new FileSessionStorage(),
-): Promise<Map<string, string>> {
+): Promise<Map<string, SessionBranchStart>> {
 	const parents = new Map<string, Promise<Set<string>>>();
 	const entryIds = async (file: string): Promise<Set<string>> => {
 		const ids = new Set<string>();
 		await visitEntriesFromFile(file, entry => void ("id" in entry && ids.add(entry.id)), storage);
 		return ids;
 	};
-	const prompts = new Map<string, string>();
+	const excerpt = (content: unknown): string =>
+		singleLine(stripControl(recordText(content)))
+			.trim()
+			.slice(0, LAST_EXCHANGE_CHARS);
+	const starts = new Map<string, SessionBranchStart>();
 	await Promise.all(
 		pairs.map(async ({ path: file, parentPath }) => {
 			try {
 				let inherited = parents.get(parentPath);
 				if (!inherited) parents.set(parentPath, (inherited = entryIds(parentPath)));
 				const known = await inherited;
-				let prompt: string | undefined;
+				const start: { prompt?: string; after?: string } = {};
+				let own = false;
 				await visitEntriesFromFile(
 					file,
 					entry => {
-						if (entry.type !== "message" || known.has(entry.id) || entry.message.role !== "user") return true;
-						prompt = singleLine(stripControl(recordText(entry.message.content))).trim();
-						return !prompt;
+						if (entry.type === "session") return true;
+						if (known.has(entry.id)) {
+							if (!own && entry.type === "message" && entry.message.role === "user")
+								start.after = excerpt(entry.message.content) || start.after;
+							return true;
+						}
+						own = true;
+						if (entry.type !== "message" || entry.message.role !== "user") return true;
+						start.prompt = excerpt(entry.message.content) || undefined;
+						return !start.prompt;
 					},
 					storage,
 				);
-				if (prompt) prompts.set(file, prompt.slice(0, LAST_EXCHANGE_CHARS));
+				if (start.prompt || start.after) starts.set(file, start);
 			} catch (err) {
-				logger.debug("Branch prompt unreadable", { file, error: String(err) });
+				logger.debug("Branch start unreadable", { file, error: String(err) });
 			}
 		}),
 	);
-	return prompts;
+	return starts;
 }
 
 /**
