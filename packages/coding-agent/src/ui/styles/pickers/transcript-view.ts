@@ -147,8 +147,6 @@ export function transcriptScreen(
 	cx: PaintContext,
 	screen: {
 		readonly head: string;
-		/** Rows drawn under the head, above its rule (a picker's overview); the body gives up their height. */
-		readonly map?: readonly string[];
 		readonly body: Lane;
 		readonly footer: string;
 		readonly rows?: number;
@@ -158,10 +156,9 @@ export function transcriptScreen(
 	const width = cx.width;
 	const rule = theme.style("border", "─".repeat(width));
 	const height = cx.height ?? screen.rows;
-	const map = screen.map ?? [];
-	const rows = [rule, truncate(screen.head, width, theme.symbols.ellipsis), ...map, rule];
+	const rows = [rule, truncate(screen.head, width, theme.symbols.ellipsis), rule];
 	if (height === undefined) rows.push(...screen.body.rows.map(row => truncate(row, width, "")));
-	else rows.push(...bodyWindow(node, cx, screen.body, width, Math.max(1, height - 5 - map.length)));
+	else rows.push(...bodyWindow(node, cx, screen.body, width, Math.max(1, height - 5)));
 	rows.push(truncate(screen.footer, width, theme.symbols.ellipsis), rule);
 	return { rows };
 }
