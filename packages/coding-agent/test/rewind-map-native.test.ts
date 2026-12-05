@@ -1,0 +1,27 @@
+import { expect, it } from "bun:test";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { nativeShell } from "./helpers/native-shell";
+import { interactiveFixture } from "./helpers/ucodingagen25";
+
+const fixture = interactiveFixture("@pi-rewind-map-");
+
+it("in a Tern with program stylesheets, the rewind page pins the branch map at its top and a click outlines that point", async () => {
+	const manager = fixture.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 3 });
+	manager.appendMessage({ ...createAssistantMessage("second answer"), timestamp: 4 });
+	manager.branch(fork);
+	manager.appendMessage({ role: "user", content: "other", timestamp: 5 });
+	manager.appendMessage({ ...createAssistantMessage("other answer"), timestamp: 6 });
+	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
+	await fixture.mode.showUserMessageSelector();
+
+	const roles = () => ui.surface("screen")!.main.map(node => node.p.role);
+	// First in the page, so its sticky pin holds it in sight: placed after the turns it scrolls off the bottom.
+	expect(roles()[0]).toBe("omp.rewind.map");
+	expect(roles().indexOf("omp.rewind.here")).toBe(4);
+	// The split is the first answer: a click outlines its turn, as picking it in the transcript would.
+	ui.click("el", `session-${fork}`);
+	expect(roles().indexOf("omp.rewind.here")).toBe(2);
+});
