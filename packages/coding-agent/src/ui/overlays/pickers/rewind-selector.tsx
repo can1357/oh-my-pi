@@ -408,30 +408,36 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		if (!line) return [];
 		return conversationRows(line).map(row => {
 			const count = row.kind === "split" ? (parting.get(row.at) ?? 1) : 1;
-			if (count < 2) return row;
-			const note = `${count} branches`;
-			return { ...row, detail: row.detail ? `${row.detail} · ${note}` : note };
+			return count > 1 ? { ...row, parting: count } : row;
 		});
 	});
-	const entryIndex = new Map(props.entries.map((entry, index) => [entry.id, index]));
+	/** The current branch's turn holding `entryId`, or its nearest ancestor a turn holds (an entry that is no turn). */
+	const turnOf = (entryId: string): number => {
+		const lane = main();
+		for (let id: string | null | undefined = entryId; id; id = props.parentOf?.(id)) {
+			const at = lane.turns.findIndex((_, index) => lane.holds(index, id!));
+			if (at >= 0) return at;
+		}
+		return -1;
+	};
 	/**
-	 * The map row the outlined rewind parts from: the last split of the current branch at or before the outline
-	 * (a branch column's outline parts at the fork above its turn), else the current branch's end.
+	 * The map row the outlined rewind parts from: the last split whose turn is at or before the outlined one, the
+	 * branch's end on the latest turn (or above any split).
 	 */
 	const mapHere = computed((): number => {
 		const map = mapRows();
 		if (map.length === 0) return -1;
-		const turn = main().turns[selected()];
-		const outlinedAt =
-			variant() > 0
-				? (entryIndex.get(turn?.turnId ?? "") ?? 0) - 0.5
-				: (entryIndex.get(outlined()?.entryId ?? "") ?? Number.POSITIVE_INFINITY);
+		const end = map.findIndex(row => row.kind === "leaf");
+		const at = selected();
+		// On the latest turn nothing is dropped: the rewind continues from the branch's end.
+		if (variant() === 0 && at >= main().turns.length - 1) return end;
 		let here = -1;
 		map.forEach((row, index) => {
-			const at = row.kind === "split" && row.at !== undefined ? entryIndex.get(row.at) : undefined;
-			if (at !== undefined && at <= outlinedAt) here = index;
+			if (row.kind !== "split" || row.at === undefined) return;
+			const turn = turnOf(row.at);
+			if (turn >= 0 && turn <= at) here = index;
 		});
-		return here >= 0 ? here : map.findIndex(row => currentLeaf !== undefined && row.keys.includes(currentLeaf));
+		return here >= 0 ? here : end;
 	});
 	/** A fork column's head label, counting the branches that end under its turn when there are several. */
 	const counted = (label: string, rootId: string): string => {
@@ -988,18 +994,10 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	 * is no turn of its own), loading older turns first; false when off the current branch.
 	 */
 	const outlineEntry = (entryId: string): boolean => {
-		const find = (): number => {
-			const lane = main();
-			for (let id: string | null | undefined = entryId; id; id = props.parentOf?.(id)) {
-				const at = lane.turns.findIndex((_, index) => lane.holds(index, id!));
-				if (at >= 0) return at;
-			}
-			return -1;
-		};
-		let index = find();
+		let index = turnOf(entryId);
 		if (index < 0 && truncated()) {
 			loadFull();
-			index = find();
+			index = turnOf(entryId);
 		}
 		if (index < 0) return false;
 		toMain(index);

@@ -70,6 +70,13 @@
 	border-right: 2px solid var(--lc);
 	border-top-right-radius: 9px;
 }
+/* Branches leaving a split that the graph leaves out: the fork's curve, cut short and dashed. */
+.sg-fork.stub {
+	bottom: auto;
+	height: 9px;
+	border-right-style: dashed;
+	opacity: 0.8;
+}
 .sg-node {
 	top: calc(50% - 7px);
 	width: 14px;

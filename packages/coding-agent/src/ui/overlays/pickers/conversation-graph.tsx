@@ -31,13 +31,17 @@ const oneLine = (text: string): string => replaceTabs(sanitizeText(text.replace(
 /** A conversation row as a graph row; a split before any entry (several roots) gets an id of its own. */
 function graphRow(row: ConversationRow, index: number, currentLeaf: string | undefined): SessionGraphRow {
 	const id = row.at ?? `root-${index}`;
+	// A split whose other branches are left off still shows they leave: a stub off its ring and their count.
+	const parting = row.parting !== undefined && row.parting > 1 ? `${row.parting} branches` : undefined;
+	const detail = [row.detail && oneLine(row.detail), parting].filter(Boolean).join(" · ");
 	return {
 		id,
 		path: id,
 		shape: row.shape,
 		split: row.kind === "split",
+		...(parting ? { stub: true } : {}),
 		title: oneLine(row.label),
-		...(row.detail ? { detail: oneLine(row.detail) } : {}),
+		...(detail ? { detail } : {}),
 		age: "",
 		current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
 	};

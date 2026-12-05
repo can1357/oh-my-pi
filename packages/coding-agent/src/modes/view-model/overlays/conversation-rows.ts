@@ -14,6 +14,8 @@ export interface ConversationRow {
 	/** A split's label (the closest prompt before it), a leaf's name (why its branch split). */
 	readonly label: string;
 	readonly detail?: string;
+	/** A split drawn with only one of its branches (the rest left off the view): how many branches part there. */
+	readonly parting?: number;
 }
 
 /** `tree`'s rows top to bottom (pre-order), each split above the branches leaving it, laid out as lanes. */
