@@ -1046,7 +1046,11 @@ const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32
 		(true, false) => (ScrollAmount::SmallIncrement, steps.saturating_mul(per_notch)),
 		(false, false) => (ScrollAmount::SmallDecrement, steps.saturating_mul(per_notch)),
 	};
-	if steps > 273 { None } else { Some((amount, steps)) }
+	if steps > 273 {
+		None
+	} else {
+		Some((amount, steps))
+	}
 }
 
 fn ax_error(error: impl std::fmt::Display) -> DesktopError {
