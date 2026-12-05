@@ -274,12 +274,15 @@ class FakeNativeSession implements NativeDesktopSession {
 	async moveMouse(_target: string, _x: number, _y: number, opts?: PointerOptions | null): Promise<void> {
 		this.takeovers.push(opts?.takeover);
 	}
+	/** What a posted drag notes about its outcome. */
+	dragNote: string | null = null;
 	async drag(
 		_target: string,
 		_points: DesktopPoint[],
 		_opts?: PointerOptions | null,
 	): Promise<DesktopDragResult | null | void> {
-		return this.dragSelection ? { selection: this.dragSelection } : null;
+		if (this.dragSelection) return { selection: this.dragSelection };
+		return this.dragNote ? { note: this.dragNote } : null;
 	}
 	async scroll(): Promise<void> {}
 	async typeText(_target: string, _text: string, _opts?: PointerOptions | null): Promise<DesktopTypeResult | void> {}
@@ -1883,6 +1886,16 @@ describe("computer worker round trips", () => {
 			expect(longText).toContain(full.slice(0, 4));
 			expect(longText).not.toContain(full);
 		}
+	});
+
+	it("reports what a posted drag noted about its outcome", async () => {
+		const native = new FakeNativeSession();
+		native.dragNote = "the AXSlider reads 56; the path's end would be 75 on a straight-line scale";
+		const result = await worker(native).run(
+			'const win = await desktop.window("42"); await win.drag([[1, 2], [30, 2]])',
+		);
+		expect(payloadOf(result).returnValue).toBeUndefined();
+		expect(payloadOf(result).displays).toEqual([{ type: "text", text: native.dragNote }]);
 	});
 
 	it("resolves numeric window ids, never as titles", async () => {
