@@ -56,11 +56,14 @@ async function stampInsideChatSpan(telemetry: AgentTelemetry | undefined): Promi
 	}
 }
 
+let provider: TracerProvider;
+
 beforeAll(() => {
 	trace.disable();
 	context.disable();
 	context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
-	trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [] }));
+	provider = new TracerProvider({ spanProcessors: [] });
+	trace.setGlobalTracerProvider(provider);
 	propagation.setGlobalPropagator(new W3CTraceContextPropagator());
 });
 
@@ -68,9 +71,11 @@ afterEach(() => {
 	setTracePropagationInjector(undefined);
 });
 
-// The globals above are process-wide: leave them as found, or the span-less
-// tracer provider and the W3C propagator leak into later test files.
-afterAll(() => {
+// The globals above are process-wide: shut the provider down and disable all
+// three, or the span-less tracer provider and the W3C propagator leak into
+// later test files.
+afterAll(async () => {
+	await provider.shutdown();
 	propagation.disable();
 	context.disable();
 	trace.disable();
