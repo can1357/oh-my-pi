@@ -4,7 +4,7 @@ import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { writeFileAtomically } from "../utils/atomic-file";
-import { type HindsightClientApi, HindsightError } from "./client";
+import { type HindsightClientApi, HindsightError, hindsightServerUrl, REJECTED_PAYLOAD_STATUSES } from "./client";
 
 const QUARANTINE_DIR = "quarantine";
 /** Undelivered events older than this are quarantined, so a destination no session drains anymore cannot keep them forever. */
@@ -15,8 +15,6 @@ const QUARANTINE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_EVENTS = 1000;
 const BATCH_SIZE = 16;
 const EVENT_FILE = /^omp-retain-[a-f0-9]{32}\.json$/;
-/** Statuses that refuse the request body itself; every other failure is retried. */
-const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
 export interface RetainInput {
 	content: string;
@@ -412,10 +410,9 @@ function byPublication(a: Pending, b: Pending): number {
 	return a.file < b.file ? -1 : a.file > b.file ? 1 : 0;
 }
 
-/** Credential-free: query, fragment, and userinfo never reach the directory name. */
+/** Credential-free: query, fragment, and userinfo never reach the directory name ({@link hindsightServerUrl}). */
 function destinationKey(apiUrl: string, bankId: string): string {
-	const url = new URL(apiUrl);
-	const identity = `${url.origin}${url.pathname.replace(/\/+$/, "")}\0${bankId}`;
+	const identity = `${hindsightServerUrl(new URL(apiUrl))}\0${bankId}`;
 	return new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 16);
 }
 
