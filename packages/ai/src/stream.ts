@@ -4,6 +4,7 @@ import {
 	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
+	isVertexPublisherResponsesUrl,
 	isVertexRawPredictUrl,
 	resolveVertexEndpointHost,
 	vertexUrlTemplateValues,
@@ -19,6 +20,7 @@ import {
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
+import { usesVertexAdcAuth } from "@oh-my-pi/pi-catalog/compat/vertex-adc";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
@@ -104,7 +106,8 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 		model.provider === "google-vertex" &&
 		((model.api === "openai-completions" &&
 			(isVertexExpressOpenAIUrl(model.baseUrl) || isVertexRawPredictUrl(model.baseUrl))) ||
-			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)))
+			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)) ||
+			(usesVertexAdcAuth(model) && isVertexPublisherResponsesUrl(model.baseUrl)))
 	);
 }
 

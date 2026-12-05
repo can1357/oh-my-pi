@@ -220,6 +220,17 @@ export function isVertexRawPredictUrl(baseUrl: string): boolean {
 	return baseUrl.includes(":streamRawPredict") || baseUrl.includes(":rawPredict");
 }
 
+// Vertex AI partner-publisher Responses base: an HTTPS Vertex AI host (global, EU/US REP, or a
+// regional `{location}-aiplatform` host, raw or templated), the `/v1/projects/…/locations/…` path, then
+// exactly `/publishers/meta/v1` or `/publishers/openai/v1`. Any other host is not a Vertex destination.
+const VERTEX_PUBLISHER_RESPONSES_URL =
+	/^https:\/\/(?:(?:[a-z0-9-]+|\{location\}|%7Blocation%7D)-aiplatform\.googleapis\.com|aiplatform(?:\.(?:eu|us)\.rep)?\.googleapis\.com)\/v1\/projects\/[^/?#]+\/locations\/[^/?#]+\/publishers\/(?:meta|openai)\/v1\/?$/;
+
+/** Vertex AI partner-publisher Responses endpoints (`/publishers/meta/v1`, `/publishers/openai/v1`) speaking the OpenAI Responses wire. */
+export function isVertexPublisherResponsesUrl(baseUrl: string): boolean {
+	return VERTEX_PUBLISHER_RESPONSES_URL.test(baseUrl);
+}
+
 /**
  * Vertex AI Anthropic raw-predict endpoints: the only publisher whose body is the
  * Messages shape, carrying `anthropic_version` instead of `model`.
