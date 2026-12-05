@@ -2809,15 +2809,35 @@ export class SessionManager {
 		// as the storage's own claim counts it.
 		const onDisk = sessionFile ? readSessionHeaderIdSync(sessionFile) : undefined;
 		if (onDisk !== undefined && onDisk !== claim.sessionId) {
-			for (const [handle, held] of this.#switchClaims) {
-				if (held.sessionId !== claim.sessionId) continue;
-				this.#switchClaims.delete(handle);
-				SessionManager.#giveUpClaim(held);
-			}
-			SessionManager.#giveUpClaim(claim);
+			this.#giveUpSessionClaims(claim);
 			return;
 		}
 		this.#sessionClaim = claim;
+	}
+
+	/**
+	 * Give up the current session's ownership lease at once, with every switch's handle on that
+	 * session, without closing the writer: for a session that failed closed and writes no more
+	 * (`AgentSession.switchSession` when the cwd could not be changed back), so another process can
+	 * claim it while this one lives on. A later write claims anew.
+	 */
+	giveUpSessionClaim(): void {
+		const claim = this.#sessionClaim;
+		this.#sessionClaim = undefined;
+		if (claim) this.#giveUpSessionClaims(claim);
+	}
+
+	/**
+	 * Give up `claim` and the claim of every switch's handle on the same session, removing those
+	 * handles, so no holder is left and no later commit attaches one again.
+	 */
+	#giveUpSessionClaims(claim: OwnedSessionClaim): void {
+		for (const [handle, held] of this.#switchClaims) {
+			if (held.sessionId !== claim.sessionId) continue;
+			this.#switchClaims.delete(handle);
+			SessionManager.#giveUpClaim(held);
+		}
+		SessionManager.#giveUpClaim(claim);
 	}
 
 	/** Drop one reference to `claim`, releasing its OS lease once the last holder settles. */
@@ -2830,7 +2850,7 @@ export class SessionManager {
 
 	/**
 	 * Release `claim`'s OS lease at once regardless of remaining references: by {@link close}, and
-	 * by {@link restoreSessionClaim} once it removed every handle on a session whose file was replaced.
+	 * by {@link #giveUpSessionClaims} for a session whose file was replaced or that failed closed.
 	 */
 	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
 		if (!claim) return;

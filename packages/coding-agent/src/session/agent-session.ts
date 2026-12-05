@@ -16112,6 +16112,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				if (rollbackFailure) {
 					this.beginDispose();
+					// The session fails closed and the process lives on: give up the lease the rollback restored
+					// above, so another process can claim the session now, not only once this one is torn down.
+					this.sessionManager.giveUpSessionClaim();
 					this.#bash.finishSessionTransition(bashTransition, false);
 					logger.warn("Failed to restore cwd after session switch", { cwd: previousSessionState.cwd });
 					const original = error instanceof Error ? error.message : String(error);

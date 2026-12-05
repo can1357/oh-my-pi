@@ -9,6 +9,8 @@
  * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
+ * A switch to another project's session that fails and cannot change the cwd back fails closed and releases the lease,
+ * so another process can take the session while this one lives on.
  * After a refused reload of a journal that a writer without the lease replaced with another session, the next write
  * leaves the replacement untouched and moves to a sibling, also when a switch nested in a reload found it replaced
  * and the reload commits after that switch rolled back.
@@ -412,6 +414,55 @@ describe("switchSession failure keeps the current session's lease", () => {
 			ownedBefore: true,
 			ownedAfterDispose: false,
 			ownedAfterRollback: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the lease when a failed switch to another project's session cannot change the cwd back", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-cwd-rollback-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The forward `onCwdChange` changes the cwd and then throws, and the reverse one, the rollback, throws too. The
+		// switch fails closed: the session is disposed and the error says the process may remain in the other project.
+		// The process itself lives on (the interactive session selector shows the error and goes on).
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const failures = ["settings reload failed", "cwd restore denied"];
+		let cwdChanges = 0;
+		let errorMessage: string | undefined;
+		try {
+			await session.switchSession(target.file, {
+				onCwdChange: async () => {
+					cwdChanges++;
+					const failure = failures.shift();
+					if (failure) throw new Error(failure);
+					return true;
+				},
+			});
+		} catch (error) {
+			errorMessage = error instanceof Error ? error.message : String(error);
+		}
+
+		expect({
+			cwdChanges,
+			failedClosed: /settings reload failed.*cwd restore denied.*process may remain in/.test(errorMessage ?? ""),
+			disposed: session.isDisposed,
+			ownedBefore,
+			ownedAfter: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			cwdChanges: 2,
+			failedClosed: true,
+			disposed: true,
+			ownedBefore: true,
+			ownedAfter: false,
 			otherProcessClaim: "claimed",
 		});
 	});
