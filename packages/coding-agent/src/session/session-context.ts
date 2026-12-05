@@ -8,7 +8,6 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { V2_RETAINED_MESSAGE_TOKEN_BUDGET } from "@oh-my-pi/pi-agent-core/compaction/compaction-v2-streaming";
 import {
-	type AssistantMessage,
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
@@ -25,6 +24,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
 	isUserWrittenPrompt,
+	isUserAuthoredMessage,
 	liveVoiceScopeChange,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
@@ -214,10 +214,11 @@ export interface BuildSessionContextOptions {
 	 */
 	retainedMessageTokenBudget?: number;
 	/**
-	 * Transcript only: the draft `advisor.syncEnd` replaced and the live session is rewriting
-	 * now. It draws folded before its rewrite reaches the branch (see {@link ReplacedDraftMarker}).
+	 * Transcript only: the timestamp (identity) of the draft `advisor.syncEnd` replaced and the
+	 * live session is rewriting now. It draws folded before its rewrite reaches the branch (see
+	 * {@link ReplacedDraftMarker}).
 	 */
-	revisingDraft?: AssistantMessage;
+	revisingDraftTimestamp?: number;
 }
 
 /**
@@ -1010,19 +1011,19 @@ export function buildSessionContext(
 	}
 
 	// A replaced draft folds once a later complete reply in the same turn (before your next
-	// message) replaces it, or while the live session rewrites it. A branch ending before the
-	// rewrite, or on a rewrite that never completed (interrupted, failed), shows it as the reply
-	// it was, even if replies to later messages follow.
+	// message, a `/skill:` request included) replaces it, or while the live session rewrites it.
+	// A branch ending before the rewrite, or on a rewrite that never completed (interrupted,
+	// failed), shows it as the reply it was, even if replies to later messages follow.
 	if (options?.transcript) {
 		let laterReply = false;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i] as AgentMessage & ReplacedDraftMarker;
-			if (message.role === "user") {
+			if (isUserAuthoredMessage(message)) {
 				laterReply = false;
 				continue;
 			}
 			if (message.role !== "assistant") continue;
-			if (message.replacedDraft && !laterReply && message.timestamp !== options.revisingDraft?.timestamp) {
+			if (message.replacedDraft && !laterReply && message.timestamp !== options.revisingDraftTimestamp) {
 				const { replacedDraft: _folded, ...reply } = message;
 				messages[i] = reply;
 			}

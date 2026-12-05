@@ -1434,19 +1434,30 @@
         const messagesEl = document.getElementById('messages');
         const fragment = document.createDocumentFragment();
 
-        // A replaced draft folds once a later complete reply in the same turn (before the next user message)
-        // replaces it, as the session's transcript does. A path ending at the draft, or on a rewrite that never
-        // completed (interrupted, failed), shows it as the reply it was, even if replies to later messages follow.
+        // A replaced draft folds once a later complete reply in the same turn (before the next user message, a
+        // `/skill:` request included) replaces it, as the session's transcript does. A path ending at the draft, or
+        // on a rewrite that never completed (interrupted, failed), shows it as the reply it was, even if replies to
+        // later messages follow.
         const isCompleteReply = message =>
           message.stopReason === 'stop' &&
           Array.isArray(message.content) &&
           !message.content.some(block => block.type === 'toolCall') &&
           message.content.some(block => block.type === 'text' && block.text.trim().length > 0);
+        // Mirrors `isUserAuthoredMessage`: a user message, or a user-invoked `/skill:` or collab prompt.
+        const isUserAuthored = entry => {
+          const message = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : null;
+          return (
+            message !== null &&
+            (message.role === 'user' ||
+              ((message.customType === 'skill-prompt' || message.customType === 'collab-prompt') &&
+                message.attribution === 'user'))
+          );
+        };
         const foldedDrafts = new Set();
         let laterReply = false;
         for (let i = path.length - 1; i >= 0; i--) {
           const entry = path[i];
-          if (entry.type === 'message' && entry.message.role === 'user') {
+          if (isUserAuthored(entry)) {
             laterReply = false;
             continue;
           }

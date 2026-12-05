@@ -281,6 +281,8 @@ export interface SessionViewState {
 	pendingToolResults: ToolResultMessage[];
 	/** Tool calls emitted by the current run (kept live by a mid-turn transcript rebuild). */
 	runToolCallIds: string[];
+	/** Timestamp of the draft `advisor.syncEnd` is rewriting now (a transcript rebuild keeps it folded). */
+	revisingDraftTimestamp: number | undefined;
 	systemPrompt: string[];
 	skills: Skill[];
 	/** TTSR rules; null when the session has no TTSR manager. */

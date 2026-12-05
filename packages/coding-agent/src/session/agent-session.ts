@@ -3226,7 +3226,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSseEvent: this.#onSseEvent,
 			obfuscator: () => this.#obfuscator,
 			runToolCallIds: () => this.#runToolCallIds,
-			revisingDraft: () => this.#syncEnd.revisingDraft,
+			revisingDraftTimestamp: () => this.revisingDraftTimestamp,
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
 		const streamGuardsHost: StreamGuardsHost = {
@@ -4852,6 +4852,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Tool calls emitted by assistant turns of the current agent run (see `buildTranscriptSessionContext`). */
 	get runToolCallIds(): ReadonlySet<string> {
 		return this.#runToolCallIds;
+	}
+
+	/** Timestamp (identity) of the draft `advisor.syncEnd` replaced and is rewriting now (see `buildTranscriptSessionContext`). */
+	get revisingDraftTimestamp(): number | undefined {
+		return this.#syncEnd.revisingDraft?.timestamp;
 	}
 	/**
 	 * Terminal failure whose turn was pruned from history at settle: a classifier

@@ -245,4 +245,26 @@ describe("buildSessionContext replaced draft folding", () => {
 			),
 		).toBe(false);
 	});
+
+	it("shows the draft unfolded after an errored rewrite when a later /skill: request's reply completes", () => {
+		const skillPrompt = {
+			entry: {
+				type: "custom_message",
+				customType: "skill-prompt",
+				content: "run the skill",
+				display: true,
+				attribution: "user",
+			},
+		};
+		expect(
+			draftFolded(
+				user("go"),
+				draft,
+				note,
+				assistant("error", text("partial rewrite")),
+				skillPrompt,
+				assistant("stop", text("skill reply")),
+			),
+		).toBe(false);
+	});
 });
