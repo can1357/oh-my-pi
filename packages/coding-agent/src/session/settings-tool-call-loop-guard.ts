@@ -1,5 +1,5 @@
 import type { AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
-import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import { type ToolCallLoopDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import type { Settings } from "../config/settings";
 import { toolCommandCallName } from "../tools/tool-commands";
 import {
@@ -29,11 +29,16 @@ export class SettingsToolCallLoopGuard {
 		this.#settingsKey = undefined;
 	}
 
+	/** Clear only the multi-turn detector's history. */
+	resetCycles(): void {
+		this.#guard?.resetCycles();
+	}
+
 	/** Records one finished assistant turn; returns the repeat it completes, if any. */
-	recordTurn(settings: Settings, context: AgentTurnEndContext | undefined): RepeatedToolCallDetection | null {
+	recordTurn(settings: Settings, context: AgentTurnEndContext | undefined): ToolCallLoopDetection | null {
 		if (context?.message.role !== "assistant") return null;
 		return (
-			this.#active(settings)?.recordTurn({
+			this.#active(settings)?.recordTurnWithCycles({
 				message: context.message,
 				toolResults: context.toolResults,
 				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
