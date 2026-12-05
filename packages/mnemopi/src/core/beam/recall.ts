@@ -1,5 +1,6 @@
 import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
 import {
+	denseMinCosine,
 	importedWeight,
 	inferredWeight,
 	normalizedRecallWeights,
@@ -818,7 +819,7 @@ function scoreCandidate(
 	const searchableContent = asString(candidate.row.embed_text) || content;
 	const lexical = lexicalGroupRelevance(queryGroups, searchableContent);
 	const minRel = minimumRelevance(queryTokens);
-	if (lexical < minRel && candidate.signals.dense < 0.65) return null;
+	if (lexical < minRel && candidate.signals.dense < denseMinCosine()) return null;
 	const [vecWeight, ftsWeight, importanceWeight] = weights;
 	const importance = asNumber(candidate.row.importance, 0.5);
 	const decay =
