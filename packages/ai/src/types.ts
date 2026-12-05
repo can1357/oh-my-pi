@@ -578,8 +578,9 @@ export interface StreamOptions {
 	 */
 	anthropicPrefixMismatchBehavior?: "drop_block" | "error";
 	/**
-	 * Leave other models' reasoning, which would replay as text, out of the
-	 * request. Anthropic Messages only; other providers ignore it.
+	 * Leave reasoning that would replay as text (other models', or unsigned
+	 * leftovers beside a turn's signed thinking) out of the request. Anthropic
+	 * Messages only; other providers ignore it.
 	 */
 	omitDemotedReasoning?: boolean;
 	/**
@@ -1555,7 +1556,7 @@ export interface AssistantMessage {
 	providerPayload?: ProviderPayload;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
-	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
+	/** On a refusal: how many reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
 	timestamp: number; // Unix timestamp in milliseconds
 	duration?: number; // Request duration in milliseconds
@@ -1957,6 +1958,6 @@ export interface AnthropicFallbackCreditHandle {
 	expiresAt: number;
 	/** The refused response's content, in `AssistantMessage` block form. */
 	refusedContent?: AssistantMessage["content"];
-	/** How many of other models' reasoning blocks the refused request replayed as text. */
+	/** How many reasoning blocks the refused request replayed as text. */
 	demotedReasoningBlocks?: number;
 }

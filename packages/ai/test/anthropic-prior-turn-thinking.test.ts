@@ -61,6 +61,7 @@ function toolTurnBlocks(
 	content: Block[],
 	source: Partial<AssistantMessage>,
 	latest?: Partial<AssistantMessage>,
+	options?: AnthropicConversionOptions,
 ): WireBlock[] {
 	const messages: Message[] = [
 		user("go"),
@@ -71,7 +72,7 @@ function toolTurnBlocks(
 			: []),
 		user("next"),
 	];
-	return assistantBlocks(messages, target);
+	return assistantBlocks(messages, target, options);
 }
 
 const ofType = (blocks: WireBlock[], type: string) => blocks.filter(b => b.type === type);
@@ -368,5 +369,37 @@ describe("Latest-turn foreign thinking signatures (model switch mid tool-loop)",
 			model: "claude-fable-5",
 		});
 		expect(ofType(blocks, "thinking")).toEqual([{ type: "thinking", thinking: "fable reasoning", signature: "" }]);
+	});
+
+	it("demotes unsigned thinking beside signed thinking in one message and omits it on request (#21745)", () => {
+		// A gateway that fails over inside one stream: the failed attempt's thinking closes
+		// unsigned, and the next upstream's signed thinking follows in the same message. The
+		// target is a non-signing proxy, so the block reaches this encoder (transformMessages
+		// already drops same-model unsigned thinking on signing targets).
+		const target = makeModel({ provider: "claude-gateway", id: "claude-opus-4-8" });
+		const content = [
+			thinking("ABANDONED_THINKING_7341"),
+			thinking("COMPLETED_THINKING_9256", "sig_9256"),
+			text("Checking the file."),
+		];
+		const blocks = toolTurnBlocks(target, content, { provider: "claude-gateway", model: "claude-opus-4-8" });
+		// Without the opt-out it still replays as demoted text, now counted for recovery.
+		expect(ofType(blocks, "thinking")).toEqual([
+			{ type: "thinking", thinking: "COMPLETED_THINKING_9256", signature: "sig_9256" },
+		]);
+		expect(ofType(blocks, "text").map(b => b.text)).toContain(
+			renderDemotedThinking(target.id, "ABANDONED_THINKING_7341"),
+		);
+		const omitted = toolTurnBlocks(
+			target,
+			content,
+			{ provider: "claude-gateway", model: "claude-opus-4-8" },
+			undefined,
+			{ omitDemotedReasoning: true },
+		);
+		expect(JSON.stringify(omitted)).not.toContain("ABANDONED_THINKING_7341");
+		expect(ofType(omitted, "thinking")).toEqual([
+			{ type: "thinking", thinking: "COMPLETED_THINKING_9256", signature: "sig_9256" },
+		]);
 	});
 });
