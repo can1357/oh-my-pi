@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	ALIBABA_TOKEN_PLAN_BASE_URL,
@@ -14,6 +15,7 @@ const CHAT_LIMITS = [
 	["qwen3.6-plus", 1_000_000, 65_536],
 	["qwen3.8-max", 1_000_000, 131_072],
 	["qwen3.8-flash", 1_000_000, 131_072],
+	["qwen4-max", 1_000_000, 262_144],
 	["qwen4-max-preview", 1_000_000, 393_216],
 	["qwen4.0-max-preview", 1_000_000, 393_216],
 	["deepseek-v4-flash", 1_000_000, 384_000],
@@ -94,6 +96,13 @@ describe("QwenCloud Token Plan provider", () => {
 		for (const id of ["qwen4-max-preview", "qwen4.0-max-preview"]) {
 			expect(buildModel(models.get(id)!)).toMatchObject({ ...built, thinking: QWEN_EFFORTS });
 		}
+		const max = buildModel(models.get("qwen4-max")!);
+		expect(max).toMatchObject({
+			...built,
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High, Effort.XHigh], defaultLevel: Effort.High },
+		});
+		expect(max.thinking?.unverified).not.toBe(true);
+		expect(clampThinkingLevelForModel(max, Effort.Medium)).toBe(Effort.High);
 		expect(run.options.dynamicModelsAuthoritative).toBe(true);
 	});
 

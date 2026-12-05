@@ -13,6 +13,7 @@
 ### Fixed
 
 - Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))
+- Fixed `alibaba-token-plan/qwen4-max` showing no context or output limits, no image input, and unverified thinking levels ([#21894](https://github.com/can1357/oh-my-pi/issues/21894)).
 
 ## [19.4.4] - 2026-12-04
 
