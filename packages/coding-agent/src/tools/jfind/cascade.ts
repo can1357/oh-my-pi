@@ -23,6 +23,7 @@ import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } 
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type { InternalUrlFilesystem } from "../../internal-urls/url-filesystem";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
 import { throwIfAborted } from "../tool-errors";
@@ -118,6 +119,7 @@ export interface CascadeOptions {
 	verifyJudge?: Judge;
 	/** Rank filenames with Spotlight; the judge ranks them when absent or when Spotlight fails. */
 	spotlight?: CascadeSpotlight;
+	obfuscator?: () => SecretObfuscator | undefined;
 	includeHidden: boolean;
 	signal?: AbortSignal;
 	/**
@@ -613,7 +615,14 @@ class Cascade {
 		onProgress?.(`spotlight ranking ${count} files`);
 		const started = performance.now();
 		try {
-			const reply = await untilAborted(signal, () => spotlight.client.rank(request, signal));
+			const obfuscator = this.#options.obfuscator?.();
+			const safeQuery = obfuscator?.obfuscates() ? obfuscator.obfuscate(query) : query;
+			const safePaths = obfuscator?.obfuscates()
+				? obfuscator.batch(() => items.map(rel => obfuscator.obfuscate(rel)))
+				: items;
+			const reply = await untilAborted(signal, () =>
+				spotlight.client.rank(spotlightNames(safeQuery, safePaths, spotlight.thinking), signal),
+			);
 			const scores = reply.scores[SPOTLIGHT_FILES]!;
 			for (let i = 0; i < count; i++) nameScore[subset?.[i]?.node ?? i] = scores[i];
 			this.stats.judged += count;
