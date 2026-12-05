@@ -26,7 +26,7 @@ import {
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
-import type { InteractiveModeContext } from "../modes/types";
+import type { InteractiveModeContext, ModeCommandResult } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { modelMentionSelector } from "../session/model-mention-syntax";
@@ -34,7 +34,7 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
@@ -134,14 +134,16 @@ function draftModeHandler(
 		ctx: InteractiveModeContext,
 		prompt: string | undefined,
 		input: TuiSlashCommandRuntime["input"],
-	) => Promise<boolean>,
+	) => Promise<ModeCommandResult>,
 ): SlashCommandSpec["handleTui"] {
-	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => {
+	return async (command, runtime) => {
+		const submitted = await runWithDetachedDraft(command, runtime, () => {
 			const input = runtime.input;
 			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
 			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
 		});
+		if (submitted) return commandConsumed({ agentInvoked: true });
+	};
 }
 
 /** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
@@ -398,10 +400,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "<message>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleQueueCommand(
-				command.args,
-				runtime.draftDetached ? { ...runtime.input, text: command.text } : undefined,
-			);
+			await runtime.ctx.handleQueueCommand(command.args, {
+				...runtime.input,
+				text: runtime.draftDetached ? command.text : undefined,
+			});
+			const richArgs = stripDraftPrefix(runtime.input?.richText, command.text.length - command.args.length);
+			if (command.args.trim() || runtime.input?.images?.length || richArgs?.length) {
+				return commandConsumed({ agentInvoked: true });
+			}
 		},
 	},
 	{

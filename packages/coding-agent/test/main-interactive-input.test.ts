@@ -84,11 +84,16 @@ function createMode(options: { pendingStart?: boolean; skillCommands?: Map<strin
 	};
 }
 
-function createSession(prompt: () => Promise<boolean> = async () => true, isStreaming = false) {
+function createSession(
+	prompt: (_text: string, _options?: { onAccepted?: () => void }) => Promise<boolean> = async () => true,
+	isStreaming = false,
+	promptCustomMessage: (_message: unknown, _options?: { onAccepted?: () => void }) => Promise<boolean> = async () =>
+		true,
+) {
 	return {
 		buildUserSkillPrompt: buildSkillPromptMessage,
 		prompt: vi.fn(prompt),
-		promptCustomMessage: vi.fn(async () => true),
+		promptCustomMessage: vi.fn(promptCustomMessage),
 		resume: vi.fn(async () => {}),
 		isStreaming,
 	};
@@ -121,9 +126,11 @@ describe("submitInteractiveInput", () => {
 	});
 
 	it("skips prompting when optimistic submission was cancelled before start", async () => {
-		const { mode, session, input } = await submit({}, createMode({ pendingStart: false }));
+		const onAccepted = vi.fn();
+		const { mode, session, input } = await submit({ onAccepted }, createMode({ pendingStart: false }));
 		expect(mode.markPendingSubmissionStarted).toHaveBeenCalledWith(input);
 		expect(session.prompt).not.toHaveBeenCalled();
+		expect(onAccepted).not.toHaveBeenCalled();
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 	});
 
@@ -138,6 +145,38 @@ describe("submitInteractiveInput", () => {
 		);
 		expect(mode.finishPendingSubmission).toHaveBeenCalledWith(input);
 		expect(mode.showError).not.toHaveBeenCalled();
+	});
+
+	it("does not consume a stash for loop or goal automation, but accepts a typed submission", async () => {
+		let stashAvailable = true;
+		const mode = createMode();
+		const session = {
+			buildUserSkillPrompt: buildSkillPromptMessage,
+			prompt: vi.fn(async (_text: string, options?: { onAccepted?: () => void }) => {
+				options?.onAccepted?.();
+				return true;
+			}),
+			promptCustomMessage: vi.fn(async (_message: unknown, options?: { onAccepted?: () => void }) => {
+				options?.onAccepted?.();
+				return true;
+			}),
+			resume: vi.fn(async () => {}),
+			isStreaming: false,
+		};
+		await submit({ text: "loop iteration" }, mode, session);
+		await submit({ text: "goal iteration", customType: "goal-continuation" }, mode, session);
+		expect(stashAvailable).toBe(true);
+		await submit(
+			{
+				text: "typed",
+				onAccepted: () => {
+					stashAvailable = false;
+				},
+			},
+			mode,
+			session,
+		);
+		expect(stashAvailable).toBe(false);
 	});
 
 	it.each([
@@ -170,6 +209,16 @@ describe("submitInteractiveInput", () => {
 		);
 		expect(mode.pauseLoop).toHaveBeenCalledTimes(parks ? 1 : 0);
 		expect(mode.showError).not.toHaveBeenCalled();
+	});
+
+	it("accepts a locally consumed typed command only after successful dispatch", async () => {
+		const onAccepted = vi.fn();
+		await submit(
+			{ text: "/local", onAccepted },
+			createMode(),
+			createSession(async () => false),
+		);
+		expect(onAccepted).toHaveBeenCalledTimes(1);
 	});
 
 	it("parks the loop and shows the error when dispatch rejects the armed body", async () => {
