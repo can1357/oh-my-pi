@@ -976,7 +976,7 @@ function ReplyPart(props: {
 				head={[{ t: REPLACED_DRAFT_LABEL, s: "muted" }]}
 				collapsible
 				collapsed={() => replaced()?.collapsed ?? true}
-				term={{ note: REPLACED_DRAFT_LABEL }}
+				term={{ note: REPLACED_DRAFT_LABEL, glyph: "tool.edit" }}
 			>
 				<md key="body" text={() => replaced()?.draft ?? ""} tone="muted" />
 			</section>

@@ -16,8 +16,9 @@
  *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
- * - A replaced draft: its dim label, with the expansion key while folded;
- *   open, its Markdown under the label.
+ * - A replaced draft: one dim line, its glyph and label, with `· ⌃O` while
+ *   folded; open, its muted Markdown (links stay clickable) in the filled
+ *   `customMessageBg` box summaries open into.
  * - Markers draw as dividers; the rewound tag and usage line are native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
@@ -39,7 +40,8 @@ import type { RichTextTermChip } from "../../../atoms";
 import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
-import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { fillRow, hexFg, paddedText, propsOf, termOf } from "./fill";
+import { expandHint } from "./summary";
 import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
 
@@ -308,16 +310,20 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
 		} else if (role === "omp.assistant.replaced") {
-			const note = termOf<{ note: string }>(child).note ?? "";
+			const term = termOf<{ note: string; glyph: string }>(child);
+			const label = `${theme.symbols.icon(term.glyph ?? "")} ${term.note ?? ""}`.trimStart();
 			const body = propsOf<{ collapsed: boolean }>(child).collapsed
 				? undefined
 				: child.children().find(c => c.kind === "md");
-			const hint = body ? "" : ` (${expandKeyLabel(theme)} to expand)`;
-			rows.push(...paddedText(theme.fg("dim", `${note}${hint}`), cx.width));
+			const hint = body ? "" : ` ${expandHint(theme)}`;
+			rows.push(...paddedText(theme.fg("dim", `${label}${hint}`), cx.width));
 			if (body) {
-				const frame = markdownRows(body, cx, false);
-				for (const hit of frame.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
-				rows.push(...frame.rows);
+				// The reply's own Markdown path, so the draft keeps its muted tone and its link hits,
+				// boxed with a blank padding row above and below.
+				const frame = markdownRows(body as MarkdownNode, cx, false);
+				const top = rows.length + 1;
+				for (const hit of frame.hits ?? []) hits.push({ ...hit, row: top + hit.row });
+				for (const row of ["", ...frame.rows, ""]) rows.push(fillRow(theme, "customMessageBg", row, cx.width));
 			}
 		} else if (role === "omp.error") {
 			pulse();
