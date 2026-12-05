@@ -5,6 +5,7 @@ import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
+	documentSignature,
 	getOrCreateClient,
 	LspRequestTimeoutError,
 	LspResponseError,
@@ -33,6 +34,7 @@ import {
 	formatLocation,
 	mergeDiagnosticLists,
 	readLocationContext,
+	readTextFromDisk,
 	uniqueSortedDiagnostics,
 } from "./utils";
 import { fileToUri, uriToFile } from "./uri";
@@ -548,7 +550,15 @@ export async function waitForRebuiltDiagnostics(
 
 export type ServerVersionMap = Map<string, number>;
 
-interface GetDiagnosticsForFileOptions {
+export interface PreparedLspServer {
+	client?: LspClient;
+	minVersion?: number;
+	expectedDocumentVersion?: number;
+	/** Signature of the target text this server reconciled and is reporting on. */
+	syncedHash?: number | bigint;
+}
+
+export interface GetDiagnosticsForFileOptions {
 	signal?: AbortSignal;
 	minVersions?: ServerVersionMap;
 	expectedDocumentVersions?: ServerVersionMap;
@@ -560,6 +570,16 @@ interface GetDiagnosticsForFileOptions {
 	 * {@link DIAGNOSTICS_PIPELINE_GRACE_MS}. Exposed as a test seam.
 	 */
 	pipelineBudgetMs?: number;
+	/**
+	 * Optional per-server preparation (deferred reload/reconcile/save) executed
+	 * inside each server's isolated pipeline budget so one slow or failing peer
+	 * never blocks ready servers.
+	 */
+	prepareServer?: (
+		serverName: string,
+		serverConfig: ServerConfig,
+		signal: AbortSignal,
+	) => Promise<PreparedLspServer | undefined>;
 }
 
 /**
@@ -646,16 +666,33 @@ export async function getDiagnosticsForFile(
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
 					const linterClient = getLinterClient(serverName, serverConfig, cwd);
+					const hashBefore = options.prepareServer
+						? documentSignature(await readTextFromDisk(absolutePath))
+						: undefined;
+					throwIfAborted(boundSignal);
 					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
-					return { serverName, serverConfig, diagnostics };
+					let syncedHash = hashBefore;
+					if (options.prepareServer) {
+						const hashAfter = documentSignature(await readTextFromDisk(absolutePath));
+						if (hashAfter !== hashBefore) syncedHash = undefined;
+					}
+					return { serverName, serverConfig, diagnostics, syncedHash };
 				}
 
 				// Default: use LSP
-				const client = await getOrCreateClient(serverConfig, cwd, undefined, boundSignal);
+				const prepared = options.prepareServer
+					? await options.prepareServer(serverName, serverConfig, boundSignal)
+					: undefined;
+				if (options.prepareServer && !prepared) {
+					return { serverName, serverConfig, diagnostics: undefined, syncedHash: undefined };
+				}
+				const client = prepared?.client ?? (await getOrCreateClient(serverConfig, cwd, undefined, boundSignal));
 				throwIfAborted(boundSignal);
 				// Content already synced + didSave sent, wait for fresh diagnostics
-				const minVersion = minVersions?.get(serverName);
-				const expectedDocumentVersion = expectedDocumentVersions?.get(serverName);
+				const minVersion = prepared ? prepared.minVersion : minVersions?.get(serverName);
+				const expectedDocumentVersion = prepared
+					? prepared.expectedDocumentVersion
+					: expectedDocumentVersions?.get(serverName);
 				const diagnostics = await waitForDiagnostics(client, uri, {
 					timeoutMs: waitBudgetMs,
 					signal: boundSignal,
@@ -663,10 +700,22 @@ export async function getDiagnosticsForFile(
 					expectedDocumentVersion,
 					afterProjectLoad: isProjectAwareLspServer(serverConfig),
 				});
-				return { serverName, serverConfig, diagnostics };
+				return { serverName, serverConfig, diagnostics, syncedHash: prepared?.syncedHash };
 			});
 		}),
 	);
+
+	// When servers prepared independently, verify every reported revision still
+	// matches disk so a fast peer's pre-edit report cannot mix with a slow peer's
+	// post-edit report (or outlive an external edit).
+	let currentDiskHash: number | bigint | undefined;
+	if (options.prepareServer && results.some(r => r.status === "fulfilled" && r.value.diagnostics !== undefined)) {
+		try {
+			currentDiskHash = documentSignature(await readTextFromDisk(absolutePath));
+		} catch {
+			return undefined;
+		}
+	}
 
 	const unreported: string[] = [];
 	for (const [index, result] of results.entries()) {
@@ -677,6 +726,15 @@ export async function getDiagnosticsForFile(
 		// A server that sent no fresh report leaves the file unverified: counting it
 		// as a server that answered would report the file as clean.
 		if (result.value.diagnostics === undefined) {
+			unreported.push(result.value.serverName);
+			continue;
+		}
+		if (
+			options.prepareServer &&
+			(result.value.syncedHash === undefined ||
+				currentDiskHash === undefined ||
+				result.value.syncedHash !== currentDiskHash)
+		) {
 			unreported.push(result.value.serverName);
 			continue;
 		}

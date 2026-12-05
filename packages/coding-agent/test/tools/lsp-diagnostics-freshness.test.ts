@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { BunFile } from "bun";
+import { $, type BunFile } from "bun";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -840,24 +840,42 @@ describe("LSP diagnostics freshness", () => {
 		expect(hasMessage(lateResult.messages, "warm baseline error")).toBe(true);
 	});
 
-	it("rejects a FIFO target during deferred preparation", async () => {
+	it.skipIf(process.platform === "win32")("rejects a FIFO target during deferred preparation", async () => {
 		const filePath = file("deferred-fifo.ts");
 		const realSleep = Bun.sleep.bind(Bun);
 		installVirtualTime();
 		const client = mockLspServer(cwd, () => {});
 		const sync = lspClient.syncContent as Mock<typeof lspClient.syncContent>;
+		const enteredSweep = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
-		const read = vi.spyOn(lspUtils, "readTextFromDisk");
+		const realRead = lspUtils.readTextFromDisk;
+		let postGateError: unknown;
+		let afterSweep = false;
+		const read = vi.spyOn(lspUtils, "readTextFromDisk").mockImplementation(async target => {
+			try {
+				return await realRead(target);
+			} catch (err) {
+				if (afterSweep) postGateError = err;
+				throw err;
+			}
+		});
 		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
-		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockImplementation(() => gate.promise.then(() => 0));
+		vi.spyOn(lspClient, "reconcileOpenFilesFromDisk").mockImplementation(() => {
+			enteredSweep.resolve();
+			return gate.promise.then(() => 0);
+		});
 		expireBudgetDuringCapture();
 		const { start } = deferred();
 		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await enteredSweep.promise;
 		await fs.promises.rm(filePath);
-		Bun.spawnSync(["mkfifo", filePath]);
+		expect((await $`mkfifo ${filePath}`.quiet().nothrow()).exitCode).toBe(0);
+		afterSweep = true;
 		gate.resolve();
 		await realSleep(50);
 		expect(read).toHaveBeenCalledWith(filePath);
+		expect(postGateError).toBeInstanceOf(Error);
+		expect((postGateError as Error).message).toContain("FIFO");
 		expect(sync.mock.calls.some(([, file]) => file === filePath)).toBe(false);
 	});
 
@@ -971,22 +989,19 @@ describe("LSP diagnostics freshness", () => {
 		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
 			ms === 5_000 && !budget.signal.aborted ? budget.signal : realTimeout(ms),
 		);
+		const preparing = Promise.withResolvers<void>();
+		const resumePreparation = Promise.withResolvers<void>();
 		vi.spyOn(lspClient, "getOrCreateClient")
 			.mockImplementationOnce(async () => {
 				budget.abort();
 				return client;
 			})
-			.mockResolvedValue(client);
-		const preparing = Promise.withResolvers<void>();
-		const resumePreparation = Promise.withResolvers<void>();
-		const capture = lspDiagnostics.captureDiagnosticVersions;
-		vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(async (...args) => {
-			if (args[2] === undefined) {
+			.mockImplementationOnce(async () => {
 				preparing.resolve();
 				await resumePreparation.promise;
-			}
-			return capture(...args);
-		});
+				return client;
+			})
+			.mockResolvedValue(client);
 		const formatting = Promise.withResolvers<void>();
 		const finishFormatting = Promise.withResolvers<[]>();
 		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (_client, method) => {
@@ -1030,7 +1045,7 @@ describe("LSP diagnostics freshness", () => {
 		expect(changes).toEqual([TYPE_ERROR]);
 	});
 
-	it("skips deferred didSave when another write takes ownership during save lookup", async () => {
+	it("skips deferred didSave when another write takes ownership before save", async () => {
 		const filePath = file("deferred-save-race.ts");
 		const uri = fileToUri(filePath);
 		await Bun.write(filePath, UNFORMATTED);
@@ -1053,34 +1068,28 @@ describe("LSP diagnostics freshness", () => {
 		};
 		mockServers([["test-lsp", TEST_SERVER]]);
 		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
-		const waitingForSaveLookup = Promise.withResolvers<void>();
-		const releaseLookup = Promise.withResolvers<void>();
-		const captureVersions = lspDiagnostics.captureOpenFileVersions;
-		let afterVersionCapture = false;
-		vi.spyOn(lspDiagnostics, "captureOpenFileVersions").mockImplementation(async (...args) => {
-			const versions = await captureVersions(...args);
-			afterVersionCapture = true;
-			return versions;
-		});
-		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async () => {
-			if (afterVersionCapture) {
-				waitingForSaveLookup.resolve();
-				await releaseLookup.promise;
-			}
-			return client;
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		const afterReconcile = Promise.withResolvers<void>();
+		const releaseSave = Promise.withResolvers<void>();
+		const realReconcile = lspClient.reconcileFileFromDisk;
+		vi.spyOn(lspClient, "reconcileFileFromDisk").mockImplementation(async (...args) => {
+			const reconciled = await realReconcile(...args);
+			afterReconcile.resolve();
+			await releaseSave.promise;
+			return reconciled;
 		});
 		expireBudgetDuringCapture();
 		const { start } = deferred();
 		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
-		await waitingForSaveLookup.promise;
+		await afterReconcile.promise;
 		lspClient.beginPendingDiskWrite(filePath);
 		try {
 			await lspClient.syncContent(client, filePath, FORMATTED);
-			releaseLookup.resolve();
+			releaseSave.resolve();
 			await realSleep(25);
 			expect(saved).toEqual([]);
 		} finally {
-			releaseLookup.resolve();
+			releaseSave.resolve();
 			lspClient.endPendingDiskWrite(filePath);
 		}
 		expect(client.openFiles.get(uri)?.syncedHash).toBe(Bun.hash(FORMATTED));
@@ -1603,16 +1612,18 @@ describe("LSP diagnostics freshness", () => {
 		};
 		mockServers([["test-lsp", TEST_SERVER]]);
 		vi.spyOn(lspClient, "getActiveOrPendingClient").mockResolvedValue(client);
-		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		let injectExternalEdit = false;
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async () => {
+			if (injectExternalEdit) {
+				injectExternalEdit = false;
+				await Bun.write(filePath, TYPE_ERROR);
+			}
+			return client;
+		});
 		const budgetTimeout = new AbortController();
 		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
 		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) =>
 			ms >= 4_900 && ms <= 5_000 ? budgetTimeout.signal : realTimeout(ms)) as typeof AbortSignal.timeout);
-		const realCapture = lspDiagnostics.captureDiagnosticVersions;
-		vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation(async (...args) => {
-			if (args[2] === undefined) await Bun.write(filePath, TYPE_ERROR);
-			return realCapture(...args);
-		});
 		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (_cli, method) => {
 			if (method !== "textDocument/diagnostic") throw new Error(method);
 			return {
@@ -1622,11 +1633,248 @@ describe("LSP diagnostics freshness", () => {
 		});
 		const { late, start } = deferred();
 		await writethroughOf(false, true)(filePath, FORMATTED, undefined, undefined, undefined, start, async () => {
+			injectExternalEdit = true;
 			budgetTimeout.abort();
 		});
 		const lateResult = await awaitDeferred(late, realTimeout);
 		expect(overlay).toBe(TYPE_ERROR);
 		expect(hasMessage(lateResult.messages, "external edit type error")).toBe(true);
+	});
+
+	it("delivers a warm healthy peer's deferred diagnostics when a slow pending initializer outlasts the deadline", async () => {
+		const filePath = file("deferred-slow-initializer-isolation.ts");
+		const slowServer: ServerConfig = { command: "slow-init-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const healthy = createClient(cwd, TEST_SERVER);
+		healthy.serverCapabilities = { diagnosticProvider: {} };
+		healthy.proc = {
+			...healthy.proc,
+			stdin: { write: data => (typeof data === "string" ? data.length : data.byteLength), flush() {} },
+		};
+		mockServers([
+			["slow-lsp", slowServer],
+			["healthy-lsp", TEST_SERVER],
+		]);
+		const neverInitialized = Promise.withResolvers<LspClient>();
+		const healthyPulled = Promise.withResolvers<void>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockImplementation(async cfg =>
+			cfg === slowServer ? neverInitialized.promise : healthy,
+		);
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async cfg =>
+			cfg === slowServer ? neverInitialized.promise : healthy,
+		);
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (client, method) => {
+			if (method !== "textDocument/diagnostic") throw new Error(method);
+			if (client !== healthy) throw new Error("unexpected slow server query");
+			healthyPulled.resolve();
+			return { kind: "full", items: [createDiagnostic("healthy peer error")] };
+		});
+		const budgetTimeout = new AbortController();
+		const slowBudget = new AbortController();
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		let deferredBudgetCalls = 0;
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(((ms: number) => {
+			if (ms === 5_000) return budgetTimeout.signal;
+			if (ms >= 25_000) {
+				deferredBudgetCalls += 1;
+				// Call 1: preflight; Call 2: slow-lsp pipeline; Call 3: healthy-lsp pipeline.
+				if (deferredBudgetCalls === 2) return slowBudget.signal;
+			}
+			return realTimeout(ms);
+		}) as typeof AbortSignal.timeout);
+		const stalled = Promise.withResolvers<never>();
+		const realCapture = lspDiagnostics.captureDiagnosticVersions;
+		let captureCalls = 0;
+		vi.spyOn(lspDiagnostics, "captureDiagnosticVersions").mockImplementation((...args) => {
+			captureCalls += 1;
+			if (captureCalls === 1) {
+				budgetTimeout.abort();
+				return stalled.promise;
+			}
+			return realCapture(...args);
+		});
+		const { late, start } = deferred();
+		await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+		await healthyPulled.promise;
+		slowBudget.abort(new DOMException("slow peer deadline", "TimeoutError"));
+		const lateResult = await awaitDeferred(late, realTimeout);
+		expect(hasMessage(lateResult.messages, "healthy peer error")).toBe(true);
+		expect(lateResult.unreported).toEqual(["slow-lsp"]);
+	});
+
+	it("excludes stale-revision diagnostics when an external edit lands between warm and slow peers", async () => {
+		const filePath = file("deferred-mixed-revisions.ts");
+		const uri = fileToUri(filePath);
+		const oldText = "export const value = 'old';\n";
+		const currentText = "export const value = 'current';\n";
+		await Bun.write(filePath, FORMATTED);
+		const warmServer: ServerConfig = { command: "warm-rev-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const slowServer: ServerConfig = { command: "slow-rev-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const warm = createClient(cwd, warmServer);
+		const slow = createClient(cwd, slowServer);
+		for (const cli of [warm, slow]) {
+			cli.serverCapabilities = { diagnosticProvider: {} };
+			cli.proc = {
+				...cli.proc,
+				stdin: { write: data => (typeof data === "string" ? data.length : data.byteLength), flush() {} },
+			};
+		}
+		mockServers([
+			["warm-lsp", warmServer],
+			["slow-lsp", slowServer],
+		]);
+		const warmPulled = Promise.withResolvers<void>();
+		const releaseSlow = Promise.withResolvers<LspClient>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockImplementation(async cfg =>
+			cfg === warmServer ? warm : releaseSlow.promise,
+		);
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async cfg =>
+			cfg === warmServer ? warm : releaseSlow.promise,
+		);
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (client, method) => {
+			if (method !== "textDocument/diagnostic") throw new Error(method);
+			const hash = client.openFiles.get(uri)?.syncedHash;
+			if (client === warm) warmPulled.resolve();
+			return {
+				kind: "full",
+				items: [createDiagnostic(hash === Bun.hash(oldText) ? "old bytes" : "current bytes")],
+			};
+		});
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		try {
+			await writethroughOf(false, true)(filePath, oldText, undefined, undefined, undefined, start);
+			await warmPulled.promise;
+			await Bun.write(filePath, currentText);
+			releaseSlow.resolve(slow);
+			const lateResult = await awaitDeferred(late, realTimeout);
+			expect(hasMessage(lateResult.messages, "current bytes")).toBe(true);
+			expect(hasMessage(lateResult.messages, "old bytes")).toBe(false);
+			expect(lateResult.unreported).toEqual(["warm-lsp"]);
+		} finally {
+			releaseSlow.resolve(slow);
+		}
+	});
+
+	it("marks a prepared peer unreported when target disappears before reconciliation and is recreated later", async () => {
+		const filePath = file("deferred-missing-snapshot.ts");
+		const uri = fileToUri(filePath);
+		await Bun.write(filePath, FORMATTED);
+		const warmServer: ServerConfig = { command: "warm-snap-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const slowServer: ServerConfig = { command: "slow-snap-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const warm = createClient(cwd, warmServer);
+		const slow = createClient(cwd, slowServer);
+		for (const cli of [warm, slow]) {
+			cli.serverCapabilities = { diagnosticProvider: {} };
+			cli.proc = {
+				...cli.proc,
+				stdin: { write: data => (typeof data === "string" ? data.length : data.byteLength), flush() {} },
+			};
+		}
+		mockServers([
+			["warm-lsp", warmServer],
+			["slow-lsp", slowServer],
+		]);
+		const warmPulled = Promise.withResolvers<void>();
+		const releaseSlow = Promise.withResolvers<void>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockImplementation(async cfg => {
+			if (cfg === warmServer) return warm;
+			await releaseSlow.promise;
+			return slow;
+		});
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async cfg => {
+			if (cfg === warmServer) return warm;
+			await fs.promises.rm(filePath);
+			return slow;
+		});
+		const slowQueried = vi.fn();
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (client, method) => {
+			if (method !== "textDocument/diagnostic") throw new Error(method);
+			if (client === warm) {
+				warmPulled.resolve();
+				return { kind: "full", items: [createDiagnostic("warm current error")] };
+			}
+			slowQueried();
+			return { kind: "full", items: [createDiagnostic("missing file error")] };
+		});
+		const realReconcile = lspClient.reconcileFileFromDisk;
+		vi.spyOn(lspClient, "reconcileFileFromDisk").mockImplementation(async (client, target, signal, openIfMissing) => {
+			const reconciled = await realReconcile(client, target, signal, openIfMissing);
+			if (client === slow) {
+				expect(client.openFiles.has(uri)).toBe(false);
+				// Recreate target after slow's reconciliation saw ENOENT.
+				await Bun.write(filePath, TYPE_ERROR);
+			}
+			return reconciled;
+		});
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		try {
+			await writethroughOf(false, true)(filePath, TYPE_ERROR, undefined, undefined, undefined, start);
+			await warmPulled.promise;
+			releaseSlow.resolve();
+			const lateResult = await awaitDeferred(late, realTimeout);
+			expect(slowQueried).not.toHaveBeenCalled();
+			expect(hasMessage(lateResult.messages, "warm current error")).toBe(true);
+			expect(hasMessage(lateResult.messages, "missing file error")).toBe(false);
+			expect(lateResult.unreported).toEqual(["slow-lsp"]);
+		} finally {
+			releaseSlow.resolve();
+		}
+	});
+
+	it("excludes stale custom-linter diagnostics when an external edit lands before a slow LSP peer finishes", async () => {
+		const filePath = file("deferred-custom-linter-mixed-revisions.ts");
+		const uri = fileToUri(filePath);
+		const oldText = "export const value = 'old';\n";
+		const currentText = "export const value = 'current';\n";
+		await Bun.write(filePath, oldText);
+		const slowServer: ServerConfig = { command: "slow-mixed-lsp", fileTypes: [".ts"], rootMarkers: [] };
+		const slow = createClient(cwd, slowServer);
+		slow.serverCapabilities = { diagnosticProvider: {} };
+		slow.proc = {
+			...slow.proc,
+			stdin: { write: data => (typeof data === "string" ? data.length : data.byteLength), flush() {} },
+		};
+		const linted = Promise.withResolvers<string>();
+		const linterConfig: ServerConfig = {
+			command: "file-linter",
+			fileTypes: [".ts"],
+			rootMarkers: [],
+			createClient: () => ({
+				format: async (_target, content) => content,
+				lint: async target => {
+					const text = await Bun.file(target).text();
+					linted.resolve(text);
+					return [createDiagnostic(`linter read: ${text.trim()}`)];
+				},
+			}),
+		};
+		mockServers([
+			["file-linter", linterConfig],
+			["slow-lsp", slowServer],
+		]);
+		const releaseSlow = Promise.withResolvers<LspClient>();
+		vi.spyOn(lspClient, "getActiveOrPendingClient").mockImplementation(() => releaseSlow.promise);
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(() => releaseSlow.promise);
+		vi.spyOn(lspClient, "sendRequest").mockImplementation(async (client, method) => {
+			if (method !== "textDocument/diagnostic") throw new Error(method);
+			expect(client.openFiles.get(uri)?.syncedHash).toBe(Bun.hash(currentText));
+			return { kind: "full", items: [createDiagnostic("LSP read: current")] };
+		});
+		const realTimeout = expireBudgetDuringCapture();
+		const { late, start } = deferred();
+		try {
+			await writethroughOf(false, true)(filePath, oldText, undefined, undefined, undefined, start);
+			expect(await linted.promise).toBe(oldText);
+			await Bun.write(filePath, currentText);
+			releaseSlow.resolve(slow);
+			const lateResult = await awaitDeferred(late, realTimeout);
+			expect(hasMessage(lateResult.messages, "LSP read: current")).toBe(true);
+			expect(hasMessage(lateResult.messages, "linter read:")).toBe(false);
+			expect(lateResult.unreported).toEqual(["file-linter"]);
+		} finally {
+			releaseSlow.resolve(slow);
+		}
 	});
 
 	/** A tool session with write-time LSP diagnostics on, queueing late diagnostics into the returned promise. */

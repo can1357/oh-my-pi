@@ -1938,7 +1938,7 @@ export async function getActiveOrPendingClient(
  * Signature of the document text last handed to the server, used to detect when
  * disk contents have diverged (e.g. an external edit) from the server's copy.
  */
-function documentSignature(content: string): number | bigint {
+export function documentSignature(content: string): number | bigint {
 	return Bun.hash(content);
 }
 
