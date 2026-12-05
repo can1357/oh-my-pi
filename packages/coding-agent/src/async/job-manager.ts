@@ -469,10 +469,27 @@ function distinctJobIds(jobIds: string[]): string[] {
  */
 const MAX_LISTED_JOB_HOLDERS = 8;
 
+/** Characters of an owner id a refusal shows before cutting it with `…`. */
+const MAX_SHOWN_OWNER_CHARS = 40;
+
 /**
- * `Main 20, Scout 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by name. Jobs registered
- * without an owner are counted in a clause of their own after the holders, never as a holder an owner id could match.
- * Built only for a refusal.
+ * An owner id as a refusal shows it: quoted, with control, line-break and text-direction characters escaped, and cut to
+ * {@link MAX_SHOWN_OWNER_CHARS} characters. Owner ids are free text (any `ownerId`, any session `agentId`), so the raw
+ * id could break the line, color the terminal or pass for the list's own wording.
+ */
+function shownOwner(id: string): string {
+	const chars = [...id];
+	const cut = chars.length > MAX_SHOWN_OWNER_CHARS ? `${chars.slice(0, MAX_SHOWN_OWNER_CHARS - 1).join("")}…` : id;
+	return JSON.stringify(cut).replace(
+		/[\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
+		char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
+/**
+ * `"Main" 20, "Scout" 12, 3 more; 2 without an owner`: running jobs per owner, most first, then by id, each id in its
+ * {@link shownOwner} form. Jobs registered without an owner are counted in a clause of their own after the holders,
+ * never as a holder an owner id could match. Built only for a refusal.
  */
 function formatJobHolders(jobs: Iterable<AsyncJob>): string {
 	const holders = new Map<string, number>();
@@ -483,7 +500,7 @@ function formatJobHolders(jobs: Iterable<AsyncJob>): string {
 		else holders.set(job.ownerId, (holders.get(job.ownerId) ?? 0) + 1);
 	}
 	const sorted = [...holders].sort(([a, m], [b, n]) => n - m || a.localeCompare(b));
-	const listed = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${holder} ${count}`);
+	const listed = sorted.slice(0, MAX_LISTED_JOB_HOLDERS).map(([holder, count]) => `${shownOwner(holder)} ${count}`);
 	const rest = sorted.length - listed.length;
 	if (rest > 0) listed.push(`${rest} more`);
 	if (ownerless === 0) return listed.join(", ");

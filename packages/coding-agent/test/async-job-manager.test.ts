@@ -406,7 +406,7 @@ describe("AsyncJobManager", () => {
 		expect(refusal).toStartWith("Background job limit reached (5).");
 		const [, holders, ownerless] = refusal.match(/Running: (.*?)(?:; (\d+) without an owner)?\. Wait/) ?? [];
 		// Most jobs first, then by name; the ownerless job is counted after the holders, never as one of them.
-		expect(holders?.split(", ")).toEqual(["Main 2", "no owner 1", "Scout 1"]);
+		expect(holders?.split(", ")).toEqual(['"Main" 2', '"no owner" 1', '"Scout" 1']);
 		expect(ownerless).toBe("1");
 		await manager.dispose({ timeoutMs: 100 });
 	});
@@ -420,6 +420,38 @@ describe("AsyncJobManager", () => {
 		manager.register("bash", "a", hold);
 		manager.register("bash", "b", hold);
 		expect(() => manager.register("bash", "c", async () => "c")).toThrow("Running: 2 without an owner. Wait");
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
+	test("shows each owner id quoted, escaped and cut in the job-limit refusal, counting jobs by the raw id", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 6, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		const long = "z".repeat(500);
+		for (const ownerId of ["line\nbreak", "\u001b[31mred\u001b[0m", "x; 1 without an owner", long, long]) {
+			manager.register("bash", "job", hold, { ownerId });
+		}
+		manager.register("bash", "ownerless", hold);
+
+		let refusal = "";
+		try {
+			manager.register("bash", "over", async () => "over", { ownerId: "Main" });
+		} catch (error) {
+			refusal = error instanceof Error ? error.message : String(error);
+		}
+		expect(refusal).not.toMatch(/[\n\u001b]/);
+		const running = refusal.slice(refusal.indexOf("Running: ") + "Running: ".length, refusal.indexOf(". Wait"));
+		// The ownerless clause is the last "; " part: a quoted id may hold "; " too.
+		const clause = running.lastIndexOf("; ");
+		expect(running.slice(clause + 2)).toBe("1 without an owner");
+		const shown = running.slice(0, clause).split(", ");
+		// The two jobs of the 500-character id count as one holder, shown cut to 40 characters.
+		expect(shown[0]).toBe(`"${"z".repeat(39)}…" 2`);
+		expect(shown.slice(1).toSorted()).toEqual(
+			['"\\u001b[31mred\\u001b[0m" 1', '"line\\nbreak" 1', '"x; 1 without an owner" 1'].toSorted(),
+		);
 		await manager.dispose({ timeoutMs: 100 });
 	});
 
@@ -438,7 +470,7 @@ describe("AsyncJobManager", () => {
 			refusal = error instanceof Error ? error.message : String(error);
 		}
 		const holders = refusal.match(/Running: (.*?)\./)?.[1]?.split(", ");
-		expect(holders).toEqual([...Array.from({ length: 8 }, (_, i) => `Agent${i} 1`), "2 more"]);
+		expect(holders).toEqual([...Array.from({ length: 8 }, (_, i) => `"Agent${i}" 1`), "2 more"]);
 		await manager.dispose({ timeoutMs: 100 });
 	});
 
