@@ -20,6 +20,7 @@ import { settings, type Settings } from "../../config/settings";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
@@ -229,6 +230,7 @@ interface ExecuteSearchOptions {
 	model?: string;
 	/** Session journal each provider response's usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	obfuscator?: SecretObfuscator;
 }
 
 /**
@@ -360,7 +362,8 @@ async function executeSearch(
 			}
 		}
 	}
-	const parsedQuery = parseSearchQuery(params.query);
+	const safeQuery = options.obfuscator?.obfuscates() ? options.obfuscator.obfuscate(params.query) : params.query;
+	const parsedQuery = parseSearchQuery(safeQuery);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,
@@ -452,7 +455,7 @@ async function executeSearch(
 
 			const sentAt = Date.now();
 			const searchParams: SearchParams = {
-				query: params.query,
+				query: safeQuery,
 				parsedQuery,
 				limit: params.limit,
 				recency: params.recency,
@@ -740,6 +743,7 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 			settings: this.#session.settings,
 			signal,
 			usageLedger: this.#session.sessionManager,
+			obfuscator: this.#session.getObfuscator?.(),
 		});
 	}
 }
@@ -762,7 +766,8 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 	) {
 		const authStorage = ctx.modelRegistry?.authStorage ?? (await discoverAuthStorage());
 		const sessionId = ctx.sessionManager.getSessionId();
-		return executeSearch(toolCallId, params, {
+		const safeParams = ctx.toolSecrets ? { ...params, query: ctx.toolSecrets.sanitizeText(params.query) } : params;
+		return executeSearch(toolCallId, safeParams, {
 			authStorage,
 			modelRegistry: ctx.modelRegistry,
 			sessionId,

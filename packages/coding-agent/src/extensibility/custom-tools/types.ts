@@ -112,6 +112,8 @@ export interface CustomToolContext {
 	hasUI?: boolean;
 	/** The calling tool call, for its steering signal. */
 	toolCall?: AgentToolContext["toolCall"];
+	/** Secret boundary for sanitizing outbound tool arguments/errors. */
+	toolSecrets?: AgentToolContext["toolSecrets"];
 }
 
 /** Session event passed to onSession callback */
