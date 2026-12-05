@@ -6,7 +6,9 @@
  *
  * - Text is `md`; the block being written carries `stream: true` until the
  *   reply settles. Relative links are handed to native terminals resolved
- *   (once the block closes).
+ *   (once the block closes). A settled reply's ```svg fences become rasters
+ *   in a terminal; a native terminal keeps them in its Markdown and draws
+ *   them itself.
  * - Thinking is a quiet collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
@@ -29,7 +31,6 @@ import {
 	For,
 	type JSXNode,
 	nativeRendering,
-	nativeSupports,
 	onCleanup,
 	type Reactive,
 	read,
@@ -40,9 +41,12 @@ import { holdPartialTableRow, speculativeStreamingSource } from "@oh-my-pi/pi-tu
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, logger } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { RichTextTermChip } from "../../../atoms";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import type { TurnUsageSummary } from "../../../modes/view-model/overlays/usage-row";
 import type { CacheInvalidation } from "../../../session/transcript/cache-invalidation-marker";
 import { chartFence, hasChartTable, lookupTableChart, splitTableCharts } from "../../../session/transcript/table-chart";
+import { isSilentAbort } from "../../../session/transcript/messages";
 import { splitReaction } from "../../../session/transcript/reaction";
 import type { ServedModelMismatch } from "../../../session/transcript/served-model-marker";
 import {
@@ -53,13 +57,16 @@ import {
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
 import type { AssistantTextRenderer, AssistantThinkingRenderer } from "../../../extensibility/extensions/render-types";
 import { extensionTheme, renderExtension } from "../../extensions/render-output";
+import type { WireReferenceResolver } from "../../../atoms";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "../figures/embed";
 import { figureSegments, mightHaveFigures, SvgFence } from "../figures/figure-markdown";
 import type { FigureCell } from "../figures/svg";
 import { ChartFigure } from "../figures/table-chart";
 import "../../styles/figures/figure";
 import { settledRevision } from "../../shell/transcript";
-import { ImageNode, InlineMedia } from "./image";
+import { providerDisplayText, providerTextView } from "../provider-text";
+import { ImageNode } from "./image";
+import { ReadGallery } from "./read-gallery";
 import { rewriteLinkDestinations } from "./links";
 import { CacheMissMarker, ServedModelMarker } from "./markers";
 import { turnHoldEntries } from "./turn-actions";
@@ -78,6 +85,10 @@ export interface ToolResultMedia {
 export interface AssistantMessageModel {
 	/** The reply as last updated (undefined while nothing arrived). */
 	readonly message: Reactive<AssistantMessage | undefined>;
+	/** The displayed session's secret identities; archived/remote replies can mask anonymously. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+	/** Session-bound lookup for `$$IMG1$$`/`$$VID1$$`/`$$ATT1$$`/`$$MDL1$$` references and hovercards. */
+	readonly wireRefs?: () => WireReferenceResolver | undefined;
 	/** The last update was a streaming delta (the reply is still being written). */
 	readonly transient?: Reactive<boolean>;
 	/** The block is settled: nothing streams any more. */
@@ -179,6 +190,8 @@ type Part =
 			stream: boolean;
 			deferFigures?: boolean;
 			links?: ReadonlyMap<string, string>;
+			marks?: readonly TspSpan[];
+			termChips?: readonly RichTextTermChip[];
 	  }
 	| { kind: "chart"; source: string | Promise<void> }
 	| { kind: "svg"; source: string }
@@ -187,13 +200,19 @@ type Part =
 			kind: "thinking";
 			index: number;
 			text: string;
+			marks?: readonly TspSpan[];
+			termChips?: readonly RichTextTermChip[];
 			live: boolean;
 			stream: boolean;
 			collapsed: boolean;
 			tokens: number;
-			/** When the thought was first seen streaming and when it stopped (clock ms). */
+			/** When the thought was first seen streaming (clock ms): its live timer's origin. */
 			start?: number;
-			end?: number;
+			/**
+			 * How long the thought ran (ms): the stream's stamp on the block, which a replay keeps,
+			 * else the span it was seen streaming here; unset when neither knows.
+			 */
+			took?: number;
 			hidden: boolean;
 			spaceAfter: boolean;
 	  }
@@ -205,7 +224,7 @@ type Part =
 			text: string;
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
-	| { kind: "media"; path: string }
+	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
 	| { kind: "error"; error: ErrorPart };
 
 /** The turn-ending error part. */
@@ -279,10 +298,10 @@ export function formatTurnUsage(summary: TurnUsageSummary): {
 	return { text: `${text} this turn`, title: `This turn: ${title}` };
 }
 
-/** "Thought for 12s" once a thought was seen streaming, else "Thought". */
+/** "Thought for 12s" once the thought's time is known, else "Thought". */
 function thoughtLabel(part: ThinkingPart | undefined): string {
-	if (part?.end === undefined || part.start === undefined) return "Thought";
-	const ms = part.end - part.start;
+	const ms = part?.took;
+	if (ms === undefined) return "Thought";
 	return `Thought for ${ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))}s` : formatDuration(ms)}`;
 }
 
@@ -353,14 +372,17 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const current = reply();
 		if (!current) return out;
 		const { answer, displayed } = current;
+		const obfuscator = model.obfuscator?.();
+		const wireRefs = model.wireRefs?.();
 		const finalized = flag(model.finalized, false);
 		const live = !finalized && flag(model.transient, false);
 		const hide = flag(model.hideThinking, false);
 		const expand = flag(model.expandThinking, false);
 		const showImages = flag(model.showImages, true);
-		const renderSvg = flag(model.renderSvg, false) && showFigureImages();
-		const renderEmbeds = flag(model.renderEmbeds, false);
 		const native = nativeRendering();
+		// Tern draws a reply's ```svg fences itself, as vectors in its own palette and fonts, streaming or settled.
+		const renderSvg = !native && flag(model.renderSvg, false) && showFigureImages();
+		const renderEmbeds = flag(model.renderEmbeds, false);
 		const charts = flag(model.tableCharts, false) && showFigureImages();
 		const tail = finalized ? undefined : thinkingTail(answer);
 		const links = read(model.linkTargets);
@@ -407,20 +429,35 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				let count = 0;
 				const slot = (): string => (count++ === 0 ? `t${i}` : `t${i}.${count - 1}`);
 				const linked = (text: string): string =>
-					links?.size ? rewriteLinkDestinations(text, href => links.get(href)) : text;
-				const markdown = (text: string, stream: boolean, deferFigures = false): void => {
+					links?.size
+						? rewriteLinkDestinations(text, href => {
+								const target = links.get(href);
+								return target === undefined || providerDisplayText(target) !== target ? undefined : target;
+							})
+						: text;
+				const markdown = (text: string, stream: boolean, deferFigures = false, maskTokens = false): void => {
 					const original = text.trim();
 					const source = native && stream ? holdPartialTableRow(text).trim() : original;
-					const segments = charts && hasChartTable(source) ? splitTableCharts(source, stream) : undefined;
+					// Chart or figure generation must not derive an asset or URL from a raw secret token.
+					const segments =
+						!maskTokens && charts && hasChartTable(source) ? splitTableCharts(source, stream) : undefined;
 					if (!segments || segments.length === 1) {
+						const nativeSource = stream ? source : linked(source);
+						const terminalView = providerTextView(original, obfuscator, stream, wireRefs);
+						const nativeView =
+							nativeSource === original
+								? terminalView
+								: providerTextView(nativeSource, obfuscator, stream, wireRefs);
+						const shown = nativeView?.text ?? nativeSource;
 						out.set(slot(), {
 							kind: "text",
-							// Terminal streaming and link rewriting use the original Markdown.
-							source: original,
-							native: stream ? speculativeStreamingSource(source) : linked(source),
+							source: terminalView?.text ?? original,
+							native: stream && !nativeView?.marks.length ? speculativeStreamingSource(shown) : shown,
 							stream,
 							deferFigures,
 							links,
+							marks: nativeView?.marks,
+							termChips: terminalView?.termChips,
 						});
 						return;
 					}
@@ -447,6 +484,10 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						}
 					}
 				};
+				if (providerTextView(rendered, obfuscator, streaming, wireRefs)) {
+					markdown(rendered, streaming, false, true);
+					continue;
+				}
 				const candidate = mightHaveFigures(rendered, renderSvg, renderEmbeds);
 				if (!candidate || live) {
 					markdown(rendered, streaming, candidate);
@@ -476,16 +517,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide && !thinkingLive) continue;
+				const source = text.trim();
+				const shown = providerTextView(source, obfuscator, streaming, wireRefs);
 				out.set(`k${i}`, {
 					kind: "thinking",
 					index: i,
-					text: text.trim(),
+					text: shown?.text ?? source,
+					marks: shown?.marks,
+					termChips: shown?.termChips,
 					live: thinkingLive,
 					stream: streaming,
 					collapsed: toggles.get(i) ?? (hide || (!thinkingLive && !expand)),
 					tokens: thinkingLive ? tokens : (clock?.tokens ?? 0),
 					start: clock?.start,
-					end: clock?.end,
+					took: content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start),
 					hidden: hide,
 					spaceAfter: visibleAfter(i),
 				});
@@ -494,31 +539,23 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						kind: "thinkingExtension",
 						contentIndex: offset + i,
 						thinkingIndex: thinkingIndex - 1,
-						text: content.thinking,
+						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
 		}
+		// What the turn's reads showed the agent: a gallery on a native host, the images inline on a terminal.
 		const toolMedia = read(model.toolResultMedia);
 		if (toolMedia?.size && showImages && flag(model.showToolResultImages, true)) {
-			const showByPath = nativeSupports("media");
-			const shown = showByPath ? new Set<string>() : undefined;
-			if (shown) {
-				for (const [id, { mediaPath }] of toolMedia) {
-					if (!mediaPath || shown.has(mediaPath)) continue;
-					shown.add(mediaPath);
-					out.set(`r${id}`, { kind: "media", path: mediaPath });
-				}
-			}
-			for (const [id, { images, mediaPath }] of toolMedia) {
-				if (mediaPath && showByPath) continue;
-				images.forEach((image, n) => {
-					if (image.data && image.mimeType)
-						out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
-				});
-			}
+			if (nativeRendering()) out.set("reads", { kind: "reads", media: toolMedia });
+			else
+				for (const [id, { images, mediaPath }] of toolMedia)
+					images.forEach((image, n) => {
+						if (image.data && image.mimeType)
+							out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
+					});
 		}
 		const error = errorPart(displayed, model);
 		if (error) out.set("error", { kind: "error", error });
@@ -549,6 +586,12 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	return (
 		<col
 			role={() => (rewound() ? "omp.assistant.rewound" : "omp.assistant")}
+			at={() => reply()?.answer.timestamp}
+			// Aborted, a user's interrupt included (it draws no label); a silent abort ends the reply as done.
+			interrupted={() => {
+				const answer = reply()?.answer;
+				return answer?.stopReason === "aborted" && !isSilentAbort(answer) ? true : undefined;
+			}}
 			actions={() => {
 				const at = reply()?.answer.timestamp;
 				return usage() && answered() && at !== undefined && !rewound() && actions()
@@ -564,14 +607,19 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			term={() => ({ thinkingDots: thinkingDots() })}
 			onAction={(act, event) => {
 				if (act === "fleet.thread") {
-					// A mention chip in the prose: open that item's thread.
-					if (event.value) model.fleet?.openThread(event.value);
+					// A mention chip in the prose: open that item.
+					if (event.value) model.fleet?.openMention(event.value);
 				} else if (act === "copy-error") {
 					const part = parts().get("error");
 					if (part?.kind === "error" && part.error.kind === "failed") model.onAction?.(act, part.error.text);
 				} else if (act === "copy-answer") {
+					const obfuscator = model.obfuscator?.();
+					const wireRefs = model.wireRefs?.();
+					const streaming = flag(model.transient, false);
 					const blocks = reply()?.answer.content.flatMap(block =>
-						block.type === "text" && hasVisibleText(block) ? [block.text.trim()] : [],
+						block.type === "text" && hasVisibleText(block)
+							? [providerDisplayText(block.text.trim(), obfuscator, streaming, wireRefs)]
+							: [],
 					);
 					if (blocks?.length) model.onAction?.(act, blocks.join("\n\n"));
 				} else model.onAction?.(act);
@@ -643,25 +691,27 @@ function sameSlots(a: readonly string[], b: readonly string[]): boolean {
 
 function errorPart(message: AssistantMessage, model: AssistantMessageModel): ErrorPart | undefined {
 	const presentation = resolveAssistantErrorPresentation(message);
+	const obfuscator = model.obfuscator?.();
 	if (presentation.kind === "compact-recovered") {
 		const { detail, outcome, text } = presentation;
 		return {
 			kind: "recovered",
 			attempt: message.retryRecovery?.attempt ?? 1,
-			body: detail && detail !== outcome ? `${detail}\n${outcome}` : outcome,
-			note: text,
+			body: providerDisplayText(detail && detail !== outcome ? `${detail}\n${outcome}` : outcome, obfuscator),
+			note: providerDisplayText(text, obfuscator),
 		};
 	}
 	if (presentation.kind !== "full" || message.content.some(content => content.type === "toolCall")) return undefined;
-	if (message.stopReason === "aborted") return { kind: "abort", text: presentation.text };
-	const { code, detail } = errorParts(presentation.text);
+	const preview = providerDisplayText(presentation.text, obfuscator);
+	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
+	const { code, detail } = errorParts(preview);
 	const expanded = model.errorExpanded === undefined ? false : read(model.errorExpanded);
 	const pinned = model.errorPinned === undefined ? false : read(model.errorPinned);
 	return {
 		kind: "failed",
 		code,
 		text: detail,
-		preview: presentation.text,
+		preview,
 		actions: message.stopReason === "error" && (model.actions === undefined ? false : read(model.actions)),
 		termHidden: message.stopReason === "error" && pinned && !expanded,
 		...(expanded ? {} : { lines: ERROR_PREVIEW_ROWS }),
@@ -695,12 +745,26 @@ function ReplyPart(props: {
 				key={slot}
 				text={() => text()?.native ?? ""}
 				// Settled prose only: a streaming tail would re-scan for names on every delta.
-				marks={() => (text()?.stream ? undefined : props.fleet?.marks(text()?.native ?? ""))}
+				marks={() => {
+					const part = text();
+					if (!part) return undefined;
+					const own = part.marks;
+					// A mention inside one of the text's own marks stays that mark's text.
+					const fleet = part.stream ? undefined : props.fleet?.marks(part.native, own);
+					if (!own?.length) return fleet;
+					if (!fleet?.length) return own;
+					return [...own, ...fleet].sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
+				}}
 				stream={() => (text()?.stream ? true : undefined)}
 				// Held before it was trimmed: a second hold would take the finished row for a partial one.
 				prepared={() => (text()?.stream ? true : undefined)}
 				tone={props.tone}
-				term={() => ({ source: text()?.source, links: text()?.links, deferFigures: text()?.deferFigures })}
+				term={() => ({
+					source: text()?.source,
+					chips: text()?.termChips,
+					links: text()?.links,
+					deferFigures: text()?.deferFigures,
+				})}
 			/>
 		);
 	}
@@ -770,10 +834,8 @@ function ReplyPart(props: {
 				collapsible
 				collapsed={() => thinking()?.collapsed ?? true}
 				took={() => {
-					const part = thinking();
-					return part?.end === undefined || part.start === undefined
-						? undefined
-						: Math.max(0, Math.round(part.end - part.start));
+					const took = thinking()?.took;
+					return took === undefined ? undefined : Math.max(0, Math.round(took));
 				}}
 				term={() => ({
 					hidden: thinking()?.hidden,
@@ -805,10 +867,13 @@ function ReplyPart(props: {
 					key="body"
 					text={() => {
 						const part = thinking();
-						return part?.stream ? speculativeStreamingSource(part.text) : (part?.text ?? "");
+						return part?.stream && !part.marks?.length
+							? speculativeStreamingSource(part.text)
+							: (part?.text ?? "");
 					}}
+					marks={() => thinking()?.marks}
 					stream={() => (thinking()?.stream ? true : undefined)}
-					term={() => ({ source: thinking()?.text })}
+					term={() => ({ source: thinking()?.text, chips: thinking()?.termChips })}
 				/>
 			</section>
 		);
@@ -835,13 +900,13 @@ function ReplyPart(props: {
 			</col>
 		);
 	}
-	if (initial?.kind === "media") {
+	if (initial?.kind === "reads") {
 		return (
-			<InlineMedia
+			<ReadGallery
 				nodeKey={slot}
-				path={() => {
+				media={() => {
 					const part = props.part();
-					return part?.kind === "media" ? part.path : initial.path;
+					return part?.kind === "reads" ? part.media : initial.media;
 				}}
 			/>
 		);

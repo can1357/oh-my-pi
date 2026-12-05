@@ -30,14 +30,15 @@ let
         nativeLibrary = "libpi_natives.so";
       };
       x86_64-darwin = {
-        addon = "pi_natives.darwin-x64-baseline.node";
+        addon = "pi_natives.darwin-x64.node";
         nativeLibrary = "libpi_natives.dylib";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        # Mirrors _X64_RUSTC_FLAGS in crates/natives/BUILD.bazel.
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
       x86_64-linux = {
-        addon = "pi_natives.linux-x64-baseline.node";
+        addon = "pi_natives.linux-x64.node";
         nativeLibrary = "libpi_natives.so";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
     }
     .${stdenv.hostPlatform.system} or (throw "Unsupported OMP platform: ${stdenv.hostPlatform.system}");

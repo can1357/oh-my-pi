@@ -1138,6 +1138,7 @@ pub struct ToolResultMessage {
 	pub attribution: Option<Attribution>,
 	pub pruned_at: Option<f64>,
 	pub useless: Option<bool>,
+	pub noop: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -1175,6 +1176,9 @@ impl Serialize for ToolResultMessage {
 		if let Some(value) = &self.useless {
 			map.serialize_entry("useless", value)?;
 		}
+		if let Some(value) = &self.noop {
+			map.serialize_entry("noop", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"role" if self.role.is_some() => continue,
@@ -1187,6 +1191,7 @@ impl Serialize for ToolResultMessage {
 				"attribution" if self.attribution.is_some() => continue,
 				"prunedAt" if self.pruned_at.is_some() => continue,
 				"useless" if self.useless.is_some() => continue,
+				"noop" if self.noop.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -1209,6 +1214,7 @@ impl<'de> Deserialize<'de> for ToolResultMessage {
 			attribution: take(&mut extra, "attribution"),
 			pruned_at: take(&mut extra, "prunedAt"),
 			useless: take(&mut extra, "useless"),
+			noop: take(&mut extra, "noop"),
 			extra,
 		})
 	}
@@ -3200,6 +3206,9 @@ pub struct BashResult {
 	pub exit_code: Option<i64>,
 	#[serde(rename = "timedOut", default, skip_serializing_if = "Option::is_none")]
 	pub timed_out: Option<bool>,
+	/// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
+	#[serde(rename = "outputIncomplete", default, skip_serializing_if = "Option::is_none")]
+	pub output_incomplete: Option<bool>,
 	#[serde(rename = "artifactId", default, skip_serializing_if = "Option::is_none")]
 	pub artifact_id: Option<String>,
 	#[serde(rename = "artifactElidedBytes", default, skip_serializing_if = "Option::is_none")]
@@ -3380,6 +3389,8 @@ pub struct PromoteQueuedMessageResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RestoredQueuedMessage {
 	pub text: String,
+	#[serde(rename = "richText", default, skip_serializing_if = "Option::is_none")]
+	pub rich_text: Option<Value>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
 }
@@ -4552,6 +4563,9 @@ pub struct BtwDeltaEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BtwRecordEvent {
 	pub record: BtwHistoryRecord,
+	/// Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<String>,
 }
 
 /// Output of a builtin slash command.
@@ -4999,6 +5013,8 @@ pub struct HostToolResultPayload {
 	pub is_error: Option<bool>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub useless: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub noop: Option<bool>,
 	#[serde(rename = "providerMetadata", default, skip_serializing_if = "Option::is_none")]
 	pub provider_metadata: Option<Map<String, Value>>,
 }
@@ -5455,6 +5471,8 @@ pub struct AbortAndDeliverQueueResult {
 pub struct NewSessionParams {
 	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
 	pub parent_session: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5465,8 +5483,10 @@ pub struct ClearContextResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSessionParams {
-	#[serde(rename = "sessionDir")]
-	pub session_dir: String,
+	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
+	pub session_dir: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
@@ -5773,8 +5793,10 @@ pub struct ExportHtmlResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchSessionParams {
-	#[serde(rename = "sessionPath")]
-	pub session_path: String,
+	#[serde(rename = "sessionPath", default, skip_serializing_if = "Option::is_none")]
+	pub session_path: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
@@ -5917,6 +5939,9 @@ pub struct BtwParams {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6580,11 +6605,13 @@ impl Command for ResumeCommand {
 	}
 }
 
-/// Start a new session.
+/// Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct NewSessionCommand {
 	#[serde(rename = "parentSession", default, skip_serializing_if = "Option::is_none")]
 	pub parent_session: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 }
 
 impl Command for NewSessionCommand {
@@ -6611,11 +6638,13 @@ impl Command for ClearContextCommand {
 	}
 }
 
-/// Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OpenSessionCommand {
-	#[serde(rename = "sessionDir")]
-	pub session_dir: String,
+	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
+	pub session_dir: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
@@ -7354,11 +7383,13 @@ impl Command for ExportHtmlCommand {
 	}
 }
 
-/// Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SwitchSessionCommand {
-	#[serde(rename = "sessionPath")]
-	pub session_path: String,
+	#[serde(rename = "sessionPath", default, skip_serializing_if = "Option::is_none")]
+	pub session_path: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
@@ -7675,6 +7706,9 @@ pub struct BtwCommand {
 	pub question: String,
 	#[serde(rename = "recordId", default, skip_serializing_if = "Option::is_none")]
 	pub record_id: Option<String>,
+	/// Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub inject: Option<bool>,
 }
 
 impl Command for BtwCommand {

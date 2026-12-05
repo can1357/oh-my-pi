@@ -154,6 +154,90 @@ providers:
               base64SkipThoughtSignature: true
 ```
 
+### Endpoint type (`type`)
+
+`type` names the serving engine or gateway behind a provider (table below). The provider's models then follow that engine's catalog rules (`packages/catalog/src/compat/rules/providers/<type>.kdl`: thinking dialect, effort ladder, tool and message quirks) under the configured provider name, URL, and credentials. A custom-named provider that neither declares nor implies a type is fingerprinted (see [Detected endpoint type](#detected-endpoint-type)); one that stays unrecognized learns its reasoning models' thinking controls by probing (see [Probed thinking controls](#probed-thinking-controls)) and otherwise gets generic OpenAI-compatible defaults, which do not know how its engine turns thinking off.
+
+- `api` defaults to `openai-completions` when `type` is set.
+- `discovery.type` values that name an engine or gateway (`llama.cpp`, `lm-studio`, `ollama`, `litellm`, `openrouter`) imply the same `type`. An explicit `type` naming a different one is rejected; `openai-models-list` and `proxy` discovery accept any `type`.
+- Without either, the provider's name implies a type when it is a type or alias, starts with one (`X-…`), or ends with one (`…-X`): `vllm-fast`, `acme-sglang`, and `aphrodite-prod` take `vllm`, `sglang`, and `vllm`. A name carrying two different types takes neither, and built-in catalog providers such as `ollama-cloud` keep their own rules. Only an explicit `type` defaults `api`.
+- A `type` value that is not in the table maps to the closest one, with a warning: an alias (`aphrodite`, `sonar`, `nim` → `vllm`; `llamafile`, `llama-server` → `llama.cpp`; `trtllm`, `trtllm-serve` → `tensorrt-llm`; `exllama`, `exllamav2`, `exllamav3` → `tabbyapi`), the same spelling up to case and punctuation (`vLLM`, `llama_cpp`), a name carrying a type (`vllm-nightly`), an abbreviation of exactly one type (`mlx`, `kobold`), or a typo within two edits of exactly one (`sgalng`). A value with nothing close is ignored with a warning. `compat.reasoningDisableMode` values map the same way (`none` → `none-effort`).
+- Without a type from any of these, a detected type applies ([Detected endpoint type](#detected-endpoint-type)). Precedence: `type` > `discovery.type` > name > detected.
+- Without any type, thinking controls are probed, then generic defaults apply. Full order: `type` > `discovery.type` > name > detected engine > probed thinking controls > generic OpenAI-compatible defaults.
+- The type applies to every model of the provider: `models` entries, `modelOverrides` targets, and discovered models.
+
+| `type`         | Engine or gateway        | Thinking on the wire (off / on)                                                                                              |
+| -------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `vllm`         | vLLM                     | `chat_template_kwargs` `thinking`/`enable_thinking` false / true + `reasoning_effort`; gpt-oss: top-level `reasoning_effort` |
+| `sglang`       | SGLang                   | same as `vllm`                                                                                                               |
+| `dynamo`       | NVIDIA Dynamo            | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `lmdeploy`     | LMDeploy `api_server`    | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `mlx-lm`       | `mlx_lm.server`          | `chat_template_kwargs`, as `vllm`; `tool_choice` is never sent (the server ignores it)                                       |
+| `tabbyapi`     | TabbyAPI                 | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `localai`      | LocalAI                  | `chat_template_kwargs`, as `vllm`                                                                                            |
+| `tensorrt-llm` | NVIDIA `trtllm-serve`    | top-level `reasoning_effort: none` / the effort                                                                              |
+| `mistral.rs`   | `mistralrs serve`        | top-level `reasoning_effort: none` / the effort (`minimal` → `low`, `max` → `xhigh`); no streamed usage                      |
+| `koboldcpp`    | KoboldCpp                | top-level `reasoning_effort: none` / the effort as a thinking budget (`xhigh`, `max` → `high`)                               |
+| `xinference`   | Xinference               | top-level `enable_thinking` false / true; no effort is sent                                                                  |
+| `llama.cpp`    | llama-server             | no effort field; Qwen templates: top-level `enable_thinking` false / true                                                    |
+| `lm-studio`    | LM Studio                | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |
+| `ollama`       | Ollama                   | top-level `reasoning_effort: none` / the effort                                                                              |
+| `litellm`      | LiteLLM proxy (gateway)  | top-level `reasoning_effort`: the lowest effort / the effort                                                                 |
+| `openrouter`   | OpenRouter API (gateway) | `reasoning: { effort }`                                                                                                      |
+
+Engines without their own type are aliases of the closest one: llamafile → `llama.cpp`; Aphrodite Engine and Sonar → `vllm`; NVIDIA NIM runs vLLM or SGLang depending on the container, and its `nim` alias picks `vllm` — name `sglang` for SGLang images. Hugging Face TGI and MLC-LLM expose no thinking controls and need no `type`: an untyped `api: openai-completions` provider works.
+
+A DeepSeek deployment served by SGLang behind a hosted URL:
+
+```yaml
+providers:
+   hosted-deepseek:
+      type: sglang
+      baseUrl: https://llm.example.com/deepseek-sglang/v1
+      apiKey: DEEPSEEK_API_KEY
+      models:
+         - id: deepseek-ai/DeepSeek-V4.1-Flash
+           name: DeepSeek V4.1 Flash (SGLang)
+```
+
+With `type: sglang`, thinking rides the chat template (`thinkingFormat: chat-template`): `--thinking off` sends `chat_template_kwargs: { thinking: false, enable_thinking: false }` rather than `reasoning_effort: low`.
+
+Gateways work the same way. A relay that serves OpenRouter's API under its own URL uses OpenRouter's request rules (such as `reasoning: { effort }`) for the models it lists:
+
+```yaml
+providers:
+   my-relay:
+      type: openrouter
+      baseUrl: https://relay.example.com/api/v1
+      apiKey: RELAY_API_KEY
+      models:
+         - id: anthropic/claude-sonnet-4.5
+```
+
+#### Detected endpoint type
+
+A provider without a declared or implied type is fingerprinted when the model catalog refreshes online (any refresh other than an offline one, such as the one at startup) if it is a custom (not built-in catalog) provider, its provider-level `api` is `openai-completions` (models.yml or `registerProvider`), and its `baseUrl` is `http(s)`. Detection sends only `GET` requests, never a completion, with the provider's own headers and API key (as discovery does), each with a 3 s timeout:
+
+1. `{baseUrl}/models`. A listing that identifies the server (for example `owned_by: "vllm"`, a `Server: llama.cpp` header, or `x-litellm-*` headers) settles it in one request.
+2. Otherwise, concurrently, the engine routes under the server root (`baseUrl` without a trailing `/v1`): `/`, `/.well-known/serviceinfo`, `/live`, `/v1/cluster/auth`, `/v1/system/info`, `/version` (7 requests in all).
+
+The fingerprints are the `detect` rules in each engine's `providers/<type>.kdl`. A response that names the server itself (a header or an engine-only route such as Ollama's `Ollama is running`) outranks a model-card owner, which outranks a model-card shape. When two engines match equally, or none matches, the provider stays untyped.
+
+The result is cached in `models.db` per provider and `baseUrl`: a detected type for 7 days, no match for 1 day. A host that cannot be reached is not cached and is probed again on the next online refresh. Offline startup only reads the cache. To skip detection or override a wrong result, set `type`; changing `baseUrl` probes again.
+
+#### Probed thinking controls
+
+A reasoning model whose thinking request format nothing establishes learns it from the server. That is a model of a custom `api: openai-completions` provider with no type (declared, implied or detected), not a built-in catalog provider, at a `baseUrl` that is not a known host (local and LAN servers included), and without `compat.thinkingFormat` or `compat.reasoningDisableMode`. The catalog may still know the model's levels (DeepSeek V4.1 Flash: `low`, `high`, `max`), but not which request fields the engine behind the URL honors.
+
+Probes are small real completions of a fixed arithmetic question, sent apart from your conversation, tools and session:
+
+- **Off.** The first request with thinking off sends one probe per off encoding, all at once, each capped at 128 output tokens: the generic default (`reasoning_effort` at the lowest level), `reasoning_effort: "none"`, `chat_template_kwargs: { thinking: false, enable_thinking: false }`, top-level `enable_thinking: false`, and `reasoning: { enabled: false }`. That is 5 requests. The first in this order that the server accepts and answers without reasoning becomes the off request. If none stops reasoning, the generic off request stays.
+- **On.** The first request with a thinking level tries the format the catalog resolved first, with one probe per level of the model plus one plain request (4 for DeepSeek V4.1 Flash). The other formats are tried only if that one is rejected.
+
+Each direction is probed once per provider, API, endpoint and wire model ID, and saved in `models.db` without overwriting the other direction. A found switch is kept for 30 days. A result with no working switch is kept for 1 day. A result where a preferred probe failed or timed out is kept for 30 minutes. Internal requests that force thinking off (scratchpad turns, compaction summaries) never probe; they use only what earlier requests learned. A learned off switch also sets the request format used with thinking on, as a configured `compat.reasoningDisableMode` does. For example, `chat-template-thinking-false` sends the level as `chat_template_kwargs.reasoning_effort`.
+
+To skip probing, set `type`, or set `compat.thinkingFormat` or `compat.reasoningDisableMode` on the provider or model. Discovery does not copy whether another provider's bundled row for the same model takes `reasoning_effort`, so the provider's own type, settings and defaults decide it when probing is skipped.
+
 ### Standard Responses WebSockets
 
 Standard Responses uses HTTP/SSE by default, including at the official OpenAI
@@ -270,7 +354,7 @@ override matching model tags. These fields do not configure the Anthropic Messag
 - `google-decisions`
 - `workers-ai-systemone`
 
-`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`. Its `headers` carry gateway routing or custom authentication headers for that traffic.
+`typesafe`, `openrouter-decisions`, `openai-decisions`, `google-decisions`, and `workers-ai-systemone` are judgment APIs, not chat transports: a model declared with one answers judgment requests and is selected by the `judge` model role. `typesafe` posts TypeSafe's System One body to `{baseUrl}/v1/systemone` (any System One server: TypeSafe, OpenJEV, Kev, self-hosted Clef); `openrouter-decisions` posts the same body to `{baseUrl}/decisions`; `openai-decisions` translates questions and answers to OpenAI's Decisions API at `{baseUrl}/decisions` (the bundled `openai/gpt-6-luna-decisions` row sends the wire model `gpt-6-luna`); `google-decisions` translates them to Google's Gemini Decisions API at `{baseUrl}/decisions` with the key in `x-goog-api-key` (the bundled `google/gemini-decision-1` row); `workers-ai-systemone` posts the System One body to Cloudflare Workers AI at `{baseUrl}/{model id}`, where `<account>` in the base URL is filled from the stored credential's account id or `CLOUDFLARE_ACCOUNT_ID`; a base URL without the placeholder (a proxy) needs no account id, and its response may be Cloudflare's `{ result }` envelope or the bare System One body. The key is sent as `Authorization: Bearer`; `headers` carry gateway routing or authentication (`cf-aig-gateway-id`, `cf-aig-authorization`) or custom headers for that traffic.
 Judgment requests can share image attachments with vision-chat requests. Native OpenAI Decisions, Gemini Decisions, TypeSafe Jev, OpenRouter Jev, and Workers AI judges, plus prompted vision-chat models, support images; text-only candidates are skipped for image requests. `Judge.supportsImages` identifies compatible candidates, and a judge chain with no image-capable model fails explicitly rather than dropping images. Prompted judgments normalize images for the selected candidate, including upscaling undersized rasters and converting WebP for models with STB-backed decoders; native judges continue to receive the original image bytes. When constructing a `NativeJudge` directly for System One, set `supportsImages: true`; `createNativeJudge` derives this flag from the catalog.
 
 Catalog-backed native judges apply the selected model's image bounds. Direct `NativeJudge` constructors can supply `imageInput` bounds explicitly; opting into images does not inherit Jev's size limits for unrelated System One models.
@@ -346,6 +430,7 @@ Loading models.yml checks a `modelOverrides` `kind` only against an api the file
 ### Allowed auth/discovery values
 
 - `auth`: `apiKey` (default), `none`, or `oauth`. `none` and `oauth` waive the custom-provider `apiKey` requirement, but `oauth` does not create credentials or register a login flow. It forces OAuth-style request shaping; a usable credential must come from stored auth, environment, or a configured key. Custom `anthropic-messages` models also use OAuth-style shaping when `auth` is omitted; set `auth: apiKey` for plain API-key shaping.
+- `type`: an engine or gateway id from the [Endpoint type](#endpoint-type-type) table.
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `openai-models-list`, `proxy`, `litellm`, `openrouter`, or `apple-foundation-models`. Apple's transport is registered implicitly on supported Macs; `apple-foundation-models` is not an allowed `api` value in this YAML schema.
 - `discovery.injectV1`: optional boolean, default `true`, for `openai-models-list`. Set `false` to fetch the model list from `{baseUrl}/models` without injecting `/v1` — for gateways that root their OpenAI-compatible surface at a versioned path (e.g. `https://api.opper.ai/v3/compat`) where the forced `/v1/models` returns a different, smaller model list. Query strings in `baseUrl` are ignored, matching the default mode.
 - `discovery.advertisedReasoning`: optional boolean, default `true`, for `openai-models-list`, `lm-studio`, and `proxy`. Discovery reads what a `/v1/models` row states about its own reasoning surface (`supported_reasoning_levels` / `default_reasoning_level`, or the OpenRouter-style `reasoning: { supported_efforts, default_effort, mandatory }` object, plus a boolean `reasoning`, top-level or under `metadata`; a row sending both ladder shapes keeps the flat ladder and its default) and lets it outrank the bundled-reference guess, so a gateway that dispatches with its own catalog offers exactly the tiers its route accepts. A row that lists `none` gets `reasoningDisableMode: none-effort`, so a thinking-off request sends the off-switch instead of being clamped to the lowest tier. An advertised ladder also pins `defaultLevel` inside itself, so catalog policy cannot inject a tier the row omits. A row reporting `reasoning: false` overrides a reasoning-enabled reference for that id. Set the flag to `false` when an endpoint advertises levels its route rejects: discovery then builds each model's thinking surface from the bundled reference alone. A row that says nothing about reasoning is unaffected either way. Explicit `modelOverrides.<id>.thinking` and `compat.supportsReasoningEffort` still win over both. `litellm` does not accept the flag: its authoritative reasoning metadata comes from `/model_group/info`, so the setting would only apply to its `/v1/models` fallback.
@@ -363,7 +448,7 @@ Required:
 
 - `baseUrl`
 - `apiKey` unless `auth: none` or `auth: oauth`
-- `api` at provider level or each model
+- `api` at provider level or each model (provider `type` defaults it to `openai-completions`)
 
 ### Override-only provider (`models` missing or empty)
 
@@ -385,7 +470,8 @@ Must define at least one of:
 
 - `discovery.timeoutMs` overrides that provider's runtime HTTP probe timeout in milliseconds. It must be a positive finite number.
 - Without an override, Ollama and llama.cpp loopback probes use short endpoint-specific budgets (150–250 ms); remote/LAN probes use 10 s. Generic model-list and proxy probes default to 10 s.
-- `discovery` requires provider-level `api`, except `discovery.type: proxy` (per-model wire auto-detected).
+- `discovery` requires provider-level `api` or `type`, except `discovery.type: proxy` (per-model wire auto-detected).
+- A provider `type` must match the type its `discovery.type` implies (`llama.cpp`, `lm-studio`, `ollama`, `litellm`, `openrouter`).
 
 ### Remote compaction
 
@@ -767,7 +853,7 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - model replacement/append for a provider
 - custom stream handler registration for new API IDs
 - custom OAuth provider registration
-- `fetchDynamicModels` for a credential-aware live roster (cached with a default 24-hour TTL)
+- `fetchDynamicModels` for a credential-aware live roster (a successful roster is cached for two hours; a failed or partial one is retried after five minutes)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
 
 ## Auth and API key resolution order
@@ -834,6 +920,7 @@ fail when resolved for a request.
 - fuzzy/substring matching for bare ids (`opus`, `gpt-5.2`); a `provider/modelId` selector must match exactly
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
 - optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|auto|inherit`)
+- optional `:speed` suffix on `--model`, `/model`, `/switch` and `^` mentions (`fast|ultrafast|slow|std`), before or after the thinking suffix (`opus:high:fast`): sets the model family's service tier to priority, ultrafast, or flex, or clears it with `std`; a speed the model cannot run is refused, and an exact literal model id still wins
 - `@upstream` routing suffix on OpenRouter and Vercel Gateway selectors (for example, `openrouter/anthropic/claude-sonnet-5@anthropic:high`); an exact literal model id still wins
 
 `--provider` is legacy; `--model` is preferred. An exact `provider/modelId` is unambiguous; bare ids
@@ -881,12 +968,12 @@ Model roles assign model selectors to workloads. Configure them under `modelRole
 
 Built-in roles are grouped in the model picker:
 
-- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, and `advisor`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
+- **Chat roles:** `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both ordinary chat models and `tiny` catalog models.
 - **Model-kind roles:** `image`, `web`, `speech`, `dictation`, and `judge`. These select image generation, search/grounded chat, text-to-speech, speech-to-text, and judgment runners respectively. The `judge` role also accepts tiny and chat models.
 
 `vision` and `image` are different workloads: `vision` selects a chat model for image analysis, such as `read screenshot.png?q=...`; `image` selects a model with catalog kind `image` for `generate_image`. Assigning a model to `vision` does not give it image-input support: image questions additionally check that the model can send image input to its provider.
 
-The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
+The `tiny` role selects lightweight models for background work such as session titles; when unset, it resolves through `@smol`. The `memory` role resolves through `@tiny` when unset. The `widget` role writes the specs for background jobs' live widgets and resolves through `@smol` when unset. See [model settings](./settings.md#models) for configuration and fallback-chain examples.
 
 Assigning a non-default role in `/models` normally saves its selector without switching the active conversation model. A workload uses the role when invoked; assigning `plan` does not itself enter plan mode, and calling `todo` does not itself select the plan model. While plan mode is active, changing the `plan` role reapplies its model. Assigning `default` normally also switches the active model, unless a higher-priority settings layer overrides the edited assignment. The session-only model picker changes the active model without rewriting role assignments.
 
@@ -972,6 +1059,7 @@ Both surfaces keep provider-prefixed concrete models visible and selectable.
 - `/model` / `/models` opens the model hub with role assignments and provider catalogs; the session-only picker changes the active model without saving a role assignment.
 - `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind.
 - `omp models find <substring>` filters by provider, id, or name; `omp models refresh` forces an online catalog re-fetch ignoring the model cache TTL; a provider name doubles as an `ls` filter (e.g. `omp models openai-codex`).
+- `ls` and `find` read metadata only: they never run `!command` API keys or headers, so a provider whose key comes from a command is still listed but its catalog is not re-fetched. Only `omp models refresh` runs those commands.
 - Other flags: `--json`, `-e <path>` / `--extension <path>` (repeatable), `--no-extensions` (skip ambient discovery; explicit `-e` still loads), and `--config <overlay>` (repeatable).
 
 JSON includes `provider`, `kind`, `id`, `selector`, `name`, limits, reasoning/thinking metadata,
@@ -1076,6 +1164,8 @@ Request shaping:
 - `streamIdleTimeoutMs` — stream-watchdog idle-timeout floor in ms for slow reasoning hosts. Default: auto (GLM coding-plan hosts, direct DeepSeek reasoning).
 - `streamMarkupHealingPattern` — recover leaked stream control markup with the `kimi`, `dsml`, `qwen`, or `thinking` grammar. Default: endpoint/model policy.
 - `cacheControlFormat` — `"anthropic"` to include Anthropic-style prompt-cache markers in chat-completions payloads. Default: auto (OpenRouter `anthropic/*` models).
+- `promptCacheSessionHeader` — request header that carries the prompt-cache key, so the host keeps a conversation on the worker holding its cached prefix (e.g. a runner-hint header on a KV-cache-aware host). Not sent when prompt caching is off. Default: catalog rules (`x-grok-conv-id` on xAI).
+- `sessionHeader` — request header that carries the conversation session id, sent even with prompt caching off. Default: catalog rules (`x-litellm-session-id` on LiteLLM). Setting either header stops the generic `x-session-id` that other OpenAI-compatible hosts receive.
 - `supportsLongPromptCacheRetention` — host honors `prompt_cache_retention: "24h"` on the Responses API. Default: auto (api.openai.com).
 - `supportsImageDetailOriginal` — allow the Responses API's nonstandard `detail: "original"` image
   mode where the endpoint supports it. Default: `true` for OpenAI, Azure OpenAI, and Codex;
@@ -1114,7 +1204,8 @@ has no explicit off payload on `openai-completions`: when `reasoning_effort` is
 sent, it requests the first effort listed in `efforts`, even with
 `requiresEffort: false` (for example, `efforts: [low, medium, high]` sends
 `reasoning_effort: low`), so list efforts lowest-first. Turning reasoning off
-requires a request shape the server treats as off; for example,
+requires a request shape the server treats as off: set the provider `type` to
+the serving engine, or pick the dialect directly; for example,
 `thinkingFormat: qwen-chat-template` sends
 `chat_template_kwargs: { enable_thinking: false }`.
 
@@ -1122,7 +1213,8 @@ requires a request shape the server treats as off; for example,
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
 - `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
-- `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"qwen"` (top-level `enable_thinking`), or `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`). Default: endpoint/model policy, normally `"openai"`.
+- `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
+- `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.
 - `reasoningContentField` — assistant field carrying chain-of-thought: `"reasoning_content"`, `"reasoning"`, or `"reasoning_text"`. Default: auto.
 - `requiresReasoningContentForToolCalls` — assistant tool-call turns must round-trip the reasoning field. Default: endpoint/model policy (including DeepSeek, Kimi, and reasoning-enabled OpenRouter).
@@ -1153,7 +1245,8 @@ For `anthropic-messages` models the runtime uses a separate `AnthropicCompat` sh
 (`packages/catalog/src/types.ts`). The `models.yml` schema exposes the strict-tools opt-out as a
 top-level provider field; inside `compat` it honors every shared key that also names an
 `AnthropicCompat` field: `supportsContextManagement`, `supportsEagerToolInputStreaming`,
-`supportsForcedToolChoice`, `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
+`supportsForcedToolChoice`, `supportsNoneToolChoice` (`false` sends `toolChoice: "none"` by omitting
+`tools` and `tool_choice`, for endpoints that ignore `{ type: "none" }`), `allowAnthropicHeaderOverrides`, `requiresToolResultId`,
 `replayUnsignedThinking`, `bedrockMessagesApi`, `stripImageInput`, and `streamIdleTimeoutMs`. Other Anthropic-side knobs
 are supplied by built-in catalog metadata and are not configurable here — `applyCompatOverrides`
 drops override keys the resolved shape does not declare.
@@ -1350,20 +1443,20 @@ providers:
       auth: none
 ```
 
-For multiple vLLM endpoints, use arbitrary provider IDs with the generic OpenAI-compatible discovery path. Set `auth: none` for local no-auth servers or `apiKey` for authenticated ones. Generic discovery reads `max_model_len` first and then `context_length` as a generic OpenAI-compatible fallback.
+For multiple vLLM endpoints, use arbitrary provider IDs with `type: vllm` and the generic OpenAI-compatible discovery path, so every discovered model follows vLLM's catalog rules. Set `auth: none` for local no-auth servers or `apiKey` for authenticated ones. Generic discovery reads `max_model_len` first and then `context_length` as a generic OpenAI-compatible fallback.
 
 ```yaml
 providers:
    vllm-fast:
+      type: vllm
       baseUrl: http://host-a:8000/v1
       auth: none
-      api: openai-completions
       discovery:
          type: openai-models-list
    vllm-long:
+      type: vllm
       baseUrl: http://host-b:8000/v1
       auth: none
-      api: openai-completions
       discovery:
          type: openai-models-list
 ```

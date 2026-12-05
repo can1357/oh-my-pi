@@ -706,6 +706,7 @@ describe("OpenAI completions MiniMax thinking healing", () => {
 		thinking,
 		thinkingSignature,
 		summary: false,
+		duration: expect.any(Number),
 	});
 
 	it.each<[string, Model<"openai-completions">, string[], AssistantMessage["content"]]>([

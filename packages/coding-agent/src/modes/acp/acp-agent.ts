@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -44,9 +45,12 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
+import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
+	type ExtensionFormDialogResult,
+	type ExtensionFormDismissal,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
 	getExtensionUISelectOptionLabel,
@@ -56,6 +60,7 @@ import { runExtensionCompact } from "../../extensibility/extensions/compact-hand
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
+import { loadAllMCPConfigs } from "../../mcp/config";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
@@ -65,7 +70,8 @@ import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
-import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
@@ -108,7 +114,12 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
-import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
+import {
+	cfgMcpAcpServers,
+	cfgMcpAllowedServers,
+	cfgMcpEnableProjectConfig,
+	cfgMcpStartupTimeoutMs,
+} from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -431,6 +442,7 @@ type ReplayableToolItem = {
 	name?: unknown;
 	arguments?: unknown;
 	input?: unknown;
+	intent?: unknown;
 };
 
 type MCPConfigMap = {
@@ -566,7 +578,7 @@ async function elicitFormFromAcpClient(
 	properties: Record<string, ElicitationPropertySchema>,
 	required: string[] | undefined,
 	dialogOptions: ExtensionUIDialogOptions | undefined,
-): Promise<Record<string, ElicitationContentValue> | undefined> {
+): Promise<Record<string, ElicitationContentValue> | ExtensionFormDismissal | undefined> {
 	const signal = dialogOptions?.signal;
 	if (signal?.aborted) {
 		return undefined;
@@ -621,10 +633,9 @@ async function elicitFormFromAcpClient(
 			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
 		});
 	const response = await promise;
-	if (!isAcceptedElicitation(response) || !response.content) {
-		return undefined;
-	}
-	return response.content;
+	if (!response) return undefined;
+	if (isAcceptedElicitation(response) && response.content) return response.content;
+	return response.action === "decline" ? "decline" : "cancel";
 }
 
 /**
@@ -650,7 +661,7 @@ async function elicitFromAcpClient(
 			["value"],
 			dialogOptions,
 		);
-		return content?.value;
+		return typeof content === "object" ? content.value : undefined;
 	} catch {
 		return undefined;
 	}
@@ -824,6 +835,34 @@ export function createAcpExtensionUiContext(
 	clientCapabilities: ClientCapabilities | undefined,
 ): ExtensionUIContext {
 	const supportsForm = clientCapabilities?.elicitation?.form != null;
+	/** An HTML form as one ACP form elicitation: its data, the client's explicit decline or cancel, or `undefined` once aborted. */
+	const formFromAcpClient = async (
+		html: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> => {
+		const form = parseHtmlForm(html);
+		const { properties, required } = formElicitationSchema(form);
+		let timedOut = false;
+		const content = await elicitFormFromAcpClient(
+			connection,
+			getSessionId(),
+			"formDialog",
+			// Section titles and captions already title the field properties ({@link formContext}).
+			formContext(form).join("\n\n") || "Fill in the form",
+			properties,
+			required.length > 0 ? required : undefined,
+			{
+				...dialogOptions,
+				onTimeout: () => {
+					timedOut = true;
+					dialogOptions?.onTimeout?.();
+				},
+			},
+		);
+		if (timedOut) return { data: defaultFormData(form), timedOut: true };
+		if (typeof content !== "object") return content;
+		return { data: formDataFromElicitation(form, content) };
+	};
 	return {
 		supportsEditor: false,
 		select: async (title, options, dialogOptions) => {
@@ -920,7 +959,7 @@ export function createAcpExtensionUiContext(
 				},
 			);
 			if (timedOut) return timedOutAskDialogResult(questions);
-			if (!content) return undefined;
+			if (typeof content !== "object") return undefined;
 
 			return {
 				kind: "submit",
@@ -950,31 +989,15 @@ export function createAcpExtensionUiContext(
 				}),
 			};
 		},
-		formDialog: async (html, dialogOptions) => {
-			if (!supportsForm) return undefined;
-			const form = parseHtmlForm(html);
-			const { properties, required } = formElicitationSchema(form);
-			let timedOut = false;
-			const content = await elicitFormFromAcpClient(
-				connection,
-				getSessionId(),
-				"formDialog",
-				// Section titles and captions already title the field properties ({@link formContext}).
-				formContext(form).join("\n\n") || "Fill in the form",
-				properties,
-				required.length > 0 ? required : undefined,
-				{
-					...dialogOptions,
-					onTimeout: () => {
-						timedOut = true;
-						dialogOptions?.onTimeout?.();
-					},
-				},
-			);
-			if (timedOut) return { data: defaultFormData(form), timedOut: true };
-			if (!content) return undefined;
-			return { data: formDataFromElicitation(form, content) };
-		},
+		formDialog: supportsForm
+			? async (html, dialogOptions) => {
+					const answer = await formFromAcpClient(html, dialogOptions);
+					return typeof answer === "string" ? undefined : answer;
+				}
+			: undefined,
+		declinableFormDialog: supportsForm
+			? async (html, dialogOptions) => (await formFromAcpClient(html, dialogOptions)) ?? "cancel"
+			: undefined,
 		notify: (message, type) => {
 			logger.debug("ACP extension notification", { message, type });
 		},
@@ -1323,10 +1346,11 @@ export class AcpAgent implements Agent {
 					return await pendingPrompt.promise;
 				}
 
-				// Autonomous turns stream without an owning promptTurn, so the implicit-cancel
-				// guard above cannot fire and a client prompt lands on AgentSession's busy
-				// guard. Type that failure for the wire instead of letting transport.ts wrap
-				// it as a generic -32603 internal error.
+				// A prompt waits out autonomous turns (they stream without an owning promptTurn,
+				// so the implicit-cancel guard above cannot fire), but another client's prompt in
+				// flight on the session still lands on AgentSession's busy guard. Type that
+				// failure for the wire instead of letting transport.ts wrap it as a generic
+				// -32603 internal error.
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
 					this.#finishPrompt(
 						record,
@@ -1530,7 +1554,7 @@ export class AcpAgent implements Agent {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
-		const parsed = parseSkillInvocation(text);
+		const parsed = parseSkillInvocation(text, [text]);
 		if (!parsed) {
 			return false;
 		}
@@ -1539,16 +1563,7 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(
-			{
-				customType: SKILL_PROMPT_MESSAGE_TYPE,
-				content: images.length > 0 ? [{ type: "text", text: built.message }, ...images] : built.message,
-				display: true,
-				details: built.details,
-				attribution: "user",
-			},
-			{ streamingBehavior: "steer" },
-		);
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
 		return true;
 	}
 
@@ -2178,8 +2193,13 @@ export class AcpAgent implements Agent {
 			if (promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
+			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
+			if (outcome instanceof RequestError) {
+				this.#finishPrompt(record, undefined, outcome);
+				return;
+			}
 			this.#finishPrompt(record, {
-				stopReason: this.#resolveStopReason(event, promptTurn.cancelRequested),
+				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
 		}
@@ -2347,28 +2367,42 @@ export class AcpAgent implements Agent {
 		promptTurn.resolve(response ?? { stopReason: "end_turn" });
 	}
 
-	#resolveStopReason(
+	#resolvePromptOutcome(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		cancelRequested: boolean,
-	): PromptResponse["stopReason"] {
+	): PromptResponse["stopReason"] | RequestError {
 		if (cancelRequested) {
 			return "cancelled";
 		}
-		const lastAssistant = [...event.messages]
-			.reverse()
-			.find((message): message is AssistantMessage => message.role === "assistant");
-		const reason = lastAssistant?.stopReason;
-		switch (reason) {
+		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		switch (lastAssistant?.stopReason) {
 			case "aborted":
 				return "cancelled";
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const errorMessage = lastAssistant?.errorMessage ?? "";
-				if (/content[_ ]?filter|refus(al|ed)/i.test(errorMessage)) {
+				const { errorMessage = "", stopDetails } = lastAssistant;
+				// A refused connection is a transport failure, not a model refusal.
+				if (
+					stopDetails?.type === "refusal" ||
+					stopDetails?.type === "sensitive" ||
+					/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
+					(/\brefused\b/i.test(errorMessage) &&
+						!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient))
+				) {
 					return "refusal";
 				}
-				return "end_turn";
+				if (lastAssistant.errorFromAgentLoop) {
+					return "end_turn";
+				}
+				return RequestError.internalError(
+					{
+						provider: lastAssistant.provider,
+						model: lastAssistant.model,
+						httpStatus: lastAssistant.errorStatus,
+					},
+					"Provider request failed",
+				);
 			}
 			default:
 				return "end_turn";
@@ -2598,8 +2632,7 @@ export class AcpAgent implements Agent {
 	 *
 	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
 	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
-	 * get an auto-approve so plan mode is never stranded — the agent always has
-	 * a way out.
+	 * cannot approve, so the plan is refused and plan mode stays on (#11686).
 	 */
 	async #handleAcpPlanProposal(record: ManagedSessionRecord, title: string): Promise<AgentToolResult<unknown>> {
 		const session = record.session;
@@ -2634,19 +2667,20 @@ export class AcpAgent implements Agent {
 			// Rejection keeps plan mode active for another planning turn. Promote the
 			// reviewed path into plan-mode state so the next `#buildPlanModeMessage()`
 			// targets the plan just reviewed, not the stale state path.
-			if (state.planFilePath !== planFilePath) {
-				session.setPlanModeState({ ...state, planFilePath });
+			// Re-read the state: a Default switch during the awaited plan read clears it, and
+			// writing back the stale snapshot would re-enable plan mode.
+			const current = session.getPlanModeState();
+			if (current?.enabled && current.planFilePath !== planFilePath) {
+				session.setPlanModeState({ ...current, planFilePath });
 			}
-			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
-			return {
-				content: [
-					{
-						type: "text" as const,
-						text: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`,
-					},
-				],
-				details,
-			};
+			// Without elicitation.form a retried propose hits the same refusal; a Default mode switch
+			// (#applyModeChange) is the way out, and it may already have cleared plan mode.
+			const text = prompt.render(acpPlanNotApprovedPrompt, {
+				noForm: this.#clientCapabilities?.elicitation?.form == null,
+				stillPlanning: current?.enabled === true,
+				title: normalizePlanTitle(resolvedTitle).title,
+			});
+			return { content: [{ type: "text" as const, text }], details };
 		}
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
@@ -2699,13 +2733,13 @@ export class AcpAgent implements Agent {
 	 * explicit `APPROVE_OPTION` selection. Refine, dismissal (`undefined`), or
 	 * any unrecognized value falls through to refine semantics — the caller
 	 * keeps plan mode active and surfaces guidance text to the agent. Clients
-	 * without `elicitation.form` support auto-approve because there is no
-	 * confirmation surface available; without that, plan mode would strand
-	 * the agent (the bug this method exists to fix).
+	 * without `elicitation.form` support get `false` without a prompt, since no
+	 * confirmation surface exists and silence must never read as approval (#11686);
+	 * the caller tells the agent how to proceed.
 	 */
 	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
-		if (!supportsForm) return true;
+		if (!supportsForm) return false;
 		// Include a short preview of the plan so the user has context in the
 		// dialog. Keep the body bounded — Zed renders elicitation messages
 		// inline and a multi-thousand-line plan blows out the dialog.
@@ -2790,7 +2824,10 @@ export class AcpAgent implements Agent {
 					});
 				});
 			}
-			void this.#emitBootstrapUpdates(sessionId, record);
+			// The client may already be gone (it closed right after `session/new`): a failed write is not a crash.
+			void this.#emitBootstrapUpdates(sessionId, record).catch(error => {
+				logger.warn("Failed to emit ACP bootstrap updates", { error: String(error) });
+			});
 		}, ACP_BOOTSTRAP_RACE_GUARD_MS);
 	}
 
@@ -3120,6 +3157,7 @@ export class AcpAgent implements Agent {
 								toolCallId: toolItem.id,
 								toolName: toolItem.name,
 								args,
+								intent: typeof toolItem.intent === "string" ? toolItem.intent : undefined,
 							},
 							sessionId,
 							{ cwd },
@@ -3320,6 +3358,8 @@ export class AcpAgent implements Agent {
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
+				getSkills: () => record.session.skills,
+				setSkillHidden: (name, hidden) => record.session.setSkillHidden(name, hidden),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
@@ -3366,7 +3406,36 @@ export class AcpAgent implements Agent {
 		// stale tool set after this reconfiguration installs the new one.
 		await record.mcpRefreshChain;
 		record.mcpRefreshChain = undefined;
-		if (servers.length === 0) {
+		const configs: MCPConfigMap = {};
+		const sources: MCPSourceMap = {};
+		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
+		// them (#16783). Normal discovery resolves them, so `enabled: false`, `disabledServers` and
+		// `mcp.enableProjectConfig` still apply; a client-declared server of the same name wins below.
+		// The session's own allow-list (`mcp.allowedServers`, `--only-mcp`) still bounds them.
+		const allowed = cfgMcpAllowedServers.get(record.session.settings);
+		const acpServerNames = cfgMcpAcpServers
+			.get(record.session.settings)
+			.filter(name => allowed.length === 0 || allowed.includes(name));
+		if (acpServerNames.length > 0) {
+			const discovered = await loadAllMCPConfigs(record.session.sessionManager.getCwd(), {
+				enableProjectConfig: cfgMcpEnableProjectConfig.get(record.session.settings),
+				allowedServers: acpServerNames,
+				// A server named here is wanted as MCP: never swap it for the native Exa integration.
+				filterExa: false,
+			});
+			Object.assign(configs, discovered.configs);
+			Object.assign(sources, discovered.sources);
+		}
+		for (const server of servers) {
+			configs[server.name] = this.#toMcpConfig(server);
+			sources[server.name] = {
+				provider: "acp",
+				providerName: "ACP Client",
+				path: `acp://${server.name}`,
+				level: "project",
+			};
+		}
+		if (Object.keys(configs).length === 0) {
 			record.mcpManager = undefined;
 			await record.session.refreshMCPTools([]);
 			return;
@@ -3403,18 +3472,6 @@ export class AcpAgent implements Agent {
 			// Failures are logged once via the stored chain's catch above.
 			enqueueMcpToolsRefresh().catch(() => {});
 		});
-		const configs: MCPConfigMap = {};
-		const sources: MCPSourceMap = {};
-		for (const server of servers) {
-			configs[server.name] = this.#toMcpConfig(server);
-			sources[server.name] = {
-				provider: "acp",
-				providerName: "ACP Client",
-				path: `acp://${server.name}`,
-				level: "project",
-			};
-		}
-
 		// Honor the user's startup window like the interactive path does
 		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
 		const result = await manager.connectServers(

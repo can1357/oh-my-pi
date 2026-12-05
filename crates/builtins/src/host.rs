@@ -704,103 +704,19 @@ fn virtual_descriptor_path(fd: i32) -> PathBuf {
 	PathBuf::from(format!("omp-descriptor://{fd}"))
 }
 
-/// The native path for a POSIX-style alias the shell accepts on Windows: an
-/// MSYS drive path (`/c/x`, `/mnt/c/x`) becomes `C:\\x`, the `/tmp` tree
-/// lands in the system temporary directory, and `/dev/null` is the null
-/// device `NUL`. Elsewhere every path is native.
+/// The native path for a POSIX-style alias the shell accepts on Windows
+/// ([`omp_vfs::msys::native`]: `/c/x`, `/tmp`, `/dev/null`, Git's `/usr/bin`).
+/// Elsewhere every path is native.
 #[allow(clippy::missing_const_for_fn, reason = "Windows implementation allocates")]
 pub(crate) fn normalize_shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 	#[cfg(windows)]
+	if let Some(native) = path
+		.to_str()
+		.and_then(|text| omp_vfs::msys::native(text.as_bytes()))
 	{
-		match msys::native(path, &std::env::temp_dir) {
-			Some(native) => std::borrow::Cow::Owned(native),
-			None => std::borrow::Cow::Borrowed(path),
-		}
+		return std::borrow::Cow::Owned(native);
 	}
-	#[cfg(not(windows))]
-	{
-		std::borrow::Cow::Borrowed(path)
-	}
-}
-
-/// MSYS path aliases on Windows; see [`normalize_shell_path`].
-#[cfg(any(windows, test))]
-mod msys {
-	use std::path::PathBuf;
-
-	/// The native spelling of `path`, or `None` when it is no alias.
-	/// `temp_dir` supplies the directory `/tmp` stands for.
-	pub(super) fn native(path: &std::path::Path, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let text = path.to_str()?;
-		if text == "/dev/null" {
-			return Some(PathBuf::from("NUL"));
-		}
-		if let Some((letter, tail)) = omp_vfs::msys_drive(text.as_bytes()) {
-			// `tail` is a suffix of `text` cut after an ASCII `/`.
-			let tail = std::str::from_utf8(tail).ok()?;
-			let mut native = format!("{}:\\", char::from(letter));
-			native.extend(tail.chars().map(|ch| if ch == '/' { '\\' } else { ch }));
-			return Some(PathBuf::from(native));
-		}
-		tmp(text.strip_prefix('/')?, temp_dir)
-	}
-
-	/// `tmp/...` (after the leading `/`) under `temp_dir()`, after resolving
-	/// `.` and `..` as POSIX would; `None` when the result leaves `/tmp`.
-	fn tmp(rest: &str, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let mut stack: Vec<&str> = Vec::new();
-		for name in rest.split(['/', '\\']) {
-			match name {
-				"" | "." => {},
-				".." => {
-					stack.pop();
-				},
-				name if name.contains(':') => return None,
-				name => stack.push(name),
-			}
-		}
-		let (first, inner) = stack.split_first()?;
-		if *first != "tmp" {
-			return None;
-		}
-		let mut native = temp_dir();
-		native.extend(inner);
-		Some(native)
-	}
-
-	#[cfg(test)]
-	mod tests {
-		use std::path::{Path, PathBuf};
-
-		use super::native;
-
-		fn translate(path: &str) -> Option<PathBuf> {
-			native(Path::new(path), &|| PathBuf::from("T"))
-		}
-
-		#[test]
-		fn drive_aliases_become_drive_paths() {
-			assert_eq!(translate("/c/Users/x"), Some(PathBuf::from(r"C:\Users\x")));
-			assert_eq!(translate("/mnt/d/a/b"), Some(PathBuf::from(r"D:\a\b")));
-			assert_eq!(translate("/c"), Some(PathBuf::from(r"C:\")));
-			assert_eq!(translate("/cc/x"), None);
-			assert_eq!(translate("relative/c"), None);
-		}
-
-		#[test]
-		fn tmp_maps_under_the_temp_dir() {
-			assert_eq!(translate("/tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../etc"), None);
-			assert_eq!(translate("/var/tmp"), None);
-		}
-
-		#[test]
-		fn dev_null_is_the_null_device() {
-			assert_eq!(translate("/dev/null"), Some(PathBuf::from("NUL")));
-			assert_eq!(translate("/dev/nullx"), None);
-		}
-	}
+	std::borrow::Cow::Borrowed(path)
 }
 
 /// The calling process's file-creation mask, probed without changing it and
@@ -1976,6 +1892,8 @@ impl ChildEnv {
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
 	pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> io::Result<std::process::Command> {
 		let cwd = native_working_dir(&self.filesystem, &self.cwd)?;
+		// The child runs outside the process: the filesystem's sink hears of it.
+		self.filesystem.note_access(omp_vfs::FileAccess::Execute, None);
 		let mut command = std::process::Command::new(program);
 		command
 			.current_dir(cwd)

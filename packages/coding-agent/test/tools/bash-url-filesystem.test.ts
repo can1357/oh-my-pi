@@ -207,7 +207,7 @@ describe("bash replies through out://", () => {
 		expect(textOf(result)).toBe("between\n");
 		expect(result.details?.replies).toEqual(["**first**\n", "second\n"]);
 		// The first reply reaches the card while the command still runs.
-		expect(frames).toContainEqual({ replies: ["**first**\n"] });
+		expect(frames).toContainEqual(expect.objectContaining({ replies: ["**first**\n"] }));
 	});
 
 	it("drops an oversize reply instead of showing a truncated one, and refuses reads", async () => {

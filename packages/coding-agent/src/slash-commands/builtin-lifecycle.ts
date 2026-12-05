@@ -9,8 +9,9 @@ import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-b
 import type { InteractiveModeContext } from "../modes/types";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import { COMPACT_MODES, findCompactMode, type ParsedCompactArgs, parseCompactArgs } from "../session/compact-modes";
-import { isInterruptReason } from "../session/messages";
+import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
+import { announceSessionMove } from "../session/session-move-notice";
 import { toggleSessionPin, unpinSession } from "../session/session-pins";
 import {
 	cleanSourceCheckoutIfConfigured,
@@ -90,7 +91,12 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	// A switch still applying (or rolling back) decides which conversation is live.
 	if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
 	if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-		restoreDetachedDraft(ctx.composer, command.text, runtime.input?.images, runtime.input?.imageLinks);
+		restoreDetachedDraft(
+			ctx.composer,
+			runtime.input?.richText ?? command.text,
+			runtime.input?.images,
+			runtime.input?.imageLinks,
+		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
 	}
@@ -98,7 +104,13 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		// Background compaction doesn't hold the submission slot or its follow-ups.
 		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	} else if (origin && ctx.session.isStreaming) {
-		ctx.yieldCompaction = { ...origin, text: command.text, instructions: parsed.instructions, mode: parsed.mode };
+		ctx.yieldCompaction = {
+			...origin,
+			text: command.text,
+			...runtime.input,
+			instructions: parsed.instructions,
+			mode: parsed.mode,
+		};
 		ctx.updatePendingMessagesDisplay();
 		ctx.showStatus("Queued compaction for when the agent yields");
 		ctx.runYieldCompaction();
@@ -148,7 +160,7 @@ function relocateHandler(
 	run: (ctx: InteractiveModeContext, arg: string | undefined) => Promise<unknown>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		runtime.ctx.composer.addToHistory(command.text);
+		runtime.ctx.composer.addToHistory(command.text, runtime.input?.richText);
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, command.args || undefined);
 	};
@@ -162,13 +174,17 @@ function parseShakeMode(args: string): ShakeMode | { error: string } {
 	return { error: `Unknown /shake mode "${verb}". Use elide, images, or thinking.` };
 }
 
+/** The session's workspace directories, the working directory first and marked as such. */
+function workspaceDirectoryLines(runtime: SlashCommandRuntime): string[] {
+	return [
+		`${runtime.sessionManager.getCwd()} (working directory)`,
+		...runtime.sessionManager.getAdditionalDirectories(),
+	];
+}
+
 /** Format the session's workspace directories (cwd + additional) for display. */
 function formatWorkspaceDirectories(runtime: SlashCommandRuntime, note?: string): string {
-	const lines = [
-		"Workspace directories:",
-		`  ${runtime.sessionManager.getCwd()} (working directory)`,
-		...runtime.sessionManager.getAdditionalDirectories().map(d => `  ${d}`),
-	];
+	const lines = ["Workspace directories:", ...workspaceDirectoryLines(runtime).map(d => `  ${d}`)];
 	return note ? `${note}\n${lines.join("\n")}` : lines.join("\n");
 }
 
@@ -702,13 +718,23 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<path>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot move while streaming.", runtime);
 			if (!command.args) return usage("Usage: /move <path>", runtime);
+			const fromCwd = runtime.sessionManager.getCwd();
 			const resolvedPath = resolveToCwd(command.args, runtime.cwd);
-			const failure =
-				(await requireDirectory(resolvedPath, runtime)) || (await relocateHeadlessSession(runtime, resolvedPath));
+			const missing = await requireDirectory(resolvedPath, runtime);
+			if (missing) return missing;
+			// A turn still running would keep issuing tool calls against the directory
+			// being left, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the old cwd while the move lands.
+			if (runtime.session.isStreaming) {
+				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
+			const failure = await relocateHeadlessSession(runtime, resolvedPath);
 			if (failure) return failure;
-			await runtime.output(`Moved to ${runtime.sessionManager.getCwd()}.`);
+			const cwd = runtime.sessionManager.getCwd();
+			// A move to the directory the session already ran in records no notice.
+			if (cwd !== fromCwd) await announceSessionMove(runtime.session, { fromCwd, cwd });
+			await runtime.output(`Moved to ${cwd}.`);
 		},
 		handleTui: relocateHandler((ctx, arg) => ctx.handleMoveCommand(arg)),
 	},
@@ -721,9 +747,14 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[<branch>]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
-			if (runtime.session.isStreaming) return usage("Cannot create a worktree while streaming.", runtime);
 			const branch = command.args.trim() || defaultSessionWorktreeBranch();
 			const sourceCwd = runtime.sessionManager.getCwd();
+			// Creating the worktree and cleaning the source checkout rewrite the directory a
+			// running turn works in, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the source checkout while the move lands.
+			if (runtime.session.isStreaming) {
+				await runtime.session.withQueueDrainPaused(() => runtime.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			let worktree: SessionWorktree;
 			try {
 				worktree = await createSessionWorktree(sourceCwd, runtime.settings, branch, {
@@ -734,6 +765,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			}
 			const failure = await relocateHeadlessSession(runtime, worktree.path);
 			if (failure) return failure;
+			const cwd = runtime.sessionManager.getCwd();
+			if (cwd !== sourceCwd) await announceSessionMove(runtime.session, { fromCwd: sourceCwd, cwd });
 			const cleanup = await cleanSourceCheckoutIfConfigured(sourceCwd, runtime.settings);
 			if (cleanup.errorMessage !== undefined) {
 				await runtime.output(
@@ -771,7 +804,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "List this session's workspace directories",
 		acpDescription: "List this session's workspace directories",
 		handle: async (_command, runtime) => {
-			await runtime.output(formatWorkspaceDirectories(runtime));
+			if (runtime.report) runtime.report("Workspace Directories", workspaceDirectoryLines(runtime).join("\n"));
+			else await runtime.output(formatWorkspaceDirectories(runtime));
 		},
 	},
 	{
