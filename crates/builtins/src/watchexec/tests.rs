@@ -385,7 +385,7 @@ mod running {
 			env.insert("HOME".into(), logs.path().to_string_lossy().into_owned());
 			let argv = std::iter::once("watchexec")
 				.chain(args.iter().copied())
-				.map(str::to_owned)
+				.map(OsString::from)
 				.collect();
 			let mut invocation = Invocation::new(argv, root.clone(), omp_vfs::Fs::native());
 			let cancel = CancellationToken::new();
