@@ -15,6 +15,8 @@ import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import { bindingGlyph, selectNavGlyphs, termOf } from "../panels/common";
 import { caretField } from "./common";
 import { type Lane, type LaneItem, laneRows, transcriptScreen } from "./transcript-view";
+import type { SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
+import { graphRow } from "./fork-graph";
 
 /** One branch of a fork, drawn as a column. */
 export type RewindLookColumn = {
@@ -25,8 +27,22 @@ export type RewindLookColumn = {
 	readonly turns: readonly LaneItem[];
 };
 
+/** A row of the map of the session's branches: a split (hollow) or a branch's end. */
+export type RewindMapRow = {
+	readonly cells: readonly SessionGraphCell[];
+	readonly split: boolean;
+	readonly label: string;
+	readonly detail?: string;
+	/** The current branch's end. */
+	readonly current: boolean;
+	/** Where the outlined rewind parts from. */
+	readonly here: boolean;
+};
+
 /** The look's term facts. */
 export type RewindLookTerm = {
+	/** The session's branches, drawn under the head while there are several; none for a session without any. */
+	readonly map?: readonly RewindMapRow[];
 	/** Turns drawn across the whole width. */
 	readonly turns: readonly LaneItem[];
 	/** Branches diverging after `turns`, side by side; none when the outlined turn has no siblings. */
@@ -97,7 +113,39 @@ function paintRewind(node: UiNode, cx: PaintContext): Block {
 		};
 	}
 	const head = ` ${theme.symbols.icon("rewind")} ${theme.style("strong", "Rewind")}${theme.symbols.symbol("sep.dot")}${theme.style("dim", "pick the point to continue from")}`;
-	return transcriptScreen(node, cx, { head, body, footer, rows: term.rows });
+	return transcriptScreen(node, cx, { head, map: mapRows(cx, term.map ?? [], width), body, footer, rows: term.rows });
+}
+
+/** Most map rows drawn: a window around where the outlined rewind parts. */
+const MAP_ROWS = 6;
+
+/**
+ * The map of the session's branches under the head: each split hollow above the branches leaving it, the
+ * current branch's end strong, the row the outlined rewind parts from behind a `›`. Only a session with
+ * branches (two or more rows) gets one; a long map shows the rows around that one.
+ */
+function mapRows(cx: PaintContext, map: readonly RewindMapRow[], width: number): string[] {
+	if (map.length < 2) return [];
+	const theme = cx.theme;
+	const here = Math.max(
+		0,
+		map.findIndex(row => row.here),
+	);
+	const start = Math.max(0, Math.min(here - Math.floor(MAP_ROWS / 2), map.length - MAP_ROWS));
+	const rows = map.slice(start, start + MAP_ROWS).map(row => {
+		const lead = row.here ? theme.style("accent", "› ") : "  ";
+		const graph = graphRow(theme, row.cells, row.current, row.split);
+		const label = row.split
+			? theme.style("dim", row.label)
+			: row.current
+				? theme.style("strong", row.label)
+				: row.label;
+		const detail = row.detail ? theme.style("dim", ` · ${row.detail}`) : "";
+		return truncate(` ${lead}${graph}${label}${detail}`, width, theme.symbols.ellipsis);
+	});
+	const hidden = map.length - rows.length;
+	if (hidden > 0) rows.push(theme.style("dim", `   … ${hidden} more`));
+	return rows;
 }
 
 defineRolePainter("row", "omp.rewind.bar", paintRewind);

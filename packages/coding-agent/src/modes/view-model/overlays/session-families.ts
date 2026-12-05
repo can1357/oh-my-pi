@@ -1,3 +1,4 @@
+import type { ConversationLeaf, ConversationNode, ConversationSplit } from "../../../session/conversation-tree";
 import { isAutomaticForkTrigger } from "../../../session/session-entries";
 import type { SessionSelectorEntry } from "./session-selector";
 
@@ -29,46 +30,17 @@ export interface SessionFamilyShape {
 	readonly below: readonly boolean[];
 }
 
-/** A family's conversation as one tree (see `readFamilyTree`): where its sessions part, and where each ended. */
-export type FamilyTreeNode = FamilyTreeSplit | FamilyTreeLeaf;
-
-/** A point where branches of the conversation part, snapped to the user turn it lies in. */
-export interface FamilyTreeSplit {
-	readonly kind: "split";
-	/** The closest user prompt at or before the split; absent when it comes before any (back to the start). */
-	readonly prompt?: string;
-	/** A nested split's branch: the first prompt it sent of its own, when that is not `prompt`. */
-	readonly from?: string;
-	readonly children: readonly FamilyTreeNode[];
-}
-
-/** Where sessions of the family end: one resumable row, any further sessions identical copies of the first. */
-export interface FamilyTreeLeaf {
-	readonly kind: "leaf";
-	/** Paths of the sessions ending here. */
-	readonly sessions: readonly string[];
-	/** The first prompt its branch sent of its own: why it split. */
-	readonly first?: string;
-	/** The newest reply its branch wrote of its own (a retry's, when it sent no prompt). */
-	readonly ownReply?: string;
-	/** The last prompt on its path, and the newest reply: where it ended. */
-	readonly lastPrompt?: string;
-	readonly reply?: string;
-	/** Its branch left mid-turn: after a tool step, before that turn's final reply. */
-	readonly midTurn: boolean;
-}
-
 /** A split row drawn above the leaf row it leads into, in an unfolded family's conversation tree. */
 export interface FamilyTreeSplitRow {
-	readonly split: FamilyTreeSplit;
+	readonly split: ConversationSplit;
 	readonly shape: SessionFamilyShape;
 }
 
 /** A leaf row of an unfolded family's conversation tree, by the session it resumes (the newest copy). */
 export interface FamilyTreeLeafRow {
-	readonly leaf: FamilyTreeLeaf;
+	readonly leaf: ConversationLeaf;
 	/** The leaf and the rest of its split's branches, which its name must tell it from. */
-	readonly siblings: readonly FamilyTreeNode[];
+	readonly siblings: readonly ConversationNode[];
 	/** Sessions ending here, the shown one included. */
 	readonly copies: number;
 	/** The split rows drawn above it, top to bottom. */
@@ -151,7 +123,7 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 	open: ReadonlySet<string>,
 	keep: (session: T) => boolean,
 	current?: string,
-	trees?: ReadonlyMap<string, FamilyTreeNode>,
+	trees?: ReadonlyMap<string, ConversationNode>,
 ): SessionFamilies<T> {
 	const byPath = new Map<string, T>();
 	const byId = new Map<string, T>();
@@ -213,11 +185,11 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 		}
 	};
 	/** Places a family from its conversation tree; false when the tree misses a member (read before it existed). */
-	const placeTree = (tree: FamilyTreeNode, family: readonly T[]): boolean => {
+	const placeTree = (tree: ConversationNode, family: readonly T[]): boolean => {
 		const covered = new Set<string>();
-		const parentOf = new Map<FamilyTreeNode, FamilyTreeSplit>();
-		const visit = (node: FamilyTreeNode): void => {
-			if (node.kind === "leaf") for (const path of node.sessions) covered.add(path);
+		const parentOf = new Map<ConversationNode, ConversationSplit>();
+		const visit = (node: ConversationNode): void => {
+			if (node.kind === "leaf") for (const path of node.keys) covered.add(path);
 			else
 				for (const child of node.children) {
 					parentOf.set(child, node);
@@ -236,7 +208,7 @@ export function foldSessionFamilies<T extends SessionSelectorEntry>(
 			}
 			// The current session stands for its copies, else the newest.
 			const rank = (session: T): number => (session.path === current ? Infinity : session.modified.getTime());
-			const present = node.sessions
+			const present = node.keys
 				.map(path => byPath.get(path))
 				.filter((session): session is T => session !== undefined && !placed.has(session))
 				.sort((a, b) => rank(b) - rank(a));

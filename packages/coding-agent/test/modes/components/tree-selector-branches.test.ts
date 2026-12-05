@@ -1,0 +1,65 @@
+import { afterAll, describe, expect, it } from "bun:test";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { mountTreeSelector, treeListRows } from "../../helpers/tree-selector";
+import { messageChain, messageNode } from "../../helpers/ucodingagen12";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
+
+/**
+ * `refactor → ok` parts two ways: `add tests` (the current branch, which parts again after its reply into
+ * `run them` and `property tests`) and `table-driven`.
+ */
+function branched() {
+	const root = messageNode("user", "refactor");
+	const fork = messageNode("assistant", "ok", root);
+	const tests = messageNode("user", "add tests", fork);
+	const answer = messageNode("assistant", "added tests", tests);
+	const runThem = messageChain(answer, ["user", "run them"], ["assistant", "all pass"]);
+	const property = messageChain(answer, ["user", "property tests"], ["assistant", "added property tests"]);
+	const table = messageChain(fork, ["user", "table-driven"], ["assistant", "rewrote as a table"]);
+	return { root, fork, answer, runThem, property, table };
+}
+
+describe("/tree Branches tab", () => {
+	it("lists where the conversation parts and where each branch ends, named by the prompt it went on with", () => {
+		const { root, runThem } = branched();
+		const rows = treeListRows(
+			{ roots: [root], currentLeafId: runThem.entry.id, initialFilterMode: "branches" },
+			{ columns: 120, rows: 40 },
+		);
+		const at = (text: string): number => rows.findIndex(row => row.includes(text));
+		// Top to bottom: each split above its branches, the current branch first. A regression lists every entry,
+		// or names the branches by the conversation's first prompt.
+		const order = ["after “refactor”", "after “add tests”", "run them", "property tests", "table-driven"].map(at);
+		expect(order.every(index => index >= 0)).toBe(true);
+		expect([...order].sort((a, b) => a - b)).toEqual(order);
+		expect(rows.some(row => row.includes("user: refactor"))).toBe(false);
+		// A branch's row says where it ended.
+		expect(rows[at("table-driven")]).toContain("rewrote as a table");
+	});
+
+	it("switches to a branch's end, or to where a split parts", () => {
+		const { root, fork, runThem, table } = branched();
+		const picked: string[] = [];
+		const term = mountTreeSelector(
+			{
+				roots: [root],
+				currentLeafId: runThem.entry.id,
+				initialFilterMode: "branches",
+				onSelect: id => picked.push(id),
+			},
+			{ columns: 120, rows: 40 },
+		);
+		try {
+			// The picker opens on the current branch's end; the last row is `table-driven`, the first the top split.
+			term.press("end");
+			term.press("enter");
+			term.press("home");
+			term.press("enter");
+			expect(picked).toEqual([table.entry.id, fork.entry.id]);
+		} finally {
+			term.dispose();
+		}
+	});
+});

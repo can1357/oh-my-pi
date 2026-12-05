@@ -34,6 +34,8 @@ import {
 	getOwner,
 	type JSXNode,
 	type KeyEvent,
+	nativeFeature,
+	nativeSupports,
 	onCleanup,
 	resolveChildren,
 	runWithOwner,
@@ -70,12 +72,23 @@ import { applyEdit } from "../panels/common";
 import { keyTitle } from "../../styles/panels/common";
 import { turnSearchText } from "./copy-selector";
 import { TurnViews } from "./transcript-turns";
+import type { ConversationNode } from "../../../session/conversation-tree";
+import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
+import { SessionGraph } from "./session-graph";
 import { ActionButton } from "../panels/common";
 
 export interface RewindSelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
+	/**
+	 * The conversation tree of the session and the sessions forked from it, its current branch keyed by the
+	 * current leaf's entry id: drawn as a map of where the branches part and end, marking the current branch and
+	 * where the outlined rewind would part. It may arrive after the picker opens (the forks are read from disk).
+	 */
+	readonly conversation?: Accessor<ConversationNode | undefined>;
+	/** How many branches end under entry `entryId` (its subtree's leaves): fork column heads count them. */
+	branchCount?(entryId: string): number;
 	/** Entry the outline starts on (a turn's "Rewind to here…"); default: the latest turn. */
 	readonly startAt?: string;
 	/** Screen rows, for a terminal layer that allots the screen no height. */
@@ -363,6 +376,38 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		if (index >= 0) selected.set(index);
 	}
 
+	/** The session's branches, top to bottom, as the map draws them; the current branch ends on the last entry. */
+	const mapRows = computed((): readonly ConversationRow[] => {
+		const tree = props.conversation?.();
+		return tree ? conversationRows(tree) : [];
+	});
+	const currentLeaf = props.entries.at(-1)?.id;
+	const entryIndex = new Map(props.entries.map((entry, index) => [entry.id, index]));
+	/**
+	 * The map row the outlined rewind parts from: the last split of the current branch at or before the outline
+	 * (a branch column's outline parts at the fork above its turn), else the current branch's end.
+	 */
+	const mapHere = computed((): number => {
+		const map = mapRows();
+		if (map.length === 0) return -1;
+		const turn = main().turns[selected()];
+		const outlinedAt =
+			variant() > 0
+				? (entryIndex.get(turn?.turnId ?? "") ?? 0) - 0.5
+				: (entryIndex.get(outlined()?.entryId ?? "") ?? Number.POSITIVE_INFINITY);
+		let here = -1;
+		map.forEach((row, index) => {
+			const at = row.kind === "split" && row.at !== undefined ? entryIndex.get(row.at) : undefined;
+			if (at !== undefined && at <= outlinedAt) here = index;
+		});
+		return here >= 0 ? here : map.findIndex(row => currentLeaf !== undefined && row.keys.includes(currentLeaf));
+	});
+	/** A fork column's head label, counting the branches that end under its turn when there are several. */
+	const counted = (label: string, rootId: string): string => {
+		const count = props.branchCount?.(rootId) ?? 1;
+		return count > 1 ? `${label}${currentTheme().symbols.symbol("sep.dot")}${count} branches` : label;
+	};
+
 	/** Sibling columns per fork, built once: a column's replica keeps its blocks while the outline moves. */
 	const forks = new Map<string, readonly BranchColumn[]>();
 	const columns = computed((): readonly BranchColumn[] => {
@@ -380,7 +425,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					const label = replay
 						? (firstUser && userTurnLabel(firstUser)) || path.rootId
 						: (lane.targets?.[0]?.text.split("\n")[0] ?? "");
-					return { rootId: path.rootId, label, lane };
+					return { rootId: path.rootId, label: counted(label, path.rootId), lane };
 				});
 			forks.set(turn.turnId, found);
 		}
@@ -597,7 +642,16 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			blocks: views.blocks(targets[index]!.entryId, targets[index]!.messages),
 			outlined: variant() === 0 && index === selected(),
 		});
+		const here = mapHere();
 		const base = {
+			map: mapRows().map((row, index) => ({
+				cells: row.shape.cells,
+				split: row.kind === "split",
+				label: row.label,
+				...(row.detail ? { detail: row.detail } : {}),
+				current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
+				here: index === here,
+			})),
 			// The terminal counts the turns of the current path, also while a branch column is outlined.
 			counter: line ? counter() : { t: `${selected() + 1}/${targets.length}`, s: "dim" },
 			filter: line,
@@ -620,7 +674,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			turns: targets.slice(0, at).map((_, index) => turnAt(index)),
 			columns: [
 				{
-					label: "current",
+					label: counted("current", main().turns[selected()]?.turnId ?? ""),
 					active: variant() === 0,
 					turns: targets.slice(at).map((_, index) => turnAt(at + index)),
 				},
@@ -809,7 +863,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const current: UiNode[] = [];
 		run(current, lane, start, variant() === 0 ? selected() : -1, "main");
 		const branches: StripColumn[] = [
-			{ key: "current", active: variant() === 0, head: head(0, "current"), nodes: current },
+			{
+				key: "current",
+				active: variant() === 0,
+				head: head(0, counted("current", main().turns[selected()]?.turnId ?? "")),
+				nodes: current,
+			},
 		];
 		siblings.forEach((column, index) => {
 			const active = variant() === index + 1;
@@ -902,6 +961,26 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			</row>
 		</row>
 	);
+	// The map of the session's branches stands right above the bar (Tern draws it as a lane graph).
+	const mapNode = (): JSXNode =>
+		mapRows().length > 1 && nativeSupports("el") && nativeFeature("styles") ? (
+			<SessionGraph
+				rows={() =>
+					mapRows().map((row, index) => ({
+						id: row.at ?? `root-${index}`,
+						path: row.at ?? `root-${index}`,
+						shape: row.shape,
+						split: row.kind === "split",
+						title: row.label,
+						...(row.detail ? { detail: row.detail } : {}),
+						age: "",
+						current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
+					}))
+				}
+				selected={() => mapRows()[mapHere()]?.at}
+				onPick={() => {}}
+			/>
+		) : null;
 	// The page: the turns stand before the bar, which docks under them.
-	return replay ? [() => layout().nodes, bar] : bar;
+	return replay ? [() => layout().nodes, mapNode, bar] : bar;
 }

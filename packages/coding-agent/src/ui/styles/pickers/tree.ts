@@ -27,6 +27,8 @@ import { canonicalKeyId } from "../../../config/keybindings/key-id";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { keyLabel } from "../../keys/hints";
 import { bindingGlyph, keyLabels } from "../panels/common";
+import type { SessionGraphCell } from "../../../modes/view-model/overlays/session-families";
+import { graphRow } from "./fork-graph";
 
 /** One visible entry. */
 export type TreeLookRow = {
@@ -41,6 +43,8 @@ export type TreeLookRow = {
 	readonly active: boolean;
 	readonly label?: string;
 	readonly parts: readonly { readonly t: string; readonly s?: string; readonly strong?: boolean }[];
+	/** A Branches-tab row: its lanes of the conversation's graph, drawn in place of the guides (a split hollow). */
+	readonly graph?: { readonly cells: readonly SessionGraphCell[]; readonly split: boolean };
 };
 
 /** The look's term facts. */
@@ -138,12 +142,14 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 		// behind a leading `…`, one offset for the whole window so every row describes one shape.
 		const maxLevels = Math.max(1, Math.floor((inner - Math.max(TREE_MIN_CONTENT, Math.floor(inner / 2)) - 4) / 3));
 		let deepest = 0;
-		for (let i = start; i < end; i++) deepest = Math.max(deepest, term.entries[i]!.depth);
+		for (let i = start; i < end; i++)
+			if (!term.entries[i]!.graph) deepest = Math.max(deepest, term.entries[i]!.depth);
 		const windowOffset = Math.max(0, deepest - maxLevels);
 		for (let i = start; i < end; i++) {
 			const row = term.entries[i]!;
 			const selected = row.id === props.selected;
-			let marks = row.active ? theme.style("accent", `${theme.symbols.symbol("md.bullet")} `) : "";
+			// A Branches row marks the current branch on its node instead.
+			let marks = row.active && !row.graph ? theme.style("accent", `${theme.symbols.symbol("md.bullet")} `) : "";
 			if (row.label) marks += theme.style("warning", `[${row.label}] `);
 			let text = "";
 			for (const part of row.parts) {
@@ -153,13 +159,17 @@ function paintTree(node: UiNode, cx: PaintContext): Block {
 			// A selected row is bold whole (after its marks); nested bold would close it early.
 			text = marks + (selected ? theme.style("strong", text) : text);
 			const lead = selected ? theme.style("accent", "› ") : "  ";
-			let prefix = guide(theme, row);
-			const hidden = Math.min(windowOffset, row.depth) * 3;
-			if (hidden > 0) {
-				prefix = prefix.slice(hidden);
-				if (prefix.length > 0) prefix = `…${prefix.slice(1)}`;
+			let line: string;
+			if (row.graph) line = `${lead}${graphRow(theme, row.graph.cells, row.active, row.graph.split)}${text}`;
+			else {
+				let prefix = guide(theme, row);
+				const hidden = Math.min(windowOffset, row.depth) * 3;
+				if (hidden > 0) {
+					prefix = prefix.slice(hidden);
+					if (prefix.length > 0) prefix = `…${prefix.slice(1)}`;
+				}
+				line = `${lead}${theme.style("dim", prefix)}${text}`;
 			}
-			let line = `${lead}${theme.style("dim", prefix)}${text}`;
 			// The band goes on before the cut so the ellipsis keeps it.
 			if (selected) line = theme.style("selectedBg", line);
 			line = truncate(line, rowWidth, theme.symbols.ellipsis);
