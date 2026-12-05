@@ -4,8 +4,8 @@
 
 ### Added
 
-- `advisor.syncEnd` (and per-advisor `syncEnd` in `WATCHDOG.yml`) holds the final reply until advisors review it; a note at or above `advisor.continueSeverity` gets one rewrite before you see the reply, and the draft folds to "Draft replaced after review"
-- `advisor.syncTimeoutMs` (and per-advisor `syncTimeoutMs`) sets how long capped advisor syncs wait, previously a fixed 30 seconds
+- `advisor.syncEnd` (and per-advisor `syncEnd` in `WATCHDOG.yml`) holds the final reply until advisors review it; a note at or above `advisor.continueSeverity` gets one rewrite before you see the reply, and the draft folds to "Draft replaced after review" ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
+- `advisor.syncTimeoutMs` (and per-advisor `syncTimeoutMs`) sets how long capped advisor syncs wait, previously a fixed 30 seconds ([#21814](https://github.com/can1357/oh-my-pi/pull/21814) by [@codyw912](https://github.com/codyw912))
 
 ### Fixed
 
