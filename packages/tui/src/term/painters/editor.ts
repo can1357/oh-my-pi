@@ -662,7 +662,9 @@ export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: bo
 			} else if (props.ghost) {
 				const ghost = truncate(props.ghost, Math.max(0, wrapWidth - width), "");
 				if (ghost) {
-					tail += `${theme.style("dim", ghost)}${base[0]}`;
+					// Faint beside the color: a reader of the screen can't tell the theme's
+					// dim color from typed text, and would take the ghost for a draft.
+					tail += `${theme.style("dim faint", ghost)}${base[0]}`;
 					width += visibleWidth(ghost);
 				}
 			}

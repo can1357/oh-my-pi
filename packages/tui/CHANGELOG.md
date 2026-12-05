@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Ghost text in editors (predicted prompts, completions and argument hints) is drawn faint as well as in the theme's dim color, so tools that read the terminal can tell it from typed text. ([#21810](https://github.com/can1357/oh-my-pi/pull/21810) by [@kpham123](https://github.com/kpham123))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
