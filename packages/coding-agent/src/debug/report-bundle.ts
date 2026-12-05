@@ -10,6 +10,7 @@ import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
 	APP_NAME,
+	getAgentDir,
 	getLogPath,
 	getLogsDir,
 	getReportsDir,
@@ -21,7 +22,13 @@ import {
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { JSONL_SUFFIX } from "../advisor/transcript-names";
 import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
-import { readSessionHeaderId } from "../session/session-loader";
+import { Settings } from "../config/settings";
+import { buildBranchSecretObfuscator } from "../secrets";
+import type { JsonValue, SecretObfuscator } from "../secrets/obfuscator";
+import { SecretValueSet } from "../secrets/placeholder";
+import { collectJsonKeysAndStringsRegexSecretValues, mapJsonKeysAndStrings } from "../secrets/placeholder-scan";
+import type { SessionEntry, SessionHeader } from "../session/session-entries";
+import { loadEntriesFromFile, readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions, isSubSessionTranscriptName } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
 import { collectSystemInfo, sanitizeEnv } from "./system-info";
@@ -66,6 +73,8 @@ export interface ReportBundleOptions {
 	workProfile?: WorkProfile;
 	/** Raw provider SSE diagnostics captured by the session buffer */
 	rawSseText?: string;
+	/** Optional session secret obfuscator to redact bundle text members. */
+	obfuscator?: SecretObfuscator;
 }
 
 export interface ReportBundleResult {
@@ -115,7 +124,8 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 	files.push("system.json");
 
 	// Sanitized environment
-	data["env.json"] = JSON.stringify(sanitizeEnv(Bun.env as Record<string, string>), null, 2);
+	const sanitizedEnv = sanitizeEnv(Bun.env as Record<string, string>);
+	data["env.json"] = JSON.stringify(sanitizedEnv, null, 2);
 	files.push("env.json");
 
 	// Settings/config
@@ -129,6 +139,42 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		data["raw-sse.txt"] = options.rawSseText;
 		files.push("raw-sse.txt");
 	}
+
+	let obfuscator = options.obfuscator;
+	if (!obfuscator) {
+		try {
+			let branch: SessionEntry[] = [];
+			let cwd = process.cwd();
+			if (options.sessionFile) {
+				const fileEntries = await loadEntriesFromFile(options.sessionFile);
+				const header = fileEntries.find((entry): entry is SessionHeader => entry.type === "session");
+				branch = fileEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
+				if (header?.cwd) cwd = header.cwd;
+			}
+			const rawSettings = options.settings;
+			const rawSecretsEnabled =
+				rawSettings && typeof rawSettings === "object"
+					? (rawSettings["secrets.enabled"] ??
+						(rawSettings.secrets && typeof rawSettings.secrets === "object"
+							? (rawSettings.secrets as Record<string, unknown>).enabled
+							: undefined))
+					: undefined;
+			const settings =
+				rawSecretsEnabled === "on" || rawSecretsEnabled === "auto" || rawSecretsEnabled === "off"
+					? Settings.isolated({ "secrets.enabled": rawSecretsEnabled })
+					: await Settings.loadReadOnly({ cwd });
+			obfuscator = await buildBranchSecretObfuscator({
+				branch,
+				cwd,
+				agentDir: getAgentDir(),
+				settings,
+			});
+		} catch {
+			// Best-effort fallback obfuscator
+		}
+	}
+
+	const gzippedTextKeys = new Set<string>();
 
 	// Session file
 	if (options.sessionFile) {
@@ -145,9 +191,8 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		// staying inside this session's own directory — unrelated co-located
 		// sessions in the sessions root are never touched (#8648).
 		const artifactsDir = options.sessionFile.slice(0, -6);
-		await addDirectoryToArchive(data, files, artifactsDir, "artifacts");
+		await addDirectoryToArchive(data, files, artifactsDir, "artifacts", obfuscator, gzippedTextKeys);
 	}
-
 	// Recent logs (last 1000 lines) across every same-day process. PID-qualified
 	// filenames mean a report generated from a later invocation must still gather
 	// the crashed process's log, so read all of today's files, not just our own.
@@ -189,6 +234,139 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
 		}
 	}
 
+	if (obfuscator?.hasSecrets()) {
+		const structuredValues = new Map<string, unknown>();
+		if (options.settings) structuredValues.set("config.json", options.settings);
+		structuredValues.set("env.json", sanitizedEnv);
+		const textKeys = Object.keys(data).filter(
+			key =>
+				(key === "config.json" ||
+					key === "env.json" ||
+					key === "raw-sse.txt" ||
+					key === "session.jsonl" ||
+					key === "logs.txt" ||
+					key === "session-logs.txt" ||
+					key.startsWith("artifacts/")) &&
+				typeof data[key] === "string",
+		);
+		obfuscator.withOutputRedaction(() => {
+			obfuscator.batch(() => {
+				const sharedRegexValues = new SecretValueSet();
+				const collectText = (text: string): void => {
+					for (const val of obfuscator.collectRegexSecretValuesForObfuscation(text)) {
+						sharedRegexValues.add(val);
+					}
+				};
+				const collectJson = (value: unknown): void => {
+					for (const val of collectJsonKeysAndStringsRegexSecretValues(obfuscator, value as JsonValue)) {
+						sharedRegexValues.add(val);
+					}
+				};
+				const parseLineJson = (line: string): { parsed: unknown } | undefined => {
+					const trimmed = line.trim();
+					if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
+					try {
+						return { parsed: JSON.parse(trimmed) };
+					} catch {
+						return undefined;
+					}
+				};
+				const parseSseDataJson = (line: string): { prefix: string; parsed: unknown } | undefined => {
+					const match = /^(\s*data:\s*)(.*)$/.exec(line);
+					if (!match) return undefined;
+					const payload = parseLineJson(match[2]!);
+					return payload ? { prefix: match[1]!, parsed: payload.parsed } : undefined;
+				};
+
+				for (const key of textKeys) {
+					if (structuredValues.has(key)) {
+						collectJson(structuredValues.get(key));
+						continue;
+					}
+					const raw = data[key] as string;
+					if (key.endsWith(".json")) {
+						try {
+							const parsed: unknown = JSON.parse(raw);
+							structuredValues.set(key, parsed);
+							collectJson(parsed);
+							continue;
+						} catch {
+							// Fall back to raw text collection when JSON is malformed.
+						}
+					}
+					if (
+						key === "session.jsonl" ||
+						key === "logs.txt" ||
+						key === "session-logs.txt" ||
+						key.endsWith(".jsonl") ||
+						key.endsWith(".jsonl.gz") ||
+						key.endsWith(".log")
+					) {
+						for (const line of raw.split("\n")) {
+							const json = parseLineJson(line);
+							if (json) collectJson(json.parsed);
+							else collectText(line);
+						}
+						continue;
+					}
+					if (key === "raw-sse.txt") {
+						for (const line of raw.split("\n")) {
+							const sse = parseSseDataJson(line);
+							if (sse) collectJson(sse.parsed);
+							else collectText(line);
+						}
+						continue;
+					}
+					collectText(raw);
+				}
+
+				const redactText = (text: string): string => obfuscator.obfuscate(text, sharedRegexValues);
+				const redactJson = (value: unknown): unknown => mapJsonKeysAndStrings(value as JsonValue, redactText);
+
+				for (const key of textKeys) {
+					if (structuredValues.has(key)) {
+						data[key] = JSON.stringify(redactJson(structuredValues.get(key)), null, 2);
+						continue;
+					}
+					const raw = data[key] as string;
+					if (
+						key === "session.jsonl" ||
+						key === "logs.txt" ||
+						key === "session-logs.txt" ||
+						key.endsWith(".jsonl") ||
+						key.endsWith(".jsonl.gz") ||
+						key.endsWith(".log")
+					) {
+						data[key] = raw
+							.split("\n")
+							.map(line => {
+								const json = parseLineJson(line);
+								return json ? JSON.stringify(redactJson(json.parsed)) : redactText(line);
+							})
+							.join("\n");
+						continue;
+					}
+					if (key === "raw-sse.txt") {
+						data[key] = raw
+							.split("\n")
+							.map(line => {
+								const sse = parseSseDataJson(line);
+								return sse ? `${sse.prefix}${JSON.stringify(redactJson(sse.parsed))}` : redactText(line);
+							})
+							.join("\n");
+						continue;
+					}
+					data[key] = redactText(raw);
+				}
+			});
+		});
+	}
+	for (const key of gzippedTextKeys) {
+		const value = data[key];
+		if (typeof value === "string") {
+			data[key] = Bun.gzipSync(new TextEncoder().encode(value));
+		}
+	}
 	// Write archive
 	await writeArchive(outputPath, "tar.gz", Object.entries(data));
 
@@ -201,6 +379,8 @@ async function addDirectoryToArchive(
 	files: string[],
 	dirPath: string,
 	archivePrefix: string,
+	obfuscator: SecretObfuscator | undefined,
+	gzippedTextKeys: Set<string>,
 ): Promise<void> {
 	let entries: Dirent[];
 	try {
@@ -213,12 +393,28 @@ async function addDirectoryToArchive(
 		const entryPath = path.join(dirPath, entry.name);
 		const archivePath = `${archivePrefix}/${entry.name}`;
 		if (entry.isDirectory()) {
-			await addDirectoryToArchive(data, files, entryPath, archivePath);
+			await addDirectoryToArchive(data, files, entryPath, archivePath, obfuscator, gzippedTextKeys);
 			continue;
 		}
 		if (!entry.isFile()) continue;
 		try {
-			data[archivePath] = await Bun.file(entryPath).text();
+			const bytes = await Bun.file(entryPath).bytes();
+			if (entry.name.endsWith(".jsonl.gz") && obfuscator?.hasSecrets()) {
+				try {
+					data[archivePath] = new TextDecoder("utf-8", { fatal: true }).decode(Bun.gunzipSync(bytes));
+					gzippedTextKeys.add(archivePath);
+				} catch {
+					data[archivePath] = bytes;
+				}
+			} else if (!bytes.includes(0)) {
+				try {
+					data[archivePath] = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+				} catch {
+					data[archivePath] = bytes;
+				}
+			} else {
+				data[archivePath] = bytes;
+			}
 			files.push(archivePath);
 		} catch {
 			// Skip files we can't read
