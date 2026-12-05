@@ -384,8 +384,6 @@ mod tests {
 		io::{self, Read, Write},
 	};
 
-	#[cfg(unix)]
-	use crate::openfile::OpenFile;
 	use omp_vfs::OpenOptions;
 
 	use super::{MultiWriter, NamedWriter, OutputErrorMode, Tee, Writer, copy};
@@ -451,9 +449,7 @@ mod tests {
 	#[test]
 	fn nopipe_all_outputs_closed_succeeds() {
 		let (mut host, capture) = Host::for_test("tee", "contents", "/");
-		let (reader, writer) = std::io::pipe().unwrap();
-		drop(reader);
-		host.set_test_stdout(OpenFile::from(writer));
+		host.set_test_stdout(crate::host::widowed_pipe());
 		let parsed = <Tee as clap::Parser>::try_parse_from(["tee", "-p"]).unwrap();
 		assert_eq!(run_caught::<Tee>(parsed, &mut host), 0);
 		assert_eq!(capture.err(), "");
@@ -473,9 +469,7 @@ mod tests {
 	fn output_error_mode_controls_sigpipe_policy() {
 		fn run(args: &[&str], cwd: &std::path::Path) -> (i32, crate::host::Capture) {
 			let (mut host, capture) = Host::for_test("tee", "contents", cwd);
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(crate::host::widowed_pipe());
 			let argv = std::iter::once(OsString::from("tee"))
 				.chain(args.iter().copied().map(OsString::from))
 				.collect::<Vec<_>>();
