@@ -480,6 +480,8 @@ interface TabPdf {
 	url: string;
 	shown: boolean;
 	graced: boolean;
+	/** The tab reported a load since the response; a finished one at another URL means the PDF never showed. */
+	loading: boolean;
 }
 /** How long, and how many, download events wait for the next worker of a tab no worker drives. */
 const HELD_TAB_EVENT_MS = 5 * 60_000;
@@ -2355,6 +2357,11 @@ export class RelayBridge {
 		if (pdf && pdf.url === snap.url) {
 			pdf.shown = true;
 			this.#saveShownPdf(key, pdf);
+		} else if (pdf && !pdf.shown) {
+			// With the debugger detached for the viewer, a finished load elsewhere may be the only sign the PDF's
+			// navigation was cancelled or replaced; a stale entry would save a later visit to the same URL.
+			if (snap.status === "loading") pdf.loading = true;
+			else if (snap.status === "complete" && pdf.loading) this.#tabPdfs.delete(key);
 		}
 		this.#downloadOwners.tabChanged(
 			key,
@@ -3058,7 +3065,7 @@ export class RelayBridge {
 		if (requestMethod !== "GET" || !this.#tabDriven(tab.tabKey)) return;
 		const url = response.url;
 		const tabKey = tab.tabKey;
-		const pdf: TabPdf = { url, shown: tab.url === url, graced: false };
+		const pdf: TabPdf = { url, shown: tab.url === url, graced: false, loading: false };
 		this.#tabPdfs.set(tabKey, pdf);
 		setTimeout(() => {
 			pdf.graced = true;
