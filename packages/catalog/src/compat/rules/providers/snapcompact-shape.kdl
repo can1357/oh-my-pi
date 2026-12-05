@@ -31,19 +31,3 @@ provider "nanogpt" {
 		snapcompact-variant "11on16-bw"
 	}
 }
-
-// residue: OpenAI o-series on Anthropic wires keep the wire default, and
-// Abliteration's GLM-classed rows the generic `8on22-bw`, rather than their
-// lineage's variant: the shapes their model ids select today.
-class "openai" {
-	on-api "anthropic-messages" "bedrock-converse-stream" {
-		family "o-series" {
-			snapcompact-variant "11on16-bw"
-		}
-	}
-}
-class "glm" {
-	on "abliteration" {
-		snapcompact-variant "8on22-bw"
-	}
-}
