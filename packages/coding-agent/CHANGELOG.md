@@ -4,7 +4,7 @@
 
 ### Added
 
-- In Tern, an answered `ask` card has a Change answer button: it reopens the form, branches the new answer beside the old one as `/tree` does, and the agent continues from it
+- In Tern, an answered `ask` card has a Change answer button: it reopens the form, branches the new answer beside the old one as `/tree` does, and the agent continues from it ([#21913](https://github.com/can1357/oh-my-pi/pull/21913) by [@enieuwy](https://github.com/enieuwy))
 
 ## [19.4.5] - 2026-12-05
 
