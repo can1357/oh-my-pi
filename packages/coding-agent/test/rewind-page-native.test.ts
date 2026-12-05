@@ -119,7 +119,7 @@ describe("native rewind page and session reset", () => {
 			"col:omp.assistant [pick]",
 		]);
 		expect(textOf(ui, page!.main[3]!)).toContain("Continue from here · nothing below to drop");
-		expect(page?.dock.map(sig)).toEqual(["el:omp.rewind.map", "row:omp.rewind.bar"]);
+		expect(page?.dock.map(sig)).toEqual(["row:omp.rewind.map", "row:omp.rewind.bar"]);
 		expect(textOf(ui, page!.dock.at(-1)!)).toContain("4/4");
 		// The page is no sheet of the fixture.session.
 		expect(ui.surface("inline")?.layer).toEqual([]);

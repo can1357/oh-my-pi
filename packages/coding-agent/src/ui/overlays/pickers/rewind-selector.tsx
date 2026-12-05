@@ -219,6 +219,8 @@ interface TurnLane {
 	text(index: number): string;
 	/** Whether turn `index` spans entry `entryId`. */
 	holds(index: number, entryId: string): boolean;
+	/** The ids of the entries turn `index` spans. */
+	entryIds(index: number): readonly string[];
 }
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
@@ -233,6 +235,10 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 		},
 		text: index => texts[index] ?? "",
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
+		entryIds: index => {
+			const target = targets[index];
+			return target ? [target.entryId, target.turnId] : [];
+		},
 	};
 }
 
@@ -251,6 +257,7 @@ function pageLane(replica: TranscriptReplica): TurnLane {
 			return turn ? (texts[index] ??= turnSearchText(turn.entries)) : "";
 		},
 		holds: (index, entryId) => turns[index]?.entries.some(entry => entry.id === entryId) === true,
+		entryIds: index => turns[index]?.entries.map(entry => entry.id) ?? [],
 	};
 }
 
@@ -383,12 +390,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		if (index >= 0) selected.set(index);
 	}
 
-	/** The session's branches, top to bottom, as the map draws them; the current branch ends on the last entry. */
+	/** The entry keying the current branch in `props.conversation`. */
 	const currentLeaf = props.leafId ?? props.entries.at(-1)?.id;
 	/**
-	 * The current branch's points of the session's conversation tree: where it parts from the other branches and
-	 * sessions, and where it ends. Only these can be rewound to, so the other branches stay off the map; each
-	 * split notes how many branches part there instead.
+	 * The current branch's points of the session's conversation tree, top to bottom: where it parts from the other
+	 * branches and sessions, and where it ends. Only these can be rewound to, so the other branches stay off the
+	 * map; each split notes how many branches part there instead.
 	 */
 	const mapRows = computed((): readonly ConversationRow[] => {
 		const tree = props.conversation?.();
@@ -406,36 +413,64 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		};
 		const line = currentLine(tree);
 		if (!line) return [];
-		return conversationRows(line).map(row => {
+		const rows = conversationRows(line).map(row => {
 			const count = row.kind === "split" ? (parting.get(row.at) ?? 1) : 1;
 			return count > 1 ? { ...row, parting: count } : row;
 		});
+		// The leaf moved back onto a split (a `/tree` switch with no new entry) ends the branch at the split itself:
+		// one row for that entry, current, counting only the branches that go on from it.
+		const end = rows.at(-1);
+		const split = rows.at(-2);
+		if (end?.kind !== "leaf" || split?.kind !== "split" || split.at === undefined || split.at !== end.at) return rows;
+		const onward = (split.parting ?? 1) - 1;
+		const { parting: _, ...plain } = split;
+		return [...rows.slice(0, -2), { ...plain, keys: end.keys, ...(onward > 1 ? { parting: onward } : {}) }];
 	});
-	/** The current branch's turn holding `entryId`, or its nearest ancestor a turn holds (an entry that is no turn). */
-	const turnOf = (entryId: string): number => {
+	/** Each entry of the main lane's turns, by id, at its turn's index. */
+	const entryTurns = computed((): ReadonlyMap<string, number> => {
 		const lane = main();
-		for (let id: string | null | undefined = entryId; id; id = props.parentOf?.(id)) {
-			const at = lane.turns.findIndex((_, index) => lane.holds(index, id!));
-			if (at >= 0) return at;
-		}
-		return -1;
-	};
+		const index = new Map<string, number>();
+		lane.turns.forEach((_, at) => {
+			for (const id of lane.entryIds(at)) index.set(id, at);
+		});
+		return index;
+	});
 	/**
-	 * The map row the outlined rewind parts from: the last split whose turn is at or before the outlined one, the
-	 * branch's end on the latest turn (or above any split).
+	 * The current branch's turn holding `entryId`, or its nearest ancestor a turn holds (an entry that is no turn);
+	 * undefined when no turn of the lane holds any of them (above the replayed tail, or off the branch).
+	 */
+	const turnOf = (entryId: string): number | undefined => {
+		const index = entryTurns();
+		for (let id: string | null | undefined = entryId; id; id = props.parentOf?.(id)) {
+			const at = index.get(id);
+			if (at !== undefined) return at;
+		}
+		return undefined;
+	};
+	/** The turn of each map row's entry; a split above the replayed tail stands before its first turn (-1). */
+	const mapTurns = computed((): readonly (number | undefined)[] =>
+		mapRows().map(row => {
+			if (row.at === undefined) return undefined;
+			return turnOf(row.at) ?? (truncated() ? -1 : undefined);
+		}),
+	);
+	/**
+	 * The map row the outlined rewind parts from: the last split before the outlined turn (a reply's turn also
+	 * parts at a split in itself; a prompt's rewinds to before it), the branch's end on the latest turn.
 	 */
 	const mapHere = computed((): number => {
 		const map = mapRows();
-		if (map.length === 0) return -1;
-		const end = map.findIndex(row => row.kind === "leaf");
+		if (map.length === 0 || currentLeaf === undefined) return -1;
+		const end = map.findIndex(row => row.keys.includes(currentLeaf));
 		const at = selected();
 		// On the latest turn nothing is dropped: the rewind continues from the branch's end.
 		if (variant() === 0 && at >= main().turns.length - 1) return end;
+		const beforePrompt = variant() === 0 && main().turns[at]?.isUserTurn === true;
+		const turns = mapTurns();
 		let here = -1;
 		map.forEach((row, index) => {
-			if (row.kind !== "split" || row.at === undefined) return;
-			const turn = turnOf(row.at);
-			if (turn >= 0 && turn <= at) here = index;
+			const turn = turns[index];
+			if (row.kind === "split" && turn !== undefined && (beforePrompt ? turn < at : turn <= at)) here = index;
 		});
 		return here >= 0 ? here : end;
 	});
@@ -995,18 +1030,18 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	 */
 	const outlineEntry = (entryId: string): boolean => {
 		let index = turnOf(entryId);
-		if (index < 0 && truncated()) {
+		if (index === undefined && truncated()) {
 			loadFull();
 			index = turnOf(entryId);
 		}
-		if (index < 0) return false;
+		if (index === undefined) return false;
 		toMain(index);
 		return true;
 	};
 	// The map of the session's branches, docked above the bar at the page's right and shown as the page opens
 	// (Tern draws it as a lane graph): always in sight, never over the turns. A click outlines that point of the
-	// current branch, a double click rewinds there. The dock slot
-	// stays (empty where the terminal draws no graph) so the page's dock count holds. The console draws no map.
+	// current branch, a double click rewinds there. The dock slot stays (empty where the terminal draws no graph)
+	// so the page's dock count holds. The console draws no map.
 	const mapCard = (): JSXNode => {
 		if (mapRows().length === 0 || !conversationGraphShown()) return null;
 		installNativeStylesheet("omp-rewind-map", mapCss);
@@ -1025,9 +1060,9 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		);
 	};
 	const mapNode = (
-		<el key="rewind-map" tag="div" class="rw-map-dock" role="omp.rewind.map">
+		<row key="rewind-map" role="omp.rewind.map" justify="end">
 			{mapCard}
-		</el>
+		</row>
 	);
 	// The page: the turns stand before the map and the bar, which dock under them.
 	return replay ? [() => layout().nodes, mapNode, bar] : bar;

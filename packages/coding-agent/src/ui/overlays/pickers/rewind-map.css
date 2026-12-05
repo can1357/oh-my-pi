@@ -3,12 +3,8 @@
  * page's right, so it stays in sight and never covers the turns. A click outlines a point of the current
  * branch, a double click rewinds there.
  */
-.rw-map-dock {
-	display: flex;
-	justify-content: flex-end;
-	padding: 0 12px 6px;
-}
 .rw-map {
+	margin: 0 12px 6px 0;
 	width: min(480px, 100%);
 	max-height: 40vh;
 	overflow: auto;

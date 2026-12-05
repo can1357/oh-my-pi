@@ -244,7 +244,7 @@ interface Row {
 
 /**
  * The session's branches as its conversation tree (the Branches tab): every leaf of the session tree, the current
- * branch first, merged by {@link buildConversationTree} into splits snapped to their turn and leaves named by why
+ * branch first, merged (`buildConversationTree`) into splits snapped to their turn and leaves named by why
  * they split. Each row stands on the entry Enter switches to: a split's last shared entry, or a leaf's last entry.
  */
 function branchRows(
@@ -259,7 +259,14 @@ function branchRows(
 		// A split before any entry (several roots) has nothing to switch to; a leaf where branches part (the current
 		// leaf, moved back without a new entry) is that split's row.
 		const node = row.at === undefined ? undefined : nodeById.get(row.at);
-		if (!node || placed.has(node.entry.id)) continue;
+		if (!node) continue;
+		if (placed.has(node.entry.id)) {
+			// The split row stands for the branch ending on it too: it takes that leaf's keys (the current one).
+			const index = rows.findIndex(placedRow => placedRow.node === node);
+			const split = rows[index]!;
+			rows[index] = { ...split, branch: { ...split.branch!, keys: [...split.branch!.keys, ...row.keys] } };
+			continue;
+		}
 		placed.add(node.entry.id);
 		rows.push({
 			node,
@@ -820,12 +827,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		if (branches.length === 0 || !conversationGraphShown()) return null;
 		return (
 			<ConversationGraph
-				rows={() => (filter() === "branches" ? visible() : branches).map(row => row.branch!)}
+				rows={() => branches.map(row => row.branch!)}
 				currentLeaf={leafId ?? undefined}
-				selected={() => (filter() === "branches" ? (selected() ?? undefined) : rowOf(selected()))}
+				selected={() => rowOf(selected())}
 				onPick={(id, activate) => {
 					anchor.set(id);
-					if (activate) confirm(false);
+					// The row's own entry, even where the tab's filter hides it.
+					if (activate) props.onSelect(id, { summarize: false });
 				}}
 			/>
 		);

@@ -1,6 +1,6 @@
 import { expect, it } from "bun:test";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { nativeShell } from "./helpers/native-shell";
+import { type NativeNode, nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const fixture = interactiveFixture("@pi-rewind-map-");
@@ -50,4 +50,43 @@ it("shows the map as the page opens even before the session branches", async () 
 	await fixture.mode.showUserMessageSelector();
 	expect(ui.surface("screen")!.dock[0]!.p.role).toBe("omp.rewind.map");
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(1);
+});
+
+const UP = "\x1b[A";
+const classes = (rows: readonly NativeNode[]): string[] => rows.map(row => String(row.p.class));
+
+it("draws a leaf moved back onto a split as that split, current, counting only the branches going on", async () => {
+	const manager = fixture.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
+	manager.appendMessage({ role: "user", content: "second", timestamp: 3 });
+	manager.appendMessage({ ...createAssistantMessage("second answer"), timestamp: 4 });
+	// A `/tree` switch back to the fork with nothing new after it.
+	manager.branch(fork);
+	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
+	await fixture.mode.showUserMessageSelector();
+	// A regression draws the split and a "nothing new yet" row on the same entry, both highlighted, as 2 branches.
+	const rows = classes(ui.children(ui.node("el", "graph-rows")));
+	expect(rows).toHaveLength(1);
+	expect(ui.node("el", `session-${fork}`).p.title).not.toContain("branches");
+	expect(rows[0]).toContain(" sel");
+});
+
+it("highlights a split above the replayed tail of a long session", async () => {
+	const manager = fixture.session.sessionManager;
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
+	manager.appendMessage({ role: "user", content: "left behind", timestamp: 3 });
+	manager.branch(fork);
+	for (let turn = 0; turn < 400; turn++) {
+		manager.appendMessage({ role: "user", content: `prompt ${turn}`, timestamp: 4 });
+		manager.appendMessage({ ...createAssistantMessage(`answer ${turn}`), timestamp: 5 });
+	}
+	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
+	await fixture.mode.showUserMessageSelector();
+	ui.type(UP);
+	// Off the latest turn, the rewind parts below the split: a regression highlights the branch's end instead.
+	const rows = classes(ui.children(ui.node("el", "graph-rows")));
+	expect(rows[0]).toContain(" sel");
+	expect(rows[1]).not.toContain(" sel");
 });

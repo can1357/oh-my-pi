@@ -1,7 +1,4 @@
-/**
- * The rewind selector's map of branches: the session's conversation tree drawn under the head, the row the
- * outlined rewind would part from behind a `›`, and fork column heads counting the branches under them.
- */
+/** The rewind selector's fork column heads, counting the branches under them. */
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { signal } from "@oh-my-pi/pi-tui";
