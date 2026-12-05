@@ -352,7 +352,8 @@ describe("SessionManager.forkFrom", () => {
 		const reopened = await SessionManager.open(
 			(await fs.readdir(source.sessionDir))
 				.map(name => path.join(source.sessionDir, name))
-				.find(file => file.includes(first))!,
+				// The session's file, not its artifacts directory (readdir order differs by platform).
+				.find(file => file.endsWith(`_${first}.jsonl`))!,
 			source.sessionDir,
 			undefined,
 			{ suppressBreadcrumb: true },
