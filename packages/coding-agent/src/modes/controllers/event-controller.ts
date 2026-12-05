@@ -22,6 +22,7 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
 import type { SyncEndPhase, SyncEndUpdate } from "../../session/sync-end-gate";
+import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import { detectCacheInvalidation } from "../../session/transcript/cache-invalidation-marker";
 import { assistantMessageLinkTargets, refreshAssistantMessageLinkTargets } from "../../session/transcript/link-targets";
 import {
@@ -424,8 +425,11 @@ export class EventController {
 	/** The {@link SYNC_END_LABELS} label on the working row, until the phase ends, a tool intent takes the row, or the run ends. */
 	#syncEndLabel: string | undefined;
 	#syncEndUnsubscribe: (() => void) | undefined;
-	/** Folded rows of the drafts rewrites replaced in this run, by draft: a rewrite that never completes shows its draft there. */
-	readonly #foldedDrafts = new Map<AssistantMessage, AssistantView>();
+	/**
+	 * Folded rows of drafts rewrites replaced, by persistence key: drawn live or by a transcript rebuild
+	 * during the rewrite. A rewrite that never completes shows its draft in that row.
+	 */
+	readonly #foldedDrafts = new Map<string, AssistantView>();
 	/** A folded draft the gate now shows as written: the draft's replayed events finish this row instead of a new one. */
 	#restoredDraft: AssistantView | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
@@ -1136,19 +1140,26 @@ export class EventController {
 				if (this.ctx.viewSession !== this.ctx.session) return;
 				const view = this.ctx.presentAssistant(draft, { replacedDraft: true });
 				view.finalized.set(true);
-				this.#foldedDrafts.set(draft, view);
+				this.noteFoldedDraft(draft, view);
 			}).catch(err => logger.warn("replaced draft presentation failed", { error: String(err) }));
 		}
 		if (restored) {
 			// Queued ahead of the draft's replayed events, which follow this update at once.
 			void this.runSerialized(async () => {
-				const view = this.#foldedDrafts.get(restored);
-				this.#foldedDrafts.delete(restored);
+				const key = sessionMessagePersistenceKey(restored);
+				const view = key === undefined ? undefined : this.#foldedDrafts.get(key);
+				if (key !== undefined) this.#foldedDrafts.delete(key);
 				if (!view || this.ctx.viewSession !== this.ctx.session) return;
 				view.replacedDraft.set(false);
 				this.#restoredDraft = view;
 			}).catch(err => logger.warn("restored draft presentation failed", { error: String(err) }));
 		}
+	}
+
+	/** The transcript drew `draft`, a draft a rewrite replaced, folded as `view` (live, or rebuilt during the rewrite). */
+	noteFoldedDraft(draft: AssistantMessage, view: AssistantView): void {
+		const key = sessionMessagePersistenceKey(draft);
+		if (key !== undefined) this.#foldedDrafts.set(key, view);
 	}
 
 	/**

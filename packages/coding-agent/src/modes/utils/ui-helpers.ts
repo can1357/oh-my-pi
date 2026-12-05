@@ -572,11 +572,14 @@ export class UiHelpers {
 			const message = messages[i]!;
 			if (message.role !== "toolResult") flushPendingUsage();
 			if (message.role === "assistant" && (message as AgentMessage & ReplacedDraftMarker).replacedDraft) {
-				// A draft `advisor.syncEnd` replaced: folded, the advisor note and the rewrite follow it.
-				ctx.presentAssistant(message, {
+				// A draft `advisor.syncEnd` replaced: folded, the advisor note and the rewrite follow it. A
+				// rewrite still running that never completes turns this row back into the reply.
+				const draft = ctx.presentAssistant(message, {
 					linkTargets: assistantMessageLinkTargets(message, linkTargets),
 					replacedDraft: true,
-				}).finalized.set(true);
+				});
+				draft.finalized.set(true);
+				ctx.eventController?.noteFoldedDraft(message, draft);
 				continue;
 			}
 			if (message.role === "assistant") {

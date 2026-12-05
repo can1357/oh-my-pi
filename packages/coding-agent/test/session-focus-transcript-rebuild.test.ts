@@ -21,6 +21,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SyncEndUpdate } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
@@ -164,6 +165,11 @@ interface SessionStub {
 	emitToolUpdate(event: ToolUpdate): Promise<void>;
 	emit(event: AgentSessionEvent): Promise<void>;
 	setLiveAssistant(message: AssistantMessage | null, results: ToolResultMessage[]): void;
+	/** `advisor.syncEnd` holds `message`: the agent streams it, listeners have not seen it. */
+	setHeldAssistant(message: AssistantMessage | null): void;
+	setMessages(next: AgentMessage[]): void;
+	/** Send a gate update to the `onSyncEnd` listener. */
+	notifySyncEnd(update: SyncEndUpdate): void;
 	stagePersistedCompletion(): () => void;
 }
 
@@ -178,6 +184,8 @@ function makeSession(
 	let persistence = Promise.resolve();
 	const activeToolUpdates = new Map<string, ToolUpdate>();
 	let liveMessage: AssistantMessage | null = null;
+	let heldMessage: AssistantMessage | null = null;
+	let syncEndListener: ((update: SyncEndUpdate) => void) | undefined;
 	let bufferedResults: ToolResultMessage[] = [];
 
 	const stub = {
@@ -194,7 +202,7 @@ function makeSession(
 		},
 		agent: {
 			get state() {
-				return { streamMessage: liveMessage };
+				return { streamMessage: heldMessage ?? liveMessage };
 			},
 			getPendingToolResults: () => bufferedResults,
 		},
@@ -202,6 +210,12 @@ function makeSession(
 			listener = next;
 			return () => {
 				if (listener === next) listener = undefined;
+			};
+		},
+		onSyncEnd(next: (update: SyncEndUpdate) => void) {
+			syncEndListener = next;
+			return () => {
+				if (syncEndListener === next) syncEndListener = undefined;
 			};
 		},
 		async settleInFlightMessagePersistence() {
@@ -230,6 +244,13 @@ function makeSession(
 			liveMessage = message;
 			bufferedResults = results;
 		},
+		setHeldAssistant: message => {
+			heldMessage = message;
+		},
+		setMessages: next => {
+			messages = next;
+		},
+		notifySyncEnd: update => syncEndListener?.(update),
 		stagePersistedCompletion: () => {
 			streaming = false;
 			const pending = Promise.withResolvers<void>();
@@ -852,5 +873,72 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const needle of ["FIRST_NOTE", "SECOND_NOTE", "FIRST_PROMPT", "SECOND_PROMPT"]) {
 			expect(count(ctx, needle)).toBe(1);
 		}
+	});
+});
+
+describe("advisor.syncEnd across a focus rebuild", () => {
+	const reply = (value: string, timestamp: number, extra: Partial<AssistantMessage> = {}): AssistantMessage => ({
+		role: "assistant",
+		content: value ? [text(value)] : [],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "stop",
+		usage,
+		timestamp,
+		...extra,
+	});
+
+	it("draws nothing of a held reply still streaming when the view returns from a subagent", async () => {
+		const main = makeSession([user("ASK", 1)], true);
+		// No reveal animation: anything restored would draw its whole text at once.
+		const { ctx, focus } = createFixture(main, undefined, { smoothStreaming: false });
+		await ctx.renderInitialMessages();
+		await focus.focusAgent("Worker");
+		// The agent streams the reply; the gate keeps it from every listener until its review decides.
+		main.setHeldAssistant(reply("HELD_TEXT", 2));
+		await focus.unfocus();
+
+		expect(rendered(ctx)).toContain("ASK");
+		expect(rendered(ctx)).not.toContain("HELD_TEXT");
+		expect(ctx.streamingMessage).toBeUndefined();
+	});
+
+	it("turns a draft a rebuild drew folded back into the reply when its rewrite fails, drawn once", async () => {
+		const draft = reply("DRAFT_REPLY", 2);
+		const main = makeSession([user("ship it?", 1)], true);
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		// The gate is the main session's: its updates reach the view while it shows that session.
+		Object.defineProperty(ctx, "session", { configurable: true, get: () => main.session });
+		ctx.eventController.subscribeToAgent();
+		main.notifySyncEnd({ phase: "revising", replacedDraft: draft });
+		await ctx.eventController.runSerialized(async () => {});
+
+		// Away and back mid-rewrite: the rebuild draws the draft folded, as the session's transcript has it.
+		main.setMessages([user("ship it?", 1), { ...draft, replacedDraft: true } as AgentMessage]);
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		expect(rendered(ctx)).toContain("Draft replaced after review");
+		expect(rendered(ctx)).not.toContain("DRAFT_REPLY");
+
+		// The rewrite fails; the gate shows the draft as written: the restore, then its own events.
+		await main.emit({ type: "message_start", message: reply("", 3) });
+		await main.emit({
+			type: "message_end",
+			message: reply("HALF_REWRITE", 3, { stopReason: "error", errorMessage: "rewrite failed" }),
+		});
+		main.notifySyncEnd({ phase: undefined, restoredDraft: draft });
+		await ctx.eventController.runSerialized(async () => {});
+		await main.emit({ type: "message_start", message: reply("", 2) });
+		await main.emit({ type: "message_end", message: { ...draft } });
+
+		const shown = rendered(ctx);
+		expect(shown).not.toContain("Draft replaced after review");
+		expect(count(ctx, "DRAFT_REPLY")).toBe(1);
+		// In the rebuilt row, ahead of the failed rewrite.
+		expect(shown.indexOf("DRAFT_REPLY")).toBeLessThan(shown.indexOf("HALF_REWRITE"));
+		// Its replayed end finished the row: nothing is left streaming for a later reply to displace.
+		expect(ctx.streaming).toBeUndefined();
 	});
 });

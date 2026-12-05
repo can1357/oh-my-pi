@@ -4,6 +4,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/ag
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, type RegistryEvent } from "../../registry/agent-registry";
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { ReplacedDraftMarker } from "../../session/session-context";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import { setRunStatus } from "../../utils/run-status";
 import type { InteractiveModeContext } from "../types";
@@ -315,6 +316,9 @@ export class SessionFocusController {
 			clearTerminalHistory: true,
 			onCommit: context => {
 				for (const message of context.messages) {
+					// A folded draft is not its reply shown: if the rewrite never completes, the draft's
+					// own events replay to unfold that row and finish it.
+					if ((message as AgentMessage & ReplacedDraftMarker).replacedDraft) continue;
 					const key = transcriptKey(message);
 					const colliding = replayed.get(key);
 					if (colliding) colliding.push(message);
