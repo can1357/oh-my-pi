@@ -268,14 +268,16 @@ mod platform {
 
 	use super::ProcessStatus;
 
-	/// macOS does not expose pidfds; identity is pinned via the kernel-reported
-	/// process start time so a recycled PID does not silently impersonate the
-	/// original target.
+	/// macOS does not expose pidfds; identity is pinned via the kernel's
+	/// per-boot unique process ID together with the kernel-reported start time
+	/// so a recycled PID does not silently impersonate the original target even
+	/// after a wall-clock step.
 	#[derive(Clone)]
 	pub struct Process {
 		pid:          i32,
 		start_tvsec:  u64,
 		start_tvusec: u64,
+		unique_id:    u64,
 	}
 
 	impl Process {
@@ -287,7 +289,15 @@ mod platform {
 			if i32::try_from(info.pbi_pid).ok()? != pid {
 				return None;
 			}
-			Some(Self { pid, start_tvsec: info.pbi_start_tvsec, start_tvusec: info.pbi_start_tvusec })
+			// Fail closed when the unique ID cannot be read so a handle never
+			// falls back to the wall-clock start time alone.
+			let unique_id = sys::unique_id(pid)?;
+			Some(Self {
+				pid,
+				start_tvsec: info.pbi_start_tvsec,
+				start_tvusec: info.pbi_start_tvusec,
+				unique_id,
+			})
 		}
 
 		pub const fn pid(&self) -> i32 {
@@ -336,10 +346,10 @@ mod platform {
 
 		pub fn kill(&self, signal: i32) -> bool {
 			// Re-validate identity right before signaling. There is no atomic
-			// "kill iff start_time matches" primitive on macOS, so a vanishingly
+			// "kill iff identity matches" primitive on macOS, so a vanishingly
 			// small window remains between this check and the syscall — but
-			// matching against the recorded `(pid, start_tvsec, start_tvusec)`
-			// triple eliminates the PID-reuse race in every practical case.
+			// matching against the recorded unique ID and start time eliminates
+			// the PID-reuse race even across a wall-clock step.
 			if self.live_bsdinfo().is_none() {
 				return false;
 			}
@@ -459,11 +469,14 @@ mod platform {
 		}
 
 		/// Returns the current `proc_bsdinfo` only if it still describes the same
-		/// process this reference was opened on — i.e. the start time has not
-		/// changed.
+		/// process this reference was opened on: both the kernel's unique process
+		/// ID and the start time still match.
 		fn live_bsdinfo(&self) -> Option<libc::proc_bsdinfo> {
 			let info = sys::bsdinfo(self.pid)?;
-			if info.pbi_start_tvsec == self.start_tvsec && info.pbi_start_tvusec == self.start_tvusec {
+			if info.pbi_start_tvsec == self.start_tvsec
+				&& info.pbi_start_tvusec == self.start_tvusec
+				&& sys::unique_id(self.pid) == Some(self.unique_id)
+			{
 				Some(info)
 			} else {
 				None
@@ -501,6 +514,41 @@ mod platform {
 			.filter(|pid| *pid > 0 && sys::executable_path(*pid, &mut path) == Some(target.as_bytes()))
 			.filter_map(Process::from_pid)
 			.collect()
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::process::Command;
+
+		use super::*;
+
+		#[test]
+		fn pin_tracks_live_child_and_rejects_mismatched_unique_id() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).expect("child pid fits in i32");
+			let process = Process::from_pid(child_pid).expect("pin live child");
+
+			assert_eq!(process.status(), ProcessStatus::Running);
+			assert!(process.live_bsdinfo().is_some());
+
+			// Same pid and wall-clock start time, different kernel unique ID
+			// (the state after PID reuse across a clock rollback).
+			let mut wrong_id = process.clone();
+			wrong_id.unique_id = wrong_id.unique_id.wrapping_add(1);
+			assert!(wrong_id.live_bsdinfo().is_none());
+			assert_eq!(wrong_id.status(), ProcessStatus::Exited);
+			assert!(!wrong_id.kill(0));
+
+			// Once the child exits and is reaped, the handle reads exited.
+			let _ = child.kill();
+			let _ = child.wait();
+			assert!(process.live_bsdinfo().is_none());
+			assert_eq!(process.status(), ProcessStatus::Exited);
+			assert!(!process.kill(0));
+		}
 	}
 }
 #[cfg(target_os = "windows")]

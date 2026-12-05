@@ -5,9 +5,10 @@
 //! conformance harnesses to clean up after each upstream test driver. A pid can
 //! be recycled between a scan and a signal; every signal here first pins the
 //! scanned process: on Linux through a pidfd plus a start-time recheck (the
-//! signal then cannot reach another process), on macOS through a start-time
-//! recheck immediately before `kill` (the remaining window is a pid wrapping
-//! around within microseconds).
+//! signal then cannot reach another process), on macOS through a recheck of
+//! the start time and the kernel's unique process id immediately before
+//! `kill` (the remaining window is a pid wrapping around within microseconds,
+//! and a wall-clock step cannot make a later process repeat the id).
 
 use std::{collections::HashMap, io};
 
@@ -19,20 +20,38 @@ use crate::bash::{Platform, Signal};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcInfo {
 	/// Process id.
-	pub pid:   i32,
+	pub pid:       i32,
 	/// Parent pid.
-	pub ppid:  i32,
+	pub ppid:      i32,
 	/// Process group.
-	pub pgid:  i32,
+	pub pgid:      i32,
 	/// Session; `-1` when the kernel does not say (a macOS zombie).
-	pub sid:   i32,
+	pub sid:       i32,
 	/// Scheduling state.
-	pub state: ProcState,
+	pub state:     ProcState,
 	/// Command name (`comm`).
-	pub name:  BString,
+	pub name:      BString,
 	/// Kernel start time in platform units (Linux clock ticks since boot,
 	/// macOS µs since the epoch); with `pid` it identifies the process.
-	pub start: u64,
+	pub start:     u64,
+	/// macOS: the kernel's unique process id (`PROC_PIDUNIQIDENTIFIERINFO`),
+	/// a count no other process of the boot shares, which a step of the wall
+	/// clock cannot make a later process repeat, as it can the start time.
+	/// `None` when the kernel would not say; such a process is never
+	/// signalled or taken into a [`family`]. Always `None` elsewhere, where
+	/// the start time and a pidfd pin the process.
+	pub unique_id: Option<u64>,
+}
+
+impl ProcInfo {
+	/// Whether this process, which a pid recorded as `child`'s parent names
+	/// now, started after `child`, so the pid is a recycled one: by the
+	/// kernel's fork numbers where both unique ids are known (macOS), else by
+	/// start time ([`omp_builtins::started_after`]).
+	#[must_use]
+	pub const fn started_after(&self, child: &Self) -> bool {
+		omp_builtins::started_after((self.unique_id, self.start), (child.unique_id, child.start))
+	}
 }
 
 /// Coarse scheduling state of a [`ProcInfo`].
@@ -120,6 +139,33 @@ pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 	sys::signal_pinned(p, i32::from(sig.number(Platform::current())))
 }
 
+/// Whether `a` and `b`, two scans of one pid, name the same process: the same
+/// start time and, on macOS, the same unique id, which must have been read.
+#[cfg(target_os = "macos")]
+fn same_process(a: &ProcInfo, b: &ProcInfo) -> bool {
+	a.start == b.start && a.unique_id.is_some() && a.unique_id == b.unique_id
+}
+
+/// Whether `a` and `b`, two scans of one pid, name the same process: the same
+/// start time. A pidfd pins the process where there is one (Linux).
+#[cfg(not(target_os = "macos"))]
+const fn same_process(a: &ProcInfo, b: &ProcInfo) -> bool {
+	a.start == b.start
+}
+
+/// Whether `leader` was forked no later than `member`. On macOS the kernel's
+/// unique ids count forks, so a wall-clock step cannot reorder them; both ids
+/// must have been read.
+#[cfg(target_os = "macos")]
+const fn forked_no_later(leader: &ProcInfo, member: &ProcInfo) -> bool {
+	matches!((leader.unique_id, member.unique_id), (Some(a), Some(b)) if a <= b)
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn forked_no_later(_leader: &ProcInfo, _member: &ProcInfo) -> bool {
+	true
+}
+
 /// `roots` and every process descended from them in `table`, a snapshot of
 /// the process table.
 ///
@@ -131,10 +177,11 @@ pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 /// parent links still hold.
 ///
 /// A root counts only while its pid still names the process scanned (same
-/// start time). A group or session member must have started no earlier than
-/// its leader (an older process with that id is in a group or session of a
-/// recycled pid), and the caller's own process, group and session are never
-/// taken in.
+/// start time and, on macOS, same unique id). A group or session member must
+/// have started no earlier than its leader (an older process with that id is
+/// in a group or session of a recycled pid; on macOS it must also have been
+/// forked no later, by unique id), and the caller's own process, group and
+/// session are never taken in.
 pub fn family(table: &[ProcInfo], roots: &[ProcInfo]) -> Vec<ProcInfo> {
 	let me = std::process::id() as i32;
 	// SAFETY: plain syscalls without pointer arguments.
@@ -154,7 +201,7 @@ pub fn family(table: &[ProcInfo], roots: &[ProcInfo]) -> Vec<ProcInfo> {
 	let mut taken = vec![false; table.len()];
 	let mut queue = Vec::new();
 	for (i, p) in table.iter().enumerate() {
-		if p.pid != me && roots.iter().any(|r| r.pid == p.pid && r.start == p.start) {
+		if p.pid != me && roots.iter().any(|r| r.pid == p.pid && same_process(r, p)) {
 			taken[i] = true;
 			queue.push(i);
 		}
@@ -166,7 +213,11 @@ pub fn family(table: &[ProcInfo], roots: &[ProcInfo]) -> Vec<ProcInfo> {
 			.filter_map(|index| index.get(&leader.pid))
 			.flatten();
 		for &j in linked {
-			if !taken[j] && table[j].pid != me && table[j].start >= leader.start {
+			if !taken[j]
+				&& table[j].pid != me
+				&& table[j].start >= leader.start
+				&& forked_no_later(leader, &table[j])
+			{
 				taken[j] = true;
 				queue.push(j);
 			}
@@ -246,6 +297,7 @@ fn parse_stat(pid: i32, line: &[u8]) -> Option<ProcInfo> {
 		state,
 		name: BString::from(comm),
 		start: num(fields.get(19)?)?,
+		unique_id: None,
 	})
 }
 
@@ -433,6 +485,7 @@ mod sys {
 				.pbi_start_tvsec
 				.saturating_mul(1_000_000)
 				.saturating_add(bi.pbi_start_tvusec),
+			unique_id: omp_builtins::proc_sys::unique_id(pid),
 		})
 	}
 
@@ -444,7 +497,12 @@ mod sys {
 	}
 
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
-		if info(p.pid).is_none_or(|now| now.start != p.start) {
+		// Fail closed: a scan that could not read the unique id never pins.
+		let Some(unique_id) = p.unique_id else {
+			return Ok(false);
+		};
+		let same = |now: ProcInfo| now.start == p.start && now.unique_id == Some(unique_id);
+		if !info(p.pid).is_some_and(same) {
 			return Ok(false);
 		}
 		// SAFETY: plain syscall without pointer arguments.
@@ -522,5 +580,75 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn pinned_signal_skips_a_process_whose_unique_id_changed() {
+		let mut child = std::process::Command::new("/bin/sleep")
+			.arg("5")
+			.spawn()
+			.unwrap();
+		let p = info(child.id() as i32).unwrap();
+		assert!(p.unique_id.is_some(), "the kernel names a running process's unique id");
+
+		// The same pid and start time with another unique id: the state after
+		// a pid is reused when the clock was set back.
+		let mut impostor = p.clone();
+		impostor.unique_id = p.unique_id.map(|id| id.wrapping_add(1));
+		assert!(!signal_pinned(&impostor, Signal::Kill).unwrap(), "impostor id is not signalled");
+		// A scan that could not read the id never signals.
+		let mut unread = p.clone();
+		unread.unique_id = None;
+		assert!(!signal_pinned(&unread, Signal::Kill).unwrap(), "an unread id is not signalled");
+		assert!(child.try_wait().unwrap().is_none());
+
+		assert!(signal_pinned(&p, Signal::Kill).unwrap());
+		let status = child.wait().unwrap();
+		assert!(!status.success());
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn family_takes_a_root_and_a_member_only_by_unique_id() {
+		let mut child = std::process::Command::new("/bin/sleep")
+			.arg("5")
+			.spawn()
+			.unwrap();
+		let leader = info(child.id() as i32).unwrap();
+		// A member of the leader's process group, started and forked after it.
+		let mut member = leader.clone();
+		member.pid = leader.pid.saturating_add(1_000_000);
+		member.ppid = 1;
+		member.pgid = leader.pid;
+		member.sid = -1;
+		member.start = leader.start + 1;
+		member.unique_id = leader.unique_id.map(|id| id + 1);
+		let pids = |taken: Vec<ProcInfo>| taken.iter().map(|p| p.pid).collect::<Vec<_>>();
+		let table = [leader.clone(), member.clone()];
+		let roots = std::slice::from_ref(&leader);
+		assert_eq!(pids(family(&table, roots)), [leader.pid, member.pid]);
+
+		// A root whose pid now names another process (another unique id, the
+		// same start time) or whose id was never read takes in nothing.
+		let mut impostor = leader.clone();
+		impostor.unique_id = leader.unique_id.map(|id| id.wrapping_add(1));
+		assert!(family(&table, &[impostor]).is_empty());
+		let mut unread = leader.clone();
+		unread.unique_id = None;
+		assert!(family(&table, &[unread]).is_empty());
+
+		// A member forked before its leader is not taken in, though a step of
+		// the wall clock gave it a later start time; nor is one whose id was
+		// never read.
+		let mut older = member.clone();
+		older.unique_id = leader.unique_id.map(|id| id.saturating_sub(1));
+		assert_eq!(pids(family(&[leader.clone(), older], roots)), [leader.pid]);
+		let mut unread = member;
+		unread.unique_id = None;
+		assert_eq!(pids(family(&[leader.clone(), unread], roots)), [leader.pid]);
+
+		child.kill().unwrap();
+		child.wait().unwrap();
 	}
 }
