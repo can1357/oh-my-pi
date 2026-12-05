@@ -1940,6 +1940,9 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		let argv = match handshake::read_secluded_args(&mut streams.reader, &io.fs, &io.cwd, opts.max_alloc) {
 			Ok(argv) => argv,
 			Err(err) => {
+				if io.host_cancel.load(Ordering::Relaxed) {
+					return cancelled_exit(&startup, &Stats::default());
+				}
 				report(&startup, &err);
 				startup.finish(err.code, err.site, &Stats::default(), false);
 				return err.code;
@@ -2026,6 +2029,10 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 			return killed_exit(&logger, logger.role(), &Stats::default());
 		}
 		Err(err) => {
+			if io.host_cancel.load(Ordering::Relaxed) {
+				*lock(&sink_writer) = None;
+				return cancelled_exit(&logger, &Stats::default());
+			}
 			report(&logger, &err);
 			logger.finish(err.code, err.site, &Stats::default(), false);
 			*lock(&sink_writer) = None;
