@@ -9,7 +9,7 @@ import { toWireEvent } from "@oh-my-pi/pi-coding-agent/session/loop-end-wire";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ReplacedDraftMarker } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SyncEndPhase } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
+import type { SyncEndPhase, SyncEndUpdate } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
 import { createTestRegistry, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
@@ -226,13 +226,16 @@ for (const [name, setup] of [
 ] as const) {
 	it(`shows the draft as written after ${name}, live and on reload`, async () => {
 		const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
-		const { session, agent, phase, shownReplies } = gateSession({
+		const { session, agent, events, phase, shownReplies } = gateSession({
 			sessionManager,
 			primary: { responses: [...setup.responses], handler: { content: ["unexpected"] } },
 			advisor: { responses: [advise("a1", "WRONG_CLAIM", "blocker")], handler: { content: [] } },
 			stalls: new Map(setup.stalls),
 			settings: { "retry.enabled": false },
 		});
+		/** Gate updates, each with how many events listeners had received by then. */
+		const updates: { update: SyncEndUpdate; at: number }[] = [];
+		session.onSyncEnd(update => updates.push({ update, at: events.length }));
 		const revising = phase("revising");
 		const prompted = session.prompt("answer").catch(() => {});
 		await revising;
@@ -244,6 +247,19 @@ for (const [name, setup] of [
 		await session.waitForIdle();
 
 		expect(shownReplies().map(textOf)).toContain("DRAFT_TEXT");
+		// The TUI unfolds the row it drew for the replaced draft: the restore names that same draft,
+		// ahead of the draft's replayed events.
+		const replaced = updates.find(({ update }) => update.replacedDraft)?.update.replacedDraft;
+		const restored = updates.find(({ update }) => update.restoredDraft);
+		expect(replaced).toBeDefined();
+		expect(restored?.update.restoredDraft).toBe(replaced!);
+		const draftEnd = events.findIndex(
+			event =>
+				event.type === "message_end" &&
+				event.message.role === "assistant" &&
+				textOf(event.message) === "DRAFT_TEXT",
+		);
+		expect(restored!.at).toBeLessThanOrEqual(draftEnd);
 		const transcript = (await reopened(sessionManager)).buildSessionContext({ transcript: true }).messages;
 		const draft = transcript.find(message => textOf(message) === "DRAFT_TEXT") as AgentMessage & ReplacedDraftMarker;
 		expect(draft).toBeDefined();

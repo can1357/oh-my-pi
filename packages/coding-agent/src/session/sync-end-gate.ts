@@ -24,10 +24,15 @@ import { sessionMessagePersistenceKey } from "./turn-persistence";
 /** What the working row says while a reply is held: written, reviewed, or rewritten. */
 export type SyncEndPhase = "writing" | "reviewing" | "revising";
 
-/** A gate change: the phase (undefined once the reply shows) and, on a rewrite, the replaced draft. */
+/**
+ * A gate change: the phase (undefined once the reply shows) and, on a rewrite, the replaced draft.
+ * A rewrite that never completed names its draft as `restoredDraft`: the draft's own events replay
+ * right after, showing it as written.
+ */
 export interface SyncEndUpdate {
 	readonly phase: SyncEndPhase | undefined;
 	readonly replacedDraft?: AssistantMessage;
+	readonly restoredDraft?: AssistantMessage;
 }
 
 /** A final reply waiting for its review. */
@@ -234,8 +239,13 @@ export class SyncEndGate {
 		if (revising) {
 			this.#revising = undefined;
 			if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
-			this.setPhase(undefined);
-			if (revising.generation === this.#host.generation()) this.#host.replay(revising.events);
+			this.#phase = undefined;
+			if (revising.generation === this.#host.generation()) {
+				this.#notify({ phase: undefined, restoredDraft: revising.draft });
+				this.#host.replay(revising.events);
+			} else {
+				this.#notify({ phase: undefined });
+			}
 		}
 		const shown = this.shown(messages);
 		this.#replacedKeys.clear();

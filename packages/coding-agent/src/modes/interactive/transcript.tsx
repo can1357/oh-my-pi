@@ -423,7 +423,7 @@ export class TranscriptPresenter {
 					view.model.spoken === options?.spoken &&
 					view.model.proseOnlyThinking === display.proseOnlyThinking.peek() &&
 					// A draft folds only in a row drawn as one; a draft shown as the reply is not that row.
-					!!view.model.replacedDraft === replacedDraft &&
+					view.replacedDraft.peek() === replacedDraft &&
 					!!(candidate as EntryTagged)[kAssistantReaction] === !!reactionTarget &&
 					Bun.deepEquals(view.message.peek(), message, true) &&
 					Bun.deepEquals(view.linkTargets.peek(), linkTargets)
@@ -470,6 +470,7 @@ export class TranscriptPresenter {
 			rewound: signal(false),
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
+			replacedDraft: signal(replacedDraft),
 			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
@@ -516,7 +517,7 @@ export class TranscriptPresenter {
 				return this.#host.viewSession.extensionRunner?.getAssistantThinkingRenderers() ?? [];
 			},
 			...(options?.contentOffset !== undefined ? { contentOffset: options.contentOffset } : {}),
-			...(replacedDraft ? { replacedDraft: true, expandDraft: display.toolOutputExpanded } : {}),
+			...(replacedDraft ? { replacedDraft: signals.replacedDraft, expandDraft: display.toolOutputExpanded } : {}),
 			// A reply reacts only on the prompt right above it; a later one keeps its opening emoji.
 			...(reaction
 				? {
@@ -538,8 +539,13 @@ export class TranscriptPresenter {
 		let sawFinal = message !== undefined;
 		let finalRecovery = message?.retryRecovery;
 		const factory = () => {
-			// A draft already in scrollback opens or folds there too.
-			if (replacedDraft) this.#watchPresentation(() => view.block, display.toolOutputExpanded);
+			// A draft already in scrollback opens, folds, or turns into the reply there too.
+			if (replacedDraft) {
+				this.#watchPresentation(
+					() => view.block,
+					() => (signals.replacedDraft() ? display.toolOutputExpanded() : "reply"),
+				);
+			}
 			// The reply settles once nothing streams into it any more.
 			effect(() => {
 				if (!signals.finalized()) return;
