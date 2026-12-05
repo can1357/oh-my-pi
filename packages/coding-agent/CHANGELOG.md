@@ -36,8 +36,7 @@
 - Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a subagent can still reuse a tab its parent opened, as it is ([#21676](https://github.com/can1357/oh-my-pi/pull/21676) by [@will-bogusz](https://github.com/will-bogusz))
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
-- Fixed an Auto-Learn capture turn looping forever in the background when the model kept repeating the same `learn`/`manage_skill` call; the tool-call loop guard (`model.toolCallLoopGuard.*`) now stops the capture ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
-- Fixed Auto-Learn capture running indefinitely in the background. Repeated tool calls can stop capture early, and each capture stops after at most ten model turns even when the calls change ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
+- Fixed Auto-Learn capture running indefinitely in the background: each capture stops after `autolearn.maxTurns` model requests (default 10), or earlier when it keeps repeating a tool call, and shows a notice saying why ([#21828](https://github.com/can1357/oh-my-pi/issues/21828))
 
 ## [19.4.4] - 2026-12-04
 
