@@ -26,7 +26,7 @@ import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgLaunchEnabled, cfgWaitMaxMs, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
@@ -707,9 +707,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/**
 	 * The window a wait blocks with nothing new before it returns, and the top
 	 * window its elapsed report promises the next wait; `undefined` when only
-	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
-	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * news ends it. A job or service wait follows `wait.idleTimeout`, its ladder
+	 * capped by `wait.maxMs` (`0` means no window). A reply or parent wait always
+	 * takes the plain ladder. It also ends once no agent asked can still answer.
 	 */
 	#idleSpan(
 		replyWait: boolean,
@@ -719,9 +719,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout };
+		const maxMs = replyWait ? WAIT_TOP_MAX_MS : cfgWaitMaxMs.get(this.session.settings);
+		if (maxMs === 0) return undefined;
 		const rung = streak || (this.#endTurn && jobCount > 0) ? WAIT_TOP_RUNG : 0;
-		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
-		return { ms: rung === WAIT_TOP_RUNG ? topMs : WAIT_LADDER_MS[rung], topMs };
+		const topMs = Math.min(waitTopMs(this.session.getPromptCacheEntry?.()), maxMs);
+		return { ms: rung === WAIT_TOP_RUNG ? topMs : Math.min(WAIT_LADDER_MS[rung], maxMs), topMs };
 	}
 
 	/**
