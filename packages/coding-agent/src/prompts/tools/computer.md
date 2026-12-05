@@ -71,6 +71,9 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - On macOS `computer.apps.open(fileFolderOrUrl, {app?, reveal?})` opens a document, folder or URL
     in its default app (or `app`) behind the user's app, in one call;
     `reveal: true` instead shows the file or folder selected in Finder, which comes to the front. A relative path resolves against the session's folder.
+  - An app that activates itself, as some do whenever they show a window, comes forward anyway.
+    On macOS, when an open without `activate` or `reveal` returns with the opened app in front of the app in front when it started,
+    the result's `inFrontOf` is that app's pid and the run output names both; a script opening several items checks it after each open.
 - `await computer.display(id | "active" | "all")` returns a live display target with screenshot/zoom/input helpers and its own coordinate frame.
   - Full screenshots reselect `"active"`; later input/zoom stay pinned to that delivered frame.
   - Keyboard input refuses a focused window on another monitor.

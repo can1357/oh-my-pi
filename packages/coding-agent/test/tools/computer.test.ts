@@ -3279,6 +3279,28 @@ describe("menu.items beneath a named menu", () => {
 	});
 });
 
+describe("apps.open of an app that comes forward by itself", () => {
+	it("returns the pid of the app it came in front of and names both in the run output", async () => {
+		const native = new FakeNativeSession();
+		const user = { ...windowFixture, id: "7", app: "Tern", pid: 300, focused: false };
+		native.listWindows = async () => [windowFixture, user];
+		let inFrontOf: number | undefined = 300;
+		native.openApplication = async () => ({
+			...(await native.listApplications())[0]!,
+			window: windowFixture,
+			inFrontOf,
+		});
+		const code = 'return (await desktop.apps.open("test.editor")).inFrontOf;';
+		const forward = await worker(native).run(code);
+		expect(payloadOf(forward).returnValue).toBe(300);
+		expect(textsOf(forward)).toEqual([expect.stringContaining("`Editor` came in front of `Tern`")]);
+		inFrontOf = undefined;
+		const behind = await worker(native).run(code);
+		expect(payloadOf(behind).returnValue).toBeUndefined();
+		expect(textsOf(behind)).toEqual([]);
+	});
+});
+
 describe("computer.takeover opt-in modes, where omp decides", () => {
 	/** Records each input call as `method:target:delivery`; window 42 holds input focus while `front` is set. */
 	class DecidingSession extends FakeNativeSession {
