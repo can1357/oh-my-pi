@@ -81,32 +81,53 @@ const C_CATEGORY_ENV: Readonly<Record<string, string>> = {
 
 let linuxAgentLocale: Readonly<Record<string, string>> | undefined;
 
+function localeLoads(locale: string, name: string): boolean {
+	try {
+		return Bun.spawnSync([locale], {
+			env: { ...Bun.env, LC_ALL: name },
+			stderr: "ignore",
+			timeout: 1_000,
+		}).success;
+	} catch {
+		return false;
+	}
+}
+
 /** Discover the ordinary Linux default once, not for every agent command. */
 function resolveLinuxAgentLocale(): Readonly<Record<string, string>> {
 	const locale = $which("locale");
 	if (locale) {
-		const result = Bun.spawnSync([locale, "-a"], {
-			env: { ...Bun.env, LC_ALL: "C" },
-			stderr: "ignore",
-			timeout: 1_000,
-		});
-		if (result.success) {
-			const installed = result.stdout.toString().trim().split("\n");
+		let installed: string[] | undefined;
+		try {
+			const result = Bun.spawnSync([locale, "-a"], {
+				env: { ...Bun.env, LC_ALL: "C" },
+				stderr: "ignore",
+				timeout: 1_000,
+			});
+			if (result.success) installed = result.stdout.toString().trim().split("\n");
+		} catch {
+			// The optional probe must never prevent ordinary agent commands.
+		}
+		if (installed) {
 			if (installed.some(name => /^C\.UTF-?8$/i.test(name))) return AGENT_LOCALE_ENV;
 			const utf8 =
 				installed.find(name => /^en_US\.UTF-?8$/i.test(name)) ??
 				installed.find(name => /\.UTF-?8(?:@|$)/i.test(name));
-			if (!utf8) return { LANG: "C", LC_ALL: "C" };
-			return {
-				...C_CATEGORY_ENV,
-				LC_CTYPE: utf8,
-				LC_ADDRESS: "C",
-				LC_IDENTIFICATION: "C",
-				LC_MEASUREMENT: "C",
-				LC_NAME: "C",
-				LC_PAPER: "C",
-				LC_TELEPHONE: "C",
-			};
+			if (utf8) {
+				return {
+					...C_CATEGORY_ENV,
+					LC_CTYPE: utf8,
+					LC_ADDRESS: "C",
+					LC_IDENTIFICATION: "C",
+					LC_MEASUREMENT: "C",
+					LC_NAME: "C",
+					LC_PAPER: "C",
+					LC_TELEPHONE: "C",
+				};
+			}
+			// glibc's inventory does not enumerate LOCPATH; verify loadability.
+			if (localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
+			return { LANG: "C", LC_ALL: "C" };
 		}
 	}
 	// No locale inventory (e.g. a minimal container): keep the standard default.
