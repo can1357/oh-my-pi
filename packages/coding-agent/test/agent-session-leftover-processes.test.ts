@@ -1,6 +1,8 @@
 import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import type { Agent } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
@@ -9,6 +11,7 @@ import { cfgBashReapBackground } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { LeftoverProcessTracker } from "@oh-my-pi/pi-coding-agent/session/leftover-processes";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -241,6 +244,106 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
+	});
+
+	it("leaves out what a running async job starts while the services are listed", async () => {
+		const session = createSession();
+		const sessionId = sessionManager.getSessionId();
+		const settings = session.settings;
+		const reminders: string[] = [];
+		const jobs = new AsyncJobManager({});
+		const stop = new AbortController();
+		let jobPids: () => readonly number[] = () => [];
+		// Each sleep outlives a process-table scan, so one started during the service listing is still there after it.
+		const loop = "while :; do /bin/sleep 2; done";
+		jobs.register(
+			"bash",
+			"watcher",
+			async ({ jobId }) => {
+				// As the bash tool runs an async job: its own `:async:` shell, tagged with the session.
+				await executeBash(loop, {
+					cwd: harness.cwd,
+					sessionKey: `${sessionId}:async:${jobId}`,
+					env: { [BASH_SESSION_ENV]: bashSessionTag(sessionId) },
+					signal: stop.signal,
+					onStart: probe => {
+						jobPids = probe;
+					},
+				});
+				return "stopped";
+			},
+			{ process: { command: loop, cwd: harness.cwd, pids: () => jobPids() } },
+		);
+		try {
+			// A real leftover makes the tracker consult the services.
+			await runTagged("/bin/sleep 306 >/dev/null 2>&1 &");
+			const leftover = await pidOf("/bin/sleep 306");
+			await waitFor(() => jobPids().length > 0, "the watcher's first sleep");
+			// The daemon answers once the watcher has replaced the sleep it ran when the listing began.
+			vi.spyOn(services, "listServices").mockImplementation(async () => {
+				const before = jobPids()[0];
+				await waitFor(() => (jobPids()[0] ?? before) !== before, "the watcher's next sleep");
+				return [];
+			});
+			const tracker = new LeftoverProcessTracker({
+				agent: {
+					appendMessage: (message: { content: TextContent[] }) => reminders.push(message.content[0].text),
+				} as unknown as Agent,
+				sessionManager: { getSessionId: () => sessionId, appendMessage: () => {} } as unknown as SessionManager,
+				settings,
+				agentKind: () => "main",
+				asyncJobManager: () => jobs,
+				toolSession: () => ({ cwd: harness.cwd, getSessionId: () => sessionId }) as ToolSession,
+			});
+
+			expect(await tracker.remind()).toBe(true);
+			expect(reminders).toHaveLength(1);
+			expect(reminders[0]).toContain(`pid ${leftover} (&,`);
+			expect(reminders[0]).not.toContain("`/bin/sleep 2`");
+			expect(await tracker.remind()).toBe(false);
+		} finally {
+			stop.abort();
+			await jobs.dispose();
+			await session.dispose();
+		}
+	}, 30_000);
+
+	it("leaves out a child a running async job starts during the process-table scan", async () => {
+		const session = createSession();
+		const sessionId = sessionManager.getSessionId();
+		const reminders: string[] = [];
+		// Above 2^31 - 1: no process can have these pids, so nothing could ever signal a real one.
+		const started = { pid: 2 ** 31 + 1, command: "/bin/sleep 2", startedAt: Date.now(), kind: "&" as const };
+		const leftover = { pid: 2 ** 31 + 2, command: "/bin/sleep 306", startedAt: Date.now(), kind: "&" as const };
+		let jobPids: number[] = [];
+		const jobs = {
+			getAllJobs: () => [{ status: "running", process: { pids: () => jobPids } }],
+		} as unknown as AsyncJobManager;
+		const scan = vi.spyOn(sessionProcessesModule, "listLeftoverProcesses").mockImplementation(() => {
+			// The watcher starts its next child while the table is read: the scan sees it, the job's pids read before it did not.
+			jobPids = [started.pid];
+			return [started, leftover];
+		});
+		try {
+			const tracker = new LeftoverProcessTracker({
+				agent: {
+					appendMessage: (message: { content: TextContent[] }) => reminders.push(message.content[0].text),
+				} as unknown as Agent,
+				sessionManager: { getSessionId: () => sessionId, appendMessage: () => {} } as unknown as SessionManager,
+				settings: session.settings,
+				agentKind: () => "main",
+				asyncJobManager: () => jobs,
+				toolSession: () => undefined,
+			});
+
+			expect(await tracker.remind()).toBe(true);
+			expect(scan).toHaveBeenCalledTimes(1);
+			expect(reminders[0]).toContain(`pid ${leftover.pid} (&,`);
+			expect(reminders[0]).not.toContain(`pid ${started.pid}`);
+		} finally {
+			scan.mockRestore();
+			await session.dispose();
+		}
 	});
 
 	it("does not remind subagents", async () => {
