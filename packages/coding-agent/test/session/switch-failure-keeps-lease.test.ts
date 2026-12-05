@@ -4,7 +4,8 @@
  * - target with a missing or malformed header;
  * - refused switch to another project's session (both without `onCwdChange` and when `onCwdChange` returns `false`);
  * - target whose saved model cannot be restored;
- * - a host's `onModelFallback` that throws after a switch to another session has otherwise succeeded.
+ * - a host's `onModelFallback` that throws after a switch to another session has otherwise succeeded;
+ * - a switch that a same-session reload started and did not await, refused after the reload committed.
  * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
@@ -484,6 +485,66 @@ describe("switchSession failure keeps the current session's lease", () => {
 			ownedBefore: true,
 			previousOwnedAfter: false,
 			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("keeps the lease when a switch a reload started is refused after the reload commits", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-reload-nested-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The session-switch reconciler runs inside the reload, before it commits. On its first call it starts a
+		// switch to another project's session and does not await it: it returns once that switch has opened the
+		// target and waits in `onCwdChange`, so the reload commits while the manager stands on the target.
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const gate = gatedHook<boolean>();
+		let nested: Promise<boolean> | undefined;
+		session.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			nested = session.switchSession(target.file, { onCwdChange: gate.hook });
+			await gate.reached;
+		});
+		const reloaded = await session.switchSession(currentFile);
+		const ownedWhileNestedWaits = isSessionLeaseHeld(currentId);
+		gate.answer(false);
+		const nestedSwitched = await nested;
+		const sessionId = session.sessionId;
+		const sessionFile = session.sessionFile;
+		const ownedAfter = isSessionLeaseHeld(currentId);
+		const otherProcessClaim = await probeOtherProcessClaim(temp, currentId, currentFile);
+		// One holder: the dispose gives up the only claim this process keeps on the session.
+		await session.dispose();
+		sessions.pop();
+
+		expect({
+			reloaded,
+			nestedSwitched,
+			sessionId,
+			sessionFile,
+			ownedBefore,
+			ownedWhileNestedWaits,
+			ownedAfter,
+			otherProcessClaim,
+			ownedAfterDispose: isSessionLeaseHeld(currentId),
+			claimAfterDispose: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			reloaded: true,
+			nestedSwitched: false,
+			sessionId: currentId,
+			sessionFile: currentFile,
+			ownedBefore: true,
+			ownedWhileNestedWaits: true,
+			ownedAfter: true,
+			otherProcessClaim: "refused",
+			ownedAfterDispose: false,
+			claimAfterDispose: "claimed",
 		});
 	});
 
