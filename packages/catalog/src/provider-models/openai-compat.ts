@@ -1746,6 +1746,88 @@ export function firepassModelManagerOptions(_config?: ProviderConfig): ModelMana
 	return { providerId: "firepass" };
 }
 
+/**
+ * Fireworks Nexus serves `GET /v1/serverless/models` per account: only the models
+ * the plan may call (Pro/Team: the `auto` router; Enterprise: open models too).
+ * Each row's `usage_identifier` is the id the gateway accepts. Any failure returns null.
+ */
+async function fetchFireworksNexusModels(
+	baseUrl: string,
+	apiKey: string,
+	bundledReferences: (id: string) => ModelSpec<"openai-completions"> | undefined,
+	config?: ProviderConfig,
+): Promise<ModelSpec<"openai-completions">[] | null> {
+	let origin: string;
+	try {
+		origin = new URL(baseUrl).origin;
+	} catch {
+		return null;
+	}
+	const fetchImpl = discoveryFetch(config?.fetch);
+	const collected = new Map<string, ModelSpec<"openai-completions">>();
+	let pageToken = "";
+	for (let page = 0; page < 25; page++) {
+		const url = new URL(`${origin}/v1/serverless/models`);
+		if (pageToken) url.searchParams.set("pageToken", pageToken);
+		let payload: unknown;
+		try {
+			const response = await fetchImpl(url.toString(), {
+				method: "GET",
+				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+			});
+			if (!response.ok) return null;
+			payload = await response.json();
+		} catch {
+			return null;
+		}
+		if (!isRecord(payload)) return null;
+		for (const record of Array.isArray(payload.data) ? payload.data : []) {
+			if (!isRecord(record)) continue;
+			const id = [record.usage_identifier, record.name, record.id].find(
+				(value): value is string => typeof value === "string" && value.length > 0,
+			);
+			if (!id || collected.has(id)) continue;
+			const reference = bundledReferences(id);
+			const modalities = Array.isArray(record.input_modalities) ? record.input_modalities : undefined;
+			collected.set(id, {
+				...reference,
+				id,
+				name: toModelName(record.display_name, reference?.name ?? id),
+				api: "openai-completions",
+				provider: "fireworks-nexus",
+				baseUrl,
+				reasoning: reference?.reasoning ?? true,
+				input: modalities
+					? modalities.includes("image")
+						? ["text", "image"]
+						: ["text"]
+					: (reference?.input ?? ["text"]),
+				cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: toPositiveNumber(record.context_length, reference?.contextWindow ?? null),
+				maxTokens: reference?.maxTokens ?? null,
+				...(toBoolean(record.supports_tools) === false ? { supportsTools: false } : {}),
+			});
+		}
+		pageToken = typeof payload.nextPageToken === "string" ? payload.nextPageToken : "";
+		if (!pageToken) break;
+	}
+	return Array.from(collected.values());
+}
+
+export function fireworksNexusModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const apiKey = config?.apiKey;
+	const bundledReferences = createReferenceResolver(() =>
+		createBundledReferenceMap<"openai-completions">("fireworks-nexus"),
+	);
+	const baseUrl = config?.baseUrl ?? "https://api.fireworks.ai/inference/v1";
+	return {
+		providerId: "fireworks-nexus",
+		...(apiKey && {
+			fetchDynamicModels: () => fetchFireworksNexusModels(baseUrl, apiKey, bundledReferences, config),
+		}),
+	};
+}
+
 const CLINEPASS_FALLBACK_CONTEXT_WINDOW = 128_000;
 const CLINEPASS_FALLBACK_MAX_TOKENS = 8_192;
 

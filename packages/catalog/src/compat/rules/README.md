@@ -400,7 +400,7 @@ auth "anthropic" {
         credential {
             access "access_token"                // dot path; `claim="a|b"` reads JWT claims; `literal="…"` pins a value
             refresh "refresh_token"
-            expires "seconds" path="expires_in" from="created_at" skew-ms=300000 fallback-ms=3600000   // or `expires "jwt" fallback-ms=N` / `expires "never"`
+            expires "seconds" path="expires_in" from="created_at" skew-ms=300000 fallback-ms=3600000   // or `expires "jwt" fallback-ms=N` / `expires "timestamp" path="expire_time"` (RFC 3339) / `expires "never"`
             refresh-expires-in "refresh_token_expires_in"   // seconds until the refresh token ends → `refreshExpires`
             email "account.email_address"        // also account-id, org-id, org-name, project-id, api-endpoint, enterprise-url, scope
         }
