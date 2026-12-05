@@ -22,10 +22,11 @@
  * The Hindsight refresh path filters source memories with `all_strict` tag
  * matching against the model's tags. A seed tagged with something we never
  * write at retain time will refresh empty. Therefore seed tags MUST be a
- * subset of the tags actually attached by `retainSession` / `enqueueRetain`
- * for the active scoping mode. In `per-project-tagged` we only carry
- * `project:<cwd>`; do not invent new tag axes here without first wiring the
- * retain side to emit them.
+ * subset of the tags actually attached by `retainSession` (`full-session`
+ * mode), `#retainSinceMarker` (`last-turn` mode), and `enqueueRetain` for the
+ * active scoping mode. In `per-project-tagged` we only carry `project:<cwd>`;
+ * do not invent new tag axes here without first wiring the retain side to emit
+ * them.
  *
  * Seed tags are baked from `seeds.json` plus, for `projectTagged: true`
  * entries, the active scope's `retainTags` (i.e. `project:<cwd>`). In

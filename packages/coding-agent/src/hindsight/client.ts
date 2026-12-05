@@ -726,3 +726,19 @@ export function createHindsightClient(config: HindsightConfig & { hindsightApiUr
 		},
 	});
 }
+
+/**
+ * The server `config` names, as a record written to the session names it: `hindsight.apiUrl`
+ * parsed, without its userinfo, query and fragment, where a key can sit, and without one
+ * trailing `/`. Null without `hindsight.apiUrl` or when it does not parse.
+ */
+export function hindsightRecordedServer(config: HindsightConfig): string | null {
+	if (config.hindsightApiUrl === null) return null;
+	const url = URL.parse(config.hindsightApiUrl);
+	if (!url) return null;
+	url.username = "";
+	url.password = "";
+	url.search = "";
+	url.hash = "";
+	return url.href.endsWith("/") ? url.href.slice(0, -1) : url.href;
+}

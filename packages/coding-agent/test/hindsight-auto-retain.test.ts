@@ -52,12 +52,18 @@ class GatedHindsightApi extends HindsightApi {
 
 /** `priorTurns`: turns the transcript holds before the state starts tracking (a resumed session). */
 function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: HindsightSessionState, priorTurns = 0) {
-	const entries: unknown[] = [];
+	const entries: { id: string }[] = [];
+	/** Appends `entry` under a fresh id, as the session manager does. */
+	const append = (entry: object): string => {
+		const id = `entry-${entries.length + 1}`;
+		entries.push({ ...entry, id });
+		return id;
+	};
 	let turn = 0;
 	const addTurn = () => {
 		turn++;
-		entries.push({ type: "message", message: { role: "user", content: `question ${turn}` } });
-		entries.push({
+		append({ type: "message", message: { role: "user", content: `question ${turn}` } });
+		append({
 			type: "message",
 			message: { role: "assistant", content: [{ type: "text", text: `answer ${turn}` }] },
 		});
@@ -66,7 +72,12 @@ function makeHarness(overrides: Partial<HindsightConfig> = {}, aliasOf?: Hindsig
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	let owner: HindsightSessionState | undefined;
 	const session = {
-		sessionManager: { getEntries: () => entries },
+		sessionManager: {
+			getEntries: () => entries,
+			getEntry: (id: string) => entries.find(entry => entry.id === id),
+			appendCustomEntry: (customType: string, data?: unknown) => append({ type: "custom", customType, data }),
+			flush: async () => {},
+		},
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
