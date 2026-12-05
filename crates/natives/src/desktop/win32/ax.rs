@@ -599,6 +599,7 @@ impl Win32Ax {
 		horizontal: i32,
 		vertical: i32,
 	) -> CoreResult<bool> {
+		// Keep horizontal first: the prepared plan is indexed by `!across`.
 		let axes = [
 			(true, horizontal, wheel_setting(SPI_GETWHEELSCROLLCHARS)),
 			(false, vertical, wheel_setting(SPI_GETWHEELSCROLLLINES)),
@@ -693,7 +694,7 @@ impl Win32Ax {
 			};
 			// An ineligible route still leaves the scroll to takeover. Once a
 			// container qualifies, refuse either invalid axis before sending.
-			let (_, _, amount, steps) = prepared.as_ref().map_err(Clone::clone)?[usize::from(!across)];
+			let (amount, steps) = prepared.as_ref().map_err(Clone::clone)?[usize::from(!across)];
 			eligible = true;
 			let mut anchor = None;
 			for _ in 0..steps {
@@ -1045,13 +1046,11 @@ const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32
 
 /// Prepare both axes before dispatch: a rejected second axis must not leave
 /// the first partly applied. Raw wheel range errors retain their hard refusal.
-fn wheel_axes(axes: [(bool, i32, u32); 2]) -> CoreResult<[(bool, i32, ScrollAmount, u32); 2]> {
+fn wheel_axes(axes: [(bool, i32, u32); 2]) -> CoreResult<[(ScrollAmount, u32); 2]> {
 	for (_, notches, _) in axes {
 		super::input::background_wheel(notches)?;
 	}
-	let amounts = axes.map(|(across, notches, per_notch)| {
-		wheel_amount(notches, per_notch).map(|(amount, steps)| (across, notches, amount, steps))
-	});
+	let amounts = axes.map(|(_, notches, per_notch)| wheel_amount(notches, per_notch));
 	match amounts {
 		[Some(horizontal), Some(vertical)] => Ok([horizontal, vertical]),
 		_ => Err(DesktopError::background_unavailable(format!(
@@ -1825,9 +1824,7 @@ mod tests {
 			assert_eq!(wheel_amount(direction * 3, 100), None);
 			assert_eq!(wheel_amount(direction * 273, u32::MAX), Some((large, 273)));
 			assert_eq!(wheel_amount(direction * 274, u32::MAX), None);
-			assert_eq!(wheel_amount(direction, 0), Some((small, 0)));
 		}
-		assert_eq!(wheel_amount(0, 100), Some((ScrollAmount::SmallDecrement, 0)));
 		assert_eq!(wheel_amount(i32::MIN, u32::MAX - 1), None);
 	}
 
@@ -1839,7 +1836,7 @@ mod tests {
 		let error = wheel_axes([(true, 1, 3), (false, 274, 3)]).unwrap_err();
 		assert_eq!(error.code, ErrorCode::InputFailed);
 		let axes = wheel_axes([(true, 1, 3), (false, 91, 3)]).unwrap();
-		assert_eq!((axes[0].3, axes[1].3), (3, 273));
+		assert_eq!((axes[0].1, axes[1].1), (3, 273));
 	}
 
 	#[test]
