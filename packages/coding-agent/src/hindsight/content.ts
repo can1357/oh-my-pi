@@ -10,6 +10,7 @@
  */
 
 import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
+import type { RecallIncludeOptions, RecallResponse, RecallSourceFact } from "./client";
 
 export interface HindsightMessage {
 	role: string;
@@ -22,6 +23,18 @@ export interface RecallResultLike {
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
+	metadata?: Record<string, unknown> | null;
+	source_fact_ids?: string[] | null;
+}
+
+/** What `formatMemories` shows of each memory's source: `hindsight.recallReferenceKeys` and the answer's source facts. */
+export interface RecallReferences {
+	/** Metadata keys to show, in this order; none shows nothing. */
+	keys: readonly string[];
+	/** The recall answer's `source_facts`, by id. */
+	sourceFacts?: Readonly<Record<string, Pick<RecallSourceFact, "metadata">>> | null;
+	/** The recall answer's `source_facts_truncated`. */
+	truncated?: boolean;
 }
 
 const MEMORIES_REGEX = /<memories>[\s\S]*?<\/memories>/g;
@@ -64,16 +77,69 @@ export function hasSubstantiveContent(content: string): boolean {
 	return SUBSTANTIVE_CHAR_RE.test(content);
 }
 
-/** Format recall results into a bullet list for context injection. */
-export function formatMemories(results: RecallResultLike[]): string {
+/**
+ * The recall request's `include` for `hindsight.recallReferenceKeys`: every source fact, with no
+ * token budget, so an observation's only referenced source is never left out. Undefined, and the
+ * request as it was, when no key is set.
+ */
+export function recallIncludeOptions(referenceKeys: readonly string[] | undefined): RecallIncludeOptions | undefined {
+	return referenceKeys && referenceKeys.length > 0 ? { source_facts: { max_tokens: -1 } } : undefined;
+}
+
+/** What `formatMemories` shows of the sources of `response`'s memories for `hindsight.recallReferenceKeys`. */
+export function recallReferences(keys: readonly string[] | undefined, response: RecallResponse): RecallReferences {
+	return { keys: keys ?? [], sourceFacts: response.source_facts, truncated: response.source_facts_truncated };
+}
+
+/**
+ * Format recall results into a bullet list for context injection. With `references.keys`, each
+ * memory also shows the values of those keys: from its own metadata when it holds any of them,
+ * else each distinct set of values among its source facts' metadata, in order, and a note when
+ * the bank cut the source facts short of one it names. No source fact's text is shown.
+ */
+export function formatMemories(results: RecallResultLike[], references?: RecallReferences): string {
 	if (results.length === 0) return "";
 	return results
 		.map(r => {
 			const typeStr = r.type ? ` [${r.type}]` : "";
 			const dateStr = r.mentioned_at ? ` (${r.mentioned_at})` : "";
-			return `- ${r.text}${typeStr}${dateStr}`;
+			const refStr = references && references.keys.length > 0 ? formatReferences(r, references) : "";
+			return `- ${r.text}${typeStr}${dateStr}${refStr}`;
 		})
 		.join("\n\n");
+}
+
+/** `key: value` for each of `keys` that `metadata` holds, in order; "" when it holds none. */
+function referenceOf(metadata: Record<string, unknown> | null | undefined, keys: readonly string[]): string {
+	if (!metadata) return "";
+	const pairs: string[] = [];
+	for (const key of keys) {
+		const value = metadata[key];
+		if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+			const text = String(value).replace(/\s+/g, " ").trim();
+			if (text) pairs.push(`${key}: ${text}`);
+		}
+	}
+	return pairs.join(", ");
+}
+
+function formatReferences(result: RecallResultLike, references: RecallReferences): string {
+	const own = referenceOf(result.metadata, references.keys);
+	if (own) return ` — source: ${own}`;
+	const tuples = new Set<string>();
+	let missing = false;
+	for (const id of result.source_fact_ids ?? []) {
+		const fact = references.sourceFacts?.[id];
+		if (!fact) {
+			missing = true;
+			continue;
+		}
+		const tuple = referenceOf(fact.metadata, references.keys);
+		if (tuple) tuples.add(tuple);
+	}
+	const note = references.truncated && missing ? " (more sources were not returned)" : "";
+	if (tuples.size === 0) return note;
+	return ` — sources: ${[...tuples].join("; ")}${note}`;
 }
 
 /** Format current UTC time for the recall preamble. */

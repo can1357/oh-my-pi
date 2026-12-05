@@ -1,0 +1,20 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/default/banks/gamma/memories",
+    "body": {
+      "async": true,
+      "items": [
+        {
+          "document_id": "acme-doc-1",
+          "content": "Appended entry for gamma bank where raw document text storage is disabled.",
+          "update_mode": "append"
+        }
+      ]
+    }
+  },
+  "status": 400,
+  "response": {
+    "detail": "update_mode='append' is not supported when document text storage (store_document_text / HINDSIGHT_API_STORE_DOCUMENT_TEXT) is disabled: the prior document text is not stored and cannot be appended to. Use update_mode='replace' instead."
+  }
+}

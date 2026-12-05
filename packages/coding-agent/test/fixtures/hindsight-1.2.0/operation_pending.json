@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/default/banks/alpha/operations/11111111-1111-4111-8111-111111111111",
+    "body": null
+  },
+  "status": 200,
+  "response": {
+    "operation_id": "11111111-1111-4111-8111-111111111111",
+    "status": "pending",
+    "operation_type": "batch_retain",
+    "id": "11111111-1111-4111-8111-111111111111",
+    "task_type": "batch_retain",
+    "mental_model_id": null,
+    "created_at": "2026-12-04T11:39:21.779452+00:00",
+    "updated_at": "2026-12-04T11:39:21.779452+00:00",
+    "completed_at": null,
+    "error_message": null,
+    "retry_count": 0,
+    "next_retry_at": null,
+    "progress": null,
+    "result_metadata": {
+      "is_parent": true,
+      "document_id": "acme-doc-1",
+      "items_count": 1,
+      "total_tokens": 14,
+      "num_sub_batches": 1
+    },
+    "details": null,
+    "child_operations": [
+      {
+        "operation_id": "2eeca503-89c7-4aa1-90f7-7cbdb2676aaf",
+        "status": "pending",
+        "sub_batch_index": 1,
+        "items_count": 1,
+        "error_message": null
+      }
+    ],
+    "task_payload": null
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/default/banks/delta-unknown/config",
+    "body": null
+  },
+  "status": 404,
+  "response": {
+    "detail": "Bank 'delta-unknown' not found"
+  }
+}
