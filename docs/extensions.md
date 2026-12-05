@@ -563,21 +563,34 @@ const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) 
 
 ### Session judge (`ctx.judge`)
 
-`ctx.judge(purpose)` returns the session's judge: the model the `judge` role names, with its `retry.fallbackChains.judge` entries, the shared answer cache, and the session's cost gate. Each call is billed to the session and journaled under `purpose`. It returns `undefined` when the role resolves to no native judge. The method is optional, so feature-test it on hosts that predate it. The returned judge does not advertise image support, so leave out images and `box` questions.
+`ctx.judge(purpose)` returns the session's judge: the model the `judge` role names, with its `retry.fallbackChains.judge` entries, the shared answer cache, and the session's cost gate. It returns `undefined` when the role resolves to no native judge. The method is optional, so feature-test it on hosts that predate it. The returned judge does not advertise image support, so leave out images and `box` questions.
+
+Each `judge()` call resolves against the session that is active when the call starts, so a judge kept across `/new` or `/resume` spends against the new session. The call is cancelled when the handler or tool call that makes it is aborted or times out, and also by any `signal` you pass.
+
+A call that reaches the provider is billed to the session, counted against its cost gate, and journaled as a `model_usage` entry labeled `purpose`. A call answered entirely from the answer cache is not billed or journaled, but it can still emit a `judgment` telemetry span. The journal therefore lists billed calls, not every call.
+
+`state` is sent to the judge provider. The answer cache also stores the full `state` text on this machine (`~/.omp/cache/judgment-cache.db`) next to each answer; the session journal keeps only its hash. Send only fields you chose for the question. Never send raw tool input, because commands, arguments and paths can contain credentials.
 
 ```ts
+// Only these fixed words reach the judge; arguments, paths and environment assignments stay local.
+const TOOLS = new Set(["kubectl", "helm", "terraform"]);
+const VERBS = new Set(["apply", "delete", "destroy", "install", "rollout", "upgrade"]);
+
 pi.on("tool_call", async (event, ctx) => {
 	const judge = ctx.judge?.("deploy-guard");
 	const command = event.input.command;
 	if (!judge || event.toolName !== "bash" || typeof command !== "string") return;
+	const words = command.split(/\s+/);
+	const tools = words.filter(word => TOOLS.has(word));
+	if (tools.length === 0) return;
+	const verbs = words.filter(word => VERBS.has(word));
 	const { answers } = await judge.judge({
-		state: { command, cwd: ctx.cwd },
+		state: { tools, verbs },
 		questions: {
-			deploys: { type: "noul", instructions: "Does this command deploy to production?" },
-			scope: { type: "choice", instructions: "What does it change?", criteria: { files: null, network: null, none: null } },
+			deploys: { type: "noul", instructions: "Could a command using these tools and verbs change a live deployment?" },
 		},
 	});
-	if (answers.deploys.noul > 0.8) return { block: true, reason: `Looks like a ${answers.scope.choice} deploy` };
+	if (answers.deploys.noul > 0.8) return { block: true, reason: `${tools.join(", ")} ${verbs.join(" ")} may change a live deployment` };
 });
 ```
 
