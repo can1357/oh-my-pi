@@ -384,6 +384,23 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob(queuedJobId)?.status).toBe("completed");
 	});
 
+	test("names who holds the running slots when the job limit refuses a job", async () => {
+		const manager = new AsyncJobManager({ maxRunningJobs: 4, onJobComplete: async () => {} });
+		const hold = async ({ signal }: { signal: AbortSignal }) => {
+			await holdUntilAbort(signal);
+			return "done";
+		};
+		manager.register("bash", "a", hold, { ownerId: "Scout" });
+		manager.register("bash", "b", hold, { ownerId: "Main" });
+		manager.register("task", "c", hold, { ownerId: "Main" });
+		manager.register("bash", "d", hold);
+
+		expect(() => manager.register("bash", "e", async () => "e", { ownerId: "Main" })).toThrow(
+			"Background job limit reached (4). Running: Main 2, Scout 1, unowned 1. Wait for running jobs to finish or cancel one.",
+		);
+		await manager.dispose({ timeoutMs: 100 });
+	});
+
 	test("evicts completed jobs after retention period", async () => {
 		const manager = new AsyncJobManager({ retentionMs: 25, onJobComplete: async () => {} });
 		const jobId = manager.register("task", "short", async () => "done");
