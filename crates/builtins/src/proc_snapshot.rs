@@ -618,6 +618,33 @@ pub mod sys {
 	// proc_pidinfo flavors missing from libc. Short BSD info is readable for
 	// other users; the unique identifier pins those records against PID reuse.
 	const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+	// The BSD record and the unique identifiers of one process, in one call.
+	const PROC_PIDT_BSDINFOWITHUNIQID: libc::c_int = 18;
+
+	/// XNU's `proc_uniqidentifierinfo` (`bsd/sys/proc_info_private.h`).
+	#[repr(C)]
+	struct UniqIdentifierInfo {
+		p_uuid:             [u8; 16],
+		p_uniqueid:         u64,
+		p_puniqueid:        u64,
+		p_idversion:        i32,
+		p_orig_ppidversion: i32,
+		p_reserve2:         u64,
+		p_reserve3:         u64,
+	}
+
+	/// XNU's `proc_bsdinfowithuniqid`, the answer to
+	/// `PROC_PIDT_BSDINFOWITHUNIQID`.
+	#[repr(C)]
+	struct BsdInfoWithUniqId {
+		pbsd:             libc::proc_bsdinfo,
+		p_uniqidentifier: UniqIdentifierInfo,
+	}
+
+	// XNU asserts the 56 bytes (`_Static_assert` in `proc_info_private.h`).
+	const _: () = assert!(size_of::<UniqIdentifierInfo>() == 56);
+	const _: () =
+		assert!(size_of::<BsdInfoWithUniqId>() == size_of::<libc::proc_bsdinfo>() + 56);
 
 	/// Capacity `proc_pidpath` needs (`PROC_PIDPATHINFO_MAXSIZE`).
 	pub const PATH_CAPACITY: usize = 4096;
@@ -714,6 +741,34 @@ pub mod sys {
 			)
 		};
 		(actual >= size_of::<libc::proc_bsdinfo>() as i32).then_some(info)
+	}
+
+	/// The BSD record of `pid` and its kernel unique id, read in one call
+	/// (`PROC_PIDT_BSDINFOWITHUNIQID`, in XNU since OS X 10.9), so a pid reused
+	/// between two reads cannot pair one process's start time with another's
+	/// id. The kernel checks the caller as for `PROC_PIDTBSDINFO`. `None` when
+	/// the call fails or returns less than the whole record.
+	pub fn bsdinfo_with_unique_id(
+		pid: i32,
+		include_zombies: bool,
+	) -> Option<(libc::proc_bsdinfo, u64)> {
+		if pid <= 0 {
+			return None;
+		}
+		// SAFETY: the record is C integers and arrays, valid when zeroed.
+		let mut info = unsafe { std::mem::zeroed::<BsdInfoWithUniqId>() };
+		// SAFETY: info is writable for the exact supplied size.
+		let actual = unsafe {
+			libc::proc_pidinfo(
+				pid,
+				PROC_PIDT_BSDINFOWITHUNIQID,
+				u64::from(include_zombies),
+				(&raw mut info).cast(),
+				size_of::<BsdInfoWithUniqId>() as i32,
+			)
+		};
+		(actual >= size_of::<BsdInfoWithUniqId>() as i32)
+			.then_some((info.pbsd, info.p_uniqidentifier.p_uniqueid))
 	}
 
 	/// Darwin's 64-bit `struct kinfo_proc` (arm64 and x86_64) as raw bytes;
@@ -898,8 +953,9 @@ mod proc_snapshot {
 	pub struct ProcInfo {
 		pid:       i32,
 		info:      libc::proc_bsdinfo,
-		// Pin full records with the kernel unique process ID; `None` when the
-		// ID could not be read (display only: `live_info` fails closed).
+		// Pin full records with the kernel unique process ID, read in the same
+		// call as the BSD record; `None` for short records, which pin by
+		// `short_id` (`live_info` fails closed without either).
 		unique_id: Option<u64>,
 		// Pin short records with the unique process ID; zero means the ID was
 		// unavailable (display only).
@@ -918,11 +974,11 @@ mod proc_snapshot {
 		}
 
 		fn from_pid(pid: i32) -> Option<Self> {
-			if let Some(info) = sys::bsdinfo_including_zombies(pid) {
+			if let Some((info, unique_id)) = sys::bsdinfo_with_unique_id(pid, true) {
 				return Some(Self {
 					pid,
 					info,
-					unique_id: sys::unique_id(pid),
+					unique_id: Some(unique_id),
 					short_id: None,
 					task: read_taskinfo(pid),
 					args: sys::args(pid),
@@ -959,10 +1015,10 @@ mod proc_snapshot {
 					.then(|| bsdinfo_from_short(&short));
 			}
 			let unique_id = self.unique_id?;
-			let info = sys::bsdinfo_including_zombies(self.pid())?;
+			let (info, live_id) = sys::bsdinfo_with_unique_id(self.pid(), true)?;
 			(info.pbi_start_tvsec == self.info.pbi_start_tvsec
 				&& info.pbi_start_tvusec == self.info.pbi_start_tvusec
-				&& sys::unique_id(self.pid()) == Some(unique_id))
+				&& live_id == unique_id)
 				.then_some(info)
 		}
 
@@ -1382,6 +1438,33 @@ mod proc_snapshot {
 			assert!(process.live_info().is_none());
 			assert_eq!(process.status(), ProcessStatus::Exited);
 			assert!(!process.signal(0, None));
+		}
+
+		/// `PROC_PIDT_BSDINFOWITHUNIQID` gives, in one call, the start time
+		/// `PROC_PIDTBSDINFO` gives and the unique id `PROC_PIDUNIQIDENTIFIERINFO`
+		/// gives, for this process and for a child it spawned.
+		#[test]
+		fn one_call_reads_the_start_time_and_unique_id_of_the_two_flavors() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).expect("child pid fits in i32");
+			let own_pid = i32::try_from(std::process::id()).expect("own pid fits in i32");
+			for pid in [own_pid, child_pid] {
+				let (info, id) =
+					super::sys::bsdinfo_with_unique_id(pid, true).expect("the combined read");
+				let bsd = super::sys::bsdinfo_including_zombies(pid).expect("the BSD read");
+				assert_eq!(info.pbi_pid, bsd.pbi_pid, "pid {pid}");
+				assert_eq!(
+					(info.pbi_start_tvsec, info.pbi_start_tvusec),
+					(bsd.pbi_start_tvsec, bsd.pbi_start_tvusec),
+					"start time of pid {pid}"
+				);
+				assert_eq!(Some(id), super::sys::unique_id(pid), "unique id of pid {pid}");
+			}
+			let _ = child.kill();
+			let _ = child.wait();
 		}
 	}
 }
@@ -2236,7 +2319,7 @@ fn fork_order(process: &ProcInfo) -> Option<u64> {
 	process.unique_id()
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 const fn fork_order(_process: &ProcInfo) -> Option<u64> {
 	None
 }

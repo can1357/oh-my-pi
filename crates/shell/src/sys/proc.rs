@@ -34,10 +34,10 @@ pub struct ProcInfo {
 	/// Kernel start time in platform units (Linux clock ticks since boot,
 	/// macOS µs since the epoch); with `pid` it identifies the process.
 	pub start:     u64,
-	/// macOS: the kernel's unique process id (`PROC_PIDUNIQIDENTIFIERINFO`),
-	/// a count no other process of the boot shares, which a step of the wall
-	/// clock cannot make a later process repeat, as it can the start time.
-	/// `None` when the kernel would not say; such a process is never
+	/// macOS: the kernel's unique process id, a count no other process of the
+	/// boot shares, which a step of the wall clock cannot make a later process
+	/// repeat, as it can the start time. [`info`] reads it with the record in
+	/// one call and gives no record without it; a record without it is never
 	/// signalled or taken into a [`family`]. Always `None` elsewhere, where
 	/// the start time and a pidfd pin the process.
 	pub unique_id: Option<u64>,
@@ -441,16 +441,6 @@ mod sys {
 			.collect())
 	}
 
-	fn bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
-		// SAFETY: proc_bsdinfo is plain C integers and arrays, valid zeroed.
-		let mut bi: libc::proc_bsdinfo = unsafe { mem::zeroed() };
-		let size = mem::size_of::<libc::proc_bsdinfo>() as i32;
-		// SAFETY: `bi` is writable for `size` bytes; arg 1 includes zombies.
-		let got =
-			unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, (&raw mut bi).cast(), size) };
-		(got >= size).then_some(bi)
-	}
-
 	fn c_name(raw: &[libc::c_char]) -> &[u8] {
 		// SAFETY: `c_char` and `u8` have the same size and alignment.
 		let bytes: &[u8] = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast(), raw.len()) };
@@ -458,7 +448,9 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let bi = bsdinfo(pid)?;
+		// One call reads the BSD record (zombies included) and the unique id
+		// of the same process, so a recycled pid cannot pair the two.
+		let (bi, unique_id) = omp_builtins::proc_sys::bsdinfo_with_unique_id(pid, true)?;
 		// SAFETY: plain syscall without pointer arguments.
 		let sid = unsafe { libc::getsid(pid) };
 		let name = c_name(&bi.pbi_name);
@@ -485,7 +477,7 @@ mod sys {
 				.pbi_start_tvsec
 				.saturating_mul(1_000_000)
 				.saturating_add(bi.pbi_start_tvusec),
-			unique_id: omp_builtins::proc_sys::unique_id(pid),
+			unique_id: Some(unique_id),
 		})
 	}
 

@@ -285,13 +285,13 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let info = sys::bsdinfo(pid)?;
+			// One call reads the BSD record and the unique ID of the same
+			// process; without both, no handle (it never falls back to the
+			// wall-clock start time alone).
+			let (info, unique_id) = sys::bsdinfo_with_unique_id(pid, false)?;
 			if i32::try_from(info.pbi_pid).ok()? != pid {
 				return None;
 			}
-			// Fail closed when the unique ID cannot be read so a handle never
-			// falls back to the wall-clock start time alone.
-			let unique_id = sys::unique_id(pid)?;
 			Some(Self {
 				pid,
 				start_tvsec: info.pbi_start_tvsec,
@@ -470,12 +470,12 @@ mod platform {
 
 		/// Returns the current `proc_bsdinfo` only if it still describes the same
 		/// process this reference was opened on: both the kernel's unique process
-		/// ID and the start time still match.
+		/// ID and the start time, read in one call, still match.
 		fn live_bsdinfo(&self) -> Option<libc::proc_bsdinfo> {
-			let info = sys::bsdinfo(self.pid)?;
+			let (info, unique_id) = sys::bsdinfo_with_unique_id(self.pid, false)?;
 			if info.pbi_start_tvsec == self.start_tvsec
 				&& info.pbi_start_tvusec == self.start_tvusec
-				&& sys::unique_id(self.pid) == Some(self.unique_id)
+				&& unique_id == self.unique_id
 			{
 				Some(info)
 			} else {
