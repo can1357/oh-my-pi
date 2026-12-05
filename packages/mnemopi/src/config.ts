@@ -67,6 +67,12 @@ export function vectorWeight(env: Env = process.env): number {
 	return envFloat("MNEMOPI_VEC_WEIGHT", 0.5, env);
 }
 
+/** Raw cosine floor for vector-only recall in both ranking modes. */
+export function denseMinCosine(env: Env = process.env): number {
+	const floor = Number(envOptionalString("MNEMOPI_DENSE_MIN_COSINE", env));
+	return floor > 0 && floor <= 1 ? floor : 0.65;
+}
+
 export function ftsWeight(env: Env = process.env): number {
 	return envFloat("MNEMOPI_FTS_WEIGHT", 0.3, env);
 }

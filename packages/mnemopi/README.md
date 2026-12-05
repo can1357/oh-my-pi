@@ -88,6 +88,7 @@ Common environment fallbacks:
 - `MNEMOPI_DB_PAGE_SIZE`: optional SQLite page size for new file-backed databases; use a valid power of two from 512 to 65536 or `os` to request the detected system page size. Unset preserves SQLite's default.
 - `MNEMOPI_NO_EMBEDDINGS=1`: force FTS-only recall.
 - `MNEMOPI_EMBEDDING_MODEL`: defaults to `BAAI/bge-small-en-v1.5`.
+- `MNEMOPI_DENSE_MIN_COSINE`: minimum raw cosine for a vector-only match in standard and polyphonic recall. Set it to suit your embedding model; values must be greater than `0` and at most `1`. The default is `0.65`; keyword matches are unaffected.
 - `MNEMOPI_EMBEDDING_API_URL` and `MNEMOPI_EMBEDDING_API_KEY`: OpenAI-compatible embedding endpoint.
 - `MNEMOPI_EMBEDDING_BATCH_SIZE`: texts per embedding request, default `8` for local fastembed or `64` for hosted APIs. Larger inputs are split into separate requests. Lower it for a slow CPU or a provider with a smaller per-request limit (for example, `10` for DashScope). `embeddings.batchSize` overrides this fallback per runtime.
 - `MNEMOPI_EMBEDDING_QUERY_PREFIX`: text prepended to recall queries before embedding, for instruction-tuned embedders such as Qwen3-Embedding (`Instruct: …\nQuery: `) or E5 (`query: `). Stored memories are embedded unchanged. Runtime option: `embeddings.queryPrefix`.

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
-import { type Env, polyphonicRecallEnabled } from "../config";
+import { denseMinCosine, type Env, polyphonicRecallEnabled } from "../config";
 import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { backfillConsolidatedFacts, ensureVeracityConsolidator } from "./beam/consolidate";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabel } from "./beam/types";
@@ -121,12 +121,6 @@ export const POLYPHONIC_VOICES: readonly PolyphonicVoice[] = ["hybrid", "vector"
 export const POLYPHONIC_MAX_COMBINED_SCORE = POLYPHONIC_VOICES.length / (POLYPHONIC_RRF_K + 1);
 const TEMPORAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const NEAR_DUPLICATE_JACCARD = 0.8;
-/**
- * Cosine a memory needs to count as a vector-voice hit: the bar linear recall applies
- * to candidates with no keyword match. Without it the voice's nearest neighbours pad
- * every result list with unrelated memories.
- */
-const VECTOR_VOICE_MIN_COSINE = 0.65;
 /**
  * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
  * entity links to every other), so an unbounded walk grows with the cube of the bank.
@@ -372,6 +366,7 @@ export class PolyphonicRecallEngine {
 			return [];
 		}
 
+		const minCosine = denseMinCosine();
 		const byId = new Map<string, VoiceRecallResult>();
 		for (const row of rows) {
 			let parsed: unknown;
@@ -381,7 +376,7 @@ export class PolyphonicRecallEngine {
 				continue;
 			}
 			const cosine = cosineAgainstUnit(queryUnit, parsed);
-			if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
+			if (cosine === null || cosine < minCosine) continue;
 			const similarity = (cosine + 1) / 2;
 			const existing = byId.get(row.memory_id);
 			if (existing === undefined || similarity > existing.score) {

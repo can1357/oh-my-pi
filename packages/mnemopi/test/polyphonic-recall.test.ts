@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam";
+import { recall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { PolyphonicRecallEngine, polyphonicRecall } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
 import { currentLoopPhase } from "@oh-my-pi/pi-utils";
@@ -104,6 +105,37 @@ describe("PolyphonicRecallEngine", () => {
 		} finally {
 			spy.mockRestore();
 		}
+	});
+
+	it("admits a vector-only match above the configured cosine floor in both recall modes", async () => {
+		using _settings = environment({
+			MNEMOPI_DENSE_MIN_COSINE: undefined,
+			MNEMOPI_ENHANCED_RECALL: "1",
+			MNEMOPI_POLYPHONIC_RECALL: "1",
+			MNEMOPI_VOICE_VECTOR: "1",
+			MNEMOPI_VOICE_HYBRID: "0",
+			MNEMOPI_VOICE_GRAPH: "0",
+			MNEMOPI_VOICE_FACT: "0",
+			MNEMOPI_VOICE_TEMPORAL: "0",
+		});
+		using db = new Database(":memory:");
+		const beam = beamState("test-session", db);
+		working(beam, "target", "Rotate the database credentials after the outage.");
+		working(beam, "distractor", "The cafe opens on Sundays.");
+		vector(beam, "target", [0.6, 0.8]);
+		vector(beam, "distractor", [0.5, Math.sqrt(0.75)]);
+
+		const query = "장애 후 비밀번호를 변경했나요";
+		const options = { queryEmbedding: [1, 0], updateRecallCounts: false };
+		const recallIds = async (run: typeof recall) => (await run(beam, query, 5, options)).map(hit => hit.id);
+
+		for (const run of [recall, recallEnhanced]) expect(await recallIds(run)).toEqual([]);
+		{
+			using _invalid = environment({ MNEMOPI_DENSE_MIN_COSINE: "0" });
+			for (const run of [recall, recallEnhanced]) expect(await recallIds(run)).toEqual([]);
+		}
+		using _calibrated = environment({ MNEMOPI_DENSE_MIN_COSINE: "0.55" });
+		for (const run of [recall, recallEnhanced]) expect(await recallIds(run)).toEqual(["target"]);
 	});
 
 	it("does not match a stopword fact subject merely because the query includes it", () => {

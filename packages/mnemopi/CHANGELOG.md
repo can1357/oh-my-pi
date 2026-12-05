@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed vector-only matches being rejected by a fixed cosine cutoff on embedding models with lower scores. Set `MNEMOPI_DENSE_MIN_COSINE` to tune the cutoff for standard and polyphonic recall ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
