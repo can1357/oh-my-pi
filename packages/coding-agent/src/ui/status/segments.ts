@@ -25,7 +25,6 @@ import {
 	contextTone,
 	displayCwd,
 	formatContextUsage,
-	githubBranchUrl,
 } from "./format";
 import type { IconPiece, LookPiece, SegLook, TextPiece } from "./look";
 
@@ -346,13 +345,14 @@ function modeSeg(input: SegInput): SegView | null {
 	return null;
 }
 
-/** Native path spans: the parent dims, the leaf reads strong. */
-function pathSpans(value: string): TspSpan[] {
+/** Native path spans: the parent dims, the leaf reads strong; `href` links both. */
+function pathSpans(value: string, href?: string): TspSpan[] {
+	const linked = (t: string, s: string): TspSpan => (href ? { t, s, href } : span(t, s));
 	const slash = value.lastIndexOf("/", value.length - 2);
-	if (slash < 0 || slash + 1 >= value.length) return [span(value, "statusLinePath strong")];
+	if (slash < 0 || slash + 1 >= value.length) return [linked(value, "statusLinePath strong")];
 	return [
-		span(value.slice(0, slash + 1), "statusLinePath dim"),
-		span(value.slice(slash + 1), "statusLinePath strong"),
+		linked(value.slice(0, slash + 1), "statusLinePath dim"),
+		linked(value.slice(slash + 1), "statusLinePath strong"),
 	];
 }
 
@@ -361,14 +361,16 @@ function pathSeg(input: SegInput): SegView {
 	const opts = input.options.path ?? {};
 	const strip = opts.stripWorkPrefix !== false;
 	const max = opts.maxLength ?? 40;
-	const href = (opts.link === "remote" && facts.repoWebUrl) || pathToFileURL(facts.cwd).href;
+	// The native spans only gain the remote link; the default `file://` link stays on the ANSI look.
+	const remoteHref = opts.link === "remote" ? facts.repoWebUrl : undefined;
+	const href = remoteHref ?? pathToFileURL(facts.cwd).href;
 	const s = "statusLinePath";
 	if (strip && facts.worktree) {
 		const { projectName, worktreeName } = facts.worktree;
 		const label = facts.git?.branch === worktreeName ? projectName : `${projectName}/${worktreeName}`;
 		const out = view(
 			input,
-			pathSpans(label),
+			pathSpans(label, remoteHref),
 			[
 				{ icon: "worktree", s },
 				{ t: clampStart(label, max), s, href },
@@ -379,7 +381,10 @@ function pathSeg(input: SegInput): SegView {
 	}
 	const shown = displayCwd(facts.cwd, { home: facts.home, strip, abbreviate: opts.abbreviate !== false });
 	const repo = facts.activeRepoRoot !== undefined ? ` ↳ ${facts.activeRepoRoot}` : "";
-	const spans = pathSpans(opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text);
+	const spans = pathSpans(
+		opts.maxLength !== undefined ? clampStart(shown.text, opts.maxLength) : shown.text,
+		remoteHref,
+	);
 	if (repo) spans.push(span(repo, "statusLinePath dim"));
 	const pieces: LookPiece[] = [
 		{ icon: shown.scratch && strip ? "scratchFolder" : "folder", s },
@@ -410,9 +415,7 @@ function gitSeg(input: SegInput): SegView | null {
 	const pieces: LookPiece[] = [];
 	const spans: TspSpan[] = [];
 	if (branch) {
-		const webUrl = input.facts.repoWebUrl;
-		const href =
-			opts.link === "remote" && webUrl && branch !== "detached" ? githubBranchUrl(webUrl, branch) : undefined;
+		const href = opts.link === "remote" ? input.facts.repoBranchUrl : undefined;
 		pieces.push({ icon: "branch", s: color }, href ? { t: branch, s: color, href } : { t: branch, s: color });
 		spans.push(href ? { t: branch, s: color, href } : span(branch, color));
 	} else if (!showBranch) pieces.push({ icon: "git", s: color });
