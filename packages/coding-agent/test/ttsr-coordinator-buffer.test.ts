@@ -403,7 +403,7 @@ describe("TTSR stream buffers", () => {
 				type: "toolcall_end",
 				contentIndex,
 				partial: message as never,
-				toolCall: { type: "toolCall", ...(contentIndex === 0 ? readCall : bashCall) } as never,
+				toolCall: { ...(contentIndex === 0 ? readCall : bashCall) } as never,
 			});
 
 		// The read call ends first and must not be cancelled by the later match.
