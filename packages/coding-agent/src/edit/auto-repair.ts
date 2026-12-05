@@ -19,6 +19,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { WritethroughCallback } from "../lsp";
+import { completeWithSecretBoundary } from "../secrets/side-completion";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
 import repairPromptSource from "./auto-repair.md" with { type: "text" };
@@ -380,24 +381,30 @@ export async function attemptEditAutoRepair(options: {
 	// a slow repair model must not stall the turn past the ceiling.
 	const timeout = AbortSignal.timeout(REPAIR_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+	const obfuscator = session.getObfuscator?.();
 	const complete = async (builtPrompt: string): Promise<string> => {
 		const journal = journalCompletion(session.sessionManager, { purpose: "edit-repair", role: "smol" });
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
+				let safePrompt = builtPrompt;
+				const attempt = await completeWithSecretBoundary(
 					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: COMPLETION_MAX_TOKENS,
-						disableReasoning: true,
-						signal,
+					{ obfuscator, settings: session.settings },
+					safeContext => {
+						const content = safeContext.messages[0]?.content;
+						if (typeof content === "string") safePrompt = content;
+						return completeSimple(model, safeContext, {
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens: COMPLETION_MAX_TOKENS,
+							disableReasoning: true,
+							signal,
+						});
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, builtPrompt);
+				journal?.(attempt, safePrompt);
 				return attempt;
 			},
 			{ signal, provider: model.provider },
@@ -414,7 +421,8 @@ export async function attemptEditAutoRepair(options: {
 					: "auto-repair aborted",
 			);
 		}
-		return response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		const responseText = response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		return obfuscator?.obfuscates() ? obfuscator.deobfuscate(responseText) : responseText;
 	};
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);

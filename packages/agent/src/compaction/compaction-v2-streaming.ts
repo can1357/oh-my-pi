@@ -9,6 +9,7 @@
 
 import type { Api, CodexCompactionContext, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { redactSensitiveCredentials } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
 	applyCodexResponsesLiteShape,
@@ -224,7 +225,7 @@ export function buildCompactionV2Request(
 	const body: OpenAICodexCompactionBody = {
 		model: resolveCompactionV2Model(model),
 		input,
-		instructions,
+		instructions: redactSensitiveCredentials(instructions),
 		stream: true,
 		store: false,
 		...(options?.reasoning || model.useResponsesLite
@@ -372,6 +373,9 @@ async function attemptCompactionV2Streaming(
 	// compaction must never persist a server-side response object.
 	const body: OpenAICodexCompactionBody = {
 		...request.body,
+		...(typeof request.body.instructions === "string"
+			? { instructions: redactSensitiveCredentials(request.body.instructions) }
+			: {}),
 		input: [...request.input, COMPACTION_TRIGGER_ITEM],
 		store: false,
 		stream: true,

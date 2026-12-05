@@ -10,6 +10,8 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
+import type { SecretObfuscator } from "../secrets/obfuscator";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../secrets/side-completion";
 import { truncateApproxTokens } from "../mnemopi/config";
 import consolidateInputTemplate from "../prompts/memories/sharpshooter-consolidate-input.md" with { type: "text" };
 import consolidateSystemTemplate from "../prompts/memories/sharpshooter-consolidate-system.md" with { type: "text" };
@@ -109,6 +111,8 @@ export async function runSharpshooterConsolidation(options: {
 	force?: boolean;
 	/** Session journal the pass's model usage is billed to; unjournaled when omitted. */
 	usageLedger?: Partial<ModelUsageLedger>;
+	obfuscator?: SecretObfuscator;
+	getObfuscator?: () => SecretObfuscator | undefined;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	try {
@@ -187,6 +191,8 @@ async function consolidateLocked(
 		getSessionProvider?: () => string | undefined;
 		force?: boolean;
 		usageLedger?: Partial<ModelUsageLedger>;
+		obfuscator?: SecretObfuscator;
+		getObfuscator?: () => SecretObfuscator | undefined;
 	},
 	bankDir: string,
 ): Promise<SharpshooterConsolidationResult> {
@@ -233,29 +239,37 @@ async function consolidateLocked(
 		if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 			return { ran: false, reason: "no_model" };
 		}
+		const obfuscator = options.obfuscator ?? options.getObfuscator?.();
 		const journal = journalCompletion(options.usageLedger, { purpose: "sharpshooter:consolidate" });
+		let safeInput = input;
 		const response = await retryTransientCompletion(
 			() => {
 				if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 					throw new Error("Sharpshooter model provider differs from the active session provider");
 				}
-				return completeSimple(
-					model,
+				return completeWithSecretBoundary(
 					{
 						systemPrompt: [system],
 						messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
 						tools: [replaceMemoryFilesTool],
 					},
-					{
-						apiKey: options.modelRegistry.resolver(model, options.sessionId),
-						sessionId: options.sessionId,
-						maxTokens,
-						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
-						toolChoice: "required",
+					{ obfuscator, settings: options.settings, obfuscateSystemPrompt: true },
+					safeContext => {
+						const firstBlock = safeContext.messages[0]?.content;
+						if (Array.isArray(firstBlock) && firstBlock[0]?.type === "text") {
+							safeInput = firstBlock[0].text;
+						}
+						return completeSimple(model, safeContext, {
+							apiKey: options.modelRegistry.resolver(model, options.sessionId),
+							sessionId: options.sessionId,
+							maxTokens,
+							reasoning: clampThinkingLevelForModel(model, Effort.Medium),
+							toolChoice: "required",
+						});
 					},
 				);
 			},
-			{ provider: model.provider, onAttempt: message => journal?.(message, input) },
+			{ provider: model.provider, onAttempt: message => journal?.(message, safeInput) },
 		);
 		if (response.stopReason === "error") {
 			throw new Error(response.errorMessage || "sharpshooter consolidation model error");
@@ -266,7 +280,7 @@ async function consolidateLocked(
 			);
 		}
 
-		const files = parseReplacementFiles(response.content, currentFiles);
+		const files = parseReplacementFiles(response.content, currentFiles, obfuscator);
 		await applyReplacementFiles(bankDir, files);
 
 		const consumedFiles = groups.flatMap(group => group.deltas.map(item => item.file));
@@ -321,6 +335,7 @@ async function readProjectDocs(cwd: string): Promise<string> {
 function parseReplacementFiles(
 	content: readonly unknown[],
 	currentFiles: Readonly<Record<SharpshooterMemoryFile, string>>,
+	obfuscator?: SecretObfuscator,
 ): ReplacementFile[] {
 	const toolCalls = content.filter(
 		(block): block is { type: "toolCall"; name: string; arguments: unknown } =>
@@ -348,7 +363,7 @@ function parseReplacementFiles(
 		}
 		if (seen.has(name)) throw new Error(`replace_memory_files contains duplicate ${name}`);
 		seen.add(name);
-		const redacted = redactSecrets(rawContent);
+		const redacted = redactSecrets(obfuscateTextWithBoundary(obfuscator, rawContent));
 		let lines = redacted.length > 0 ? 1 : 0;
 		for (let index = 0; index + 1 < redacted.length; index++) {
 			if (redacted.charCodeAt(index) === 10) lines += 1;

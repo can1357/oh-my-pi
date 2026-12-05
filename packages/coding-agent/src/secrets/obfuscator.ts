@@ -639,6 +639,21 @@ export class SecretObfuscator {
 		return Array.from(this.#namedSecrets.values(), ({ value, info }) => ({ ...info, value }));
 	}
 
+	/** Export regex-discovered placeholders as ephemeral named entries so subagents can deobfuscate them. */
+	exportDynamicMappings(): NamedSecretEntry[] {
+		const entries: NamedSecretEntry[] = [];
+		let index = 0;
+		for (const value of this.#regexPlaceholders.keys()) {
+			if (this.#plainMappings.has(value) || this.findNamedSecretIdByValue(value) !== undefined) continue;
+			let id: string;
+			do {
+				id = `dyn-${++index}`;
+			} while (this.hasNamedSecret(id));
+			entries.push({ id, value, ephemeral: true });
+		}
+		return entries;
+	}
+
 	hasNamedSecret(id: string): boolean {
 		return this.#namedSecrets.has(id);
 	}
