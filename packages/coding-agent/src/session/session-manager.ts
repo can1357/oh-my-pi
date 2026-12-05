@@ -2789,9 +2789,10 @@ export class SessionManager {
 	 * target and restores the outgoing claim {@link takeSessionClaim} detached. On a sealed
 	 * manager (a dispose ran during the switch) the outgoing claim is released, not restored.
 	 * `sessionFile` is the file the rollback returns to. Where its header now names another
-	 * session (a writer without the lease replaced it while the switch ran), the claim is given
-	 * up with every switch's handle on it, so no later commit attaches it again: the next write
-	 * claims anew, the storage refuses the replaced file, and the session moves to a sibling.
+	 * session (a writer without the lease replaced it while the switch ran), every claim on the
+	 * claim's session is given up, with every switch's handle on one, so no later commit attaches
+	 * one again: the next write claims anew, the storage refuses the replaced file, and the
+	 * session moves to a sibling.
 	 */
 	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined, sessionFile: string | undefined): void {
 		const claim = previousClaim ? this.#switchClaims.get(previousClaim) : undefined;
@@ -2808,7 +2809,11 @@ export class SessionManager {
 		// as the storage's own claim counts it.
 		const onDisk = sessionFile ? readSessionHeaderIdSync(sessionFile) : undefined;
 		if (onDisk !== undefined && onDisk !== claim.sessionId) {
-			for (const [handle, held] of this.#switchClaims) if (held === claim) this.#switchClaims.delete(handle);
+			for (const [handle, held] of this.#switchClaims) {
+				if (held.sessionId !== claim.sessionId) continue;
+				this.#switchClaims.delete(handle);
+				SessionManager.#giveUpClaim(held);
+			}
 			SessionManager.#giveUpClaim(claim);
 			return;
 		}
@@ -2825,7 +2830,7 @@ export class SessionManager {
 
 	/**
 	 * Release `claim`'s OS lease at once regardless of remaining references: by {@link close}, and
-	 * by {@link restoreSessionClaim} once it removed every handle on a claim whose file was replaced.
+	 * by {@link restoreSessionClaim} once it removed every handle on a session whose file was replaced.
 	 */
 	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
 		if (!claim) return;
