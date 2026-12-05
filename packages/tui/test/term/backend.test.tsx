@@ -592,7 +592,7 @@ describe("TermBackend main surface", () => {
 		expect(heights.length).toBe(runs);
 	});
 
-	it("keeps both covers and the composer on screen, giving the later cover the remaining rows", () => {
+	it("gives the later cover the remaining rows; an earlier cover the rest of the dock fills draws nothing", () => {
 		defineRolePainter("rows", "test.cut", (node, cx) => {
 			const rows = (node.props() as { lines: readonly string[] }).lines.slice(0, cx.height);
 			return { rows, covering: rows.length };
@@ -604,7 +604,7 @@ describe("TermBackend main surface", () => {
 				<rows key="composer" lines={[">"]} />,
 			],
 		}));
-		expect(render()).toEqual(["r0", ...lines("a", 4), ">"]);
+		expect(render()).toEqual([...lines("a", 5), ">"]);
 		expect(driver.viewport.length).toBe(driver.rows);
 	});
 

@@ -106,6 +106,7 @@ test.each([
 	"0123456789abcdef0123456789abcdef",
 	"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	"Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
+	"为什么我的Docker容器启动之后马上就退出了",
 ])("ignores non-secret input %s", text => {
 	expect(detectPastedSecrets(text)).toEqual([]);
 });
