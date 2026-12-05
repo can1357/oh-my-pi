@@ -221,6 +221,22 @@ describe("read tool raw range exactness", () => {
 		expect(getTextOutput(await read(selector))).toBe(expected);
 	});
 
+	it("reports one line number per shown line when a raw range ends in a newline", async () => {
+		const lines = Array.from({ length: 10 }, (_, index) => `line ${index + 1}`);
+		await Bun.write(filePath, `${lines.join("\n")}\n`);
+
+		const ranged = await read("raw:5-9");
+		expect(ranged.details?.displayContent).toMatchObject({
+			text: "line 5\nline 6\nline 7\nline 8\nline 9\n",
+			startLine: 5,
+			lineNumbers: [5, 6, 7, 8, 9],
+		});
+
+		const whole = await read("raw");
+		expect(whole.details?.displayContent?.lineNumbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+		expect(whole.details?.totalLines).toBe(10);
+	});
+
 	it("returns only a closed raw range from a newline-terminated file and counts its lines", async () => {
 		const lines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
 		await Bun.write(filePath, `${lines.join("\n")}\n`);
