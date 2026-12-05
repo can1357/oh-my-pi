@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Windows takeover refusals reporting `Timeout` when you released a held mouse button or modifier just after the admission deadline; they now report `UserIntervened`, with nothing sent, even if the final poll sees it released.
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
