@@ -28,7 +28,7 @@ class "gemini" {
 	}
 	// Direct Gemini 2.5 thinking budgets. Flash and Lite share the lower
 	// documented ceiling; Pro keeps the full 32k high tier.
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "pro" {
 			revision ">=2.5 <2.6" {
 				thinking-effort-budgets {
@@ -74,7 +74,7 @@ class "gemini" {
 	// never send the rejected value and keep the four-tier ladder.
 	// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
 	// https://ai.google.dev/gemini-api/docs/generate-content/thinking#thinking-levels
-	on "google" "google-vertex" "opencode-zen" {
+	on-api "google-generative-ai" "google-vertex" {
 		family "flash" {
 			revision ">=3.7" {
 				thinking-efforts "low" "medium" "high"
