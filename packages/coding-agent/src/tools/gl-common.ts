@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import { gitlabHostFromEnv } from "../utils/gitlab";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -29,8 +30,6 @@ export interface GitlabProjectRef {
 	full: string;
 }
 
-const DEFAULT_GITLAB_HOST_ENV_VARS = ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"] as const;
-
 export function encodeProjectPath(projectPath: string): string {
 	return encodeURIComponent(projectPath);
 }
@@ -55,18 +54,8 @@ export function formatGlLabels(labels: readonly string[] | undefined): string | 
 }
 
 export async function defaultGitlabHost(cwd: string, signal?: AbortSignal): Promise<string> {
-	for (const name of DEFAULT_GITLAB_HOST_ENV_VARS) {
-		const value = process.env[name]?.trim();
-		if (!value) continue;
-		try {
-			const parsed = new URL(value.includes("://") ? value : `https://${value}`);
-			if (!parsed.username && !parsed.password && GITLAB_HOST_PATTERN.test(parsed.host)) {
-				return parsed.host.toLowerCase();
-			}
-		} catch {
-			logger.debug("gl: ignoring unparseable default host env var", { name, value });
-		}
-	}
+	const envHost = gitlabHostFromEnv();
+	if (envHost) return envHost;
 	try {
 		const ownProject = await resolveDefaultGitlabProjectMemoized(cwd, signal);
 		const host = ownProject.split("/")[0];
