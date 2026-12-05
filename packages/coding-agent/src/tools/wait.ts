@@ -6,7 +6,7 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import { agentMesh } from "../irc/mesh";
 import { parsePeerAddress } from "../irc/mesh-protocol";
@@ -21,6 +21,7 @@ import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { PromptCacheEntry } from "../session/cache-warmer";
 import { stalledWaiters } from "../session/stalled-waiters";
+import { RpcTimeoutError } from "../thread/rpc";
 import type { IrcMessage } from "../irc/irc-types";
 import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
@@ -289,6 +290,16 @@ export function hasWaitTool(session: ToolSession): boolean {
 }
 
 /**
+ * Swallow a sync read main did not answer in time, from a check a timer or listener runs while a
+ * wait blocks. On a worker every job row and registry read is a sync call to main; thrown from there,
+ * the timeout is an uncaught error that ends the worker and fails every agent homed on it.
+ */
+function skipLateRead(error: unknown, what: string): void {
+	if (!(error instanceof RpcTimeoutError)) throw error;
+	logger.warn(`${what} skipped: main did not answer in time`, { error: error.message });
+}
+
+/**
  * Blocks on background jobs and services the calling agent started, or on
  * the reply to a message it sent this run, or (for a subagent) its live
  * parent's next message. Other agents' work never sustains a wait: a peer
@@ -545,7 +556,14 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		const unsubscribers: Array<() => void> = [];
 		if (replyWait) {
 			const checkReplies = () => {
-				const replies = pendingReplies(messaging);
+				let replies: PendingReplies;
+				try {
+					replies = pendingReplies(messaging);
+				} catch (error) {
+					// The next change checks again; the reply wait's window ends it otherwise.
+					skipLateRead(error, "Reply check");
+					return;
+				}
 				if (replies.from.length > 0) return;
 				noReply = replies;
 				replyGone.resolve();
@@ -590,10 +608,15 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			if (onUpdate && manager && jobs.length > 0) {
 				const emitProgress = () => {
 					progressTimer = undefined;
-					onUpdate({
-						content: [{ type: "text", text: "" }],
-						details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
-					});
+					try {
+						onUpdate({
+							content: [{ type: "text", text: "" }],
+							details: { op: "wait", jobs: snapshotJobs(this.session, jobs, true) },
+						});
+					} catch (error) {
+						// The card keeps its last job lines until the next change.
+						skipLateRead(error, "Wait progress");
+					}
 				};
 				const changed = () => {
 					// A worker may receive an in-flight notification after it unsubscribed.
