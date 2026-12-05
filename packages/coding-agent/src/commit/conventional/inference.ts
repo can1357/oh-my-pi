@@ -2,6 +2,9 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
+import { settings as defaultSettings, type Settings } from "../../config/settings";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { completeWithSecretBoundary, obfuscateTextWithBoundary } from "../../secrets/side-completion";
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { toReasoningEffort } from "../../thinking/levels";
 import type { ResolvedCommitModel } from "../model-selection";
@@ -55,6 +58,8 @@ export class OmpCommitInference implements CommitInference {
 	readonly #signal?: AbortSignal;
 	readonly #usageLedger?: Partial<ModelUsageLedger>;
 	readonly #sessionId = Bun.randomUUIDv7();
+	readonly #obfuscator?: SecretObfuscator;
+	readonly #settings: Settings;
 
 	constructor(options: {
 		primary: ResolvedCommitModel;
@@ -68,6 +73,8 @@ export class OmpCommitInference implements CommitInference {
 		signal?: AbortSignal;
 		/** Session that asked for the commit; each billed request is journaled there as `commit:<operation>`. */
 		usageLedger?: Partial<ModelUsageLedger>;
+		obfuscator?: SecretObfuscator;
+		settings?: Settings;
 	}) {
 		const secondary = options.forcePrimaryForEveryRole ? options.primary : options.smol;
 		this.#targets = {
@@ -82,6 +89,8 @@ export class OmpCommitInference implements CommitInference {
 		this.#onProgress = options.onProgress;
 		this.#signal = options.signal;
 		this.#usageLedger = options.usageLedger;
+		this.#obfuscator = options.obfuscator;
+		this.#settings = options.settings ?? defaultSettings;
 	}
 
 	/** Run one request with cache lookup, parse validation, and exponential retries. */
@@ -89,30 +98,36 @@ export class OmpCommitInference implements CommitInference {
 		const target = this.#targets[request.role];
 		const modelKey = `${target.model.provider}/${target.model.id}`;
 		const reasoning = toReasoningEffort(target.thinkingLevel);
+		const safeSystemPrompt = this.#obfuscator?.obfuscates()
+			? this.#obfuscator.batch(() => obfuscateTextWithBoundary(this.#obfuscator, request.systemPrompt))
+			: request.systemPrompt;
+		const safeUserPrompt = this.#obfuscator?.obfuscates()
+			? this.#obfuscator.batch(() => obfuscateTextWithBoundary(this.#obfuscator, request.userPrompt))
+			: request.userPrompt;
 		const key = computeCommitCacheKey({
 			operation: request.operation,
 			model: modelKey,
 			apiMode: target.model.api,
 			toolName: request.toolName,
-			systemPrompt: request.systemPrompt,
-			userPrompt: request.userPrompt,
+			systemPrompt: safeSystemPrompt,
+			userPrompt: safeUserPrompt,
 			reasoningEffort: reasoning,
 		});
 		if (request.cacheable !== false) {
 			const cached = this.#cache?.get(key);
 			if (cached) {
 				try {
-					const parsed = parse({ text: cached.text, stopReason: cached.stopReason });
+					const cachedText = obfuscateTextWithBoundary(this.#obfuscator, cached.text);
+					const parsed = parse({ text: cachedText, stopReason: cached.stopReason });
 					this.#onProgress?.(`Cache hit: ${request.progressLabel}`);
 					return parsed;
 				} catch {}
 			}
 		}
-
 		const requestJson = JSON.stringify({
 			model: modelKey,
-			system: request.systemPrompt,
-			user: request.userPrompt,
+			system: safeSystemPrompt,
+			user: safeUserPrompt,
 			reasoning,
 		});
 		// Created after the cache lookup: a cache hit sends nothing and journals nothing.
@@ -125,22 +140,23 @@ export class OmpCommitInference implements CommitInference {
 				this.#onProgress?.(request.progressLabel);
 				const timeout = AbortSignal.timeout(120_000);
 				const signal = this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout;
-				const message = await completeSimple(
-					target.model,
+				const message = await completeWithSecretBoundary(
 					{
-						systemPrompt: request.systemPrompt.trim() ? [request.systemPrompt] : undefined,
-						messages: [{ role: "user", content: request.userPrompt, timestamp: Date.now() }],
+						systemPrompt: safeSystemPrompt.trim() ? [safeSystemPrompt] : undefined,
+						messages: [{ role: "user", content: safeUserPrompt, timestamp: Date.now() }],
 					},
-					{
-						apiKey: target.apiKey,
-						sessionId: this.#sessionId,
-						maxTokens: 16_384,
-						reasoning,
-						signal,
-					},
+					{ obfuscator: this.#obfuscator, settings: this.#settings, obfuscateSystemPrompt: true },
+					safeContext =>
+						completeSimple(target.model, safeContext, {
+							apiKey: target.apiKey,
+							sessionId: this.#sessionId,
+							maxTokens: 16_384,
+							reasoning,
+							signal,
+						}),
 				);
 				// Before the checks below: a provider error or an unparseable reply was billed as well.
-				journal?.(message, request.userPrompt);
+				journal?.(message, safeUserPrompt);
 				responseText = extractTextContent(message);
 				if (message.stopReason === "error") throw new Error(message.errorMessage ?? "Provider error");
 				if (!responseText.trim()) throw new Error("Empty model response");

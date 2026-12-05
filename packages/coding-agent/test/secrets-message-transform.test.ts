@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, ImageContent, Message, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { isNonDeobfuscatedWritePath, NON_DEOBFUSCATED_TOOLS } from "@oh-my-pi/pi-coding-agent/sdk";
 import { obfuscateMessages, obfuscateNativeReplay } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { maskAssistantMessage } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
@@ -176,6 +177,29 @@ describe("secrets message-transform parity", () => {
 		expect(
 			fileItem && typeof fileItem === "object" && "filename" in fileItem ? String(fileItem.filename) : "",
 		).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+	});
+
+	it("identifies non-deobfuscated write targets across case, selectors, and agent URIs", () => {
+		expect(isNonDeobfuscatedWritePath("OUT://reply")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("[out://reply#1234]")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("out://reply:1-5")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("agent://worker1")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("src/out.ts")).toBe(false);
+		expect(isNonDeobfuscatedWritePath(undefined)).toBe(false);
+		for (const tool of [
+			"task",
+			"ask",
+			"report_issue",
+			"retain",
+			"memory_edit",
+			"recall",
+			"reflect",
+			"web_search",
+			"learn",
+			"advise",
+		]) {
+			expect(NON_DEOBFUSCATED_TOOLS.has(tool)).toBe(true);
+		}
 	});
 
 	it("exports dynamic regex mappings so child obfuscators deobfuscate parent-minted placeholders", () => {

@@ -62,6 +62,8 @@ export interface ShellSpeechSession {
 	/** Session whose credential affinity cloud synthesis uses. */
 	getSessionId?: () => string | undefined;
 	fetch?: FetchImpl;
+	/** Sanitizes outbound text/errors before cloud synthesis or reporting. */
+	obfuscate?: (text: string) => string;
 }
 
 /** The synthesis and playback services behind {@link ShellSpeechHost}. */
@@ -135,7 +137,7 @@ export class ShellSpeechHost {
 			if (request.op === ShellSpeechOp.Voices) return { configured: true, voices: backendVoices(backends[0]!) };
 			return await this.#speak(backends, request);
 		} catch (error) {
-			return { configured: true, error: toError(error).message };
+			return { configured: true, error: this.#sanitize(toError(error).message) };
 		}
 	}
 
@@ -187,7 +189,7 @@ export class ShellSpeechHost {
 					} catch (error) {
 						if (abort.signal.aborted) throw error;
 						if (error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
-							failures.push(`${backend.model.provider}/${backend.model.id}: ${error.message}`);
+							failures.push(`${backend.model.provider}/${backend.model.id}: ${this.#sanitize(error.message)}`);
 							continue;
 						}
 						throw error;
@@ -250,7 +252,7 @@ export class ShellSpeechHost {
 		const result = await this.#services.synthesizeCloud(
 			model,
 			{
-				text: request.text ?? "",
+				text: this.#sanitize(request.text ?? ""),
 				format: "wav",
 				...(voice !== undefined ? { voice } : {}),
 				...(speed !== undefined ? { speed } : {}),
@@ -309,6 +311,10 @@ export class ShellSpeechHost {
 			signal.removeEventListener("abort", stop);
 		}
 	}
+
+	#sanitize(text: string): string {
+		return this.#session.obfuscate ? this.#session.obfuscate(text) : text;
+	}
 }
 
 /** The speech binding a shell run of `session` hands to its `say` builtin. */
@@ -319,5 +325,6 @@ export function sessionShellSpeech(session: ToolSession): ShellSpeech {
 		getSessionProvider: () => session.getActiveModel?.()?.provider,
 		getSessionId: () => session.getSessionId?.() ?? undefined,
 		fetch: session.fetch,
+		obfuscate: session.obfuscate,
 	}).shellSpeech();
 }

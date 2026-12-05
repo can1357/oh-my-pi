@@ -10,6 +10,7 @@
  * The session's tool commands run in it too, each reported as a status event
  * under its tool name.
  */
+import type { ToolSecretBoundary } from "../tools/context";
 import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
@@ -52,6 +53,51 @@ export interface EvalShellResult {
 	timedOut?: boolean;
 }
 
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function resolveEvalShellCommands(
+	args: Record<string, unknown>,
+	command: string,
+	secrets: ToolSecretBoundary | undefined,
+): { execCommand: string; safeCommand: string } {
+	const restore = (text: string): string =>
+		secrets ? String(secrets.prepareArguments({ command: text }, "bash").command) : text;
+	const sanitize = (text: string): string => secrets?.sanitizeText(text) ?? text;
+
+	const { templateStrings, templateValues } = args;
+	if (Array.isArray(templateStrings) && Array.isArray(templateValues)) {
+		const validStrings =
+			templateStrings.length === templateValues.length + 1 &&
+			templateStrings.every(part => typeof part === "string");
+		const validValues = templateValues.every(
+			val => typeof val === "string" || (Array.isArray(val) && val.every(item => typeof item === "string")),
+		);
+		if (validStrings && validValues) {
+			let execCommand = restore(templateStrings[0] as string);
+			let safeCommand = sanitize(templateStrings[0] as string);
+			for (let index = 0; index < templateValues.length; index++) {
+				const rawVal = templateValues[index] as string | string[];
+				const items = Array.isArray(rawVal) ? rawVal : [rawVal];
+				const restoredWords: string[] = [];
+				const safeWords: string[] = [];
+				for (const item of items) {
+					const restored = restore(item);
+					restoredWords.push(shellQuote(restored));
+					safeWords.push(shellQuote(sanitize(restored)));
+				}
+				const tail = templateStrings[index + 1] as string;
+				execCommand += restoredWords.join(" ") + restore(tail);
+				safeCommand += safeWords.join(" ") + sanitize(tail);
+			}
+			return { execCommand, safeCommand };
+		}
+	}
+	const execCommand = restore(command);
+	return { execCommand, safeCommand: sanitize(execCommand) };
+}
+
 /**
  * Run an `sh` command for an eval cell.
  *
@@ -71,17 +117,20 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let truncated = false;
 	const names = toolCommandNames(session);
 	const toolContext = session.getToolContext?.();
+	const secrets = toolContext?.toolSecrets;
+	const { execCommand, safeCommand } = resolveEvalShellCommands(args, command, secrets);
 	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
 	const interception = bashInterception(
 		session.settings,
-		command,
-		extractLeadingCdTarget(command)?.rest ?? command,
+		execCommand,
+		extractLeadingCdTarget(execCommand)?.rest ?? execCommand,
 		undefined,
 		toolContext?.toolNames ?? [],
 		new Set(names),
 	);
 	if (interception) {
-		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });
+		const safeInterception = secrets?.sanitizeText(interception) ?? interception;
+		options.emitStatus?.({ op: "run", cmd: safeCommand, code: 1, output: safeInterception, hasError: true });
 		return { output: interception, exitCode: 1 };
 	}
 	const commands =
@@ -104,7 +153,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 						},
 					}),
 				};
-	const result = await executeBash(command, {
+	const result = await executeBash(execCommand, {
 		cwd: session.cwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
@@ -146,11 +195,13 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const output = chunks.join("");
+	const safeStatusOutput = secrets?.sanitizeText(output) ?? output;
+	const preview = safeStatusOutput.slice(0, 500);
 	if (result.timedOut) {
 		options.emitStatus?.({
 			op: "run",
-			cmd: command,
-			output: output.slice(0, 500),
+			cmd: safeCommand,
+			output: preview,
 			hasError: true,
 			error: "timed out",
 		});
@@ -161,6 +212,11 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		throw new ToolError("sh() command was cancelled");
 	}
 	if (result.exitCode === undefined) throw new ToolError("sh() command failed: missing exit status");
-	options.emitStatus?.({ op: "run", cmd: command, code: result.exitCode, output: output.slice(0, 500) });
+	options.emitStatus?.({
+		op: "run",
+		cmd: safeCommand,
+		code: result.exitCode,
+		output: preview,
+	});
 	return { output, exitCode: result.exitCode };
 }
