@@ -62,4 +62,31 @@ describe("/tree Branches tab", () => {
 			term.dispose();
 		}
 	});
+
+	it("Alt+B swaps the entry list for the graph and back, the selection following into its branch", () => {
+		const { root, runThem, table } = branched();
+		const picked: string[] = [];
+		const term = mountTreeSelector(
+			{
+				roots: [root],
+				currentLeafId: runThem.entry.id,
+				initialFilterMode: "no-tools",
+				onSelect: id => picked.push(id),
+			},
+			{ columns: 120, rows: 40 },
+		);
+		try {
+			// The last entry listed is `table-driven`'s prompt; in the graph its branch's end takes the selection.
+			term.press("end");
+			term.press("up");
+			term.press("alt+b");
+			term.press("enter");
+			// Back out, the list keeps its filter (`no-tools`) and the graph row's entry stays selected.
+			term.press("alt+b");
+			term.press("enter");
+			expect(picked).toEqual([table.entry.id, table.entry.id]);
+		} finally {
+			term.dispose();
+		}
+	});
 });
