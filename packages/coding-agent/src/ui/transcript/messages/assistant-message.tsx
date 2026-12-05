@@ -215,7 +215,6 @@ type Part =
 			took?: number;
 			hidden: boolean;
 			/** Muted label a terminal draws in place of the body when the thinking is hidden. */
-			placeholder?: string;
 			spaceAfter: boolean;
 	  }
 	| {
@@ -519,7 +518,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					clock.end = untrack(now);
 				}
 				if (hide && !thinkingLive) {
-					// Hidden thinking keeps a placeholder: the "Thought for Xs" label, no body.
+					// Hidden thinking keeps a placeholder: the muted "Thought for Xs" label the
+					// section's head already computes (the painter reads that head), no body.
 					const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
 					out.set(`k${i}`, {
 						kind: "thinking",
@@ -527,12 +527,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						text: "",
 						live: false,
 						stream: false,
-						collapsed: true,
-						tokens: clock?.tokens ?? tokens,
+						collapsed: toggles.get(i) ?? true,
+						tokens: clock?.tokens ?? 0,
 						start: clock?.start,
 						took,
 						hidden: hide,
-						placeholder: thoughtLabel({ took }),
 						spaceAfter: visibleAfter(i),
 					});
 					continue;
@@ -859,7 +858,6 @@ function ReplyPart(props: {
 				}}
 				term={() => ({
 					hidden: thinking()?.hidden,
-					placeholder: thinking()?.placeholder,
 					spaceAfter: thinking()?.spaceAfter,
 				})}
 			>

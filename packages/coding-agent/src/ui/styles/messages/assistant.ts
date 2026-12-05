@@ -61,7 +61,6 @@ interface ProseTerm {
 
 interface SectionTerm {
 	hidden?: boolean;
-	placeholder?: string;
 	spaceAfter?: boolean;
 }
 
@@ -275,8 +274,18 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		} else if (child.kind === "section" && role.startsWith("omp.thinking")) {
 			const term = termOf<SectionTerm>(child);
 			if (term.hidden) {
-				// A hidden thought still marks its place with a muted label.
-				if (term.placeholder) rows.push(`${" ".repeat(terminalPaddingX())}${theme.fg("muted", term.placeholder)}`);
+				// A hidden thought still marks its place with the muted label its head child
+				// already computes ("Thought for Xs"), then the same blank row visible thinking
+				// gets; `rendered` so a following image keeps its separator.
+				const head = child.children().find(c => c.kind === "text" && c.key() === "head");
+				const raw =
+					head === undefined
+						? undefined
+						: propsOf<{ spans?: () => readonly { t: string; s?: string }[] }>(head).spans;
+				const spans = typeof raw === "function" ? raw() : raw;
+				for (const span of spans ?? []) rows.push(`${" ".repeat(terminalPaddingX())}${theme.fg("muted", span.t)}`);
+				if (term.spaceAfter) rows.push("");
+				rendered = true;
 				continue;
 			}
 			const body = child.children().find(c => c.kind === "md");
