@@ -192,6 +192,7 @@ export class OmfgController {
 				parsed,
 				historyOutputs(this.ctx.session.messages, this.#inspector),
 				parsed.rule.question !== undefined ? this.ctx.session.ruleJudge() : undefined,
+				this.ctx.session.obfuscator,
 			);
 			if (this.#shouldStop(request)) return undefined;
 			if (validated.repairedCondition) {

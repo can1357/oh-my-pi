@@ -132,6 +132,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			telemetry: this.session.getTelemetry?.(),
 			cache: sharedJudgmentCache(),
 			costGate: this.session.costGate,
+			obfuscator: () => this.session.getObfuscator?.(),
 		};
 		const judge = resolveJudge(judgeDeps);
 		const verifyModel = cfgFindVerifyModel.get(this.session.settings)?.trim();
@@ -152,6 +153,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				judge,
 				verifyJudge,
 				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				obfuscator: () => this.session.getObfuscator?.(),
 				includeHidden: false,
 				signal,
 				deadline,
