@@ -76,7 +76,12 @@ export interface ClientBridge {
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
 	/** Whether this tool call start was delivered to the ACP client in the current turn. */
-	isToolCallPublished?(toolCallId: string, toolName: string, customWireName?: string): boolean | Promise<boolean>;
+	isToolCallPublished?(
+		toolCallId: string,
+		toolName: string,
+		customWireName?: string,
+		emittedName?: string,
+	): boolean | Promise<boolean>;
 	/** Finish a permission-only tool call without exposing tool output. */
 	finishPermissionToolCall?(toolCallId: string, status: "completed" | "failed"): Promise<void>;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;

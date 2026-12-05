@@ -766,6 +766,25 @@ describe("ACP agent", () => {
 		expect(await check("call-1", "write")).toBe(false);
 	});
 
+	it("matches a delivered MCP call by its emitted alias", async () => {
+		const started = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession();
+		session.prompt = async () => {
+			session.isStreaming = true;
+			session.emit({ type: "tool_execution_start", toolCallId: "alias", toolName: "mcp__srv__write", args: {} });
+			started.resolve();
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "run MCP");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		expect(await check("alias", "mcp__srv_write")).toBe(false);
+		expect(await check("alias", "mcp__srv_write", undefined, "mcp__srv__write")).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+	});
+
 	it("expires published starts when a response-local ID is reused within a prompt", async () => {
 		const endStarted = Promise.withResolvers<void>();
 		const releaseEnd = Promise.withResolvers<void>();

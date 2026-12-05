@@ -1971,9 +1971,11 @@ export class AcpAgent implements Agent {
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		session.setClientBridge({
 			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
-			isToolCallPublished(toolCallId, toolName, customWireName) {
+			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
 				const entry = record.promptTurn?.publishedToolCalls.get(toolCallId);
-				return entry && (entry.name === toolName || entry.name === customWireName) ? entry.delivered : false;
+				return entry && (entry.name === toolName || entry.name === customWireName || entry.name === emittedName)
+					? entry.delivered
+					: false;
 			},
 			get deferAgentInitiatedTurns() {
 				const promptTurn = record.promptTurn;

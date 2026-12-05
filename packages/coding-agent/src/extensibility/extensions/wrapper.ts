@@ -582,12 +582,21 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										: option,
 								);
 								const primaryCall = context?.primarySessionToolCall === true;
+								const scheduled = context?.toolCall?.toolCalls[context.toolCall.index];
+								const cursorCall = context?.cursorToolCall;
+								const emittedName =
+									!inheritedLoopDispatch && loopDispatchedToolCall && scheduled?.id === toolCallId
+										? scheduled.name
+										: cursorCall?.id === toolCallId && cursorCall.resolvedName === this.tool.name
+											? cursorCall.name
+											: undefined;
 								const published =
 									primaryCall &&
 									((await bridge.isToolCallPublished?.(
 										toolCallId,
 										this.tool.name,
 										this.tool.customWireName,
+										emittedName,
 									)) ??
 										false);
 								// An unpublished call may reuse an ID from an earlier, completed card.

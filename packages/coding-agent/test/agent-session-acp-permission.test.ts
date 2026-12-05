@@ -169,6 +169,7 @@ interface SessionOptions {
 	loopSteeringSignal?: AbortSignal;
 	extensionRunner?: ExtensionRunner;
 	toolContextSettings?: Settings;
+	resolveFallbackTool?: (name: string, advertised: readonly AgentTool[]) => AgentTool | undefined;
 }
 
 async function createSession(tools: AgentTool[], options: SessionOptions = {}): Promise<AgentSession> {
@@ -179,6 +180,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
 		getApiKey,
+		resolveFallbackTool: options.resolveFallbackTool,
 		intentTracing: options.settings?.["tools.intentTracing"] === true,
 		getToolContext: ((toolCall: ToolCallContext) =>
 			({
@@ -435,6 +437,79 @@ it.each(["replace", "mutate"] as const)(
 		}
 	},
 );
+
+it.each(["loop", "cursor"] as const)("reuses the published MCP alias card for a primary %s call", async mode => {
+	const emitted = "mcp__srv__write";
+	const canonical = "mcp__srv_write";
+	const callId = "alias-call";
+	const publishedName = mode === "loop" ? canonical : emitted;
+	const bridge = makeBridge();
+	const lookups: unknown[][] = [];
+	const terminals: string[] = [];
+	bridge.isToolCallPublished = (...args: unknown[]) => {
+		lookups.push(args);
+		return args[0] === callId && args[3] === publishedName;
+	};
+	bridge.finishPermissionToolCall = async id => {
+		terminals.push(id);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const inner = makeFakeTool(canonical);
+	const wrapped = new ExtensionToolWrapper(inner, runner) as AgentTool;
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		resolveFallbackTool: name => (name === emitted ? wrapped : undefined),
+		responses: [toolCallResponse(callId, emitted, {}), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName([canonical]);
+	if (mode === "loop") {
+		await session!.prompt("Run the MCP tool");
+	} else {
+		const context: AgentToolContext = {
+			sessionManager: manager,
+			modelRegistry: registry,
+			model: session!.model,
+			settings,
+			isIdle: () => !session!.isStreaming,
+			hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+			abort: () => session!.agent.abort(),
+			primarySessionToolCall: true,
+		};
+		const cursor = new CursorExecHandlers({
+			cwd: tempDir.path(),
+			tools: new Map([[canonical, wrapped]]),
+			getExecutableTool: name => (name === emitted ? wrapped : undefined),
+			getToolContext: () => context,
+		});
+		await cursor.mcp({
+			name: emitted,
+			toolName: emitted,
+			providerIdentifier: "mcp",
+			toolCallId: callId,
+			args: {},
+			rawArgs: {},
+		});
+	}
+	expect(lookups).toContainEqual([callId, canonical, undefined, publishedName]);
+	expect(bridge.requests).toEqual([{ toolCallId: callId, status: "pending", rawInput: {} }]);
+	expect(terminals).toEqual([]);
+	expect(inner.executeCalls).toBe(1);
+});
 
 it.each([true, false])("reuses only a primary Cursor call's published permission card (primary: %s)", async primary => {
 	const bridge = makeBridge(selected("reject_once"));
