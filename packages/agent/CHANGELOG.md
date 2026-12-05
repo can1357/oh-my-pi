@@ -9,6 +9,7 @@
 ### Fixed
 
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+- Remote compaction through Amazon Bedrock keeps retrying a connection dropped before any response, under the new upload-progress error ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.1] - 2026-12-11
 
@@ -64,10 +65,6 @@
 ### Fixed
 
 - Fixed OpenAI remote compaction missing the prompt cache: it now sends the same history and system prompt as a normal turn, including the date/working-directory note, no forced `tool_choice`, and replayed history cleaned the same way ([#14923](https://github.com/can1357/oh-my-pi/issues/14923), [#22025](https://github.com/can1357/oh-my-pi/pull/22025) by [@H4vC](https://github.com/H4vC))
-
-### Fixed
-
-- Remote compaction through Amazon Bedrock still retries when its connection drops before any response, now that the error says how far the compaction request had uploaded ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
