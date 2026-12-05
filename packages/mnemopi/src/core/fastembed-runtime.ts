@@ -346,6 +346,14 @@ async function loadResolvedFastembed(entry: string, fastembedPackageDir: string)
 
 async function loadFromRuntimeInstall(): Promise<FastembedModule> {
 	const plan = fastembedRuntimeInstallPlan();
+	// onnxruntime-node's postinstall downloads a CUDA EP archive from GitHub on
+	// Linux x64 even without an NVIDIA driver, and that asset currently 404s,
+	// failing the whole runtime install. CPU binaries ship inside the npm
+	// package, so skip the CUDA download unless the user opted into it (#21731).
+	const runtimeEnv: Record<string, string> = {};
+	if (Bun.env.ONNXRUNTIME_NODE_INSTALL_CUDA === undefined) {
+		runtimeEnv.ONNXRUNTIME_NODE_INSTALL_CUDA = "skip";
+	}
 	let runtimeDir: string;
 	try {
 		runtimeDir = await ensureRuntimeInstalled({
@@ -355,6 +363,7 @@ async function loadFromRuntimeInstall(): Promise<FastembedModule> {
 			// (whose postinstall downloads the CUDA EP) is missing; probing both
 			// makes an incomplete install retry instead of being trusted forever (#21731).
 			probePackage: ["fastembed", "onnxruntime-node"],
+			env: runtimeEnv,
 		});
 	} catch (error) {
 		logger.warn("mnemopi: fastembed runtime install failed; local embeddings unavailable", {

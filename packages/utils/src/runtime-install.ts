@@ -334,6 +334,15 @@ export interface EnsureRuntimeInstalledOptions {
 	install: RuntimeInstallSpec;
 	/** Package(s) whose installed manifests mark the runtime complete; defaults to the first dependency. */
 	probePackage?: string | readonly string[];
+	/**
+	 * Additional packages verified installed before the runtime is considered
+	 * complete (e.g. a transitive dependency whose lifecycle script may have
+	 * failed after the probe package was already extracted — a partial install
+	 * the next start must retry instead of trusting, issue #21731).
+	 */
+	requirePackages?: string[];
+	/** Extra environment variables passed to the runtime `install` child process. */
+	env?: Record<string, string>;
 	/** Phase notifications (progress UI); not emitted when already installed. */
 	onPhase?: (phase: RuntimeInstallPhase) => void;
 	lockAttempts?: number;
@@ -440,9 +449,9 @@ export async function runAsBun(
 	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
 }
 
-async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec): Promise<void> {
+async function runRuntimeInstall(runtimeDir: string, install: RuntimeInstallSpec, env?: Record<string, string>): Promise<void> {
 	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"], {
-		env: install.env,
+		env: env ?? install.env,
 	});
 	if (exitCode === 0) return;
 	throw new Error(
@@ -470,8 +479,9 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 			? Object.keys(install.dependencies).slice(0, 1)
 			: [options.probePackage].flat();
 	if (probePackages.length === 0) throw new Error(`Runtime install at ${runtimeDir} declares no dependencies`);
-	const probeManifests = probePackages.map(probePackage =>
-		Bun.file(path.join(runtimeDir, "node_modules", ...probePackage.split("/"), "package.json")),
+	const requiredPackages = [...new Set([...probePackages, ...(options.requirePackages ?? [])])];
+	const probeManifests = requiredPackages.map(pkg =>
+		Bun.file(path.join(runtimeDir, "node_modules", ...pkg.split("/"), "package.json")),
 	);
 	const allInstalled = async (): Promise<boolean> =>
 		(await Promise.all(probeManifests.map(manifest => manifest.exists()))).every(Boolean);
@@ -488,7 +498,7 @@ export async function ensureRuntimeInstalled(options: EnsureRuntimeInstalledOpti
 				if (await allInstalled()) return runtimeDir;
 				await writeRuntimeManifest(runtimeDir, install);
 				onPhase?.("download");
-				await runRuntimeInstall(runtimeDir, install);
+				await runRuntimeInstall(runtimeDir, install, options.env);
 				onPhase?.("done");
 				return runtimeDir;
 			}),

@@ -214,6 +214,54 @@ describe("writeRuntimeManifest", () => {
 	});
 });
 
+describe("ensureRuntimeInstalled partial-cache retry (#21731)", () => {
+	const probe = "omp-runtime-fixture";
+
+	async function fixture() {
+		const root = await tempDir();
+		const src = path.join(root, "dependency");
+		const spec = `file:${src}`;
+		const runtimeDir = path.join(root, "cache", "runtime");
+		await Bun.write(path.join(src, "package.json"), JSON.stringify({ name: probe, version: "1.0.0" }));
+		return {
+			runtimeDir,
+			spec,
+			install(options: Partial<EnsureRuntimeInstalledOptions> = {}) {
+				return ensureRuntimeInstalled({
+					runtimeDir,
+					install: { dependencies: { [probe]: spec } },
+					probePackage: probe,
+					lockAttempts: 8,
+					lockSleepMs: 50,
+					...options,
+				});
+			},
+		};
+	}
+
+	test("retries when a required package is missing from an otherwise probed-complete cache", async () => {
+		const { runtimeDir, install } = await fixture();
+		// Simulate the broken state: fastembed extracted, onnxruntime-node missing.
+		await fs.mkdir(path.join(runtimeDir, "node_modules", probe), { recursive: true });
+		await Bun.write(path.join(runtimeDir, "node_modules", probe, "package.json"), "{}");
+		let phases: string[] = [];
+		await install({ requirePackages: ["onnxruntime-node"], onPhase: phase => phases.push(phase) });
+		expect(phases).toContain("download");
+		expect(await Bun.file(path.join(runtimeDir, "node_modules", probe, "package.json")).exists()).toBe(true);
+	});
+
+	test("skips reinstall when probe and all required packages exist", async () => {
+		const { runtimeDir, install } = await fixture();
+		await fs.mkdir(path.join(runtimeDir, "node_modules", probe), { recursive: true });
+		await Bun.write(path.join(runtimeDir, "node_modules", probe, "package.json"), "{}");
+		await fs.mkdir(path.join(runtimeDir, "node_modules", "onnxruntime-node"), { recursive: true });
+		await Bun.write(path.join(runtimeDir, "node_modules", "onnxruntime-node", "package.json"), "{}");
+		let phases: string[] = [];
+		await install({ requirePackages: ["onnxruntime-node"], onPhase: phase => phases.push(phase) });
+		expect(phases).toEqual([]);
+	});
+});
+
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
 describe("ensureRuntimeInstalled install lock", () => {
 	const probe = "omp-runtime-fixture";
