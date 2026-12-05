@@ -41,12 +41,13 @@ export function setTracePropagationInjector(next: TracePropagationInjector | und
 
 /**
  * Return `init` with the active trace context stamped on its headers, or
- * `init` untouched when no injector is installed, the request already carries
- * `traceparent`, or nothing is being traced. Called per request by
+ * `init` untouched when no injector is installed, the request already names
+ * either W3C trace field, or nothing is being traced. Called per request by
  * `transportFetch`.
  *
- * A request that names `traceparent` under any casing is left completely alone:
- * omp's trace state must never be paired with a caller's trace id.
+ * A request that names `traceparent` or `tracestate` under any casing is left
+ * completely alone: omp's parent must never be paired with trace state from
+ * another trace, nor its state with a caller's parent.
  *
  * The caller's header container is never mutated, and a plain-object header set
  * stays a plain object: custom `fetch` implementations (the cowork transport,
@@ -62,8 +63,9 @@ export function withTraceContext(
 	const source = init?.headers ?? (input instanceof Request ? input.headers : undefined);
 	const headers: MutableHeaders =
 		source === undefined ? new Headers() : isHeaderRecord(source) ? { ...source } : new Headers(source);
-	// The caller named its own trace: an odd-casing key must suppress both fields.
-	if (hasField(headers, TRACEPARENT)) return init;
+	// The caller owns the trace context: an odd-casing key suppresses both fields,
+	// in either direction, so a parent and a state never come from different traces.
+	if (hasField(headers, TRACEPARENT) || hasField(headers, TRACESTATE)) return init;
 
 	let wrote = false;
 	const set: TraceHeaderSetter = (key, value) => {

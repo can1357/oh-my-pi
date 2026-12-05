@@ -101,6 +101,23 @@ describe("transport traceparent propagation", () => {
 		expect(dispatched().headers.tracestate).toBeUndefined();
 	});
 
+	it("adds no traceparent next to a tracestate the caller set", async () => {
+		// The inverse pairing: a lone caller-owned state is invalid on its own, so
+		// a parent stamped beside it would be read as that trace's vendor state.
+		const { fetch, dispatched } = captureFetch();
+		setTracePropagationInjector(set => {
+			set("traceparent", "00-55555555555555555555555555555555-6666666666666666-01");
+			set("tracestate", "congo=t61rcWkgMzE");
+		});
+		await transportFetch(model, fetch)(URL_, {
+			method: "POST",
+			headers: { TraceState: "othervendor=abc" },
+		});
+		expect(dispatched().headers).toMatchObject({ TraceState: "othervendor=abc" });
+		expect(dispatched().headers.traceparent).toBeUndefined();
+		expect(dispatched().headers.tracestate).toBeUndefined();
+	});
+
 	it("forwards no propagator output beyond the two trace fields", async () => {
 		// NodeSDK's default propagator set injects baggage (tenant/user ids) next
 		// to the trace headers; a host's baggage must not reach a provider.
