@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed browser clicks and `tab.check()` on Chromium tabs timing out on a checkbox or radio the page hides behind its label (moved off-screen, zero-size or `pointer-events:none`) without saying what to click; the timeout now names a selector for that label when one matches it alone ([#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.5] - 2026-12-05
 
