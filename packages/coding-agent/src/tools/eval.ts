@@ -26,6 +26,7 @@ import {
 	type StatusEventLog,
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
 import {
 	DEFAULT_MAX_BYTES,
@@ -843,7 +844,7 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 }
 
 const LOG_BLOCK_HEADER = "log():";
-const LOG_BLOCK_OMITTED = "… earlier log() lines not shown; print() to read them";
+const LOG_BLOCK_OMITTED = prompt.render(evalLogOmittedNotice);
 
 /**
  * The cell's `log()` lines, so the model reads what the user's status display shows, held to `budgetBytes`. When the
