@@ -129,57 +129,76 @@ describe("html form table options", () => {
 		]);
 	});
 
-	it("keeps the matrix rules for a group when one of its rows has no text of its own, such as a row beside a rowspan question cell", () => {
-		const form = parseHtmlForm(`<form><table>
-			<tr><td rowspan="2">Which db?</td><td><label><input type="radio" name="db" value="pg"> Postgres</label></td></tr>
-			<tr><td><label><input type="radio" name="db" value="my"> MySQL</label></td></tr>
-		</table></form>`);
-		const field = form.fields[0]!;
-		expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
-			"Postgres",
-			"MySQL",
-		]);
-		expect(fieldQuestions(form).get(field)).toBe("Which db?");
-		expect(
-			form.sections.flatMap(section =>
-				section.blocks.flatMap(block => (block.kind === "text" ? [spansText(block.spans)] : [])),
-			),
-		).toEqual(["Which db?"]);
-	});
-
-	it("asks a rowspan cell's text as the question of the row options beside it, in any column", () => {
-		for (const [pick, ask, kind] of [
-			[0, 1, 2],
-			[1, 0, 2],
-			[2, 1, 0],
+	it("keeps the matrix rules for a group when one of its rows has no text of its own, such as a row beside a question cell", () => {
+		for (const rows of [
+			`<tr><td rowspan="2">Which db?</td><td><label><input type="radio" name="db" value="pg"> Postgres</label></td></tr>
+			<tr><td><label><input type="radio" name="db" value="my"> MySQL</label></td></tr>`,
+			`<tr><td>Which db?</td><td><label><input type="radio" name="db" value="pg"> Postgres</label></td></tr>
+			<tr><td></td><td><label><input type="radio" name="db" value="my"> MySQL</label></td></tr>`,
 		]) {
-			const order = (cells: string[]) => [pick, ask, kind].map(at => cells[at!]).join("");
-			const form = parseHtmlForm(`<form><table>
-				<tr>${order(["<th>Pick</th>", "<th>Q</th>", "<th>Kind</th>"])}</tr>
-				<tr>${order(["<td><input type=radio name=db value=pg></td>", "<td rowspan=2>Which database?</td>", "<td>Relational</td>"])}</tr>
-				<tr>${order(["<td><input type=radio name=db value=sqlite></td>", "", "<td>Embedded</td>"])}</tr>
-			</table></form>`);
+			const form = parseHtmlForm(`<form><table>${rows}</table></form>`);
 			const field = form.fields[0]!;
 			expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
-				"Relational",
-				"Embedded",
+				"Postgres",
+				"MySQL",
 			]);
-			expect(fieldQuestions(form).get(field)).toBe("Which database?");
+			expect(fieldQuestions(form).get(field)).toBe("Which db?");
+			expect(
+				form.sections.flatMap(section =>
+					section.blocks.flatMap(block => (block.kind === "text" ? [spansText(block.spans)] : [])),
+				),
+			).toEqual(["Which db?"]);
 		}
-		// A spanning cell is not text of the row it starts in, so that row's option keeps its column header, as on main.
-		const form = parseHtmlForm(`<form><table>
-			<tr><th>Pick</th><th>Q</th><th>Kind</th></tr>
-			<tr><td><input type=radio name=db value=pg></td><td rowspan=3>Which database?</td><td></td></tr>
-			<tr><td><input type=radio name=db value=sqlite></td><td>Embedded</td></tr>
-			<tr><td><input type=radio name=db value=duck></td><td>In-process</td></tr>
-		</table></form>`);
-		const field = form.fields[0]!;
-		expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([
-			"Pick",
-			"Embedded",
-			"In-process",
-		]);
-		expect(fieldQuestions(form).get(field)).toBe("Which database?");
+	});
+
+	it("keeps the matrix rules in a table with a rowspan or colspan, whose cells do not line up with its rows and columns", () => {
+		for (const [table, lines, labels, question] of [
+			// A question cell spanning the rows of its options.
+			[
+				`<table>
+					<tr><th>Pick</th><th>Q</th><th>Kind</th></tr>
+					<tr><td><input type=radio name=db value=pg></td><td rowspan=2>Which database?</td><td>Relational</td></tr>
+					<tr><td><input type=radio name=db value=sqlite></td><td>Embedded</td></tr>
+				</table>`,
+				["Which database? · Relational", "Embedded"],
+				["Pick", "Pick"],
+				"Which database? · Relational",
+			],
+			// Row-group headers over the rows they group.
+			[
+				`<p>Which deployment?</p><table>
+					<tr><th>Group</th><th>Region</th><th>Pick</th></tr>
+					<tr><th scope=rowgroup rowspan=2>Production</th><td>US</td><td><input type=radio name=env value=prod-us></td></tr>
+					<tr><td>EU</td><td><input type=radio name=env value=prod-eu></td></tr>
+					<tr><th scope=rowgroup rowspan=2>Staging</th><td>US</td><td><input type=radio name=env value=stg-us></td></tr>
+					<tr><td>EU</td><td><input type=radio name=env value=stg-eu></td></tr>
+				</table>`,
+				["Which deployment?", "Production · US", "EU", "Staging · US", "EU"],
+				["Pick", "Region", "Pick", "Region"],
+				"Production · US",
+			],
+			// A cell spanning two columns before the control.
+			[
+				`<table>
+					<tr><th>Name</th><th>Cost</th><th>Pick</th></tr>
+					<tr><td colspan=2>Rewrite · 2 days</td><td><input type=radio name=a value=r></td></tr>
+					<tr><td colspan=2>Patch · 1 hour</td><td><input type=radio name=a value=p></td></tr>
+				</table>`,
+				["Rewrite · 2 days", "Patch · 1 hour"],
+				["Cost", "Cost"],
+				"Rewrite · 2 days",
+			],
+		] as const) {
+			const form = parseHtmlForm(`<form>${table}</form>`);
+			const field = form.fields[0]!;
+			expect(field.kind === "choice" && field.options.map(option => spansText(option.label))).toEqual([...labels]);
+			expect(
+				form.sections.flatMap(section =>
+					section.blocks.flatMap(block => (block.kind === "text" ? [spansText(block.spans)] : [])),
+				),
+			).toEqual([...lines]);
+			expect(fieldQuestions(form).get(field)).toBe(question);
+		}
 	});
 
 	it("labels row options by their rows when one row has no text cell, labeling that row's option by the text beside its other control, else its header", () => {
