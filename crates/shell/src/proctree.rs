@@ -169,11 +169,17 @@ mod platform {
 		}
 
 		pub fn parent_pid(&self) -> Option<i32> {
-			if self.status() == ProcessStatus::Running {
-				sys::parent_pid(self.pid)
-			} else {
-				None
+			if self.status() != ProcessStatus::Running {
+				return None;
 			}
+
+			let ppid = sys::parent_pid(self.pid);
+			#[cfg(test)]
+			tests::after_parent_pid();
+			// `sys::parent_pid` reads by numeric pid, which another process can
+			// take once this one is reaped; recheck that the pid still names this
+			// process, as `group_id` does after `getpgid`.
+			ppid.filter(|_| self.holds_identity())
 		}
 
 		pub fn args(&self) -> Vec<String> {
@@ -370,6 +376,9 @@ mod platform {
 			/// What this thread's next `group_id` runs right after `getpgid`,
 			/// before it checks the pin again.
 			static AFTER_GETPGID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+			/// What this thread's next `parent_pid` runs right after it reads
+			/// the parent pid, before it checks the pin again.
+			static AFTER_PARENT_PID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 			/// When non-zero, [`super::probe_pidfd`] fails with this errno on
 			/// this thread (e.g. `EPERM` for another user's process where the
 			/// test runs as root).
@@ -406,6 +415,13 @@ mod platform {
 		/// Runs and clears [`AFTER_GETPGID`].
 		pub(super) fn after_getpgid() {
 			if let Some(hook) = AFTER_GETPGID.take() {
+				hook();
+			}
+		}
+
+		/// Runs and clears [`AFTER_PARENT_PID`].
+		pub(super) fn after_parent_pid() {
+			if let Some(hook) = AFTER_PARENT_PID.take() {
 				hook();
 			}
 		}
@@ -601,6 +617,45 @@ mod platform {
 				}
 				assert!(probed, "errno {errno}: group_id reached getpgid");
 				assert_eq!(pgid, None, "errno {errno}: reaped process gives no group id");
+			}
+		}
+
+		/// `parent_pid` reads `/proc/<pid>/stat` by numeric pid, which another
+		/// process can take once this one is reaped. A process that no longer
+		/// holds its pin after that read therefore gives `None`. Reaping the
+		/// process right after the read stands in for pid reuse, which a test
+		/// cannot force.
+		#[test]
+		fn parent_pid_is_none_when_the_process_is_reaped_after_the_read() {
+			let me = i32::try_from(std::process::id()).unwrap();
+			// 0 keeps `pidfd_open` working: the read takes a numeric pid too.
+			for errno in [libc::ENOSYS, 0] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep")
+					.arg("30")
+					.spawn()
+					.expect("spawn sleep");
+				let Some(pinned) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+					let _ = child.kill();
+					let _ = child.wait();
+					panic!("errno {errno}: a running process is pinned");
+				};
+				let with_pidfd = pinned.pidfd.is_some();
+				let before = pinned.parent_pid();
+				AFTER_PARENT_PID.set(Some(Box::new(move || {
+					let _ = child.kill();
+					let _ = child.wait();
+				})));
+				let ppid = pinned.parent_pid();
+				let unhooked = AFTER_PARENT_PID.take();
+				let probed = unhooked.is_none();
+				if let Some(reap) = unhooked {
+					reap();
+				}
+				assert_eq!(with_pidfd, errno == 0, "errno {errno}: a pidfd pin only with 0");
+				assert_eq!(before, Some(me), "errno {errno}: this process is the parent");
+				assert!(probed, "errno {errno}: parent_pid reached its read");
+				assert_eq!(ppid, None, "errno {errno}: reaped process gives no parent pid");
 			}
 		}
 
