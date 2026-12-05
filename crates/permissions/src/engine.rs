@@ -223,6 +223,11 @@ pub const BUNDLED_POLICIES: &[(&str, &str)] = &[
 	("builtin/tool_interceptor.rego", include_str!("../policies/tool_interceptor.rego")),
 	("builtin/cfg.rego", include_str!("../policies/cfg.rego")),
 	("builtin/computer.rego", include_str!("../policies/computer.rego")),
+	("builtin/bash_capabilities.rego", include_str!("../policies/bash_capabilities.rego")),
+	(
+		"builtin/bash_capabilities_internal.rego",
+		include_str!("../policies/bash_capabilities_internal.rego"),
+	),
 ];
 
 /// Validate a Rego policy module's syntax and return its package name.

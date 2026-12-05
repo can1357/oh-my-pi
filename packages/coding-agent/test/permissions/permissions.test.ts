@@ -491,4 +491,37 @@ prompt contains {"rule_id": "proj.prompt_deploy", "reason": "Project requires di
 			spy.mockRestore();
 		}
 	});
+
+	it("applies built-in bash capabilities via permissions.capabilities without custom Rego", async () => {
+		const root = makeTempDir();
+		const agentDir = path.join(root, "agent");
+		const cwd = path.join(root, "repo");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.mkdirSync(cwd, { recursive: true });
+
+		const service = new PermissionService();
+		const settings = makeSettings(agentDir, {
+			tools: { approvalMode: "always-ask" },
+			permissions: {
+				capabilities: {
+					"builtin.read": "approve",
+					"git.destructive": "deny",
+					"k8s.read": "prompt",
+					"k8s.secrets": "deny",
+				},
+			},
+		});
+		const opts = { settings, cwd, agentDir };
+
+		expect((await service.evaluate(bashRequest("s-cap-ts", "git status -sb"), opts)).action).toBe("approve");
+		expect((await service.evaluate(bashRequest("s-cap-ts", "ls -la src"), opts)).action).toBe("approve");
+		expect((await service.evaluate(bashRequest("s-cap-ts", "git reset --hard HEAD"), opts)).action).toBe("deny");
+		expect((await service.evaluate(bashRequest("s-cap-ts", "git -c core.sshCommand=evil status"), opts)).action).toBe(
+			"prompt",
+		);
+		expect((await service.evaluate(bashRequest("s-cap-ts", "kubectl -n prod get pods"), opts)).action).toBe("prompt");
+		expect((await service.evaluate(bashRequest("s-cap-ts", "kubectl -n prod get secrets"), opts)).action).toBe(
+			"deny",
+		);
+	});
 });
