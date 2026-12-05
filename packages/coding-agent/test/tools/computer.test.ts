@@ -1522,7 +1522,7 @@ describe("computer worker round trips", () => {
 		},
 	);
 
-	it("scopes a display-sleep notice to the session's display, and names the app holding secure input unless locked", async () => {
+	it("scopes a display-sleep notice to the session's display, and names the app holding secure input unless locked, in full once per holder", async () => {
 		const native = new FakeNativeSession();
 		const session = toolSession();
 		const prelude = workerPrelude(session, native);
@@ -1545,6 +1545,14 @@ describe("computer worker round trips", () => {
 		const held = await run();
 		expect(held).toContain("secure input");
 		expect(held).toContain("held by `SecurityAgent`");
+		// The same holder again: one line instead of the full note, still naming the holder and what it stops.
+		const reminder = await run();
+		expect(reminder).toContain("`SecurityAgent`");
+		expect(reminder).toContain("Escape");
+		expect(reminder).toContain("`UserIntervened`");
+		expect(reminder).not.toContain("\n");
+		native.secureInputApp = "Terminal";
+		expect(await run()).toContain("held by `Terminal`: a password field");
 
 		// The lock screen's own password field holds it: the lock note already says keys fail.
 		native.screenLocked = true;
@@ -1556,6 +1564,9 @@ describe("computer worker round trips", () => {
 		native.screenLocked = false;
 		native.secureInputApp = undefined;
 		expect(await run()).not.toContain("secure input");
+		// On again after it ended: the full note, though the holder is the one named before.
+		native.secureInputApp = "Terminal";
+		expect(await run()).toContain("held by `Terminal`: a password field");
 	});
 
 	it("adds the lock state to a run timed out by a hung native call without reading capabilities", async () => {
