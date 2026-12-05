@@ -44,6 +44,8 @@ providers:
 
 `providers` is the only root key that configures model behavior. `providerIcons` sets picker marks (below). Unknown root keys are not rejected by the current schema.
 
+An entry that fails validation is skipped alone and the rest of the file loads: one declared model, one model override, a provider's declared models when the provider gives them no `baseUrl` or key, or the provider itself when its own fields are invalid. A provider whose own `baseUrl`, key and headers are valid keeps them; a skipped model no longer scopes the provider `baseUrl`, so the entries that remain decide its scope (below). The error names each skipped entry (`omp models` prints it under `Warning: models.yml validation failed`). A file that fails to parse or fails the schema still loads nothing.
+
 ### Provider icons (`providerIcons`)
 
 ```yaml
