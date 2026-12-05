@@ -5,7 +5,7 @@
 ### Fixed
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
-- Fixed a subagent worker thread ending, and every agent on it failing, when the main thread was slow to answer a `wait` card's job listing ([#21680](https://github.com/can1357/oh-my-pi/issues/21680))
+- Fixed a subagent worker thread ending, and every agent on it failing, when the main thread was slow to answer a `wait` card's job listing ([#21680](https://github.com/can1357/oh-my-pi/issues/21680), [#21833](https://github.com/can1357/oh-my-pi/pull/21833) by [@itskaism](https://github.com/itskaism))
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
