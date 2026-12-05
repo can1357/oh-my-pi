@@ -3,6 +3,7 @@ import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { denseMinCosine } from "@oh-my-pi/pi-mnemopi/config";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
+import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { closing, env } from "./helpers/Umnemopi2";
 
 function beamWithVectors() {
@@ -24,18 +25,34 @@ function beamWithVectors() {
 }
 
 it("vector-voice drops a 0.6-cosine hit at the default dense floor", () => {
+	using _settings = env({ MNEMOPI_DENSE_MIN_COSINE: undefined, MNEMOPI_VOICE_VECTOR: undefined });
 	using beam = closing(beamWithVectors());
 	const engine = new PolyphonicRecallEngine({ db: beam.db });
 	expect(engine.vectorVoice([1, 0]).map((hit) => hit.memoryId)).toEqual([]);
 });
 
 it("MNEMOPI_DENSE_MIN_COSINE lets low-cosine embedders keep vector-voice recall", () => {
-	using _settings = env({ MNEMOPI_DENSE_MIN_COSINE: "0.55" });
+	using _settings = env({ MNEMOPI_DENSE_MIN_COSINE: "0.55", MNEMOPI_VOICE_VECTOR: undefined });
 	using beam = closing(beamWithVectors());
 	const engine = new PolyphonicRecallEngine({ db: beam.db });
 	expect(engine.vectorVoice([1, 0]).map((hit) => hit.memoryId)).toEqual([
 		"em-target",
 	]);
+});
+
+it("standard recall drops a 0.6-cosine hit at the default floor and keeps it at 0.55", async () => {
+	using _defaults = env({ MNEMOPI_DENSE_MIN_COSINE: undefined, MNEMOPI_VOICE_VECTOR: undefined });
+	{
+		using beam = closing(beamWithVectors());
+		const results = await recall(beam, "zzq unmatched", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
+		expect(results.map((result) => result.id)).toEqual([]);
+	}
+	{
+		using _low = env({ MNEMOPI_DENSE_MIN_COSINE: "0.55" });
+		using beam = closing(beamWithVectors());
+		const results = await recall(beam, "zzq unmatched", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
+		expect(results.map((result) => result.id)).toEqual(["em-target"]);
+	}
 });
 
 it("non-positive floors fall back to the 0.65 default instead of admitting every row", () => {
