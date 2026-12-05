@@ -400,6 +400,65 @@ describe("/mcp auth commands", () => {
 			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "public-client" });
 		});
 
+		test("drops a legacy quick-add client mirror whose stored credential records another issuer", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "a-client" },
+				auth: { type: "oauth", tokenUrl: TOKEN_URL, clientId: "a-client" },
+			});
+			await seedCredential(TOKEN_URL, FOREIGN_ISSUER);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "b-client" });
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
+		test("drops a quick-add client mirror after the pin moves to another issuer", async () => {
+			rejectConnect(new Error("HTTP 401: Unauthorized"));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				"https://mcp.example.com/.well-known/oauth-protected-resource/mcp": {
+					resource: EXPANDED_SERVER_URL,
+					authorization_servers: [FOREIGN_ISSUER],
+				},
+				[`${FOREIGN_ISSUER}/.well-known/oauth-authorization-server`]: {
+					issuer: FOREIGN_ISSUER,
+					authorization_endpoint: `${FOREIGN_ISSUER}/authorize`,
+					token_endpoint: TOKEN_URL,
+					client_id: "a-client",
+				},
+				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+			const { controller, showError } = createController();
+
+			await controller.handle(`/mcp add quickadd --url ${EXPANDED_SERVER_URL}`);
+
+			expect(showError).not.toHaveBeenCalled();
+			const added = await savedServer("quickadd");
+			expect(added.auth).toMatchObject({ issuer: FOREIGN_ISSUER, clientId: "a-client" });
+			expect(added.oauth?.clientId).toBe("a-client");
+
+			await writeEnvServer({ ...added, oauth: { ...added.oauth, authorizationServer: PIN } }, "quickadd");
+			await controller.handle("/mcp reauth quickadd");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls.at(-1)?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests.at(-1)?.get("client_id")).toBe("b-client");
+			const saved = await savedServer("quickadd");
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "b-client" });
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
 		test("reuses a stored credential bound to the pinned issuer", async () => {
 			await writeEnvServer({ oauth: { authorizationServer: PIN } });
 			await seedCredential(TOKEN_URL, PIN);

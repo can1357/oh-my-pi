@@ -426,6 +426,7 @@ export class MCPCommandController {
 				});
 				return persistMcpOAuthResult(config, result, {
 					tokenUrl: oauth.tokenUrl,
+					issuer: oauth.issuerUrl,
 					resource,
 					stripSameOriginResource,
 					clientId: oauth.clientId,

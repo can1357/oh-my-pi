@@ -835,12 +835,18 @@ export async function reauthorizeMcpServer(
 	const pinned = oauth.issuerPinned === true;
 	const storedBound = !pinned || existingCredential?.issuer === oauth.issuerUrl;
 	const persistedBound = !pinned || runtimeAuth?.issuer === oauth.issuerUrl;
-	// Older writebacks copied the managed client ID into `oauth.clientId`. Only an
-	// auth block that records another issuer proves the copy; an issuer-less one
-	// may hold the user's own public client, which has no secret to tell it apart.
+	// Older writebacks copied the managed client ID into `oauth.clientId`. Proof of
+	// the copy is another recorded issuer: the auth block's, or, for issuer-less
+	// quick-add blocks, the stored credential's when it holds the same client ID.
+	// An issuer-less block with no such credential may hold the user's own public
+	// client, which has no secret to tell it apart.
+	const recordedIssuer =
+		runtimeAuth?.issuer ??
+		(existingCredential?.clientId === currentAuth?.clientId ? existingCredential?.issuer : undefined);
 	const mirroredClientId =
-		!persistedBound &&
-		runtimeAuth?.issuer !== undefined &&
+		pinned &&
+		recordedIssuer !== undefined &&
+		recordedIssuer !== oauth.issuerUrl &&
 		configuredClientSecret === undefined &&
 		found.config.oauth?.clientId === currentAuth?.clientId;
 	const configuredClientId = mirroredClientId ? undefined : runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
