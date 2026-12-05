@@ -66,6 +66,8 @@ export interface MCPAuthConfig {
 	clientSecret?: string;
 	/** MCP resource URI — persisted for OAuth resource indicators during refresh */
 	resource?: string;
+	/** Authorization-server issuer the persisted client belongs to */
+	issuer?: string;
 }
 
 /** Encoding used for outgoing JSON-RPC request ids. */
@@ -111,6 +113,8 @@ interface MCPServerConfigBase {
 		redirectUri?: string;
 		callbackPort?: number;
 		callbackPath?: string;
+		/** OAuth issuer (RFC 8414) to use instead of advertised `authorization_servers`; must be an absolute `https:` URL (other schemes are rejected) and exactly match the metadata `issuer`. */
+		authorizationServer?: string;
 		/** `prompt` param for the authorization request (default "consent"; "" to omit) */
 		prompt?: string;
 	};

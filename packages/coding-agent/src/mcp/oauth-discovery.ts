@@ -22,6 +22,8 @@ export interface OAuthEndpoints {
 	registrationUrl?: string;
 	scopes?: string;
 	resource?: string;
+	/** The metadata issuer matched `oauth.authorizationServer`; callers must not reprobe other issuers for dynamic client registration. */
+	issuerPinned?: boolean;
 }
 
 function readRegistrationUrl(metadata: Record<string, unknown>): string | undefined {
@@ -40,168 +42,120 @@ function readIssuerUrl(metadata: Record<string, unknown>): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
-export interface AuthDetectionResult {
-	requiresAuth: boolean;
-	authType?: "oauth" | "apikey" | "unknown";
-	oauth?: OAuthEndpoints;
-	authServerUrl?: string;
-	resourceMetadataUrl?: string;
-	/**
-	 * OAuth scopes advertised by the challenge (RFC 6750 `scope=` on
-	 * `WWW-Authenticate`) or by protected-resource metadata. Passed through
-	 * `discoverOAuthEndpoints` as `protectedScopes` so the eventual
-	 * authorization request retains the resource/challenge requirement rather
-	 * than adopting the authorization server's supported-scope catalogue.
-	 */
-	scopes?: string;
-	message?: string;
+function readResourceField(obj: Record<string, unknown>): string | undefined {
+	const resource = obj.resource;
+	if (typeof resource === "string" && resource.trim() !== "") return resource;
+	const resourceUri = obj.resource_uri;
+	if (typeof resourceUri === "string" && resourceUri.trim() !== "") return resourceUri;
+	const camelResourceUri = obj.resourceUri;
+	if (typeof camelResourceUri === "string" && camelResourceUri.trim() !== "") return camelResourceUri;
+	return undefined;
 }
 
-export function extractMcpAuthServerUrl(error: Error, serverUrl?: string): string | undefined {
-	const match = error.message.match(/Mcp-Auth-Server:\s*([^;\]\s]+)/i);
-	if (!match?.[1]) return undefined;
-
+function parseJsonErrorBody(message: string): Record<string, unknown> | undefined {
+	const jsonMatch = message.match(/\{[\s\S]*\}/);
+	if (!jsonMatch) return undefined;
 	try {
-		return new URL(match[1], serverUrl).toString();
+		const body: unknown = JSON.parse(jsonMatch[0]);
+		return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-/**
- * Pull the `scope`/`scopes` parameter out of a `WWW-Authenticate` challenge
- * embedded in the error message. RFC 6750 lets servers advertise the missing
- * scopes when they reject a bearer token with `insufficient_scope`, and RFC
- * 8414-adjacent MCP gateways sometimes list the required scopes there rather
- * than in `scopes_supported`. Returns the raw space-separated value, or
- * `undefined` when the challenge does not carry one.
- */
-export function extractOAuthChallengeScopes(error: Error): string | undefined {
-	const entries = error.message.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g);
-	for (const [, rawKey, value] of entries) {
-		const key = rawKey.toLowerCase();
-		if ((key === "scope" || key === "scopes") && value.trim() !== "") {
-			return value;
-		}
-	}
-	return undefined;
+function readJsonBodyResource(body: Record<string, unknown>): string | undefined {
+	const nested = body.oauth || body.authorization || body.auth;
+	return (
+		(nested && typeof nested === "object" && !Array.isArray(nested)
+			? readResourceField(nested as Record<string, unknown>)
+			: undefined) ?? readResourceField(body)
+	);
 }
 
-/**
- * Scopes an RFC 6750 §3.1 `insufficient_scope` challenge asks for: the
- * `scope` parameter of the first `WWW-Authenticate` value whose `error` is
- * `insufficient_scope` (`""` when it names none). Undefined when no value is
- * such a challenge. The tool bridge treats a defined result as a step-up
- * request; `reauthorizeMcpServer` adds the scopes to the grant.
- */
-export function insufficientScopeOf(challenges: readonly string[]): string | undefined {
-	for (const challenge of challenges) {
-		if (!/\berror\s*=\s*"?insufficient_scope\b/i.test(challenge)) continue;
-		return challenge.match(/\bscope\s*=\s*"([^"]*)"/i)?.[1]?.trim() ?? "";
-	}
-	return undefined;
+function readEndpointsFromObject(obj: Record<string, unknown>): OAuthEndpoints | null {
+	const authorizationUrl =
+		(obj.authorization_url as string | undefined) ||
+		(obj.authorizationUrl as string | undefined) ||
+		(obj.authorization_endpoint as string | undefined) ||
+		(obj.authorizationEndpoint as string | undefined) ||
+		(obj.authorization_uri as string | undefined) ||
+		(obj.authorizationUri as string | undefined);
+	const tokenUrl =
+		(obj.token_url as string | undefined) ||
+		(obj.tokenUrl as string | undefined) ||
+		(obj.token_endpoint as string | undefined) ||
+		(obj.tokenEndpoint as string | undefined) ||
+		(obj.token_uri as string | undefined) ||
+		(obj.tokenUri as string | undefined);
+
+	if (!authorizationUrl || !tokenUrl) return null;
+
+	const scopeFromArray = Array.isArray(obj.scopes_supported)
+		? (obj.scopes_supported as unknown[]).filter(v => typeof v === "string").join(" ")
+		: undefined;
+	const scopes = (obj.scopes as string | undefined) || (obj.scope as string | undefined) || scopeFromArray;
+	const clientId =
+		(obj.client_id as string | undefined) ||
+		(obj.clientId as string | undefined) ||
+		(obj.default_client_id as string | undefined) ||
+		(obj.public_client_id as string | undefined);
+
+	const resource = readResourceField(obj);
+
+	return {
+		authorizationUrl,
+		tokenUrl,
+		issuerUrl: readIssuerUrl(obj),
+		registrationUrl: readRegistrationUrl(obj),
+		clientId,
+		scopes,
+		resource,
+	};
 }
 
-/**
- * Extract OAuth endpoints from error response.
- * Looks for WWW-Authenticate header format or JSON error bodies.
- */
-export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
-	const errorMsg = error.message;
-
-	const readEndpointsFromObject = (obj: Record<string, unknown>): OAuthEndpoints | null => {
-		const authorizationUrl =
-			(obj.authorization_url as string | undefined) ||
-			(obj.authorizationUrl as string | undefined) ||
-			(obj.authorization_endpoint as string | undefined) ||
-			(obj.authorizationEndpoint as string | undefined) ||
-			(obj.authorization_uri as string | undefined) ||
-			(obj.authorizationUri as string | undefined);
-		const tokenUrl =
-			(obj.token_url as string | undefined) ||
-			(obj.tokenUrl as string | undefined) ||
-			(obj.token_endpoint as string | undefined) ||
-			(obj.tokenEndpoint as string | undefined) ||
-			(obj.token_uri as string | undefined) ||
-			(obj.tokenUri as string | undefined);
-
-		if (!authorizationUrl || !tokenUrl) return null;
-
-		const scopeFromArray = Array.isArray(obj.scopes_supported)
-			? (obj.scopes_supported as unknown[]).filter(v => typeof v === "string").join(" ")
-			: undefined;
-		const scopes = (obj.scopes as string | undefined) || (obj.scope as string | undefined) || scopeFromArray;
-		const clientId =
-			(obj.client_id as string | undefined) ||
-			(obj.clientId as string | undefined) ||
-			(obj.default_client_id as string | undefined) ||
-			(obj.public_client_id as string | undefined);
-
-		const resource =
-			(obj.resource as string | undefined) ||
-			(obj.resource_uri as string | undefined) ||
-			(obj.resourceUri as string | undefined);
-
-		return {
-			authorizationUrl,
-			tokenUrl,
-			issuerUrl: readIssuerUrl(obj),
-			registrationUrl: readRegistrationUrl(obj),
-			clientId,
-			scopes,
-			resource,
-		};
-	};
-
-	const clientIdFromAuthUrl = (authorizationUrl: string): string | undefined => {
-		try {
-			return new URL(authorizationUrl).searchParams.get("client_id") ?? undefined;
-		} catch {
-			return undefined;
-		}
-	};
-
-	const scopeFromAuthUrl = (authorizationUrl: string): string | undefined => {
-		try {
-			return new URL(authorizationUrl).searchParams.get("scope") ?? undefined;
-		} catch {
-			return undefined;
-		}
-	};
-
+function clientIdFromAuthUrl(authorizationUrl: string): string | undefined {
 	try {
-		// Try to parse as JSON error response
-		// Many MCP servers return JSON with OAuth endpoints in error body
-		const jsonMatch = errorMsg.match(/\{[\s\S]*\}/);
-		if (jsonMatch) {
-			const errorBody = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
-
-			// Check for OAuth endpoints in error body
-			if (errorBody.oauth || errorBody.authorization || errorBody.auth) {
-				const oauthData = (errorBody.oauth || errorBody.authorization || errorBody.auth) as Record<string, unknown>;
-				const endpoints = readEndpointsFromObject(oauthData);
-				if (endpoints) {
-					return {
-						...endpoints,
-						clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
-						scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
-					};
-				}
-			}
-
-			const topLevelEndpoints = readEndpointsFromObject(errorBody);
-			if (topLevelEndpoints) {
-				return {
-					...topLevelEndpoints,
-					clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
-					scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
-				};
-			}
-		}
+		return new URL(authorizationUrl).searchParams.get("client_id") ?? undefined;
 	} catch {
-		// Not JSON, continue with other detection methods
+		return undefined;
+	}
+}
+
+function scopeFromAuthUrl(authorizationUrl: string): string | undefined {
+	try {
+		return new URL(authorizationUrl).searchParams.get("scope") ?? undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+// Many MCP servers return JSON with OAuth endpoints in error body
+function readJsonBodyEndpoints(body: Record<string, unknown>): OAuthEndpoints | null {
+	// Check for OAuth endpoints in error body
+	if (body.oauth || body.authorization || body.auth) {
+		const oauthData = (body.oauth || body.authorization || body.auth) as Record<string, unknown>;
+		const endpoints = readEndpointsFromObject(oauthData);
+		if (endpoints) {
+			return {
+				...endpoints,
+				clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
+				scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
+			};
+		}
 	}
 
+	const topLevelEndpoints = readEndpointsFromObject(body);
+	if (topLevelEndpoints) {
+		return {
+			...topLevelEndpoints,
+			clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
+			scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
+		};
+	}
+	return null;
+}
+
+function readChallengeEndpoints(errorMsg: string): OAuthEndpoints | null {
 	const challengeEntries = Array.from(errorMsg.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g));
 	if (challengeEntries.length > 0) {
 		const challengeValues = new Map<string, string>();
@@ -250,6 +204,97 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
 	return null;
 }
 
+function readClientId(metadata: Record<string, unknown>): string | undefined {
+	for (const key of ["client_id", "clientId", "default_client_id", "public_client_id"]) {
+		const value = metadata[key];
+		if (typeof value === "string") return value;
+	}
+	return undefined;
+}
+
+export interface AuthDetectionResult {
+	requiresAuth: boolean;
+	authType?: "oauth" | "apikey" | "unknown";
+	oauth?: OAuthEndpoints;
+	authServerUrl?: string;
+	resourceMetadataUrl?: string;
+	/** RFC 8707 resource named by the challenge: an inline JSON 401 body's (its endpoint block's, else a nested or top-level resource), else the WWW-Authenticate challenge's (an endpoint challenge's, else resource=). */
+	resource?: string;
+	/**
+	 * OAuth scopes advertised by the challenge (RFC 6750 `scope=` on
+	 * `WWW-Authenticate`) or by protected-resource metadata. Passed through
+	 * `discoverOAuthEndpoints` as `protectedScopes` so the eventual
+	 * authorization request retains the resource/challenge requirement rather
+	 * than adopting the authorization server's supported-scope catalogue.
+	 */
+	scopes?: string;
+	message?: string;
+}
+
+export function extractMcpAuthServerUrl(error: Error, serverUrl?: string): string | undefined {
+	const match = error.message.match(/Mcp-Auth-Server:\s*([^;\]\s]+)/i);
+	if (!match?.[1]) return undefined;
+
+	try {
+		return new URL(match[1], serverUrl).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Pull the `scope`/`scopes` parameter out of a `WWW-Authenticate` challenge
+ * embedded in the error message. RFC 6750 lets servers advertise the missing
+ * scopes when they reject a bearer token with `insufficient_scope`, and RFC
+ * 8414-adjacent MCP gateways sometimes list the required scopes there rather
+ * than in `scopes_supported`. Returns the raw space-separated value, or
+ * `undefined` when the challenge does not carry one.
+ */
+export function extractOAuthChallengeScopes(error: Error): string | undefined {
+	const entries = error.message.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g);
+	for (const [, rawKey, value] of entries) {
+		const key = rawKey.toLowerCase();
+		if ((key === "scope" || key === "scopes") && value.trim() !== "") {
+			return value;
+		}
+	}
+	return undefined;
+}
+
+/** Pull the resource parameter out of a WWW-Authenticate challenge. */
+export function extractOAuthChallengeResource(error: Error): string | undefined {
+	return error.message.match(/\bresource\s*=\s*"([^"]+)"/i)?.[1]?.trim() || undefined;
+}
+
+/** Pull the RFC 9728 resource_metadata URL out of a WWW-Authenticate challenge. */
+export function extractOAuthChallengeResourceMetadataUrl(error: Error): string | undefined {
+	return error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i)?.[1];
+}
+
+/**
+ * Scopes an RFC 6750 §3.1 `insufficient_scope` challenge asks for: the
+ * `scope` parameter of the first `WWW-Authenticate` value whose `error` is
+ * `insufficient_scope` (`""` when it names none). Undefined when no value is
+ * such a challenge. The tool bridge treats a defined result as a step-up
+ * request; `reauthorizeMcpServer` adds the scopes to the grant.
+ */
+export function insufficientScopeOf(challenges: readonly string[]): string | undefined {
+	for (const challenge of challenges) {
+		if (!/\berror\s*=\s*"?insufficient_scope\b/i.test(challenge)) continue;
+		return challenge.match(/\bscope\s*=\s*"([^"]*)"/i)?.[1]?.trim() ?? "";
+	}
+	return undefined;
+}
+
+/**
+ * Extract OAuth endpoints from error response.
+ * Looks for WWW-Authenticate header format or JSON error bodies.
+ */
+export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
+	const errorBody = parseJsonErrorBody(error.message);
+	return (errorBody ? readJsonBodyEndpoints(errorBody) : null) ?? readChallengeEndpoints(error.message);
+}
+
 /**
  * Analyze an error to determine authentication requirements.
  * Returns structured info about what auth is needed.
@@ -261,16 +306,22 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	}
 
 	const authServerUrl = extractMcpAuthServerUrl(error, serverUrl);
-	// Extract resource_metadata URL from challenge entries in error message
-	const resourceMetaMatch = error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i);
 	// RFC 9728 / MCP: when WWW-Authenticate omits resource_metadata, still probe
 	// the path-inserted protected-resource URL. Origin-root authorization-server
 	// documents on shared gateways often name a different issuer.
-	const resourceMetadataUrl = resourceMetaMatch?.[1] ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
+	const resourceMetadataUrl =
+		extractOAuthChallengeResourceMetadataUrl(error) ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
 
 	// Try to extract OAuth endpoints
-	const oauth = extractOAuthEndpoints(error);
+	const errorBody = parseJsonErrorBody(error.message);
+	const bodyOAuth = errorBody ? readJsonBodyEndpoints(errorBody) : null;
+	const oauth = bodyOAuth ?? readChallengeEndpoints(error.message);
 	const challengeScopes = extractOAuthChallengeScopes(error);
+	const challengeResource = extractOAuthChallengeResource(error);
+	// An inline JSON body names the resource ahead of any WWW-Authenticate value,
+	// including an endpoint challenge's own resource.
+	const bodyResource = errorBody ? (bodyOAuth?.resource ?? readJsonBodyResource(errorBody)) : undefined;
+	const resource = bodyResource ?? oauth?.resource ?? challengeResource;
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;
@@ -285,6 +336,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			oauth: mergedOAuth,
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: mergedScopes,
 			message: "Server requires OAuth authentication. Launching authorization flow...",
 		};
@@ -301,6 +353,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			authType: "oauth",
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: challengeScopes,
 			message: "Server requires OAuth authentication. Launching authorization flow...",
 		};
@@ -316,6 +369,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			authType: "apikey",
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: challengeScopes,
 			message: "Server requires API key authentication.",
 		};
@@ -327,6 +381,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 		authType: "unknown",
 		authServerUrl,
 		resourceMetadataUrl,
+		resource,
 		scopes: challengeScopes,
 		message: "Server requires authentication but type could not be determined.",
 	};
@@ -480,6 +535,9 @@ export class OAuthIssuerMismatchError extends Error {
  * yields valid metadata, discovery does not fall back to origin-root
  * documents that describe a different resource or issuer.
  *
+ * A configured `oauth.authorizationServer` replaces the advertised list
+ * and requires an exact metadata issuer match.
+ *
  * @returns endpoints, or null when no usable metadata was found.
  * @throws {OAuthIssuerMismatchError} when no endpoints were found and an
  *   advertised authorization server failed issuer validation.
@@ -488,8 +546,23 @@ export async function discoverOAuthEndpoints(
 	serverUrl: string,
 	authServerUrl?: string,
 	resourceMetadataUrl?: string,
-	opts?: { fetch?: FetchImpl; protectedScopes?: string; signal?: AbortSignal },
+	opts?: {
+		fetch?: FetchImpl;
+		protectedScopes?: string;
+		signal?: AbortSignal;
+		authorizationServer?: string;
+		/** A 401 resource hint; protected-resource metadata takes precedence. */
+		challengedResource?: string;
+	},
 ): Promise<OAuthEndpoints | null> {
+	const authorizationServer = opts?.authorizationServer;
+	if (authorizationServer !== undefined) {
+		const issuer = URL.parse(authorizationServer);
+		if (!issuer || issuer.protocol !== "https:") {
+			throw new Error(`Invalid oauth.authorizationServer: ${authorizationServer}`);
+		}
+	}
+
 	const fetchImpl: FetchImpl = opts?.fetch ?? wrapFetchForExtraCa(fetch);
 	// Authorization servers are not protected resources: probing
 	// `oauth-protected-resource` here would follow another resource's
@@ -520,7 +593,7 @@ export async function discoverOAuthEndpoints(
 	// Advertised authorization servers whose metadata failed issuer validation, keyed by server URL.
 	const issuerRejections = new Map<string, OAuthIssuerRejection>();
 
-	let protectedResource: string | undefined;
+	let protectedResource = opts?.challengedResource;
 	let protectedScopes = opts?.protectedScopes;
 	const addDiscoveryBase = (url: string | undefined, issuerCandidate: boolean, advertisedBy?: string): void => {
 		if (!url) return;
@@ -543,15 +616,33 @@ export async function discoverOAuthEndpoints(
 			addDiscoveryBase(s, true, metadataUrl);
 		}
 	};
-	// The first authorization-server list protected-resource metadata gives; commits
-	// discovery to those servers (no resource-server fallback, no unlisted issuer).
+	// A configured issuer, or the first list from protected-resource metadata,
+	// limits discovery to those servers (no resource-server fallback).
 	let advertisedAuthServers: Set<string> | undefined;
+	if (authorizationServer !== undefined) {
+		advertisedAuthServers = new Set([authorizationServer]);
+		addDiscoveryBase(authorizationServer, true, "oauth.authorizationServer");
+	}
 
-	// Step 1: If a resource_metadata URL was provided, fetch it to discover auth servers.
-	// This follows the RFC 9728 chain: resource_metadata → authorization_servers.
-	if (resourceMetadataUrl) {
+	// Step 1: Adopt resource/audience and scopes even when overriding the issuer.
+	// Unpinned discovery only follows a supplied header URL. A pinned server also
+	// probes the RFC 9728 path form and the origin root, because the pin makes the
+	// result safe to adopt: the advertised authorization servers are never queried
+	// (the pin stays the sole issuer candidate), only resource and scopes are taken.
+	const metadataUrls = new Set<string>();
+	if (resourceMetadataUrl) metadataUrls.add(resourceMetadataUrl);
+	if (authorizationServer !== undefined) {
+		const pathUrl = rfc9728ProtectedResourceMetadataUrl(serverUrl);
+		if (pathUrl) metadataUrls.add(pathUrl);
 		try {
-			const metaResp = await fetchImpl(resourceMetadataUrl, {
+			metadataUrls.add(new URL("/.well-known/oauth-protected-resource", serverUrl).href);
+		} catch {
+			// Invalid server URL: no origin-root candidate
+		}
+	}
+	for (const metadataUrl of metadataUrls) {
+		try {
+			const metaResp = await fetchImpl(metadataUrl, {
 				method: "GET",
 				headers: { Accept: "application/json" },
 				redirect: "follow",
@@ -560,10 +651,11 @@ export async function discoverOAuthEndpoints(
 			if (metaResp.ok) {
 				const meta = (await metaResp.json()) as Record<string, unknown>;
 				const authServers = readAuthorizationServers(meta);
-				adoptResourceMetadata(meta, authServers, resourceMetadataUrl);
+				adoptResourceMetadata(meta, authServers, metadataUrl);
+				break;
 			}
 		} catch {
-			// Ignore errors, continue to try explicit URLs
+			// Ignore errors, try the next candidate
 		}
 	}
 
@@ -587,16 +679,7 @@ export async function discoverOAuthEndpoints(
 				tokenUrl: String(metadata.token_endpoint),
 				issuerUrl: readIssuerUrl(metadata),
 				registrationUrl: readRegistrationUrl(metadata),
-				clientId:
-					typeof metadata.client_id === "string"
-						? metadata.client_id
-						: typeof metadata.clientId === "string"
-							? metadata.clientId
-							: typeof metadata.default_client_id === "string"
-								? metadata.default_client_id
-								: typeof metadata.public_client_id === "string"
-									? metadata.public_client_id
-									: undefined,
+				clientId: readClientId(metadata),
 				// An authorization server's supported scopes are a catalogue, not a grant request.
 				scopes: protectedScopes ?? metadataScopes,
 				resource,
@@ -613,17 +696,8 @@ export async function discoverOAuthEndpoints(
 					authorizationUrl: oauthData.authorization_url || String(oauthData.authorizationUrl),
 					tokenUrl: oauthData.token_url || String(oauthData.tokenUrl),
 					issuerUrl: readIssuerUrl(oauthData) ?? readIssuerUrl(metadata),
-					registrationUrl: readRegistrationUrl(oauthData),
-					clientId:
-						typeof oauthData.client_id === "string"
-							? oauthData.client_id
-							: typeof oauthData.clientId === "string"
-								? oauthData.clientId
-								: typeof oauthData.default_client_id === "string"
-									? oauthData.default_client_id
-									: typeof oauthData.public_client_id === "string"
-										? oauthData.public_client_id
-										: undefined,
+					registrationUrl: readRegistrationUrl(oauthData) ?? readRegistrationUrl(metadata),
+					clientId: readClientId(oauthData) ?? readClientId(metadata),
 					scopes: protectedScopes ?? metadataScopes ?? readMetadataScopes(oauthData, scopeOptions),
 					resource,
 				};
@@ -645,7 +719,8 @@ export async function discoverOAuthEndpoints(
 					const response = await fetchImpl(url.toString(), {
 						method: "GET",
 						headers: { Accept: "application/json" },
-						redirect: "follow",
+						// A pinned issuer must not be redirected to another host's metadata.
+						redirect: authorizationServer !== undefined && base.issuerCandidate ? "manual" : "follow",
 						signal: withTimeoutSignal(DISCOVERY_FETCH_TIMEOUT_MS, opts?.signal),
 					});
 
@@ -660,12 +735,15 @@ export async function discoverOAuthEndpoints(
 							base.issuerCandidate &&
 							(path === "/.well-known/oauth-authorization-server" ||
 								path === "/.well-known/openid-configuration");
-						const issuerOk = requireIssuerMatch ? issuerMatchesBase(metadata.issuer, base.url) : true;
+						const issuerOk =
+							authorizationServer !== undefined
+								? metadata.issuer === authorizationServer
+								: !requireIssuerMatch || issuerMatchesBase(metadata.issuer, base.url);
 						if (!issuerOk && base.advertisedBy && !issuerRejections.has(base.url)) {
 							issuerRejections.set(base.url, {
 								authServer: base.url,
 								advertisedBy: base.advertisedBy,
-								issuer: String(metadata.issuer),
+								issuer: typeof metadata.issuer === "string" ? metadata.issuer : "(none)",
 							});
 						}
 						const isResourceMetadata =
@@ -674,7 +752,14 @@ export async function discoverOAuthEndpoints(
 						const endpoints = issuerOk
 							? findEndpoints(metadata, { includeSupportedScopes: isResourceMetadata })
 							: null;
-						if (endpoints) return endpoints;
+						if (endpoints) {
+							if (authorizationServer !== undefined) {
+								// Only the top-level issuer was validated against the pin.
+								endpoints.issuerUrl = authorizationServer;
+								endpoints.issuerPinned = true;
+							}
+							return endpoints;
+						}
 
 						// The first protected-resource document that lists authorization
 						// servers is authoritative for this resource: queue them and stop
@@ -697,6 +782,39 @@ export async function discoverOAuthEndpoints(
 
 	if (issuerRejections.size > 0) throw new OAuthIssuerMismatchError([...issuerRejections.values()]);
 	return null;
+}
+
+/**
+ * Find a pinned issuer's dynamic client registration endpoint. Probes only the
+ * issuer's RFC 8414 and OpenID metadata documents, without following
+ * redirects, and reads `registration_endpoint` only from a document whose
+ * `issuer` equals the pin exactly.
+ */
+export async function discoverPinnedRegistrationUrl(
+	issuer: string,
+	opts?: { fetch?: FetchImpl; signal?: AbortSignal },
+): Promise<string | undefined> {
+	const fetchImpl: FetchImpl = opts?.fetch ?? wrapFetchForExtraCa(fetch);
+	for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"]) {
+		for (const url of buildWellKnownUrls(path, issuer, true)) {
+			try {
+				const response = await fetchImpl(url.toString(), {
+					method: "GET",
+					headers: { Accept: "application/json" },
+					redirect: "manual",
+					signal: withTimeoutSignal(DISCOVERY_FETCH_TIMEOUT_MS, opts?.signal),
+				});
+				if (!response.ok) continue;
+				const metadata = (await response.json()) as Record<string, unknown>;
+				if (metadata.issuer !== issuer) continue;
+				const registrationUrl = readRegistrationUrl(metadata);
+				if (registrationUrl) return registrationUrl;
+			} catch {
+				// Ignore errors, try the next candidate
+			}
+		}
+	}
+	return undefined;
 }
 
 /** Build ordered metadata URL candidates for OAuth and OIDC discovery. */

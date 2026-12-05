@@ -439,6 +439,25 @@ describe("mcp oauth flow", () => {
 		);
 	});
 
+	it("never registers through pinned metadata whose issuer does not match", async () => {
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			requests.push(`${init?.method ?? "GET"} ${String(input)}`);
+			return String(input).includes("/.well-known/")
+				? Response.json({ registration_endpoint: "https://provider.example/register" })
+				: new Response("client_id is required", { status: 400 });
+		};
+		const flow = new MCPOAuthFlow(
+			{ ...PROVIDER, issuerPinned: true, issuerUrl: "https://provider.example", fetch: fetchImpl },
+			{},
+		);
+
+		await expect(flow.generateAuthUrl("state", "http://127.0.0.1:53192/callback")).rejects.toThrow(
+			/no dynamic-client-registration endpoint was advertised.*oauth\.clientId/s,
+		);
+		expect(requests.some(request => request.startsWith("POST "))).toBe(false);
+	});
+
 	it("refreshes with the resource indicator, the legacy options position, and no blank client id", async () => {
 		let body = "";
 		const credentials = await refreshMCPOAuthToken(

@@ -232,6 +232,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 							redirectUri?: string;
 							callbackPort?: number;
 							callbackPath?: string;
+							authorizationServer?: string;
 							prompt?: string;
 					  }
 					| undefined,

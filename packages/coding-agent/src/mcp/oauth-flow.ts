@@ -12,7 +12,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
 import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { OAuthCredential } from "../session/auth-storage";
-import { buildWellKnownUrls } from "./oauth-discovery";
+import { buildWellKnownUrls, discoverPinnedRegistrationUrl } from "./oauth-discovery";
 
 /** Credential-id prefix for OMP-managed MCP OAuth credentials keyed by profile and server URL. */
 const MCP_OAUTH_URL_CREDENTIAL_PREFIX = "mcp_oauth:";
@@ -93,6 +93,8 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * Unset on legacy credentials minted before issue #3502's fix.
 	 */
 	authorizationUrl?: string;
+	/** Issuer (RFC 8414 `issuer`) the client and grant belong to; set when discovery reported one. Pinned reauth reuses a client only when this matches. */
+	issuer?: string;
 	/**
 	 * Scope the grant holds (space-separated): the token response's `scope`
 	 * (RFC 6749 §5.1), else the authorization request's. Sent again on refresh,
@@ -316,6 +318,8 @@ export interface MCPOAuthConfig {
 	tokenUrl: string;
 	/** Authorization-server issuer URL used for metadata discovery. */
 	issuerUrl?: string;
+	/** For a missing registrationUrl, probe only issuerUrl's own metadata, requiring an exact issuer match. */
+	issuerPinned?: boolean;
 	/** Dynamic client registration endpoint advertised by the authorization server. */
 	registrationUrl?: string;
 	/** Client ID (optional when already embedded in authorization URL) */
@@ -657,7 +661,11 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	 * accept the later authorize request for the same scope set.
 	 */
 	async #tryRegisterClient(redirectUri: string): Promise<void> {
-		const registrationEndpoint = this.config.registrationUrl ?? (await this.#resolveRegistrationEndpoint());
+		const registrationEndpoint =
+			this.config.registrationUrl ??
+			(this.config.issuerPinned
+				? await this.#resolvePinnedRegistrationEndpoint()
+				: await this.#resolveRegistrationEndpoint());
 		if (!registrationEndpoint) return;
 
 		try {
@@ -713,6 +721,13 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 				detail: error instanceof Error ? truncateDetail(error.message) : undefined,
 			};
 		}
+	}
+
+	/** A pinned issuer registers only through its own pin-validated metadata. */
+	async #resolvePinnedRegistrationEndpoint(): Promise<string | null> {
+		const issuer = this.config.issuerUrl;
+		if (!issuer) return null;
+		return (await discoverPinnedRegistrationUrl(issuer, { fetch: this.#fetch, signal: this.ctrl.signal })) ?? null;
 	}
 
 	async #resolveRegistrationEndpoint(): Promise<string | null> {
