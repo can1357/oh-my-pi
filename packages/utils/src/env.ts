@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-natives/vcs";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
@@ -196,7 +196,7 @@ function filterChildShellEnvInternal(
 	}
 	// Last, after dotenv merging: no source (inherited, launcher, or dotenv) may
 	// pin the child shell to the agent's own repository.
-	stripGitRepoLocationEnv(result);
+	vcs.stripGitRepoLocationEnv(result);
 	return result;
 }
 
