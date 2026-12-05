@@ -220,52 +220,68 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 
 	const TRANSPORT_LOST =
 		"Anthropic compaction failed: Connection error: connection lost after 12.5s, after the 5.7MB request body was written to the socket, before any response (ETIMEDOUT).";
+	const RETRIED = { transportRetried: true };
 	it.each([
 		// The transport already retried; replaying multiplies its budget while `soft` waits.
-		["hands it to the next usable method", ["remote", "soft"], "threshold", "context-full", [true, false], undefined],
+		[
+			"hands a retried one to the next usable method",
+			["remote", "soft"],
+			"threshold",
+			RETRIED,
+			[true, false],
+			undefined,
+		],
+		// A single-shot transport (V1 `/responses/compact`) did not retry, so the configured retry still runs.
+		["retries a single-shot one before the next method", ["remote", "soft"], "threshold", {}, [true, true], 500],
 		// `handoff` refuses overflow recovery, so remote is effectively last and keeps its retry (retry.baseDelayMs).
-		["retries it when no later method is usable", ["remote", "handoff"], "overflow", "remote", [true, true], 500],
-	] as const)(
-		"Anthropic native transport failure %s",
-		async (_name, methodOrder, reason, action, remote, retryDelay) => {
-			const harness = createHarness({
-				provider: "anthropic",
-				id: "claude-sonnet-4-6",
-				methodOrder,
-				seed: [userMsg("first question"), assistantMsg("first answer"), userMsg("second question")],
-				settings: { "contextPromotion.enabled": false },
-			});
-			const wait = mockSchedulerWaitWithClock();
-			vi.spyOn(harness.session.agent, "continue").mockResolvedValue();
-			harness.compact.mockRejectedValueOnce(new compactionModule.NativeCompactionError(new Error(TRANSPORT_LOST)));
-			if (reason === "threshold") {
-				harness.triggerThreshold();
-			} else {
-				const model = harness.session.model!;
-				const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-				const message = {
-					role: "assistant" as const,
-					content: [],
-					api: model.api,
-					provider: model.provider,
-					model: model.id,
-					stopReason: "error" as const,
-					errorMessage: "prompt is too long: 600000 tokens > 200000 maximum",
-					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: zero },
-					timestamp: Date.now(),
-				};
-				harness.session.agent.emitExternalEvent({ type: "message_end", message });
-				harness.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
-			}
+		[
+			"retries a retried one when no later method is usable",
+			["remote", "handoff"],
+			"overflow",
+			RETRIED,
+			[true, true],
+			500,
+		],
+	] as const)("Native transport failure: %s", async (_name, methodOrder, reason, failure, remote, retryDelay) => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder,
+			seed: [userMsg("first question"), assistantMsg("first answer"), userMsg("second question")],
+			settings: { "contextPromotion.enabled": false },
+		});
+		const wait = mockSchedulerWaitWithClock();
+		vi.spyOn(harness.session.agent, "continue").mockResolvedValue();
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(new Error(TRANSPORT_LOST), failure),
+		);
+		if (reason === "threshold") {
+			harness.triggerThreshold();
+		} else {
+			const model = harness.session.model!;
+			const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+			const message = {
+				role: "assistant" as const,
+				content: [],
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				stopReason: "error" as const,
+				errorMessage: "prompt is too long: 600000 tokens > 200000 maximum",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: zero },
+				timestamp: Date.now(),
+			};
+			harness.session.agent.emitExternalEvent({ type: "message_end", message });
+			harness.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		}
 
-			const result = await harness.ended();
-			await harness.session.waitForIdle();
-			expect(result.action).toBe(action);
-			expect(harness.compact.mock.calls.map(call => call[0].settings.remoteEnabled)).toEqual([...remote]);
-			if (retryDelay === undefined) expect(wait).not.toHaveBeenCalled();
-			else expect(wait).toHaveBeenCalledWith(retryDelay, expect.anything());
-		},
-	);
+		const result = await harness.ended();
+		await harness.session.waitForIdle();
+		expect(result.action).toBe(remote.at(-1) ? "remote" : "context-full");
+		expect(harness.compact.mock.calls.map(call => call[0].settings.remoteEnabled)).toEqual([...remote]);
+		if (retryDelay === undefined) expect(wait).not.toHaveBeenCalled();
+		else expect(wait).toHaveBeenCalledWith(retryDelay, expect.anything());
+	});
 
 	it("surfaces the Anthropic error when no preferred method remains", async () => {
 		const harness = createHarness({ provider: "anthropic", id: "claude-sonnet-4-6", methodOrder: ["remote"] });
