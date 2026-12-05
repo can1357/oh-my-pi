@@ -614,7 +614,7 @@ impl Win32Ax {
 				 has no step size for this scroll; no input was sent",
 			));
 		}
-		let axes = wheel_axes(axes)?;
+		let prepared = wheel_axes(axes);
 		let mut run =
 			ScrollRun { cutoff: control::reply_deadline(), now: Instant::now, sent: false };
 		if !window::owns_foreground(root) || !shows_at(root, point) {
@@ -623,8 +623,8 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
-		for (across, notches, amount, steps) in axes {
-			if steps == 0 {
+		for (across, notches, per_notch) in axes {
+			if notches == 0 || per_notch == 0 {
 				continue;
 			}
 			let axis = if across { "horizontal" } else { "vertical" };
@@ -690,6 +690,12 @@ impl Win32Ax {
 					));
 				}
 				continue;
+			};
+			// An ineligible route still leaves the scroll to takeover. Once a
+			// container qualifies, refuse either invalid axis before sending.
+			let (_, _, amount, steps) = match prepared {
+				Ok(plan) => plan[usize::from(!across)],
+				Err(error) => return Err(error),
 			};
 			eligible = true;
 			let mut anchor = None;
