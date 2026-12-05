@@ -69,3 +69,16 @@ export const cfgCollabAutoStart = register({
 		],
 	},
 });
+
+export const cfgCollabGuestCommands = register({
+	id: "collab.guestCommands",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Collab",
+		label: "Guest Slash Commands",
+		description:
+			"Run a full-control guest's /commands on this host as typed input would; off sends them to the model as text",
+	},
+});

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `commands` to the collab `welcome` frame: a host sets it for full-control guests whose `/`-prefixed prompts it runs as slash commands ([#21825](https://github.com/can1357/oh-my-pi/pull/21825) by [@GenericJam](https://github.com/GenericJam))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

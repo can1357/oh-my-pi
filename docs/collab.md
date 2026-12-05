@@ -1,6 +1,6 @@
 # Collab: Live Session Sharing
 
-`/collab` shares your running session with other omp instances in real time. Guests render the **same session natively in their own TUI** — streaming assistant text, tool-call cards, footer state (cwd, model, context %, cost), ctrl+o expansion, `/dump` — no terminal mirroring. Guests can prompt and interrupt the agent; the host machine runs the agent and all tools.
+`/collab` shares your running session with other omp instances in real time. Guests render the **same session natively in their own TUI** — streaming assistant text, tool-call cards, footer state (cwd, model, context %, cost), ctrl+o expansion, `/dump` — no terminal mirroring. Guests can prompt and interrupt the agent and run its slash commands; the host machine runs the agent, all tools, and every command.
 
 ## Quick start
 
@@ -136,14 +136,27 @@ Guests with a full link can:
 - interrupt the agent (Esc),
 - use [Agent Hub](./agent-hub.md) against the host's subagents: live table and progress, chat (steers the host's subagent), kill, revive, and transcript viewing (fetched from the host on demand).
 - answer host interactive `select` and `editor` requests. The host broadcasts each pending request only to writable guests; the first submitted or cancelled response settles it and dismisses the other presentations.
+- run the host's slash commands by sending them as a prompt: builtins, `/skill:<name>`, extension and custom commands, file commands, and prompt templates, resolved in the order typed input resolves them. See [Guest slash commands](#guest-slash-commands).
 
 Guests with a view-only link can read everything live — back-transcript, streaming text, tool cards, subagent transcripts — but the host rejects prompting, interrupting, and agent control from them.
 
 Advisor records are not guest-visible subagents: they are excluded from roster snapshots and transcript fetches, and advisor chat/kill/revive commands are rejected.
 
-Other session/machine commands remain host-only: `/model`, `/compact`, `/resume`, `/branch`, bash (`!`), python (`$`), skills, etc. Guests keep a small local allowlist (`/dump`, `/export`, `/copy`, `/open`, `/help`, `/hotkeys`, `/theme`, `/settings`, `/leave`, `/collab`, `/exit`, `/quit`).
+In the omp guest TUI, a small local allowlist runs on the guest itself (`/dump`, `/export`, `/copy`, `/open`, `/help`, `/hotkeys`, `/theme`, `/settings`, `/leave`, `/collab`, `/exit`, `/quit`). Every other slash command goes to the host when its welcome advertised guest commands; against a host that did not (an older omp, `collab.guestCommands` off, or a view-only link) they stay host-only. Bash (`!`) and python (`$`) are always host-only.
 
 When a guest joins during an assistant turn, that in-flight turn appears on the first subsequent `message_update`: the guest synthesizes the missing `message_start` from the update's full accumulating message before forwarding the delta. If the host emits no further update for that turn after the guest joins, there is no update from which to synthesize the live component. The durable entry still reaches the replica's message state, but entry frames are intentionally not rendered, so that edge case can remain absent from the live TUI.
+
+### Guest slash commands
+
+A full-control guest's prompt that starts with `/` runs on the host as if the host had typed it, and every participant sees a `<guest> ran /<command>` notice:
+
+- **Builtins** run their text-mode handler, the one RPC and ACP clients use; their output is shown to every participant as a notice. Builtins that only have a terminal UI on the host (pickers, dashboards, `/new`, `/resume`, `/plan`, `/exit`, `/collab`, …) are refused with an error naming the command instead of waiting on the host's keyboard, as are `side` file commands, which answer as a `/btw` note.
+- **Extension and custom TypeScript commands** run on the host. Extension `select`/`editor` dialogs reach writable guests like any other host request.
+- **Prompts a command produces** — a prompt template or file command's expansion, a custom command's returned prompt, a builtin's residual prompt, a `/skill:` invocation — are sent as the guest's own prompt, with its name badge. Guest text is never parsed as the host user's input, so it cannot activate host secrets (`@s:`) or register model mentions (`^`).
+- **While the agent streams**, commands that run locally run at once, as typed input's do; the prompts they produce steer the running turn, or follow up when the guest sent them with the follow-up key, like any guest prompt.
+- Text that names no command is sent to the model unchanged, as on the host.
+
+The host's `welcome` carries `commands: true` for full-control guests when it runs their commands, so a client can tell a host that runs `/compact` from one that would send it to the model. `collab.guestCommands: false` turns the feature off: slash prompts from guests are then plain prompts again.
 
 ## Web client
 
@@ -153,15 +166,16 @@ Set `collab.webUrl` when the browser UI is hosted separately from the websocket 
 
 ## Settings
 
-| Setting               | Default               | Meaning                                                                                                        |
-| --------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `collab.relayUrl`     | `wss://my.omp.sh`     | Relay used by `/collab` when no relay is passed inline                                                         |
-| `collab.webUrl`       | empty                 | Browser UI URL for `/collab` links; empty derives from relay; explicit `http://` is allowed only for localhost |
-| `collab.displayName`  | OS username           | Name shown to other participants                                                                               |
-| `collab.autoStart`    | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry           |
-| `share.serverUrl`     | `https://my.omp.sh/s` | Share viewer/upload base used by `/share` (links are `<base>/<id>#<key>`)                                      |
-| `share.store`         | `blob`                | `/share` uploads to the blob server; `gist` uses an authenticated secret gist with blob fallback               |
-| `share.redactSecrets` | `true`                | Run the secret obfuscator over `/share` snapshots before upload                                                |
+| Setting                | Default               | Meaning                                                                                                        |
+| ---------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `collab.relayUrl`      | `wss://my.omp.sh`     | Relay used by `/collab` when no relay is passed inline                                                         |
+| `collab.webUrl`        | empty                 | Browser UI URL for `/collab` links; empty derives from relay; explicit `http://` is allowed only for localhost |
+| `collab.displayName`   | OS username           | Name shown to other participants                                                                               |
+| `collab.autoStart`     | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry           |
+| `collab.guestCommands` | `true`                | Run a full-control guest's `/commands` on the host; `false` sends them to the model as text                    |
+| `share.serverUrl`      | `https://my.omp.sh/s` | Share viewer/upload base used by `/share` (links are `<base>/<id>#<key>`)                                      |
+| `share.store`          | `blob`                | `/share` uploads to the blob server; `gist` uses an authenticated secret gist with blob fallback               |
+| `share.redactSecrets`  | `true`                | Run the secret obfuscator over `/share` snapshots before upload                                                |
 
 ## Self-hosting the relay
 

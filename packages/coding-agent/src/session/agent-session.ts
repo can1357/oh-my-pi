@@ -11059,6 +11059,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Run `text` as a registered extension or custom TypeScript command, the local commands
+	 * {@link prompt} runs before it would prompt the model, without ever prompting the model itself.
+	 * Returns `undefined` when `text` names neither, `""` when the command handled the input, or the
+	 * prompt a custom command produced, which the caller delivers. `onRouted` fires once a command
+	 * matches, before it runs.
+	 */
+	async runLocalCommand(text: string, onRouted?: () => void): Promise<string | undefined> {
+		if (!text.startsWith("/")) return undefined;
+		return this.#admitSubmission(async () => {
+			if (await this.#tryExecuteExtensionCommand(text, onRouted)) return "";
+			return (await this.#tryExecuteCustomCommand(text, onRouted)) ?? undefined;
+		});
+	}
+
+	/**
 	 * Try to execute an extension command: undefined when no command matches, else whether its handler ran or threw.
 	 * `onRouted` fires once the command is found, before its handler runs.
 	 */
@@ -11190,8 +11205,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
+	 * `onRouted` fires once the command is found, before it runs.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, onRouted?: () => void): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -11204,6 +11220,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#customCommands.find(c => c.command.name === commandName) ??
 			this.#mcpPromptCommands.find(c => c.command.name === commandName);
 		if (!loaded) return null;
+		onRouted?.();
 
 		// Get command context from extension runner (includes session control methods)
 		const baseCtx = this.#createCommandContext();

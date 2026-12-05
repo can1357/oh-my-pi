@@ -397,6 +397,12 @@ export type HostFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/**
+			 * True when the host runs this peer's `/`-prefixed prompts as slash
+			 * commands instead of sending them to the model as text. Only ever
+			 * set for full-control peers.
+			 */
+			commands?: boolean;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the

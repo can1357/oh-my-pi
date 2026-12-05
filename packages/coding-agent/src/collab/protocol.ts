@@ -80,6 +80,8 @@ export type CollabFrame =
 			entryCount: number;
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** True when the host runs this peer's `/`-prefixed prompts as slash commands. */
+			commands?: boolean;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large

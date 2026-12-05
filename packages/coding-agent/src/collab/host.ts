@@ -12,7 +12,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
 	CollabUiRequest,
@@ -26,11 +26,12 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
-import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
+import { type CustomMessage, stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
+import { type GuestCommandOutcome, runGuestSlashCommand } from "./guest-commands";
 import {
 	type AgentSnapshot,
 	COLLAB_PROMPT_MESSAGE_TYPE,
@@ -57,6 +58,7 @@ import {
 	publishCollabHost,
 } from "./registry";
 import { CollabSocket } from "./relay-client";
+import { cfgCollabGuestCommands } from "./settings";
 import {
 	COLLAB_ENTRY_OMITTED_CUSTOM_TYPE,
 	copyForReplication,
@@ -992,6 +994,7 @@ export class CollabHost {
 			agents: this.#snapshotAgents(),
 			entryCount: snapshotEntries.json.length,
 			readOnly: canWrite ? undefined : true,
+			commands: canWrite && cfgCollabGuestCommands.get(this.#ctx.settings) ? true : undefined,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
@@ -1207,25 +1210,87 @@ export class CollabHost {
 			this.#rejectReadOnly("prompting", fromPeer);
 			return;
 		}
-		const name = peer.name;
+		if (text.startsWith("/") && cfgCollabGuestCommands.get(this.#ctx.settings)) {
+			void this.#runGuestCommand(text, images, followUp, peer.name, fromPeer);
+			return;
+		}
+		this.#promptAsGuest(text, images, followUp, peer.name, fromPeer);
+	}
+
+	/**
+	 * Run a guest's slash command as typed input would run it ({@link runGuestSlashCommand}).
+	 * Every participant sees who ran it and its output; a prompt it produces is sent on the guest's
+	 * behalf; a command that cannot run for a guest, or fails, is reported to that guest alone.
+	 */
+	async #runGuestCommand(
+		text: string,
+		images: ImageContent[] | undefined,
+		followUp: boolean,
+		name: string,
+		fromPeer: number,
+	): Promise<void> {
+		const session = this.#ctx.session;
+		let outcome: GuestCommandOutcome;
+		try {
+			outcome = await runGuestSlashCommand(this.#ctx, text, images, {
+				announce: command => session.emitNotice("info", `${name} ran ${command}`, "collab"),
+				output: output => session.emitNotice("info", output, "collab"),
+			});
+		} catch (err) {
+			logger.warn("collab guest command failed", { error: String(err) });
+			if (!this.#guestTrafficAllowed()) return;
+			this.#send({ t: "error", message: `${text.split(/\s/, 1)[0]} failed: ${errorMessage(err)}` }, fromPeer);
+			return;
+		}
+		// A prompt the command made belongs to the room and session it was sent in.
+		if (!this.#guestTrafficAllowed()) return;
+		switch (outcome.kind) {
+			case "prompt":
+				this.#promptAsGuest(outcome.text, images, followUp, name, fromPeer, text);
+				break;
+			case "skill":
+				this.#deliverGuestPrompt(
+					outcome.message,
+					{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: outcome.queueChipText },
+					fromPeer,
+				);
+				break;
+			case "rejected":
+				this.#send({ t: "error", message: outcome.message }, fromPeer);
+				break;
+		}
+	}
+
+	/** Send `text` to the model as guest `name`'s prompt; `chipText` labels it while queued. */
+	#promptAsGuest(
+		text: string,
+		images: ImageContent[] | undefined,
+		followUp: boolean,
+		name: string,
+		fromPeer: number,
+		chipText = text,
+	): void {
 		const content: string | (TextContent | ImageContent)[] =
 			images && images.length > 0 ? [{ type: "text", text }, ...images] : text;
 		const details: CollabPromptDetails = { from: name };
+		this.#deliverGuestPrompt(
+			{ customType: COLLAB_PROMPT_MESSAGE_TYPE, content, display: true, details, attribution: "user" },
+			{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: chipText },
+			fromPeer,
+		);
+	}
+
+	#deliverGuestPrompt(
+		message: Pick<CustomMessage, "customType" | "content" | "display" | "details" | "attribution">,
+		options: { streamingBehavior: "steer" | "followUp"; queueChipText: string },
+		fromPeer: number,
+	): void {
 		if (this.#ctx.session.isStreaming) {
 			this.#ctx.updatePendingMessagesDisplay();
 			this.#scheduleStateBroadcast();
 		}
 		this.#ctx.session
-			.promptCustomMessage(
-				{
-					customType: COLLAB_PROMPT_MESSAGE_TYPE,
-					content,
-					display: true,
-					details,
-					attribution: "user",
-				},
-				{ streamingBehavior: followUp ? "followUp" : "steer", queueChipText: text },
-			)
+			.promptCustomMessage(message, options)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);
 			})
