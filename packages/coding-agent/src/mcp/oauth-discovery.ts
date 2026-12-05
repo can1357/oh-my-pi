@@ -42,6 +42,38 @@ function readIssuerUrl(metadata: Record<string, unknown>): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function readResourceField(obj: Record<string, unknown>): string | undefined {
+	const resource = obj.resource;
+	if (typeof resource === "string" && resource.trim() !== "") return resource;
+	const resourceUri = obj.resource_uri;
+	if (typeof resourceUri === "string" && resourceUri.trim() !== "") return resourceUri;
+	const camelResourceUri = obj.resourceUri;
+	if (typeof camelResourceUri === "string" && camelResourceUri.trim() !== "") return camelResourceUri;
+	return undefined;
+}
+
+function parseJsonErrorBody(message: string): Record<string, unknown> | undefined {
+	const jsonMatch = message.match(/\{[\s\S]*\}/);
+	if (!jsonMatch) return undefined;
+	try {
+		const body: unknown = JSON.parse(jsonMatch[0]);
+		return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function readJsonBodyResource(message: string): string | undefined {
+	const body = parseJsonErrorBody(message);
+	if (!body) return undefined;
+	const nested = body.oauth || body.authorization || body.auth;
+	return (
+		(nested && typeof nested === "object" && !Array.isArray(nested)
+			? readResourceField(nested as Record<string, unknown>)
+			: undefined) ?? readResourceField(body)
+	);
+}
+
 function readClientId(metadata: Record<string, unknown>): string | undefined {
 	for (const key of ["client_id", "clientId", "default_client_id", "public_client_id"]) {
 		const value = metadata[key];
@@ -56,7 +88,7 @@ export interface AuthDetectionResult {
 	oauth?: OAuthEndpoints;
 	authServerUrl?: string;
 	resourceMetadataUrl?: string;
-	/** RFC 8707 resource named by the challenge (inline endpoints' resource, else WWW-Authenticate resource=). */
+	/** RFC 8707 resource named by the challenge (an inline JSON 401 body's resource, with or without endpoints, else WWW-Authenticate resource=). */
 	resource?: string;
 	/**
 	 * OAuth scopes advertised by the challenge (RFC 6750 `scope=` on
@@ -159,10 +191,7 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
 			(obj.default_client_id as string | undefined) ||
 			(obj.public_client_id as string | undefined);
 
-		const resource =
-			(obj.resource as string | undefined) ||
-			(obj.resource_uri as string | undefined) ||
-			(obj.resourceUri as string | undefined);
+		const resource = readResourceField(obj);
 
 		return {
 			authorizationUrl,
@@ -191,37 +220,30 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
 		}
 	};
 
-	try {
-		// Try to parse as JSON error response
-		// Many MCP servers return JSON with OAuth endpoints in error body
-		const jsonMatch = errorMsg.match(/\{[\s\S]*\}/);
-		if (jsonMatch) {
-			const errorBody = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
-
-			// Check for OAuth endpoints in error body
-			if (errorBody.oauth || errorBody.authorization || errorBody.auth) {
-				const oauthData = (errorBody.oauth || errorBody.authorization || errorBody.auth) as Record<string, unknown>;
-				const endpoints = readEndpointsFromObject(oauthData);
-				if (endpoints) {
-					return {
-						...endpoints,
-						clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
-						scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
-					};
-				}
-			}
-
-			const topLevelEndpoints = readEndpointsFromObject(errorBody);
-			if (topLevelEndpoints) {
+	// Many MCP servers return JSON with OAuth endpoints in error body
+	const errorBody = parseJsonErrorBody(errorMsg);
+	if (errorBody) {
+		// Check for OAuth endpoints in error body
+		if (errorBody.oauth || errorBody.authorization || errorBody.auth) {
+			const oauthData = (errorBody.oauth || errorBody.authorization || errorBody.auth) as Record<string, unknown>;
+			const endpoints = readEndpointsFromObject(oauthData);
+			if (endpoints) {
 				return {
-					...topLevelEndpoints,
-					clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
-					scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
+					...endpoints,
+					clientId: endpoints.clientId || clientIdFromAuthUrl(endpoints.authorizationUrl),
+					scopes: endpoints.scopes || scopeFromAuthUrl(endpoints.authorizationUrl),
 				};
 			}
 		}
-	} catch {
-		// Not JSON, continue with other detection methods
+
+		const topLevelEndpoints = readEndpointsFromObject(errorBody);
+		if (topLevelEndpoints) {
+			return {
+				...topLevelEndpoints,
+				clientId: topLevelEndpoints.clientId || clientIdFromAuthUrl(topLevelEndpoints.authorizationUrl),
+				scopes: topLevelEndpoints.scopes || scopeFromAuthUrl(topLevelEndpoints.authorizationUrl),
+			};
+		}
 	}
 
 	const challengeEntries = Array.from(errorMsg.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g));
@@ -293,7 +315,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	const oauth = extractOAuthEndpoints(error);
 	const challengeScopes = extractOAuthChallengeScopes(error);
 	const challengeResource = extractOAuthChallengeResource(error);
-	const resource = oauth?.resource ?? challengeResource;
+	const resource = oauth?.resource ?? readJsonBodyResource(error.message) ?? challengeResource;
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;
