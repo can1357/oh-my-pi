@@ -166,4 +166,22 @@ provider "alibaba-token-plan" {
 			}
 		}
 	}
+	// Qwen4 Max's /models row has no capabilities; the published contract
+	// (docs.modelstudio.console.alibabacloud.com/en/model-studio/qwen4-max) takes
+	// OpenAI effort low/high/xhigh with a high default, reads images, and
+	// preserves reasoning.
+	models "qwen4-max" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "xhigh"
+		thinking-default-level "high"
+		supports-reasoning-effort #true
+		replay-reasoning-content #true
+		input-modalities "text" "image"
+		when-thinking {
+			thinking-format "openai"
+			extra-body {
+				enable_thinking #true
+			}
+		}
+	}
 }
