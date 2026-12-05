@@ -285,3 +285,36 @@ fn a_wrappers_program_searches_the_default_path_on_posix_engines_only() {
 	assert_eq!(spawned(Platform::Windows), ["/mycmd.exe"]);
 	assert_eq!(spawned(Platform::Linux), ["/usr/bin/mycmd"]);
 }
+
+/// A wrapper's program with a slash in its name never searches `execvp`'s
+/// default search path: `execvp` runs such a name as it stands and searches
+/// no path for it. Under zsh's `pathdirs`, with `PATH` unset, `dir/prog` is
+/// looked for only as the shell looks for it, so `/usr/bin/dir/prog` does
+/// not run, while `prog` alone still finds `/usr/bin/prog`.
+#[test]
+fn a_wrappers_program_with_a_slash_skips_the_default_path() {
+	let spawned = |name: &str| -> Vec<String> {
+		let fs = crate::testkit::MemFs::new();
+		fs.add_file("/usr/bin/prog", b"", 0o755);
+		fs.add_file("/usr/bin/dir/prog", b"", 0o755);
+		let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = std::sync::Arc::clone(&paths);
+		let host = FakeHost::new()
+			.with_fs(fs)
+			.with_spawner(Box::new(move |spec| {
+				seen.lock().unwrap().push(spec.path.to_string());
+				Err(std::io::ErrorKind::PermissionDenied.into())
+			}));
+		let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..ShellInit::default() };
+		let cfg = EngineConfig { platform: Platform::Linux, ..EngineConfig::default() };
+		let mut rig = Rig::with_config(host, init, cfg);
+		rig.run(Script::command(b"setopt pathdirs; unset PATH".to_vec()), Fault::None);
+		let mut wrapped = Script::command(b"\"$@\"".to_vec());
+		wrapped.args = Some(vec![BString::from(name)]);
+		wrapped.default_path = true;
+		rig.run(wrapped, Fault::None);
+		paths.lock().unwrap().clone()
+	};
+	assert_eq!(spawned("prog"), ["/usr/bin/prog"]);
+	assert_eq!(spawned("dir/prog"), Vec::<String>::new());
+}

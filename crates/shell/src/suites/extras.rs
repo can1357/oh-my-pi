@@ -945,3 +945,33 @@ async fn timeout_and_nohup_default_path_is_used_once_by_the_direct_lookup() {
 	}
 	assert!(wrong.is_empty(), "want (0, \"CWD\\n\"), got:\n{}", wrong.join("\n"));
 }
+
+/// The name after a zsh precommand modifier is not the wrapper's own program,
+/// so it keeps zsh's rule: in a zsh-mode session with `PATH` unset,
+/// `noglob mycmd` and `nocorrect mycmd` run `./mycmd` under `timeout 5` and
+/// `nohup`, as they do without a wrapper. Every case runs before the check,
+/// so a failure lists each one.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_default_path_skips_the_name_after_a_zsh_precommand() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let mycmd = dir.path().join("mycmd");
+	std::fs::write(&mycmd, "#!/bin/sh\necho CWD\n").unwrap();
+	std::fs::set_permissions(&mycmd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	let mut wrong = Vec::new();
+	for wrapper in ["", "timeout 5 ", "nohup "] {
+		for modifier in ["noglob", "nocorrect"] {
+			let cmd = format!("emulate zsh; unset PATH; {wrapper}{modifier} mycmd");
+			let mut s = session_in(dir.path(), &[("LC_ALL", "C")]);
+			let ran = run(&mut s, &cmd).await;
+			let got = (ran.status, ran.stdout.as_str());
+			if got != (0, "CWD\n") {
+				wrong.push(format!("{cmd}: {got:?}, stderr={:?}", ran.stderr));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "want (0, \"CWD\\n\"), got:\n{}", wrong.join("\n"));
+}

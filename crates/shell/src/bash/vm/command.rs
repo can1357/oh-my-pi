@@ -1464,9 +1464,13 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 /// `BINF_PREFIX` loop): `-` runs the command with `-` before its `argv[0]`
 /// (`BINF_DASH`); `noglob` and `nocorrect` drop out (`noglob` acted on the
 /// glob stage already). `builtin`, `command` and `exec` resolve as builtins.
+/// The name after a modifier is not a wrapper's own program, so stripping
+/// one clears the run's mark for `execvp`'s default
+/// ([`default_path_lookup`]): that name keeps zsh's rule.
 #[inline(never)]
 fn zsh_precommands(vp: &mut Vproc) {
 	let s = st(vp);
+	let mut stripped = false;
 	while s.argv.len() > 1 {
 		match s.argv[0].as_slice() {
 			b"-" => s.exec_as.get_or_insert_with(Box::default).login = true,
@@ -1475,6 +1479,10 @@ fn zsh_precommands(vp: &mut Vproc) {
 		}
 		s.argv.remove(0);
 		shift_arrayref(&mut s.arrayref);
+		stripped = true;
+	}
+	if stripped && default_path_lookup(vp) {
+		default_path_used(vp);
 	}
 }
 
@@ -2020,10 +2028,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				other => break other.into(),
 			}
 		};
-		// The run's direct lookup uses `execvp`'s default once
-		// ([`default_path_lookup`]): unless it searches for the name it was
-		// given, it clears the run's mark here, so the name that `command`,
-		// `builtin` or `exec` looks up next keeps bash's rule.
+		// The run's direct lookup uses `execvp`'s default once, and only for a
+		// name with no slash ([`default_path_lookup`]): unless it searches for
+		// the name it was given, it clears the run's mark here, so the name
+		// that `command`, `builtin` or `exec` looks up next keeps bash's rule,
+		// as the name after a zsh precommand modifier does
+		// ([`zsh_precommands`]).
 		if !(via == Via::Plain && target.is_path_search()) && default_path_lookup(vp) {
 			default_path_used(vp);
 		}
@@ -2054,11 +2064,14 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		// process, which has none. Only the run's direct lookup uses it, once
 		// ([`default_path_lookup`]): a name that `command`, `builtin` or
 		// `exec` looks up after it, and one in `eval`, `source`, a function
-		// or a trap the wrapper runs, keeps bash's rule. Windows has no
-		// `execvp` default.
-		let execvp_default = !windows && default_path_lookup(vp);
+		// or a trap the wrapper runs, keeps bash's rule. A name with a slash
+		// never uses it: `execvp` runs such a name as it stands and searches
+		// no path for it, so zsh's `pathdirs` search of one keeps the shell's
+		// `PATH`. Windows has no `execvp` default.
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
+		let direct = !windows && default_path_lookup(vp);
+		let execvp_default = direct && !name.contains(&b'/');
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
 			let hashed = if preferred || std_path || temp_path || execvp_default {
 				None
@@ -2126,9 +2139,10 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		} else {
 			None
 		};
-		// The direct lookup has used `execvp`'s default once its search ends;
-		// a search still pending keeps the mark for the turn that resumes it.
-		if execvp_default && !matches!(found, Some(Search::Pending(_))) {
+		// The direct lookup is done once it ends: with `execvp`'s default, or
+		// for a name with a slash with the shell's `PATH` or hash table. A
+		// search still pending keeps the mark for the turn that resumes it.
+		if direct && !matches!(found, Some(Search::Pending(_))) {
 			default_path_used(vp);
 		}
 		let flow = match found {
