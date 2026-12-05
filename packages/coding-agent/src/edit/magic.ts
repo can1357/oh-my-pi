@@ -28,6 +28,8 @@ import { ToolError } from "../tools/tool-errors";
 import { isEnoent, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
+import { deobfuscateToolArguments } from "../secrets/message-transform";
+import { completeWithSecretBoundary } from "../secrets/side-completion";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
 import { resolvePlanPath } from "../tools/plan-mode-guard";
@@ -364,6 +366,7 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
+	const obfuscator = session.getObfuscator?.();
 	const complete = async (messages: Message[], tools: Tool[]): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "magic-edit",
@@ -371,27 +374,35 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 		});
 		const last = messages.at(-1);
 		const promptText = last?.role === "user" && typeof last.content === "string" ? last.content : undefined;
+		const wasObfuscating = obfuscator?.obfuscates() === true;
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
+				let safePromptText = promptText;
+				const attempt = await completeWithSecretBoundary(
 					{
 						systemPrompt: [APPLY_SYSTEM_PROMPT],
 						messages,
 						tools,
 					},
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: ceiling,
-						reasoning,
-						disableReasoning: reasoning === undefined,
-						signal: combined,
+					{ obfuscator, settings: session.settings },
+					safeContext => {
+						const lastSafe = safeContext.messages.at(-1);
+						if (lastSafe?.role === "user" && typeof lastSafe.content === "string") {
+							safePromptText = lastSafe.content;
+						}
+						return completeSimple(model, safeContext, {
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens: ceiling,
+							reasoning,
+							disableReasoning: reasoning === undefined,
+							signal: combined,
+						});
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt, promptText);
+				journal?.(attempt, safePromptText);
 				return attempt;
 			},
 			{ signal: combined, provider: model.provider },
@@ -407,7 +418,24 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 					: "The edit was aborted; the file is unchanged.",
 			);
 		}
-		return response;
+		if (!wasObfuscating || !obfuscator?.hasSecrets()) return response;
+		let changed = false;
+		const content = response.content.map(block => {
+			if (block.type === "toolCall") {
+				const args = deobfuscateToolArguments(obfuscator, block.arguments);
+				if (args === block.arguments) return block;
+				changed = true;
+				return { ...block, arguments: args };
+			}
+			if (block.type === "text") {
+				const text = obfuscator.deobfuscate(block.text);
+				if (text === block.text) return block;
+				changed = true;
+				return { ...block, text };
+			}
+			return block;
+		});
+		return changed ? { ...response, content } : response;
 	};
 	return { model, complete };
 }
