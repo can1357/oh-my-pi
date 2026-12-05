@@ -69,6 +69,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					scopeLabel={options.scopeLabel === false ? undefined : options.scopeLabel}
 					showCwd={options.showCwd}
 					terminalRows={screen.rows}
+					showOverlay={(view, options) => screen.shell.overlays.show(view, options)}
 					fillHeight
 					standalone
 					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}

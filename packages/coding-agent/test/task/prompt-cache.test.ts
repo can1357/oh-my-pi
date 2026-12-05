@@ -218,7 +218,15 @@ describe("task sibling prompt-cache routing", () => {
 			const forkFile = child.sessionManager.getSessionFile();
 			if (!forkFile) throw new Error("Expected a persisted fork");
 			await child.dispose();
-			const forked = await SessionManager.forkFrom(originalFile, directory.path(), directory.join("fork"));
+			const forked = await SessionManager.forkFrom(
+				originalFile,
+				directory.path(),
+				directory.join("fork"),
+				undefined,
+				{
+					trigger: "fork",
+				},
+			);
 			const reopened = await SessionManager.open(forkFile, directory.path());
 			for (const sessionManager of [forked, reopened]) {
 				const session = await createSession({ model, sessionManager });

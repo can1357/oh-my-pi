@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `el` node kind (`TspElProps`: plain HTML elements styled by program stylesheets) and the `s` stylesheet verb (`TspStylesheet`)
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

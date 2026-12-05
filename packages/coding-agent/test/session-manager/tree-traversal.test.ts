@@ -104,7 +104,7 @@ describe("SessionManager append and tree traversal", () => {
 	it.each([
 		["branch", (s: SessionManager) => s.branch("nonexistent")],
 		["branchWithSummary", (s: SessionManager) => s.branchWithSummary("nonexistent", "summary")],
-		["createBranchedSession", (s: SessionManager) => s.createBranchedSession("nonexistent")],
+		["createBranchedSession", (s: SessionManager) => s.createBranchedSession("nonexistent", "rewind")],
 	])("%s throws for non-existent entry", (_name, act) => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(userMsg("hello"));
@@ -120,9 +120,9 @@ describe("createBranchedSession", () => {
 		session.branch(id2);
 		const [id5, id6] = appendAlternating(session, "5", "6");
 
-		expect(session.createBranchedSession(id6)).toBeUndefined();
+		expect(session.createBranchedSession(id6, "rewind")).toBeUndefined();
 		expect(session.getEntries().map(e => e.id)).toEqual([id1, id2, id5, id6]);
-		session.createBranchedSession(id2);
+		session.createBranchedSession(id2, "rewind");
 		expect(session.getEntries().map(e => e.id)).toEqual([id1, id2]);
 	});
 
@@ -131,7 +131,7 @@ describe("createBranchedSession", () => {
 		const leafId = session.appendMessage(userMsg("hello"));
 		await session.setSessionName("new-ds", "user");
 
-		session.createBranchedSession(leafId);
+		session.createBranchedSession(leafId, "rewind");
 
 		expect(session.getSessionName()).toBe("new-ds");
 		expect(session.titleSource).toBe("user");

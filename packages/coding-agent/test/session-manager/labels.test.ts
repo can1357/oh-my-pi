@@ -34,7 +34,7 @@ describe("SessionManager labels", () => {
 	it("createBranchedSession keeps only labels on the branch path", () => {
 		const { session, ids } = threeMessages();
 		for (const [i, id] of ids.entries()) session.appendLabelChange(id, `l${i}`);
-		session.createBranchedSession(ids[1]);
+		session.createBranchedSession(ids[1], "rewind");
 		expect(ids.map(id => session.getLabel(id))).toEqual(["l0", "l1", undefined]);
 	});
 

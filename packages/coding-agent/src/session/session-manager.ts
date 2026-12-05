@@ -79,6 +79,9 @@ import {
 	type ModelUsageRecord,
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
+	isAutomaticForkTrigger,
+	type SessionBranchLink,
+	type SessionForkTrigger,
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
 	type SamplingChangeEntry,
@@ -1558,6 +1561,10 @@ export class SessionManager {
 			id: _id,
 			timestamp: _timestamp,
 			parentSession: _parent,
+			forkTrigger: _trigger,
+			forkedAt: _forkedAt,
+			branchOf: _branchOf,
+			branchLineage: _lineage,
 			continuationOf: _of,
 			...carried
 		} = this.#header;
@@ -2390,6 +2397,11 @@ export class SessionManager {
 	}
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
+		const origin =
+			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
+				? this.#branchOrigin(null)
+				: undefined;
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2415,6 +2427,8 @@ export class SessionManager {
 			cwd: this.#cwd,
 			origin: this.#origin,
 			parentSession: options?.parentSession,
+			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
+			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
 		};
@@ -2864,6 +2878,35 @@ export class SessionManager {
 	}
 
 	/**
+	 * Where a rewind, edit or retry of this session keeping the conversation through `leafId` (null: nothing)
+	 * branches off: the nearest session along this one's automatic-fork lineage whose own turns, not the prefix
+	 * it copied, hold `leafId`. A copied prefix is written first, so an entry at or before a session's
+	 * `forkedAt` in file order is its parent's turn; a lineage `forkedAt` this file lacks lies past its prefix.
+	 */
+	#branchOrigin(leafId: string | null): Pick<SessionHeader, "forkedAt" | "branchOf" | "branchLineage"> {
+		const header = this.#header;
+		const automatic = isAutomaticForkTrigger(header.forkTrigger);
+		const lineage: SessionBranchLink[] = [
+			automatic && header.forkedAt !== undefined
+				? { id: this.#sessionId, forkedAt: header.forkedAt }
+				: { id: this.#sessionId },
+			...(automatic ? (header.branchLineage ?? []) : []),
+		];
+		const position = (id: string): number => this.#entries.findIndex(entry => entry.id === id);
+		const target = leafId === null ? -1 : position(leafId);
+		let at = 0;
+		while (at < lineage.length - 1) {
+			const { forkedAt } = lineage[at]!;
+			if (forkedAt === undefined) break;
+			const end = forkedAt === null ? -1 : position(forkedAt);
+			const copied = leafId === null || (forkedAt !== null && (end < 0 || target <= end));
+			if (!copied) break;
+			at++;
+		}
+		return { forkedAt: leafId, branchOf: lineage[at]!.id, branchLineage: lineage.slice(at) };
+	}
+
+	/**
 	 * Fork the current session into a new file with the same entries. With `subagentTree`, the spend of the
 	 * session's subagent tree, the fork records what the copy already holds as its {@link SessionHeader.forkBaseline}.
 	 * @returns the old and new session file paths, or undefined when not persisting.
@@ -2895,6 +2938,7 @@ export class SessionManager {
 			origin: this.#origin,
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			parentSession: parentSessionId,
+			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
@@ -4604,6 +4648,7 @@ export class SessionManager {
 	 */
 	createBranchedSession(
 		leafId: string,
+		trigger: SessionForkTrigger,
 		options?: { copyArtifacts?: boolean; subagentTree?: SubagentTreeSpend },
 	): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
@@ -4639,6 +4684,8 @@ export class SessionManager {
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
+			forkTrigger: this.#persist ? trigger : undefined,
+			...(this.#persist && isAutomaticForkTrigger(trigger) ? this.#branchOrigin(leafId) : {}),
 			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
 			// discarded on partial sessions (see the catalog rules README).
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
@@ -4773,9 +4820,11 @@ export class SessionManager {
 	static async forkFrom(
 		sourcePath: string,
 		cwd: string,
-		sessionDir?: string,
+		sessionDir: string | undefined,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: {
+		options: {
+			/** What made the copy (see {@link SessionHeader.forkTrigger}). */
+			trigger: SessionForkTrigger;
 			copyArtifacts?: boolean;
 			suppressBreadcrumb?: boolean;
 			sessionFile?: string;
@@ -4785,9 +4834,10 @@ export class SessionManager {
 			sessionId?: string;
 		},
 	): Promise<SessionManager> {
+		storage ??= new FileSessionStorage();
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		manager.#suppressBreadcrumb = options.suppressBreadcrumb === true;
 
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.
@@ -4808,6 +4858,7 @@ export class SessionManager {
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
+				forkTrigger: options.trigger,
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
 				sessionId: options?.sessionId,
@@ -4910,7 +4961,14 @@ export class SessionManager {
 		filePath: string,
 		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options?: { initialCwd?: string; parentSession?: string; suppressBreadcrumb?: boolean; throwIfMissing?: boolean },
+		options?: {
+			initialCwd?: string;
+			parentSession?: string;
+			/** What created a new session at a missing path from `parentSession`. */
+			forkTrigger?: SessionForkTrigger;
+			suppressBreadcrumb?: boolean;
+			throwIfMissing?: boolean;
+		},
 	): Promise<SessionManager> {
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
@@ -4940,7 +4998,7 @@ export class SessionManager {
 			: probed;
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
-			newSession: { parentSession: options?.parentSession },
+			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 		});
 		return manager;
 	}

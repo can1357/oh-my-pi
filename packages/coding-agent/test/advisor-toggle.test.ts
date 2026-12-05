@@ -739,8 +739,8 @@ describe("AgentSession advisor toggle", () => {
 		sessionManager.appendMessage({ role: "user", content: "branch point", timestamp: 2 });
 		const entryId = sessionManager.getLeafId()!;
 		const createBranchedSession = sessionManager.createBranchedSession.bind(sessionManager);
-		vi.spyOn(sessionManager, "createBranchedSession").mockImplementation(parentId => {
-			const result = createBranchedSession(parentId);
+		vi.spyOn(sessionManager, "createBranchedSession").mockImplementation((parentId, trigger, options) => {
+			const result = createBranchedSession(parentId, trigger, options);
 			queueMicrotask(() => appendAdvisorCost(advisor, 9, 3));
 			return result;
 		});

@@ -35,6 +35,8 @@ export interface NativePage {
 /** How {@link nativeShell} sets up its Tern peer and starts the shell. */
 export interface NativeShellOptions {
 	readonly kinds?: readonly string[];
+	/** Features the peer's `hello` lists beyond `aside` and `settle` (`styles`). */
+	readonly features?: readonly string[];
 	/** Terminal width in columns (default the peer's 80). */
 	readonly cols?: number;
 	/** Starts the shell on the Tern stream (default: `shell.start` in the `omp.session` role). */
@@ -44,7 +46,7 @@ export interface NativeShellOptions {
 /** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
 export async function nativeShell(shell = new Shell(), options?: NativeShellOptions) {
 	const tern = new FakeTern({
-		features: ["aside", "settle"],
+		features: ["aside", "settle", ...(options?.features ?? [])],
 		autoAck: false,
 		kinds: options?.kinds,
 		cols: options?.cols,
@@ -157,6 +159,12 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 		tree,
 		children,
 		send,
+		/** Program stylesheets the peer received (`s`), by name, the last of each. */
+		stylesheets(): Map<string, string> {
+			flush();
+			const sheets = tern.sent("s") as { name: string; css: string }[];
+			return new Map(sheets.map(sheet => [sheet.name, sheet.css]));
+		},
 		/** Only a click actually advertised by the rendered control can be dispatched. */
 		click(kind: string, key: string) {
 			const { id, p } = node(kind, key);

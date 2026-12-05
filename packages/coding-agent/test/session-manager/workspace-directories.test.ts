@@ -76,7 +76,7 @@ describe("SessionManager workspace directories", () => {
 		const reopened = await SessionManager.open(file);
 		expect(reopened.getCwd()).toBe(root);
 		expect(reopened.getAdditionalDirectories()).toEqual(expected);
-		const forked = await SessionManager.forkFrom(file, root, root);
+		const forked = await SessionManager.forkFrom(file, root, root, undefined, { trigger: "fork" });
 		expect(forked.getAdditionalDirectories()).toEqual(expected);
 	});
 
