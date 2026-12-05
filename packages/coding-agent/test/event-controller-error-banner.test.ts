@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -22,6 +24,8 @@ function createFixture(streamingMessage?: AssistantMessage) {
 				get isStreaming() {
 					return sessionState.isStreaming;
 				},
+				// Fallback notices parse selectors against the registry.
+				modelRegistry: { find: () => undefined },
 			},
 		}),
 	);
@@ -80,6 +84,27 @@ describe("EventController error banner", () => {
 		expect(lines[1]).toContain("503 unavailable");
 		expect(lines[1]).not.toContain("\u001b");
 		expect(Bun.stringWidth(lines[1])).toBeLessThanOrEqual(TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES);
+	});
+
+	it("prints each side of a fallback hop as its model and effort", async () => {
+		const { controller, ctx } = createFixture();
+		const showWarning = vi.spyOn(ctx, "showWarning");
+		const showStatus = vi.spyOn(ctx, "showStatus");
+		await emit(controller, "retry_fallback_applied", {
+			from: "source/model@cerebras:xhigh",
+			to: "target/model:high@fireworks",
+			role: "default",
+		});
+		// Each side names its bare model (routing kept, no `:effort` suffix) and its effort label as separate words.
+		const label = (level: ThinkingLevel): string => getConfiguredThinkingLevelMetadata(level).label;
+		const hop = showWarning.mock.calls[0][0].split(/\s+/);
+		expect(hop.filter(word => word.includes("/"))).toEqual(["source/model@cerebras", "target/model@fireworks"]);
+		expect(hop).toEqual(expect.arrayContaining([label(ThinkingLevel.XHigh), label(ThinkingLevel.High)]));
+
+		await emit(controller, "retry_fallback_succeeded", { model: "target/model@fireworks:high", role: "default" });
+		const served = String(showStatus.mock.calls.at(-1)?.[0]).split(/\s+/);
+		expect(served.filter(word => word.includes("/"))).toEqual(["target/model@fireworks"]);
+		expect(served).toContain(label(ThinkingLevel.High));
 	});
 
 	it("pins a terminal provider error, hiding the inline copy until the next turn starts", async () => {
