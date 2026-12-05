@@ -39,6 +39,16 @@ describe("/tree Branches tab", () => {
 		expect(rows[at("table-driven")]).toContain("rewrote as a table");
 	});
 
+	it("opens a session that never branched on the entry list, not a one-row graph", () => {
+		const root = messageNode("user", "refactor");
+		const end = messageChain(root, ["assistant", "ok"], ["user", "add tests"], ["assistant", "added tests"]);
+		const rows = treeListRows(
+			{ roots: [root], currentLeafId: end.entry.id, initialFilterMode: "branches" },
+			{ columns: 120, rows: 40 },
+		);
+		expect(rows.some(row => row.includes("user: add tests"))).toBe(true);
+	});
+
 	it("draws a leaf moved back onto a split as that split's row, opening no lane for it", () => {
 		const { root, answer } = branched();
 		const rows = treeListRows(

@@ -113,15 +113,18 @@ export function sessionConversationTree(
 	return buildConversationTree(sessionConversationPaths(roots, currentLeafId));
 }
 
-/** The paths of {@link sessionConversationTree}: one per leaf of the entry tree, the current branch first. */
-export function sessionConversationPaths(
-	roots: readonly SessionTreeLike[],
-	currentLeafId: string | null,
-): ConversationPath[] {
+/** An entry tree walked flat: each entry's parent and entry, and its leaves (each root's in pre-order). */
+interface EntryTreeWalk {
+	readonly parentOf: Map<string, string | null>;
+	readonly entryOf: Map<string, ConversationEntry>;
+	readonly leaves: string[];
+}
+
+/** Walks an entry tree iteratively: a long linear session nests thousands of entries deep. */
+function walkEntryTree(roots: readonly SessionTreeLike[]): EntryTreeWalk {
 	const parentOf = new Map<string, string | null>();
 	const entryOf = new Map<string, ConversationEntry>();
 	const leaves: string[] = [];
-	// Iterative: a long linear session nests thousands of entries deep.
 	const unvisited = roots.map(root => ({ node: root, parent: null as string | null }));
 	for (let next = unvisited.pop(); next; next = unvisited.pop()) {
 		const { node, parent } = next;
@@ -131,6 +134,25 @@ export function sessionConversationPaths(
 		for (let index = node.children.length - 1; index >= 0; index--)
 			unvisited.push({ node: node.children[index]!, parent: node.entry.id });
 	}
+	return { parentOf, entryOf, leaves };
+}
+
+/** How many leaves of an entry tree each entry has at or under it. */
+export function sessionLeafCounts(roots: readonly SessionTreeLike[]): Map<string, number> {
+	const { parentOf, leaves } = walkEntryTree(roots);
+	const counts = new Map<string, number>();
+	for (const leaf of leaves)
+		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
+			counts.set(id, (counts.get(id) ?? 0) + 1);
+	return counts;
+}
+
+/** The paths of {@link sessionConversationTree}: one per leaf of the entry tree, the current branch first. */
+export function sessionConversationPaths(
+	roots: readonly SessionTreeLike[],
+	currentLeafId: string | null,
+): ConversationPath[] {
+	const { parentOf, entryOf, leaves } = walkEntryTree(roots);
 	if (currentLeafId !== null && entryOf.has(currentLeafId) && !leaves.includes(currentLeafId))
 		leaves.push(currentLeafId);
 	const current = new Set<string>();

@@ -61,6 +61,12 @@ export type TreeLookTerm = PickerTerm & {
 	readonly total: number;
 };
 
+/** The graph/entry-list swap key's help, in the user's binding; none when unbound. */
+function graphKey(theme: Theme): string[] {
+	const key = getKeybindings().keysFor("app.tree.graph")[0];
+	return key === undefined ? [] : [`${keyLabel(theme, canonicalKeyId(key))}: graph/entries.`];
+}
+
 /** The key help line, in the user's bindings (branch keys only when bound). */
 function help(theme: Theme): string {
 	const branchKeys = (["app.tree.previousBranch", "app.tree.nextBranch"] as const)
@@ -76,7 +82,7 @@ function help(theme: Theme): string {
 		`${keyLabels(theme, ["home", "end"])}: first/last item.`,
 		`${keyLabel(theme, "shift+enter")}: summarize & switch.`,
 		`${keyLabel(theme, "shift+l")}: label.`,
-		`${keyLabel(theme, "alt+b")}: graph/entries.`,
+		...graphKey(theme),
 		`${keyLabel(theme, "ctrl+o")}: filter.`,
 		`${keyLabels(theme, ["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"])}: filter.`,
 		"Type to search",
