@@ -50,10 +50,12 @@ export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
 export type UsageCacheEntry<T> = { value: T; expiresAt: number };
 /**
  * A confirmed saved-reset spend; used by ResetCredits to invalidate the spent
- * account's snapshot. `cleared` holds the restored limit ids when the provider
- * named them.
+ * account's snapshot. Without `credentialId` no snapshot is rewritten: the call
+ * is a plain invalidate. `cleared` holds the restored limit ids when the
+ * provider named them. `spentAt` bounds when a spend that was confirmed late
+ * happened: a report fetched at or after it may already show the spend.
  */
-export type SpentReset = { credentialId?: number; cleared?: readonly string[] };
+export type SpentReset = { credentialId?: number; cleared?: readonly string[]; spentAt?: number };
 
 function parseUsageCacheEntry<T>(raw: string): UsageCacheEntry<T> | undefined {
 	try {
@@ -76,9 +78,11 @@ function withoutRawPayload(value: unknown): unknown {
 /**
  * What survives of a report once its account spends a saved reset: the spent
  * inventory and the restored limits go. Without the restored limit ids no
- * quota value is known to still hold, so nothing survives.
+ * quota value is known to still hold, so nothing survives. A report fetched
+ * no earlier than the spend is kept: its limits may already be used up again.
  */
-function withoutSpentReset(report: UsageReport, cleared: readonly string[] | undefined): UsageReport | null {
+function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
+	if (spentAt !== undefined && report.fetchedAt >= spentAt) return report;
 	if (!cleared) return null;
 	const { resetCredits: _spent, ...rest } = report;
 	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };
@@ -368,7 +372,7 @@ export class UsageCache {
 			if (entry.credential.type !== "oauth") continue;
 			const cacheKey = this.reportKey(oauthUsageRequest(provider, entry.credential, baseUrl));
 			let value = this.getStale<UsageReport | null>(cacheKey)?.value ?? null;
-			if (value && entry.id === spentReset?.credentialId) value = withoutSpentReset(value, spentReset.cleared);
+			if (value && entry.id === spentReset?.credentialId) value = withoutSpentReset(value, spentReset);
 			this.set(cacheKey, { value, expiresAt: expired });
 		}
 	}
