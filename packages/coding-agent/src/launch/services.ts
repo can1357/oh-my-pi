@@ -266,11 +266,12 @@ async function request<O extends DaemonOp>(
 	session: ToolSession,
 	operation: O,
 	signal?: AbortSignal,
+	prepare?: (operation: O) => O,
 ): Promise<DaemonResult<O["op"]>> {
 	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
 	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
-	return client.request(operation, signal);
+	return client.request(operation, signal, prepare);
 }
 
 async function serviceRef(
@@ -476,6 +477,9 @@ export async function startService(
 			: "the daemon did not answer a status request either";
 		throw new ToolError(`Service start request timed out; ${state}.`);
 	});
+	// The open's reply comes once the unit has launched, after the daemon stopped the unit it replaces: an older
+	// daemon's ready budget counts from here, on this process's monotonic clock.
+	const repliedAt = performance.now();
 	const launched = opened.unit;
 	track(session, launched);
 	trackUnownedLease(session, launched);
@@ -484,12 +488,17 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - (Date.now() - launched.startedAt));
+	// The daemon ends the wait at the launch's own deadline, on its monotonic clock, so the time this
+	// reply and the wait request spend between the processes counts too. An older daemon ignores
+	// `launchTimeoutMs` and waits `timeoutMs` from the request: what is left of the timeout since the
+	// open's reply, computed when the wait is written, after any reconnect of the client.
+	const readyTimeoutMs = proc.ready?.timeoutMs ?? 0;
 	try {
 		const waited = await request(
 			session,
-			{ op: "wait", unit: ref, for: "ready", timeoutMs },
+			{ op: "wait", unit: ref, for: "ready", timeoutMs: readyTimeoutMs, launchTimeoutMs: readyTimeoutMs },
 			signal ? AbortSignal.any([signal, readyInterrupt]) : readyInterrupt,
+			wait => ({ ...wait, timeoutMs: Math.max(0, readyTimeoutMs - (performance.now() - repliedAt)) }),
 		);
 		track(session, waited.unit);
 		// A pre-ready exit is reported by its terminal state, not as a timeout.

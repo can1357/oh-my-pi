@@ -128,6 +128,7 @@ export class PersistCadence {
 	readonly #maxDirtyMs: number;
 	readonly #flush: () => void;
 	#timer: NodeJS.Timeout | undefined;
+	/** `performance.now()` at the first unflushed change. */
 	#dirtySince: number | undefined;
 
 	constructor(debounceMs: number, maxDirtyMs: number, flush: () => void) {
@@ -138,7 +139,7 @@ export class PersistCadence {
 
 	/** Record a change and (re)arm the flush. */
 	touch(): void {
-		const now = Date.now();
+		const now = performance.now();
 		this.#dirtySince ??= now;
 		const delay = Math.max(0, Math.min(this.#debounceMs, this.#dirtySince + this.#maxDirtyMs - now));
 		clearTimeout(this.#timer);
@@ -258,8 +259,9 @@ class PredictUnit implements ModuleUnit {
 	readonly exited: Promise<{ exitCode?: number; reason?: string }>;
 	readonly #params: TextPredictOpenParams;
 	readonly #engines = new Map<TextPredictMethod, Promise<Engine>>();
+	/** Engines whose open failed, keyed to the `performance.now()` time it failed. */
 	readonly #failedAt = new Map<TextPredictMethod, number>();
-	/** Engines whose weights were missing, keyed to when that was observed. */
+	/** Engines whose weights were missing, keyed to the `performance.now()` time that was observed. */
 	readonly #missingAt = new Map<TextPredictMethod, number>();
 	readonly #persistCadence = new PersistCadence(
 		PERSIST_DEBOUNCE_MS,
@@ -379,7 +381,7 @@ class PredictUnit implements ModuleUnit {
 	}
 
 	#engine(method: TextPredictMethod): Promise<Engine> {
-		const now = Date.now();
+		const now = performance.now();
 		const failedAt = this.#failedAt.get(method);
 		if (failedAt !== undefined && now - failedAt >= OPEN_RETRY_MS) {
 			this.#failedAt.delete(method);
@@ -397,10 +399,10 @@ class PredictUnit implements ModuleUnit {
 			pending.catch(error => {
 				if (error instanceof SmolLmWeightsMissingError) {
 					// Rechecked after WEIGHTS_RECHECK_MS: the composer is fetching them.
-					this.#missingAt.set(method, Date.now());
+					this.#missingAt.set(method, performance.now());
 					return;
 				}
-				this.#failedAt.set(method, Date.now());
+				this.#failedAt.set(method, performance.now());
 				logger.warn("text-predict: engine unavailable", { method, error: String(error) });
 			});
 		}

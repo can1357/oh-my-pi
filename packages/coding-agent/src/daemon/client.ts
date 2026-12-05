@@ -314,6 +314,9 @@ function requestTimeoutMs(operation: DaemonOp): number {
 			if (operation.proc) return (operation.proc.ready?.timeoutMs ?? 0) + DEFAULT_REQUEST_TIMEOUT_MS;
 			return MODULE_OPEN_TIMEOUT_MS;
 		case "wait":
+			// The daemon ends a wait with a launch timeout within `launchTimeoutMs` of the request;
+			// `timeoutMs` is then what is left for an older daemon, and may be less.
+			return Math.max(operation.timeoutMs, operation.launchTimeoutMs ?? 0) + TIMEOUT_SLACK_MS;
 		case "stop":
 			return operation.timeoutMs + TIMEOUT_SLACK_MS;
 		case "logs":
@@ -442,28 +445,37 @@ class DaemonConnection implements DaemonClient {
 		return this.#ensureConnected();
 	}
 
-	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		prepare?: (operation: O) => O,
+	): Promise<DaemonResult<O["op"]>> {
 		try {
-			return await this.#request(operation, signal);
+			return await this.#request(operation, signal, prepare);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
-			return this.#request(operation, signal);
+			return this.#request(operation, signal, prepare);
 		}
 	}
 
-	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async #request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		prepare?: (operation: O) => O,
+	): Promise<DaemonResult<O["op"]>> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
 		const conn = this.#link?.conn;
 		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
+		const sent = prepare ? prepare(operation) : operation;
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		const timeoutMs = requestTimeoutMs(operation);
+		const timeoutMs = requestTimeoutMs(sent);
 		const timer = setTimeout(() => {
 			const pending = this.#pending.get(id);
 			if (!pending) return;
@@ -491,7 +503,7 @@ class DaemonConnection implements DaemonClient {
 		}
 		this.#pending.set(id, pending);
 		this.#updateRef();
-		conn.send(JSON.stringify({ id, ...operation }));
+		conn.send(JSON.stringify({ id, ...sent }));
 		return (await promise) as DaemonResult<O["op"]>;
 	}
 
@@ -697,7 +709,8 @@ class DaemonConnection implements DaemonClient {
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		const deadline = Date.now() + START_TIMEOUT_MS;
+		// On the monotonic clock: a step of the wall clock neither holds this wait past START_TIMEOUT_MS nor ends it early.
+		const deadline = performance.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -708,14 +721,18 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				// Starting a daemon cannot make a denied endpoint accessible.
 				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
-				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
-					// A recent failed start (ours or any other caller's) holds back the next one.
+				if (
+					mode === "start" &&
+					(launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS)
+				) {
+					// A recent failed start (ours or any other caller's) holds back the next one. Its record is
+					// on the wall clock, the one clock the processes share.
 					const failure = await readStartFailure();
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					launchCheckedAt = Date.now();
+					launchCheckedAt = performance.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
 					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
 				}
@@ -730,7 +747,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (performance.now() >= deadline) throw unreachableError(lastError);
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
@@ -1232,9 +1249,9 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 					probe.close();
 				}
 				// The daemon acknowledges before it exits; on Windows its open files
-				// keep the dir busy until it is gone.
-				const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
-				while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+				// keep the dir busy until it is gone. Monotonic, like the start wait.
+				const deadline = performance.now() + SMOKE_DAEMON_EXIT_MS;
+				while (isPidAlive(pid) && performance.now() < deadline) await Bun.sleep(25);
 			}
 			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 			else process.env[DAEMON_DIR_ENV] = previousDir;

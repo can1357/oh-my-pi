@@ -157,7 +157,7 @@ export class DaemonMutex {
 	#link: MutexLink | undefined;
 	/** The attempt to attach one, shared by the locks that started it. */
 	#attaching: Promise<MutexLink | undefined> | undefined;
-	/** No attach attempt before this time: the last one failed. */
+	/** No attach attempt before this `performance.now()` time: the last one failed. */
 	#retryAt = 0;
 	/** Locks taken or being taken; the tunnel closes with the last release. */
 	#users = 0;
@@ -223,7 +223,7 @@ export class DaemonMutex {
 	#attach(): Promise<MutexLink | undefined> {
 		if (this.#link) return Promise.resolve(this.#link);
 		if (this.#attaching) return this.#attaching;
-		if (Date.now() < this.#retryAt) return Promise.resolve(undefined);
+		if (performance.now() < this.#retryAt) return Promise.resolve(undefined);
 		const attaching = this.#open()
 			.catch((error: unknown) => {
 				logger.debug("Daemon mutex unavailable; continuing without locks", {
@@ -234,7 +234,7 @@ export class DaemonMutex {
 			})
 			.then(link => {
 				this.#attaching = undefined;
-				if (!link) this.#retryAt = Date.now() + RETRY_MS;
+				if (!link) this.#retryAt = performance.now() + RETRY_MS;
 				return link;
 			});
 		this.#attaching = attaching;
