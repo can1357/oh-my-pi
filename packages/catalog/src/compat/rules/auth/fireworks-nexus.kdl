@@ -25,6 +25,9 @@ auth "fireworks-nexus" {
 			account-id "parent"
 		}
 		// `/v1/serverless/models` authenticates the key (401 for a bad one) and lists the plan's models.
+		// Meant for keys created in Nexus settings (the documented manual-setup path). A pasted key
+		// carries no readable expiry, so it is stored as non-expiring; a 7-day key minted by browser
+		// sign-in should come through the browser flow, which records `expire_time`.
 		paste-key prefix="fw_" validate-url="https://api.fireworks.ai/v1/serverless/models"
 	}
 	refresh "none"

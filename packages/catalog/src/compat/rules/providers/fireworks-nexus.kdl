@@ -5,6 +5,7 @@
 provider "fireworks-nexus" {
 	default-model "auto"
 	env "FIREWORKS_NEXUS_API_KEY"
+	base-url "https://api.fireworks.ai/inference/v1"
 	// `/v1/serverless/models` lists only the models the account's plan may call;
 	// anything else answers 403 "is not included", so the discovered list replaces the bundle.
 	dynamic-models-authoritative #true
