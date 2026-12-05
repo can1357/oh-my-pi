@@ -248,19 +248,19 @@ for (const [name, setup] of [
 		await session.waitForIdle();
 
 		expect(shownReplies().map(textOf)).toContain("DRAFT_TEXT");
-		// The TUI unfolds the row it drew for the replaced draft: the restore names that same draft,
-		// ahead of the draft's replayed events.
+		// The TUI unfolds the row it drew for the replaced draft when the draft's replayed start
+		// names it: same timestamp, after the gate left the revising phase.
 		const replaced = updates.find(({ update }) => update.replacedDraft)?.update.replacedDraft;
-		const restored = updates.find(({ update }) => update.restoredDraft);
 		expect(replaced).toBeDefined();
-		expect(restored?.update.restoredDraft).toBe(replaced!);
-		const draftEnd = events.findIndex(
+		const draftStart = events.findIndex(
 			event =>
-				event.type === "message_end" &&
+				event.type === "message_start" &&
 				event.message.role === "assistant" &&
-				textOf(event.message) === "DRAFT_TEXT",
+				event.message.timestamp === replaced!.timestamp,
 		);
-		expect(restored!.at).toBeLessThanOrEqual(draftEnd);
+		expect(draftStart).toBeGreaterThanOrEqual(0);
+		const phaseEnded = updates.findLast(({ update }) => update.phase === undefined);
+		expect(phaseEnded!.at).toBeLessThanOrEqual(draftStart);
 		const transcript = (await reopened(sessionManager)).buildSessionContext({ transcript: true }).messages;
 		const draft = transcript.find(message => textOf(message) === "DRAFT_TEXT") as AgentMessage & ReplacedDraftMarker;
 		expect(draft).toBeDefined();

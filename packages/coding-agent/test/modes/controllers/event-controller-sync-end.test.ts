@@ -87,10 +87,10 @@ describe("EventController advisor.syncEnd rewrite that never completes", () => {
 		});
 		expect(transcript()).toContain("Draft replaced after review");
 
-		// The gate shows the draft as written: the restore, then the draft's own events.
-		f.notify({ phase: undefined, restoredDraft: draft });
+		// The gate shows the draft as written: its phase ends, then the draft's own events replay.
+		f.notify({ phase: undefined });
 		await f.controller.runSerialized(async () => {});
-		await emit(f.controller, "message_start", { message: assistant([]) });
+		await emit(f.controller, "message_start", { message: assistant([], { timestamp: draft.timestamp }) });
 		await emit(f.controller, "message_end", { message: { ...draft } });
 		await emit(f.controller, "turn_end", { message: { ...draft }, toolResults: [] });
 

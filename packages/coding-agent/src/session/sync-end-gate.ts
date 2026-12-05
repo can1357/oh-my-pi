@@ -26,13 +26,12 @@ export type SyncEndPhase = "writing" | "reviewing" | "revising";
 
 /**
  * A gate change: the phase (undefined once the reply shows) and, on a rewrite, the replaced draft.
- * A rewrite that never completed names its draft as `restoredDraft`: the draft's own events replay
- * right after, showing it as written.
+ * A rewrite that never completed ends its phase, then replays the draft's own events: they show it
+ * as written.
  */
 export interface SyncEndUpdate {
 	readonly phase: SyncEndPhase | undefined;
 	readonly replacedDraft?: AssistantMessage;
-	readonly restoredDraft?: AssistantMessage;
 }
 
 /** A final reply waiting for its review. */
@@ -251,19 +250,10 @@ export class SyncEndGate {
 		const revising = this.#revising;
 		if (!revising) return;
 		this.#revising = undefined;
-		const phase = this.#held ? this.#phase : undefined;
-		if (revising.rewritten) {
-			this.setPhase(phase);
-			return;
-		}
+		this.setPhase(this.#held ? this.#phase : undefined);
+		if (revising.rewritten) return;
 		if (revising.key !== undefined) this.#replacedKeys.delete(revising.key);
-		this.#phase = phase;
-		if (revising.generation === this.#host.generation()) {
-			this.#notify({ phase, restoredDraft: revising.draft });
-			this.#host.replay(revising.events);
-		} else {
-			this.#notify({ phase });
-		}
+		if (revising.generation === this.#host.generation()) this.#host.replay(revising.events);
 	}
 
 	/** `messages` as listeners see them: without a draft replaced in this run. */
