@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn } from "bun:test";
 import { closeMemoryDb, openMemoryDb } from "@oh-my-pi/pi-coding-agent/memories/storage";
-import { AgentStorage, frecencyWeight, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { AgentStorage, SCHEMA_VERSION } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { UsageCounter } from "@oh-my-pi/pi-coding-agent/utils/usage-counter";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { readTableSql } from "./helpers/sqlite-inspect";
@@ -110,15 +110,35 @@ it("seeds frecency for v6 usage rows and keeps uses a still-running v6 window re
 	v6.close();
 
 	const mixed = storage.listUsage("command");
-	expect(mixed.get("v6-only")!.frecency / frecencyWeight(now)).toBeCloseTo(1, 4);
+	expect(mixed.get("v6-only")!.frecency).toBeCloseTo(1, 3);
 	// The v6 uses join the seed, which keeps its pre-upgrade dating.
-	expect(mixed.get("old")!.frecency / (oldSeed + 3 * frecencyWeight(now))).toBeCloseTo(1, 4);
+	expect(mixed.get("old")!.frecency).toBeCloseTo(oldSeed + 3, 3);
 
 	// A v7 write folds the v6 uses in once, then adds its own.
 	storage.recordUsage("command", "old");
 	const folded = storage.listUsage("command").get("old")!;
 	expect(folded.count).toBe(24);
-	expect(folded.frecency / (oldSeed + 4 * frecencyWeight(now))).toBeCloseTo(1, 4);
+	expect(folded.frecency).toBeCloseTo(oldSeed + 4, 3);
+});
+
+it("keeps frecency finite and ranking when the clock jumps far ahead and back", async () => {
+	const storage = await AgentStorage.open(dbPath());
+	const clock = spyOn(Date, "now").mockReturnValue(Date.UTC(2200, 0, 1));
+	try {
+		storage.recordUsage("command", "future");
+	} finally {
+		clock.mockRestore();
+	}
+	storage.recordUsage("command", "today");
+	storage.recordUsage("command", "today");
+	storage.recordUsage("command", "future");
+
+	const stats = storage.listUsage("command");
+	// A use stamped in the future decays nothing, so a score stays at most its use count.
+	expect(stats.get("future")!.frecency).toBeCloseTo(2, 6);
+	expect(stats.get("today")!.frecency).toBeCloseTo(2, 3);
+	storage.recordUsage("command", "today");
+	expect(storage.listUsage("command").get("today")!.frecency).toBeGreaterThan(2.9);
 });
 
 it("keeps a `__proto__` command an ordinary usage key in storage and in the counter", async () => {

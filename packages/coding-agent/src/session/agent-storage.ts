@@ -164,37 +164,40 @@ export type UsageKind = (typeof USAGE_KINDS)[number];
 const USAGE_KINDS = ["command", "hint"] as const;
 
 /** Prepared statements for one `<kind>_usage` table. */
-type UsageStatements = { record: (name: string, weight: number) => void; list: Statement };
+type UsageStatements = { record: (name: string, nowSec: number) => void; list: Statement };
 
-/** Persisted `<kind>_usage` row. `count - frecency_count` uses came from pre-v7 writers and are missing from `frecency`. */
-type UsageRow = { count: number; last_used_at: number; frecency: number; frecency_count: number };
+/**
+ * Persisted `<kind>_usage` row. `frecency` is the decayed use count as of `frecency_at`;
+ * `count - frecency_count` uses came from pre-v7 writers, which never update frecency.
+ */
+type UsageRow = { count: number; last_used_at: number; frecency: number; frecency_at: number; frecency_count: number };
 
-/** One counter key's persisted usage. */
+/** One counter key's usage. */
 export interface UsageStat {
 	/** Total uses. */
 	count: number;
-	/** Sum of {@link frecencyWeight} over every use; higher ranks earlier. */
+	/** Decayed use count as of {@link UsageStat.frecencyAt}; see {@link decayFrecency}. */
 	frecency: number;
+	/** Epoch seconds `frecency` is valid at. */
+	frecencyAt: number;
 }
 
-/** A use loses half its frecency weight per half-life relative to newer uses. */
+/** A use counts half as much per half-life of age. */
 const FRECENCY_HALF_LIFE_SEC = 7 * 24 * 60 * 60;
-/** Fixed reference time (2026-01-01T00:00:00Z) all stored frecency sums are scaled to. */
-const FRECENCY_EPOCH_SEC = 1_767_225_600;
 
 /**
- * Weight of one use at `epochSec`. Stored frecency is the sum of these weights,
- * i.e. an exponentially decayed use count scaled by the same factor for every
- * key, so comparing stored sums ranks keys by decayed count without any decay
- * pass on read or write.
+ * Decays a frecency score from `fromSec` to `toSec`. A `toSec` before `fromSec` (a clock
+ * set back) decays nothing, so a score never exceeds its use count whatever the clock does.
  */
-export function frecencyWeight(epochSec: number): number {
-	return 2 ** ((epochSec - FRECENCY_EPOCH_SEC) / FRECENCY_HALF_LIFE_SEC);
+export function decayFrecency(score: number, fromSec: number, toSec: number): number {
+	return toSec > fromSec ? score * 2 ** ((fromSec - toSec) / FRECENCY_HALF_LIFE_SEC) : score;
 }
 
-/** Frecency of the uses pre-v7 writers counted without weighting, treated as happening at the last use. */
-function uncountedFrecency(row: UsageRow): number {
-	return row.count > row.frecency_count ? (row.count - row.frecency_count) * frecencyWeight(row.last_used_at) : 0;
+/** Decayed use count of `row` at `nowSec`, dating uses pre-v7 writers recorded at the row's last use. */
+function rowFrecency(row: UsageRow, nowSec: number): number {
+	const uncounted = row.count - row.frecency_count;
+	const legacy = uncounted > 0 ? decayFrecency(uncounted, row.last_used_at, nowSec) : 0;
+	return decayFrecency(row.frecency, row.frecency_at, nowSec) + legacy;
 }
 
 type AgentConnection = {
@@ -363,21 +366,21 @@ ON CONFLICT(model_key) DO UPDATE SET
 
 	#prepareUsageStatements(db: Database, prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
 		const table = `${kind}_usage`;
-		const select = prepare(`SELECT count, last_used_at, frecency, frecency_count FROM ${table} WHERE name = ?`);
-		const fold = prepare(`UPDATE ${table} SET frecency = frecency + ?, frecency_count = count WHERE name = ?`);
+		const columns = "count, last_used_at, frecency, frecency_at, frecency_count";
+		const select = prepare(`SELECT ${columns} FROM ${table} WHERE name = ?`);
 		const upsert = prepare(
-			`INSERT INTO ${table} (name, count, last_used_at, frecency, frecency_count) VALUES (?, 1, ${SQLITE_NOW_EPOCH}, ?, 1)
-ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}, frecency = ${table}.frecency + excluded.frecency, frecency_count = ${table}.frecency_count + 1`,
+			`INSERT INTO ${table} (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES (?1, 1, ?2, ?3, ?2, 1)
+ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = excluded.last_used_at, frecency = excluded.frecency, frecency_at = excluded.frecency_at, frecency_count = ${table}.count + 1`,
 		);
-		// Fold uses from pre-v7 writers in before this write moves `last_used_at` past them.
-		const record = db.transaction((name: string, weight: number) => {
+		// Read-decay-write in one immediate transaction: concurrent windows never lose a use,
+		// and uses from pre-v7 writers are folded in before `last_used_at` moves past them.
+		const record = db.transaction((name: string, nowSec: number) => {
 			const row = select.get(name) as UsageRow | null;
-			if (row && row.count > row.frecency_count) fold.run(uncountedFrecency(row), name);
-			upsert.run(name, weight);
+			upsert.run(name, nowSec, (row ? rowFrecency(row, nowSec) : 0) + 1);
 		});
 		return {
-			record: (name, weight) => record.immediate(name, weight),
-			list: prepare(`SELECT name, count, last_used_at, frecency, frecency_count FROM ${table}`),
+			record: (name, nowSec) => record.immediate(name, nowSec),
+			list: prepare(`SELECT name, ${columns} FROM ${table}`),
 		};
 	}
 
@@ -537,19 +540,16 @@ CREATE TABLE settings (
 	/**
 	 * v6 → v7: add frecency to the usage tables, seeding each row as if every use happened
 	 * at its last use. Uses a still-running v6 window records afterwards stay outside
-	 * `frecency_count` and are folded in later; see {@link uncountedFrecency}.
+	 * `frecency_count` and are folded in later; see {@link rowFrecency}.
 	 */
 	#migrateUsageFrecency(db: Database): void {
 		const migrate = db.transaction(() => {
 			for (const kind of USAGE_KINDS) {
 				const table = `${kind}_usage`;
 				db.run(`ALTER TABLE ${table} ADD COLUMN frecency REAL NOT NULL DEFAULT 0`);
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_at INTEGER NOT NULL DEFAULT 0`);
 				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_count INTEGER NOT NULL DEFAULT 0`);
-				using rowsStmt = db.prepare(`SELECT name, count, last_used_at, frecency, frecency_count FROM ${table}`);
-				using foldStmt = db.prepare(`UPDATE ${table} SET frecency = ?, frecency_count = count WHERE name = ?`);
-				for (const row of rowsStmt.all() as Array<{ name: string } & UsageRow>) {
-					foldStmt.run(uncountedFrecency(row), row.name);
-				}
+				db.run(`UPDATE ${table} SET frecency = count, frecency_at = last_used_at, frecency_count = count`);
 			}
 		});
 		migrate();
@@ -751,7 +751,7 @@ FROM model_usage_legacy
 	 */
 	recordUsage(kind: UsageKind, name: string): void {
 		try {
-			this.#connection.usage[kind].record(name, frecencyWeight(Date.now() / 1000));
+			this.#connection.usage[kind].record(name, Math.floor(Date.now() / 1000));
 		} catch (error) {
 			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
 		}
@@ -783,9 +783,10 @@ FROM model_usage_legacy
 	listUsage(kind: UsageKind): Map<string, UsageStat> {
 		try {
 			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageRow>;
+			const nowSec = Math.floor(Date.now() / 1000);
 			const stats = new Map<string, UsageStat>();
 			for (const row of rows) {
-				stats.set(row.name, { count: row.count, frecency: row.frecency + uncountedFrecency(row) });
+				stats.set(row.name, { count: row.count, frecency: rowFrecency(row, nowSec), frecencyAt: nowSec });
 			}
 			return stats;
 		} catch (error) {
