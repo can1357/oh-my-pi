@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Snapcompact frame shapes now follow the catalog's classification of the reading model instead of matching its id: every catalog model keeps its shape, and a custom model gets its lineage's (one classified as Gemini gets Gemini's 2048px frames) ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
+- Snapcompact frame shapes now follow the catalog's classification of the reading model instead of matching its id: a custom model gets its lineage's (one classified as Gemini gets Gemini's 2048px frames), and OpenAI o-series models on Anthropic and Bedrock wires and Abliteration's GLM models now get their lineage's grid instead of their wire's ([#19880](https://github.com/can1357/oh-my-pi/pull/19880) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Added
 
