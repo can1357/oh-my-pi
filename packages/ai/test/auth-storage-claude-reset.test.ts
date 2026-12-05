@@ -373,4 +373,17 @@ describe("Claude saved reset account safety", () => {
 		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
 		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
 	});
+
+	it("keeps uncovered limits when a lost reset response is reconciled during a throttled refresh", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		await f.redeem();
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+	});
 });

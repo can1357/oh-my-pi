@@ -202,6 +202,7 @@ export class ResetCredits implements ResetsApi {
 					this.#pendingClaudeResets.delete(accountKey);
 					this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, {
 						credentialId: access.credentialId,
+						cleared: selected.clears,
 					});
 					return { ...identity, ok: false, code: "already_redeemed", creditId };
 				}
