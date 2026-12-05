@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Inside `tab.run`, `tab.url()` on a Chromium tab now returns a promise (`await tab.url()`), since it waits after an action like the other reads; cmux and Tern tabs still return a string ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Changed
+
+- Chromium tab, frame and element reads (`text`, `evaluate`, `screenshot` and the rest) now wait for the preceding action's effects, so `click()` then `text()` reads the result, not the loading state ([#19633](https://github.com/can1357/oh-my-pi/pull/19633) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.4.5] - 2026-12-05
 
 ### Added
