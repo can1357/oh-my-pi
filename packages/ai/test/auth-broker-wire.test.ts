@@ -10,10 +10,11 @@ import {
 	AuthBrokerClient,
 	type SnapshotResponse,
 	type SnapshotStreamEvent,
+	RemoteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
 import {
 	BROKER_TOKEN,
@@ -22,6 +23,7 @@ import {
 	isolateAnthropicEnv,
 	mintOAuthCredential,
 	startBrokerFixture,
+	waitUntil,
 } from "./helpers/tai9";
 
 const AUTH = { Authorization: `Bearer ${BROKER_TOKEN}` };
@@ -472,6 +474,64 @@ describe("auth-broker wire surface", () => {
 		expect(afterNewer.clients.find(c => c.installId === "install-3")?.providers[0]).toMatchObject({ requests: 2 });
 	});
 
+	test("versions travel both ways: a differing broker warns once, the reporter's own version is recorded", async () => {
+		await fx.close();
+		const db = new Database(":memory:");
+		fx = await startBrokerFixture({ store: new SqliteAuthCredentialStore(db), version: VERSION });
+		const warn = vi.spyOn(logger, "warn");
+		const skewWarnings = () => warn.mock.calls.filter(([, context]) => context?.brokerVersion !== undefined);
+		const current = fx.client();
+		await current.healthz();
+		await current.fetchSnapshot();
+		expect(skewWarnings()).toEqual([]);
+
+		await fx.restart({ version: "0.0.1" });
+		const skewed = fx.client();
+		await skewed.healthz();
+		await skewed.fetchSnapshot();
+		expect(skewWarnings()).toEqual([
+			[expect.any(String), { url: fx.handle.url, brokerVersion: "0.0.1", clientVersion: VERSION }],
+		]);
+
+		const entry = {
+			at: Date.now(),
+			provider: "anthropic",
+			model: "claude-x",
+			requests: 1,
+			inputTokens: 10,
+			outputTokens: 5,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			costUsd: 0,
+		};
+		// A gateway relays its callers' usage over its own connection, a same-host
+		// caller's under the gateway's own install id; only the sender's own usage
+		// may stamp the sender's version.
+		const remote = new RemoteAuthCredentialStore({ client: skewed, observedUsageFlushMs: 10 });
+		const caller = { installId: getInstallId(), hostname: os.hostname(), app: "omp" };
+		// The store flushes on its own timer over real HTTP and exposes no flush
+		// promise, so wait for the broker row to reach the expected request count.
+		const row = () =>
+			db
+				.query(
+					"SELECT c.version, SUM(u.requests) requests FROM clients c JOIN client_usage u USING (install_id) WHERE c.install_id = ?",
+				)
+				.get(getInstallId()) as { version: string | null; requests: number | null };
+		try {
+			remote.recordObservedUsage([entry], caller);
+			await waitUntil(() => row().requests === 1);
+			expect(row()).toEqual({ version: null, requests: 1 });
+			remote.recordObservedUsage([entry]);
+			await waitUntil(() => row().requests === 2);
+			expect(row()).toEqual({ version: VERSION, requests: 2 });
+			remote.recordObservedUsage([entry], caller);
+			await waitUntil(() => row().requests === 3);
+			expect(row()).toEqual({ version: VERSION, requests: 3 });
+		} finally {
+			remote.close();
+		}
+	});
+
 	test("SSE stream sends the initial snapshot, then a redacted entry frame on refresh", async () => {
 		vi.spyOn(oauthUtils, "refreshOAuthToken").mockResolvedValue(rotatedToken());
 		await withStream(fx.client(), async iter => {
@@ -592,7 +652,7 @@ describe("auth-broker wire surface", () => {
 	});
 });
 
-test("pre-app broker DBs gain the client_usage app column; legacy rows stay queryable as unlabeled", () => {
+test("pre-app broker DBs gain the client_usage app and version columns; legacy rows stay queryable", () => {
 	// The pre-app schema as older brokers created it: `CREATE TABLE IF NOT EXISTS` skips it, so the
 	// ALTER-based migration must add the column without losing the recorded row.
 	const legacy = new Database(":memory:");
@@ -632,6 +692,7 @@ test("pre-app broker DBs gain the client_usage app column; legacy rows stay quer
 		migrated.recordClientUsage({
 			installId: "legacy-install",
 			app: "robomp",
+			version: "18.0.0",
 			entries: [{ ...entry, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.1 }],
 		});
 		const client = migrated.getClientUsageSummary(0).clients.find(c => c.installId === "legacy-install");
@@ -639,6 +700,9 @@ test("pre-app broker DBs gain the client_usage app column; legacy rows stay quer
 			[undefined, "anthropic", 5, 100],
 			["robomp", "anthropic", 1, 10],
 		]);
+		expect(legacy.query("SELECT version FROM clients WHERE install_id = 'legacy-install'").get()).toEqual({
+			version: "18.0.0",
+		});
 	} finally {
 		migrated.close();
 	}
