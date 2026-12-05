@@ -73,16 +73,21 @@ pub const PATH_MAX: usize = libc::PATH_MAX as usize;
 #[cfg(not(unix))]
 pub const PATH_MAX: usize = 4096;
 
-/// `execvp`'s search path when a command's environment has no `PATH`: musl's
-/// (`src/process/execvp.c:21`), glibc's `CS_PATH` on other Linux targets
-/// (`posix/execvpe.c:92-94`, `sysdeps/unix/confstr.h:1`) and on Android, and
-/// `_PATH_DEFPATH` elsewhere (Apple Libc `gen/FreeBSD/exec.c:324-325`,
-/// `include/paths.h:65`). Windows has no such default; the wrappers' lookup
-/// uses none there.
+/// `execvp`'s search path when a command's environment has no `PATH`, as each
+/// target's C library sets it: musl's (`src/process/execvp.c:21`); glibc's
+/// `CS_PATH` on the other Linux targets (`posix/execvpe.c:92-94`,
+/// `sysdeps/unix/confstr.h:1`); bionic's `_PATH_DEFPATH` on Android
+/// (`libc/bionic/exec.cpp:133-134`, `libc/include/paths.h:48`, at bionic
+/// `731631f3`); and Apple Libc's `_PATH_DEFPATH` on macOS and the other
+/// targets (`gen/FreeBSD/exec.c:324-325`, `include/paths.h:65`). Windows has
+/// no such default; the wrappers' lookup uses none there.
 pub(crate) const DEFAULT_PATH: &str = if cfg!(target_env = "musl") {
 	"/usr/local/bin:/bin:/usr/bin"
-} else if cfg!(any(target_os = "linux", target_os = "android")) {
+} else if cfg!(target_os = "linux") {
 	"/bin:/usr/bin"
+} else if cfg!(target_os = "android") {
+	"/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/apex/com.android.virt/\
+	 bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"
 } else {
 	"/usr/bin:/bin"
 };
