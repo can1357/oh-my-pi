@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the memory graph growing without bound and freezing the terminal for up to a minute during recall and retain: each memory now keeps at most 8 links of each type, graph reads no longer scan every edge of a type, and links already over the limit are trimmed a little at a time as you keep using memory ([#22061](https://github.com/can1357/oh-my-pi/issues/22061))
+
 ### Added
 
 - Added `MNEMOPI_DENSE_MIN_COSINE`, which overrides the raw-cosine floor a memory must clear to pass recall on the dense (vector) signal alone when it shares no lexical relevance with the query. Cosine ranges differ per embedding model (Qwen3-style embedders score well below the historical 0.65), so the floor can now be tuned to the configured `mnemopi.embeddingModel`; non-positive values are ignored and keep the 0.65 default ([#21805](https://github.com/can1357/oh-my-pi/issues/21805)).
