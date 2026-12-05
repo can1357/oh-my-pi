@@ -474,6 +474,30 @@ describe("/mcp auth commands", () => {
 			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
 		});
 
+		test("registers a client through a pinned issuer's split metadata documents", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			acceptConnect();
+			let registrations = 0;
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { issuer: PIN, registration_endpoint: `${PIN}/register` },
+				[`${PIN}/.well-known/openid-configuration`]: { issuer: PIN, ...ENDPOINTS },
+				[`${PIN}/register`]: () => {
+					registrations++;
+					return { client_id: "pinned-dcr-client" };
+				},
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(registrations).toBe(1);
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("pinned-dcr-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("pinned-dcr-client");
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ clientId: "pinned-dcr-client" });
+		});
+
 		test.each([
 			["standard metadata", pinnedMetadata],
 			[

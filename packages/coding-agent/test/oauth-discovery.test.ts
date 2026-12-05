@@ -753,4 +753,41 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 			issuerPinned: true,
 		});
 	});
+
+	it.each([
+		[
+			"authorization-server metadata ahead of the OpenID endpoints",
+			{ issuer: TENANT, registration_endpoint: `${LOGIN}/T/register` },
+			tenantOidc,
+		],
+		[
+			"OpenID metadata after the authorization-server endpoints",
+			{ issuer: TENANT, ...asMeta(`${LOGIN}/T/oauth2/v2.0`) },
+			{ ...tenantOidc, registration_endpoint: `${LOGIN}/T/register` },
+		],
+	])("takes the pinned registration endpoint from %s", async (_, asDocument, oidcDocument) => {
+		const { fetch } = routes({ ...baseTable, [`${TENANT}${AS}`]: asDocument, [`${TENANT}${OIDC}`]: oidcDocument });
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			registrationUrl: `${LOGIN}/T/register`,
+			issuerPinned: true,
+		});
+	});
+
+	it("never takes a registration endpoint from wrong-issuer metadata after the pinned endpoints", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${AS}`]: { issuer: TENANT, ...asMeta(`${LOGIN}/T/oauth2/v2.0`) },
+			[`${TENANT}${OIDC}`]: {
+				...tenantOidc,
+				issuer: `${LOGIN}/WRONG/v2.0`,
+				registration_endpoint: `${LOGIN}/wrong/register`,
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({ tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`, issuerPinned: true });
+		expect(result?.registrationUrl).toBeUndefined();
+	});
 });
