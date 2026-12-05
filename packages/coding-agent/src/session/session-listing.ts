@@ -5,7 +5,7 @@ import type { Message } from "@oh-my-pi/pi-ai";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
-import type { SessionListing } from "../modes/view-model/overlays/session-selector";
+import type { SessionBranchPair, SessionListing } from "../modes/view-model/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -242,6 +242,47 @@ function recordText(content: unknown): string {
 		),
 		" ",
 	);
+}
+
+/**
+ * The prompt each session in `pairs` branched with: its first user message not inherited from the session it
+ * branches off, as a one-line excerpt (what a rewind or edit sent instead). A session without one (a retry
+ * that asked nothing new yet) or one that cannot be read is left out. Each parent is read once.
+ */
+export async function readBranchPrompts(
+	pairs: readonly SessionBranchPair[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<Map<string, string>> {
+	const parents = new Map<string, Promise<Set<string>>>();
+	const entryIds = async (file: string): Promise<Set<string>> => {
+		const ids = new Set<string>();
+		await visitEntriesFromFile(file, entry => void ("id" in entry && ids.add(entry.id)), storage);
+		return ids;
+	};
+	const prompts = new Map<string, string>();
+	await Promise.all(
+		pairs.map(async ({ path: file, parentPath }) => {
+			try {
+				let inherited = parents.get(parentPath);
+				if (!inherited) parents.set(parentPath, (inherited = entryIds(parentPath)));
+				const known = await inherited;
+				let prompt: string | undefined;
+				await visitEntriesFromFile(
+					file,
+					entry => {
+						if (entry.type !== "message" || known.has(entry.id) || entry.message.role !== "user") return true;
+						prompt = singleLine(stripControl(recordText(entry.message.content))).trim();
+						return !prompt;
+					},
+					storage,
+				);
+				if (prompt) prompts.set(file, prompt.slice(0, LAST_EXCHANGE_CHARS));
+			} catch (err) {
+				logger.debug("Branch prompt unreadable", { file, error: String(err) });
+			}
+		}),
+	);
+	return prompts;
 }
 
 /**

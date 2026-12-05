@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { listSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { listSessions, readBranchPrompts } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 const SESSION_DIR = "/sessions/project";
@@ -30,6 +30,44 @@ async function scan(
 }
 
 describe("session listing model", () => {
+	it("names a fork by the first prompt it sent after the turns it copied, and a retry that sent none by nothing", async () => {
+		const storage = new MemorySessionStorage();
+		const entry = (id: string, parentId: string | null, role: "user" | "assistant", text: string): string =>
+			JSON.stringify({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2026-06-27T00:00:00.000Z",
+				message:
+					role === "user"
+						? { role, content: text, timestamp: 0 }
+						: { role, content: [{ type: "text", text }], stopReason: "stop", timestamp: 0 },
+			});
+		const write = (name: string, lines: string[]) =>
+			storage.writeTextSync(`${SESSION_DIR}/${name}.jsonl`, `${[header(name), ...lines].join("\n")}\n`);
+		const copied = [entry("u1", null, "user", "start"), entry("a1", "u1", "assistant", "ok")];
+		write("base", [...copied, entry("u2", "a1", "user", "first try"), entry("a2", "u2", "assistant", "done")]);
+		// Rewound to a1, then two prompts of its own: the first is what it went back and asked instead.
+		write("rewound", [
+			...copied,
+			entry("u3", "a1", "user", "second\ntry"),
+			entry("a3", "u3", "assistant", "done"),
+			entry("u4", "a3", "user", "later"),
+		]);
+		// A retry keeps the prompt and only answers it again.
+		write("retried", [...copied, entry("u2", "a1", "user", "first try"), entry("a5", "u2", "assistant", "redo")]);
+		const parentPath = `${SESSION_DIR}/base.jsonl`;
+		const prompts = await readBranchPrompts(
+			[
+				{ path: `${SESSION_DIR}/rewound.jsonl`, parentPath },
+				{ path: `${SESSION_DIR}/retried.jsonl`, parentPath },
+			],
+			storage,
+		);
+		// A regression names every branch by the conversation's shared title, or by an inherited prompt.
+		expect([...prompts]).toEqual([[`${SESSION_DIR}/rewound.jsonl`, "second try"]]);
+	});
+
 	it("names the last assistant reply's provider/model, not a later switch or a trailing prompt", async () => {
 		const sessions = await scan([
 			"pending",

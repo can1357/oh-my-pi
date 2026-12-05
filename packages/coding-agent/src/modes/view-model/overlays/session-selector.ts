@@ -41,6 +41,15 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 	complete?: Promise<T[]>;
 }
 
+/** A family member of the picker and the session it branches off. */
+export interface SessionBranchPair {
+	path: string;
+	parentPath: string;
+}
+
+/** Reads the prompts family members branched with (see `readBranchPrompts`), by path. */
+export type SessionBranchPromptLoader = (pairs: readonly SessionBranchPair[]) => Promise<ReadonlyMap<string, string>>;
+
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
 

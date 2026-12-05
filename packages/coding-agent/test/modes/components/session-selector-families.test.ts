@@ -62,16 +62,34 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
-	it("unfolds the selected family as a commit-style lane graph and folds it back onto the same row", () => {
-		const selector = mountSessionSelector({ sessions: ALL });
+	it("unfolds the selected family under its heading as a lane graph named by branch, and folds it back", async () => {
+		// Each fork goes by the prompt it branched with, read when its family unfolds.
+		let loaded: Promise<ReadonlyMap<string, string>> | undefined;
+		const loadBranchPrompts = (pairs: readonly { path: string }[]) => {
+			loaded = Promise.resolve(
+				new Map(pairs.map(pair => [pair.path, `${pair.path.slice("/work/".length, -".jsonl".length)} branch`])),
+			);
+			return loaded;
+		};
+		const selector = mountSessionSelector({ sessions: ALL, loadBranchPrompts });
 		try {
 			selector.press("down", "alt+e");
-			const tree = rows(selector);
-			expect(tree.map(row => row.id)).toEqual(["fresh", "base", "first", "edited", "second", "kept"]);
-			// The graph between the frame's border with the row's cursor and the title.
-			const graph = (id: string): string => {
-				const line = tree.find(row => row.id === id)!.line;
-				return line.slice(line.indexOf("│") + 4, line.indexOf(`${id} title`));
+			// The picker's own handler on this promise ran first: it subscribed before the test awaits it.
+			await loaded;
+			const screen = selector.screen();
+			const lines = screen.split("\n");
+			// The family's row stays as its heading; the tree sits under it, the root named by its first prompt.
+			const heading = lines.findIndex(line => line.includes("base title"));
+			expect(lines[heading + 1]).toContain("4 branches · latest");
+			const names = { base: "base prompt", first: "first branch", edited: "edited branch", second: "second branch" };
+			const at = (id: keyof typeof names): string => lines.find(line => line.includes(names[id]))!;
+			expect(Object.values(names).map(name => lines.findIndex(line => line.includes(name)))).toEqual(
+				[...Object.values(names)].map((_, index) => heading + 2 + index * 2),
+			);
+			// The graph between the cursor's column plus the tree's indent and the name.
+			const graph = (id: keyof typeof names): string => {
+				const line = at(id);
+				return line.slice(line.indexOf("│") + 6, line.indexOf(names[id]));
 			};
 			// `base` forks twice: `first` continues its lane, `second` opens one to the right that runs past
 			// `first` and `edited` (a fork of `first`) down to its node.
@@ -79,8 +97,7 @@ describe("session selector automatic-fork families", () => {
 			expect(graph("first")).toBe("• │ ");
 			expect(graph("edited")).toBe("• │ ");
 			expect(graph("second")).toBe("  • ");
-			// Every member repeats the conversation's title; its last exchange tells the branches apart.
-			const screen = selector.screen();
+			// A branch's last exchange follows on its detail line.
 			for (const id of ["base", "first", "edited", "second"]) expect(screen).toContain(`${id} ask → ${id} answer`);
 			expect(screen).not.toContain("fresh ask");
 
