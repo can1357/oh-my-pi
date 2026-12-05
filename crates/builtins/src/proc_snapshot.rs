@@ -718,14 +718,16 @@ mod proc_snapshot {
 		}
 
 		/// `pidfd_send_signal_result` succeeds for a live task and returns
-		/// `ESRCH` once it has been reaped.
+		/// `ESRCH` once it has been reaped. Skipped where the system gives no
+		/// pidfd.
 		#[test]
 		fn pidfd_send_signal_result_reports_esrch_after_reap() {
 			let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
 			let Some(sys::Pidfd::Open(pidfd)) = sys::open_pidfd(child.id() as i32) else {
 				let _ = child.kill();
 				let _ = child.wait();
-				panic!("test requires a working pidfd");
+				eprintln!("skipping: pidfd_open gives no pidfd here");
+				return;
 			};
 			assert!(sys::pidfd_send_signal_result(pidfd.as_fd(), 0).is_ok());
 			let _ = child.kill();
