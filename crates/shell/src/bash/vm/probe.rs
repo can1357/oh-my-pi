@@ -742,9 +742,10 @@ pub const fn path_separator(platform: Platform) -> u8 {
 /// `dir/name` for every `$PATH` entry; on Windows each is followed by the
 /// `extensions` (`PATHEXT`) spellings unless `name` already ends in one. For
 /// an `execvp` search (`execvp`), an entry `execvp` passes over unsearched
-/// ([`crate::sys::execvp_skips`]) gives none, and neither does a relative
-/// entry whose candidate only this engine's `cwd` prefix makes overlong
-/// ([`cwd_overlong`]).
+/// ([`crate::sys::execvp_skips`]) gives none, and a relative entry whose
+/// candidate only this engine's `cwd` prefix makes overlong
+/// ([`crate::sys::cwd_overlong`]) gives an empty one: no file, which
+/// [`path_search`] passes over as `execvp` passes over a missing file.
 pub fn candidates(
 	path: &[u8],
 	name: &[u8],
@@ -775,7 +776,8 @@ pub fn candidates(
 			base.push(b'/');
 		}
 		base.extend_from_slice(name);
-		if execvp && cwd_overlong(dir, name, base.len()) {
+		if execvp && crate::sys::cwd_overlong(dir, name, base.len()) {
+			out.push(BString::default());
 			continue;
 		}
 		// The bare name first, then its PATHEXT spellings.
@@ -790,35 +792,6 @@ pub fn candidates(
 		}
 	}
 	out
-}
-
-/// Whether the candidate of `PATH` entry `dir` for `name`, `joined_len` bytes
-/// long once joined to the shell's `cwd`, reaches [`crate::sys::PATH_MAX`]
-/// only because of that prefix: `dir` is relative, and `dir/name` itself is
-/// shorter than `PATH_MAX` with no component over `NAME_MAX` (255). `execvp`
-/// hands `execve` the short relative path, so the `ENAMETOOLONG` a `stat` of
-/// the joined one would meet is not the entry's; the search leaves the
-/// candidate out, as `main` passed over it, and a candidate inside such a
-/// `cwd` could not be spawned anyway. The extras' lookup applies the same
-/// rule (`tools/extra.rs`). Being left out, the candidate does not replace
-/// the last candidate's error, where `execvp` would meet `ENOENT` for a
-/// missing one.
-fn cwd_overlong(dir: &[u8], name: &[u8], joined_len: usize) -> bool {
-	// Linux and macOS `NAME_MAX`.
-	const NAME_MAX: usize = 255;
-
-	if dir.first() == Some(&b'/') || url_root_len(dir).is_some() || joined_len < crate::sys::PATH_MAX
-	{
-		return false;
-	}
-	let rel_len = match dir {
-		[] => name.len(),
-		[.., b'/'] => dir.len() + name.len(),
-		_ => dir.len() + 1 + name.len(),
-	};
-	rel_len < crate::sys::PATH_MAX
-		&& name.len() <= NAME_MAX
-		&& dir.split(|&b| b == b'/').all(|part| part.len() <= NAME_MAX)
 }
 
 /// The shell's `PATHEXT` suffixes, normalized as the exec check reads them
@@ -927,6 +900,14 @@ pub fn path_search(
 			}
 			return Search::NotFound { denied: search.denied };
 		};
+		if path.is_empty() {
+			// A candidate only this engine's `cwd` prefix made overlong
+			// ([`candidates`]) is passed over as a missing file, as at `main`:
+			// the error an earlier candidate left is cleared.
+			search.last_error = None;
+			search.idx += 1;
+			continue;
+		}
 		if search.checking_exec {
 			let res = match &mut sc.live {
 				Live::Access(p) => p.poll(tcx),

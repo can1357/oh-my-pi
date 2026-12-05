@@ -984,8 +984,10 @@ fn cwd_past_path_max(root: &Path) -> std::path::PathBuf {
 /// `env` and `xargs` reach `/bin` and the shell's own `sh`; `timeout` and
 /// `nohup` report a name `PATH` lacks as not found (127), `nohup` falls back
 /// to the engine's own shell, and both run pi's `ps` for an option it defers
-/// to `PATH`. A relative candidate that is itself too long (a name over
-/// `NAME_MAX`) still ends at 126, as `execvp` ends.
+/// to `PATH`. Passed over as a missing file, the entry also clears the error
+/// an earlier entry left (`ENOTDIR` for a file), as `execvp` ends with a
+/// missing file's (127). A relative candidate that is itself too long (a
+/// name over `NAME_MAX`) still ends at 126, as `execvp` ends.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
@@ -996,6 +998,9 @@ async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 	let ps = run(&mut s, "PATH=.:/nonexistent ps -eo pid,args --forest").await;
 	assert_eq!(ps.status, 1, "{:?}", ps.stderr);
 	let long = "n".repeat(300);
+	let file = root.join("file");
+	std::fs::write(&file, "data").unwrap();
+	let file = file.display();
 	let missing = |tool: &str| {
 		format!("{tool}: failed to run command 'no-such-cmd': No such file or directory\n")
 	};
@@ -1007,6 +1012,13 @@ async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 		("PATH=.:/nonexistent nohup no-such-cmd".to_owned(), 127, missing("nohup")),
 		("PATH=.:/nonexistent timeout 5 ps -eo pid,args --forest".to_owned(), 1, ps.stderr.clone()),
 		("PATH=.:/nonexistent nohup ps -eo pid,args --forest".to_owned(), 1, ps.stderr.clone()),
+		(format!("PATH={file}:. timeout 5 no-such-cmd"), 127, missing("timeout")),
+		(format!("PATH={file}:. nohup no-such-cmd"), 127, missing("nohup")),
+		(
+			format!("PATH={file}:. env no-such-cmd"),
+			127,
+			"env: 'no-such-cmd': No such file or directory\n".to_owned(),
+		),
 		(
 			format!("PATH=. timeout 5 {long}"),
 			126,
