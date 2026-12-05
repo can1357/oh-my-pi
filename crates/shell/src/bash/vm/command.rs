@@ -2203,17 +2203,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				// process image cannot be a native).
 				let exec = sc.exec.as_mut().expect("exec");
 				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
-				// `execvp` would fail as for a name no `PATH` entry has
-				// (`ENOENT`), not at a candidate it found but could not use.
-				let missing = crate::sys::execvp_end(
-					denied,
-					last_error.map(std::num::NonZeroI32::get),
-					false,
-					|errno| {
-						std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::NotFound
-					},
-					true,
-				);
+				// What `execvp` would fail with ([`crate::sys::execvp_end`]); it
+				// is missing as for a name no `PATH` entry has (`ENOENT`), not
+				// at a candidate it found but could not use.
+				let end = crate::sys::execvp_end(denied, last_error.map(std::num::NonZeroI32::get));
+				let missing = end.kind() == std::io::ErrorKind::NotFound;
 				let target = if let Some(original) = fallback {
 					original
 				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
@@ -2239,22 +2233,17 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					Target::Native(native)
 				} else {
-					// What `execvp` returns ([`crate::sys::execvp_end`]);
-					// `ENOENT` is the refusal's default.
+					// The error `execvp` returns: its number, with `EACCES` for
+					// the denied end, which carries none; `ENOENT` is the
+					// refusal's default.
 					#[cfg(unix)]
-					if let Some(errno) = crate::sys::execvp_end(
-						denied,
-						last_error.map(std::num::NonZeroI32::get),
-						Some(libc::EACCES),
-						Some,
-						None,
-					) && matches!(exec.control, Some(Transfer::Exec))
+					if let Some(errno) = end.raw_os_error().or_else(|| {
+						(end.kind() == std::io::ErrorKind::PermissionDenied).then_some(libc::EACCES)
+					}) && matches!(exec.control, Some(Transfer::Exec))
 						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
 					{
 						k.exec_refusals.insert(run.id, errno);
 					}
-					#[cfg(not(unix))]
-					let _ = (denied, last_error, exec_failed);
 					Target::NotFound
 				};
 				exec.target = Some(target);
