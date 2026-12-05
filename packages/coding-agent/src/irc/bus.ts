@@ -189,7 +189,8 @@ export class IrcBus implements IrcBusApi {
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		const receipt = await this.#deliver(message, { localOnly });
-		if (receipt.outcome !== "failed") {
+		// A notice asks nothing and answers nothing: it owes no reply and settles no question.
+		if (receipt.outcome !== "failed" && !message.notice) {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
 			} else {
@@ -207,6 +208,7 @@ export class IrcBus implements IrcBusApi {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		this.#enqueue(message);
+		if (message.notice) return message;
 		// Counts as sent: a reply wait on the recipient blocks for its answer.
 		if (message.progress) {
 			this.#record(this.#lastProgress, message.from, message.to, mark);

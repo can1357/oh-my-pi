@@ -38,6 +38,8 @@ it.each([
 	// A relay must not promise the peer a relay back that will never come.
 	[{ wakeRelay: true }, "No one replies on your behalf"],
 	[{}, "is delivered to"],
+	// A notice asks nothing back, so its card promises no relay either.
+	[{ notice: true }, "no reply is expected"],
 ])("wakes with %p marked and carded accordingly", async (extra, cardText) => {
 	const { bridge, woken } = makeBridge(false);
 	expect(await bridge.deliver({ id: "i", from: "B", to: "A", body: "hi", ts: 1, ...extra })).toBe("woken");

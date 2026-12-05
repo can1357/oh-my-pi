@@ -197,6 +197,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"multi",
 		"wakeRelay",
 		"broadcast",
+		"notice",
 		"partialLine",
 		"requestedTimeoutSeconds",
 	]),

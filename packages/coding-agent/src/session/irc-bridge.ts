@@ -262,7 +262,8 @@ export class IrcBridge {
 			msg.to !== MAIN_AGENT_ID &&
 			msg.wakeRelay !== true &&
 			msg.broadcast !== true &&
-			msg.progress !== true;
+			msg.progress !== true &&
+			msg.notice !== true;
 		// A progress note, or a broadcast leg from a peer rather than the
 		// recipient's ancestor, asks nothing of the recipient, so a busy one reads
 		// it at its next step boundary without being interrupted.
@@ -280,6 +281,7 @@ export class IrcBridge {
 				message: envelopeBody,
 				replyTo: msg.replyTo ?? "",
 				progress: msg.progress === true,
+				notice: msg.notice === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
 			}),
@@ -295,6 +297,7 @@ export class IrcBridge {
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
+				...(msg.notice ? { notice: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
 			},
 			attribution: "agent",
