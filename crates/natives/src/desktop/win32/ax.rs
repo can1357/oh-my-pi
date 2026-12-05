@@ -2357,8 +2357,7 @@ public static class Fixture {
 	#[test]
 	fn legacy_presses_qualify_only_a_wpf_window_without_a_chromium_child() {
 		let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-		let wpf_class = "HwndWrapper[omp-test;;legacy]";
-		let (wpf, chromium) = (wide(wpf_class), wide("Chrome_WidgetWin_8"));
+		let (wpf, chromium) = (wide("HwndWrapper[omp-test;;legacy]"), wide("Chrome_WidgetWin_8"));
 		for class in [&wpf, &chromium] {
 			// SAFETY: the class name outlives every window created from it here.
 			let atom = unsafe {
@@ -2401,8 +2400,8 @@ public static class Fixture {
 		assert!(!legacy_window(other, None));
 		// A click qualifies the window only where no other window, enabled or
 		// not, covers the point; clear of other tests' topmost windows.
-		let behind = topmost(wpf_class, rect(450, 100, 550, 200));
-		let front = topmost(wpf_class, rect(500, 100, 600, 200));
+		let behind = topmost("HwndWrapper[omp-test;;legacy]", rect(450, 100, 550, 200));
+		let front = topmost("HwndWrapper[omp-test;;legacy]", rect(500, 100, 600, 200));
 		let (shown, covered) = (POINT { x: 475, y: 150 }, POINT { x: 525, y: 150 });
 		assert!(legacy_window(behind, Some(shown)));
 		assert!(!legacy_window(behind, Some(covered)), "a covered point");
@@ -2427,8 +2426,8 @@ public static class Fixture {
 	/// (`checked` when the check box's state changes, `clicked` for its
 	/// `Click`, which a UI Automation toggle does not raise), `activated`
 	/// whenever the window becomes active, `mark` for each mark posted to it,
-	/// `modal` once the dialog [`PRESS_MODAL`] opens over it shows, and
-	/// `covered` once [`PRESS_COVER`] moved the other window over it.
+	/// and `modal` once the dialog [`PRESS_MODAL`] opens over it shows; also
+	/// `covered` once [`PRESS_COVER`] moved the other window.
 	const WPF_PRESS: &str = r#"
 Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
 using System;
