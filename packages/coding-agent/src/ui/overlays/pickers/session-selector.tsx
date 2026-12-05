@@ -937,10 +937,11 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const graphRows = structural((): SessionGraphRow[] | undefined => {
 		const root = graphRoot();
 		if (root === undefined) return undefined;
+		// The graph shows the whole family, pinned members in it.
 		const view = foldSessionFamilies(
 			pinnedFirst(all()),
 			new Set([root]),
-			session => pins().has(session.id),
+			() => false,
 			props.currentSessionPath,
 			familyTrees(),
 		);

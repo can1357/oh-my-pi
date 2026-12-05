@@ -222,6 +222,35 @@ test("in a Tern with program stylesheets, the list stays folded and Show graph p
 	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
 });
 
+test("the fork graph holds a family's pinned members too", async () => {
+	await using ui = await nativeShell(new Shell(), { features: ["styles"] });
+	const root = mk(3, "Root", "root prompt");
+	const rewound = mk(1, "Rewound", "rewound prompt", "/w/a", {
+		created: new Date(NOW - 3_600_000),
+		parentSessionPath: root.path,
+		forkTrigger: "rewind",
+	});
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[rewound, root]}
+					pinnedIds={new Set([root.id])}
+					onSelect={noop}
+					onCancel={noop}
+					showOverlay={(view, options) => ui.shell.overlays.show(view, options)}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const picker = ui.node("picker");
+	const button = (picker.p as TspPickerProps).actions!.find(candidate => candidate.label === "Show graph")!;
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: button.id });
+	// A regression drops the pinned root from the graph, leaving its fork alone.
+	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(2);
+});
+
 test("Tab keeps the highlighted search results in rank order, each naming its folder", async () => {
 	await using ui = await nativeShell();
 	const docs = mk(1, "Design notes", "an unrelated opening prompt");
