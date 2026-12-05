@@ -82,6 +82,19 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve(model("deepseek", "deepseek-v4-flash"))).toBeUndefined();
 	});
 
+	test("an explicitly dated id never inherits a different dated snapshot's metrics", () => {
+		const index = new CatalogMetricsIndex([
+			model("openai", "gpt-5.5-0423", { int: 50, tps: 70 }),
+			model("anthropic", "claude-opus-4-1-20250805", { int: 40 }),
+		]);
+		expect(index.resolve(model("openai", "gpt-5.5-0813"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250901-v1:0"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250805-v1:0"))?.int).toBe(40);
+		const alias = model("openai", "gpt-5.5");
+		expect(index.resolve(alias)).toEqual({ int: 50, tps: 70 });
+		expect(index.resolve({ ...alias, identity: { ...alias.identity, logicalId: "gpt-5.5-0813" } })).toBeUndefined();
+	});
+
 	test("exact id wins over dialect matching and merges partial rows", () => {
 		const index = new CatalogMetricsIndex([
 			model("a", "gpt-5.5", { int: 10 }),
