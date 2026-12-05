@@ -92,6 +92,37 @@ export interface TtsrCoordinatorHost {
 	sessionGeneration(): number;
 }
 
+/** Rules `/ttsr` suspends: every rule, or the named ones. */
+type TtsrSuspension = "all" | ReadonlySet<string>;
+
+/** Whether `selection` named rules and none of them is active, so it suspends nothing. */
+export function pickedNone(selection: TtsrRuleSelection): boolean {
+	return selection.rules !== "all" && selection.rules.size === 0;
+}
+
+function suspends(suspension: TtsrSuspension | undefined, ruleName: string): boolean {
+	return suspension !== undefined && (suspension === "all" || suspension.has(ruleName));
+}
+
+/** Rules either suspension holds back. */
+function unionSuspension(held: TtsrSuspension | undefined, added: TtsrSuspension): TtsrSuspension {
+	if (held === undefined) return added;
+	if (held === "all" || added === "all") return "all";
+	return new Set([...held, ...added]);
+}
+
+/** What `/ttsr once` or `/ttsr suspend` picked: the suspended rules, plus given names matching no active rule. */
+export interface TtsrRuleSelection {
+	rules: "all" | ReadonlySet<string>;
+	unknown: string[];
+}
+
+/** One active stream rule and the suspension holding it now, if any. */
+export interface TtsrRuleState {
+	rule: Rule;
+	suspended: "run" | "next-run" | "session" | undefined;
+}
+
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
 export class TtsrCoordinator {
 	readonly #host: TtsrCoordinatorHost;
@@ -115,10 +146,17 @@ export class TtsrCoordinator {
 	#endedToolCalls = new Set<number>();
 	/** Partial-check pacing of the current response's streaming tool calls, by content index. */
 	#toolStreams = new Map<number, ToolStreamPace>();
+	/** What `/ttsr once` armed for the run that answers the user's next prompt. */
+	#nextRunSuspension: TtsrSuspension | undefined;
+	/** What the open session run suspends until it closes. */
+	#runSuspension: TtsrSuspension | undefined;
+	/** What `/ttsr suspend` suspends until `/ttsr resume` or the transcript is replaced. */
+	#sessionSuspension: TtsrSuspension | undefined;
 
 	constructor(host: TtsrCoordinatorHost, manager: TtsrManager | undefined) {
 		this.#host = host;
 		this.#manager = manager;
+		manager?.setSuspension(rule => this.isSuspended(rule.name));
 		this.#inspector = new TtsrToolInspector(
 			() => host.agent.state.tools,
 			() => host.sessionManager.getCwd(),
@@ -138,6 +176,114 @@ export class TtsrCoordinator {
 	/** Current resume gate awaited by post-prompt recovery. */
 	get resumeGate(): Promise<void> | undefined {
 		return this.#resumePromise;
+	}
+
+	/**
+	 * A model turn answers the user's prompt, steer, follow-up or bare `.`/`c` resume: its run claims
+	 * what `/ttsr once` armed, on top of what an earlier claim in the same open run already holds.
+	 */
+	onUserPrompt(): void {
+		const armed = this.#nextRunSuspension;
+		if (!armed) return;
+		this.#nextRunSuspension = undefined;
+		this.#runSuspension = unionSuspension(this.#runSuspension, armed);
+		logger.info("TTSR rules suspended for this run", { rules: armed === "all" ? "all" : [...armed].join(", ") });
+	}
+
+	/** The session run closed, was interrupted or was abandoned: its `/ttsr once` suspension lapses. */
+	onRunEnd(): void {
+		this.#lifting(() => {
+			this.#runSuspension = undefined;
+		});
+	}
+
+	/**
+	 * Applies a change that can end suspensions. A rule it frees stays held back until the open stream
+	 * ends: that stream's buffered text was produced while the rule was suspended.
+	 */
+	#lifting(change: () => void): void {
+		const manager = this.#manager;
+		const held = manager?.getRules().filter(rule => this.isSuspended(rule.name));
+		change();
+		const freed = held?.filter(rule => !this.isSuspended(rule.name)).map(rule => rule.name);
+		if (freed && freed.length > 0) manager?.holdUntilStreamEnd(freed);
+	}
+
+	/** The active stream rules with the suspension holding each now; undefined while stream rules are off. */
+	ruleStates(): TtsrRuleState[] | undefined {
+		if (!this.#manager) return undefined;
+		return this.#manager.getRules().map(rule => {
+			let suspended: TtsrRuleState["suspended"];
+			if (suspends(this.#sessionSuspension, rule.name)) suspended = "session";
+			else if (suspends(this.#runSuspension, rule.name)) suspended = "run";
+			else if (suspends(this.#nextRunSuspension, rule.name)) suspended = "next-run";
+			return { rule, suspended };
+		});
+	}
+
+	/**
+	 * Suspends the rules `names` picks (every rule when empty) for the run that answers the user's next
+	 * prompt, replacing an earlier `/ttsr once`. Undefined while stream rules are off.
+	 */
+	suspendNextRun(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection || pickedNone(selection)) return selection;
+		this.#nextRunSuspension = selection.rules;
+		return selection;
+	}
+
+	/**
+	 * Suspends the rules `names` picks (every rule when empty) until `/ttsr resume` or the transcript is
+	 * replaced, replacing an earlier session suspension. Undefined while stream rules are off.
+	 */
+	suspendSession(names: readonly string[]): TtsrRuleSelection | undefined {
+		const selection = this.#select(names);
+		if (!selection || pickedNone(selection)) return selection;
+		this.#lifting(() => {
+			this.#sessionSuspension = selection.rules;
+		});
+		logger.info("TTSR rules suspended for this session", {
+			rules: selection.rules === "all" ? "all" : [...selection.rules].join(", "),
+		});
+		return selection;
+	}
+
+	/**
+	 * Ends every suspension, an armed or running `/ttsr once` included. Whether one was in force. The
+	 * session also calls it when it replaces the transcript, so a new one starts with every rule active.
+	 */
+	resumeRules(): boolean {
+		const active =
+			this.#sessionSuspension !== undefined ||
+			this.#runSuspension !== undefined ||
+			this.#nextRunSuspension !== undefined;
+		this.#lifting(() => {
+			this.#sessionSuspension = undefined;
+			this.#runSuspension = undefined;
+		});
+		this.#nextRunSuspension = undefined;
+		return active;
+	}
+
+	/** Whether `/ttsr` suspends the rule named `ruleName` now. */
+	isSuspended(ruleName: string): boolean {
+		return suspends(this.#runSuspension, ruleName) || suspends(this.#sessionSuspension, ruleName);
+	}
+
+	/**
+	 * The rules `names` picks among the active ones: every rule when none is named. A name matching
+	 * no active rule is reported in `unknown`; names that are all unknown pick no rule.
+	 */
+	#select(names: readonly string[]): TtsrRuleSelection | undefined {
+		if (!this.#manager) return undefined;
+		const active = new Set(this.#manager.getRules().map(rule => rule.name));
+		const rules = new Set<string>();
+		const unknown: string[] = [];
+		for (const name of names) {
+			if (active.has(name)) rules.add(name);
+			else unknown.push(name);
+		}
+		return { rules: names.length > 0 ? rules : "all", unknown };
 	}
 
 	/** Resets stream buffers at turn start. */
@@ -817,6 +963,9 @@ export class TtsrCoordinator {
 					this.#pendingInjections = [];
 					this.#pendingExcerpts = {};
 					this.#perToolInjections.clear();
+					// The rewind is dropped, so the interrupted run is over: its once-suspension
+					// must not leak into the next prompt sharing this run.
+					this.onRunEnd();
 					this.resolveResume();
 					return;
 				}
@@ -879,6 +1028,8 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
+					// A skipped or failed continuation does not close the run: a background job can still
+					// wake it, so its `/ttsr once` lapses only when the session closes or abandons the run.
 					onSkip: () => this.resolveResume(),
 					onError: () => this.resolveResume(),
 				});
