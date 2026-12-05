@@ -63,15 +63,7 @@ it("keeps the compacted eval context in the fork's provider prefix", async () =>
 	session.agent.appendMessage(next);
 	await manager.flush();
 
-	const forkManager = await SessionManager.forkFrom(
-		session.sessionFile!,
-		h.dir.path(),
-		h.dir.join("forks"),
-		undefined,
-		{
-			trigger: "fork",
-		},
-	);
+	const forkManager = await SessionManager.forkFrom(session.sessionFile!, h.dir.path(), h.dir.join("forks"));
 	const { session: fork } = h.create({
 		messages: forkManager.buildSessionContext().messages,
 		sessionManager: forkManager,

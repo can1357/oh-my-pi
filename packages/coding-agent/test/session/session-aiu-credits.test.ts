@@ -107,7 +107,6 @@ describe("session AI-credit accounting", () => {
 
 		const fork = (name: string, resetInheritedCost: boolean) =>
 			SessionManager.forkFrom(sourceFile, cwd, path.join(tempDir.path(), name), undefined, {
-				trigger: "fork",
 				suppressBreadcrumb: true,
 				resetInheritedCost,
 			});

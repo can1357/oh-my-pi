@@ -384,7 +384,7 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		});
 		const forkDir = tmp();
 
-		const forked = await SessionManager.forkFrom(file, forkDir, forkDir, undefined, { trigger: "fork" });
+		const forked = await SessionManager.forkFrom(file, forkDir, forkDir);
 		expectSanitized(persisted(forked, "assistant", "Forked assistant snapshot"));
 		expect(persisted(forked, "user", "Fork summary").providerPayload).toEqual(userPayload());
 		await forked.close();

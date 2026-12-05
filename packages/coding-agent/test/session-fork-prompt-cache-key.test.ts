@@ -31,7 +31,7 @@ async function forkFixture(tempDir: TempDir) {
 	await Bun.write(sourceFile, `${JSON.stringify(header)}\n`);
 	const forkSessionDir = tempDir.join("forked-sessions");
 	await fs.mkdir(forkSessionDir, { recursive: true });
-	const manager = await SessionManager.forkFrom(sourceFile, cwd, forkSessionDir, undefined, { trigger: "fork" });
+	const manager = await SessionManager.forkFrom(sourceFile, cwd, forkSessionDir);
 	expect(manager.getHeader()?.parentSession).toBe(PARENT_ID);
 	return { cwd, manager };
 }

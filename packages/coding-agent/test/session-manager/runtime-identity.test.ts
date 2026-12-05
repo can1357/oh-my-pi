@@ -63,7 +63,7 @@ describe("session runtime identity", () => {
 		const guest = SessionManager.inMemory();
 		guest.ingestReplicatedEntry(structuredClone(session.getEntries()[0]));
 		appendTurn(guest);
-		session.createBranchedSession(keptLeafId, "rewind");
+		session.createBranchedSession(keptLeafId);
 		appendTurn(session);
 		expect(writers(session)).toEqual(["will/a", "will/a", "beef"]);
 		expect(writers(guest)).toEqual(["will/a", "beef"]);
