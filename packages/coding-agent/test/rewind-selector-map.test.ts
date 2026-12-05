@@ -10,8 +10,6 @@ import { buildConversationTree, conversationStep } from "@oh-my-pi/pi-coding-age
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 
-const UP = "\x1b[A";
-
 function entry(id: string, parentId: string | null, role: "user" | "assistant", text: string): SessionMessageEntry {
 	const message =
 		role === "user"
@@ -77,18 +75,6 @@ function mount() {
 }
 
 describe("rewind map", () => {
-	it("marks the split a rewind would part from, and the current branch's end before any split", () => {
-		const rewind = mount();
-		const here = (): string | undefined => rewind.lines().find(line => line.includes("› "));
-		// On `second`, after the split: the rewind parts from it. A regression draws no map or marks the wrong row.
-		expect(here()).toContain("after “first”");
-		expect(rewind.lines().some(line => line.includes("other") && line.includes("other answer"))).toBe(true);
-		// On `first`, above the split: the rewind parts from the current branch itself.
-		rewind.press(UP);
-		rewind.press(UP);
-		expect(here()).toContain("second");
-	});
-
 	it("counts the branches under a fork column's turn in its head", () => {
 		const rewind = mount();
 		// A regression heads the column `⑂ 2/2 · other` only, hiding that two branches go on from it.

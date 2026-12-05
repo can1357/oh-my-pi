@@ -642,16 +642,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			blocks: views.blocks(targets[index]!.entryId, targets[index]!.messages),
 			outlined: variant() === 0 && index === selected(),
 		});
-		const here = mapHere();
 		const base = {
-			map: mapRows().map((row, index) => ({
-				cells: row.shape.cells,
-				split: row.kind === "split",
-				label: row.label,
-				...(row.detail ? { detail: row.detail } : {}),
-				current: currentLeaf !== undefined && row.keys.includes(currentLeaf),
-				here: index === here,
-			})),
 			// The terminal counts the turns of the current path, also while a branch column is outlined.
 			counter: line ? counter() : { t: `${selected() + 1}/${targets.length}`, s: "dim" },
 			filter: line,
@@ -978,8 +969,30 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	};
 	// The map of the session's branches, docked above the bar at the page's right and shown as the page opens
 	// (Tern draws it as a lane graph): always in sight, never over the turns. A click outlines that point of the
-	// current branch, a double click rewinds there; other branches are only shown. The dock slot stays (empty
-	// where the terminal draws no graph) so the page's dock count holds.
+	// current branch (another branch's row: where it parts from it), a double click rewinds there. The dock slot
+	// stays (empty where the terminal draws no graph) so the page's dock count holds. The console draws no map.
+	/**
+	 * Where a map row meets the current branch: its own entry when on it, else the deepest split above it the
+	 * current branch also passes (another branch, or a forked session, parts there).
+	 */
+	const partingPoint = (id: string): string => {
+		const tree = props.conversation?.();
+		if (!tree || currentLeaf === undefined) return id;
+		const holdsCurrent = (node: ConversationNode): boolean =>
+			node.kind === "leaf" ? node.keys.includes(currentLeaf) : node.children.some(holdsCurrent);
+		let found: string | undefined;
+		const walk = (node: ConversationNode, parting: string | undefined): boolean => {
+			if (node.at === id) {
+				found = holdsCurrent(node) ? id : parting;
+				return true;
+			}
+			if (node.kind === "leaf") return false;
+			const here = node.at !== undefined && holdsCurrent(node) ? node.at : parting;
+			return node.children.some(child => walk(child, here));
+		};
+		walk(tree, undefined);
+		return found ?? id;
+	};
 	const mapCard = (): JSXNode => {
 		if (mapRows().length === 0 || !conversationGraphShown()) return null;
 		installNativeStylesheet("omp-rewind-map", mapCss);
@@ -991,7 +1004,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					currentLeaf={currentLeaf}
 					selected={() => mapRows()[mapHere()]?.at}
 					onPick={(id, activate) => {
-						if (outlineEntry(id) && activate) rewind();
+						if (outlineEntry(partingPoint(id)) && activate) rewind();
 					}}
 				/>
 			</el>
