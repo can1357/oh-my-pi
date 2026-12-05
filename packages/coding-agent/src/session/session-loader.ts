@@ -42,9 +42,11 @@ const STREAM_LOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
 /**
- * Bytes per read of the streaming loader. Reads at ConcatSink's 1 MiB retain
- * limit keep its buffer reused; larger ones make it reallocate per read.
+ * Bytes per read of the streaming loader: the first read is small so a scan
+ * that stops after a few records parses little, and each later read doubles up
+ * to the full size.
  */
+const STREAM_FIRST_READ_BYTES = 64 * 1024;
 const STREAM_READ_BYTES = 1 * 1024 * 1024;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
@@ -349,13 +351,17 @@ export async function visitEntriesFromFileStream(
 	try {
 		// One reused buffer read through the file handle, not Bun.file().stream(),
 		// whose chunk size depends on the platform. sink.append copies each chunk,
-		// so the next read may overwrite it. No read exceeds the remaining byte budget.
+		// so the next read may overwrite it. Reading stops at the size the file had
+		// when opened: records appended while the visitor runs are left for the next
+		// load, as are bytes past the byte budget.
 		handle = await fs.open(filePath, "r");
-		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, maxBytes));
-		let unread = maxBytes;
+		let unread = Math.min(maxBytes, (await handle.stat()).size);
+		const readBuffer = Buffer.allocUnsafe(Math.min(STREAM_READ_BYTES, unread));
+		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
-			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readBuffer.length, unread), null);
+			const { bytesRead } = await handle.read(readBuffer, 0, Math.min(readSize, unread), null);
 			if (bytesRead === 0) break;
+			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
 			const chunk = readBuffer.subarray(0, bytesRead);
 			unread -= bytesRead;
 			bytesSinceYield += bytesRead;
