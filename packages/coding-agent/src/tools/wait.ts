@@ -165,8 +165,13 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, delivering } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
+		if (delivering) {
+			// The message is still on its way: its recipient is being revived, and has no session until then.
+			replies.from.push(to);
+			continue;
+		}
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
