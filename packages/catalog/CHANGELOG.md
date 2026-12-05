@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot.
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
