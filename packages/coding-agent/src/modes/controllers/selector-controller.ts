@@ -71,7 +71,12 @@ import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-c
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
-import { findSessionContinuation, readSessionInfo, type SessionInfo } from "../../session/session-listing";
+import {
+	findSessionContinuation,
+	readFamilyTree,
+	readSessionInfo,
+	type SessionInfo,
+} from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -1635,8 +1640,8 @@ export class SelectorController {
 				: undefined;
 			await this.ctx.prepareSessionSwitch();
 			const result = isUserTarget
-				? await this.ctx.session.branch(entryId, { requireIdle: true })
-				: { cancelled: !(await this.ctx.session.fork(entryId)) };
+				? await this.ctx.session.branch(entryId, { requireIdle: true, trigger: turn ?? "rewind" })
+				: { cancelled: !(await this.ctx.session.fork(entryId, { trigger: "rewind" })) };
 			if (result.cancelled) {
 				done();
 				this.ctx.showStatus("Rewind cancelled");
@@ -2177,6 +2182,7 @@ export class SelectorController {
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
+				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).
 				currentSessionPath: this.ctx.sessionManager.getSessionFile?.() ?? undefined,
@@ -2196,6 +2202,7 @@ export class SelectorController {
 						sessions,
 						locked,
 						terminalRows: () => this.ctx.shell.size().rows,
+						showOverlay: (view, options) => this.ctx.shell.overlays.show(view, options),
 						fillHeight: true,
 						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 						onSelect: session => {
