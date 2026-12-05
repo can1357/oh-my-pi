@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `@oh-my-pi/pi-utils/entry-patches`, which applies a session file's `entry_patch` records whether the file is read whole or in windows, and `readFileRange(handle, start, end)`, which reads a byte range of an open file ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed

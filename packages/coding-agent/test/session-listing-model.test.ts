@@ -287,6 +287,19 @@ describe("session listing model", () => {
 		expect(sessions.malformed).toMatchObject({ lastPrompt: "kept" });
 	});
 
+	it("names a session by the text of a malformed first prompt past the prefix window", async () => {
+		// A memory recall ahead of the prompt fills the 4 KiB prefix window: the line scan past it reads the prompt.
+		const recall = { type: "custom", customType: "memory-recall", data: { text: "m".repeat(6_000) } };
+		// Malformed content that still holds text: a null block ahead of the text block.
+		const prompt = { role: "user", content: [null, { type: "text", text: "kept" }] };
+		const sessions = await scan([
+			"late",
+			[header("late"), JSON.stringify(recall), JSON.stringify({ type: "message", message: prompt })],
+		]);
+		// Malformed content yields the text it holds; a regression hides the whole session from `/resume`.
+		expect(sessions.late).toMatchObject({ firstMessage: "kept" });
+	});
+
 	it("leaves the model unknown when the newest assistant reply has no identity", async () => {
 		const sessions = await scan([
 			"anonymous",

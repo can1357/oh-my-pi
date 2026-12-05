@@ -104,6 +104,7 @@ import {
 	resolveMethodSettings,
 	resolveSpeculationMethod,
 } from "./compaction-methods";
+import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
@@ -130,7 +131,7 @@ import {
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
-import type { CompactionEntry, SessionEntry } from "./session-entries";
+import type { CompactionEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
@@ -336,6 +337,38 @@ function branchUsageAnchor(
 		anchorIndex,
 		isAnchored: index => index < anchorIndex && (!hasRemoteReplacementHistory || index > compactionIndex),
 	};
+}
+
+/**
+ * One patch per entry an elide pass rewrote, read from the entry after the
+ * pass: its shortened content and the `prunedAt` or `elidedOutputTokens` the
+ * pass stamped on it.
+ */
+function elidePatches(items: readonly { region: ShakeRegion }[]): EntryPatch[] {
+	const patches = new Map<string, EntryPatch>();
+	for (const { region } of items) {
+		const entry = region.entry;
+		if (patches.has(entry.id)) continue;
+		if (entry.type === "custom_message") {
+			patches.set(entry.id, { entryId: entry.id, entry: { content: entry.content } });
+			continue;
+		}
+		const message = entry.message;
+		if (message.role === "toolResult") {
+			patches.set(entry.id, {
+				entryId: entry.id,
+				message: { content: message.content, prunedAt: message.prunedAt },
+			});
+		} else if (message.role === "assistant") {
+			patches.set(entry.id, {
+				entryId: entry.id,
+				message: { content: message.content, elidedOutputTokens: message.elidedOutputTokens },
+			});
+		} else if (message.role === "user" || message.role === "developer") {
+			patches.set(entry.id, { entryId: entry.id, message: { content: message.content } });
+		}
+	}
+	return [...patches.values()];
 }
 
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
@@ -611,7 +644,7 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
+	recordAnchoredHistoryRewrite(tokensRemoved: number): SessionMessageEntry | undefined;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
@@ -1150,9 +1183,12 @@ export class SessionMaintenance {
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
 	 *   with short placeholders that embed a `local://N.log` recovery link.
 	 *
-	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
-	 * rebuilt context through the agent, and tears down provider sessions that
-	 * cache message identity — same rewrite contract as {@link dropImages}.
+	 * Mutates the branch in place, persists it (`images` and `thinking` by
+	 * rewriting the session file through `rewriteEntries`; `elide` through
+	 * `patchEntries`, as one appended `entry_patch` record unless a target line
+	 * holds 4 MiB or more), replays the rebuilt context through the agent, and
+	 * tears down provider sessions that cache message identity — same rewrite
+	 * contract as {@link dropImages}.
 	 *
 	 * No-op (zero counts) when nothing is eligible, and a `thinking` run whose
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
@@ -1334,7 +1370,7 @@ export class SessionMaintenance {
 		}
 
 		assertCurrent();
-		const { anchorIndex, isAnchored } = branchUsageAnchor(branchEntries, latestCompaction);
+		const { isAnchored } = branchUsageAnchor(branchEntries, latestCompaction);
 		const entryIndexes = new Map(branchEntries.map((entry, index) => [entry, index]));
 
 		let toolResultsDropped = 0;
@@ -1356,23 +1392,15 @@ export class SessionMaintenance {
 			return { region, replacement, replacementTokens: replacementTokenCount };
 		});
 
-		const entrySnapshots = new Map<SessionEntry, SessionEntry>();
-		for (const { region } of items) {
-			if (!entrySnapshots.has(region.entry)) entrySnapshots.set(region.entry, structuredClone(region.entry));
-		}
-		const anchorEntry = anchorIndex >= 0 ? branchEntries[anchorIndex] : undefined;
-		if (anchorEntry && !entrySnapshots.has(anchorEntry))
-			entrySnapshots.set(anchorEntry, structuredClone(anchorEntry));
 		applyShakeRegions(items);
-		try {
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			for (const [entry, snapshot] of entrySnapshots) Object.assign(entry, snapshot);
-			// The rewrite just failed, so restore the live history without writing to the session.
-			this.#host.agent.replaceMessages(this.#host.buildDisplaySessionContext().messages);
-			throw error;
+		const anchor = this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
+		const patches = elidePatches(items);
+		if (anchor?.message.role === "assistant" && anchor.message.contextSnapshot) {
+			patches.push({ entryId: anchor.id, message: { contextSnapshot: anchor.message.contextSnapshot } });
 		}
+		// Persists the pass as one appended `entry_patch` record, or a rewrite when a target line holds 4 MiB or
+		// more; a failed write keeps it live and the next successful write lands it.
+		await this.#host.sessionManager.patchEntries(patches);
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.resetAdvisorRuntimes("shake");
@@ -2352,8 +2380,7 @@ export class SessionMaintenance {
 				const warning = this.#compactionDeadEndWarning("clear large tool output");
 				const entry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 				if (entry) {
-					entry.warning = warning;
-					await this.#host.sessionManager.rewriteEntries();
+					await this.#host.sessionManager.patchEntries([{ entryId: entry.id, entry: { warning } }]);
 				}
 				this.#host.emitNotice("warning", warning, "compaction");
 				return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
@@ -5929,14 +5956,20 @@ export class SessionMaintenance {
 		}
 		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
-		entry.preserveData = {
-			...preserveData,
-			[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
-		};
 		try {
-			await this.#host.sessionManager.rewriteEntries();
+			// Rejects, changing nothing, when the session no longer holds the entry.
+			await this.#host.sessionManager.patchEntries([
+				{
+					entryId: entry.id,
+					entry: {
+						preserveData: {
+							...preserveData,
+							[snapcompact.PRESERVE_KEY]: { ...(isRecord(slot) ? slot : {}), withoutThinking: view },
+						},
+					},
+				},
+			]);
 		} catch (error) {
-			entry.preserveData = preserveData;
 			logger.warn("Persisting the snapcompact archive without reasoning failed", {
 				error: error instanceof Error ? error.message : String(error),
 			});
@@ -6436,8 +6469,9 @@ export class SessionMaintenance {
 					if (deadEndWarning && frameRescueResult) {
 						const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 						if (stampEntry) {
-							stampEntry.warning = deadEndWarning;
-							await this.#host.sessionManager.rewriteEntries();
+							await this.#host.sessionManager.patchEntries([
+								{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
+							]);
 						}
 					}
 					// A successful frame rescue rewrote history and activated a new
@@ -7329,8 +7363,9 @@ export class SessionMaintenance {
 					? this.#projectExperimentalContextRolloverTokens(args)
 					: this.#projectCompactedContextTokens(args);
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
-				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.patchEntries([
+					{ entryId: savedCompactionEntry.id, entry: { tokensAfter: postRescueTokensAfter } },
+				]);
 			}
 		}
 		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
@@ -7343,8 +7378,9 @@ export class SessionMaintenance {
 			// collapsed transcript badges only the active entry.
 			const stampEntry = getLatestCompactionEntry(this.#host.sessionManager.getBranch()) ?? savedCompactionEntry;
 			if (stampEntry) {
-				stampEntry.warning = deadEndWarning;
-				await this.#host.sessionManager.rewriteEntries();
+				await this.#host.sessionManager.patchEntries([
+					{ entryId: stampEntry.id, entry: { warning: deadEndWarning } },
+				]);
 			}
 		}
 

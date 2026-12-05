@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import type {
 	AgentSnapshot,
+	EntryPatchEntry,
 	GuestFrame,
 	HostFrame,
 	SessionEntry,
@@ -72,6 +73,21 @@ function captureSent() {
 }
 
 const textMessage = (text: string) => assistant([{ type: "text", text }]);
+
+function contentRecord(id: string, entryId: string, content: string): EntryPatchEntry {
+	return {
+		type: "custom",
+		customType: "entry_patch",
+		id,
+		parentId: entryId,
+		timestamp: "2026-06-12T00:00:03Z",
+		data: { patches: [{ entryId, message: { content } }] },
+	};
+}
+
+function userContent(entry: SessionEntry | undefined): unknown {
+	return entry?.type === "message" ? entry.message.content : undefined;
+}
 
 it("rejects invalid links and reports a host rejecting hello before welcome", () => {
 	expect(() => new GuestClient("not a link", "tester")).toThrow();
@@ -295,6 +311,40 @@ it("reuses published entries on non-entry frames but not when a new entry lands"
 	entry(FIRST);
 	expect(snap().entries).not.toBe(before.entries);
 	expect(snap().entries).toEqual([FIRST]);
+});
+
+// The host sends an elide pass's record live: without it the guest keeps
+// showing the heavy output until it rejoins.
+it("applies an entry_patch record in an entry frame to the entry it names, and never shows the record", () => {
+	const { snap, apply, entry } = guest(true, [
+		message("e1", { role: "user", content: "heavy tool output", timestamp: 1 }),
+	]);
+	// Control: the same field written inline in a live entry.
+	entry(message("e2", { role: "user", content: "[elided]", timestamp: 2 }));
+	const before = snap().entries;
+
+	apply({ t: "entry", entry: contentRecord("p1", "e1", "[elided]") });
+
+	const entries = snap().entries;
+	expect(entries.map(({ id }) => id)).toEqual(["e1", "e2"]);
+	expect(entries.map(userContent)).toEqual(["[elided]", "[elided]"]);
+	// A new object, so the transcript's memoized row paints it again.
+	expect(entries[0]).not.toBe(before[0]);
+	expect(entries[1]).toBe(before[1]);
+});
+
+// A record the host sends while the welcome snapshot still loads names an
+// entry of that snapshot.
+it("applies a record that arrives during a snapshot to the snapshot's entries", () => {
+	const { snap, apply, welcome, chunk } = guest(false);
+	welcome(2);
+	chunk([message("e1", { role: "user", content: "heavy tool output", timestamp: 1 })], false);
+	apply({ t: "entry", entry: contentRecord("p1", "e1", "[elided]") });
+	chunk([message("e2", { role: "user", content: "[elided]", timestamp: 2 })]);
+
+	const entries = snap().entries;
+	expect(entries.map(({ id }) => id)).toEqual(["e1", "e2"]);
+	expect(entries.map(userContent)).toEqual(["[elided]", "[elided]"]);
 });
 
 it("includes prompt images in the wire frame and omits an empty list", () => {

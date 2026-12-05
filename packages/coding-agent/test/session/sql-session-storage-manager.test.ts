@@ -203,8 +203,9 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			fullWrite: new RegExp(`^(UPDATE ${table} SET content|INSERT INTO ${table} \\(path, content, mtime_ms, title)`),
 			append: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms\\) VALUES`),
 			/**
-			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write
-			 * is held at the store, record {@link WAITING_ENTRY}. Returns the rewrite, its rejection swallowed.
+			 * Edit an entry in place and start `rewriteEntries()` (as dropping images does: `dropImages` in
+			 * session-maintenance.ts); once its full write is held at the store, record {@link WAITING_ENTRY}. Returns the
+			 * rewrite, its rejection swallowed.
 			 */
 			async holdRewriteWithWaitingEntry(): Promise<{ rewrite: Promise<unknown> }> {
 				const turn = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The side panel shows text that an elide pass shortened, such as a tool output, as its placeholder while the session stays open, instead of the original text, unless the pass changed an entry whose line holds 4 MiB or more ([#20918](https://github.com/can1357/oh-my-pi/pull/20918) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Fixed

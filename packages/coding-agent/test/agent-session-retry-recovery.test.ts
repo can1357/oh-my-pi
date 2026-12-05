@@ -107,13 +107,13 @@ describe("AgentSession retry recovery", () => {
 			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered after retry."] }] },
 			retry: { "features.unexpectedStopDetection": "none" },
 		});
-		const rewriteStarted = Promise.withResolvers<void>();
-		const resumeRewrite = Promise.withResolvers<void>();
-		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
-		vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
-			rewriteStarted.resolve();
-			await resumeRewrite.promise;
-			await rewriteEntries();
+		const recordStarted = Promise.withResolvers<void>();
+		const resumeRecord = Promise.withResolvers<void>();
+		const patchEntries = sessionManager.patchEntries.bind(sessionManager);
+		vi.spyOn(sessionManager, "patchEntries").mockImplementation(async patches => {
+			recordStarted.resolve();
+			await resumeRecord.promise;
+			await patchEntries(patches);
 		});
 		let idleResolved = false;
 		const completion = (async () => {
@@ -123,7 +123,7 @@ describe("AgentSession retry recovery", () => {
 		})();
 
 		try {
-			await Promise.race([rewriteStarted.promise, completion]);
+			await Promise.race([recordStarted.promise, completion]);
 			// Drain runnable work without releasing the recovery persistence gate.
 			const nextImmediate = Promise.withResolvers<void>();
 			setImmediate(nextImmediate.resolve);
@@ -131,7 +131,7 @@ describe("AgentSession retry recovery", () => {
 			expect(idleResolved).toBe(false);
 			expect(retryEndEvents).toEqual([]);
 		} finally {
-			resumeRewrite.resolve();
+			resumeRecord.resolve();
 			await completion;
 		}
 		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
