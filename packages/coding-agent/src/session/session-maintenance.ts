@@ -6152,6 +6152,21 @@ export class SessionMaintenance {
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
 		const methods = resolveCompactionMethodOrder(compactionSettings.methodOrder);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
+		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
+		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
+			methods
+				.slice(index + 1)
+				.some(
+					next =>
+						next !== skip &&
+						isCompactionMethodUsable(
+							next,
+							reason,
+							this.#model,
+							compactionSettings,
+							options.excludeMediaMethods === true,
+						),
+				);
 		const generation = this.#host.promptGeneration();
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
@@ -6182,17 +6197,7 @@ export class SessionMaintenance {
 				candidate === "remote" &&
 				liveModel &&
 				this.#remoteSpeculationFailed(liveModel) &&
-				methods
-					.slice(index + 1)
-					.some(next =>
-						isCompactionMethodUsable(
-							next,
-							reason,
-							liveModel,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-						),
-					)
+				laterMethodUsable(index)
 			) {
 				logger.debug("Skipping remote compaction after a failed speculative attempt", {
 					model: `${liveModel.provider}/${liveModel.id}`,
@@ -6738,20 +6743,8 @@ export class SessionMaintenance {
 								// With no later summarizing method to try, a reducing archive that
 								// fits the window still beats sending the whole history. Shake does
 								// not count: it only elides what it finds and may drop nothing.
-								const laterMethodUsable = methods
-									.slice(methodIndex + 1)
-									.some(
-										next =>
-											next !== "shake" &&
-											isCompactionMethodUsable(
-												next,
-												reason,
-												this.#model,
-												compactionSettings,
-												options.excludeMediaMethods === true,
-											),
-									);
-								if (laterMethodUsable || projected + pendingTokens > budget) {
+								const laterSummaryUsable = laterMethodUsable(methodIndex, "shake");
+								if (laterSummaryUsable || projected + pendingTokens > budget) {
 									snapcompactBlocker =
 										"snapcompact could not leave room under the compaction trigger; trying the next preferred compaction method.";
 									snapcompactResult = undefined;
@@ -6832,7 +6825,7 @@ export class SessionMaintenance {
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
-					const hasMoreMethods = methodIndex + 1 < methods.length;
+					const hasMoreMethods = laterMethodUsable(methodIndex);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
@@ -6926,8 +6919,8 @@ export class SessionMaintenance {
 							// (the Anthropic provider loop, the V2 stream), so a failure that
 							// reaches here already spent that budget. Replaying the request
 							// multiplies it — on Anthropic, eleven more uploads per replay —
-							// while the next configured method is waiting (#21885). Remote as
-							// the last method keeps the same-candidate retry below.
+							// while the next usable method is waiting (#21885). Remote with no
+							// usable method after it keeps the same-candidate retry below.
 							if (error instanceof NativeCompactionError && hasMoreMethods) {
 								logger.warn("Provider-native auto-compaction failed, advancing to the next method", {
 									error: message,
@@ -7071,18 +7064,8 @@ export class SessionMaintenance {
 					branchTokensBefore,
 					effectiveTokensBefore,
 				});
-				const laterMethodUsable = methods
-					.slice(methodIndex + 1)
-					.some(next =>
-						isCompactionMethodUsable(
-							next,
-							reason,
-							this.#model,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-						),
-					);
-				const noReductionMessage = laterMethodUsable
+				const laterUsable = laterMethodUsable(methodIndex);
+				const noReductionMessage = laterUsable
 					? `${action} compaction would not reduce context; trying the next preferred compaction method.`
 					: `${action} compaction would not reduce context.`;
 				this.#host.emitNotice("warning", noReductionMessage, "compaction");
@@ -7093,12 +7076,12 @@ export class SessionMaintenance {
 						result: undefined,
 						aborted: false,
 						willRetry: false,
-						skipped: !laterMethodUsable,
+						skipped: !laterUsable,
 						errorMessage: noReductionMessage,
 					},
 					options.detachPostCommit === true,
 				);
-				if (laterMethodUsable) {
+				if (laterUsable) {
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
 						methodIndex: methodIndex + 1,
