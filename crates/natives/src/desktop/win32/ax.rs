@@ -614,6 +614,15 @@ impl Win32Ax {
 				 has no step size for this scroll; no input was sent",
 			));
 		}
+		let axes = axes.map(|(across, notches, per_notch)| {
+			wheel_amount(notches, per_notch).map(|(amount, steps)| (across, notches, amount, steps))
+		});
+		let [Some(horizontal_axis), Some(vertical_axis)] = axes else {
+			return Err(DesktopError::background_unavailable(
+				"this scroll exceeds 273 UI Automation steps on an axis after applying the Windows \
+				 wheel setting; no input was sent",
+			));
+		};
 		let mut run =
 			ScrollRun { cutoff: control::reply_deadline(), now: Instant::now, sent: false };
 		if !window::owns_foreground(root) || !shows_at(root, point) {
@@ -622,8 +631,7 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
-		for (across, notches, per_notch) in axes {
-			let (amount, steps) = wheel_amount(notches, per_notch);
+		for (across, notches, amount, steps) in [horizontal_axis, vertical_axis] {
 			if steps == 0 {
 				continue;
 			}
@@ -1027,14 +1035,18 @@ fn wheel_setting(action: u32) -> u32 {
 	if read == 0 { 3 } else { value }
 }
 
-const fn wheel_amount(notches: i32, per_notch: u32) -> (ScrollAmount, u32) {
+/// Limit each axis to 273 UIA steps, the maximum notch count accepted by
+/// `background_wheel`'s signed 16-bit wheel delta. Applying the wheel setting
+/// must not expand that bound into thousands of synchronous provider calls.
+const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32)> {
 	let steps = notches.unsigned_abs();
-	match (notches > 0, per_notch == u32::MAX) {
+	let (amount, steps) = match (notches > 0, per_notch == u32::MAX) {
 		(true, true) => (ScrollAmount::LargeIncrement, steps),
 		(false, true) => (ScrollAmount::LargeDecrement, steps),
 		(true, false) => (ScrollAmount::SmallIncrement, steps.saturating_mul(per_notch)),
 		(false, false) => (ScrollAmount::SmallDecrement, steps.saturating_mul(per_notch)),
-	}
+	};
+	if steps > 273 { None } else { Some((amount, steps)) }
 }
 
 fn ax_error(error: impl std::fmt::Display) -> DesktopError {
@@ -1781,6 +1793,30 @@ mod tests {
 		},
 		*,
 	};
+
+	#[test]
+	fn expanded_wheel_steps_are_bounded_before_dispatch() {
+		for direction in [-1, 1] {
+			let small = if direction > 0 {
+				ScrollAmount::SmallIncrement
+			} else {
+				ScrollAmount::SmallDecrement
+			};
+			let large = if direction > 0 {
+				ScrollAmount::LargeIncrement
+			} else {
+				ScrollAmount::LargeDecrement
+			};
+			assert_eq!(wheel_amount(direction * 91, 3), Some((small, 273)));
+			assert_eq!(wheel_amount(direction * 274, 1), None);
+			assert_eq!(wheel_amount(direction * 3, 100), None);
+			assert_eq!(wheel_amount(direction * 273, u32::MAX), Some((large, 273)));
+			assert_eq!(wheel_amount(direction * 274, u32::MAX), None);
+			assert_eq!(wheel_amount(direction, 0), Some((small, 0)));
+		}
+		assert_eq!(wheel_amount(0, 100), Some((ScrollAmount::SmallDecrement, 0)));
+		assert_eq!(wheel_amount(i32::MIN, u32::MAX - 1), None);
+	}
 
 	#[test]
 	fn unreadable_readback_after_a_sent_write_is_unconfirmed() {
