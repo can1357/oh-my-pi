@@ -167,7 +167,7 @@ impl Win32Ax {
 	/// them qualify, so canvases and panes keep pixel semantics and stay
 	/// refused. The point must hit `root`'s visible window tree, so an
 	/// occluding window is never pressed. Where containment refuses `root`, a
-	/// WPF button or check box takes its [`LegacyPress`] default action.
+	/// WPF button takes its [`LegacyPress`] default action.
 	pub(super) fn invoke_at_point(&mut self, root: HWND, point: POINT) -> CoreResult<bool> {
 		// SAFETY: WindowFromPoint takes a scalar point.
 		let visible = unsafe { WindowFromPoint(point) };
@@ -1240,15 +1240,19 @@ impl LegacyPress {
 	}
 
 	/// Sends the default action, unless the host stopped qualifying during the
-	/// provider reads (`refusal` stands) or a modal dialog disabled it. A check
-	/// box is polled for its new state for at most [`LEGACY_READBACK`] within
-	/// the call's deadline; a change not seen by then reports the sent action
-	/// as unconfirmed. A read already in flight is not interrupted.
+	/// provider reads (`refusal` stands) or a modal dialog disabled it. A
+	/// control disabled meanwhile keeps a click's refusal, as before the
+	/// provider reads. A check box is polled for its new state for at most
+	/// [`LEGACY_READBACK`] within the call's deadline; a change not seen by
+	/// then reports the sent action as unconfirmed. A read already in flight
+	/// is not interrupted.
 	fn run(self, element: &UIElement, root: HWND, refusal: DesktopError) -> CoreResult<()> {
 		if !element.is_enabled().map_err(ax_error)? {
-			return Err(DesktopError::input_failed(
-				"the WPF control is disabled; nothing was pressed",
-			));
+			return Err(if self.point.is_some() {
+				refusal
+			} else {
+				DesktopError::input_failed("the WPF control is disabled; nothing was pressed")
+			});
 		}
 		let before = self
 			.toggle
