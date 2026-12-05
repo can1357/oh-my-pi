@@ -9,6 +9,7 @@
 ### Added
 
 - Added `@oh-my-pi/pi-utils/launch-env`, which reads the launch environment and Bun's dotenv file list without loading any `.env` on import ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
