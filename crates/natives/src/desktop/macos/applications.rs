@@ -321,6 +321,27 @@ pub(super) fn open(app: Application, activate: bool) -> CoreResult<OpenedApplica
 	Ok(OpenedApplication::new(application, window))
 }
 
+/// Runs `open`. One that opens in the `background` notes in `in_front_of` the
+/// process `front_pid` named when it started, when it names the opened
+/// application once `open` returns: an app can activate itself as it shows a
+/// window, which Launch Services' background open does not prevent.
+pub(super) fn noting_front(
+	background: bool,
+	front_pid: impl Fn() -> Option<libc::pid_t>,
+	open: impl FnOnce() -> CoreResult<OpenedApplication>,
+) -> CoreResult<OpenedApplication> {
+	let front = || front_pid().and_then(|pid| u32::try_from(pid).ok());
+	let before = if background { front() } else { None };
+	let mut opened = open()?;
+	if let (Some(before), Some(pid)) = (before, opened.pid)
+		&& pid != before
+		&& front() == Some(pid)
+	{
+		opened.in_front_of = Some(before);
+	}
+	Ok(opened)
+}
+
 /// `pid`'s on-screen windows, front to back, that can be key: Quartz lists
 /// Chromium's, Electron's and `WebKit`'s compositor surfaces as windows of
 /// their own, and a handle to one refuses keys and menus and misplaces
@@ -1400,5 +1421,41 @@ mod tests {
 		assert_eq!(url_path(&dangling), dangling.to_str().unwrap());
 		assert!(document_path(dangling.to_str().unwrap(), false).is_none());
 		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	#[test]
+	fn a_background_open_notes_the_app_it_came_in_front_of() {
+		let opened = || {
+			Ok(OpenedApplication::new(
+				Application {
+					id:      "com.example.vault".into(),
+					name:    "Vault".into(),
+					path:    "/Applications/Vault.app".into(),
+					running: true,
+					pid:     Some(700),
+				},
+				None,
+			))
+		};
+		let in_front_of = |background, front_pid: &dyn Fn() -> Option<libc::pid_t>| {
+			noting_front(background, front_pid, opened)
+				.expect("opened")
+				.in_front_of
+		};
+		// The user's app (500) was in front when the open started, Vault (700)
+		// once it returned.
+		let reads = Cell::new(0);
+		let came_forward = || {
+			Some(if reads.replace(reads.get() + 1) == 0 {
+				500
+			} else {
+				700
+			})
+		};
+		assert_eq!(in_front_of(true, &came_forward), Some(500));
+		assert_eq!(in_front_of(true, &|| Some(500)), None, "it stayed behind");
+		assert_eq!(in_front_of(true, &|| Some(700)), None, "it was in front already");
+		let unread = || -> Option<libc::pid_t> { panic!("an open asking for the front reads none") };
+		assert_eq!(in_front_of(false, &unread), None);
 	}
 }
