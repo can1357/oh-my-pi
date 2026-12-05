@@ -68,9 +68,6 @@ export function filterProcessEnv(env: Record<string, string | undefined>): Recor
 	}
 	return result;
 }
-// Git variables that pin a repository location are stripped by the one list in the VCS layer.
-export { stripGitRepoLocationEnv };
-
 // Bun autoloads the project's dotenv files into `process.env` before user code
 // runs — including inside `bun build --compile` binaries — so a snapshot of
 // `Bun.env` is only pre-dotenv when autoloading was explicitly disabled. Linux

@@ -379,6 +379,15 @@ describe("unresolved index commits", () => {
 	});
 });
 
+test("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on POSIX", () => {
+	const win32Env: Record<string, string> = { GIT_DIR: "a", git_dir: "b", GIT_WORK_TREE: "c", KEEP: "d" };
+	vcs.stripGitRepoLocationEnv(win32Env, "win32");
+	expect(win32Env).toEqual({ KEEP: "d" });
+	const posixEnv: Record<string, string> = { GIT_DIR: "a", git_dir: "b", KEEP: "d" };
+	vcs.stripGitRepoLocationEnv(posixEnv, "linux");
+	expect(posixEnv).toEqual({ git_dir: "b", KEEP: "d" });
+});
+
 describe.skipIf(process.platform === "win32")("post-checkout hook directory", () => {
 	async function worktree(root: string, name: string): Promise<{ path: string; head: string }> {
 		const wt = `${root}-${name}`;
