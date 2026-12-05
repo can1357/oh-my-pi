@@ -54,6 +54,7 @@
 - Fixed `pty` commands and services ended by a signal exiting before the programs they ended were gone
 - Fixed eval cells on a slow machine dropping file changes from their result while the change tracker was still starting
 - Fixed pasting a Chinese or other non-Latin sentence with an English word in it (`为什么我的Docker容器启动之后马上就退出了`) opening the "Secret detected" dialog as a high-entropy token ([#21845](https://github.com/can1357/oh-my-pi/issues/21845))
+- Exported and imported both bash 4.2 and bash 4.3+ function-name spellings ([#21402](https://github.com/can1357/oh-my-pi/pull/21402) by [@jchanghong023](https://github.com/jchanghong023)).
 - Fixed folded `ask` questions highlighting the options you did not pick; the picked option now carries the highlight ([#21602](https://github.com/can1357/oh-my-pi/issues/21602))
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
 - Fixed a saved reset the provider applied being recorded and reported as an error when omp then failed to write its reset marker
@@ -263,24 +264,6 @@
 - Native frontends preview images when you hover over their read rows, even when the image gallery is collapsed.
 - ACP `tool_call` updates carry the call's intent label as `_meta.intent` (live and on session load), so clients can show it beside command and eval titles that otherwise hide it ([#21517](https://github.com/can1357/oh-my-pi/pull/21517) by [@aiguy110](https://github.com/aiguy110)).
 - `prewalk.escalateTimeoutMs` (default 1000) sets how long `prewalk.auto: escalate` waits for the judge, so a judge slower than a second can still move tasks to the planning model ([#21432](https://github.com/can1357/oh-my-pi/pull/21432) by [@akhosravian](https://github.com/akhosravian))
-- Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
-- What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
-- MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
-
-### Fixed
-
-- A subagent revived from its stored session no longer keeps sending prompt-cache warming requests after it finishes; like a fresh task subagent, it warms only while running ([#21385](https://github.com/can1357/oh-my-pi/issues/21385))
-- The foreign config migration marker and task-agent cache now use their XDG state and cache directories when enabled, preserving completed migration reviews ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
-- Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
-- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
-- `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
-- An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
-- ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
-- In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
-- Home and End in `/resume` jump to the first and last session
-- `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
-- `edit` applies a `*** Replace Block` that quotes the old text before a `*** Replace` as a Find/Replace of that text, and reads a `*** Replace` right under a body-less `*** Replace Block` as restating its action, instead of rejecting both
-- Bash before 4.3 now receives exported functions in the `BASH_FUNC_name()` spelling it reads, and a function exported by such a bash is imported, so `export -f` no longer fails with `f: command not found` ([#21402](https://github.com/can1357/oh-my-pi/pull/21402) by [@jchanghong023](https://github.com/jchanghong023))
 
 ### Changed
 
