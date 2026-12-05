@@ -52,7 +52,8 @@ export class LRUCache<K, V> {
 		this.#max = positiveInteger(options.max, "max");
 		this.#maxSize = positiveInteger(options.maxSize, "maxSize");
 		const explicitMaxEntrySize = positiveInteger(options.maxEntrySize, "maxEntrySize");
-		this.#maxEntrySize = explicitMaxEntrySize || this.#maxSize;
+		this.#maxEntrySize =
+			this.#maxSize !== 0 ? Math.min(explicitMaxEntrySize || this.#maxSize, this.#maxSize) : explicitMaxEntrySize;
 		this.#ttl = positiveInteger(options.ttl, "ttl");
 		if (this.#max === 0 && this.#maxSize === 0 && this.#ttl === 0) {
 			throw new TypeError("At least one of max, maxSize, or ttl is required");
