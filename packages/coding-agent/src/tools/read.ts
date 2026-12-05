@@ -2980,7 +2980,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						| undefined;
 					let emittedHashlineHeader = false;
 					const formatText = (text: string, startNum: number): string => {
-						const lineCount = countTextLines(text);
+						// Raw output keeps the last shown line's terminator; that newline
+						// closes it rather than opening an unreturned line, so drop the
+						// phantom trailing entry from the count.
+						const lineCount =
+							rawSelector && text.endsWith("\n") ? countTextLines(text) - 1 : countTextLines(text);
 						capturedDisplayContent = {
 							text,
 							startLine: startNum,
