@@ -976,28 +976,32 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		toMain(index);
 		return true;
 	};
-	// The map of the session's branches: a column at the page's right, shown as the page opens (Tern draws it as
-	// a lane graph). A click outlines that point of the current branch, a double click rewinds there; other
-	// branches are only shown.
-	const mapNode = (): JSXNode => {
+	// The map of the session's branches, docked above the bar at the page's right and shown as the page opens
+	// (Tern draws it as a lane graph): always in sight, never over the turns. A click outlines that point of the
+	// current branch, a double click rewinds there; other branches are only shown. The dock slot stays (empty
+	// where the terminal draws no graph) so the page's dock count holds.
+	const mapCard = (): JSXNode => {
 		if (mapRows().length === 0 || !conversationGraphShown()) return null;
 		installNativeStylesheet("omp-rewind-map", mapCss);
 		return (
-			<el key="rewind-map" tag="div" class="rw-map-pin" role="omp.rewind.map">
-				<el key="card" tag="div" class="rw-map">
-					<el key="head" tag="div" class="rw-map-head" text="Branches" />
-					<ConversationGraph
-						rows={mapRows}
-						currentLeaf={currentLeaf}
-						selected={() => mapRows()[mapHere()]?.at}
-						onPick={(id, activate) => {
-							if (outlineEntry(id) && activate) rewind();
-						}}
-					/>
-				</el>
+			<el key="card" tag="div" class="rw-map">
+				<el key="head" tag="div" class="rw-map-head" text="Branches" />
+				<ConversationGraph
+					rows={mapRows}
+					currentLeaf={currentLeaf}
+					selected={() => mapRows()[mapHere()]?.at}
+					onPick={(id, activate) => {
+						if (outlineEntry(id) && activate) rewind();
+					}}
+				/>
 			</el>
 		);
 	};
-	// The page: the turns stand before the bar, which docks under them.
-	return replay ? [mapNode, () => layout().nodes, bar] : bar;
+	const mapNode = (
+		<el key="rewind-map" tag="div" class="rw-map-dock" role="omp.rewind.map">
+			{mapCard}
+		</el>
+	);
+	// The page: the turns stand before the map and the bar, which dock under them.
+	return replay ? [() => layout().nodes, mapNode, bar] : bar;
 }

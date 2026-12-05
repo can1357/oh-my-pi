@@ -5,7 +5,7 @@ import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const fixture = interactiveFixture("@pi-rewind-map-");
 
-it("in a Tern with program stylesheets, the rewind page pins the branch map at its top and a click outlines that point", async () => {
+it("in a Tern with program stylesheets, the rewind page docks the branch map above the bar and a click outlines that point", async () => {
 	const manager = fixture.session.sessionManager;
 	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
 	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
@@ -18,12 +18,12 @@ it("in a Tern with program stylesheets, the rewind page pins the branch map at i
 	await fixture.mode.showUserMessageSelector();
 
 	const roles = () => ui.surface("screen")!.main.map(node => node.p.role);
-	// First in the page, so its sticky pin holds it in sight: placed after the turns it scrolls off the bottom.
-	expect(roles()[0]).toBe("omp.rewind.map");
-	expect(roles().indexOf("omp.rewind.here")).toBe(4);
+	// Docked above the bar: in sight whatever turns scroll by, and never over them.
+	expect(ui.surface("screen")!.dock[0]!.p.role).toBe("omp.rewind.map");
+	expect(roles().indexOf("omp.rewind.here")).toBe(3);
 	// The split is the first answer: a click outlines its turn, as picking it in the transcript would.
 	ui.click("el", `session-${fork}`);
-	expect(roles().indexOf("omp.rewind.here")).toBe(2);
+	expect(roles().indexOf("omp.rewind.here")).toBe(1);
 });
 
 it("shows the map as the page opens even before the session branches", async () => {
@@ -32,6 +32,6 @@ it("shows the map as the page opens even before the session branches", async () 
 	manager.appendMessage({ ...createAssistantMessage("only answer"), timestamp: 2 });
 	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
 	await fixture.mode.showUserMessageSelector();
-	expect(ui.surface("screen")!.main[0]!.p.role).toBe("omp.rewind.map");
+	expect(ui.surface("screen")!.dock[0]!.p.role).toBe("omp.rewind.map");
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(1);
 });
