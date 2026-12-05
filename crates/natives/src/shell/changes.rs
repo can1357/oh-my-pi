@@ -24,7 +24,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use omp_vcs::git::GitRepo;
-use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
+use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute, canonical_host_path};
 use parking_lot::Mutex;
 
 use super::{
@@ -63,8 +63,9 @@ enum Directory {
 	#[default]
 	Outside,
 	Worktree {
-		rules:   Arc<Rules>,
-		ignored: bool,
+		rules:    Arc<Rules>,
+		git_dirs: Arc<[PathBuf]>,
+		ignored:  bool,
 	},
 }
 
@@ -103,26 +104,38 @@ impl Rules {
 }
 
 impl Directory {
-	fn root(dir: &Path, common: &Path) -> Self {
+	fn root(dir: &Path, dirs: &omp_vcs::git::WorktreeDirs) -> Self {
 		let mut builder = GitignoreBuilder::new(dir);
 		if let Some(global) = gitconfig_excludes_path() {
 			builder.add(global);
 		}
-		builder.add(common.join("info/exclude"));
+		builder.add(dirs.common_dir.join("info/exclude"));
 		let matcher = builder.build().unwrap_or_else(|_| Gitignore::empty());
+		let canonical = |p: &Path| canonical_host_path(p).unwrap_or_else(|_| p.to_path_buf());
+		let git_dir = canonical(&dirs.git_dir);
+		let common_dir = canonical(&dirs.common_dir);
+		let git_dirs: Arc<[PathBuf]> = if git_dir == common_dir {
+			Arc::from([git_dir])
+		} else {
+			Arc::from([git_dir, common_dir])
+		};
 		Self::Worktree {
-			rules:   Arc::new(Rules { matcher, parent: None }).with_local(dir),
+			rules: Arc::new(Rules { matcher, parent: None }).with_local(dir),
+			git_dirs,
 			ignored: false,
 		}
 	}
 
 	fn descend(self, dir: &Path) -> Self {
 		match self {
-			Self::Worktree { rules, ignored: false } if rules.ignores(dir, true) => {
-				Self::Worktree { rules, ignored: true }
+			Self::Worktree { ref git_dirs, .. } if git_dirs.iter().any(|git_dir| git_dir == dir) => {
+				Self::Outside
 			},
-			Self::Worktree { rules, ignored: false } => {
-				Self::Worktree { rules: rules.with_local(dir), ignored: false }
+			Self::Worktree { rules, git_dirs, ignored: false } if rules.ignores(dir, true) => {
+				Self::Worktree { rules, git_dirs, ignored: true }
+			},
+			Self::Worktree { rules, git_dirs, ignored: false } => {
+				Self::Worktree { rules: rules.with_local(dir), git_dirs, ignored: false }
 			},
 			// A nested .gitignore cannot re-include an excluded parent.
 			other => other,
@@ -130,7 +143,7 @@ impl Directory {
 	}
 
 	fn holds(&self, path: &Path, is_dir: bool) -> bool {
-		matches!(self, Self::Worktree { rules, ignored: false } if is_dir || !rules.ignores(path, false))
+		matches!(self, Self::Worktree { rules, ignored: false, .. } if is_dir || !rules.ignores(path, false))
 	}
 }
 
@@ -165,8 +178,8 @@ impl Tracked {
 				state = known.clone();
 				break;
 			}
-			if let Some(common) = omp_vcs::git::worktree_common_dir_at(ancestor).ok()? {
-				state = Directory::root(ancestor, &common);
+			if let Some(dirs) = omp_vcs::git::worktree_dirs_at(ancestor).ok()? {
+				state = Directory::root(ancestor, &dirs);
 				self.cache(ancestor, &state);
 				break;
 			}
@@ -950,5 +963,51 @@ mod tests {
 		session.collector.touch(&path);
 		splice(&path);
 		assert!(flushed(&session.collector, &session.sink).is_empty());
+	}
+
+	#[test]
+	fn skips_bare_container_and_separated_git_dir_while_tracking_worktrees() {
+		let temp = tempfile::tempdir().expect("temp dir");
+		let root = real_path(temp.path()).unwrap();
+
+		// 1. Bare container (`container/.git` -> `./.bare` with `core.bare =
+		//    true`) plus a linked worktree (`container/main`).
+		let container = root.join("bare-repo");
+		let bare = container.join(".bare");
+		std::fs::create_dir_all(bare.join("hooks")).unwrap();
+		std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+		std::fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+		std::fs::write(bare.join("hooks/pre-commit.sample"), "#!/bin/sh\n").unwrap();
+		std::fs::write(container.join(".git"), "gitdir: ./.bare\n").unwrap();
+		std::fs::write(container.join("README.md"), "container note\n").unwrap();
+
+		let main_wt = container.join("main");
+		let wt_admin = bare.join("worktrees/main");
+		std::fs::create_dir_all(&wt_admin).unwrap();
+		std::fs::create_dir_all(&main_wt).unwrap();
+		std::fs::write(wt_admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+		std::fs::write(wt_admin.join("commondir"), "../..\n").unwrap();
+		std::fs::write(main_wt.join(".git"), format!("gitdir: {}\n", wt_admin.display())).unwrap();
+		std::fs::write(main_wt.join("src.rs"), "fn main() {}\n").unwrap();
+
+		let mut tracked = Tracked::default();
+		assert!(!wants(&mut tracked, &bare.join("hooks/pre-commit.sample")));
+		assert!(!wants(&mut tracked, &container.join("README.md")));
+		assert!(wants(&mut tracked, &main_wt.join("src.rs")));
+
+		// 2. Non-bare repo with a separated gitdir inside the checkout (`bare =
+		//    false`): worktree files are tracked, but the gitdir itself is never
+		//    tracked.
+		let sep = root.join("sep-repo");
+		let git_dir = sep.join(".gitdir");
+		std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+		std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+		std::fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+		std::fs::write(git_dir.join("hooks/pre-commit.sample"), "#!/bin/sh\n").unwrap();
+		std::fs::write(sep.join(".git"), "gitdir: ./.gitdir\n").unwrap();
+		std::fs::write(sep.join("app.ts"), "export {};\n").unwrap();
+
+		assert!(wants(&mut tracked, &sep.join("app.ts")));
+		assert!(!wants(&mut tracked, &git_dir.join("hooks/pre-commit.sample")));
 	}
 }

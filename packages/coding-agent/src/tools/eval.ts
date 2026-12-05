@@ -767,8 +767,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
 			// Transcripts draw changed files only after the settled cell.
-			const changed = await changes.dispatches();
+			const { changes: changed, changesOmitted } = await changes.collect();
 			if (changed) details.changes = changed;
+			if (changesOmitted) details.changesOmitted = changesOmitted;
 			if (failed) details.isError = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])

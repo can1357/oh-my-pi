@@ -14,6 +14,7 @@ import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
 import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import { formatOmittedFileChanges } from "../../session/transcript/file-change-calls";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -50,6 +51,7 @@ export interface BashDetails {
 	readonly access?: BashAccess;
 	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
 	readonly changes?: readonly ToolCommandDispatch[];
+	readonly changesOmitted?: number;
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -340,6 +342,8 @@ function footerStats(
 	if (artifactId) stats.push({ icon: "icon.output", text: spillUrl(artifactId) });
 	const minimized = details?.meta?.minimized;
 	if (minimized) stats.push({ icon: "icon.minimize", text: formatMinimized(minimized) });
+	const omitted = formatOmittedFileChanges(details);
+	if (omitted) stats.push({ text: omitted });
 	if (isError && typeof details?.exitCode === "number") {
 		const failed = details.exitCode !== 0;
 		stats.push({
@@ -363,6 +367,8 @@ function footFacts(details: BashDetails | undefined, artifactId: string | undefi
 	}
 	if (artifactId) facts.push(`Artifact ${artifactId}`);
 	if (details?.meta?.minimized) facts.push(`Minimized ${formatMinimized(details.meta.minimized)}`);
+	const omitted = formatOmittedFileChanges(details);
+	if (omitted) facts.push(omitted);
 	return facts;
 }
 

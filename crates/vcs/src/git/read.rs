@@ -1583,6 +1583,22 @@ fn load_local_config(
 	Ok(Some(config))
 }
 
+/// Whether `<common_dir>/config` explicitly sets `core.bare = true`
+/// (resolving local includes and `config.worktree`, without assuming a
+/// config-less git dir is bare).
+pub(super) fn is_explicitly_bare_common_dir(common_dir: &Path) -> bool {
+	let Ok(Some(config)) = load_local_config(common_dir.join("config"), common_dir) else {
+		return false;
+	};
+	if matches!(config.boolean("extensions.worktreeConfig"), Ok(Some(true)))
+		&& let Ok(Some(wt)) = load_local_config(common_dir.join("config.worktree"), common_dir)
+		&& let Ok(Some(bare)) = wt.boolean("core.bare")
+	{
+		return bare;
+	}
+	matches!(config.boolean("core.bare"), Ok(Some(true)))
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{fs, process::Command};

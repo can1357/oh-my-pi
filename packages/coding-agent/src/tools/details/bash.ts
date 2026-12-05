@@ -60,6 +60,8 @@ export interface BashToolDetails {
 	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
 	 */
 	changes?: ToolCommandRenderDispatch[];
+	/** Changed files omitted from {@link changes} once the per-call card cap was reached. */
+	changesOmitted?: number;
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */

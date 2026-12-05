@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed bulk shell/eval file operations (and moves touching bare-repository metadata directories such as `.bare/`) from persisting and mounting thousands of synthetic `Write`/`Edit` cards: bare-repo containers and separated git directories are excluded from file-change tracking, per-call cards are capped at 20 (with a 256 KiB total inline preview budget and a `+N more files` footer note), and transcript replay caps legacy oversized `details.changes` arrays.
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`
 - Fixed a saved reset the provider applied being recorded and reported as an error when omp then failed to write its reset marker
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links

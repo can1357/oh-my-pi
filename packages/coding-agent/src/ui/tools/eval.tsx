@@ -14,6 +14,7 @@ import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { formatOmittedFileChanges } from "../../session/transcript/file-change-calls";
 import {
 	type EvalCellResult,
 	type EvalLanguage,
@@ -79,6 +80,7 @@ export interface EvalTerm {
 	readonly previewLines?: number;
 	readonly timeout?: number;
 	readonly notice?: string;
+	readonly changesOmittedNote?: string;
 	/** A backgrounded job's id. */
 	readonly jobId?: string;
 	readonly meta?: OutputMeta;
@@ -358,8 +360,9 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 	const cancelled = state.cancelled === true;
 	const expanded = context?.expanded ?? state.expanded;
 	const previewLines = context?.previewLines ?? DEFAULT_PREVIEW_LINES;
+	const omittedNote = formatOmittedFileChanges(details, " changed");
 	const callFacts = {
-		facts: details?.notice ? [details.notice] : [],
+		facts: [details?.notice, omittedNote].filter((fact): fact is string => Boolean(fact)),
 		meta: details?.meta,
 	};
 	const shared = {
@@ -367,6 +370,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		previewLines,
 		...(typeof context?.timeout === "number" ? { timeout: context.timeout } : {}),
 		...(details?.notice ? { notice: details.notice } : {}),
+		...(omittedNote ? { changesOmittedNote: omittedNote } : {}),
 		...(details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
 		...(details?.meta ? { meta: details.meta } : {}),
 	};
