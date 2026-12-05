@@ -402,6 +402,13 @@ impl Backend for WaylandBackend {
 		_caps: &CaptureCaps,
 		selector: Option<&DisplaySelector>,
 	) -> CoreResult<(RgbaImage, FrameGeometry)> {
+		// A kept share holds the output's position and size from when it opened;
+		// a window crop needs them as they are now, so validate the layout first.
+		if matches!(target, Target::Window(_))
+			&& matches!(self.shares, capture::share::Shares::Kept(_))
+		{
+			self.shares.geometry(self.pipewire)?;
+		}
 		let (image, geometry) = self.shares.capture(self.pipewire)?;
 		self.displays = vec![geometry.display()];
 		let explicit = target.display_selector();
