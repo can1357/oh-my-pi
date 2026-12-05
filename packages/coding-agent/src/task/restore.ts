@@ -119,7 +119,10 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	if (sessionFile) {
 		// One transcript record advances the boundary and lists *every* child that
 		// crossed it. Never start a child before the full plan is on disk.
-		session.sessionManager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE, { start: boundary, children: subagents });
+		session.sessionManager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE, {
+			start: boundary,
+			children: subagents,
+		});
 		await session.sessionManager.ensureOnDisk();
 		await session.sessionManager.flush();
 		if (session.sessionManager.getSessionFile() !== sessionFile) return { turn: false, subagents: [] };
