@@ -66,22 +66,81 @@ const AGENT_LOCALE_ENV: Readonly<Record<string, string>> = {
 };
 
 /**
- * {@link AGENT_LOCALE_ENV} for macOS, which ships no `C.UTF-8` (`initdb` and
- * `perl` reject it): every category is `C` but `LC_CTYPE`, whose `en_US.UTF-8`
- * is macOS's plain `UTF-8` character table. `LC_ALL` is empty, which POSIX
- * reads as unset, so an inherited `LC_ALL` cannot mask the categories, and each
- * category is named so an inherited `LC_*` cannot leak through.
+ * Keep C semantics outside character handling when a host has UTF-8 locales
+ * but no C.UTF-8. An empty LC_ALL clears any inherited category override.
  */
-const DARWIN_AGENT_LOCALE_ENV: Readonly<Record<string, string>> = {
+const C_CATEGORY_ENV: Readonly<Record<string, string>> = {
 	LANG: "C",
 	LC_ALL: "",
 	LC_COLLATE: "C",
-	LC_CTYPE: "en_US.UTF-8",
 	LC_MESSAGES: "C",
 	LC_MONETARY: "C",
 	LC_NUMERIC: "C",
 	LC_TIME: "C",
 };
+
+let linuxAgentLocale: Readonly<Record<string, string>> | undefined;
+
+function localeLoads(locale: string, name: string): boolean {
+	try {
+		return Bun.spawnSync([locale], {
+			env: { ...Bun.env, LC_ALL: name },
+			stderr: "ignore",
+			timeout: 1_000,
+		}).success;
+	} catch {
+		return false;
+	}
+}
+
+/** Discover the ordinary Linux default once, not for every agent command. */
+function resolveLinuxAgentLocale(): Readonly<Record<string, string>> {
+	const locale = $which("locale");
+	if (locale) {
+		let installed: string[] | undefined;
+		try {
+			const result = Bun.spawnSync([locale, "-a"], {
+				env: { ...Bun.env, LC_ALL: "C" },
+				stderr: "ignore",
+				timeout: 1_000,
+			});
+			if (result.success) installed = result.stdout.toString().trim().split("\n");
+		} catch {
+			// The optional probe must never prevent ordinary agent commands.
+		}
+		if (installed) {
+			if (installed.some(name => /^C\.UTF-?8$/i.test(name)) && localeLoads(locale, "C.UTF-8"))
+				return AGENT_LOCALE_ENV;
+			const utf8 =
+				installed.find(name => /^en_US\.UTF-?8$/i.test(name)) ??
+				installed.find(name => /\.UTF-?8(?:@|$)/i.test(name));
+			if (utf8) {
+				if (localeLoads(locale, utf8)) {
+					return {
+						...C_CATEGORY_ENV,
+						LC_CTYPE: utf8,
+						LC_ADDRESS: "C",
+						LC_IDENTIFICATION: "C",
+						LC_MEASUREMENT: "C",
+						LC_NAME: "C",
+						LC_PAPER: "C",
+						LC_TELEPHONE: "C",
+					};
+				}
+				if (localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
+				return { LANG: "C", LC_ALL: "C" };
+			}
+			// glibc's inventory does not enumerate LOCPATH; verify loadability.
+			if (localeLoads(locale, "C.UTF-8")) return AGENT_LOCALE_ENV;
+			return { LANG: "C", LC_ALL: "C" };
+		}
+	}
+	// No locale inventory (e.g. a minimal container): keep the standard default.
+	return AGENT_LOCALE_ENV;
+}
+
+// macOS has no C.UTF-8; en_US.UTF-8 uses its plain UTF-8 character table.
+const DARWIN_AGENT_LOCALE_ENV = { ...C_CATEGORY_ENV, LC_CTYPE: "en_US.UTF-8" };
 
 /** Python stdio defaults for Windows, where the console code page is not UTF-8. */
 const WINDOWS_PYTHON_UTF8_ENV: Readonly<Record<string, string>> = {
@@ -158,7 +217,11 @@ export function buildNonInteractiveEnv(
 	// on Windows when nothing names a locale.
 	const pinLocale = !inheritLocale || (platform === "win32" && !hasLocaleEnvValue(baseEnv, platform));
 	if (pinLocale && !hasLocaleEnvValue(overrides, platform)) {
-		Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
+		if (platform === "linux" && process.platform === "linux") {
+			Object.assign(env, (linuxAgentLocale ??= resolveLinuxAgentLocale()));
+		} else {
+			Object.assign(env, platform === "darwin" ? DARWIN_AGENT_LOCALE_ENV : AGENT_LOCALE_ENV);
+		}
 	}
 
 	if (
