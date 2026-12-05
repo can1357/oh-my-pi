@@ -611,6 +611,9 @@ export type TabOpener = Pick<
  * no claim: the open joins its release and opens its own, as on any dead tab.
  *
  * The tab's creator is an ancestor when its session key is among the caller's ancestors (`ancestorAgentKeys`).
+ *
+ * Ownerless tabs and ownerless openers (an SDK host that passes no `ownerSessionId`) are not checked: names are then
+ * shared as before ownership existed, and the caller keeps them apart.
  */
 export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
 	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
