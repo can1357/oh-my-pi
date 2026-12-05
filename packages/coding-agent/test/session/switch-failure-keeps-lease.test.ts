@@ -10,7 +10,8 @@
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
  * A switch to another project's session that fails and cannot change the cwd back fails closed and releases the lease,
- * so another process can take the session while this one lives on.
+ * so another process can take the session while this one lives on, also when a switch that its rollback started holds
+ * the claim then and rolls back afterwards.
  * After a refused reload of a journal that a writer without the lease replaced with another session, the next write
  * leaves the replacement untouched and moves to a sibling, also when a switch nested in a reload found it replaced
  * and the reload commits after that switch rolled back.
@@ -462,6 +463,69 @@ describe("switchSession failure keeps the current session's lease", () => {
 			failedClosed: true,
 			disposed: true,
 			ownedBefore: true,
+			ownedAfter: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the lease when a switch started by the failed switch's rollback holds the claim", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-cwd-rollback-nested-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The forward `onCwdChange` throws. The rollback puts the session's claim back and runs the session-switch
+		// reconciler, whose first call starts a second switch to another project's session and does not await it. That
+		// switch takes the claim and waits in its own gated `onCwdChange`; only then does the first switch's reverse
+		// `onCwdChange` throw, so the first switch fails closed. The second switch is refused afterwards and rolls back.
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const second = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const gate = gatedHook<boolean>();
+		let nested: Promise<boolean> | undefined;
+		session.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			nested = session.switchSession(second.file, { onCwdChange: gate.hook });
+		});
+		let cwdChanges = 0;
+		let errorMessage: string | undefined;
+		try {
+			await session.switchSession(target.file, {
+				onCwdChange: async () => {
+					cwdChanges++;
+					if (cwdChanges === 1) throw new Error("settings reload failed");
+					await gate.reached;
+					throw new Error("cwd restore denied");
+				},
+			});
+		} catch (error) {
+			errorMessage = error instanceof Error ? error.message : String(error);
+		}
+		const ownedWhileNestedWaits = isSessionLeaseHeld(currentId);
+		gate.answer(false);
+		const nestedSwitched = await nested;
+
+		expect({
+			cwdChanges,
+			failedClosed: /settings reload failed.*cwd restore denied.*process may remain in/.test(errorMessage ?? ""),
+			disposed: session.isDisposed,
+			nestedSwitched,
+			ownedBefore,
+			ownedWhileNestedWaits,
+			ownedAfter: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			cwdChanges: 2,
+			failedClosed: true,
+			disposed: true,
+			nestedSwitched: false,
+			ownedBefore: true,
+			ownedWhileNestedWaits: false,
 			ownedAfter: false,
 			otherProcessClaim: "claimed",
 		});

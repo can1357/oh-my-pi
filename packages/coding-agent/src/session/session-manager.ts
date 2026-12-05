@@ -2809,31 +2809,33 @@ export class SessionManager {
 		// as the storage's own claim counts it.
 		const onDisk = sessionFile ? readSessionHeaderIdSync(sessionFile) : undefined;
 		if (onDisk !== undefined && onDisk !== claim.sessionId) {
-			this.#giveUpSessionClaims(claim);
+			this.#giveUpSessionClaims(claim.sessionId, claim);
 			return;
 		}
 		this.#sessionClaim = claim;
 	}
 
 	/**
-	 * Give up the current session's ownership lease at once, with every switch's handle on that
-	 * session, without closing the writer: for a session that failed closed and writes no more
-	 * (`AgentSession.switchSession` when the cwd could not be changed back), so another process can
-	 * claim it while this one lives on. A later write claims anew.
+	 * Give up every ownership claim this manager holds on `sessionId` at once, `#sessionClaim` when
+	 * it is on that session and every switch's handle on it, without closing the writer: for a
+	 * session that failed closed and writes no more (`AgentSession.switchSession` when the cwd could
+	 * not be changed back), so another process can claim it while this one lives on, also when a
+	 * switch started meanwhile holds the claim in its own handle. Claims on other sessions stay. A
+	 * later write claims anew.
 	 */
-	giveUpSessionClaim(): void {
-		const claim = this.#sessionClaim;
-		this.#sessionClaim = undefined;
-		if (claim) this.#giveUpSessionClaims(claim);
+	giveUpSessionClaim(sessionId: string): void {
+		const claim = this.#sessionClaim?.sessionId === sessionId ? this.#sessionClaim : undefined;
+		if (claim) this.#sessionClaim = undefined;
+		this.#giveUpSessionClaims(sessionId, claim);
 	}
 
 	/**
-	 * Give up `claim` and the claim of every switch's handle on the same session, removing those
+	 * Give up `claim`, if any, and the claim of every switch's handle on `sessionId`, removing those
 	 * handles, so no holder is left and no later commit attaches one again.
 	 */
-	#giveUpSessionClaims(claim: OwnedSessionClaim): void {
+	#giveUpSessionClaims(sessionId: string, claim: OwnedSessionClaim | undefined): void {
 		for (const [handle, held] of this.#switchClaims) {
-			if (held.sessionId !== claim.sessionId) continue;
+			if (held.sessionId !== sessionId) continue;
 			this.#switchClaims.delete(handle);
 			SessionManager.#giveUpClaim(held);
 		}
