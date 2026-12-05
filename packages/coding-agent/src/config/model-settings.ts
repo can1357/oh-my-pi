@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register, effect, operatorValue, type SettingValueOf } from "./registry";
+import { register, effect, operatorValue, type ScopeLike, type SettingValueOf } from "./registry";
 import type { AuthAccountPolicies } from "@oh-my-pi/pi-ai/auth-storage";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { authProviders, providerDisabledReason } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -105,6 +105,33 @@ export const cfgAuthUnpausedProviders = register({
 /** `auth.unpausedProviders` from operator layers only; the value the process applies. */
 export const cfgOperatorUnpausedProviders = operatorValue(cfgAuthUnpausedProviders);
 effect(cfgOperatorUnpausedProviders, setUnpausedProviders);
+
+export const cfgUsageRefreshInterval = register({
+	id: "usage.refreshInterval",
+	type: "enum",
+	values: ["30s", "1m", "5m", "off"] as const,
+	default: "5m",
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Usage Refresh",
+		description:
+			"How often omp polls provider usage endpoints for the status-line quota and account ranking. Off: no background polls; usage comes from response headers, /usage and resets. An auth broker polls on its own schedule",
+		options: [
+			{ value: "30s", label: "30 seconds" },
+			{ value: "1m", label: "1 minute" },
+			{ value: "5m", label: "5 minutes" },
+			{ value: "off", label: "Off", description: "Never poll usage endpoints in the background" },
+		],
+	},
+});
+
+const USAGE_REFRESH_INTERVAL_MS = { "30s": 30_000, "1m": 60_000, "5m": 300_000, off: null } as const;
+
+/** `usage.refreshInterval` in milliseconds; `null` when polling is off. */
+export function usageRefreshIntervalMs(settings: ScopeLike): number | null {
+	return USAGE_REFRESH_INTERVAL_MS[cfgUsageRefreshInterval.get(settings)];
+}
 
 export const cfgEnabledModels = register({
 	id: "enabledModels",

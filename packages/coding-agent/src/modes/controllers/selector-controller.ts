@@ -80,6 +80,7 @@ import { connectedProviderName } from "../view-model/chrome/format";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
@@ -563,7 +564,7 @@ export class SelectorController {
 				}
 			},
 			refresh: async () => {
-				const refreshed = await this.ctx.session.fetchUsageReports();
+				const refreshed = await requestUsageReports(this.ctx.session);
 				return refreshed && dashboardData(refreshed);
 			},
 			terminalRows: () => size().rows,
