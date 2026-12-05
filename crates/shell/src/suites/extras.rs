@@ -528,6 +528,36 @@ async fn env_and_xargs_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 	assert_eq!(outcomes, expected, "cwd len {}", deep.as_os_str().as_encoded_bytes().len());
 }
 
+/// Under an absolute `cwd` longer than `PATH_MAX` bytes, a script on an
+/// absolute `PATH` entry whose `#!` interpreter is relative is not refused for
+/// the `ENAMETOOLONG` that only the joined `cwd` gives: the kernel would
+/// resolve the interpreter from the working directory, so the lookup leaves
+/// the script to the run without looking the interpreter up, and `env` and
+/// `xargs` run the shell's own `sh` in its place, as on `main`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_and_xargs_run_a_script_with_a_relative_interpreter_under_an_overlong_cwd() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	std::fs::create_dir(root.join("a")).unwrap();
+	std::fs::write(root.join("a/sh"), "#!interp\n").unwrap();
+	std::fs::set_permissions(root.join("a/sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let deep = overlong_dir(&root);
+	let r = root.display();
+	let commands = [format!("PATH={r}/a env sh -c :"), format!("PATH={r}/a xargs sh -c :")];
+	let mut s = session_in(&deep, &[("LC_ALL", "C")]);
+	let mut outcomes = Vec::new();
+	let mut expected = Vec::new();
+	for command in commands {
+		let ran = run(&mut s, &command).await;
+		outcomes.push((command.clone(), ran.status, ran.stdout, ran.stderr));
+		expected.push((command, 0, String::new(), String::new()));
+	}
+	assert_eq!(outcomes, expected, "cwd len {}", deep.as_os_str().as_encoded_bytes().len());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn xargs_runs_builtins_and_programs() {
 	let mut s = session();

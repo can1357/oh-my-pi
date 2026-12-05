@@ -748,7 +748,10 @@ fn failed(error: &io::Error) -> Option<Candidate> {
 /// [`executable`]. An entry of `PATH_MAX` bytes or more is passed over and
 /// leaves the search as it was ([`crate::sys::execvp_skips`]). A relative
 /// entry whose `cwd`-prefixed candidate reaches `PATH_MAX` only because of
-/// `cwd` is passed over as missing ([`crate::sys::cwd_overlong`]).
+/// `cwd` is passed over as missing ([`crate::sys::cwd_overlong`]). A script
+/// whose relative `#!` interpreter reaches `PATH_MAX` only because of `cwd`
+/// is found, not refused: the kernel resolves that interpreter itself
+/// ([`interpreted`]).
 fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf> {
 	let mut denied = false;
 	// The last candidate's error, unless it was a missing file.
@@ -784,7 +787,10 @@ fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf
 /// ([`crate::sys::shebang::exec_interpreter`]), and a relative one is looked
 /// up from `cwd`, the directory the command runs in, as the kernel looks it
 /// up. A file the kernel refuses with `ENOEXEC` (`execvp` runs it with
-/// `/bin/sh`), and one whose head cannot be read, are left to the run.
+/// `/bin/sh`), and one whose head cannot be read, are left to the run. So is
+/// one whose relative interpreter reaches `PATH_MAX` only because of `cwd`
+/// ([`crate::sys::cwd_overlong`]): the kernel resolves it from the working
+/// directory, never meeting that `ENAMETOOLONG`.
 #[cfg(unix)]
 fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	use std::os::unix::ffi::OsStrExt as _;
@@ -801,8 +807,18 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	if interpreter.is_empty() {
 		return Some(Candidate::Denied);
 	}
-	let interpreter = cwd.join(OsStr::from_bytes(interpreter));
-	match std::fs::metadata(interpreter) {
+	let joined = cwd.join(OsStr::from_bytes(interpreter));
+	let joined_len = joined.as_os_str().as_encoded_bytes().len();
+	// Split after the last `/`, so `dir` and `file` make up the interpreter.
+	let at = interpreter
+		.iter()
+		.rposition(|&b| b == b'/')
+		.map_or(0, |slash| slash + 1);
+	let (dir, file) = interpreter.split_at(at);
+	if crate::sys::cwd_overlong(dir, file, joined_len) {
+		return Some(Candidate::Runs(path));
+	}
+	match std::fs::metadata(joined) {
 		Ok(meta) if runs(&meta) => Some(Candidate::Runs(path)),
 		Ok(_) => Some(Candidate::Denied),
 		Err(error) => failed(&error),
