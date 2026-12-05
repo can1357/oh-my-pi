@@ -340,7 +340,11 @@ function factoryDroidOrgIdFromToken(accessToken: string): string | undefined {
 
 const REGION_UNAVAILABLE_PATTERN = /not available in this region/i;
 
-/** Explain region rejections without persisting an exclusion from the catalog. */
+/**
+ * Explain region rejections without persisting an exclusion from the catalog. Reads the
+ * classification text; the explanation is display-only, so callers keep the provider's
+ * text as `errorClassificationMessage`.
+ */
 function asRegionUnavailableError(model: Model<Api>, errorMessage: string | undefined): string | undefined {
 	if (errorMessage == null || !REGION_UNAVAILABLE_PATTERN.test(errorMessage)) return undefined;
 	return `${model.id} is not served from your network's region. Choose another model.`;
@@ -794,18 +798,26 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 					);
 				}
 				if (event.type === "error") {
-					const regionMessage = asRegionUnavailableError(model, event.error.errorMessage);
+					const providerText = AIError.errorClassificationText(event.error);
+					const regionMessage = asRegionUnavailableError(model, providerText);
 					if (regionMessage != null) {
-						stream.push({ ...event, error: { ...event.error, errorMessage: regionMessage } });
+						stream.push({
+							...event,
+							error: { ...event.error, errorMessage: regionMessage, errorClassificationMessage: providerText },
+						});
 						continue;
 					}
 				}
 				stream.push(event);
 			}
 		} catch (error) {
-			const message = createProviderErrorMessage(model, error);
-			const regionMessage = asRegionUnavailableError(model, message.errorMessage);
-			if (regionMessage != null) message.errorMessage = regionMessage;
+			const message: AssistantMessage = createProviderErrorMessage(model, error);
+			const providerText = AIError.errorClassificationText(message);
+			const regionMessage = asRegionUnavailableError(model, providerText);
+			if (regionMessage != null) {
+				message.errorMessage = regionMessage;
+				message.errorClassificationMessage = providerText;
+			}
 			stream.push({ type: "error", reason: "error", error: message });
 			stream.end();
 		}

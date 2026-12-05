@@ -90,7 +90,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					: new AIError.AbortError("judgment: completion aborted");
 			}
 			if (response.stopReason === "error") {
-				throw new AIError.ProviderResponseError(response.errorMessage ?? "unknown error", {
+				throw new AIError.ProviderResponseError(AIError.errorClassificationText(response) ?? "unknown error", {
 					provider: model.provider,
 				});
 			}
