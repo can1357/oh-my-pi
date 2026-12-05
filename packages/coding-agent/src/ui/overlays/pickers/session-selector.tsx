@@ -624,7 +624,12 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
-				if (!alive) return;
+				if (!alive) {
+					// The picker is gone, but its completion promise must still
+					// consume a late rejection.
+					void listing.complete?.catch(() => {});
+					return;
+				}
 				global.set(listing.sessions);
 				adoptComplete(listing.complete, "all");
 				message.set(undefined);
