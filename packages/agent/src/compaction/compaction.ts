@@ -32,7 +32,7 @@ import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/open
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isSurvivingAssistant, redactSensitiveCredentials } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
@@ -2099,7 +2099,9 @@ export async function compact(
 		// too, so pick the user's own messages before serialization erases that,
 		// then serialize each one exactly as the request does.
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
-		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
+		const remoteSystemPrompt = (summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT]).map(
+			redactSensitiveCredentials,
+		);
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
 			const live = await buildLiveRemoteContext(includeTail, previousReplacementHistory);
 			const isCodex = isCodexResponsesModel(model);
@@ -2315,14 +2317,21 @@ export async function compact(
 			const { usage, ...remote } = await withAuth(
 				apiKey,
 				key =>
-					requestOpenAiRemoteCompaction(model, key, remoteHistory, instructions, signal, {
-						fetch: summaryOptions.fetch,
-						sessionId: summaryOptions.sessionId,
-						promptCacheKey: summaryOptions.remotePromptCacheKey,
-						providerSessionState: summaryOptions.providerSessionState,
-						codexCompaction: summaryOptions.codexCompaction,
-						rewriteOutputs,
-					}),
+					requestOpenAiRemoteCompaction(
+						model,
+						key,
+						remoteHistory,
+						redactSensitiveCredentials(instructions),
+						signal,
+						{
+							fetch: summaryOptions.fetch,
+							sessionId: summaryOptions.sessionId,
+							promptCacheKey: summaryOptions.remotePromptCacheKey,
+							providerSessionState: summaryOptions.providerSessionState,
+							codexCompaction: summaryOptions.codexCompaction,
+							rewriteOutputs,
+						},
+					),
 				{ signal },
 			);
 			reportRemoteUsage(usage, startedAt);
@@ -2458,23 +2467,31 @@ export async function compact(
 			// The live turn's own system prompt, wire tools and transformed
 			// history when the host can build them: kept thinking remains valid
 			// only when the summarized prefix matches what was sent byte for byte.
-			const context = summaryOptions.buildProviderContext
+			const rawContext = summaryOptions.buildProviderContext
 				? await summaryOptions.buildProviderContext(summarizedMessages, allMessages.slice(safeCut), signal, model)
 				: {
 						systemPrompt: summaryOptions.remoteSystemPrompt ?? [],
 						messages: (summaryOptions.convertToLlm ?? defaultConvertToLlm)(summarizedMessages),
 						tools: summaryOptions.tools,
 					};
+			const redactedSystemPrompt = rawContext.systemPrompt?.map(redactSensitiveCredentials);
+			const systemPromptChanged =
+				redactedSystemPrompt !== undefined &&
+				rawContext.systemPrompt !== undefined &&
+				redactedSystemPrompt.some((block, idx) => block !== rawContext.systemPrompt![idx]);
+			const context = systemPromptChanged ? { ...rawContext, systemPrompt: redactedSystemPrompt } : rawContext;
 			const remote = await requestAnthropicNativeCompaction(
 				model,
 				apiKey,
 				{
 					context,
 					filesDueBefore,
-					instructions: buildAnthropicCompactionInstructions(
-						summaryOptions.promptOverride ?? SUMMARIZATION_PROMPT,
-						customInstructions,
-						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
+					instructions: redactSensitiveCredentials(
+						buildAnthropicCompactionInstructions(
+							summaryOptions.promptOverride ?? SUMMARIZATION_PROMPT,
+							customInstructions,
+							formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
+						),
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
 					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
