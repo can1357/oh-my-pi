@@ -15,6 +15,7 @@
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
+import type { ModelSelectionTier } from "../config/model-resolver";
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -51,6 +52,7 @@ interface LostRun {
 	readonly description?: string;
 	readonly modelOverride?: string | string[];
 	readonly modelRole?: string;
+	readonly modelSelectionTier?: ModelSelectionTier;
 	readonly parentToolCallId?: string;
 	readonly detached?: boolean;
 	readonly eventBus?: EventBus;
@@ -100,6 +102,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		requests: 0,
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
+		modelSelectionTier: run.modelSelectionTier,
 		error,
 	};
 }

@@ -320,7 +320,7 @@ describe("runEvalAgent", () => {
 	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
 		{ mode: "off", model: "@smol", error: /task\.perCallModel: off/ },
-		{ mode: "on", model: "default", error: /invalid `model`/ },
+		{ mode: "on", model: "default", error: /ambiguous `model`/ },
 		// The argument schema accepts only a string, so a candidate array never reaches preflight.
 		{ mode: "on", model: ["p/preferred:high", "p/alternative"], error: /model must be a string/ },
 	])("rejects agent() model $model under $mode before dispatch", async ({ mode, model, error }) => {
@@ -429,12 +429,18 @@ describe("runEvalAgent", () => {
 		).toContain("Cleanup");
 	});
 
-	it("maps a successful subagent result", async () => {
+	it("maps a successful subagent result, naming the parent's model as the source an unconfigured @task inherits", async () => {
 		mockAgents();
 		spyRun(options => singleResult(options, { id: "0-EvalAgent", output: "done", resolvedModel: "p/model" }));
 		expect(await runEvalAgentAndWait({ prompt: "hello" }, { session: makeSession() })).toEqual({
 			text: "done",
-			details: { agent: "task", id: "0-EvalAgent", model: "p/model", structured: false },
+			details: {
+				agent: "task",
+				id: "0-EvalAgent",
+				model: "p/model",
+				modelSelectionTier: "inherit-parent",
+				structured: false,
+			},
 		});
 	});
 
