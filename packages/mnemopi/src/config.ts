@@ -75,6 +75,19 @@ export function importanceWeight(env: Env = process.env): number {
 	return envFloat("MNEMOPI_IMPORTANCE_WEIGHT", 0.2, env);
 }
 
+/**
+ * Raw-cosine floor a memory must clear to pass recall on the dense (vector) signal alone,
+ * when it shares no lexical relevance with the query. Cosine ranges differ per embedding
+ * model (Qwen3-style embedders peak well below 0.65), so the floor is configurable via
+ * `MNEMOPI_DENSE_MIN_COSINE`. The default keeps the historical 0.65 floor unchanged.
+ * Only positive floors are accepted: a non-positive floor would admit rows with no
+ * dense signal at all, so invalid values fall back to the default.
+ */
+export function denseMinCosine(env: Env = process.env): number {
+	const value = envFloat("MNEMOPI_DENSE_MIN_COSINE", 0.65, env);
+	return value > 0 ? value : 0.65;
+}
+
 export function normalizedRecallWeights(
 	vec = vectorWeight(),
 	fts = ftsWeight(),
