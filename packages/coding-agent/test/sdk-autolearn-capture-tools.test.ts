@@ -133,7 +133,8 @@ async function captureReading(
 		if (event.type === "notice" && event.source === "auto-learn") notice.resolve(event.message);
 	});
 	await session.sendUserMessage("hello");
-	await done.promise;
+	// A capture stopped by its turn limit never makes the stub's final request; its notice ends it instead.
+	await Promise.race([done.promise, notice.promise]);
 	// The kit disposes the session on return, so a notice must arrive before that.
 	const tools = (body: string): { function: { name: string } }[] => JSON.parse(body).tools ?? [];
 	return {
@@ -150,6 +151,17 @@ it("lets the capture read a file when autolearn.captureTools lists read, and rep
 	expect(followUp).toContain(NOTE);
 	// The notice names the tool the hidden capture ran; its wording is presentation.
 	expect(notice).toMatch(/\bread\b/);
+});
+
+it("reports the capture's reads and why it stopped in one notice", async () => {
+	// The TUI replaces back-to-back notices, so a separate stop notice would hide the reads, or the reverse.
+	const { notice } = await captureReading(
+		{ "autolearn.captureTools": ["read"], "autolearn.maxTurns": 2 },
+		{ awaitNotice: true, calls: [READ_NOTE, READ_NOTE, READ_NOTE] },
+	);
+
+	expect(notice).toMatch(/\bread\b/);
+	expect(notice).toContain("autolearn.maxTurns");
 });
 
 it.each([

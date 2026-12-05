@@ -206,8 +206,6 @@ function queryWindowStart(content: string, width: number, queryGroups: readonly 
 	return Math.max(1, Math.min(centered, content.length - width));
 }
 
-const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
-
 /** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
 function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
 	const groupOf = new Map<string, number>();
@@ -324,9 +322,12 @@ function clamp01(value: number): number {
 	return value;
 }
 
+/** The words recall scores ({@link tokenize}) and centers previews on ({@link queryWordHits}). */
+const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
+
 function tokenize(text: string): string[] {
 	const lowered = text.toLowerCase();
-	const matches = lowered.match(/[\p{L}\p{N}_]+/gu) ?? [];
+	const matches = lowered.match(CONTENT_WORD_RE) ?? [];
 	const tokens: string[] = [];
 	for (const token of matches) {
 		if (token.length === 0 || STOP_WORDS.has(token)) continue;

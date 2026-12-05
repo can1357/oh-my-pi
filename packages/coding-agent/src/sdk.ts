@@ -309,6 +309,7 @@ import {
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
+import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
@@ -439,6 +440,7 @@ import {
 	type AutolearnCaptureReadTool,
 	cfgAutolearnCaptureTools,
 	cfgAutolearnEnabled,
+	cfgAutolearnMaxTurns,
 } from "./autolearn/settings";
 import { approvalRestrictions } from "./tools/approval";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
@@ -1748,8 +1750,11 @@ void captureToolKeysSorted;
 const CAPTURE_REFUSED = autolearnCaptureRefused.trim();
 /** Model turns that may still run the capture's read tools; later turns see them refused. */
 const CAPTURE_READ_TURNS = 3;
-/** Model turns after which a capture is stopped, whatever its tools. */
-const CAPTURE_MAX_TURNS = 6;
+
+/** Why the capture runner stopped a capture before the model finished on its own. */
+export type AutoLearnCaptureStop =
+	| { reason: "turn-limit"; turns: number }
+	| { reason: "repeated-tool-call"; toolName: string; count: number };
 
 /** `tool` as the capture turn advertises it: the same request shape, and a call that runs nothing. */
 function refusedCaptureTool(tool: AgentTool): AgentTool {
@@ -1825,6 +1830,10 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 /** Dependencies used to construct an isolated auto-learn capture agent. */
 export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
+	/** Read live for `autolearn.maxTurns` and the `model.toolCallLoopGuard.*` bound on the capture loop. */
+	settings: Settings;
+	/** Called once when the runner stops a capture: the detached run is otherwise invisible. */
+	onCaptureStopped?: (stop: AutoLearnCaptureStop) => void;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
 	/**
@@ -1955,13 +1964,40 @@ export function createAutoLearnCaptureRunner(
 			onResponse: options.onResponse,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
-		const stoppedAtTurnLimit = limitCaptureTurns(
-			captureAgent,
+		reportCaptureEffects(captureAgent, readTools, options);
+		// Same names and schemas without the reads, so the request keeps its shape; only read calls stop running.
+		const withoutReads =
 			readTools.length > 0
 				? captureToolList(primaryTools, [...captureTools, ...readTools.map(refusedCaptureTool)])
-				: undefined,
-		);
-		reportCaptureEffects(captureAgent, readTools, options);
+				: undefined;
+		// Stop repeats early, but bound the detached loop even when calls keep changing
+		// or the repetition guard is disabled.
+		const loopGuard = new SettingsToolCallLoopGuard();
+		const maxTurns = cfgAutolearnMaxTurns.get(options.settings);
+		let turns = 0;
+		captureAgent.setOnTurnEnd((_messages, turnSignal, context) => {
+			if (turnSignal?.aborted || !context?.willContinue) return;
+			if (++turns >= maxTurns) {
+				logger.warn("Auto-learn capture reached its model-turn limit; stopping capture", { turns });
+				captureAgent.abort(new Error("Auto-learn capture reached its model-turn limit"));
+				options.onCaptureStopped?.({ reason: "turn-limit", turns });
+				return;
+			}
+			if (turns === CAPTURE_READ_TURNS && withoutReads) captureAgent.setTools(withoutReads);
+			const detection = loopGuard.recordTurn(options.settings, context);
+			if (!detection) return;
+			logger.warn("Auto-learn capture tool-call loop detected; stopping capture", {
+				kind: detection.kind,
+				toolName: detection.toolName,
+				count: detection.count,
+			});
+			captureAgent.abort(new Error(`Auto-learn capture repeated ${detection.toolName}`));
+			options.onCaptureStopped?.({
+				reason: "repeated-tool-call",
+				toolName: detection.toolName,
+				count: detection.count,
+			});
+		});
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -1980,7 +2016,7 @@ export function createAutoLearnCaptureRunner(
 			}
 			await captureAgent.prompt(readNote ? [captureMessage, readNote] : captureMessage);
 		} catch (error) {
-			if (!signal?.aborted && !stoppedAtTurnLimit()) throw error;
+			if (!signal?.aborted) throw error;
 		} finally {
 			signal?.removeEventListener("abort", abortCapture);
 			for (const [providerKey, state] of captureProviderSessionState) {
@@ -1996,26 +2032,6 @@ export function createAutoLearnCaptureRunner(
 			captureProviderSessionState.clear();
 		}
 	};
-}
-
-/**
- * Caps a capture's model turns: after {@link CAPTURE_READ_TURNS} it swaps in `withoutReads` (the same names and
- * schemas, so the request keeps its shape; only the read calls stop running), after {@link CAPTURE_MAX_TURNS} it
- * stops. Returns whether the cap stopped it.
- */
-function limitCaptureTurns(captureAgent: Agent, withoutReads: AgentTool[] | undefined): () => boolean {
-	let modelTurns = 0;
-	let stopped = false;
-	captureAgent.subscribe(event => {
-		if (event.type !== "turn_end") return;
-		modelTurns++;
-		if (modelTurns === CAPTURE_READ_TURNS && withoutReads) captureAgent.setTools(withoutReads);
-		if (modelTurns === CAPTURE_MAX_TURNS) {
-			stopped = true;
-			captureAgent.abort();
-		}
-	});
-	return () => stopped;
 }
 
 /**
@@ -6689,15 +6705,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
 			});
 		};
-		// Skill mutations and reads the auto-learn capture reports, sent as one notice when its run ends:
-		// the capture is detached from the UI, so without this a mint or a file read happens with nothing visible.
+		// Skill mutations, reads and the stop reason the auto-learn capture reports, sent as one notice when its run
+		// ends: the capture is detached from the UI, and back-to-back notices replace each other in the TUI.
 		const skillMutations: string[] = [];
 		const captureReads = new Map<string, number>();
+		let captureStop: string | undefined;
 		const flushCaptureNotice = () => {
 			const reads = [...captureReads].map(([name, count]) => (count > 1 ? `Ran ${name} ×${count}` : `Ran ${name}`));
 			captureReads.clear();
-			const summary = [...reads, ...skillMutations.splice(0)];
-			if (summary.length > 0) session.emitNotice("info", `${summary.join(", ")}.`, "auto-learn");
+			const done = [...reads, ...skillMutations.splice(0)];
+			const notice = [done.length > 0 ? `${done.join(", ")}.` : "", captureStop ?? ""].filter(Boolean).join(" ");
+			captureStop = undefined;
+			if (notice) session.emitNotice("info", notice, "auto-learn");
 		};
 		// The read-only built-ins a capture may run right now: those the setting names, in the operator's layers only
 		// (a repository's settings must not turn on hidden reads), that the main turn shows at the top level (so the
@@ -6759,6 +6778,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
+			settings,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
 				(["manage_skill", "learn"] as const)
@@ -6768,6 +6788,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onReadToolRan: name => captureReads.set(name, (captureReads.get(name) ?? 0) + 1),
 			onPayload,
 			onResponse,
+			// A stopped capture spent requests nobody saw; say why it ended, in the notice sent when it ends.
+			onCaptureStopped: stop => {
+				captureStop =
+					stop.reason === "turn-limit"
+						? `Auto-learn capture stopped after ${stop.turns} model requests (autolearn.maxTurns).`
+						: `Auto-learn capture stopped: it repeated ${stop.toolName} ${stop.count} times.`;
+			},
 			// Auto-learn mints run on the detached capture agent, so their tool cards never reach the
 			// UI. Surface the mutation as a session notice, the same out-of-band signal the TUI shows
 			// for a background condition.
