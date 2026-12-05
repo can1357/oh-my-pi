@@ -234,7 +234,8 @@ async function startup(args: Partial<Args>, inspect?: (manager: SessionManager) 
 		...args,
 	};
 	const followed: SessionContinuation[] = [];
-	const manager = await createSessionManager(parsed, tempDir.path(), stubSettings, async () => "unavailable", {
+	const manager = await createSessionManager(parsed, tempDir.path(), stubSettings, {
+		interactive: false,
 		onSessionContinuation: c => followed.push(c),
 	});
 	if (!manager) throw new Error("Expected a session");
