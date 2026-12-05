@@ -3,6 +3,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
+	discoverPinnedRegistrationUrl,
 	extractMcpAuthServerUrl,
 	extractOAuthChallengeScopes,
 	fetchResourceMetadataScopes,
@@ -754,40 +755,49 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 		});
 	});
 
-	it.each([
-		[
-			"authorization-server metadata ahead of the OpenID endpoints",
-			{ issuer: TENANT, registration_endpoint: `${LOGIN}/T/register` },
-			tenantOidc,
-		],
-		[
-			"OpenID metadata after the authorization-server endpoints",
-			{ issuer: TENANT, ...asMeta(`${LOGIN}/T/oauth2/v2.0`) },
-			{ ...tenantOidc, registration_endpoint: `${LOGIN}/T/register` },
-		],
-	])("takes the pinned registration endpoint from %s", async (_, asDocument, oidcDocument) => {
-		const { fetch } = routes({ ...baseTable, [`${TENANT}${AS}`]: asDocument, [`${TENANT}${OIDC}`]: oidcDocument });
-		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
-		expect(result).toMatchObject({
-			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
-			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
-			registrationUrl: `${LOGIN}/T/register`,
-			issuerPinned: true,
-		});
-	});
-
-	it("never takes a registration endpoint from wrong-issuer metadata after the pinned endpoints", async () => {
-		const { fetch } = routes({
-			...baseTable,
+	it("returns the pinned endpoints without waiting on the issuer's other metadata documents", async () => {
+		const table: Record<string, unknown> = {
+			[PRM]: prm,
 			[`${TENANT}${AS}`]: { issuer: TENANT, ...asMeta(`${LOGIN}/T/oauth2/v2.0`) },
-			[`${TENANT}${OIDC}`]: {
-				...tenantOidc,
-				issuer: `${LOGIN}/WRONG/v2.0`,
-				registration_endpoint: `${LOGIN}/wrong/register`,
-			},
+		};
+		const fetch = mockFetch((input: FetchInput, init) => {
+			const url = String(input);
+			if (url in table) return Response.json(table[url]);
+			if (!url.includes(OIDC)) return new Response("not found", { status: 404 });
+			// A hanging compatibility document: settles only when its AbortSignal fires.
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+				once: true,
+			});
+			return promise;
 		});
 		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
 		expect(result).toMatchObject({ tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`, issuerPinned: true });
-		expect(result?.registrationUrl).toBeUndefined();
+	});
+
+	it.each([
+		["authorization-server metadata", AS],
+		["OpenID metadata", OIDC],
+	])("finds the pinned registration endpoint in %s", async (_, path) => {
+		const { fetch } = routes({
+			[`${TENANT}${path}`]: { issuer: TENANT, registration_endpoint: `${LOGIN}/T/register` },
+		});
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBe(`${LOGIN}/T/register`);
+	});
+
+	it("ignores a registration endpoint in wrong-issuer metadata", async () => {
+		const wrong = { issuer: `${LOGIN}/WRONG/v2.0`, registration_endpoint: `${LOGIN}/wrong/register` };
+		const { fetch } = routes({ [`${TENANT}${AS}`]: wrong, [`${TENANT}${OIDC}`]: wrong });
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBeUndefined();
+	});
+
+	it("does not follow a redirect from the pinned issuer's registration metadata", async () => {
+		const fetch = mockFetch((_input, init) =>
+			// Model the platform: anything but a manual request follows the redirect.
+			init?.redirect === "manual"
+				? new Response(null, { status: 302, headers: { Location: "https://elsewhere.example/metadata" } })
+				: Response.json({ issuer: TENANT, registration_endpoint: "https://elsewhere.example/register" }),
+		);
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBeUndefined();
 	});
 });

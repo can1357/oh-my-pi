@@ -536,8 +536,7 @@ export class OAuthIssuerMismatchError extends Error {
  * documents that describe a different resource or issuer.
  *
  * A configured `oauth.authorizationServer` replaces the advertised list
- * and requires an exact metadata issuer match; its registration endpoint may
- * come from any pin-validated metadata document.
+ * and requires an exact metadata issuer match.
  *
  * @returns endpoints, or null when no usable metadata was found.
  * @throws {OAuthIssuerMismatchError} when no endpoints were found and an
@@ -708,25 +707,11 @@ export async function discoverOAuthEndpoints(
 		return null;
 	};
 
-	// A pinned issuer may split its metadata across documents (RFC 8414
-	// authorization-server metadata and OIDC discovery): keep the first
-	// endpoint-bearing document and take the registration endpoint from any
-	// document that validated against the pin.
-	let pinnedEndpoints: OAuthEndpoints | undefined;
-	let pinnedRegistrationUrl: string | undefined;
-
 	bases: for (const base of urlsToQuery) {
 		// RFC 9728 §7.6: an advertised list rules out every other issuer, including a header hint.
 		if (base.issuerCandidate && advertisedAuthServers && !advertisedAuthServers.has(base.url)) continue;
 		const wellKnownPaths = base.issuerCandidate ? issuerWellKnownPaths : resourceWellKnownPaths;
 		for (const path of wellKnownPaths) {
-			// After the pinned endpoints, only the two metadata documents can still name a registration endpoint.
-			if (
-				pinnedEndpoints &&
-				path !== "/.well-known/oauth-authorization-server" &&
-				path !== "/.well-known/openid-configuration"
-			)
-				continue;
 			// Try each well-known path at both the absolute origin and relative
 			const urlsToTry = buildWellKnownUrls(path, base.url, base.issuerCandidate);
 			for (const url of urlsToTry) {
@@ -767,16 +752,14 @@ export async function discoverOAuthEndpoints(
 						const endpoints = issuerOk
 							? findEndpoints(metadata, { includeSupportedScopes: isResourceMetadata })
 							: null;
-						if (authorizationServer !== undefined && issuerOk) {
-							pinnedRegistrationUrl ??= endpoints?.registrationUrl ?? readRegistrationUrl(metadata);
-							// Only the top-level issuer was validated against the pin.
-							if (endpoints && !pinnedEndpoints) {
-								pinnedEndpoints = { ...endpoints, issuerUrl: authorizationServer, issuerPinned: true };
+						if (endpoints) {
+							if (authorizationServer !== undefined) {
+								// Only the top-level issuer was validated against the pin.
+								endpoints.issuerUrl = authorizationServer;
+								endpoints.issuerPinned = true;
 							}
-							if (pinnedEndpoints && pinnedRegistrationUrl) break bases;
-							continue;
+							return endpoints;
 						}
-						if (endpoints) return endpoints;
 
 						// The first protected-resource document that lists authorization
 						// servers is authoritative for this resource: queue them and stop
@@ -797,9 +780,41 @@ export async function discoverOAuthEndpoints(
 		}
 	}
 
-	if (pinnedEndpoints) return { ...pinnedEndpoints, registrationUrl: pinnedRegistrationUrl };
 	if (issuerRejections.size > 0) throw new OAuthIssuerMismatchError([...issuerRejections.values()]);
 	return null;
+}
+
+/**
+ * Find a pinned issuer's dynamic client registration endpoint. Probes only the
+ * issuer's RFC 8414 and OpenID metadata documents, without following
+ * redirects, and reads `registration_endpoint` only from a document whose
+ * `issuer` equals the pin exactly.
+ */
+export async function discoverPinnedRegistrationUrl(
+	issuer: string,
+	opts?: { fetch?: FetchImpl; signal?: AbortSignal },
+): Promise<string | undefined> {
+	const fetchImpl: FetchImpl = opts?.fetch ?? wrapFetchForExtraCa(fetch);
+	for (const path of ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"]) {
+		for (const url of buildWellKnownUrls(path, issuer, true)) {
+			try {
+				const response = await fetchImpl(url.toString(), {
+					method: "GET",
+					headers: { Accept: "application/json" },
+					redirect: "manual",
+					signal: withTimeoutSignal(DISCOVERY_FETCH_TIMEOUT_MS, opts?.signal),
+				});
+				if (!response.ok) continue;
+				const metadata = (await response.json()) as Record<string, unknown>;
+				if (metadata.issuer !== issuer) continue;
+				const registrationUrl = readRegistrationUrl(metadata);
+				if (registrationUrl) return registrationUrl;
+			} catch {
+				// Ignore errors, try the next candidate
+			}
+		}
+	}
+	return undefined;
 }
 
 /** Build ordered metadata URL candidates for OAuth and OIDC discovery. */

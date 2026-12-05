@@ -439,7 +439,7 @@ describe("mcp oauth flow", () => {
 		);
 	});
 
-	it("surfaces the missing-client error without well-known or registration requests when the authorization server is pinned", async () => {
+	it("never registers through pinned metadata whose issuer does not match", async () => {
 		const requests: string[] = [];
 		const fetchImpl: FetchImpl = async (input, init) => {
 			requests.push(`${init?.method ?? "GET"} ${String(input)}`);
@@ -447,12 +447,14 @@ describe("mcp oauth flow", () => {
 				? Response.json({ registration_endpoint: "https://provider.example/register" })
 				: new Response("client_id is required", { status: 400 });
 		};
-		const flow = new MCPOAuthFlow({ ...PROVIDER, issuerPinned: true, fetch: fetchImpl }, {});
+		const flow = new MCPOAuthFlow(
+			{ ...PROVIDER, issuerPinned: true, issuerUrl: "https://provider.example", fetch: fetchImpl },
+			{},
+		);
 
 		await expect(flow.generateAuthUrl("state", "http://127.0.0.1:53192/callback")).rejects.toThrow(
 			/no dynamic-client-registration endpoint was advertised.*oauth\.clientId/s,
 		);
-		expect(requests.some(request => request.includes("/.well-known/"))).toBe(false);
 		expect(requests.some(request => request.startsWith("POST "))).toBe(false);
 	});
 

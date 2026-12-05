@@ -12,7 +12,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
 import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import type { OAuthCredential } from "../session/auth-storage";
-import { buildWellKnownUrls } from "./oauth-discovery";
+import { buildWellKnownUrls, discoverPinnedRegistrationUrl } from "./oauth-discovery";
 
 /** Credential-id prefix for OMP-managed MCP OAuth credentials keyed by profile and server URL. */
 const MCP_OAUTH_URL_CREDENTIAL_PREFIX = "mcp_oauth:";
@@ -318,7 +318,7 @@ export interface MCPOAuthConfig {
 	tokenUrl: string;
 	/** Authorization-server issuer URL used for metadata discovery. */
 	issuerUrl?: string;
-	/** Only use registrationUrl; never probe well-known metadata for a registration endpoint. */
+	/** For a missing registrationUrl, probe only issuerUrl's own metadata, requiring an exact issuer match. */
 	issuerPinned?: boolean;
 	/** Dynamic client registration endpoint advertised by the authorization server. */
 	registrationUrl?: string;
@@ -662,7 +662,10 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	 */
 	async #tryRegisterClient(redirectUri: string): Promise<void> {
 		const registrationEndpoint =
-			this.config.registrationUrl ?? (this.config.issuerPinned ? null : await this.#resolveRegistrationEndpoint());
+			this.config.registrationUrl ??
+			(this.config.issuerPinned
+				? await this.#resolvePinnedRegistrationEndpoint()
+				: await this.#resolveRegistrationEndpoint());
 		if (!registrationEndpoint) return;
 
 		try {
@@ -718,6 +721,13 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 				detail: error instanceof Error ? truncateDetail(error.message) : undefined,
 			};
 		}
+	}
+
+	/** A pinned issuer registers only through its own pin-validated metadata. */
+	async #resolvePinnedRegistrationEndpoint(): Promise<string | null> {
+		const issuer = this.config.issuerUrl;
+		if (!issuer) return null;
+		return (await discoverPinnedRegistrationUrl(issuer, { fetch: this.#fetch, signal: this.ctrl.signal })) ?? null;
 	}
 
 	async #resolveRegistrationEndpoint(): Promise<string | null> {
