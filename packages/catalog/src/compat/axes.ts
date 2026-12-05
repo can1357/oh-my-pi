@@ -543,6 +543,18 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"official-image-count-budget": { key: "officialImageCountBudget", set: "catalog", shape: "scalar" },
 	/**
+	 * Opt-in: the reader gets its snapcompact archive's kept text in place of the
+	 * frames, as a reader without image input does, because it reads that text
+	 * better per billed token than any frame layout. Other images it is sent stay
+	 * images. Unassigned: frames.
+	 */
+	"snapcompact-text-archive": {
+		key: "snapcompactTextArchive",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
+	/**
 	 * Opt-in: the reader may get a fresh `read` result as snapcompact frames
 	 * (`snapcompact.toolResults`), because it edits as exactly from frames as
 	 * from text. Unassigned: `read` results stay text, since a reader that
