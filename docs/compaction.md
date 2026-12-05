@@ -57,7 +57,7 @@ Those custom roles are then transformed into LLM-facing messages in `convertToLl
 - `packages/agent/src/compaction/prompts/branch-summary-context.md`
 - `packages/agent/src/compaction/prompts/handoff-summary-context.md` (when `method === "handoff"`)
 
-Snapcompact summaries with ordered archive blocks bypass these wrappers and send the lead-in plus archive blocks directly. `custom` messages normally pass through as developer messages with their raw content (no summary template).
+Snapcompact summaries with ordered archive blocks bypass these wrappers and send the lead-in plus archive blocks directly. `custom` messages pass through with their raw content (no summary template): `pi.sendMessage()` defaults to user-role context (persisted as `llmRole: "user"` and retained when constructing compaction and branch-summary inputs), while `{ role: "developer" }`, internal context, and legacy entries without `llmRole` retain their existing developer-role conversion.
 
 Native replay also requires a matching provider and a Responses-family API on the active model. A separate native compaction endpoint does not give a Chat Completions or Anthropic encoder the ability to consume its output.
 

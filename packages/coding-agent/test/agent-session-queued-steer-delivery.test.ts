@@ -212,7 +212,7 @@ describe("AgentSession queued steer delivery", () => {
 		const { session, mock } = createSession(["ready", "awake"]);
 		await session.prompt("Warm up");
 		await session.sendCustomMessage({ customType: "digest", content: "DIGEST", display: true });
-		await expectIdleFollowUpAfter(session, mock, { role: "developer", content: [{ type: "text", text: "DIGEST" }] });
+		await expectIdleFollowUpAfter(session, mock, { role: "user", content: [{ type: "text", text: "DIGEST" }] });
 	});
 
 	it("delivers an idle follow-up when compaction left only its summary in context", async () => {

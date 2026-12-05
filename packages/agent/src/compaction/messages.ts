@@ -15,6 +15,7 @@ import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" w
 
 export interface CustomMessage<T = unknown> {
 	role: "custom";
+	llmRole?: "user";
 	customType: string;
 	content: string | (TextContent | ImageContent)[];
 	display: boolean;
@@ -196,6 +197,7 @@ export function createCustomMessage(
 	timestamp: string,
 	attribution?: MessageAttribution,
 	excludeFromContext?: boolean,
+	llmRole?: CustomMessage["llmRole"],
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -205,6 +207,7 @@ export function createCustomMessage(
 		details,
 		attribution,
 		...(excludeFromContext ? { excludeFromContext: true } : {}),
+		...(llmRole === "user" ? { llmRole } : {}),
 		timestamp: new Date(timestamp).getTime(),
 	};
 }
@@ -239,7 +242,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 						? [{ type: "text" as const, text: message.content }]
 						: message.content;
 				return {
-					role: "developer",
+					role: message.role === "custom" && message.llmRole === "user" ? "user" : "developer",
 					content,
 					attribution: message.attribution,
 					timestamp: message.timestamp,
@@ -334,6 +337,8 @@ export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefin
 			entry.details,
 			entry.timestamp,
 			entry.attribution,
+			entry.excludeFromContext,
+			entry.llmRole,
 		);
 	}
 	if (entry.type === "branch_summary") {

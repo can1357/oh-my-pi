@@ -22,6 +22,7 @@ export interface SessionMessageEntryLike {
 /** Persisted custom-message fields consumed by transcript rendering. */
 export interface CustomMessageEntryLike {
 	type: "custom_message";
+	llmRole?: "user";
 	id: string;
 	parentId: string | null;
 	timestamp: string;
@@ -49,6 +50,7 @@ export function customMessageEntryMessage(entry: CustomMessageEntryLike): Custom
 		entry.timestamp,
 		attribution,
 		normalized.excludeFromContext,
+		entry.llmRole,
 	);
 }
 

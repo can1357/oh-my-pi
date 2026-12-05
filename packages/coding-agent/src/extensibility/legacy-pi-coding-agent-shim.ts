@@ -1633,6 +1633,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 				entry.timestamp,
 				entry.attribution,
 				entry.excludeFromContext,
+				entry.llmRole,
 			),
 		];
 	}

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Custom messages and persisted custom entries with `llmRole: "user"` convert to user-role messages during model conversion and branch-summary preparation; entries without `llmRole` keep their existing developer-role conversion ([#21771](https://github.com/can1357/oh-my-pi/pull/21771) by [@mrexodia](https://github.com/mrexodia)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

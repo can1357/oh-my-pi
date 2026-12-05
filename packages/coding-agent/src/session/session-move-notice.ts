@@ -33,10 +33,13 @@ export function renderSessionMoveNotice(details: SessionMoveDetails): string {
  * running receives it as a steer instead of a new prompt.
  */
 export async function announceSessionMove(session: AgentSession, details: SessionMoveDetails): Promise<void> {
-	await session.sendCustomMessage({
-		customType: SESSION_MOVE_MESSAGE_TYPE,
-		content: renderSessionMoveNotice(details),
-		display: true,
-		details,
-	});
+	await session.sendCustomMessage(
+		{
+			customType: SESSION_MOVE_MESSAGE_TYPE,
+			content: renderSessionMoveNotice(details),
+			display: true,
+			details,
+		},
+		{ role: "developer" },
+	);
 }

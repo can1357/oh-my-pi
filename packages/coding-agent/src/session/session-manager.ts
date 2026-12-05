@@ -4213,6 +4213,7 @@ export class SessionManager {
 	 * @param attribution Who initiated this message for billing/attribution semantics
 	 * @param timestamp The message's own timestamp; defaults to now
 	 * @param excludeFromContext Render and save the message but never send it to the model
+	 * @param llmRole Model-facing role selected at submission
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -4222,6 +4223,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		excludeFromContext?: boolean,
+		llmRole?: CustomMessageEntry["llmRole"],
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -4234,6 +4236,7 @@ export class SessionManager {
 		const fresh = this.#freshEntryFields();
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
+			...(llmRole === "user" ? { llmRole } : {}),
 			customType: normalized.customType,
 			content: normalized.content,
 			display: normalized.display,

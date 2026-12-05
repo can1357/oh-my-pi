@@ -185,6 +185,8 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 				entry.details,
 				entry.timestamp,
 				entry.attribution,
+				entry.excludeFromContext,
+				entry.llmRole,
 			);
 
 		case "branch_summary":
