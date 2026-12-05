@@ -150,6 +150,31 @@ describe("TodoTool operations", () => {
 		expect(text(await run({ op: "done", task: "diagnostics" }))).toContain("Remaining items: none.");
 	});
 
+	it("quiet mutations return only the changed tasks and the counter, and errors keep the full list", async () => {
+		const names = Array.from({ length: 6 }, (_, i) => `step ${i + 1}`);
+		const { run } = await init({ Execution: names });
+
+		const done = await run({ op: "done", task: "step 1", quiet: true });
+		expect(text(done)).toBe(
+			[
+				"  - step 1 [completed] (Execution)",
+				"  - step 2 [in_progress] (Execution)",
+				"Overall: 1/6 done, 5 open.",
+			].join("\n"),
+		);
+		expect(statuses(done)).toEqual(["completed", "in_progress", "pending", "pending", "pending", "pending"]);
+
+		const rm = await run({ op: "rm", task: "step 6", quiet: true });
+		expect(text(rm)).toBe(["  - removed: step 6 (Execution)", "Overall: 1/5 done, 4 open."].join("\n"));
+
+		const failed = await run({ op: "done", task: "missing", quiet: true });
+		expect(failed.isError).toBe(true);
+		expect(text(failed)).toContain("Errors:");
+		expect(text(failed)).toContain("Overall: 1/5 done, 4 open.");
+		expect(text(failed)).toContain("    - [X] step 1");
+		expect(text(await run({ op: "view", quiet: true }))).toContain("    - [X] step 1");
+	});
+
 	it.each([
 		["flat items", { op: "init", items: [{ phase: "Investigate", items: ["find usage"] }, "write issue"] }],
 		[
@@ -461,7 +486,12 @@ describe("todo result card", () => {
 		const rendered = Bun.stripANSI(resultRows(await threePhaseAfterDone(), true, doneArgs));
 		for (const task of ["b1", "b2", "c1", "c2"]) expect(rendered).toContain(task);
 		const lines = rendered.split("\n").filter(line => line.trim() !== "");
-		const inner = lines.slice(1, -1).map(line => line.replace(/^│/, "").replace(/│\s*$/, "").trim());
+		const inner = lines.slice(1, -1).map(line =>
+			line
+				.replace(/^│/, "")
+				.replace(/│\s*$/, "")
+				.trim(),
+		);
 		expect(inner.every(line => line.length > 0)).toBe(true);
 	});
 
