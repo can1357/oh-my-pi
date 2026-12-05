@@ -75,6 +75,38 @@ it("migrates legacy unixepoch schemas, keeps their rows, and clears migrated set
 	expect(query(path, settingsRows)).toEqual([]);
 });
 
+function usageCounts(stats: Record<string, { count: number }>): Record<string, number> {
+	return Object.fromEntries(Object.entries(stats).map(([name, stat]) => [name, stat.count]));
+}
+
+it("seeds frecency for v6 usage rows so a recent command outranks an older, more frequent one", async () => {
+	const path = dbPath();
+	const now = Math.floor(Date.now() / 1000);
+	const legacy = new Database(path);
+	legacy.run(`
+		CREATE TABLE command_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL);
+		CREATE TABLE hint_usage (name TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL);
+		CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+		INSERT INTO schema_version (version) VALUES (6);
+	`);
+	legacy
+		.prepare("INSERT INTO command_usage (name, count, last_used_at) VALUES (?, ?, ?)")
+		.run("old", 20, now - 90 * 86_400);
+	legacy.prepare("INSERT INTO command_usage (name, count, last_used_at) VALUES (?, ?, ?)").run("recent", 2, now);
+	legacy.close();
+
+	const storage = await AgentStorage.open(path);
+	const migrated = storage.listUsage("command");
+	expect(usageCounts(migrated)).toEqual({ old: 20, recent: 2 });
+	expect(migrated.recent!.frecency).toBeGreaterThan(migrated.old!.frecency);
+
+	// A fresh use of the old command lifts it above one that was used twice today.
+	storage.recordUsage("command", "old");
+	storage.recordUsage("command", "old");
+	const bumped = storage.listUsage("command");
+	expect(bumped.old!.frecency).toBeGreaterThan(bumped.recent!.frecency);
+});
+
 it("accumulates per-name usage counts per kind and survives a reopen", async () => {
 	const path = dbPath();
 	const storage = await AgentStorage.open(path);
@@ -83,15 +115,15 @@ it("accumulates per-name usage counts per kind and survives a reopen", async () 
 	storage.recordUsage("command", "skill:review");
 	storage.recordUsage("hint", "agents");
 	// Kinds are separate namespaces: hint gestures never skew command ranking.
-	expect(storage.listUsage("command")).toEqual({ model: 2, "skill:review": 1 });
-	expect(storage.listUsage("hint")).toEqual({ agents: 1 });
+	expect(usageCounts(storage.listUsage("command"))).toEqual({ model: 2, "skill:review": 1 });
+	expect(usageCounts(storage.listUsage("hint"))).toEqual({ agents: 1 });
 
 	// Counts are a cross-session contract: a fresh handle must see them.
 	AgentStorage.close();
 	const reopened = await AgentStorage.open(path);
 	reopened.recordUsage("command", "model");
-	expect(reopened.listUsage("command")).toEqual({ model: 3, "skill:review": 1 });
-	expect(reopened.listUsage("hint")).toEqual({ agents: 1 });
+	expect(usageCounts(reopened.listUsage("command"))).toEqual({ model: 3, "skill:review": 1 });
+	expect(usageCounts(reopened.listUsage("hint"))).toEqual({ agents: 1 });
 });
 
 // An omp start must not fail because another omp process holds agent.db's write lock: a start that

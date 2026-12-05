@@ -166,6 +166,29 @@ const USAGE_KINDS = ["command", "hint"] as const;
 /** Prepared statements for one `<kind>_usage` table. */
 type UsageStatements = { upsert: Statement; list: Statement };
 
+/** One counter key's persisted usage. */
+export interface UsageStat {
+	/** Total uses. */
+	count: number;
+	/** Sum of {@link frecencyWeight} over every use; higher ranks earlier. */
+	frecency: number;
+}
+
+/** A use loses half its frecency weight per half-life relative to newer uses. */
+const FRECENCY_HALF_LIFE_SEC = 7 * 24 * 60 * 60;
+/** Fixed reference time (2026-01-01T00:00:00Z) all stored frecency sums are scaled to. */
+const FRECENCY_EPOCH_SEC = 1_767_225_600;
+
+/**
+ * Weight of one use at `epochSec`. Stored frecency is the sum of these weights,
+ * i.e. an exponentially decayed use count scaled by the same factor for every
+ * key, so comparing stored sums ranks keys by decayed count without any decay
+ * pass on read or write.
+ */
+export function frecencyWeight(epochSec: number): number {
+	return 2 ** ((epochSec - FRECENCY_EPOCH_SEC) / FRECENCY_HALF_LIFE_SEC);
+}
+
 type AgentConnection = {
 	db: Database;
 	identity: SqliteFileIdentity;
@@ -183,7 +206,7 @@ type AgentConnection = {
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -334,10 +357,10 @@ ON CONFLICT(model_key) DO UPDATE SET
 		const table = `${kind}_usage`;
 		return {
 			upsert: prepare(
-				`INSERT INTO ${table} (name, count, last_used_at) VALUES (?, 1, ${SQLITE_NOW_EPOCH})
-ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}`,
+				`INSERT INTO ${table} (name, count, last_used_at, frecency) VALUES (?, 1, ${SQLITE_NOW_EPOCH}, ?)
+ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}, frecency = ${table}.frecency + excluded.frecency`,
 			),
-			list: prepare(`SELECT name, count FROM ${table}`),
+			list: prepare(`SELECT name, count, frecency FROM ${table}`),
 		};
 	}
 
@@ -489,6 +512,24 @@ CREATE TABLE settings (
 			using clearBackfillStmt = db.prepare("DELETE FROM meta WHERE key = ?");
 			clearBackfillStmt.run(MODEL_PERF_BACKFILL_KEY);
 		}
+		if (fromVersion < 7) {
+			this.#migrateUsageFrecency(db);
+		}
+	}
+
+	/** v6 → v7: add `frecency` to the usage tables, seeding each row as if every use happened at its last use. */
+	#migrateUsageFrecency(db: Database): void {
+		const migrate = db.transaction(() => {
+			for (const kind of USAGE_KINDS) {
+				const table = `${kind}_usage`;
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency REAL NOT NULL DEFAULT 0`);
+				using rowsStmt = db.prepare(`SELECT name, count, last_used_at FROM ${table}`);
+				using updateStmt = db.prepare(`UPDATE ${table} SET frecency = ? WHERE name = ?`);
+				const rows = rowsStmt.all() as Array<{ name: string; count: number; last_used_at: number }>;
+				for (const row of rows) updateStmt.run(row.count * frecencyWeight(row.last_used_at), row.name);
+			}
+		});
+		migrate();
 	}
 
 	#migrateSchemaV4ToV5(db: Database): void {
@@ -681,13 +722,13 @@ FROM model_usage_legacy
 		}
 	}
 	/**
-	 * Records one use of `name`, bumping its count and last-used timestamp.
+	 * Records one use of `name`, bumping its count, frecency, and last-used timestamp.
 	 * Failures are logged, never thrown: usage counts are advisory.
 	 * @param name - Counter key, e.g. a canonical command name ("model", "skill:review") or hint id
 	 */
 	recordUsage(kind: UsageKind, name: string): void {
 		try {
-			this.#connection.usage[kind].upsert.run(name);
+			this.#connection.usage[kind].upsert.run(name, frecencyWeight(Date.now() / 1000));
 		} catch (error) {
 			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
 		}
@@ -713,15 +754,15 @@ FROM model_usage_legacy
 	}
 
 	/**
-	 * Gets usage counts of one kind; empty when the read fails.
-	 * @returns Counter key → use count
+	 * Gets usage stats of one kind; empty when the read fails.
+	 * @returns Counter key → use count and frecency
 	 */
-	listUsage(kind: UsageKind): Record<string, number> {
+	listUsage(kind: UsageKind): Record<string, UsageStat> {
 		try {
-			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string; count: number }>;
-			const counts: Record<string, number> = {};
-			for (const row of rows) counts[row.name] = row.count;
-			return counts;
+			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageStat>;
+			const stats: Record<string, UsageStat> = {};
+			for (const row of rows) stats[row.name] = { count: row.count, frecency: row.frecency };
+			return stats;
 		} catch (error) {
 			logger.warn("AgentStorage failed to list usage", { kind, error: String(error) });
 			return {};
