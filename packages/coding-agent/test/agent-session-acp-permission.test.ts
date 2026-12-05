@@ -1304,7 +1304,11 @@ it.each([true, false])("shows native edit patch locations with original case (pu
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
-	const settings = Settings.isolated({ "edit.mode": "apply_patch", "tools.approvalMode": "always-ask" });
+	const settings = Settings.isolated({
+		"edit.mode": "apply_patch",
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { edit: "prompt" },
+	});
 	const registry = new ModelRegistry(auth);
 	const runner = new ExtensionRunner(
 		[],
@@ -1333,7 +1337,13 @@ it.each([true, false])("shows native edit patch locations with original case (pu
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("HelloWorld5.txt") }]);
 	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
-	if (published) expect(bridge.requests[0]).not.toHaveProperty("title");
+	if (published) {
+		expect(bridge.requests[0]).not.toHaveProperty("title");
+		const urlInput = "*** Begin Patch\n*** Update File: local:/plan.md\n@@\n-old\n+new\n*** End Patch\n";
+		await expect(run("edit", { input: urlInput }, { id: "edit-url", ctx: context })).rejects.toThrow();
+		expect(bridge.requests).toHaveLength(2);
+		expect(bridge.requests[1]!.locations).toEqual([]);
+	}
 });
 
 it("gives an unpublished mounted write permission fallback metadata", async () => {

@@ -627,7 +627,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
 													}
 												: {}),
-											...(editLocations.length ? { locations: editLocations } : {}),
+											...(this.tool instanceof EditTool ? { locations: editLocations } : {}),
 										},
 										options,
 										combinedSignal,
