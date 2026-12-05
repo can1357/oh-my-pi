@@ -406,9 +406,9 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			for (const child of node.children) {
 				const line = currentLine(child);
 				if (!line) continue;
-				// A branch ending on the split itself goes on nowhere: it is the split's own row, not a branch leaving.
-				const onward = node.children.filter(other => !(other.kind === "leaf" && other.at === node.at));
-				parting.set(node.at, onward.length);
+				// Every branch meeting here counts, the current one ending on the split itself too: one abandoned
+				// continuation beside it still shows (two branches, a stub).
+				parting.set(node.at, node.children.length);
 				return { ...node, children: [line] };
 			}
 			return undefined;
