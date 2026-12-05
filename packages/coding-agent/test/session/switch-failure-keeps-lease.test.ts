@@ -10,7 +10,8 @@
  * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
  * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
  * After a refused reload of a journal that a writer without the lease replaced with another session, the next write
- * leaves the replacement untouched and moves to a sibling.
+ * leaves the replacement untouched and moves to a sibling, also when a switch nested in a reload found it replaced
+ * and the reload commits after that switch rolled back.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fsp from "node:fs/promises";
@@ -594,6 +595,59 @@ describe("switchSession failure keeps the current session's lease", () => {
 			reloaded: false,
 			ownedBefore: true,
 			sessionIdAfterRollback: currentId,
+			replacementUnchanged: true,
+			notices: [{ reason: "open-elsewhere", from: currentFile, to: writtenTo }],
+			entryInSibling: true,
+		});
+	});
+
+	it("moves the next write to a sibling when a reload's nested switch found the journal replaced", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-replaced-nested-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentFile = session.sessionFile!;
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const other = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const replacement = await Bun.file(other.file).text();
+
+		// The session-switch reconciler runs inside the reload, which holds the session's claim detached. On its first
+		// call it writes, which claims the session again, then starts a switch to another project's session that takes
+		// that second claim and waits in `onCwdChange`. A writer without the lease replaces the journal there; the
+		// switch is refused and rolls back, and only then does the reload commit.
+		const gate = gatedHook<boolean>();
+		let nested: Promise<boolean> | undefined;
+		session.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			session.sessionManager.appendMessage({ role: "user", content: "during the reload", timestamp: Date.now() });
+			nested = session.switchSession(target.file, { onCwdChange: gate.hook });
+			await gate.reached;
+			const staged = `${currentFile}.replacing`;
+			await Bun.write(staged, replacement);
+			await fsp.rename(staged, currentFile);
+			gate.answer(false);
+			await nested;
+		});
+		const notices: SessionPersistenceNotice[] = [];
+		session.sessionManager.onPersistenceNotice(notice => notices.push(notice));
+		const reloaded = await session.switchSession(currentFile);
+		const nestedSwitched = await nested;
+		session.sessionManager.appendMessage({ role: "user", content: "after the reload", timestamp: Date.now() });
+		const writtenTo = session.sessionFile!;
+		const writtenText = await Bun.file(writtenTo).text();
+
+		expect({
+			reloaded,
+			nestedSwitched,
+			replacementUnchanged: (await Bun.file(currentFile).text()) === replacement,
+			notices: notices.map(({ reason, from, to }) => ({ reason, from, to })),
+			entryInSibling: writtenTo !== currentFile && writtenText.includes("after the reload"),
+		}).toEqual({
+			reloaded: true,
+			nestedSwitched: false,
 			replacementUnchanged: true,
 			notices: [{ reason: "open-elsewhere", from: currentFile, to: writtenTo }],
 			entryInSibling: true,
