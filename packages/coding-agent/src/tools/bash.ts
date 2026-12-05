@@ -34,7 +34,7 @@ import {
 	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger, prompt, sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import {
 	compileNotifyPattern,
@@ -701,7 +701,7 @@ const ENDED_BY_EXIT_NOTICE = "[ended by exit/errexit]";
 function formatDirenvFailureNotice(failure: DirenvLoadFailure): string {
 	return prompt
 		.render(bashDirenvFailureTemplate, {
-			envrc: shortenPath(failure.envrc),
+			envrc: sanitizeText(shortenPath(failure.envrc)),
 			timeoutSeconds: failure.type === "timeout" ? Math.max(1, Math.round(failure.timeoutMs / 1000)) : undefined,
 		})
 		.trim();

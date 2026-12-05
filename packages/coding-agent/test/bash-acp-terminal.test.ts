@@ -131,6 +131,16 @@ describe("BashTool ACP terminal routing", () => {
 		expect(text).not.toContain(os.homedir());
 	});
 
+	it("strips terminal control bytes from the .envrc path in the direnv notice", async () => {
+		const envrc = "/repo\r\x1b[2Kevil/.envrc";
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({ type: "failed", envrc });
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const text = textOf(await tool.execute("call-direnv-ctrl", { command: "echo ran" }));
+		expect(text).not.toContain("\r");
+		expect(text).not.toContain("\x1b");
+		expect(text).toContain("evil/.envrc");
+	});
+
 	it("passes the live session identity on every run and blanks the file once unpersisted", async () => {
 		const { bridge, createSpy } = acpTerminal();
 		let sessionId = "session-a";
