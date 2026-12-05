@@ -39,6 +39,8 @@ const NAME_SEPARATOR_RE = /[-_.]+/;
 // A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
+// Generated credentials are printable ASCII; this also rejects whitespace and unspaced non-Latin prose.
+const TOKEN_CHARS_RE = /^[\x21-\x7e]+$/;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
 export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
@@ -97,7 +99,7 @@ export function detectPastedSecrets(text: string): DetectedSecretSpan[] {
 function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	const value = text.trim();
 	const length = value.length;
-	if (length < 20 || length > 512 || /\s/.test(value)) return;
+	if (length < 20 || length > 512 || !TOKEN_CHARS_RE.test(value)) return;
 	if (
 		PLACEHOLDER_RE.test(value) ||
 		NON_SECRET_TOKEN_RE.test(value) ||
