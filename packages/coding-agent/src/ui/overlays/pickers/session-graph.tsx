@@ -29,6 +29,8 @@ export interface SessionGraphRow {
 	readonly shape: SessionFamilyShape;
 	/** A split of the family's conversation, drawn hollow and not picked; else a session to resume. */
 	readonly split?: boolean;
+	/** A short dashed fork off the node: branches leave here that the graph does not draw. */
+	readonly stub?: boolean;
 	/** What it goes by in the family: a leaf's branch, a split's closest prompt (see the picker). */
 	readonly title: string;
 	/** What made the session a fork; none for the family's root. */
@@ -44,10 +46,12 @@ export interface SessionGraphProps {
 	readonly selected: () => string | undefined;
 	/** A click picks the session, a double-click resumes it. */
 	readonly onPick: (path: string, activate: boolean) => void;
+	/** Split rows take clicks too (a split is a point to go to, as in `/tree` and `/rewind`). */
+	readonly pickSplits?: boolean;
 }
 
 /** The lane pieces of one row: rails past it, its node with the line into and out of it, and the forks it opens. */
-function laneParts(shape: SessionFamilyShape, current: boolean, split: boolean): JSXNode[] {
+function laneParts(shape: SessionFamilyShape, current: boolean, split: boolean, stub: boolean): JSXNode[] {
 	const node = shape.cells.indexOf("node");
 	const color = (lane: number): string => `c${lane % GRAPH_COLORS}`;
 	const parts: JSXNode[] = [];
@@ -58,6 +62,8 @@ function laneParts(shape: SessionFamilyShape, current: boolean, split: boolean):
 		else if (cell === "tee" || cell === "corner")
 			parts.push(<el key={`fork${lane}`} tag="div" class={`sg-fork l${node} w${lane - node} ${color(lane)}`} />);
 	});
+	if (stub && node + 1 < GRAPH_LANES)
+		parts.push(<el key="stub" tag="div" class={`sg-fork stub l${node} w1 ${color(node + 1)}`} />);
 	if (node < GRAPH_LANES) {
 		if (shape.depth > 0) parts.push(<el key="top" tag="div" class={`sg-top l${node} ${color(node)}`} />);
 		if (shape.below[node]) parts.push(<el key="bot" tag="div" class={`sg-bot l${node} ${color(node)}`} />);
@@ -78,7 +84,10 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 		<el key="graph-rows" tag="div" class="sg" role="omp.picker.sessions.graph">
 			{() => {
 				const rows = props.rows();
-				const lanes = Math.min(GRAPH_LANES, Math.max(1, ...rows.map(row => row.shape.cells.length)));
+				const lanes = Math.min(
+					GRAPH_LANES,
+					Math.max(1, ...rows.map(row => row.shape.cells.length + (row.stub ? 1 : 0))),
+				);
 				const selected = props.selected();
 				return rows.map(row => {
 					const node = row.shape.cells.indexOf("node");
@@ -86,9 +95,9 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 						<el
 							key={`session-${row.id}`}
 							tag="div"
-							class={`sg-row c${node % GRAPH_COLORS}${row.split ? " split" : row.path === selected ? " sel" : ""}`}
+							class={`sg-row c${node % GRAPH_COLORS}${row.split ? " split" : ""}${row.split && props.pickSplits ? " pick" : ""}${row.path === selected ? " sel" : ""}`}
 							title={row.detail ? `${row.title} · ${row.detail}` : row.title}
-							{...(row.split
+							{...(row.split && !props.pickSplits
 								? {}
 								: {
 										actions: { click: PICK_ACT, dblclick: RESUME_ACT },
@@ -98,7 +107,7 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 									})}
 						>
 							<el key="lanes" tag="div" class={`sg-lanes n${lanes}`}>
-								{laneParts(row.shape, row.current, row.split === true)}
+								{laneParts(row.shape, row.current, row.split === true, row.stub === true)}
 							</el>
 							{row.badge ? <el key="badge" tag="span" class="sg-badge" text={row.badge} /> : null}
 							<el key="sum" tag="span" class="sg-sum">

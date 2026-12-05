@@ -1,5 +1,5 @@
 import type { SessionForkTrigger } from "../../../session/session-entries";
-import type { FamilyTreeNode } from "./session-families";
+import type { ConversationNode } from "../../../session/conversation-tree";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
@@ -43,7 +43,7 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 }
 
 /** Reads a fork family's conversation tree from its sessions' paths, root first (see `readFamilyTree`). */
-export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<FamilyTreeNode | undefined>;
+export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<ConversationNode | undefined>;
 
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;
