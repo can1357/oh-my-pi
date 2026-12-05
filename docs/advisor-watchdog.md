@@ -256,7 +256,7 @@ While a reply could be the final one, the working row reads `Writing reply…`; 
 
 When the waits end:
 
-- A note at or above `advisor.continueSeverity` replaces the reply before you see it. The agent gets the notes and writes one standalone reply (`Revising reply…`), which is not reviewed again. The draft stays in the session and in the model's context, and the transcript folds it to "Draft replaced after review".
+- A note at or above `advisor.continueSeverity` replaces the reply before you see it. The agent gets the notes and writes one standalone reply (`Revising reply…`), which is not reviewed again. The draft stays in the session and in the model's context, and the transcript folds it to "Draft replaced after review". If the rewrite never completes (an interrupt, a provider error), the draft shows as written instead.
 - Otherwise the reply shows as written, and the notes follow as cards.
 
 Each advisor's deadline stands alone: a review still running when its own wait ends is cancelled, and nothing it would say counts or wakes the agent later. Its updates go to the advisor's next review. An interrupt, input you queue while the reply is under review, an advisor failure or quota pause, a session switch, or the run ending shows the reply as written. Plan mode, a headless drain, the run after an interrupt, and ACP clients that defer agent-started turns never hold a reply.

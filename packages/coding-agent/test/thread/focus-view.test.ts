@@ -120,6 +120,7 @@ function focusHarness(): FocusHarness {
 	const main = {
 		isStreaming: false,
 		agent: { state: { streamMessage: null } },
+		shownStreamMessage: null,
 		subscribe: () => () => {},
 		settleInFlightMessagePersistence: async () => {},
 		activeToolExecutionUpdates: () => [],

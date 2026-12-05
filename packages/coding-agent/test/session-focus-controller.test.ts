@@ -16,6 +16,7 @@ function makeSessionStub(opts: StubOptions = {}) {
 		isStreaming: opts.isStreaming ?? false,
 		runStartedAt: undefined as number | undefined,
 		agent: { state: { streamMessage: null } },
+		shownStreamMessage: null,
 		subscribe(fn: Listener) {
 			listener = fn;
 			return () => {
