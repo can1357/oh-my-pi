@@ -125,7 +125,7 @@ describe("SessionMaintenance.contextFitsModel", () => {
 	});
 
 	it("does not charge a candidate whose cold session rebuilds its own reasoning out of the request", () => {
-		const copilot = { ...getBundledModel<"openai-responses">("github-copilot", "gpt-5.4"), contextWindow: 2_000 };
+		const copilot = { ...getBundledModel<"openai-responses">("github-copilot", "gpt-5.2"), contextWindow: 2_000 };
 		const turn = responsesTurn(copilot, "Important conclusion.", 1);
 		// A connection-bound host starts cold until its first response; a warm one replays the reasoning.
 		expect(maintenance([turn], { providerSessionState: new Map() }).contextFitsModel(copilot)).toBe(true);

@@ -254,7 +254,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output: `sources`, `requestId`.
    - **Parallel** — `packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`
       - Availability: always available and first in the automatic chain, using authenticated search when configured and the credential-free MCP otherwise. A configured credential that fails to resolve errors instead of downgrading to the MCP.
-      - Querying: authenticated requests POST `https://api.parallel.ai/v1beta/search` with `objective`, one search query, `mode:"fast"`, `excerpts.max_chars_per_result:10000`, and beta header `search-extract-2025-10-10`. Domain filters and `after:`/recency map to `source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://search.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
+      - Querying: authenticated requests POST `https://api.parallel.ai/v1/search` with `objective`, one required search query, `mode:"fast"`, and `max_chars_total:100000`. Domain filters and `after:`/recency map to `advanced_settings.source_policy`; explicit `after:` wins. Keyless requests call `web_search` at `https://mcp.parallel.ai/mcp` with only `objective` and `search_queries`, retaining query operators and a recency-derived date hint; no session or model identifiers are sent. The client identifies as `omp/<version>`.
       - There is no provider fan-out here despite the name; the current adapter always sends a one-element `search_queries` array.
       - `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..40`, default `10`.
       - Output: `sources`, `requestId`.
@@ -332,7 +332,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Tavily result count: default `5`, max `20` (`packages/coding-agent/src/web/search/providers/tavily.ts`).
 - Firecrawl result count: default `10`, max `100` (`packages/coding-agent/src/web/search/providers/firecrawl.ts`).
 - Kimi result count: default `10`, max `20`; request timeout field fixed to `30` seconds (`packages/coding-agent/src/web/search/providers/kimi.ts`).
-- Parallel result count: default `10`, max `40`; per-result excerpt cap `10_000` chars (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
+- Parallel result count: default `10`, max `40`; excerpt budget `100_000` chars across all results (`packages/coding-agent/src/web/search/providers/parallel.ts`, `packages/coding-agent/src/web/parallel.ts`).
 - Kagi result count: default `10`, max `40` (`packages/coding-agent/src/web/search/providers/kagi.ts`).
 - SearXNG result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/searxng.ts`).
 - OpenAI API local sources/citations cap: `num_search_results` before `limit`, default `10`, max `100`; the count is not sent upstream (`packages/coding-agent/src/web/search/providers/openai.ts`).

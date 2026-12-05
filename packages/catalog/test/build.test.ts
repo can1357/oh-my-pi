@@ -515,7 +515,12 @@ describe("resolved compat detection", () => {
 		[grok("grok-build"), effortOmitted],
 		[grok("grok-code-fast-1", "xai"), effortOmitted],
 		[{ ...grok("grok-build"), compat: { supportsReasoningEffort: true } }, { supportsReasoningEffort: true }],
-		[{ ...grok("grok-build"), ...hosts.openai }, { supportsReasoningEffort: true }],
+		// The dial is Grok lineage: a relay or custom gateway inherits it.
+		[{ ...grok("grok-code-fast-1"), ...hosts.openrouter }, effortOmitted],
+		[
+			{ ...grok("x-ai/grok-4.6"), provider: "my-gateway", baseUrl: GATEWAY },
+			{ reasoningEffortMap: { minimal: "low" } },
+		],
 	];
 
 	const label = ({ api, provider, id, baseUrl, reasoning, compat }: ModelSpec) =>

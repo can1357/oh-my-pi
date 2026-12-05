@@ -236,10 +236,18 @@ export interface TspCommonProps {
 	 * same one so it resizes instead of swapping.
 	 */
 	motionKey?: string;
+	/**
+	 * The part a block of `main` plays in a transcript (Tern's chat capabilities). `note` is a note on the work
+	 * block before it: it folds into that block's work run without counting as a step.
+	 */
+	chatPart?: TspChatPart;
 }
 
 /** A {@link TspCommonProps.mark}. */
 export type TspMark = "pick" | "drop";
+
+/** A {@link TspCommonProps.chatPart}. */
+export type TspChatPart = "prompt" | "reply" | "thought" | "note" | "working" | "hud" | "queue" | "welcome" | "notice";
 
 export type TspWrap = "word" | "char" | "none";
 export type TspTruncate = "end" | "start" | "middle";
@@ -406,7 +414,10 @@ export interface TspMarkdownProps {
 	text?: string;
 	/** The tail is still arriving. */
 	stream?: boolean;
-	/** Literal runs drawn as these spans wherever they occur in prose (a sent prompt's chip tokens). */
+	/**
+	 * Inline marks (a sent prompt's chip tokens, fleet mentions): each drawn over its `from`/`to` range
+	 * of `text` when given, else wherever its literal run occurs in prose. Ranged marks never overlap.
+	 */
 	marks?: readonly TspSpan[];
 }
 /** A comment drawn on a {@link TspDocProps} document, anchored to a quote of its source. */

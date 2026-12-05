@@ -1,4 +1,4 @@
-Hashline patches. Use only lines visible in latest `read`/`search`; elisions are unseen.
+Hashline patches. Use only lines visible in latest `read`/`grep`; elisions are unseen.
 
 ```text
 *** Begin Patch

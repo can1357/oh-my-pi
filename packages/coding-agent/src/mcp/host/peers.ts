@@ -20,7 +20,7 @@ import {
 	subscriptionIdOf,
 } from "../protocol";
 import { type MCPInitializeResult, MCPNotificationMethods, type MCPRequestOptions } from "../types";
-import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
+import type { McpEra, McpServerSpec, McpStdioSpec, McpUpstreamExit } from "./contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "./http-upstream";
 import { openLegacySession, parseInitializeResult } from "./legacy-session";
 import type {
@@ -42,9 +42,10 @@ type Upstream = StdioUpstream | HttpUpstream | SseUpstream;
 const PROBE_TIMEOUT_MS = 30_000;
 /**
  * How long a server that answered `initialize` may still answer the
- * `server/discover` written after it. A server of both eras answers both; the
- * modern answer wins. A handshake-era server that refuses the method or
- * ignores it is classified from the `initialize` session instead.
+ * `server/discover` written after it. A server of both eras that answers both
+ * on one connection is modern. One that refuses the method may pin its era to
+ * the first request, so a fresh process is asked `server/discover` first; one
+ * that ignores it is classified from the `initialize` session.
  */
 const PROBE_DISCOVER_GRACE_MS = 250;
 
@@ -898,10 +899,19 @@ function eraOfDiscoverError(error: unknown): McpEra | undefined {
  * Probe a subprocess with `initialize` first: the handshake era requires it as
  * the very first request — strict servers such as rmcp exit on anything else —
  * and `server/discover`, asked only once the handshake is done, names the
- * modern ones.
+ * modern ones. A server that refuses that late `server/discover` as an unknown
+ * method may still be of both eras with the era pinned by the first request,
+ * as the TypeScript SDK v2's `serveStdio` does; a second process asked
+ * `server/discover` first settles it.
  */
-async function probeStdio(upstream: StdioUpstream, deps: McpPeerDeps, signal: AbortSignal): Promise<McpProbeResult> {
+async function probeStdio(
+	spec: McpStdioSpec,
+	upstream: StdioUpstream,
+	deps: McpPeerDeps,
+	signal: AbortSignal,
+): Promise<McpProbeResult> {
 	upstream.onRequest = legacyRequestHandler(deps);
+	const started = performance.now();
 	await upstream.connect(deps.spawn, signal);
 	const initialized = await outcomeOf(openLegacySession(upstream, signal));
 	if ("error" in initialized) {
@@ -916,15 +926,53 @@ async function probeStdio(upstream: StdioUpstream, deps: McpPeerDeps, signal: Ab
 		}
 		throw initialized.error;
 	}
+	const startupMs = performance.now() - started;
 	const discovered = await Promise.race([
 		outcomeOf(upstream.request("server/discover", { _meta: requestMeta() }, { signal })),
 		Bun.sleep(PROBE_DISCOVER_GRACE_MS).then(() => undefined),
 	]);
-	if (discovered && !("error" in discovered)) {
+	if (!discovered) return { era: "legacy", discover: legacyDiscover(initialized.value) };
+	if ("error" in discovered) {
+		const refused =
+			discovered.error instanceof MCPTransportError && discovered.error.rpc?.code === MCPErrorCode.MethodNotFound;
+		if (refused) {
+			await upstream.close();
+			const result = await discoverFirst(spec, deps, signal, 2 * startupMs + PROBE_DISCOVER_GRACE_MS);
+			if (result) return { era: "modern", discover: result };
+		}
+	} else {
 		const result = discoverResultOf(discovered.value);
 		if (result) return { era: "modern", discover: result };
 	}
 	return { era: "legacy", discover: legacyDiscover(initialized.value) };
+}
+
+/**
+ * Ask a fresh process `server/discover` as its first request, within `boundMs`
+ * (scaled from how long the first process took to answer `initialize`).
+ * Undefined when the server exits, refuses, stays silent, or does not list
+ * 2026-07-28, or when the probe's own time bound runs out meanwhile: the
+ * handshake-era verdict the first process earned stands. Only a cancellation
+ * of `signal` throws.
+ */
+async function discoverFirst(
+	spec: McpStdioSpec,
+	deps: McpPeerDeps,
+	signal: AbortSignal,
+	boundMs: number,
+): Promise<MCPDiscoverResult | undefined> {
+	const upstream = new StdioUpstream(spec);
+	const bounded = AbortSignal.any([signal, AbortSignal.timeout(boundMs)]);
+	try {
+		await upstream.connect(deps.spawn, bounded);
+		return discoverResultOf(await upstream.request("server/discover", { _meta: requestMeta() }, { signal: bounded }));
+	} catch (error) {
+		const expired = signal.reason instanceof DOMException && signal.reason.name === "TimeoutError";
+		if (signal.aborted && !expired) throw error;
+		return undefined;
+	} finally {
+		await upstream.close();
+	}
 }
 
 /** The HTTP status behind a failed modern POST, whether or not its body was a JSON-RPC error. */
@@ -991,7 +1039,7 @@ export const mcpUpstreams: McpUpstreams = {
 		const probeSignal = signal ? AbortSignal.any([signal, bound]) : bound;
 		const stdio = spec.transport === "stdio" ? new StdioUpstream(spec) : undefined;
 		try {
-			if (stdio) return await probeStdio(stdio, deps, probeSignal);
+			if (stdio && spec.transport === "stdio") return await probeStdio(spec, stdio, deps, probeSignal);
 			if (spec.transport === "sse") return await probeHandshake(spec, deps, probeSignal);
 			return await probeHttp(spec, deps, probeSignal);
 		} catch (error) {

@@ -1984,6 +1984,13 @@ export interface DesktopDragResult {
    * [`DesktopFocusReturn`].
    */
   focusReturn?: DesktopFocusReturn
+  /**
+   * What the drag found about its outcome that it does not show by itself:
+   * on macOS, the value a web slider with no thumb position reads after the
+   * drag or after a press on its track at the path's end, and the
+   * straight-line value under the path's end when the two differ.
+   */
+  note?: string
 }
 
 /**

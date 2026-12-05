@@ -73,7 +73,11 @@ function setup(
 		collabGuest: { agentRegistry: agents, hubRemote: undefined },
 		focusAgentSession: options.focusAgent ?? (async () => {}),
 		session: {},
-		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => options.sessionFile ?? null },
+		sessionManager: {
+			getCwd: () => TEST_CWD,
+			getSessionId: () => "test-session",
+			getSessionFile: () => options.sessionFile ?? null,
+		},
 	} as unknown as InteractiveModeContext;
 	const controller = new SelectorController(ctx);
 	return {

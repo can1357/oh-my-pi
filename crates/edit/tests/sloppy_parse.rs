@@ -562,6 +562,35 @@ fn block_moves_link_to_the_cut_operation_without_copying_its_selector() {
 	}
 }
 
+#[tokio::test]
+async fn a_rejected_cut_does_not_leave_an_earlier_cut_available_to_paste() {
+	for rejected in [
+		"*** Cut Block: function second()\nnot a selector continuation",
+		"*** Find\n*** Cut",
+		"*** Find all\nfunction second() {}\n*** Cut",
+	] {
+		let workspace = Workspace::new(EditMode::Sloppy);
+		workspace.write(
+			"a.ts",
+			"function first() {}\nfunction second() {}\nfunction last() {}\nconst mark = 1;\n",
+		);
+		let input = format!(
+			"*** Edit File: a.ts\n*** Cut Block: function first()\n*** Find\nconst mark = 1;\n*** \
+			 Replace\nconst mark = 2;\n{rejected}\n*** Paste After Block: function last()\n"
+		);
+		let outcome = workspace
+			.apply_raw(&input, &DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{rejected}: {error}"));
+		assert_eq!(
+			workspace.read("a.ts").as_deref(),
+			Some("function first() {}\nfunction second() {}\nfunction last() {}\nconst mark = 2;\n"),
+			"{rejected}"
+		);
+		assert!(outcome.text.contains("nothing is cut"), "{rejected}: {}", outcome.text);
+	}
+}
+
 #[test]
 fn block_insertions_and_continued_selectors_render_copy_ready_payloads() {
 	let content = "/**\n * Keep.\n */\nfunction keep() {}\n/**\n * Drop.\n */\nfunction drop() {}\n";

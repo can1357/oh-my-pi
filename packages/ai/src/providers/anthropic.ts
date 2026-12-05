@@ -4196,11 +4196,11 @@ function buildParams(
 	const maxOutputTokens = anthropicOutputLimit(model);
 
 	// A caller-owned client's URL routes body betas; otherwise the effective URL.
-	const vertexRequestUrl =
+	const requestUrl =
 		(options?.client !== undefined ? injectedClientBaseUrl(options.client) : undefined) ?? effectiveBaseUrl;
 	// Vertex rawPredict carries control, on-demand and legacy replay betas in the body.
 	const bodyBetas: string[] = [];
-	if (isVertexRawPredictUrl(vertexRequestUrl)) {
+	if (isVertexRawPredictUrl(requestUrl)) {
 		bodyBetas.push(...resolveAnthropicControlBetas(model));
 		if ((compactionRequest || signedReplay) && !bodyBetas.includes(COMPACTION_BETA)) bodyBetas.push(COMPACTION_BETA);
 		if (legacyReplay && !compactionRequest && !bodyBetas.includes(LEGACY_COMPACTION_BETA)) {
@@ -4208,7 +4208,8 @@ function buildParams(
 		}
 	}
 
-	const diagnostics = claudeCodeTurn && claudeCodeDiagnostics(claudeCodeTurn);
+	// Only the first-party API accepts `diagnostics`; strict gateways reject unknown body fields (#21756).
+	const diagnostics = claudeCodeTurn && isOfficialAnthropicApiUrl(requestUrl) && claudeCodeDiagnostics(claudeCodeTurn);
 	// Canonical field order: model → messages → system → tools → metadata → max_tokens →
 	// thinking → context_management/compaction → output_config → diagnostics → stream.
 	const params: MessageCreateParamsStreaming = {
@@ -4238,7 +4239,7 @@ function buildParams(
 	const thinkingType = params.thinking?.type;
 	if (
 		model.compat.supportsSamplingParams &&
-		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(vertexRequestUrl)) &&
+		anthropicApiVersionAcceptsSamplingParams(resolveAnthropicApiVersion(requestUrl)) &&
 		(thinkingType === undefined || thinkingType === "disabled")
 	) {
 		if (options?.temperature !== undefined) params.temperature = options.temperature;
