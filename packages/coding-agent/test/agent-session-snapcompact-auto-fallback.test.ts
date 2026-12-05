@@ -218,6 +218,29 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 		}
 	});
 
+	it("hands a native failure the transport already retried to the next method instead of replaying it", async () => {
+		const harness = createHarness({
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			methodOrder: ["remote", "soft"],
+		});
+		const wait = mockSchedulerWaitWithClock();
+		harness.compact.mockRejectedValueOnce(
+			new compactionModule.NativeCompactionError(
+				new Error(
+					"Anthropic compaction failed: Connection error: connection lost after 12.5s, after the 5.7MB request body was written to the socket, before any response (ETIMEDOUT).",
+				),
+			),
+		);
+		harness.triggerThreshold();
+
+		const result = await harness.ended();
+		await harness.session.waitForIdle();
+		expect(result.action).toBe("context-full");
+		expect(harness.compact.mock.calls.map(call => call[0].settings.remoteEnabled)).toEqual([true, false]);
+		expect(wait).not.toHaveBeenCalled();
+	});
+
 	it("surfaces the Anthropic error when no preferred method remains", async () => {
 		const harness = createHarness({ provider: "anthropic", id: "claude-sonnet-4-6", methodOrder: ["remote"] });
 		const wait = mockSchedulerWaitWithClock();

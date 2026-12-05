@@ -6922,6 +6922,22 @@ export class SessionMaintenance {
 								break;
 							}
 
+							// Native lanes retry transient failures inside their own transport
+							// (the Anthropic provider loop, the V2 stream), so a failure that
+							// reaches here already spent that budget. Replaying the request
+							// multiplies it — on Anthropic, eleven more uploads per replay —
+							// while the next configured method is waiting (#21885). Remote as
+							// the last method keeps the same-candidate retry below.
+							if (error instanceof NativeCompactionError && hasMoreMethods) {
+								logger.warn("Provider-native auto-compaction failed, advancing to the next method", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								nativeCompactionFailure ??= { error, provider: candidate.provider };
+								lastError = nativeCompactionFailure.error;
+								break;
+							}
+
 							const retryAfterMs = this.#host.parseRetryAfterMsFromError(message);
 							// An input the summarizer cannot fit is deterministic: the same
 							// prompt fails identically every attempt, so the retry budget is
