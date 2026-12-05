@@ -69,6 +69,7 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
+import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
@@ -1721,7 +1722,7 @@ export class AcpAgent implements Agent {
 				if (!target) {
 					return { reports: [] };
 				}
-				const reports = await target.fetchUsageReports();
+				const reports = await requestUsageReports(target);
 				return { reports: reports ?? [] };
 			}
 			case "_omp/extensions": {
