@@ -5,6 +5,7 @@
 ### Fixed
 
 - The `diff` builtin accepts options between its two file operands, such as `diff -u --label a one.txt --label b -` ([#23186](https://github.com/can1357/oh-my-pi/pull/23186) by [@alphastorm](https://github.com/alphastorm))
+- Fixed Windows `computer` clicks on a WPF button behind other windows being refused or rerun in takeover: unless another window covers the point, the click runs the button's `Click` through its default action and leaves the window behind, as `press()` does ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.7.0] - 2026-12-15
 
@@ -147,10 +148,6 @@
 - Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
-
-### Fixed
-
-- Fixed Windows `computer` clicks on a WPF button behind other windows being refused or rerun in takeover: unless another window covers the point, the click runs the button's `Click` through its default action and leaves the window behind, as `press()` does
 
 ## [19.4.5] - 2026-12-05
 
