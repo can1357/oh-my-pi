@@ -4401,7 +4401,7 @@ function toWellFormedDeep(value: unknown): unknown {
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
 			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
 			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+			defineSchemaProperty(next, key, sanitized);
 		}
 		return changed ? next : value;
 	}
@@ -4872,7 +4872,8 @@ const ANTHROPIC_TOOL_SCHEMA_STRING_FORMATS = new Set([
 	"uuid",
 ]);
 // Not `bash`: strict decoding fixes property order, dropping optional keys declared earlier.
-const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield"]);
+// `submit_judgment_answers`: per-question judgment answer tool, one property per question id (chat.ts).
+const ANTHROPIC_STRICT_TOOL_ALLOWLIST = new Set(["python", "edit", "find", "yield", "submit_judgment_answers"]);
 const MAX_ANTHROPIC_STRICT_TOOLS = 20;
 const MAX_ANTHROPIC_STRICT_OPTIONAL_PARAMETERS = 24;
 const MAX_ANTHROPIC_STRICT_UNION_PARAMETERS = 16;
@@ -4906,9 +4907,14 @@ function pickAnthropicEffectiveScalarType(schema: Record<string, unknown>): stri
 function mapSchemaRecord(record: Record<string, unknown>, fn: (value: unknown) => unknown): Record<string, unknown> {
 	const result: Record<string, unknown> = {};
 	for (const key in record) {
-		if (Object.hasOwn(record, key)) result[key] = fn(record[key]);
+		if (Object.hasOwn(record, key)) defineSchemaProperty(result, key, fn(record[key]));
 	}
 	return result;
+}
+
+/** Own data property, so a name such as `__proto__` is a key and not the prototype setter. */
+function defineSchemaProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** Normalize a schema node with the whitelist; explicit open maps are kept (strict demotes them). */
@@ -5027,8 +5033,11 @@ function foldAnthropicRootCombinators(schema: Record<string, unknown>): Record<s
 		// A key the root (or an earlier combinator) already declares keeps that declaration.
 		for (const [name, declarations] of declared) {
 			if (Object.hasOwn(properties, name)) continue;
-			properties[name] =
-				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations };
+			defineSchemaProperty(
+				properties,
+				name,
+				declarations.length === 1 ? declarations[0] : { [conjunctive ? "allOf" : "anyOf"]: declarations },
+			);
 		}
 	}
 
@@ -5148,19 +5157,19 @@ function normalizeAnthropicStrictSchemaNode(
 			const normalizedProperty = normalize(result.properties[propertyName]);
 			if (normalizedProperty === undefined) return undefined;
 			if (originalRequired.has(propertyName)) {
-				properties[propertyName] = normalizedProperty;
+				defineSchemaProperty(properties, propertyName, normalizedProperty);
 				required.push(propertyName);
 				continue;
 			}
 			if (budget.optionalRemaining > 0) {
 				budget.optionalRemaining--;
 				budget.optionalCount++;
-				properties[propertyName] = normalizedProperty;
+				defineSchemaProperty(properties, propertyName, normalizedProperty);
 				continue;
 			}
 			const nullableProperty = makeAnthropicNullableSchema(normalizedProperty, budget);
 			if (nullableProperty === undefined) return undefined;
-			properties[propertyName] = nullableProperty;
+			defineSchemaProperty(properties, propertyName, nullableProperty);
 			required.push(propertyName);
 		}
 		result.properties = properties;
@@ -5184,7 +5193,7 @@ function normalizeAnthropicStrictSchemaNode(
 			if (!Object.hasOwn(definitions, name)) continue;
 			const normalized = normalize(definitions[name]);
 			if (normalized === undefined) return undefined;
-			normalizedDefinitions[name] = normalized;
+			defineSchemaProperty(normalizedDefinitions, name, normalized);
 		}
 		result[defsKey] = normalizedDefinitions;
 	}
