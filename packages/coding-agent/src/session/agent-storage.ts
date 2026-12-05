@@ -217,7 +217,7 @@ type AgentConnection = {
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -534,7 +534,28 @@ CREATE TABLE settings (
 		}
 		if (fromVersion < 7) {
 			this.#migrateUsageFrecency(db);
+		} else if (fromVersion < 8) {
+			this.#repairUsageFrecencyAt(db);
 		}
+	}
+
+	/**
+	 * v7 → v8: an earlier v7 build added `frecency` as a sum of absolute exponentials and
+	 * no `frecency_at`. Such tables get the column and are reseeded like a v6 upgrade;
+	 * tables that already have it keep their decayed scores.
+	 */
+	#repairUsageFrecencyAt(db: Database): void {
+		const repair = db.transaction(() => {
+			for (const kind of USAGE_KINDS) {
+				const table = `${kind}_usage`;
+				using infoStmt = db.prepare(`PRAGMA table_info(${table})`);
+				const columns = infoStmt.all() as { name: string }[];
+				if (columns.some(column => column.name === "frecency_at")) continue;
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_at INTEGER NOT NULL DEFAULT 0`);
+				db.run(`UPDATE ${table} SET frecency = count, frecency_at = last_used_at, frecency_count = count`);
+			}
+		});
+		repair();
 	}
 
 	/**
