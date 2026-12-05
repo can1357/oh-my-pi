@@ -36,14 +36,15 @@ import type { OverlayLayers, Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import type {
-	AgentModelChange,
-	AgentModelSelectionState,
-	AgentSessionAdvisorOverview,
-	AgentSessionHandle,
-	AgentViewToolSchema,
-	TemporaryModelOptions,
-	ToolExecutionUpdateEvent,
+import {
+	type AgentModelChange,
+	type AgentModelSelectionState,
+	type AgentSessionAdvisorOverview,
+	type AgentSessionHandle,
+	type AgentViewToolSchema,
+	isAgentViewSession,
+	type TemporaryModelOptions,
+	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -546,7 +547,9 @@ export const SESSION_STATE_READERS: {
 	ircWakesPending: session => session.ircWakesPending,
 	hasPendingWake: session => session.hasPendingWake,
 	isPaused: session => session.agent.isPaused,
-	streamMessage: session => toWireData(session.agent.state.streamMessage),
+	// A held `advisor.syncEnd` reply stays off the wire: the mirror seeds what the session's listeners saw.
+	streamMessage: session =>
+		toWireData(isAgentViewSession(session) ? session.shownStreamMessage : session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
 	servingModel: session => toWireData(session.servingModel),
