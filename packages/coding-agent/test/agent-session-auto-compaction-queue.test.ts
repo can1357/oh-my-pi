@@ -23,6 +23,7 @@ import {
 	cfgCompactionThresholdTokens,
 	cfgContextPromotionEnabled,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { isAdvisorCard } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
@@ -356,6 +357,30 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await finish();
 		await session.waitForIdle();
 		expect(continueSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("preserves advisor advice queued while manual compaction is disconnected", async () => {
+		session.settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		setupManualCompaction({ interrupt: false });
+		const finish = await parkManualCompaction();
+
+		session.yieldQueue.enqueue("advisor", {
+			note: "compaction boundary fixture note",
+			severity: "concern",
+		});
+		expect(session.yieldQueue.has("advisor")).toBe(true);
+		await finish();
+		await session.waitForIdle();
+
+		const cards = session.agent.state.messages.filter(isAdvisorCard);
+		expect(cards).toHaveLength(1);
+		expect(cards[0].content).toContain("compaction boundary fixture note");
+		expect(session.yieldQueue.has("advisor")).toBe(false);
+		const persistedCards = session.sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "advisor");
+		expect(persistedCards).toHaveLength(1);
 	});
 
 	it("resumes the turn a manual compaction interrupted, with one agent-attributed nudge", async () => {
