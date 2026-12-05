@@ -186,6 +186,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	>(undefined);
 	let settleTimer: Timer | undefined;
 	let fuzzyTimer: Timer | undefined;
+	let settleCancelledForSelection = false;
 	const cancelSettle = (): void => {
 		clearTimeout(settleTimer);
 		clearTimeout(fuzzyTimer);
@@ -197,19 +198,26 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	onCleanup(() => {
 		alive = false;
 	});
-	/** Swaps a listing's full scan into `target` when it settles, unless the picker closed first. */
+	/** Replace the listing; its new search plan needs its own fuzzy scan for the active query. */
 	const adoptComplete = (
 		complete: Promise<readonly SessionSelectorEntry[]> | undefined,
-		target: (sessions: readonly SessionSelectorEntry[]) => void,
+		listingScope: "folder" | "all",
 	): void => {
 		void complete?.then(
 			sessions => {
-				if (alive) target(sessions);
+				const target = listingScope === "folder" ? folderSessions : global;
+				if (!alive || target.peek() === sessions) return;
+				batch(() => {
+					target.set(sessions);
+					if (scope() !== listingScope) return;
+					fuzzy.set(undefined);
+					if (!settleCancelledForSelection) scheduleSettle(query());
+				});
 			},
 			() => {},
 		);
 	};
-	adoptComplete(props.completeSessions, sessions => folderSessions.set(sessions));
+	adoptComplete(props.completeSessions, "folder");
 
 	const withEdits = (list: readonly SessionSelectorEntry[]): SessionSelectorEntry[] =>
 		list
@@ -359,6 +367,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const target = visible()[index];
 		if (!target || target.path === selectedPath()) return;
 		// The user picked a row: a late history/fuzzy merge must not reorder the list under it.
+		settleCancelledForSelection = true;
 		cancelSettle();
 		ensureWindow(index);
 		selectedPath.set(target.path);
@@ -379,6 +388,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		batch(() => {
 			search.set(line);
 			if (!changed) return;
+			settleCancelledForSelection = false;
 			fuzzy.set(undefined);
 			resetWindow(0);
 			scheduleSettle(line.text);
@@ -460,6 +470,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const switchScope = (next: "folder" | "all"): void => {
 		const prevSelected = selected()?.path;
 		cancelSettle();
+		settleCancelledForSelection = false;
 		batch(() => {
 			scope.set(next);
 			fuzzy.set(undefined);
@@ -492,12 +503,18 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			message.set({ kind: "loading", text: "Loading all projects…" });
 			try {
 				const listing = await props.loadAllSessions();
+				if (!alive) {
+					// The picker is gone, but its completion promise must still
+					// consume a late rejection.
+					void listing.complete?.catch(() => {});
+					return;
+				}
 				global.set(listing.sessions);
-				adoptComplete(listing.complete, sessions => global.set(sessions));
+				adoptComplete(listing.complete, "all");
 				message.set(undefined);
 			} catch (err) {
 				toggling = false;
-				showError(err);
+				if (alive) showError(err);
 				return;
 			}
 			toggling = false;
