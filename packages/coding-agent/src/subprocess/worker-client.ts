@@ -16,7 +16,7 @@ import {
 	WhichCachePolicy,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
-import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
@@ -239,7 +239,7 @@ export function workerEnvFromParent(overlay?: Record<string, string>): Record<st
 	}
 	// Inherited repo-location overrides must not reach a worker or the PTY
 	// daemons it hosts (issue #11082); an explicit overlay still wins below.
-	stripGitRepoLocationEnv(merged);
+	vcs.stripGitRepoLocationEnv(merged);
 	if (overlay) {
 		for (const key in overlay) merged[key] = overlay[key];
 	}

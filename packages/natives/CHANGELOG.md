@@ -8,8 +8,14 @@
 
 - `DesktopCapabilities.displayCount` is now `displayCount?: number`, absent while the backend cannot tell how many displays it can use; it was always a number ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Added
+
+- Added `vcs.resolveHooksDir`, `vcs.findPostCheckoutHook`, `vcs.stripGitRepoLocationEnv` and, on `vcs.runPostCheckoutHook`, a `{ hooksDir }` option that runs the hook in exactly that directory and an `outputTailBytes` option that keeps only the end of each output stream ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
+
 ### Fixed
 
+- On git older than 2.36, `vcs.runPostCheckoutHook` runs a hook without a `#!` line through `sh`, as git does, joins `PATH` with the platform separator, and keeps leading and trailing spaces in `core.hooksPath` ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
+- When `vcs.runPostCheckoutHook` runs the hook file itself, a relative `GIT_EXEC_PATH` is anchored on `PATH` and a built-in exec path that is not UTF-8 is left inherited, as commit hooks do ([#21070](https://github.com/can1357/oh-my-pi/pull/21070) by [@Dangerboi](https://github.com/Dangerboi)).
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed stale native addon caches never being reclaimed on Linux hosts running a systemd user session, such as most desktops and WSL
 - Fixed Wayland `capabilities()` reporting zero displays before the first capture; the count is now absent until known ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
