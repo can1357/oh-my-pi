@@ -841,7 +841,7 @@ pub struct Run {
 	pub started:           bool,
 	pub exit_trap_started: bool,
 	/// [`Script::default_path`](super::Script::default_path), cleared once the
-	/// run's direct lookup has used it.
+	/// run's direct lookup is done with it.
 	pub default_path:      bool,
 }
 

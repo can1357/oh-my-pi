@@ -254,9 +254,10 @@ pub struct Script {
 	/// for (a wrapper's operand): the lookup of the run's own command, outside
 	/// any `eval`, `source`, function or trap, searches `execvp`'s default
 	/// search path ([`crate::sys::DEFAULT_PATH`]) instead of the shell
-	/// variable, as `execvp` reads only the environment; on a Windows engine,
-	/// which has no such default, it changes nothing. `PATH` stays unset in
-	/// the child's environment.
+	/// variable, as `execvp` reads only the environment, unless the name has a
+	/// slash, which `execvp` runs as it stands; on a Windows engine, which has
+	/// no such default, it changes nothing. `PATH` stays unset in the child's
+	/// environment.
 	pub default_path:    bool,
 }
 

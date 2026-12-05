@@ -1466,7 +1466,7 @@ fn zsh_path_dirs(k: &mut Kernel, cx: &mut Cx<'_>, vp: &Vproc, name: &[u8]) -> bo
 /// glob stage already). `builtin`, `command` and `exec` resolve as builtins.
 /// The name after a modifier is not a wrapper's own program, so stripping
 /// one clears the run's mark for `execvp`'s default
-/// ([`default_path_lookup`]): that name keeps zsh's rule.
+/// ([`default_path_lookup`]): that name keeps the shell's own lookup.
 #[inline(never)]
 fn zsh_precommands(vp: &mut Vproc) {
 	let s = st(vp);
