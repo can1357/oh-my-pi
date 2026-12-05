@@ -75,8 +75,15 @@ import {
 	findSessionContinuation,
 	readFamilyTree,
 	readSessionInfo,
+	readSessionPaths,
 	type SessionInfo,
 } from "../../session/session-listing";
+import {
+	buildConversationTree,
+	type ConversationPath,
+	sessionConversationPaths,
+} from "../../session/conversation-tree";
+import { foldSessionFamilies } from "../view-model/overlays/session-families";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -1499,6 +1506,27 @@ export class SelectorController {
 			this.ctx.showStatus("No messages to branch from");
 			return;
 		}
+		// The map of branches: the session's own at once, then the sessions forked from it once read from disk.
+		const sessionManager = this.ctx.sessionManager;
+		const forest = sessionManager.getTree();
+		const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
+		const conversation = signal(buildConversationTree(ownPaths));
+		void this.#forkFamilyPaths().then(
+			family => {
+				if (family.length > 0) conversation.set(buildConversationTree([...ownPaths, ...family]));
+			},
+			err => logger.debug("Rewind map: fork family unavailable", { error: String(err) }),
+		);
+		const leavesUnder = new Map<string, number>();
+		const countLeaves = (node: SessionTreeNode): number => {
+			let count = leavesUnder.get(node.entry.id);
+			if (count === undefined) {
+				count = node.children.length === 0 ? 1 : node.children.reduce((sum, child) => sum + countLeaves(child), 0);
+				leavesUnder.set(node.entry.id, count);
+			}
+			return count;
+		};
+		for (const root of forest) countLeaves(root);
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
 			const done = () => overlay?.close();
@@ -1513,6 +1541,8 @@ export class SelectorController {
 						RewindSelector({
 							entries,
 							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
+							conversation,
+							branchCount: entryId => leavesUnder.get(entryId) ?? 1,
 							startAt,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native
@@ -1527,6 +1557,32 @@ export class SelectorController {
 				{ focus: layerDock },
 			);
 		});
+	}
+
+	/**
+	 * The current paths of the other sessions in this session's fork family (the rewinds, edits and retries made
+	 * from it or that it was made from, as `/resume` folds them), root first, then oldest first; none outside one.
+	 */
+	async #forkFamilyPaths(): Promise<ConversationPath[]> {
+		const sessionFile = this.ctx.sessionManager.getSessionFile();
+		if (!sessionFile) return [];
+		const listing = await SessionManager.listForPicker(
+			this.ctx.sessionManager.getCwd(),
+			this.ctx.sessionManager.getSessionDir(),
+			undefined,
+			cfgSessionWorktreeScope.get(this.ctx.settings),
+			this.ctx.settings,
+		);
+		const sessions = (await listing.complete) ?? listing.sessions;
+		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
+		const root = families.familyOf.get(sessionFile);
+		if (root === undefined) return [];
+		const created = (session: SessionInfo): number =>
+			session.path === root ? Number.NEGATIVE_INFINITY : (session.created ?? session.modified).getTime();
+		const members = sessions
+			.filter(session => session.path !== sessionFile && families.familyOf.get(session.path) === root)
+			.sort((a, b) => created(a) - created(b));
+		return readSessionPaths(members.map(session => session.path));
 	}
 
 	/**
