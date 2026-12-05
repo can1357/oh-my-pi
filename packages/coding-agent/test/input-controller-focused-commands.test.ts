@@ -1,11 +1,13 @@
 /**
- * Focused subagent views are chat-only, except for viewer-scoped commands: `/btw`
- * asks a side question about the focused transcript, `/copy` picks from it,
- * `/export` writes the focused agent's own transcript, `/jobs` lists the focused
- * agent's background jobs, `/usage` reports account-wide limits, and the model and
- * thinking controls (`/model`, `/effort`, their keys) and `/retry` act on the focused
- * agent's session. Everything else, and mutating forms such as `/usage reset` and
- * `/jobs kill`, still requires returning to main.
+ * Focused subagent views run the commands that act on the viewed session: `/btw`
+ * asks about the focused transcript, `/copy` picks from it, `/export` writes it,
+ * `/jobs` lists its background jobs, `/usage` reports account-wide limits, and the
+ * model and thinking controls (`/model`, `/effort`, their keys) and `/retry` act on
+ * it. Session reports (`/tools`, `/dump`, `/context`, `/session info`, `/stats`,
+ * `/trace`, `/share`, `/dirs`, `/todo`, `/advisor status`, `/memory view`,
+ * `/rename`, `/changelog`) run their text handler bound to the viewed session.
+ * Host-only, workspace-relocation, main-mode and mutating forms (`/compact`,
+ * `/usage reset`, `/jobs kill`, `/session delete`) still require returning to main.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -76,7 +78,7 @@ describe("focused subagent view slash commands", () => {
 			const t = await submitFocused(shortcut);
 			expect(t.view.resume).toHaveBeenCalledTimes(1);
 			expect(t.view.prompt).not.toHaveBeenCalled();
-			expect(t.editor.addToHistory).toHaveBeenCalledWith(shortcut);
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(shortcut);
 			expect(t.editor.text()).toBe("");
 			expect(t.ctx.withLocalSubmission).not.toHaveBeenCalled();
 		}
@@ -199,6 +201,79 @@ describe("focused subagent view slash commands", () => {
 			if (text.startsWith("/jobs")) expect(t.ctx.showStatus).toHaveBeenCalled();
 		},
 	);
+
+	it("answers /tools for the focused agent's session, not the main one", async () => {
+		const t = createFocused(
+			{
+				settings: {},
+				sessionManager: { getCwd: () => "/worker" },
+				getActiveToolNames: () => ["read"],
+				getAllToolNames: () => ["read"],
+				getToolCommandEntries: () => [],
+			},
+			{},
+			{
+				getActiveToolNames: () => ["bash"],
+				getAllToolNames: () => ["bash"],
+				getToolCommandEntries: () => [],
+			},
+		);
+		await t.submit("/tools");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("* read");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("dumps the focused agent's transcript with /dump, not the main one's", async () => {
+		const t = createFocused(
+			{
+				settings: {},
+				sessionManager: { getCwd: () => "/worker" },
+				formatSessionAsText: () => "focused transcript",
+				dumpLlmRequestToTmpDir: vi.fn(async () => undefined),
+			},
+			{},
+			{ formatSessionAsText: () => "main transcript" },
+		);
+		await t.submit("/dump");
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("focused transcript");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("toggles the focused agent's speed mode, leaving the main session alone", async () => {
+		const view = {
+			settings: {},
+			sessionManager: { getCwd: () => "/worker" },
+			isFastModeEnabled: () => false,
+			isUltrafastModeEnabled: () => false,
+			setFastMode: vi.fn(() => true),
+			setUltrafastMode: vi.fn(() => true),
+		};
+		const main = {
+			settings: {},
+			sessionManager: { getCwd: () => "/main" },
+			isFastModeEnabled: () => false,
+			isUltrafastModeEnabled: () => false,
+			setFastMode: vi.fn(() => true),
+			setUltrafastMode: vi.fn(() => true),
+		};
+		const t = createFocused(view, {}, main);
+
+		await t.submit("/fast");
+		expect(view.setFastMode).toHaveBeenCalledWith(true);
+		expect(main.setFastMode).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+
+		await t.submit("/ultrafast");
+		expect(view.setUltrafastMode).toHaveBeenCalledWith(true);
+		expect(main.setUltrafastMode).not.toHaveBeenCalled();
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
+
+	it("keeps /session delete gated to the main session, draft intact", async () => {
+		const t = await submitFocused("/session delete");
+		expect(t.editor.text()).toBe("/session delete");
+		expect(t.view.prompt).not.toHaveBeenCalled();
+	});
 
 	it("exports the viewed (focused) session rather than the main session", async () => {
 		const ctx = {

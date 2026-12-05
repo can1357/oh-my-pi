@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
@@ -19,9 +20,10 @@ import {
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { useTempAgentDir } from "./helpers/session-dirs-3";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -36,6 +38,9 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
 		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
+		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
+		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
+		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
 	});
 });
 
@@ -363,6 +368,106 @@ describe("ComposerPredictionController", () => {
 		expect(controller.choices).toBeUndefined();
 		await reply(2, "latest prediction");
 		expect(controller.choices).toEqual(["latest prediction"]);
+	});
+});
+
+describe("composer prediction history", () => {
+	const dirs = useTempAgentDir("omp-composer-prediction-history-");
+
+	function readOffers() {
+		using db = new Database(getHistoryDbPath(dirs.dir), { readonly: true });
+		return db
+			.query<
+				{
+					id: number;
+					session_id: string;
+					session_path: string;
+					turn_id: string;
+					text: string;
+					accepted: number;
+				},
+				[]
+			>(`
+			SELECT o.*, a.offer_id IS NOT NULL AS accepted
+			FROM composer_prediction_offers o LEFT JOIN composer_prediction_accepts a ON a.offer_id = o.id
+			ORDER BY o.id
+		`)
+			.all();
+	}
+
+	it("records the offered text and turn, linking only the alternative inserted", async () => {
+		const manager = SessionManager.create(dirs.cwd);
+		try {
+			const turnId = manager.appendMessage(createAssistantMessage("The change is ready."));
+			const prediction = await offer(
+				{ alternatives: true, sessionManager: manager },
+				'1. "Run the tests"\n2. Show the diff',
+			);
+			prediction.paint();
+			prediction.paint();
+			prediction.accept(1);
+			prediction.accept(1);
+
+			const provenance = {
+				id: expect.any(Number),
+				session_id: manager.getSessionId(),
+				session_path: manager.getSessionFile()!,
+				turn_id: turnId,
+			};
+			const visible = [
+				{ ...provenance, text: "Run the tests", accepted: 0 },
+				{ ...provenance, text: "Show the diff", accepted: 1 },
+			];
+			expect(readOffers()).toEqual(visible);
+
+			prediction.controller.cancel();
+			const nextTurnId = manager.appendMessage(createAssistantMessage("The review is ready."));
+			const hidden = await offer({ sessionManager: manager }, "Commit it", "I want to change something");
+			hidden.controller.cancel();
+			expect(readOffers()).toEqual(visible);
+
+			const next = await offer({ sessionManager: manager }, "Run the tests");
+			next.paint();
+			next.controller.cancel();
+			expect(readOffers()).toEqual([
+				...visible,
+				{ ...provenance, turn_id: nextTurnId, text: "Run the tests", accepted: 0 },
+			]);
+		} finally {
+			await manager.close();
+		}
+	});
+
+	it("links an insertion before the restored prediction paints to the existing offer ID", async () => {
+		const manager = SessionManager.create(dirs.cwd);
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		const original = await offer({ sessionManager: manager }, "Show the diff");
+		original.paint();
+		original.controller.cancel();
+		const file = manager.getSessionFile()!;
+		await manager.close();
+
+		const offers = readOffers();
+		expect(offers).toEqual([expect.objectContaining({ text: "Show the diff", accepted: 0 })]);
+		const reopened = await SessionManager.open(file);
+		try {
+			const resumed = harness({ sessionManager: reopened });
+			resumed.controller.restore();
+			resumed.accept(0);
+			expect(resumed.editor.text()).toBe("Show the diff");
+			expect(readOffers()).toEqual(offers.map(row => ({ ...row, accepted: 1 })));
+			resumed.controller.cancel();
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("does not save offers or acceptances from in-memory sessions", async () => {
+		const prediction = await offer();
+		prediction.paint();
+		prediction.accept(0);
+		prediction.controller.cancel();
+		expect(await Bun.file(getHistoryDbPath(dirs.dir)).exists()).toBe(false);
 	});
 });
 

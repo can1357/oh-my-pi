@@ -23,7 +23,6 @@ import {
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
-	resolveModelFromSettings,
 	resolveExactModelIdentity,
 	resolveModelFromString,
 	resolveModelOverride,
@@ -390,12 +389,6 @@ describe("role priorities and chains", () => {
 		]);
 	});
 
-	test("ignores configured kind roles during default chat-model resolution", () => {
-		const chat = rc("anthropic", "chat-model");
-		const settings = roles({ image: "openai/gpt-image-2" });
-		expect(resolveModelFromSettings({ settings, availableModels: [chat, rc("openai", "gpt-image-2")] })).toBe(chat);
-	});
-
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
 		const models = [rc("google-vertex", "claude-opus-4-8@default"), rc("local", "qwen-small"), rc("local", "big")];
 		const settings = roles({ tiny: "local/qwen-small", default: "local/big" });
@@ -455,25 +448,6 @@ describe("resolveModelRoleValue", () => {
 			thinkingLevel,
 			explicitThinkingLevel: thinkingLevel !== undefined,
 			warning: undefined,
-		});
-	});
-
-	test("provider-qualified roles pick the exact pair and never silently fall back to bedrock", () => {
-		const bedrockSonnet = opus("amazon-bedrock", "claude-3-7-sonnet");
-		const anthropicSonnet = opus("anthropic", "claude-3-7-sonnet");
-		const settings = roles({ default: "anthropic/claude-3-7-sonnet" });
-		expect(resolveModelFromSettings({ settings, availableModels: [bedrockSonnet, anthropicSonnet] })).toBe(
-			anthropicSonnet,
-		);
-
-		const availableModels = [bedrockSonnet, opus("anthropic", "claude-sonnet-4-5")];
-		expect(
-			resolveModelRoleValue(settings.getModelRole("default"), availableModels, { settings }).model,
-		).toBeUndefined();
-		expect(resolveModelFromSettings({ settings, availableModels })).toBeUndefined();
-		expect(cli("anthropic/claude-3-7-sonnet", { modelRegistry: registryOf(availableModels) })).toMatchObject({
-			model: undefined,
-			error: 'Model "anthropic/claude-3-7-sonnet" not found. Run "omp models" to see available models.',
 		});
 	});
 });

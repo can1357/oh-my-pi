@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -272,6 +272,16 @@ describe("SessionManager.continueRecent relocation", () => {
 	});
 
 	it("re-roots the copy the breadcrumb session went on in, not the file it names", async () => {
+		// Both files' last turns land in the same millisecond, as on a fast machine.
+		setSystemTime(new Date("2026-02-01T00:00:00.000Z"));
+		try {
+			await reRootsContinuation();
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	async function reRootsContinuation(): Promise<void> {
 		const oldFile = await persist(cwdA);
 		// A write while another live process owns the session moves it off to a sibling that continues it.
 		const owner = await SessionManager.open(oldFile, undefined, ownedElsewhere(await headerId(oldFile)));
@@ -289,5 +299,5 @@ describe("SessionManager.continueRecent relocation", () => {
 		expect(resumed.cwd).toBe(path.resolve(cwdB));
 		expect(JSON.stringify(resumed.entries)).toContain("after the move-off");
 		expect(fs.existsSync(oldFile)).toBe(true);
-	});
+	}
 });

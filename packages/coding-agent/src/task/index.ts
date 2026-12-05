@@ -37,7 +37,7 @@ import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { isScoutSpawnable, resolveSpawnPolicy } from "./spawn-policy";
@@ -65,7 +65,7 @@ import {
 import { type SpawnPermit, SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
-import type { SubagentToolResult } from "./executor";
+import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
@@ -688,6 +688,24 @@ function formatApprovalSteps(steps: unknown): string[] {
 	);
 }
 
+/**
+ * An async call's `details.async.state` from its async (non-blocking) spawns' latest runs: running until
+ * each settles, then failed if any did.
+ */
+function asyncCallState(
+	spawns: readonly { blocking?: boolean }[],
+	progress: readonly AgentProgress[],
+): "running" | "completed" | "failed" {
+	let failed = false;
+	for (let index = 0; index < progress.length; index++) {
+		if (spawns[index]?.blocking) continue;
+		const status = progress[index]?.status;
+		if (status === "pending" || status === "running") return "running";
+		if (status === "failed" || status === "aborted") failed = true;
+	}
+	return failed ? "failed" : "completed";
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Tool Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -793,6 +811,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	};
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
 	readonly #launchSessions = new Map<string, TaskLaunchSession>();
+	/**
+	 * Report sinks of async calls, keyed by the agent each spawned: a later turn
+	 * of that agent (a message after its run ended) reports its job on the call
+	 * that started it. Fed through `ExecutorOptions.onWakeJob`. An entry lives
+	 * while the registry knows its agent ({@link #setWakeJobSink}).
+	 */
+	readonly #wakeJobSinks = new Map<string, (update: WakeJobUpdate) => void>();
+	/** Drops the sinks of agents the registry removes; subscribed only while {@link #wakeJobSinks} holds any. */
+	#unwatchRemovedAgents: (() => void) | undefined;
 	readonly #launcher: TaskLauncher = {
 		spawns: args => {
 			const plan = planSpawns(
@@ -815,10 +842,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		stream: {
 			open: async context => {
 				if (!cfgTaskSpeculativeLaunch.get(this.session.settings) || !this.#isBatchEnabled()) return undefined;
-				if (!context.coordinator.authorizeLaunch) return undefined;
 				const id = context.parentToolCallId;
 				const session = new TaskLaunchSession({
-					sink: context.coordinator,
+					authorizer: context.coordinator,
 					tool: this,
 					launcher: this.#launcher,
 					onClose: () => {
@@ -887,7 +913,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
-			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			ircEnabled: isSessionIrcEnabled(this.session),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 		});
@@ -936,7 +962,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
 			blockedAgent: this.#blockedAgent,
 			enableLsp: this.session.enableLsp ?? true,
-			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
+			enableIrc: isSessionIrcEnabled(this.session),
 			maxRuntimeMs: cfgTaskMaxRuntimeMs.get(this.session.settings),
 		};
 	}
@@ -970,6 +996,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId?: string;
 		detached: boolean;
 	}): SpawnRun {
+		const { agentId } = spawn;
+		const onWakeJob =
+			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
 		return new SpawnRun(
 			this.#permit,
 			run =>
@@ -978,14 +1007,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.params,
 					run.signal,
 					run.onUpdate,
-					spawn.agentId,
+					agentId,
 					spawn.index,
 					spawn.detached,
 					run.timing,
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
+					onWakeJob,
 				),
-			{ agentId: spawn.agentId, detached: spawn.detached },
+			{ agentId, detached: spawn.detached },
 		);
 	}
 
@@ -1172,7 +1202,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgTaskMaxRecursionDepth.get(this.session.settings),
 			this.session.taskDepth ?? 0,
 		);
-		const ircEnabled = isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0);
+		const ircEnabled = isSessionIrcEnabled(this.session);
 
 		if (!manager || asyncItems.length === 0) {
 			// Sync fallback: async execution disabled, orphaned host that never
@@ -1270,31 +1300,39 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		// Aggregate state for the one tool call. Async spawns report into the
 		// shared progress snapshot through their jobs: the async half stays
-		// "running" until every job settles, then turns "failed" if any spawn
-		// failed. Blocking spawns run inline below and land in `results` before
-		// the call returns, so post-return job updates never drop them.
-		let settledCount = 0;
-		let failedCount = 0;
+		// "running" while any spawn is pending or running, then turns "failed"
+		// if any spawn failed. A later turn of a spawned agent replaces that
+		// spawn's row with its own job's progress and outcome. Blocking spawns
+		// run inline below and land in `results` before the call returns, so
+		// post-return job updates never drop them.
 		let primaryJobId = asyncSpawns[0].agentId;
+		/** Each spawned agent's latest later-turn report; its progress is the live monitor's, copied per build. */
+		const wakeRuns = new Map<string, WakeJobUpdate>();
 		const syncResults: SingleResult[] = [];
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncUsage: Usage | undefined;
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (): TaskToolDetails => ({
-			projectAgentsDir: syncProjectAgentsDir,
-			results: [...syncResults],
-			totalDurationMs: Date.now() - callStartedAt,
-			usage: syncUsage,
-			outputPaths: syncOutputPaths,
-			progress: spawns.map(spawn => ({ ...spawn.progress })),
-			async: {
-				state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
-				jobId: primaryJobId,
-				type: "task",
-			},
-		});
+		const buildAsyncDetails = (jobId = primaryJobId): TaskToolDetails => {
+			const progress = spawns.map(spawn => {
+				const wake = wakeRuns.get(spawn.agentId);
+				return wake ? { ...wake.progress, status: wake.state } : { ...spawn.progress };
+			});
+			return {
+				projectAgentsDir: syncProjectAgentsDir,
+				results: [...syncResults],
+				totalDurationMs: Date.now() - callStartedAt,
+				usage: syncUsage,
+				outputPaths: syncOutputPaths,
+				progress,
+				async: {
+					state: asyncCallState(spawns, progress),
+					jobId,
+					type: "task",
+				},
+			};
+		};
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
@@ -1310,21 +1348,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
-					onSettled: failed => {
-						settledCount += 1;
-						if (failed) failedCount += 1;
-					},
 				});
 				if (started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
+				this.#setWakeJobSink(manager, jobId, spawn.agentId, update => {
+					wakeRuns.set(spawn.agentId, update);
+					onUpdate?.({ content: [{ type: "text", text: update.text }], details: buildAsyncDetails(update.jobId) });
+				});
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				// An adopted run already executes; without its job nothing would own it.
 				spawn.run?.discard(`background job registration failed: ${message}`);
 				failedSchedules.push(`${spawn.agentId}: ${message}`);
 				spawn.progress.status = "failed";
-				settledCount += 1;
-				failedCount += 1;
 			}
 		}
 
@@ -1480,10 +1516,38 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/**
+	 * Route `agentId`'s later-turn jobs to `sink` while the registry knows the agent: a
+	 * `removed` event drops it, and so does the spawn's job settling with no agent registered
+	 * (cancelled while queued, or failed before its session opened). Holding it longer would
+	 * keep the call's update callback and progress snapshot for the session's lifetime.
+	 */
+	#setWakeJobSink(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		agentId: string,
+		sink: (update: WakeJobUpdate) => void,
+	): void {
+		this.#wakeJobSinks.set(agentId, sink);
+		this.#unwatchRemovedAgents ??= AgentRegistry.global().onChange(event => {
+			if (event.type === "removed") this.#dropWakeJobSink(event.ref.id);
+		});
+		const dropIfUnregistered = () => {
+			if (!AgentRegistry.global().get(agentId)) this.#dropWakeJobSink(agentId);
+		};
+		void manager.getJob(jobId)?.promise.then(dropIfUnregistered, dropIfUnregistered);
+	}
+
+	#dropWakeJobSink(agentId: string): void {
+		if (!this.#wakeJobSinks.delete(agentId) || this.#wakeJobSinks.size > 0) return;
+		this.#unwatchRemovedAgents?.();
+		this.#unwatchRemovedAgents = undefined;
+	}
+
+	/**
 	 * Register one background job that runs a single spawn to completion and
 	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
-	 * supplies the (possibly batch-shared) progress snapshot and `onSettled`
-	 * feeds the caller's aggregate counters.
+	 * supplies the (possibly batch-shared) progress snapshot, whose `progress`
+	 * statuses decide the call's aggregate state.
 	 */
 	#registerSpawnJob(options: {
 		manager: AsyncJobManagerApi;
@@ -1496,20 +1560,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
-		onSettled?: (failed: boolean) => void;
 	}): string {
-		const {
-			manager,
-			toolCallId,
-			spawnParams,
-			agentId,
-			run,
-			progress,
-			ircEnabled,
-			buildDetails,
-			onUpdate,
-			onSettled,
-		} = options;
+		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1603,7 +1655,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					},
 				});
 				// An acquire-time abort and a post-acquire abort take the same
-				// path: progress + onSettled have to fire even when the spawn
+				// path: the progress status has to settle even when the spawn
 				// never reached the executor, otherwise the batch aggregate state
 				// stays "running" forever.
 				const permitHeld = await activeRun.started.then(
@@ -1612,7 +1664,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
-					onSettled?.(true);
 					throw new Error("Aborted before execution");
 				}
 				try {
@@ -1662,7 +1713,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
 					}
-					onSettled?.(resultFailed);
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
@@ -1680,7 +1730,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					progress.status = "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					onSettled?.(true);
 					const statusText = `Background task ${agentId} failed.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
@@ -1874,6 +1923,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		launchTiming?: { invokedAt: number; acquiredAt: number },
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
+		onWakeJob?: (update: WakeJobUpdate) => void,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -1917,6 +1967,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				...this.#sessionRunParams(params),
 				signal,
 				...(tools ? { onToolResult: (result: SubagentToolResult) => appendToolResult(tools, result) } : {}),
+				...(onWakeJob ? { onWakeJob } : {}),
 				onProgress: progress => {
 					latestProgress = { ...progress, recentTools: progress.recentTools.slice() };
 					onUpdate?.({
