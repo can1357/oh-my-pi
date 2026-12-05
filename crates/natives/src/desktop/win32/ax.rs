@@ -2399,10 +2399,8 @@ public static class Fixture {
 		assert!(legacy_window(wpf_window, None));
 		assert!(!legacy_window(hosting, None), "a WebView2 or CEF child");
 		assert!(!legacy_window(other, None));
-		// A click qualifies the window only where it shows, not where another
-		// window of the app covers it, even a disabled one (behind its own
-		// dialog). The windows stay clear of the topmost windows other tests
-		// show while this one runs.
+		// A click qualifies the window only where no other window, enabled or
+		// not, covers the point; clear of other tests' topmost windows.
 		let behind = topmost(wpf_class, rect(450, 100, 550, 200));
 		let front = topmost(wpf_class, rect(500, 100, 600, 200));
 		let (shown, covered) = (POINT { x: 475, y: 150 }, POINT { x: 525, y: 150 });
@@ -2524,10 +2522,9 @@ public static class Fixture {
 		fn until(&self, line: &str) -> Vec<String> {
 			let mut lines = Vec::new();
 			loop {
-				match self.output.recv_timeout(Duration::from_secs(60)) {
-					Ok(found) if found == line => return lines,
-					Ok(other) => lines.push(other),
-					Err(error) => panic!("no `{line}` from the WPF fixture ({error}) after {lines:?}"),
+				match self.line() {
+					found if found == line => return lines,
+					other => lines.push(other),
 				}
 			}
 		}
@@ -2563,8 +2560,7 @@ public static class Fixture {
 	/// Posted to the WPF window: it opens a modal dialog it owns, which
 	/// disables it.
 	const PRESS_MODAL: u32 = 0x8008;
-	/// Posted to the WPF window: it moves its app's other window over its top
-	/// left, where the first controls are.
+	/// Posted to the WPF window: it moves its app's other window over it.
 	const PRESS_COVER: u32 = 0x8009;
 
 	#[test]
