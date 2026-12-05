@@ -18,6 +18,7 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	recordWithoutTurn?(records: readonly AgentMessage[]): void;
 }
 
 /** Every queued IRC record, by queue: what a session transition clears and a rollback restores. */
@@ -342,7 +343,12 @@ export class IrcBridge {
 
 	/** Persists queued IRC records that missed their step-boundary injection, idle wakes included. */
 	flushPending(): void {
-		for (const record of [...this.drainPending(), ...this.drainIdleWakes()]) {
+		const records = [...this.drainPending(), ...this.drainIdleWakes()];
+		if (this.#host.recordWithoutTurn) {
+			this.#host.recordWithoutTurn(records);
+			return;
+		}
+		for (const record of records) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 		}

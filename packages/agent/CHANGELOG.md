@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Pruning reports which tool results it replaced so callers can update live copies without rebuilding the conversation ([#21322](https://github.com/can1357/oh-my-pi/pull/21322) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.4] - 2026-12-04
 
 ### Added

@@ -16,6 +16,7 @@ import {
 	WORKOS_TOKEN,
 } from "./helpers/factory-droid";
 import { eventTypes, factoryTurn, prompt } from "./helpers/tai6";
+import { assistantMessage } from "./helpers/tai8";
 
 const FALLBACK_BETAS = ["server-side-fallback-2026-06-01", "fallback-credit-2026-06-01"];
 const betas = (request: CapturedRequest) => request.headers["anthropic-beta"] ?? "";
@@ -350,6 +351,35 @@ describe("Factory Droid native thinking-history boundary", () => {
 		expect(replayedBlockTypes(body).includes("thinking")).toBe(!stripped);
 		expect(replayedBlockTypes(body).includes("redacted_thinking")).toBe(!stripped);
 		if (stripped) expect(body.output_config).toEqual({ effort: "high" });
+	});
+
+	it("omits both budget thinking and its interleaved beta after a whitespace-only assistant error", async () => {
+		const id = "claude-sonnet-4-5-20250929";
+		const error = assistantMessage([{ type: "text", text: " \t\n" }], {
+			api: "anthropic-messages",
+			provider: "factory-droid",
+			model: id,
+			stopReason: "error",
+			timestamp: 2,
+		});
+		const request = await send(
+			factoryModel(id),
+			{ reasoning: Effort.High },
+			{
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					error,
+					{ role: "user", content: "two", timestamp: 3 },
+				],
+				tools: readTool,
+			},
+		);
+		expect(request.body.thinking).toBeUndefined();
+		expect(
+			betas(request)
+				.split(",")
+				.map(beta => beta.trim()),
+		).not.toContain("interleaved-thinking-2025-05-14");
 	});
 
 	it("leaves direct Anthropic budget thinking and its history untouched", async () => {

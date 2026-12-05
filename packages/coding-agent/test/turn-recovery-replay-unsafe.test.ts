@@ -149,6 +149,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 			getSessionId: () => "test-session",
 		} as never,
 		persistedAssistantEntryId: () => undefined,
+		persistAppendedMessage: () => {},
 		settings,
 		modelRegistry,
 		configWarnings: [],
