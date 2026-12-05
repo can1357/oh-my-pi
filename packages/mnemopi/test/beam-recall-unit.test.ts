@@ -505,6 +505,19 @@ describe("beam recall free functions", () => {
 		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
 	});
 
+	it("counts the window a long row previews, not its head, when covering the query", async () => {
+		using beam = makeBeam();
+		const filler = "Steady background detail. ".repeat(30);
+		// Both short rows score above `long-c` (importance), so by score alone they would fill the top two.
+		insertWorking(beam, "short-a", "Deploy host notes for the team.", { importance: 0.9 });
+		insertWorking(beam, "short-b", "Deploy host summary for the team.", { importance: 0.8 });
+		insertWorking(beam, "long-c", `${filler}The region zone layout is fixed. ${filler}`, { importance: 0.5 });
+		// The coverage pass puts `long-c` in place of `short-b`: its window covers the query words the short rows lack.
+		// Its head alone covers none of them, and without the pass the order is the scores'.
+		const hits = await recall(beam, "region zone deploy host", 2, { queryEmbedding: null });
+		expect(hits.map(hit => hit.id)).toEqual(["short-a", "long-c"]);
+	});
+
 	it("never cuts a preview window inside a surrogate pair", () => {
 		const tail = clipRecallContent(`${"😀".repeat(40)}the deploy host`, 21, "deploy host").content;
 		expect(tail).toEndWith("the deploy host");

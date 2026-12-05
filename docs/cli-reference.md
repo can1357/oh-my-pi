@@ -169,6 +169,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--plugin-dir <dir>`              | Add a local plugin directory to discovery (repeatable).                                                                                                                                   |
 | `--no-extensions`                 | Disable extension, custom tool, and custom command module discovery (explicit `-e` paths still work).                                                                                                                             |
 | `--skills <globs>`                | Comma-separated glob patterns to filter [skills](./skills.md) (e.g. `git-*,docker`).                                                                                                      |
+| `--only-mcp <names>`              | Comma-separated MCP server names; load only these and skip every other discovered server. Overrides `mcp.allowedServers` for this run; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). |
 | `--no-skills`                     | Disable skills discovery and loading.                                                                                                                                                     |
 | `--no-rules`                      | Disable rules discovery and loading. See [context files](./context-files.md).                                                                                                             |
 | `--no-context-files`              | Disable [context files](./context-files.md) (`AGENTS.md`, `CLAUDE.md`, ...) for the working directory and every `--add-dir` root. Subagents inherit it.                                   |
@@ -179,6 +180,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--system-prompt <text\|file>`        | Plain-text system prompt override (default: coding assistant prompt). See [system prompt customization](./system-prompt-customization.md).                                     |
 | `--system-prompt-template <path>`     | Strictly read `<path>` as a system-prompt template; mutually exclusive with `--system-prompt`. See [system prompt customization](./system-prompt-customization.md). |
+| `--agent-name <name>` | Agent name that rule `agents` frontmatter is matched against (default `main`), so a standalone `--mode rpc` or `-p` process can load the rules scoped to a named agent such as `implementer`. Only rule scoping changes: tools, model, prompt and main-session behaviour stay the same. |
 | `--append-system-prompt <text\|file>` | Append plain text or file contents to the system prompt.                                                                                                                       |
 
 #### Output mode

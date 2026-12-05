@@ -11,6 +11,7 @@ import {
 	getPluginsLockfile,
 	hasFsCode,
 	isEacces,
+	type FsError,
 	isEnoent,
 	logger,
 	normalizePathForComparison,
@@ -91,9 +92,16 @@ async function loadProjectOverrides(cwd: string): Promise<ProjectPluginOverrides
  * rethrowing aborts plugin tool-path collection, which fails agent and
  * subagent startup outright, and no plugin is worth that. A malformed manifest
  * still throws, because that one is the user's to fix.
+ *
+ * On Windows, a process under the RedirectionGuard mitigation (inherited from
+ * Tern, sshd, …) is refused traversal of user-created junctions and symlinks
+ * with ERROR_UNTRUSTED_MOUNT_POINT, which Bun does not map and surfaces as
+ * `EUNKNOWN`. Plugins are linked as junctions on Windows, so that refusal is
+ * the same environment condition. The match stays Windows-only so unmapped
+ * errors elsewhere keep surfacing.
  */
-function isUnreadableRoot(err: unknown): boolean {
-	return isEacces(err) || hasFsCode(err, "EPERM");
+function isUnreadableRoot(err: unknown): err is FsError {
+	return isEacces(err) || hasFsCode(err, "EPERM") || (process.platform === "win32" && hasFsCode(err, "EUNKNOWN"));
 }
 
 /**
@@ -185,7 +193,12 @@ async function collectPluginsAtRoot(
 			// just this one — loudly, because unlike a deleted link it is a
 			// plugin the user still expects to load.
 			if (isUnreadableRoot(err)) {
-				logger.warn("plugins: skipping unreadable plugin", { name, root, path: pluginPkgPath });
+				logger.warn("plugins: skipping unreadable plugin", {
+					name,
+					root,
+					path: pluginPkgPath,
+					code: err.code,
+				});
 				continue;
 			}
 			throw err;

@@ -432,7 +432,7 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 	);
 	return {
 		status: id => known.get(id)?.status,
-		marks: text => fleetMarks(text, known),
+		marks: (text, taken) => fleetMarks(text, known, taken),
 		openMention: () => {},
 		job: () => undefined,
 		thread: (id): AgentThread | undefined => {
