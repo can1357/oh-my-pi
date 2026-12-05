@@ -674,7 +674,7 @@ describe("AgentSession shake", () => {
 			{ name: "answer-only", items: [answerItem("answer", "msg_x")] },
 			{ name: "encrypted-reasoning", items: [encryptedReasoning("rs_cold"), answerItem("answer")] },
 		])("drops thinking of an $name turn a cold session rebuilds from content", async ({ items }) => {
-			const model = bundled("github-copilot", "gpt-5.4");
+			const model = bundled("github-copilot", "gpt-5.2");
 			session.agent.setModel(model);
 			const rebuilt = nativeTurn(model, "reasoning rebuilt from content ".repeat(1_000), "answer", items);
 			sessionManager.appendMessage(rebuilt);
