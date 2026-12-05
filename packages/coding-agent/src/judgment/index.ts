@@ -24,6 +24,7 @@ import {
 	chatTextBackend,
 	checkBoxQuestions,
 	createNativeJudge,
+	idMap,
 	type ImageContent,
 	isGatewayCredentialsExhausted,
 	isJudgmentApi,
@@ -920,7 +921,7 @@ function withCandidateSignal(judge: Judge, parent: AbortSignal | undefined): Jud
 
 /** `answers` reduced to the headline values a `model_usage` entry journals. */
 function journaledAnswers(answers: Readonly<Record<string, Answer>>): Record<string, JudgmentRecordAnswer> {
-	const journaled: Record<string, JudgmentRecordAnswer> = {};
+	const journaled: Record<string, JudgmentRecordAnswer> = idMap();
 	for (const id in answers) {
 		const answer = answers[id];
 		switch (answer.type) {
@@ -977,8 +978,8 @@ function nativeJudge(
 							})),
 						};
 			const cached = cache?.lookup(cacheModel, cacheRequest);
-			const known = cached?.answers ?? {};
-			const pending: Questions = {};
+			const known = cached?.answers ?? idMap<Answer>();
+			const pending: Questions = idMap();
 			let questions = 0;
 			let pendingCount = 0;
 			for (const id in request.questions) {
@@ -1048,7 +1049,7 @@ function nativeJudge(
 				duration,
 				judgment: fresh ? { ...judgment, answers: journaledAnswers(fresh.answers) } : judgment,
 			});
-			const answers: Record<string, Answer> = {};
+			const answers: Record<string, Answer> = idMap();
 			for (const id in request.questions) {
 				const answer = known[id] ?? fresh?.answers[id];
 				if (answer) answers[id] = answer;
