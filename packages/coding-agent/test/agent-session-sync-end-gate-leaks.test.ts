@@ -1,5 +1,6 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -266,3 +267,55 @@ for (const [name, setup] of [
 		expect(draft.replacedDraft).toBeUndefined();
 	});
 }
+
+it("keeps a replaced draft a draft when a ready mid-run compaction lands on its turn", async () => {
+	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
+	const { session } = gateSession({
+		sessionManager,
+		// The draft streams slowly enough for the background handoff to be ready at its turn's end.
+		primary: { responses: [{ content: ["DRAFT_TEXT"], delayMs: 300 }, { content: ["revised answer"] }] },
+		advisor: { responses: [advise("a1", "WRONG_CLAIM", "blocker")], handler: { content: [] } },
+		settings: { "compaction.enabled": true, "compaction.autoContinue": false, "compaction.keepRecentTokens": 1 },
+	});
+	sessionManager.appendMessage({ role: "user", content: [{ type: "text", text: "seed" }], timestamp: 1 });
+	sessionManager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "seed response" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "stop",
+		usage: {
+			input: 16,
+			output: 8,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 24,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: 2,
+	});
+	const handoff = vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue("## Goal\nContinue");
+
+	const prompted = session.prompt("answer");
+	await Bun.sleep(0);
+	expect(session.isStreaming).toBe(true);
+	const compacted = session.compact(undefined, { mode: "handoff" });
+	await prompted;
+	await compacted;
+	await session.waitForIdle();
+	expect(handoff).toHaveBeenCalledTimes(1);
+
+	const entries = sessionManager.getEntries();
+	const textEntries = (text: string) =>
+		entries.filter(
+			entry => (entry.type === "message" || entry.type === "replaced_draft") && textOf(entry.message) === text,
+		);
+	// The compaction applied at the draft's turn end, before the rewrite: the mid-run path ran.
+	const compaction = entries.findIndex(entry => entry.type === "compaction");
+	const rewrite = entries.indexOf(textEntries("revised answer")[0]!);
+	expect(compaction).toBeGreaterThan(-1);
+	expect(compaction).toBeLessThan(rewrite);
+	// Saved once, as the draft: never again as an ordinary reply.
+	expect(textEntries("DRAFT_TEXT").map(entry => entry.type)).toEqual(["replaced_draft"]);
+});
