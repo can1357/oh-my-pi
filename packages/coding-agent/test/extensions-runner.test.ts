@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Judge, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -737,8 +737,17 @@ describe("ExtensionRunner", () => {
 				return { judged: true, risky: result.answers.risky.noul };
 			});`);
 		const keepingExtension = ext(`
-			pi.on("before_provider_request", (_event, ctx) => {
-				globalThis.__rec.push(ctx.judge?.("payload-review"));
+			let kept;
+			pi.on("before_provider_request", async (event, ctx) => {
+				if (!kept) {
+					kept = ctx.judge?.("payload-review");
+					return { kept: kept !== undefined };
+				}
+				const result = await kept.judge({
+					state: event.payload,
+					questions: { risky: { type: "noul", instructions: "Does this payload look risky?" } },
+				});
+				return { risky: result.answers.risky.noul };
 			});`);
 
 		/** Wires the runner's judge the way `AgentSession` does: a native judge journaling to the session current at resolve time. */
@@ -781,16 +790,10 @@ describe("ExtensionRunner", () => {
 			const { runner } = await setup({ "keeping.ts": keepingExtension });
 			preflightJudge(runner);
 			serveJudgment(0.3);
-			await runner.emitBeforeProviderRequest({});
-			const [kept] = rec as Judge[];
+			expect(await runner.emitBeforeProviderRequest({})).toEqual({ kept: true });
 			await sessionManager.newSession();
 
-			const result = await kept!.judge({
-				state: { risk: "low" },
-				questions: { risky: { type: "noul", instructions: "Does this payload look risky?" } },
-			});
-
-			expect(result.answers.risky).toEqual({ type: "noul", noul: 0.3 });
+			expect(await runner.emitBeforeProviderRequest({ risk: "low" })).toEqual({ risky: 0.3 });
 			expect(journaledPurposes()).toEqual(["payload-review"]);
 		});
 
