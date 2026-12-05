@@ -106,12 +106,15 @@ pub(crate) fn execvp_end(denied: bool, last: Option<i32>) -> std::io::Error {
 	}
 }
 
-/// Whether `execvp`'s `PATH` search passes over the entry `dir`: glibc and
-/// musl skip an entry of [`PATH_MAX`] bytes or more, which their buffer for
-/// a candidate cannot hold, and go on to the next entry. After the last
-/// entry the search ends as after any other ([`execvp_end`]): the error the
-/// earlier entries left. Off Unix no search stands for `execvp`'s, and none
-/// is passed over.
+/// Whether `execvp`'s `PATH` search passes over the entry `dir`: one of
+/// [`PATH_MAX`] bytes or more, which the C library's buffer for a candidate
+/// cannot hold. musl's `execvp` skips it and goes on to the next entry.
+/// glibc's passes over it too when another entry follows, but then tries the
+/// current directory in its place (its `continue` leaves the search on the
+/// `:`); the searches here skip it as musl's does. After the last entry the
+/// search ends as after any other ([`execvp_end`]): the error the earlier
+/// entries left. Off Unix no search stands for `execvp`'s, and none is
+/// passed over.
 pub(crate) const fn execvp_skips(dir: &[u8]) -> bool {
 	cfg!(unix) && dir.len() >= PATH_MAX
 }

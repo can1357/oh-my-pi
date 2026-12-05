@@ -374,11 +374,12 @@ async fn env_ends_its_path_search_with_eacces_or_enoent() {
 	}
 }
 
-/// A `PATH` entry of `PATH_MAX` bytes or more is passed over, as glibc's and
-/// musl's `execvp` skip it: the search goes on to a later entry, and an
-/// overlong last entry leaves the search ending with what the earlier entries
-/// left (`ENOENT`, 127; `EACCES`, 126). Where `/usr/bin/env` is GNU's, it
-/// runs each case too.
+/// A `PATH` entry of `PATH_MAX` bytes or more is passed over, as musl's
+/// `execvp` skips it (glibc's passes over it too, then tries the current
+/// directory, which holds no `echo` or `foo` here): the search goes on to a
+/// later entry, and an overlong last entry leaves the search ending with what
+/// the earlier entries left (`ENOENT`, 127; `EACCES`, 126). Where
+/// `/usr/bin/env` is GNU's, it runs each case too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_passes_over_a_path_entry_of_path_max_bytes_or_more() {
 	use std::os::unix::{
