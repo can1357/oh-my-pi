@@ -22,6 +22,8 @@ import type {
 	SerializedAXNode,
 	Target,
 } from "puppeteer-core";
+import { CSSQueryHandler } from "puppeteer-core/internal/common/CSSQueryHandler.js";
+import { getQueryHandlerAndSelector } from "puppeteer-core/internal/common/GetQueryHandler.js";
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { resolveToCwd } from "../path-utils";
@@ -347,6 +349,7 @@ declare global {
 	var document: {
 		elementFromPoint(x: number, y: number): Element | null;
 		readonly visibilityState: "visible" | "hidden";
+		createDocumentFragment(): { querySelector(selectors: string): Element | null };
 	};
 }
 
@@ -1943,7 +1946,7 @@ export function formatSelectorMatchHint(count: number): string {
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
-const INVALID_SELECTOR_RE = /is not a valid selector/;
+const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
 const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
 
@@ -2982,15 +2985,16 @@ export class WorkerCore {
 		const opTimeout = capped ? AbortSignal.timeout(perOpTimeoutMs) : undefined;
 		const opSignal = opTimeout ? AbortSignal.any([cellSignal, opTimeout]) : cellSignal;
 		const selector = opts?.selector;
-		const watchdog =
-			selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
-				? { selector, afterMs: opts.zeroMatchAfterMs }
-				: undefined;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
 		// the finally (stops the watchdog's polling once the op settles either way).
 		const earlyAc = new AbortController();
 		const dialogs = opts?.dialog ? this.#dialogs : undefined;
 		try {
+			// Inside the try, so a selector `parseAriaRefSelector` refuses still leaves the in-flight list.
+			const watchdog =
+				selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
+					? { selector, afterMs: opts.zeroMatchAfterMs }
+					: undefined;
 			const openDialog = dialogs?.state();
 			if (openDialog?.open) throw dialogBlocksPageError(label, openDialog, "is open");
 			// A download this op starts before a pending `waitForDownload()` has enabled
@@ -3059,22 +3063,34 @@ export class WorkerCore {
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window.
+	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
+	 * refuses plain CSS the page cannot parse, and parses it without searching the page.
 	 */
 	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
+		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
+		// Selectors Puppeteer sends to a query handler (`role/`, `text=`, `>>>`, `::-p-*`) have only the wait's own query to
+		// read them, and a query here would repeat it in the top document rather than the wait's frame.
+		const probes = !parseOnly || getQueryHandlerAndSelector(resolved).QueryHandler === CSSQueryHandler;
 		const deadline = Date.now() + afterMs;
-		while (!signal.aborted) {
+		while (probes && !signal.aborted) {
 			let count: number | null = null;
 			try {
+				if (parseOnly) {
+					await page
+						.mainFrame()
+						.isolatedRealm()
+						.evaluate(css => void document.createDocumentFragment().querySelector(css), resolved);
+					break;
+				}
 				const handles = await page.$$(resolved);
 				count = handles.length;
 				for (const handle of handles) void handle.dispose().catch(() => undefined);
 			} catch (error) {
 				// A selector the page cannot parse never matches: say so now, not at the action deadline.
-				const message = (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!;
-				if (INVALID_SELECTOR_RE.test(message)) {
+				const message = INVALID_SELECTOR_RE.exec(error instanceof Error ? error.message : String(error))?.[0];
+				if (message) {
 					const prefix = LISTED_HANDLER_PREFIX_RE.exec(selector)?.[1];
 					throw new ToolError(
 						`${label}: ${message}${prefix ? `; a ${prefix} prefix applies to the whole selector and cannot join a CSS list: try each selector in its own call` : ""}`,
@@ -3446,7 +3462,11 @@ export class WorkerCore {
 					`tab.waitFor(${JSON.stringify(selector)})`,
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
-					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
+					// An explicit timeout waits out zero matches; the endless window still refuses an unparseable selector.
+					{
+						selector,
+						zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : Number.POSITIVE_INFINITY,
+					},
 				);
 			},
 			waitForSelector: async (selector, opts) => {
@@ -3477,11 +3497,14 @@ export class WorkerCore {
 					},
 					{
 						selector,
-						// `hidden: true` waits for zero matches — that is success, never a fast-fail.
+						// `hidden: true` waits for zero matches — that is success, never a fast-fail — so it and an explicit
+						// timeout keep only the parse check; `detached` reports Puppeteer's own parse error at once.
 						zeroMatchAfterMs:
-							opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
-								? ZERO_MATCH_FAIL_FAST_MS
-								: undefined,
+							opts?.state === "detached"
+								? undefined
+								: opts?.timeout === undefined && !opts?.hidden
+									? ZERO_MATCH_FAIL_FAST_MS
+									: Number.POSITIVE_INFINITY,
 					},
 				);
 			},
