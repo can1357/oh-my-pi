@@ -539,19 +539,21 @@ the discovered rows, so explicit user configuration remains effective.
 
 A `baseUrl` on a built-in provider (`openai`, `anthropic`, `google`, …) that is not one of that
 provider's own endpoints points it at an endpoint of yours: a gateway, a proxy, a mirror. That
-endpoint serves what it serves, which is rarely the vendor's whole catalog, so the bundled slice
-stops being the provider's roster. Its chat roster becomes what the endpoint lists, through that
-provider's own discovery, plus the models you declared under `models:`. A bundled row that is
-neither is dropped: it is not offered by `omp models`, not resolvable as a selector, not available
-to a role, and not a candidate for the widest-context model a compaction falls back onto. A
-bundled row whose id the endpoint lists, or that you declared, stays as the metadata that row
-inherits.
+endpoint serves what it serves, which is rarely the vendor's whole catalog. Once the endpoint
+answers that provider's own discovery with a listing that holds at least one model the provider
+owns, the bundled slice stops being the provider's roster: its chat roster becomes that listing
+plus the models you declared under `models:`. A bundled row that is neither is dropped: it is not
+offered by `omp models`, not resolvable as a selector, not available to a role, and not a
+candidate for the widest-context model a compaction falls back onto. A bundled row whose id the
+endpoint lists, or that you declared, stays as the metadata that row inherits.
 
 The bundled slice stays where nothing contradicts it:
 
 - a provider at one of its own catalog endpoints, including an explicitly configured one;
-- a redirect whose discovery failed or ran offline with nothing cached from that endpoint, and
-  under which you declared no models — nothing has said what the endpoint serves;
+- a redirect the endpoint has not answered: discovery failed, timed out, or ran offline with
+  nothing cached from that endpoint, or the endpoint listed no model the provider owns (an empty
+  list, or only aliases and other vendors' ids). The models you declared join the bundled slice
+  there;
 - a row the redirect does not move: a provider `baseUrl` scoped by `api` (its own `api`, or the
   apis of the models you declared) leaves every other row at the vendor's address, where the
   bundled catalog still describes it;
@@ -560,8 +562,14 @@ The bundled slice stays where nothing contradicts it:
 - a provider id this install does not generate, a `transport: "pi-native"` gateway, and a provider
   whose manager publishes one roster at any endpoint (an aggregator, a local server).
 
-A redirected provider caches under a namespace of its endpoint and your declaration, so changing
-either re-reads the endpoint rather than serving the previous roster.
+A provider with no discovery of its own (`google-vertex`) cannot ask the endpoint. Redirected, it
+keeps the bundled slice until you declare models under it; then the models you declared are its
+chat roster.
+
+A redirected provider caches under a namespace of its endpoint and the models your `models.yml`
+declares under it, so changing either re-reads the endpoint rather than serving the previous
+roster. Models an extension registers are not part of the namespace: startup reads the cache before
+extensions register.
 
 ### Provider-model cache and static fingerprint
 
