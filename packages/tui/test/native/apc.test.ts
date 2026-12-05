@@ -65,6 +65,16 @@ describe("TSP framing", () => {
 		expect(join(chunks)).toEqual({ verb: "f", params: {}, body });
 	});
 
+	it("replaces lone surrogate escapes before measuring the frame, preserving pairs and literal backslashes", () => {
+		const text = "tool \ud800 dump \udfff 🙂 \\ud800 \\\udc00";
+		const escapedPair = String.raw`\uD83D\uDe42`;
+		const body = `{"text":${JSON.stringify(text)},"pair":"${escapedPair}"}`;
+		const expectedText = "tool � dump � 🙂 \\ud800 \\�";
+		const expectedBody = `{"text":${JSON.stringify(expectedText)},"pair":"${escapedPair}"}`;
+		const chunks = messages(encodeTsp("f", body, undefined, Buffer.byteLength(expectedBody)));
+		expect(chunks).toEqual([{ verb: "f", params: {}, body: expectedBody }]);
+	});
+
 	it("puts a message's parameters on the first chunk only and cuts base64 at exactly the limit", () => {
 		const body = Buffer.from(crypto.getRandomValues(new Uint8Array(30_000))).toString("base64");
 		const chunks = messages(encodeTsp("b", body, { id: "abc", mime: "image/png" }, 4096));

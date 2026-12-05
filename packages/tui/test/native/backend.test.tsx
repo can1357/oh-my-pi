@@ -1115,13 +1115,13 @@ describe("native pacing and transport", () => {
 		expect(doc.tree("main").c?.map(node => node.id)).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
-	it("chunks frames over the negotiated APC limit", async () => {
-		const long = "é漢🙂 ".repeat(40);
+	it("chunks frames over the negotiated APC limit without losing text around lone surrogates", async () => {
+		const long = `${"é漢🙂 ".repeat(20)}\ud800${"é漢🙂 ".repeat(20)}`;
 		const h = await mount(() => ({ main: <text>{long}</text> }), { apc: 32 });
 		expect(h.tern.received.find(m => m.verb === "f")!.chunks).toBeGreaterThan(5);
 		for (const payload of h.tern.apc.filter(p => p.startsWith("tsp;f;")))
 			expect(Buffer.byteLength(parseTspApc(`\x1b_${payload}`)!.body)).toBeLessThanOrEqual(32);
-		expect(h.doc().tree("main/0").p).toEqual({ text: long });
+		expect(h.doc().tree("main/0").p).toEqual({ text: long.toWellFormed() });
 	});
 
 	it("adopts its surface after stop/start, redrawing the dropped live regions, and reopens fresh when lost", async () => {

@@ -17,6 +17,7 @@ import { TSP_APC_ID, TSP_VERSION, type TspEvent, type TspQuery, type TspReply, t
 const APC_START = "\x1b_";
 const ST = "\x1b\\";
 const PREFIX = `${APC_START}${TSP_APC_ID};`;
+const JSON_SURROGATE_ESCAPE = /\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi;
 
 /** A TSP message as it travels: verb, parameters and the still-encoded body. */
 export interface RawTspMessage {
@@ -68,6 +69,11 @@ export function encodeTsp(
 	params?: Readonly<Record<string, string>>,
 	limit = Number.POSITIVE_INFINITY,
 ): string {
+	// A lone surrogate escape can make the terminal reject the whole JSON body.
+	// Match escaped backslashes and complete pairs first so only lone escapes change.
+	if (verb !== "b" && body.includes("\\u")) {
+		body = body.replace(JSON_SURROGATE_ESCAPE, escape => (escape.length === 6 ? "\uFFFD" : escape));
+	}
 	// Every UTF-16 unit is at most 3 UTF-8 bytes: short bodies skip the byte count.
 	if (body.length * 3 <= limit || Buffer.byteLength(body) <= limit) return `${header(verb, params)}${body}${ST}`;
 	const bytes = encoder.encode(body);
