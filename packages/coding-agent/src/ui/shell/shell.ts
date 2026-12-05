@@ -120,6 +120,8 @@ export class Shell {
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
 	#host: Host | undefined;
+	#starting: Promise<void> | undefined;
+	#stopping: Promise<void> | undefined;
 	#theme: Accessor<Theme> | undefined;
 
 	constructor() {
@@ -183,7 +185,17 @@ export class Shell {
 	}
 
 	/** Start rendering on the process terminal. */
-	async start(options: ShellStartOptions): Promise<void> {
+	start(options: ShellStartOptions): Promise<void> {
+		const starting = this.#start(options).finally(() => {
+			if (this.#starting === starting) this.#starting = undefined;
+		});
+		this.#starting = starting;
+		return starting;
+	}
+
+	async #start(options: ShellStartOptions): Promise<void> {
+		// A failed hand-back already rejected its own stop() callers; it must not block the next host.
+		await this.#stopping?.catch(() => {});
 		const host = await startHost({
 			surface: this.surface,
 			theme: options.theme,
@@ -267,6 +279,9 @@ export class Shell {
 
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
+		// A start still awaiting its host would install it after this stop returned.
+		if (this.#starting) await this.#starting.catch(() => {});
+		if (this.#stopping) return this.#stopping;
 		const host = this.#host;
 		this.#host = undefined;
 		this.#unwatchResize?.();
@@ -276,7 +291,12 @@ export class Shell {
 		this.#unwatchMouse?.();
 		this.#unwatchMouse = undefined;
 		this.transcript.attach(undefined);
-		await host?.stop();
+		if (!host) return;
+		const stopping = host.stop().finally(() => {
+			if (this.#stopping === stopping) this.#stopping = undefined;
+		});
+		this.#stopping = stopping;
+		return stopping;
 	}
 
 	/** See every input event before the focused node (see {@link InputInterceptor}). Newest first; returns its removal. */
