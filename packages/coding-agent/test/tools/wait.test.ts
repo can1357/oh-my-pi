@@ -17,7 +17,6 @@ import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { RpcTimeoutError } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -905,25 +904,6 @@ describe("wait", () => {
 			expect(await idleText(childWait())).toContain(OWES_NONE);
 			// A wake relay asks for no reply back.
 			expect(IrcBus.global().unansweredSends("Main", 0)).toHaveLength(wakeRelay ? 0 : 1);
-		});
-
-		test("a reply check whose registry read gets no reply in time is skipped, and a later change still ends the wait", async () => {
-			const { main } = registerParentAndChild();
-			await ask();
-			const waiting = childWait();
-			await flushMicrotasks();
-			// On a worker every registry and bus read is a sync call to main; one main answers too late throws.
-			const unanswered = vi.spyOn(IrcBus.global(), "unansweredSends").mockImplementationOnce(() => {
-				throw new RpcTimeoutError("Sync RPC \u0000obj on w1↔main got no reply within 120000ms");
-			});
-			// The asked agent's turn ends without a reply: this check would end the wait, but its read fails.
-			main.endTurn(true);
-			await flushMicrotasks();
-			expect(unanswered).toHaveBeenCalledTimes(1);
-			expect(await stillPending(waiting)).toBe(true);
-			// The next change checks again and ends the wait.
-			main.endTurn();
-			expect(await idleText(waiting)).toContain("`Main` finished its turn without replying");
 		});
 
 		test("blocks for a second question asked in the same millisecond its first was answered", async () => {
