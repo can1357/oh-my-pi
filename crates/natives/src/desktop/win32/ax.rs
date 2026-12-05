@@ -1195,9 +1195,17 @@ fn legacy_window(root: HWND, point: Option<POINT>) -> bool {
 		&& point.is_none_or(|point| shows_at(root, point))
 }
 
+/// Whether a WPF control of `kind` takes its default action for a press, or
+/// for a click: a check box's default action toggles it without raising its
+/// `Click`, so only a button's, which raises it, stands in for a click.
+const fn legacy_kind(kind: ControlType, click: bool) -> bool {
+	matches!(kind, ControlType::Button) || (!click && matches!(kind, ControlType::CheckBox))
+}
+
 /// A WPF button's `Invoke` or check box's `Toggle` through
-/// `LegacyIAccessible`'s default action, pressed or clicked at `point`, for a
-/// [`legacy_window`] that [`window::ensure_pattern_safe`] refused.
+/// `LegacyIAccessible`'s default action, pressed or (a button) clicked at
+/// `point`, for a [`legacy_window`] that [`window::ensure_pattern_safe`]
+/// refused.
 struct LegacyPress {
 	action: UILegacyIAccessiblePattern,
 	toggle: Option<UITogglePattern>,
@@ -1208,7 +1216,8 @@ impl LegacyPress {
 	/// `None` where the window or element does not qualify, so the caller
 	/// keeps its refusal: only a button's or check box's default action is
 	/// that same press (a list item's may be "Double Click", a combo box's
-	/// "Open"). Nothing is sent here.
+	/// "Open"), and only a button's that same click ([`legacy_kind`]).
+	/// Nothing is sent here.
 	fn prepare(element: &UIElement, root: HWND, point: Option<POINT>) -> Option<Self> {
 		if !legacy_window(root, point) {
 			return None;
@@ -2663,17 +2672,19 @@ public static class Fixture {
 		);
 		assert_eq!(foreground(), other);
 
-		// A click where the window shows takes the same route; one on a control
-		// another window covers sends nothing.
+		// A button clicked where the window shows takes the same route. A check
+		// box's default action would skip its `Click`, and a control another
+		// window covers is not what the caller saw: both send nothing.
 		click(&mut worker, "Bump").unwrap();
 		assert_eq!(app.printed(2, 1), ["bumped"]);
-		click(&mut worker, "Check").unwrap();
-		assert_eq!(app.printed(2, 2), ["checked False"]);
+		let error = click(&mut worker, "Check").unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
 		app.post(PRESS_COVER);
 		assert_eq!(app.until("covered"), Vec::<String>::new());
 		let error = click(&mut worker, "Bump").unwrap_err();
 		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
-		assert_eq!(app.printed(2, 2), Vec::<String>::new());
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
 		assert_eq!(foreground(), other);
 
 		// Behind its own modal dialog the window is disabled while its controls
@@ -2685,7 +2696,7 @@ public static class Fixture {
 			assert_eq!(error.code, ErrorCode::InputFailed, "{name}: {error}");
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
-		assert_eq!(app.printed(2, 2), Vec::<String>::new());
+		assert_eq!(app.printed(2, 1), Vec::<String>::new());
 	}
 
 	#[test]
