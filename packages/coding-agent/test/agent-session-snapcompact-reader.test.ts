@@ -384,12 +384,15 @@ describe("snapcompact archive read by another model", () => {
 	});
 
 	it.each([
-		["GPT", gpt],
+		// Already in the shape DeepSeek would read: text still wins over keeping the frames.
+		["GPT", gpt, true],
 		// Drawn at Claude's 1932px, not the shape DeepSeek would read: text still wins over a re-render.
-		["Claude Opus 5.5", claude],
+		["Claude Opus 5.5", claude, false],
 	] as const)(
 		"sends DeepSeek V4.1 Flash the archive's text in place of its frames after %s, and the user's image as an image",
-		async (_, archiveModel) => {
+		async (_, archiveModel, sameShape) => {
+			const edge = snapcompact.resolveShape(deepseekFlash).frameSize;
+			expect(snapcompact.resolveShape(archiveModel).frameSize === edge).toBe(sameShape);
 			const reader = await setup(archiveModel, undefined, undefined, archiveModel);
 
 			await reader.session.setModel(deepseekFlash);
