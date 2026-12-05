@@ -2143,6 +2143,50 @@ function denseCompanion(high: Shape, api: Api | undefined): Shape {
 	return geometry(low).capacity > geometry(high).capacity ? low : high;
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Whether every frame of `archive` is laid out as {@link compact} lays one out
+ * in `shape` for `reader`: the edge, grid, ink and detail hint of `shape` or of
+ * its dense companion for the foveated middle. Frames without shape metadata
+ * (older renderers) are the legacy sentence-ink grid. An externalized frame
+ * payload is read through `resolveFrameData`, at most once.
+ */
+export function archiveInShape(
+	archive: Archive,
+	shape: Shape,
+	reader: ShapeTarget | undefined,
+	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
+): boolean {
+	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
+	const laidOut = archive.frames.every(frame =>
+		tiers.some(
+			({ tier, cols, rows }) =>
+				frame.cols === cols &&
+				frame.rows === rows &&
+				(frame.variant ?? "sent") === tier.variant &&
+				(frame.lineRepeat ?? 1) === tier.lineRepeat &&
+				(frame.columns ?? 1) === (tier.columns ?? 1) &&
+				(frame.stopwordDim ?? false) === (tier.stopwordDim ?? false) &&
+				frame.detail === tier.imageDetail,
+		),
+	);
+	const first = archive.frames[0];
+	if (!laidOut || !first) return laidOut;
+	// Grids collide across cells and edges (8x8 cells at 1536 px and 6x6 at 1152 px are both 192x192), and all
+	// frames of an archive share one edge: the first frame's PNG header (IHDR width) holds it. A header that does
+	// not read as one is not in any shape.
+	const data = isUnresolvedBlobReference(first.data) ? resolveFrameData?.(first.data)?.read() : first.data;
+	const header = data === undefined ? undefined : Buffer.from(data.slice(0, 32), "base64");
+	return (
+		header !== undefined &&
+		header.length >= 24 &&
+		header.subarray(0, 8).equals(PNG_SIGNATURE) &&
+		header.toString("latin1", 12, 16) === "IHDR" &&
+		header.readUInt32BE(16) === shape.frameSize
+	);
+}
+
 /** One planned frame: the source slice and the shape (quality tier) to render. */
 interface PlanFrame {
 	text: string;
