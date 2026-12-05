@@ -490,9 +490,8 @@ describe("TodoTool lenient init shapes", () => {
 		}
 	});
 
-	it("rejects normalized duplicate phases without replacing existing state", async () => {
-		const initial: TodoPhase[] = [{ name: "Existing", tasks: [{ content: "Keep", status: "in_progress" }] }];
-		const session = createSession(initial);
+	it("merges a repeated normalized phase instead of rejecting it", async () => {
+		const session = createSession();
 		const tool = new TodoTool(session);
 		const result = await tool.execute("init", {
 			op: "init",
@@ -501,11 +500,10 @@ describe("TodoTool lenient init shapes", () => {
 				{ phase: "Tasks", items: ["B"] },
 			],
 		});
-		expect(result.isError).toBe(true);
-		expect(result.content).toEqual([
-			expect.objectContaining({ text: expect.stringContaining('Duplicate phase "Tasks"') }),
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.phases.map(phase => [phase.name, phase.tasks.map(task => task.content)])).toEqual([
+			["Tasks", ["A", "B"]],
 		]);
-		expect(session.getTodoPhases?.()).toEqual(initial);
 	});
 
 	it("accepts a flattened init with bare items and no phase", async () => {
