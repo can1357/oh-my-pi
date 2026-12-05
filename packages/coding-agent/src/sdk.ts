@@ -307,6 +307,7 @@ import {
 import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
+import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
@@ -1767,6 +1768,8 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 /** Dependencies used to construct an isolated auto-learn capture agent. */
 export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
+	/** Read live for the `model.toolCallLoopGuard.*` bound on the capture loop. */
+	settings: Settings;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
 	createAgent: (options: AgentOptions) => Agent;
@@ -1904,6 +1907,21 @@ export function createAutoLearnCaptureRunner(
 				if (mutation) report(mutation);
 			});
 		}
+		// The capture loop never passes through the primary's `LoopGuards`; without its own bound a
+		// model repeating one `learn` call re-sends the whole snapshot forever, invisibly (#21828).
+		// The capture is optional bookkeeping, so a repeat stops it instead of paying for a redirect.
+		const loopGuard = new SettingsToolCallLoopGuard();
+		captureAgent.setOnTurnEnd((_messages, turnSignal, context) => {
+			if (turnSignal?.aborted) return;
+			const detection = loopGuard.recordTurn(options.settings, context);
+			if (!detection) return;
+			logger.warn("auto-learn capture tool-call loop detected; stopping capture", {
+				kind: detection.kind,
+				toolName: detection.toolName,
+				count: detection.count,
+			});
+			captureAgent.abort(new Error(`Auto-learn capture repeated ${detection.toolName}`));
+		});
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
@@ -6591,6 +6609,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
+			settings,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
 				(["manage_skill", "learn"] as const)

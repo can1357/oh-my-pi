@@ -270,7 +270,9 @@ describe("isolated auto-learn capture", () => {
 		});
 	}
 
-	type CaptureOptions = Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "createSessionId"> & {
+	type CaptureOptions = Partial<
+		Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "createSessionId" | "settings">
+	> & {
 		onCreate?: (options: AgentOptions) => void;
 	};
 	function captureRunner(
@@ -281,6 +283,7 @@ describe("isolated auto-learn capture", () => {
 	) {
 		return createAutoLearnCaptureRunner({
 			sourceAgent,
+			settings: Settings.isolated(),
 			captureTools: () => tools,
 			createAgent: agentOptions => {
 				onCreate?.(agentOptions);
@@ -689,6 +692,29 @@ describe("isolated auto-learn capture", () => {
 
 		expect(closeCalls).toBe(1);
 		expect(providerState?.size).toBe(0);
+	});
+
+	it("stops a capture whose model keeps repeating the same learn call", async () => {
+		const learnCall = { type: "toolCall", name: "learn", arguments: { memory: "Capture complete; stop." } } as const;
+		const watchdog = new AbortController();
+		const mock = createMockModel({
+			handler: () => {
+				if (mock.calls.length >= 20) watchdog.abort(new Error("capture never stopped"));
+				return { content: [".", learnCall] };
+			},
+		});
+		const execute = spyFunction(async () => ({ content: text("Lesson stored.") }));
+		const learnTool = tool("learn", "Remember a fact", { parameters: type({ memory: "string" }), execute });
+		const sourceAgent = source(mock, [learnTool, manageSkillTool]);
+		const runCapture = captureRunner(mock.stream, sourceAgent, [learnTool, manageSkillTool], {
+			settings: Settings.isolated({ "model.toolCallLoopGuard.threshold": 3 }),
+		});
+
+		await runCapture("Automated capture prompt", watchdog.signal);
+
+		expect(watchdog.signal.aborted).toBe(false);
+		expect(mock.calls).toHaveLength(3);
+		expect(execute).toHaveBeenCalledTimes(3);
 	});
 });
 
