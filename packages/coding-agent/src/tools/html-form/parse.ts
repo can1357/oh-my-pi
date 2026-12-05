@@ -526,21 +526,25 @@ class FormBuilder {
 		const rowKeys = rows.map(row =>
 			cellsOf(row).flatMap(cell => cell.querySelectorAll(CONTROL_SELECTOR).filter(isField).map(choiceGroupKey)),
 		);
-		// A cell spanning several rows, such as a question beside its options, belongs to none of
-		// them, so it does not count as a row's text. A rowspan of 0 spans to the end of its section.
-		const isShared = (cell: Element): boolean => {
-			const span = Number.parseInt(cell.getAttribute("rowspan") ?? "1", 10);
-			return span > 1 || span === 0;
-		};
-		const hasText = rows.map(row =>
-			cellsOf(row).some(
-				cell => !cell.querySelector(CONTROL_SELECTOR) && !isShared(cell) && this.#spansOf(cell).length > 0,
+		// A merged cell moves the cells after it out of their rows and columns, so neither a row's
+		// text nor a column header can be trusted to label one option. A table with a rowspan or
+		// colspan other than 1 (a rowspan of 0 spans to the end of its section) keeps the matrix rules.
+		const merged = rows.some(row =>
+			cellsOf(row).some(cell =>
+				["rowspan", "colspan"].some(name => {
+					const span = Number.parseInt(cell.getAttribute(name) ?? "1", 10);
+					return !Number.isNaN(span) && span !== 1;
+				}),
 			),
+		);
+		const hasText = rows.map(row =>
+			cellsOf(row).some(cell => !cell.querySelector(CONTROL_SELECTOR) && this.#spansOf(cell).length > 0),
 		);
 		// A row without text cannot label its option. Its group still lists its options by row when
 		// at least two of its rows have text; with fewer, a lone text cell is more likely a question
 		// spanning the rows, so the group keeps the matrix rules.
 		const isRowOption = (key: string | undefined): key is string =>
+			!merged &&
 			key !== undefined &&
 			rowKeys.every(keys => keys.indexOf(key) === keys.lastIndexOf(key)) &&
 			rowKeys.filter((keys, at) => hasText[at] && keys.includes(key)).length > 1;
@@ -551,20 +555,14 @@ class FormBuilder {
 				header = cells.map(cell => this.#spansOf(cell));
 				continue;
 			}
-			const plainCells = cells.filter(cell => !cell.querySelector(CONTROL_SELECTOR));
-			const plain = plainCells.map(cell => this.#spansOf(cell));
+			const plain = cells.filter(cell => !cell.querySelector(CONTROL_SELECTOR)).map(cell => this.#spansOf(cell));
 			const text = joinSpans(plain);
-			// Row options are labeled by their row's own cells, without the cells it shares with others.
-			const ownPlain = plain.filter((_, at) => !isShared(plainCells[at]!));
-			const ownText = joinSpans(ownPlain);
-			const cellTexts = ownPlain.map(spansText);
+			const cellTexts = plain.map(spansText);
 			const keys = rowKeys[index]!;
 			// A row that holds only row options adds no line of its own: its text joins their labels.
-			// Text it shares with the rows below shows once, above its options, and asks their question.
 			// A card drops its controls, so its rows stay text.
 			const optionRow = !this.#inCard && hasText[index]! && keys.length > 0 && keys.every(isRowOption);
-			const line = optionRow ? joinSpans(plain.filter((_, at) => isShared(plainCells[at]!))) : text;
-			if (line.length > 0) this.#section.blocks.push({ kind: "text", spans: line, heading: false });
+			if (text.length > 0 && !optionRow) this.#section.blocks.push({ kind: "text", spans: text, heading: false });
 			// A column header captions a row option group where its first option shows, when several
 			// groups share that row, or when no text or legend before the table asks the question.
 			const asked = this.#section.blocks.at(-1)?.kind === "text" || this.#section.title.length > 0;
@@ -578,7 +576,7 @@ class FormBuilder {
 					if (optionRow) {
 						// The option's own label comes first, unless one of the row's cells already reads the same.
 						const named = spans.length > 0 ? spans : this.#detachedLabel(control);
-						label = joinSpans([cellTexts.includes(spansText(named)) ? [] : named, ownText]);
+						label = joinSpans([cellTexts.includes(spansText(named)) ? [] : named, text]);
 					} else if (spans.length === 0 && isRowOption(key)) {
 						// A row option beside other controls takes its own label, else its row's text,
 						// which also shows above it. A row without text, such as "Other: <input>", lends
@@ -587,11 +585,9 @@ class FormBuilder {
 						const rowLabel =
 							named.length > 0
 								? named
-								: ownText.length > 0
-									? ownText
-									: joinSpans(
-											cells.map(other => (other === cell || isShared(other) ? [] : this.#spansOf(other))),
-										);
+								: text.length > 0
+									? text
+									: joinSpans(cells.map(other => (other === cell ? [] : this.#spansOf(other))));
 						if (rowLabel.length > 0) label = rowLabel;
 					}
 					const caption = header[column];
