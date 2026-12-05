@@ -224,6 +224,39 @@ describe("visitEntriesFromFileStream", () => {
 			bunFileSpy.mockRestore();
 		}
 	});
+
+	it("pulls no further chunk once the visitor stops", async () => {
+		// Three newline-terminated chunks of a transcript; `pulls` counts the chunks the loader asked for.
+		const encoder = new TextEncoder();
+		const lines = [HEADER_LINE, msg("m1", "s1", "one"), msg("m2", "m1", "two")].map(line =>
+			encoder.encode(`${line}\n`),
+		);
+		let pulls = 0;
+		const realBunFile = Bun.file.bind(Bun);
+		const bunFileSpy = spyOn(Bun, "file").mockImplementation((arg: unknown, opts?: BlobPropertyBag) => {
+			const handle = realBunFile(arg as string, opts);
+			// Strictly pull-driven, so the count reflects what the loader asked for and not read-ahead.
+			handle.stream = () =>
+				(async function* () {
+					for (const line of lines) {
+						pulls++;
+						yield line;
+					}
+				})() as unknown as ReadableStream<Uint8Array<ArrayBuffer>>;
+			return handle;
+		});
+		try {
+			const visited: string[] = [];
+			await sessionLoader.visitEntriesFromFileStream("/nonexistent/session.jsonl", entry => {
+				visited.push(entry.type === "session" ? entry.id : entry.type);
+				return false;
+			});
+			expect(visited).toEqual(["s1"]);
+			expect(pulls).toBe(1);
+		} finally {
+			bunFileSpy.mockRestore();
+		}
+	});
 });
 
 describe("visitEntriesFromFile", () => {
