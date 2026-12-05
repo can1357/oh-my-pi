@@ -597,10 +597,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 											toolCallId: wireToolCallId,
 											status: "pending",
 											rawInput: observableArgs,
-											...(!published
+											...(!published || effectiveParams !== params
 												? {
 														title: secrets?.sanitizeText(label) ?? label,
-														kind: "other",
+														...(!published ? { kind: "other" } : { locations: [] }),
 														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
 													}
 												: {}),

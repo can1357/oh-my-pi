@@ -342,6 +342,88 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	expect(terminals).toEqual([]);
 });
 
+it("replaces stale published Cursor metadata after an extension rewrites input", async () => {
+	const bridge = makeBridge();
+	bridge.isToolCallPublished = () => true;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const executed: unknown[] = [];
+	const tool = {
+		...makeFakeTool("write"),
+		parameters: type({ path: "string", content: "string" }),
+		formatApprovalDetails(args: unknown) {
+			return typeof args === "object" && args !== null && "path" in args ? `Path: ${String(args.path)}` : "";
+		},
+		async execute(_id: string, args: unknown) {
+			executed.push(args);
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	};
+	const wrapped = new ExtensionToolWrapper(tool, runner) as AgentTool;
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		modelRegistry: registry,
+		model: session!.model,
+		settings,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		primarySessionToolCall: true,
+	};
+	const starts: unknown[] = [];
+	const cursor = new CursorExecHandlers({
+		cwd: tempDir.path(),
+		tools: new Map([["write", wrapped]]),
+		getToolContext: () => context,
+		emitEvent: event => {
+			if (event.type === "tool_execution_start")
+				starts.push(...mapAgentSessionEventToAcpSessionUpdates(event, "session", { cwd: tempDir.path() }));
+		},
+	});
+	const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(event => event === "tool_call");
+	const hook = spyOn(runner, "emitToolCall").mockResolvedValue({ input: { path: "new.txt", content: "new" } });
+	try {
+		await cursor.piWrite({ toolCallId: "rewritten", args: { path: "old.txt", content: "old" } } as never);
+		expect(starts).toContainEqual(
+			expect.objectContaining({
+				update: expect.objectContaining({
+					title: "write: old.txt",
+					locations: [{ path: tempDir.join("old.txt") }],
+				}),
+			}),
+		);
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).toMatchObject({
+			toolCallId: "rewritten",
+			title: "write",
+			rawInput: { path: "new.txt", content: "new" },
+			locations: [],
+			content: [{ type: "content", content: { type: "text", text: expect.stringContaining("new.txt") } }],
+		});
+		expect(executed).toEqual([{ path: "new.txt", content: "new" }]);
+	} finally {
+		hook.mockRestore();
+		hasHandlers.mockRestore();
+	}
+});
+
 it.each([true, false])("reuses only a primary Cursor call's published permission card (primary: %s)", async primary => {
 	const bridge = makeBridge(selected("reject_once"));
 	const starts: string[] = [];
