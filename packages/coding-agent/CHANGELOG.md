@@ -4,7 +4,7 @@
 
 ### Added
 
-- Full-control collab guests (omp, the browser client, and other remote clients) can run the host's slash commands — builtins, `/skill:` commands, prompt templates, file, extension and custom commands — and every participant sees who ran them; terminal-only commands are refused by name, and `collab.guestCommands: false` turns it off
+- Full-control collab guests (omp, the browser client, and other remote clients) can run the host's slash commands — builtins, `/skill:` commands, prompt templates, file, extension and custom commands — and every participant sees who ran them; terminal-only commands are refused by name, and `collab.guestCommands: false` turns it off ([#21825](https://github.com/can1357/oh-my-pi/pull/21825) by [@GenericJam](https://github.com/GenericJam))
 
 ### Fixed
 
