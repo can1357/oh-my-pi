@@ -394,6 +394,33 @@ describe("AuthStorage usage cache: Claude endpoint", () => {
 		await storage.usage.reports();
 		expect(usageRequests).toBeGreaterThan(throttled);
 	});
+
+	it("keeps a failed Claude poll visible without putting the account in reserve", async () => {
+		const { store, storage } = await setup(
+			{
+				accountPolicies: [
+					{ provider: "anthropic", account: { accountId: "account-2" }, priority: 10, reservePct: 10 },
+				],
+			},
+			[oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")],
+		);
+		const fetchUsage = vi.spyOn(claude, "fetchUsage").mockImplementation(async ({ credential }) => {
+			if (credential.accessToken === "oat-1") return makeReport("a@example.com");
+			return {
+				...makeReport("b@example.com"),
+				limits: [claudeLimit("5h", 95)],
+			};
+		});
+		const model = { modelId: "claude-opus-4-7" };
+		expect(await storage.keys.get("anthropic", "before-failed-poll", model)).toBe("oat-1");
+		expireCachePayloads(store);
+		fetchUsage.mockResolvedValue(null);
+		const reports = await storage.usage.reports();
+		const stale = reports?.find(report => report.metadata?.email === "b@example.com");
+		expect(stale?.limits.find(limit => limit.id === "anthropic:5h")?.amount?.usedFraction).toBe(0.95);
+
+		expect(await storage.keys.get("anthropic", "after-failed-poll", model)).toBe("oat-2");
+	});
 });
 
 /** Anthropic provider whose first `fetchUsage` blocks on `release`; later calls return `later`. */

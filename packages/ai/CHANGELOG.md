@@ -8,6 +8,10 @@
 
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Fixed
+
+- After a saved Claude reset, omp can route to the recovered account even if the usage endpoint returns 429; stale usage is still visible but no longer blocks Claude account selection ([#21838](https://github.com/can1357/oh-my-pi/issues/21838)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Changed

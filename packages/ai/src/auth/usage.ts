@@ -138,6 +138,8 @@ function tagReportCredentialId(report: UsageReport | null, request: UsageRequest
 	return { ...report, metadata: { ...report.metadata, credentialId: request.credentialId } };
 }
 
+type UsageProbeResult = UsageReport | { lastGood: UsageReport } | null;
+
 /** Usage reports: per-credential cached fetches, aggregate reports, header ingestion, history. */
 export class UsageService implements UsageApi {
 	#deps: UsageServiceDeps;
@@ -146,7 +148,7 @@ export class UsageService implements UsageApi {
 	/** Configuration-sourced providers (models.yml gateways); above the resolver, below runtime overrides. */
 	#configuredUsageProviders: Map<Provider, UsageProvider> = new Map();
 	/** One probe per credential report key, tagged with the refresh epoch it can answer. */
-	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageReport | null> }> = new Map();
+	#usageRequestInFlight: Map<string, { refreshEpoch: number; promise: Promise<UsageProbeResult> }> = new Map();
 	#usageHeaderIngestAt: Map<string, number> = new Map();
 	#usageReportsInFlight: Map<string, Promise<UsageReport[] | null>> = new Map();
 	/** Background Copilot billing-mode probes, one per token hash for the life of the process. */
@@ -514,9 +516,8 @@ export class UsageService implements UsageApi {
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
-		options: { timeoutMs?: number } = {},
+		options: { timeoutMs?: number; freshOnly?: boolean } = {},
 	): Promise<UsageReport | null> {
-		const timeoutMs = options.timeoutMs;
 		const cacheKey = this.#deps.cache.reportKey(request);
 		const failureKey = this.#deps.cache.failureKey(cacheKey);
 		if (request.credentialId !== undefined) {
@@ -527,34 +528,57 @@ export class UsageService implements UsageApi {
 		// Fresh cache hit: return whatever's there (success or null fallback). An entry
 		// written under a longer interval than the current one counts as stale.
 		const interval = this.#refreshIntervalMs;
-		if (cached && cached.expiresAt > now && (interval === null || cached.expiresAt - now <= interval)) {
-			return cached.value;
+		const resetPending = cached?.state === "reset" && cached.expiresAt > now;
+		if (
+			!resetPending &&
+			cached &&
+			cached.expiresAt > now &&
+			(interval === null || cached.expiresAt - now <= interval)
+		) {
+			return options.freshOnly && cached.state === "fallback" ? null : cached.value;
 		}
 
-		if (interval === null) {
-			const lastGood = this.#deps.cache.lastGood(cacheKey);
-			if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) return lastGood;
-		}
-
-		const failure = this.#deps.cache.get<number | null>(failureKey);
-		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
-		}
-		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
-		if (throttle && throttle.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
+		if (!resetPending) {
+			if (interval === null) {
+				const lastGood = this.#deps.cache.lastGood(cacheKey);
+				if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) {
+					return options.freshOnly ? null : lastGood;
+				}
+			}
+			const failure = this.#deps.cache.get<number | null>(failureKey);
+			if (failure && failure.expiresAt > now) {
+				return options.freshOnly ? null : this.#deps.cache.lastGood(cacheKey);
+			}
+			const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+			if (throttle && throttle.expiresAt > now) {
+				return options.freshOnly ? null : this.#deps.cache.lastGood(cacheKey);
+			}
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
 		// only a refresh that postdates its start (user refresh, confirmed reset)
 		// earns one successor probe.
-		const inFlight = this.#usageRequestInFlight.get(cacheKey);
-		if (inFlight) {
-			const report = await inFlight.promise;
-			return inFlight.refreshEpoch === this.#deps.cache.refreshEpoch(request.provider)
-				? report
-				: this.#fetchUsageCached(request, options);
+		let inFlight = this.#usageRequestInFlight.get(cacheKey);
+		if (!inFlight) {
+			if (resetPending) {
+				this.#deps.cache.set(cacheKey, { value: null, expiresAt: 0 });
+				if (interval === null) this.#offProbedEpochs.set(cacheKey, this.#deps.cache.refreshEpoch(request.provider));
+			}
+			inFlight = this.#startUsageProbe(request, cacheKey, failureKey, options.timeoutMs);
 		}
+		const report = await inFlight.promise;
+		if (inFlight.refreshEpoch !== this.#deps.cache.refreshEpoch(request.provider)) {
+			return this.#fetchUsageCached(request, options);
+		}
+		return report && "lastGood" in report ? (options.freshOnly ? null : report.lastGood) : report;
+	}
+
+	#startUsageProbe(
+		request: UsageRequestDescriptor,
+		cacheKey: string,
+		failureKey: string,
+		timeoutMs: number | undefined,
+	) {
 		const usageCacheEpoch = this.#deps.cache.epoch;
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
@@ -601,17 +625,15 @@ export class UsageService implements UsageApi {
 				// rejection without resolving the stored reference again for display.
 				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
 			}
-			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
-			return lastGood;
+			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown, state: "fallback" });
+			return lastGood ? { lastGood } : null;
 		})().finally(() => {
 			this.#usageRequestInFlight.delete(cacheKey);
 		});
 
-		this.#usageRequestInFlight.set(cacheKey, { refreshEpoch, promise });
-		const report = await promise;
-		return refreshEpoch === this.#deps.cache.refreshEpoch(request.provider)
-			? report
-			: this.#fetchUsageCached(request, options);
+		const inFlight = { refreshEpoch, promise };
+		this.#usageRequestInFlight.set(cacheKey, inFlight);
+		return inFlight;
 	}
 
 	/**
@@ -782,7 +804,7 @@ export class UsageService implements UsageApi {
 		// rows such as extra usage stay current; headers only refresh window rows
 		// between fetches. A newly minted header-only report is durable but stale.
 		const expiresAt = Math.max(priorEntry?.expiresAt ?? now - 1, now - 1);
-		this.#deps.cache.set(cacheKey, { value: merged, expiresAt });
+		this.#deps.cache.set(cacheKey, { value: merged, expiresAt, state: priorEntry?.state });
 		this.#usageHeaderIngestAt.set(cacheKey, now);
 		return true;
 	}
@@ -943,7 +965,7 @@ export class UsageService implements UsageApi {
 		return this.report(provider, credential, { ...options, timeoutMs: this.requestTimeoutMs });
 	}
 
-	/** Fetch the best available report for one stored credential. */
+	/** Fetch quota evidence for credential decisions, excluding Claude's stale polling fallback. */
 	async report(
 		provider: Provider,
 		credential: AuthCredential,
@@ -975,6 +997,7 @@ export class UsageService implements UsageApi {
 		}
 		return this.#fetchUsageCached(usageRequest(provider, usageCredential, options?.baseUrl), {
 			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
+			freshOnly: provider === "anthropic",
 		});
 	}
 
