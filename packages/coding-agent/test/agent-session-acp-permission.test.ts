@@ -4,7 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -182,12 +182,11 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 		getApiKey,
 		resolveFallbackTool: options.resolveFallbackTool,
 		intentTracing: options.settings?.["tools.intentTracing"] === true,
-		getToolContext: ((toolCall: ToolCallContext) =>
-			({
-				toolCall: steeringSignal ? { ...toolCall, steeringSignal } : toolCall,
+		getToolContext: toolCall =>
+			testToolContext(options.toolContextSettings ?? Settings.isolated(options.settings ?? {}), {
+				toolCall: toolCall && steeringSignal ? { ...toolCall, steeringSignal } : toolCall,
 				primarySessionToolCall: true,
-				settings: options.toolContextSettings ?? Settings.isolated(options.settings ?? {}),
-			}) as never) as never,
+			}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
@@ -210,6 +209,21 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	});
 	if (options.bridge) session.setClientBridge(options.bridge);
 	return session;
+}
+
+/** Complete tool context for session-backed approval tests. */
+function testToolContext(settings: Settings, overrides: Partial<AgentToolContext> = {}): AgentToolContext {
+	if (!session) throw new Error("Missing test session");
+	return {
+		sessionManager: session.sessionManager,
+		modelRegistry: session.modelRegistry,
+		model: session.model,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		settings,
+		...overrides,
+	};
 }
 
 /** Session with every given tool active behind the bridge's permission gate. */
@@ -677,7 +691,7 @@ it("isolates an advisor permission whose provider ID collides with a primary cal
 		extensionRunner: runner,
 		advisorTools: fixedAdvisorTools(wrapped),
 		advisorStreamFn: advisorMock.stream,
-		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
 	});
 	session.setClientBridge(bridge);
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -740,7 +754,7 @@ it("includes the redacted approval prompt on an unpublished advisor bash permiss
 		extensionRunner: runner,
 		advisorTools: fixedAdvisorTools(wrapped),
 		advisorStreamFn: advisorMock.stream,
-		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
 	});
 	session.setClientBridge(bridge);
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -826,7 +840,7 @@ it("cancels an advisor permission when the primary session receives a user steer
 		extensionRunner: runner,
 		advisorTools: fixedAdvisorTools(wrapped),
 		advisorStreamFn: advisorMock.stream,
-		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
 	});
 	session.setClientBridge(bridge);
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -924,7 +938,7 @@ it("supersedes an advisor permission when a user steers during preflight", async
 		extensionRunner: runner,
 		advisorTools: fixedAdvisorTools(wrapped),
 		advisorStreamFn: advisorMock.stream,
-		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+		advisorGetToolContext: toolCall => testToolContext(settings, { toolCall }),
 	});
 	session.setClientBridge(bridge);
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
@@ -1004,11 +1018,10 @@ it("does not finalize an unpublished card when an extension answers before the w
 		{ path: "nested.txt" },
 		{
 			id: "outer:cmd:0",
-			ctx: {
-				settings,
+			ctx: testToolContext(settings, {
 				primarySessionToolCall: true,
 				toolCall: { batchId: "batch", index: 0, total: 1, toolCalls: [{ id: "outer", name: "bash" }] },
-			} as never,
+			}),
 		},
 	);
 	try {
@@ -1196,7 +1209,7 @@ it("redacts ACP permission input and broker journal when the dialog fails", asyn
 		settings: { "tools.approvalMode": "always-ask" },
 	});
 	await session!.setActiveToolsByName(["write"]);
-	await expect(run("write", { path: token }, { ctx: { settings, toolSecrets } as never })).rejects.toThrow(
+	await expect(run("write", { path: token }, { ctx: testToolContext(settings, { toolSecrets }) })).rejects.toThrow(
 		"dialog failed",
 	);
 	const journal = manager
@@ -1283,6 +1296,44 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 		hasUi.mockRestore();
 		select.mockRestore();
 	}
+});
+
+it.each([true, false])("shows native edit patch locations with original case (published: %s)", async published => {
+	const bridge = makeBridge(selected("reject_once"));
+	bridge.isToolCallPublished = () => published;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "edit.mode": "apply_patch", "tools.approvalMode": "always-ask" });
+	const registry = new ModelRegistry(auth);
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const edit = new ExtensionToolWrapper(new EditTool({ ...makeToolSession(bridge), settings }) as AgentTool, runner);
+	await createSession([edit], { bridge, extensionRunner: runner, settings: { "tools.approvalMode": "always-ask" } });
+	await session!.setActiveToolsByName(["edit"]);
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		modelRegistry: registry,
+		model: session!.model,
+		settings,
+		isIdle: () => !session!.isStreaming,
+		hasQueuedMessages: () => session!.agent.hasQueuedMessages(),
+		abort: () => session!.agent.abort(),
+		primarySessionToolCall: true,
+	};
+	const input = "*** Begin Patch\n*** Update File: HelloWorld5.txt\n@@\n-old\n+new\n*** End Patch\n";
+	await expect(run("edit", { input }, { id: "edit-case", ctx: context })).rejects.toThrow();
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.locations).toEqual([{ path: tempDir.join("HelloWorld5.txt") }]);
+	expect(bridge.requests[0]!.rawInput).toMatchObject({ input });
+	if (published) expect(bridge.requests[0]).not.toHaveProperty("title");
 });
 
 it("gives an unpublished mounted write permission fallback metadata", async () => {

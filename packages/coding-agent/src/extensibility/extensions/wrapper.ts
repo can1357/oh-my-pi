@@ -27,7 +27,8 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { ToolAbortError } from "../../tools/tool-errors";
-import { PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import { EditTool } from "../../edit";
 import type { ClientBridge } from "../../session/client-bridge";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
@@ -602,6 +603,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								// An unpublished call may reuse an ID from an earlier, completed card.
 								const wireToolCallId = published ? toolCallId : `omp-side:${crypto.randomUUID()}`;
 								const label = this.tool.label || this.tool.name;
+								const editLocations =
+									this.tool instanceof EditTool
+										? extractPermissionLocations(
+												observableArgs,
+												this.runner.cwd,
+												this.tool
+													.approvalTargets(observableArgs)
+													.filter(path => !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)),
+											)
+										: [];
 								const request = (steeringSignal: AbortSignal | undefined) => {
 									return bridge.requestPermission!(
 										{
@@ -616,6 +627,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 														content: [{ type: "content", content: { type: "text", text: prompt.full } }],
 													}
 												: {}),
+											...(editLocations.length ? { locations: editLocations } : {}),
 										},
 										options,
 										combinedSignal,

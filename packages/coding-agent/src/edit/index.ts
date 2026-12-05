@@ -624,6 +624,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		return keys.length > 0 ? keys : undefined;
 	};
 
+	/** Paths named in the edit payload, including move destinations, for approval displays. */
+	readonly approvalTargets = (args: unknown): readonly string[] => this.#writtenTargets(args);
+
 	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		return this.approvalCacheTargets(args);
