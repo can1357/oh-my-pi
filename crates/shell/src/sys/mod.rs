@@ -74,13 +74,14 @@ pub const PATH_MAX: usize = libc::PATH_MAX as usize;
 pub const PATH_MAX: usize = 4096;
 
 /// `execvp`'s search path when a command's environment has no `PATH`, as each
-/// target's C library sets it: musl's (`src/process/execvp.c:21`); glibc's
-/// `CS_PATH` on the other Linux targets (`posix/execvpe.c:92-94`,
-/// `sysdeps/unix/confstr.h:1`); bionic's `_PATH_DEFPATH` on Android
-/// (`libc/bionic/exec.cpp:133-134`, `libc/include/paths.h:48`, at bionic
-/// `731631f3`); and Apple Libc's `_PATH_DEFPATH` on macOS and the other
-/// targets (`gen/FreeBSD/exec.c:324-325`, `include/paths.h:65`). Windows has
-/// no such default; the wrappers' lookup uses none there.
+/// C library named here sets it: musl's (`src/process/execvp.c:21`) on musl
+/// targets; glibc's `CS_PATH` (`posix/execvpe.c:92-94`,
+/// `sysdeps/unix/confstr.h:1`) on the other Linux targets; bionic's
+/// `_PATH_DEFPATH` (`libc/bionic/exec.cpp:133-134`, `libc/include/paths.h:48`,
+/// at bionic `731631f3`) on Android; and Apple Libc's `_PATH_DEFPATH`
+/// (`gen/FreeBSD/exec.c:324-325`, `include/paths.h:65`) on macOS and on every
+/// other target, whose own C library may set another. Windows has no `execvp`
+/// default; the wrappers' lookup uses none there.
 pub(crate) const DEFAULT_PATH: &str = if cfg!(target_env = "musl") {
 	"/usr/local/bin:/bin:/usr/bin"
 } else if cfg!(target_os = "linux") {
