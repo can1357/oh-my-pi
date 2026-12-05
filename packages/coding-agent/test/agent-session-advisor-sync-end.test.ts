@@ -10,6 +10,17 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ReplacedDraftMarker } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SyncEndPhase } from "@oh-my-pi/pi-coding-agent/session/sync-end-gate";
+import { RemoteAgentSession, SessionHostClient } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import {
+	SessionBridgeClient,
+	type SessionBridgeProtocol,
+	type SessionEntriesDelta,
+	type SessionHostProtocol,
+	type SessionOpened,
+	type SessionViewState,
+} from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import { createTestRegistry, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
 afterEach(disposeTestSessions);
@@ -362,6 +373,55 @@ it("folds the replaced draft while its rewrite runs, after resume, and only on b
 	expect(
 		reopened.buildSessionContext().messages.some(m => m.role === "assistant" && m.timestamp === draft!.timestamp),
 	).toBe(true);
+});
+
+it("keeps the draft folded in a worker-hosted session's mirror rebuilt while its rewrite runs", async () => {
+	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
+	const { session, replies } = syncEndSession({
+		sessionManager,
+		primary: { responses: [{ content: ["draft answer"] }, { content: ["revised answer"] }] },
+		advisor: { responses: [advise("a1", "WRONG_CLAIM", "blocker")], handler: { content: [] } },
+	});
+	// The worker's publisher posting to main's mirror, with every notification crossing as on the wire.
+	let mirror: RemoteAgentSession | undefined;
+	const bridge: RemoteObject<SessionBridgeProtocol> = {
+		id: 1,
+		call: () => Promise.reject(new Error("unexpected call")),
+		callSync: (() => []) as RemoteObject<SessionBridgeProtocol>["callSync"],
+		notify: (method, ...args) => {
+			if (method === "opened") {
+				const opened = args[0] as SessionOpened;
+				mirror = new RemoteAgentSession({
+					key: opened.key,
+					home: "w1",
+					agentId: opened.agentId,
+					host: new SessionHostClient({} as RemoteObject<SessionHostProtocol>),
+					state: opened.state,
+					messages: opened.messages,
+				});
+				return;
+			}
+			// Every other notification leads with the session key.
+			const [, ...wire] = structuredClone(args) as unknown[];
+			if (method === "view") mirror!.applyView(...(wire as Parameters<RemoteAgentSession["applyView"]>));
+			else if (method === "viewPatch") mirror!.applyViewPatch(wire[0] as Partial<SessionViewState>);
+			else if (method === "entries") mirror!.applyEntries(wire[0] as SessionEntriesDelta);
+		},
+	};
+	const publisher = new SessionPublisher(session, new SessionBridgeClient(bridge));
+	publisher.watch(true);
+	let revisingTranscript: AgentMessage[] | undefined;
+	session.onSyncEnd(update => {
+		// Main rebuilds the focused subagent's transcript while the worker's rewrite runs.
+		if (update.phase === "revising") {
+			void sessionManager.flush().then(() => {
+				revisingTranscript = mirror!.buildTranscriptSessionContext().messages;
+			});
+		}
+	});
+	await run(session, "answer");
+	const [draft] = replies();
+	expect(revisingTranscript && folded(revisingTranscript, draft!)).toBe(true);
 });
 
 it("caps a numeric syncBacklog wait at advisor.syncTimeoutMs, 30 s by default", async () => {
