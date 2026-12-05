@@ -10,6 +10,7 @@ import {
 } from "../../registry/agent-registry";
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { ReplacedDraftMarker } from "../../session/session-context";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import type { InteractiveModeContext } from "../types";
 
@@ -393,6 +394,9 @@ export class SessionFocusController {
 			focus: true,
 			onCommit: context => {
 				for (const message of context.messages) {
+					// A folded draft is not its reply shown: if the rewrite never completes, the draft's
+					// own events replay to unfold that row and finish it.
+					if ((message as AgentMessage & ReplacedDraftMarker).replacedDraft) continue;
 					const key = transcriptKey(message);
 					const colliding = replayed.get(key);
 					if (colliding) colliding.push(message);
