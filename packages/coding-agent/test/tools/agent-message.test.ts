@@ -184,6 +184,8 @@ describe("write agent:// messaging", () => {
 			await new WriteTool(session).execute("notice", { path: "agent://Queued?notice", content: "build finished" });
 			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([]);
 			expect(IrcBus.global().take("Queued")).toMatchObject({ body: "build finished", notice: true });
+			// It still ends a wait of the agent's, as a delivered notice does.
+			expect(IrcBus.global().lastMessageAt("Main", "Queued")).toBeNumber();
 		} finally {
 			start.resolve("done");
 			await manager.dispose();

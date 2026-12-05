@@ -268,6 +268,9 @@ export class IrcBridge {
 		// recipient's ancestor, asks nothing of the recipient, so a busy one reads
 		// it at its next step boundary without being interrupted.
 		const quiet = msg.progress === true || (msg.broadcast === true && !fromAncestor);
+		// A direct message from the parent steers a busy child as a request the parent waits on; a notice from the
+		// parent asks nothing, so it interrupts like a peer's message and is never such a request.
+		const parentRequest = fromParent && !peerMessage && msg.notice !== true;
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
@@ -287,7 +290,7 @@ export class IrcBridge {
 			}),
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
-			display: !(streaming && fromParent && !peerMessage),
+			display: !(streaming && parentRequest),
 			details: {
 				id: msg.id,
 				from: msg.from,
@@ -298,7 +301,8 @@ export class IrcBridge {
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
 				...(msg.notice ? { notice: true } : {}),
-				...(fromParent ? { fromParent: true } : {}),
+				// Marks a request of the parent's, which a rebuilt context keeps (session-context `isRolloverRequestEntry`).
+				...(fromParent && msg.notice !== true ? { fromParent: true } : {}),
 			},
 			attribution: "agent",
 			timestamp: msg.ts,
@@ -306,7 +310,7 @@ export class IrcBridge {
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
-			if (fromParent && !peerMessage) {
+			if (parentRequest) {
 				const steer: AgentMessage = {
 					role: "user",
 					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),

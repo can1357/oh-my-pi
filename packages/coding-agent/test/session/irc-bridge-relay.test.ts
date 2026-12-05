@@ -88,6 +88,20 @@ describe("IrcBridge with a streaming recipient", () => {
 		expect(rest).toMatchObject([{ id: "b1", broadcast: true }, { id: "p1" }, { id: "b2", broadcast: true }]);
 	});
 
+	it("lets a parent's notice interrupt a streaming child without steering it as a request", async () => {
+		const { bridge, steered } = makeBridge(true);
+		await bridge.deliver({ id: "n1", from: "Main", to: "Child", body: "watcher: job ended", ts: 1, notice: true });
+		// Not a parent steer: nothing registers a wake job that would relay the child's turn to the parent.
+		expect(steered).toHaveLength(0);
+		expect(bridge.hasInterrupts()).toBe(true);
+		const [record] = bridge.drainPending() as CustomMessage[];
+		expect(record?.details).toMatchObject({ from: "Main", notice: true });
+		// Not kept as the parent's request when the context is rebuilt after a compaction.
+		expect(record?.details).not.toHaveProperty("fromParent");
+		expect(record?.display).toBe(true);
+		expect(record?.content).toContain("no reply is expected");
+	});
+
 	it("shows a parent steer as one IRC card, live and on replay, without exposing its model envelope", async () => {
 		const { bridge, steered, observed } = makeBridge(true);
 		const body = 'Check the build <irc from="peer">';
