@@ -15,7 +15,7 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ComposerHintId } from "../modes/view-model/prompt/composer-hints";
-import { AgentStorage, frecencyWeight, type UsageKind, type UsageStat } from "../session/agent-storage";
+import { AgentStorage, decayFrecency, type UsageKind, type UsageStat } from "../session/agent-storage";
 
 /** Process-wide usage stats for one {@link UsageKind}, keyed by `Name`. */
 export class UsageCounter<Name extends string = string> {
@@ -37,7 +37,7 @@ export class UsageCounter<Name extends string = string> {
 					const stat = persisted.get(name);
 					if (stat) {
 						stat.count += hits.count;
-						stat.frecency += hits.frecency;
+						stat.frecency += decayFrecency(hits.frecency, hits.frecencyAt, stat.frecencyAt);
 					} else {
 						persisted.set(name, hits);
 					}
@@ -56,20 +56,22 @@ export class UsageCounter<Name extends string = string> {
 		return this.#stats.get(name)?.count ?? 0;
 	}
 
-	/** Recency-weighted uses of `name`; only meaningful compared against other names. */
+	/** Uses of `name` decayed by age: each counts half as much per week since it happened. */
 	frecency(name: Name): number {
-		return this.#stats.get(name)?.frecency ?? 0;
+		const stat = this.#stats.get(name);
+		return stat ? decayFrecency(stat.frecency, stat.frecencyAt, Date.now() / 1000) : 0;
 	}
 
 	/** Record one use; persists when the counter is loaded. */
 	record(name: Name): void {
-		const weight = frecencyWeight(Date.now() / 1000);
+		const nowSec = Date.now() / 1000;
 		const stat = this.#stats.get(name);
 		if (stat) {
 			stat.count++;
-			stat.frecency += weight;
+			stat.frecency = decayFrecency(stat.frecency, stat.frecencyAt, nowSec) + 1;
+			stat.frecencyAt = nowSec;
 		} else {
-			this.#stats.set(name, { count: 1, frecency: weight });
+			this.#stats.set(name, { count: 1, frecency: 1, frecencyAt: nowSec });
 		}
 		this.#storage?.recordUsage(this.kind, name);
 	}
