@@ -6,6 +6,8 @@
  * Chrome checks before running the request, so a refused one is retried once every such frame is pointed at an
  * empty document (`srcdoc` outranks `src`, so a vendor that re-points the same frame later loads nothing) and
  * hidden: an inline menu sits over the controls below its field, and emptied it would cover them as a blank box.
+ * A navigation Chrome had in flight when a frame was emptied can still commit after the blank document, so an emptied
+ * frame is emptied again whenever it loads a document other than its blank one.
  * The relay asks for this only in a tab omp drives, so the user's other tabs keep their menus.
  */
 
@@ -21,7 +23,10 @@ const sweeps = new Map<number, Promise<number>>();
 /** An element the injected sweep walks. */
 interface PageElement {
 	readonly tagName: string;
+	/** A frame's: null while it shows a document of another origin; the blank document is the parent's. */
+	readonly contentDocument?: unknown;
 	getAttribute(name: string): string | null;
+	addEventListener(type: string, listener: () => void): void;
 	setAttribute(name: string, value: string): void;
 	readonly style: { setProperty(name: string, value: string, priority?: string): void };
 }
@@ -176,11 +181,21 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 							if (src.startsWith("chrome-extension://") && !src.startsWith(`chrome-extension://${self}/`)) {
 								// `srcdoc` outranks `src`; a `<frame>` has no `srcdoc`. Setting `srcdoc` again would
 								// reload the frame and delay the blank document the retry waits for.
-								if (tag === "FRAME") {
-									element.setAttribute("src", "about:blank");
-									swept.emptied.push(src);
-								} else if (element.getAttribute("srcdoc") === null) {
-									element.setAttribute("srcdoc", "");
+								const frame = tag === "FRAME";
+								if (frame || element.getAttribute("srcdoc") === null) {
+									const [attribute, blank] = frame ? (["src", "about:blank"] as const) : (["srcdoc", ""] as const);
+									element.setAttribute(attribute, blank);
+									// Chrome may still commit the navigation it had in flight (the other extension's page, or
+									// its error page) after the blank document, and the frame then shows it again with no
+									// refusal left to sweep it. The blank document is the parent's origin, so a load the parent
+									// cannot read is that late commit. A sandbox without `allow-same-origin` makes every
+									// document unreadable, the blank one too: such a frame keeps only the first emptying.
+									element.addEventListener("load", () => {
+										if (element.contentDocument !== null) return;
+										const sandbox = element.getAttribute("sandbox");
+										if (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox)) return;
+										element.setAttribute(attribute, blank);
+									});
 									swept.emptied.push(src);
 								}
 								element.style.setProperty("display", "none", "important");

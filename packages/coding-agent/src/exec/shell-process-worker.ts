@@ -25,6 +25,36 @@ import { parseShellProcessArgs } from "./shell-process-protocol";
  */
 const INTERRUPT_SETTLE_MS = 250;
 
+/**
+ * How long a signal that ended the command waits for the programs it ended to
+ * be reaped before this process exits anyway. The engine sends them `TERM` at
+ * once and `KILL` after its grace (2 s), then reaps them in the background.
+ */
+const REAP_WAIT_MS = 5_000;
+const REAP_POLL_MS = 10;
+
+/** Whether `pid` names no process at all; an unreaped zombie still does. */
+function isGone(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+/**
+ * Wait, at most {@link REAP_WAIT_MS}, until every one of `pids` is reaped: this
+ * process is their parent, so exiting earlier would leave them dying or
+ * zombies behind it.
+ */
+async function awaitReaped(pids: ReadonlySet<number>): Promise<void> {
+	const deadline = Date.now() + REAP_WAIT_MS;
+	for (const pid of pids) {
+		while (!isGone(pid) && Date.now() < deadline) await Bun.sleep(REAP_POLL_MS);
+	}
+}
+
 /** Run the shell process `args` (the argv after the worker selector) describe, then exit with the command's status. */
 export async function runShellProcess(args: readonly string[]): Promise<never> {
 	const spec = parseShellProcessArgs(args);
@@ -41,8 +71,11 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	const abort = new AbortController();
 	/** The status this process exits with once a signal ended the command. */
 	let signalStatus: number | undefined;
+	/** The programs a signal ended, which must be gone before this process exits. */
+	const ended = new Set<number>();
 	const stop = (status: number): void => {
 		signalStatus ??= status;
+		for (const pid of shell.pids()) ended.add(pid);
 		abort.abort();
 	};
 	// The terminal sends its interrupt to the whole foreground group, the externals included.
@@ -73,5 +106,7 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 		process.stderr.write(`omp: ${error instanceof Error ? error.message : String(error)}\n`);
 		status = 1;
 	}
+	// The cancel abandons the running programs; they are reaped after `run` settles.
+	if (ended.size > 0) await awaitReaped(ended);
 	process.exit(status);
 }
