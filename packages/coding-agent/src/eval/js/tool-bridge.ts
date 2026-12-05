@@ -164,12 +164,14 @@ const summarizeToolResult: StatusSummarizer = (name, args, result, text, hasErro
  * byte count is noise, so a prelude without a `status` hook records nothing on
  * success. Failures always surface.
  */
-function summarizePreludeResult(session: ToolSession): StatusSummarizer {
+function summarizePreludeResult(session: ToolSession, sanitizeText?: (text: string) => string): StatusSummarizer {
 	return (name, args, result, text, hasError) => {
 		if (hasError) {
 			const details = isRecord(result.details) ? result.details : {};
 			const error = isRecord(details.error) ? details.error : {};
-			return { op: name, error: (typeof error.message === "string" ? error.message : text).slice(0, 500) };
+			const rawMsg =
+				typeof error.message === "string" ? (sanitizeText ? sanitizeText(error.message) : error.message) : text;
+			return { op: name, error: rawMsg.slice(0, 500) };
 		}
 		const detail = findEnabledEvalPrelude(session, name)?.status?.(args, result);
 		return detail === undefined ? undefined : { op: name, detail };
@@ -182,6 +184,7 @@ export function bridgeValueFromToolResult(
 	result: AgentToolResult,
 	emitStatus?: (event: JsStatusEvent) => void,
 	summarize: StatusSummarizer = summarizeToolResult,
+	sanitizeText?: (text: string) => string,
 ): ToolValue {
 	const textBlocks = result.content.filter(
 		(content): content is { type: "text"; text: string } =>
@@ -194,7 +197,8 @@ export function bridgeValueFromToolResult(
 	const text = textBlocks.map(block => block.text).join("");
 	const hasError = toolResultHasError(result);
 	if (emitStatus) {
-		const event = summarize(name, args, result, text, hasError);
+		const safeText = sanitizeText ? sanitizeText(text) : text;
+		const event = summarize(name, args, result, safeText, hasError);
 		if (event) emitStatus(event);
 	}
 	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
@@ -302,17 +306,25 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 					}),
 				),
 			);
+			const toolSecrets = options.session.getToolContext?.()?.toolSecrets;
+			const safeParams =
+				toolSecrets && isRecord(request.parameters)
+					? toolSecrets.sanitizeArguments(request.parameters, request.name)
+					: request.parameters;
 			return bridgeValueFromToolResult(
 				request.name,
-				request.parameters,
+				safeParams,
 				result,
 				options.emitStatus,
-				summarizePreludeResult(options.session),
+				summarizePreludeResult(options.session, toolSecrets?.sanitizeText),
+				toolSecrets?.sanitizeText,
 			);
 		} catch (error) {
+			const rawError = error instanceof Error ? error.message : String(error);
+			const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 			options.emitStatus?.({
 				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
+				error: sanitize ? sanitize(rawError) : rawError,
 			});
 			throw error;
 		}
@@ -354,7 +366,16 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return await runEvalMcpCall(args, options);
 	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
-	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
+	const secrets = options.session.getToolContext?.()?.toolSecrets;
+	const safeArgs = secrets && isRecord(call.args) ? secrets.sanitizeArguments(call.args, call.name) : call.args;
+	return bridgeValueFromToolResult(
+		call.name,
+		safeArgs,
+		call.result,
+		options.emitStatus,
+		summarizeToolResult,
+		secrets?.sanitizeText,
+	);
 }
 
 /** An MCP eval namespace method (`github.search(…)`): the tool's own call, mapped by `mcpNamespaceValue`. */
@@ -368,7 +389,9 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
 		options.emitStatus?.({ op: request.label });
 		return value;
 	} catch (error) {
-		options.emitStatus?.({ op: request.label, error: error instanceof Error ? error.message : String(error) });
+		const rawError = error instanceof Error ? error.message : String(error);
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
+		options.emitStatus?.({ op: request.label, error: sanitize ? sanitize(rawError) : rawError });
 		throw error;
 	}
 }
@@ -407,11 +430,23 @@ async function runSessionTool(
 			"payload",
 		);
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
+		const sanitize = options.session.getToolContext?.()?.toolSecrets?.sanitizeText;
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: sanitize ? sanitize(rawError) : rawError,
 		});
 		throw error;
+	}
+	const context = options.session.getToolContext?.();
+	const secrets = context?.toolSecrets;
+	let effectiveArgs = validatedArgs;
+	if (secrets?.prepareEvalBridgeArguments && isRecord(validatedArgs)) {
+		try {
+			effectiveArgs = secrets.prepareEvalBridgeArguments(validatedArgs, name);
+		} catch (error) {
+			throw new ToolError(error instanceof Error ? error.message : String(error));
+		}
 	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
@@ -431,10 +466,9 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
 				return await tool.execute(
 					toolCallId,
-					validatedArgs,
+					effectiveArgs,
 					options.signal,
 					onUpdate,
 					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
@@ -450,11 +484,12 @@ async function runSessionTool(
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
 		}
-		return { name, args: validatedArgs, result };
+		return { name, args: effectiveArgs, result };
 	} catch (error) {
+		const rawError = error instanceof Error ? error.message : String(error);
 		options.emitStatus?.({
 			op: name,
-			error: error instanceof Error ? error.message : String(error),
+			error: secrets ? secrets.sanitizeText(rawError) : rawError,
 		});
 		throw error;
 	}

@@ -488,6 +488,8 @@ export interface AgentSessionConfig {
 	advisorConfigWarnings?: string[];
 	/** User configuration directory used to rediscover the advisor roster. */
 	advisorConfigDir?: string;
+	/** Per-call secret boundary for session-managed tools (e.g. `SessionTools` custom tools and MCP calls). */
+	getToolSecrets?: () => AgentToolContext["toolSecrets"];
 	/** Tool secret-boundary hooks shared with advisor agents. */
 	transformToolCallArguments?: AgentOptions["transformToolCallArguments"];
 	prepareToolExecutionArguments?: AgentOptions["prepareToolExecutionArguments"];

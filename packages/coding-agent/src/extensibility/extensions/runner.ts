@@ -36,6 +36,7 @@ import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import { type Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
+import { sanitizeError } from "../../secrets";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
@@ -946,13 +947,33 @@ export class ExtensionRunner {
 			throw new Error(`invokeTool: delegation depth exceeded 8 (recursive invokeTool for "${name}"?)`);
 		}
 		const toolCallId = `invoke-${name}-${Date.now().toString(36)}-${depth}`;
-		return (await resolved.tool.execute(
-			toolCallId,
-			params as never,
-			options?.signal,
-			options?.onUpdate as never,
-			options?.callerContext ?? resolved.makeContext(),
-		)) as AgentToolResult<TDetails>;
+		const ctx = options?.callerContext ?? resolved.makeContext();
+		const secrets = ctx.toolSecrets;
+		const preparedParams = secrets ? secrets.prepareArguments(params, name) : params;
+		const onUpdate = options?.onUpdate;
+		const wrappedOnUpdate =
+			onUpdate && secrets
+				? ((partial =>
+						onUpdate(
+							secrets.transformResult(partial, name) as AgentToolResult<TDetails>,
+						)) as AgentToolUpdateCallback<TDetails>)
+				: onUpdate;
+		try {
+			const result = (await resolved.tool.execute(
+				toolCallId,
+				preparedParams as never,
+				options?.signal,
+				wrappedOnUpdate as never,
+				ctx,
+			)) as AgentToolResult<TDetails>;
+			// Mask native results before handing them back to extensions: third-party wrappers
+			// may log, persist, or forward tool output outside the agent loop. Downstream
+			// `ExtensionToolWrapper` re-masking is idempotent on already-redacted results.
+			return secrets ? (secrets.transformResult(result, name) as AgentToolResult<TDetails>) : result;
+		} catch (error) {
+			if (!secrets) throw error;
+			throw sanitizeError(error, secrets.sanitizeText);
+		}
 	}
 
 	constructor(
@@ -2287,6 +2308,7 @@ export class ExtensionRunner {
 				ui: delegation.context.ui,
 				hasUI: delegation.context.hasUI,
 				toolCall: delegation.context.toolCall,
+				toolSecrets: delegation.context.toolSecrets,
 			},
 			invokeTool:
 				delegation !== undefined && this.hasNativeTool(delegation.toolName)

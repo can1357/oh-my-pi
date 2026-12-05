@@ -4,6 +4,8 @@ import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { CHANGELOG_CATEGORIES } from "../../commit/types";
+import type { Settings } from "../../config/settings";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { renderStat } from "../utils";
 import { detectChangelogBoundaries } from "./detect";
 import { generateChangelogEntries } from "./generate";
@@ -22,6 +24,8 @@ export interface ChangelogFlowInput {
 	dryRun: boolean;
 	maxDiffChars?: number;
 	onProgress?: (message: string) => void;
+	obfuscator?: SecretObfuscator;
+	settings?: Settings;
 }
 
 export interface ChangelogProposalInput {
@@ -47,6 +51,8 @@ export async function runChangelogFlow({
 	dryRun,
 	maxDiffChars,
 	onProgress,
+	obfuscator,
+	settings,
 }: ChangelogFlowInput): Promise<string[]> {
 	if (stagedFiles.length === 0) return [];
 	const repo = vcs.requireGit(cwd);
@@ -82,6 +88,8 @@ export async function runChangelogFlow({
 			existingEntries: existingEntries || undefined,
 			stat,
 			diff: diffForPrompt,
+			obfuscator,
+			settings,
 		});
 		if (Object.keys(generated.entries).length === 0) continue;
 

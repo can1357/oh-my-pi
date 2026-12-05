@@ -28,6 +28,8 @@ import { ToolError } from "../tools/tool-errors";
 import { isEnoent, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
+import { deobfuscateToolArguments } from "../secrets/message-transform";
+import { completeWithSecretBoundary, type PreparedSideCompletion } from "../secrets/side-completion";
 import { journalCompletion } from "../session/model-usage-journal";
 import type { ToolSession } from "../tools";
 import { resolvePlanPath } from "../tools/plan-mode-guard";
@@ -370,23 +372,27 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 			role: selector ? undefined : "smol",
 			usageOnly: true,
 		});
+		let lastSnapshot: PreparedSideCompletion | undefined;
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
+				const attempt = await completeWithSecretBoundary(
 					{
 						systemPrompt: [APPLY_SYSTEM_PROMPT],
 						messages,
 						tools,
 					},
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: ceiling,
-						reasoning,
-						disableReasoning: reasoning === undefined,
-						signal: combined,
+					{ obfuscator: session.getObfuscator?.(), settings: session.settings },
+					(safeContext, meta) => {
+						lastSnapshot = meta;
+						return completeSimple(model, safeContext, {
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens: ceiling,
+							reasoning,
+							disableReasoning: reasoning === undefined,
+							signal: combined,
+						});
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
@@ -406,7 +412,25 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 					: "The edit was aborted; the file is unchanged.",
 			);
 		}
-		return response;
+		const attemptObfuscator = lastSnapshot?.obfuscator;
+		if (!lastSnapshot?.wasObfuscating || !attemptObfuscator?.hasSecrets()) return response;
+		let changed = false;
+		const content = response.content.map(block => {
+			if (block.type === "toolCall") {
+				const args = deobfuscateToolArguments(attemptObfuscator, block.arguments);
+				if (args === block.arguments) return block;
+				changed = true;
+				return { ...block, arguments: args };
+			}
+			if (block.type === "text") {
+				const text = attemptObfuscator.deobfuscate(block.text);
+				if (text === block.text) return block;
+				changed = true;
+				return { ...block, text };
+			}
+			return block;
+		});
+		return changed ? { ...response, content } : response;
 	};
 	return { model, complete };
 }

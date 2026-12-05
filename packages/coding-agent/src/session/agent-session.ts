@@ -285,6 +285,7 @@ import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent }
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets } from "../secrets/session-secrets";
+import { completeWithSecretBoundary, withScopedSideCompletionBoundary } from "../secrets/side-completion";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import {
@@ -3346,6 +3347,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			evalPreludes: () => this.getEvalPreludes(),
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
+			toolContext: {
+				get toolSecrets() {
+					return config.getToolSecrets?.();
+				},
+			},
 		};
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
@@ -12076,7 +12082,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const args = parseCommandArgs(argsString);
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
-			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			// Bundled commands also receive a narrow, one-way side-completion secret boundary
+			// via async scope so third-party custom commands never see `SecretObfuscator` or `Settings`.
+			const result = await withActiveSettings(this.settings, () =>
+				loaded.source === "bundled"
+					? withScopedSideCompletionBoundary(
+							(context, run, boundaryOptions) =>
+								completeWithSecretBoundary(
+									context,
+									{ ...boundaryOptions, obfuscator: this.#obfuscator, settings: this.settings },
+									run,
+								),
+							() => loaded.command.execute(args, ctx, argsString),
+						)
+					: loaded.command.execute(args, ctx, argsString),
+			);
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
 			return result ?? "";

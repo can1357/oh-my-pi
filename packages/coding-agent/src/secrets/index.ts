@@ -2,12 +2,15 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { YAML } from "bun";
+import type { Settings } from "../config/settings";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import { regexHasUnresolvableShortMatchFallback } from "./replacement";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 
 const PLACEHOLDER_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const cachedPlaceholderKeys = new Map<string, string>();
@@ -172,12 +175,15 @@ export {
 export {
 	completePreparedWithSecretBoundary,
 	completeWithSecretBoundary,
+	getScopedSideCompletionBoundary,
 	obfuscateTextsWithBoundary,
 	obfuscateTextWithBoundary,
 	obfuscateValueWithBoundary,
 	type PreparedSideCompletion,
 	prepareSideCompletionContext,
+	type ScopedSideCompletionBoundary,
 	type SideCompletionBoundaryOptions,
+	withScopedSideCompletionBoundary,
 } from "./side-completion";
 export * from "./store";
 
@@ -305,6 +311,167 @@ export async function buildSecretObfuscator({
 	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
+}
+
+/**
+ * Build an obfuscator for standalone/headless callers running outside a live session
+ * (`omp commit`, `openStandaloneJudge`) using the project's `secrets.enabled` mode.
+ */
+export async function buildStandaloneObfuscator(
+	settings: Settings,
+	cwd: string,
+	agentDir: string = getAgentDir(),
+): Promise<SecretObfuscator | undefined> {
+	const mode = cfgSecretsEnabled.get(settings);
+	if (!isSecretsPasteEnabled(mode)) return undefined;
+	return buildSecretObfuscator({
+		cwd,
+		agentDir,
+		includeScanner: isSecretsScannerEnabled(mode),
+	});
+}
+
+function isPlainErrorRecord(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function safeErrorText(value: unknown): string {
+	try {
+		return String(value);
+	} catch {
+		return "Unknown error";
+	}
+}
+
+function errorNeedsSanitization(value: unknown, sanitize: (text: string) => string, visited: WeakSet<object>): boolean {
+	if (typeof value === "string") return sanitize(value) !== value;
+	if (value === null || typeof value !== "object") return false;
+	if (visited.has(value)) return false;
+	visited.add(value);
+	if (value instanceof Error) {
+		if (sanitize(value.message) !== value.message) return true;
+		if (sanitize(value.name) !== value.name) return true;
+		if (value.stack !== undefined && sanitize(value.stack) !== value.stack) return true;
+		const descriptors = Object.getOwnPropertyDescriptors(value);
+		for (const key of Reflect.ownKeys(descriptors)) {
+			if (key === "message" || key === "name" || key === "stack") continue;
+			const desc = descriptors[key as keyof typeof descriptors];
+			if (!desc || !("value" in desc)) continue;
+			if (errorNeedsSanitization(desc.value, sanitize, visited)) return true;
+		}
+		return false;
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			if (errorNeedsSanitization(item, sanitize, visited)) return true;
+		}
+		return false;
+	}
+	if (isPlainErrorRecord(value)) {
+		for (const key of Object.keys(value)) {
+			if (sanitize(key) !== key) return true;
+			if (errorNeedsSanitization(value[key], sanitize, visited)) return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+function cloneSanitizedErrorValue(
+	value: unknown,
+	sanitize: (text: string) => string,
+	cloned: WeakMap<object, unknown>,
+): unknown {
+	if (typeof value === "string") return sanitize(value);
+	if (value === null || typeof value !== "object") return value;
+	if (cloned.has(value)) return cloned.get(value);
+	if (value instanceof Error) {
+		const message = sanitize(value.message);
+		const name = sanitize(value.name);
+		const stack = value.stack === undefined ? undefined : sanitize(value.stack);
+		const isDomException = typeof DOMException !== "undefined" && value instanceof DOMException;
+		const clone = isDomException
+			? new DOMException(message, name)
+			: (Object.create(Object.getPrototypeOf(value)) as Error);
+		cloned.set(value, clone);
+		const descriptors = Object.getOwnPropertyDescriptors(value);
+		for (const key of Reflect.ownKeys(descriptors)) {
+			if (key === "message" || key === "name" || key === "stack") continue;
+			const desc = descriptors[key as keyof typeof descriptors];
+			if (!desc) continue;
+			if ("value" in desc) {
+				Object.defineProperty(clone, key, {
+					...desc,
+					value: cloneSanitizedErrorValue(desc.value, sanitize, cloned),
+				});
+			} else {
+				Object.defineProperty(clone, key, desc);
+			}
+		}
+		if (!isDomException || clone.message !== message) {
+			Object.defineProperty(clone, "message", {
+				value: message,
+				writable: true,
+				enumerable: descriptors.message?.enumerable ?? false,
+				configurable: true,
+			});
+		}
+		if (!isDomException && (Object.hasOwn(value, "name") || name !== value.name)) {
+			Object.defineProperty(clone, "name", {
+				value: name,
+				writable: true,
+				enumerable: descriptors.name?.enumerable ?? false,
+				configurable: true,
+			});
+		}
+		if (stack !== undefined) {
+			Object.defineProperty(clone, "stack", {
+				value: stack,
+				writable: true,
+				enumerable: descriptors.stack?.enumerable ?? false,
+				configurable: true,
+			});
+		}
+		return clone;
+	}
+	if (Array.isArray(value)) {
+		const out: unknown[] = new Array(value.length);
+		cloned.set(value, out);
+		for (let i = 0; i < value.length; i++) {
+			out[i] = cloneSanitizedErrorValue(value[i], sanitize, cloned);
+		}
+		return out;
+	}
+	if (isPlainErrorRecord(value)) {
+		const out: Record<string, unknown> = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+		cloned.set(value, out);
+		for (const key of Object.keys(value)) {
+			out[sanitize(key)] = cloneSanitizedErrorValue(value[key], sanitize, cloned);
+		}
+		return out;
+	}
+	return value;
+}
+
+/**
+ * Redact secrets from a thrown error while preserving its prototype, subclass
+ * properties (such as `code`, `errno`, `context`, `refusal`), and `cause` chain.
+ * Returns the original error unchanged when nothing needs redaction.
+ */
+export function sanitizeError(error: unknown, sanitize: ((text: string) => string) | undefined): unknown {
+	if (!sanitize) return error;
+	if (error instanceof Error) {
+		if (!errorNeedsSanitization(error, sanitize, new WeakSet())) return error;
+		return cloneSanitizedErrorValue(error, sanitize, new WeakMap());
+	}
+	if (typeof error === "string") {
+		const safe = sanitize(error);
+		return safe === error ? error : new Error(safe);
+	}
+	if (error === null || typeof error !== "object") return error;
+	return new Error(sanitize(safeErrorText(error)));
 }
 
 async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {

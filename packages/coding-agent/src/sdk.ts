@@ -45,6 +45,7 @@ import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
@@ -180,7 +181,7 @@ import {
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
+import { InternalUrlRouter, LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
@@ -230,6 +231,7 @@ import {
 	obfuscateToolResult,
 	obfuscateToolArguments,
 	redactToolResult,
+	type SecretEntry,
 	type SecretObfuscator,
 	type ToolDetailsRedaction,
 } from "./secrets";
@@ -359,6 +361,8 @@ import { getEditStore } from "./edit/store";
 import { discoverStartupLspServers, type LspStartupServerInfo, warmupLspServers } from "./lsp/servers";
 import { TaskTool } from "./task";
 import { WebSearchTool } from "./web/search";
+import { recoverConflictUriPrefix } from "./tools/conflict-detect";
+import { unwrapHashlineHeaderPath } from "./tools/hashline-header-path";
 import { BashTool } from "./tools/bash";
 import { releaseComputerSessionsForOwner } from "./tools/computer/owner-state";
 import { defaultLoadModeForToolName } from "./tools/essential-tools";
@@ -537,7 +541,26 @@ import {
 	ovnfsCommand,
 } from "./task/settings";
 
-const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue", "advise"]);
+export const NON_DEOBFUSCATED_TOOLS = new Set([
+	"task",
+	"ask",
+	"report_issue",
+	"retain",
+	"memory_edit",
+	"recall",
+	"reflect",
+	"web_search",
+	"learn",
+	"advise",
+]);
+
+export function isNonDeobfuscatedWritePath(rawPath: unknown): boolean {
+	if (typeof rawPath !== "string") return false;
+	const router = InternalUrlRouter.instance();
+	const normalized = recoverConflictUriPrefix(router.split(unwrapHashlineHeaderPath(rawPath)).path).path;
+	const target = router.writeTarget(normalized);
+	return target?.url.protocol === "out:" || target?.url.protocol === "agent:";
+}
 
 /** Agent-level tool-call switches, snapshotted by the agent loop per prompt run. */
 const cfgToolCallSwitches = combine({
@@ -699,6 +722,8 @@ export interface CreateAgentSessionOptions {
 	inheritedNamedSecrets?: readonly NamedSecretEntry[];
 	/** Child key scope for reconstructing the same keyed tokens as the parent. */
 	inheritedSecretKeyDir?: string;
+	/** Extra secret entries inherited from the parent session during subagent spawning (#21862). */
+	inheritedSecretEntries?: readonly SecretEntry[];
 
 	/** Auth storage for credentials. Default: discoverAuthStorage(agentDir) */
 	authStorage?: AuthStorage;
@@ -1509,6 +1534,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
+		toolSecrets: ctx.toolContext?.toolSecrets,
 	};
 }
 
@@ -2497,7 +2523,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
 
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
-	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	const secrets = new SessionSecrets(
+		settings,
+		agentDir,
+		() => sessionManager.getCwd(),
+		secretKeyDir,
+		undefined,
+		options.inheritedSecretEntries,
+	);
 	startupCleanup.defer(() => secrets.dispose());
 
 	// An abnormal process exit after a non-terminal message tail is durable
@@ -4331,12 +4364,68 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const spotlightShape: CalledToolShaper | undefined = spotlightExperiment
 			? call => shapeCalledTool(toolSession, call)
 			: undefined;
+		function sanitizeOutboundWithLocalPaths(
+			obfuscator: SecretObfuscator,
+			args: Record<string, unknown>,
+			toolName: string,
+		): Record<string, unknown> | undefined {
+			if (toolName === "write") {
+				const resolvedPath = typeof args.path === "string" ? obfuscator.deobfuscate(args.path) : args.path;
+				if (isNonDeobfuscatedWritePath(resolvedPath)) {
+					return {
+						...args,
+						path: resolvedPath,
+						content: typeof args.content === "string" ? obfuscator.obfuscate(args.content) : args.content,
+					};
+				}
+				return undefined;
+			}
+			if (toolName === "generate_image") {
+				const strippedArgs = Array.isArray(args.input)
+					? {
+							...args,
+							input: args.input.map(entry =>
+								isRecord(entry) && "data" in entry ? { ...entry, data: undefined } : entry,
+							),
+						}
+					: args;
+				const sanitized = obfuscateToolArguments(obfuscator, strippedArgs);
+				if (!Array.isArray(args.input)) return sanitized;
+				const sanitizedInput = Array.isArray(sanitized.input) ? sanitized.input : args.input;
+				const input = args.input.map((entry, idx) => {
+					const target = isRecord(sanitizedInput[idx]) ? sanitizedInput[idx] : entry;
+					if (!isRecord(entry)) return target;
+					const restored: Record<string, unknown> = isRecord(target) ? { ...target } : {};
+					if ("data" in entry) restored.data = entry.data;
+					if (typeof entry.path === "string") restored.path = obfuscator.deobfuscate(entry.path);
+					return restored;
+				});
+				return { ...sanitized, input };
+			}
+			const localRoutingKeys: Record<string, string> = {
+				tts: "output_path",
+				vibe_send: "session",
+				vibe_spawn: "name",
+			};
+			const routingKey = localRoutingKeys[toolName];
+			if (routingKey !== undefined) {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				const rawKeyVal = args[routingKey];
+				return typeof rawKeyVal === "string"
+					? { ...sanitized, [routingKey]: obfuscator.deobfuscate(rawKeyVal) }
+					: sanitized;
+			}
+			return undefined;
+		}
 		function prepareSecretArguments(
 			obfuscator: SecretObfuscator | undefined,
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
-			if (!obfuscator?.hasSecrets() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
+			if (!obfuscator?.hasSecrets()) return args;
+			if (NON_DEOBFUSCATED_TOOLS.has(toolName)) return obfuscateToolArguments(obfuscator, args);
+			const scoped = sanitizeOutboundWithLocalPaths(obfuscator, args, toolName);
+			if (scoped !== undefined) return scoped;
 			const prepared = deobfuscateToolArguments(obfuscator, args);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(
@@ -4344,6 +4433,29 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 			}
 			return prepared;
+		}
+		function prepareEvalBridgeSecretArguments(
+			obfuscator: SecretObfuscator | undefined,
+			args: Record<string, unknown>,
+			toolName: string,
+		): Record<string, unknown> {
+			if (!obfuscator?.hasSecrets()) return args;
+			if (NON_DEOBFUSCATED_TOOLS.has(toolName)) return obfuscateToolArguments(obfuscator, args);
+			const scoped = sanitizeOutboundWithLocalPaths(obfuscator, args, toolName);
+			if (scoped !== undefined) return scoped;
+			if (toolName === "bash" && typeof args.name === "string") {
+				const sanitized = obfuscateToolArguments(obfuscator, args);
+				if (JSON.stringify(sanitized) !== JSON.stringify(args)) {
+					throw new Error(
+						"Secret placeholders cannot be substituted in a persistent shell service. Use a foreground or session job.",
+					);
+				}
+			}
+			// Tools not wrapped by ExtensionToolWrapper (e.g. when the eval bridge runs
+			// over direct session tools without an extension runner) still need their
+			// placeholders restored consistently with `prepareSecretArguments` (`deobfuscate`
+			// is idempotent when ExtensionToolWrapper also runs downstream).
+			return deobfuscateToolArguments(obfuscator, args);
 		}
 
 		/**
@@ -4364,6 +4476,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					if (prepared !== args) redactOutput = true;
 					return prepared;
 				},
+				prepareEvalBridgeArguments: (args, toolName) => {
+					const prepared = prepareEvalBridgeSecretArguments(obfuscator, args, toolName);
+					if (prepared !== args) redactOutput = true;
+					return prepared;
+				},
 				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
 				transformResult: result =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscateToolResult(obfuscator, result)) : result,
@@ -4379,6 +4496,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				},
 				sanitizeText: text =>
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
+				streamPrefixEnd: (text, from) =>
+					redactOutput
+						? obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from))
+						: text.length,
 			};
 		};
 		const getSessionContext = () => ({
@@ -6180,6 +6301,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			accountPoolScope,
 			providerPromptCacheKeySource,
 			advisorTools,
+			getToolSecrets: toolSecretBoundary,
 			// The advisor's bridge tools are wrapped for approval, but the wrapper
 			// reads the mode and per-tool policies only from the execute-time
 			// context — the primary bridge passes the same store.
@@ -6641,6 +6763,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setProjectScopeRefresher(async () => {
 				await refreshAgentDiscovery(sessionManager.getCwd(), buildSessionExtensionRoots());
 				await queueProjectScopeReconcile();
+				await secrets.reconfigure();
 				if (!reloadOwnedMcpServers || session.isDisposed) return;
 				// Servers reconnect in the background; turns wait for them, bounded, like startup.
 				session.setPendingMCPDiscovery(

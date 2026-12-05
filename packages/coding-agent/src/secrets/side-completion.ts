@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
 import {
 	redactSensitiveCredentials,
@@ -124,6 +125,28 @@ export async function completeWithSecretBoundary(
 ): Promise<AssistantMessage> {
 	const prepared = prepareSideCompletionContext(context, options);
 	return completePreparedWithSecretBoundary(prepared, run, options);
+}
+
+export type ScopedSideCompletionBoundary = (
+	context: Context,
+	run: (safeContext: Context, meta: PreparedSideCompletion) => Promise<AssistantMessage>,
+	options?: Pick<SideCompletionBoundaryOptions, "obfuscateSystemPrompt" | "maskReply">,
+) => Promise<AssistantMessage>;
+
+const scopedSideCompletionBoundary = new AsyncLocalStorage<ScopedSideCompletionBoundary>();
+
+/**
+ * Scope a narrow, one-way side-completion boundary (outbound obfuscation and reply/error
+ * masking only, never `.deobfuscate()`) to internal callers such as bundled custom commands
+ * without exposing `SecretObfuscator` or `Settings` on public command contexts.
+ */
+export function withScopedSideCompletionBoundary<T>(boundary: ScopedSideCompletionBoundary, fn: () => T): T {
+	return scopedSideCompletionBoundary.run(boundary, fn);
+}
+
+/** Return the active scoped side-completion boundary, if any. */
+export function getScopedSideCompletionBoundary(): ScopedSideCompletionBoundary | undefined {
+	return scopedSideCompletionBoundary.getStore();
 }
 
 export function obfuscateTextWithBoundary(obfuscator: SecretObfuscator | undefined, text: string): string {

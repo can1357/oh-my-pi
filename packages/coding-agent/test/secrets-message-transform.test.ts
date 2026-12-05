@@ -2,12 +2,15 @@ import { describe, expect, it } from "bun:test";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { runEvalWrite } from "@oh-my-pi/pi-coding-agent/eval/write-bridge";
+import { isNonDeobfuscatedWritePath } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	obfuscateMessages,
 	obfuscateNativeReplay,
 	obfuscateToolResult,
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { maskAssistantMessage } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import {
@@ -313,6 +316,15 @@ describe("secrets message-transform parity", () => {
 		expect(
 			fileItem && typeof fileItem === "object" && "filename" in fileItem ? String(fileItem.filename) : "",
 		).toMatch(/\$\$[A-Z0-9_]+:[LM]\$\$/);
+	});
+
+	it("identifies non-deobfuscated write targets across case, selectors, and agent URIs", () => {
+		expect(isNonDeobfuscatedWritePath("OUT://reply")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("[out://reply#1234]")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("out://reply:1-5")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("agent://worker1")).toBe(true);
+		expect(isNonDeobfuscatedWritePath("src/out.ts")).toBe(false);
+		expect(isNonDeobfuscatedWritePath(undefined)).toBe(false);
 	});
 
 	it("exports dynamic regex mappings so child obfuscators deobfuscate parent-minted placeholders", () => {
@@ -697,5 +709,46 @@ describe("secrets message-transform parity", () => {
 		expect(thinking.thinkingSignature).toBeUndefined();
 		expect(toolCall.arguments).toEqual({ cmd: "echo [github_token_redacted]" });
 		expect(toolCall.thoughtSignature).toBeUndefined();
+	});
+
+	it("runEvalWrite writes to the deobfuscated path on disk while returning a masked path to eval callers", async () => {
+		using temp = TempDir.createSync("@omp-eval-write-secret-");
+		const pathSecret = "proj_secret_dir_887766";
+		const bodySecret = "sk_live_eval_body_554433";
+		const obfuscator = new SecretObfuscator(
+			[
+				{ type: "plain", content: pathSecret, friendlyName: "dir-secret" },
+				{ type: "plain", content: bodySecret, friendlyName: "body-secret" },
+			],
+			KEY,
+		);
+		const realFilePath = `${temp.path()}/${pathSecret}/out.txt`;
+		const maskedFilePath = obfuscator.obfuscate(realFilePath);
+		const maskedBody = obfuscator.obfuscate(`key=${bodySecret}`);
+		expect(maskedFilePath).not.toContain(pathSecret);
+		expect(maskedBody).not.toContain(bodySecret);
+
+		const session = {
+			cwd: temp.path(),
+			settings: Settings.isolated({ "secrets.enabled": "on" }),
+			getToolContext: () => ({
+				toolSecrets: {
+					prepareArguments: (args: Record<string, unknown>) => args,
+					prepareEvalBridgeArguments: (args: Record<string, unknown>) => ({
+						...args,
+						path: typeof args.path === "string" ? obfuscator.deobfuscate(args.path) : args.path,
+						content: typeof args.content === "string" ? obfuscator.deobfuscate(args.content) : args.content,
+					}),
+					sanitizeArguments: (args: Record<string, unknown>) => args,
+					transformResult: <T>(r: T) => r,
+					sanitizeText: (text: string) => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)),
+				},
+			}),
+		} as unknown as ToolSession;
+
+		const returnedPath = await runEvalWrite({ path: maskedFilePath, content: maskedBody }, { session });
+		expect(returnedPath).not.toContain(pathSecret);
+		expect(returnedPath).toBe(maskedFilePath);
+		expect(await Bun.file(realFilePath).text()).toBe(`key=${bodySecret}`);
 	});
 });

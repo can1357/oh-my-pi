@@ -3,12 +3,10 @@
  * the git TUI's AI staging): project settings, a fresh auth store, the model
  * registry, and CLI extension providers, resolved the same way everywhere.
  */
-import { getAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
-import { buildSecretObfuscator, type SecretObfuscator } from "../secrets";
-import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { buildStandaloneObfuscator, type SecretObfuscator } from "../secrets";
 import { type ChainJudge, type JudgeDeps, resolveJudge, sharedJudgmentCache } from ".";
 
 export interface StandaloneJudge {
@@ -34,14 +32,7 @@ export async function openStandaloneJudge(cwd: string, purpose: string): Promise
 		const registry = new ModelRegistry(authStorage);
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, cwd);
-		const mode = cfgSecretsEnabled.get(settings);
-		const obfuscator = isSecretsPasteEnabled(mode)
-			? await buildSecretObfuscator({
-					cwd,
-					agentDir: getAgentDir(),
-					includeScanner: isSecretsScannerEnabled(mode),
-				})
-			: undefined;
+		const obfuscator = await buildStandaloneObfuscator(settings, cwd);
 		const deps: JudgeDeps = {
 			settings,
 			registry,
