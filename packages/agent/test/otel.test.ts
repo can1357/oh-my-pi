@@ -255,6 +255,42 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(invoke.attributes[OmpGenAIAttr.AgentStepCount]).toBe(2);
 	});
 
+	it("sanitizes thrown exception names, messages, and stacks before export", async () => {
+		const privateValue = "private-exception-value";
+		const redact = (text: string) => text.replaceAll(privateValue, "@@keyed@@");
+		await run(
+			toolTurns("fail"),
+			{
+				sanitizeToolText: redact,
+				transformToolResult: result => ({
+					...result,
+					content: result.content.map(block =>
+						block.type === "text" ? { ...block, text: redact(block.text) } : block,
+					),
+				}),
+			},
+			{
+				tools: [
+					tool("fail", async () => {
+						const error = new Error(`message: ${privateValue}`);
+						error.name = `class: ${privateValue}`;
+						error.stack = `stack: ${privateValue}`;
+						throw error;
+					}),
+				],
+			},
+		);
+
+		const span = findSpan("execute_tool fail");
+		expect(span?.status).toMatchObject({ code: SpanStatusCode.ERROR, message: "message: @@keyed@@" });
+		expect(span?.attributes[GenAIAttr.ErrorType]).toBe("class: @@keyed@@");
+		expect(span?.events.find(event => event.name === "exception")?.attributes).toMatchObject({
+			"exception.type": "class: @@keyed@@",
+			"exception.message": "message: @@keyed@@",
+			"exception.stacktrace": "stack: @@keyed@@",
+		});
+	});
+
 	it("records ERROR status + exception when a tool throws", async () => {
 		const fail = tool("fail", async () => {
 			throw new Error("boom");

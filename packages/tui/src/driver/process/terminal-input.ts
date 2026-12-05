@@ -9,6 +9,7 @@
  * Sentinels form a FIFO matched to replies in send order; stray DA1 replies
  * are swallowed all the same.
  */
+import * as os from "node:os";
 import { enableConsoleVtInput, restoreConsoleInputMode } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { isDarkBackground } from "../caps/color";
@@ -130,6 +131,17 @@ const PROBE_GUARD_END = "\x1b[28m\x1b[?7h\x1b8";
  * exit so the shell after us does not inherit it either.
  */
 const NORMAL_KEYS = "\x1b[?1l\x1b>";
+
+/** Raw-mode restore failures of a revoked pty (terminal closed), which needs no restoring. */
+const REVOKED_TTY_ERRNOS = ["EIO", "EBADF", "ENXIO", "ENOTTY"] as const;
+
+/** Whether `error` is a revoked-pty errno, as `.code` or as Bun's codeless "setRawMode failed with errno: <n>". */
+function isRevokedTtyError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code) return (REVOKED_TTY_ERRNOS as readonly string[]).includes(code);
+	const errno = error instanceof Error ? /setRawMode failed with errno: (\d+)$/.exec(error.message)?.[1] : undefined;
+	return errno !== undefined && REVOKED_TTY_ERRNOS.some(name => os.constants.errno[name] === Number(errno));
+}
 /** OSC 9;4 progress: indeterminate, and cleared. */
 const PROGRESS_ACTIVE = "\x1b]9;4;3\x07";
 const PROGRESS_CLEAR = "\x1b]9;4;0;\x07";
@@ -141,6 +153,7 @@ let nextNotifyProbe = 1;
 /** DECSCUSR parameters (steady shapes; 0 hands the shape back to the terminal's configuration). */
 const CURSOR_SHAPES: Readonly<Record<CursorShape, number>> = { default: 0, block: 2, underline: 4, bar: 6 };
 const MOUSE_MODES: Readonly<Record<Exclude<MouseTracking, "off">, number>> = { click: 1000, drag: 1002, any: 1003 };
+const ALTERNATE_SCROLL_ON = "\x1b[?1007h";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
@@ -263,6 +276,12 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** Herdr only: drops an applied in-band report the pty size has not come to match. */
 	#cancelHerdrSettle: (() => void) | null = null;
 	// Emoji presentation.
+	/**
+	 * DEC 1007 (alternate scroll: wheel → arrow keys on the alternate screen) was reset and we set it (cleared on stop).
+	 * iTerm2 resets it on every `OSC 133;A` prompt mark, so it is re-asserted on each alternate-screen entry and
+	 * whenever mouse reporting turns off.
+	 */
+	#alternateScroll = false;
 	/** DEC 2027 (grapheme clustering) was reset and we set it (cleared on stop). */
 	#graphemeClustering = false;
 	/** WezTerm's Unicode version was pushed and set to 14 (popped on stop). */
@@ -523,6 +542,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#glyphPhase = "idle";
 		this.#helloSent = false;
 		this.#graphemeClustering = false;
+		this.#alternateScroll = false;
 		this.#unicodeVersionPushed = false;
 		this.#graphemeStatus = null;
 		this.#identity = { ...this.#identity, richNotifications: false };
@@ -550,7 +570,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		}
 		if (tracking === this.#mouse) return;
 		let out = this.#mouse === "off" ? "" : `\x1b[?${MOUSE_MODES[this.#mouse]}l`;
-		out += tracking === "off" ? "\x1b[?1006l" : `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
+		if (tracking !== "off") out += `\x1b[?${MOUSE_MODES[tracking]}h\x1b[?1006h`;
+		else out += this.#alternateScroll ? `\x1b[?1006l${ALTERNATE_SCROLL_ON}` : "\x1b[?1006l";
 		this.#mouse = tracking;
 		this.#port.write(out);
 	}
@@ -612,17 +633,22 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	keyboardScreenModes(): KeyboardScreenModes {
+		const scroll = this.#alternateScroll ? ALTERNATE_SCROLL_ON : "";
 		if (this.#kittyFlags !== null) {
 			// Kitty flags are per screen: push on entry, pop before leaving, and re-assert the main
 			// screen's flags after (some Windows Terminal builds drop them on `?1049l`).
 			return {
-				enterAlt: `\x1b[>${this.#kittyFlags}u`,
+				enterAlt: `\x1b[>${this.#kittyFlags}u${scroll}`,
 				leaveAltBefore: "\x1b[<u",
 				leaveAltAfter: `\x1b[=${this.#kittyFlags};1u`,
 			};
 		}
 		// modifyOtherKeys is one global flag: re-assert on entry, never reset on exit.
-		return { enterAlt: this.#modifyOtherKeys ? "\x1b[>4;2m" : "", leaveAltBefore: "", leaveAltAfter: "" };
+		return {
+			enterAlt: `${this.#modifyOtherKeys ? "\x1b[>4;2m" : ""}${scroll}`,
+			leaveAltBefore: "",
+			leaveAltAfter: "",
+		};
 	}
 
 	// ── Lifecycle internals ───────────────────────────────────────────────
@@ -644,9 +670,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		try {
 			stdin.setRawMode(this.#wasRaw);
 		} catch (error) {
-			// A revoked pty (terminal closed) cannot be restored and needs no restoring.
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "EIO" || code === "EBADF" || code === "ENXIO" || code === "ENOTTY") return;
+			if (isRevokedTtyError(error)) return;
 			throw error;
 		}
 	}
@@ -668,6 +692,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		// Mouse reporting off whoever turned it on: a program that shared the terminal may have left it set.
 		out += `\x1b[?1006l\x1b[?1003l\x1b[?1000l${NORMAL_KEYS}`;
 		if (this.#titlePushed) out += "\x1b[23;0t";
+		if (this.#alternateScroll) out += "\x1b[?1007l";
 		if (this.#graphemeClustering) out += "\x1b[?2027l";
 		if (this.#unicodeVersionPushed) out += WEZTERM_UNICODE_POP;
 		return out;
@@ -804,8 +829,8 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#modeQueries(): string {
 		// DECRQM: synchronized output, in-band resize, color-scheme reports, bracketed paste,
-		// xterm scroll-to-bottom on output/keypress.
-		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p";
+		// xterm scroll-to-bottom on output/keypress, alternate scroll.
+		let out = "\x1b[?2026$p\x1b[?2048$p\x1b[?2031$p\x1b[?2004$p\x1b[?1010$p\x1b[?1011$p\x1b[?1007$p";
 		// Grapheme clustering (emoji presentation widths); a multiplexer's grid decides those itself.
 		if (!insideMultiplexer(this.#env)) out += "\x1b[?2027$p";
 		// XTVERSION and the cell size in pixels. iTerm2 answers `CSI 16 t` in points, so it is also asked
@@ -1166,6 +1191,14 @@ export class ProcessTerminalInput implements TerminalInput {
 				}
 				if (on || this.#graphemeClustering) this.#setVs16Wide(true);
 				else if (status === 4) this.#setVs16Wide(false);
+				return;
+			case 1007:
+				// Pages on the alternate screen without mouse reporting scroll by the wheel's arrow keys.
+				// Reset but settable (iTerm2's default): turn it on for the session.
+				if (status === 2 && !this.#alternateScroll) {
+					this.#alternateScroll = true;
+					this.#port.write(ALTERNATE_SCROLL_ON);
+				}
 				return;
 			case 1010:
 			case 1011:

@@ -82,7 +82,7 @@ async function openHub() {
 		collabGuest: { agentRegistry: agents, hubRemote: remote },
 		focusAgentSession: async () => {},
 		session: {},
-		sessionManager: { getCwd: () => TEST_CWD, getSessionFile: () => null },
+		sessionManager: { getCwd: () => TEST_CWD, getSessionId: () => "test-session", getSessionFile: () => null },
 	} as unknown as InteractiveModeContext;
 	new SelectorController(ctx).showAgentHub(new SessionObserverRegistry(), undefined, {
 		prompt: (act, { text, timestamp }) => void acted.prompts.push([act, text, timestamp]),

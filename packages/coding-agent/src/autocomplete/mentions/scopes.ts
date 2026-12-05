@@ -40,6 +40,7 @@ export const MENTION_SCOPES: readonly MentionScopeDef[] = [
 	defineScope("git", "Git", "git-branch", "git"),
 	defineScope("mcp", "MCP", "mcp", "mcp"),
 	defineScope("ssh", "SSH", "host", "ssh"),
+	defineScope("secrets", "Secrets", "lock", "s"),
 ];
 
 const BY_ID = new Map<string, MentionScopeDef>();
