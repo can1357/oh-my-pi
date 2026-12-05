@@ -6,6 +6,8 @@
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
 - Fixed `/tree` showing bookkeeping entries as branches and jumping to earlier turns in a linear conversation ([#21907](https://github.com/can1357/oh-my-pi/issues/21907))
+- Fixed `/rewind`'s sibling branch preview ending at a late `model_usage` record instead of the branch's last message ([#21906](https://github.com/can1357/oh-my-pi/issues/21906))
+- Fixed the exported HTML session tree indenting a linear conversation and drawing fake branches from bookkeeping entries
 
 ## [19.4.5] - 2026-12-05
 

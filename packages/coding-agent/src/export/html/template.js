@@ -175,6 +175,14 @@
         return path;
       }
 
+      /** Conversation entries: messages and branch state (same rule as src/session/conversation-tree.ts). */
+      function isConversationEntry(entry) {
+        return entry.type === 'message'
+          || entry.type === 'custom_message'
+          || entry.type === 'branch_summary'
+          || entry.type === 'compaction';
+      }
+
       /**
        * Flatten tree into list with indentation and connector info.
        * Returns array of { node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots }.
@@ -182,12 +190,12 @@
        */
       function flattenTree(roots, activePathIds) {
         const result = [];
-        const multipleRoots = roots.length > 1;
 
         // Mark which subtrees contain the active leaf. Use iterative post-order
         // traversal so valid, deep conversation chains do not exhaust the
         // browser call stack.
         const containsActive = new Map();
+        const leadsToConversation = new Map();
         const allNodes = [];
         const activeStack = [...roots];
         while (activeStack.length > 0) {
@@ -199,12 +207,18 @@
         }
         for (let i = allNodes.length - 1; i >= 0; i--) {
           const node = allNodes[i];
-          let has = activePathIds.has(node.entry.id);
+          let active = activePathIds.has(node.entry.id);
+          let leads = isConversationEntry(node.entry);
           for (const child of node.children) {
-            if (containsActive.get(child)) has = true;
+            if (containsActive.get(child)) active = true;
+            if (leadsToConversation.get(child)) leads = true;
           }
-          containsActive.set(node, has);
+          containsActive.set(node, active);
+          leadsToConversation.set(node, leads);
         }
+        // Only conversation branches fork or indent: a bookkeeping child (usage, labels, …) is no branch.
+        const structuralRoots = roots.filter(root => leadsToConversation.get(root));
+        const multipleRoots = structuralRoots.length > 1;
 
         // Stack: [node, indent, showConnector, isLast, gutters, isVirtualRootChild]
         const stack = [];
@@ -213,9 +227,12 @@
         const orderedRoots = [...roots].sort((a, b) => 
           Number(containsActive.get(b)) - Number(containsActive.get(a))
         );
+        const lastStructuralRoot = structuralRoots[structuralRoots.length - 1];
         for (let i = orderedRoots.length - 1; i >= 0; i--) {
-          const isLast = i === orderedRoots.length - 1;
-          stack.push([orderedRoots[i], multipleRoots ? 1 : 0, multipleRoots, isLast, [], multipleRoots]);
+          const root = orderedRoots[i];
+          const structural = leadsToConversation.get(root);
+          const isLast = structural ? root === lastStructuralRoot : true;
+          stack.push([root, multipleRoots ? 1 : 0, multipleRoots && structural, isLast, [], multipleRoots]);
         }
 
         while (stack.length > 0) {
@@ -224,7 +241,8 @@
           result.push({ node, indent, showConnector, isLast, gutters, isVirtualRootChild, multipleRoots });
 
           const children = node.children;
-          const multipleChildren = children.length > 1;
+          const structuralChildren = children.filter(child => leadsToConversation.get(child));
+          const multipleChildren = structuralChildren.length > 1;
 
           // Order children (active branch first)
           const orderedChildren = [...children].sort((a, b) => 
@@ -244,10 +262,13 @@
             ? [...gutters, { position: connectorPosition, show: !isLast }]
             : gutters;
 
+          const lastStructuralChild = structuralChildren[structuralChildren.length - 1];
           // Add children in reverse order for stack
           for (let i = orderedChildren.length - 1; i >= 0; i--) {
-            const childIsLast = i === orderedChildren.length - 1;
-            stack.push([orderedChildren[i], childIndent, multipleChildren, childIsLast, childGutters, false]);
+            const child = orderedChildren[i];
+            const structural = leadsToConversation.get(child);
+            const childIsLast = structural ? child === lastStructuralChild : true;
+            stack.push([child, childIndent, multipleChildren && structural, childIsLast, childGutters, false]);
           }
         }
 
