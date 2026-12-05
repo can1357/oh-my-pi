@@ -122,13 +122,16 @@ export const RECALL_CONTENT_PREVIEW_CHARS = 500;
  * The preview is the head of the row unless `query` is given and another
  * stretch of the row matches more of its words: then it is the window around
  * that stretch, so a row recalled for a passage past its head shows the passage.
+ * Query words match through their synonyms unless `options.useSynonyms` is
+ * `false`, as in {@link recall}.
  */
 export function clipRecallContent(
 	content: string,
 	limit: number = RECALL_CONTENT_PREVIEW_CHARS,
 	query?: string,
+	options: Pick<RecallOptions, "useSynonyms"> = {},
 ): { content: string; truncated: boolean; fullLength: number } {
-	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query) : []);
+	return clipToQueryGroups(content, limit, query ? expandedTokenGroups(query, options.useSynonyms !== false) : []);
 }
 
 function clipToQueryGroups(
@@ -205,8 +208,6 @@ function queryWindowStart(content: string, width: number, queryGroups: readonly 
 	const centered = from - Math.floor((width - (to - from)) / 2);
 	return Math.max(1, Math.min(centered, content.length - width));
 }
-
-const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
 
 /** Words of `content` that match a query group, as {@link lexicalGroupRelevance} matches them, in order. */
 function queryWordHits(content: string, queryGroups: readonly (readonly string[])[]): QueryWordHit[] {
@@ -324,9 +325,12 @@ function clamp01(value: number): number {
 	return value;
 }
 
+/** The words recall scores ({@link tokenize}) and centers previews on ({@link queryWordHits}). */
+const CONTENT_WORD_RE = /[\p{L}\p{N}_]+/gu;
+
 function tokenize(text: string): string[] {
 	const lowered = text.toLowerCase();
-	const matches = lowered.match(/[\p{L}\p{N}_]+/gu) ?? [];
+	const matches = lowered.match(CONTENT_WORD_RE) ?? [];
 	const tokens: string[] = [];
 	for (const token of matches) {
 		if (token.length === 0 || STOP_WORDS.has(token)) continue;

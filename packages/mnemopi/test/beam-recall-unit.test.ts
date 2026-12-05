@@ -505,6 +505,24 @@ describe("beam recall free functions", () => {
 		expect(clipRecallContent(row, 60, "host").content).toContain("deploy_hosts");
 	});
 
+	it("previews with synonyms only when the caller recalls with them", () => {
+		const row = `${"Steady detail. ".repeat(10)}The new headline is final. ${"Steady detail. ".repeat(10)}`;
+		expect(clipRecallContent(row, 60, "branding").content).toContain("headline");
+		expect(clipRecallContent(row, 60, "branding", { useSynonyms: false }).content).toBe(`${row.slice(0, 59)}…`);
+	});
+
+	it("counts the window a long row previews, not its head, when covering the query", async () => {
+		using beam = makeBeam();
+		const filler = "Steady background detail. ".repeat(30);
+		insertWorking(beam, "short-a", "Deploy host notes for the team.");
+		insertWorking(beam, "short-b", "Deploy host summary for the team.");
+		insertWorking(beam, "long-c", `${filler}The region zone layout is fixed. ${filler}`);
+		// `long-c` scores highest, and its window covers the query words the short rows lack, so it leads; its head
+		// alone covers none of them, which would put it behind `short-a`.
+		const hits = await recall(beam, "region zone deploy host", 2);
+		expect(hits.map(hit => hit.id)).toEqual(["long-c", "short-a"]);
+	});
+
 	it("never cuts a preview window inside a surrogate pair", () => {
 		const tail = clipRecallContent(`${"😀".repeat(40)}the deploy host`, 21, "deploy host").content;
 		expect(tail).toEndWith("the deploy host");
