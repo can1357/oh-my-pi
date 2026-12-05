@@ -5,6 +5,7 @@
 ### Added
 
 - Added version exchange between auth-broker clients and the broker: clients log a warning when the broker runs a different omp version, and the broker logs each client's version and records it per client ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `isImageBlock`, which tells whether an unchecked value is shaped as an image block, and `ContextSnapshot.imagePlaceholder`, the text a request carried in place of each image ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
