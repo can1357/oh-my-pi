@@ -139,6 +139,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** A tool card's head action (`reanswer-ask`) on call `toolCallId`; cards offer none without it. */
+	onToolAction?(act: string, toolCallId: string): void;
 	/** The session's fleet: task rows unfold as threads, prose mentions of its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
@@ -555,6 +557,10 @@ export class TranscriptPresenter {
 			inspectShell: source => presentShellInspector(this.#host.shell, source),
 			mcpMarkdown: display.mcpMarkdown.peek(),
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
+			// The built-in `ask` offers Change answer on an answered form.
+			...(spec.name === "ask" && builtIn && this.#host.onToolAction
+				? { onAction: (act: string) => this.#host.onToolAction?.(act, spec.id) }
+				: {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;

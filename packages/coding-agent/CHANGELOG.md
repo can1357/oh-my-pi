@@ -5,6 +5,7 @@
 ### Added
 
 - Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- In Tern, an answered `ask` card has a Change answer button: it reopens the form, branches the new answer beside the old one as `/tree` does, and the agent continues from it ([#21913](https://github.com/can1357/oh-my-pi/pull/21913) by [@enieuwy](https://github.com/enieuwy))
 
 ### Changed
 

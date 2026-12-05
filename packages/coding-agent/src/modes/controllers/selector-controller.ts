@@ -54,6 +54,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
+import type { NavigateTreeResult } from "../../session/agent-session";
 import { isLocalAgentSession } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
@@ -109,7 +110,7 @@ import { loadDailyActivity } from "../../stats/activity-client";
 import { AUTO_THINKING, concreteThinkingLevel, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { ToolSession } from "../../tools";
-import { AskTool } from "../../tools/ask";
+import { AskTool, recoverAskHtml } from "../../tools/ask";
 import { cfgTodoBackend, NATIVE_TODO_BACKEND } from "../../tools/settings";
 import { type AskToolDetails } from "../../tools/details/ask";
 import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
@@ -2028,6 +2029,102 @@ export class SelectorController {
 				sessionName: this.ctx.sessionManager.getSessionName(),
 			}),
 		);
+	}
+
+	/** A Change answer form is open: a second click would queue another form behind it. */
+	#changingAnswer = false;
+
+	/**
+	 * Change answer on an `ask` card: reopens the form of call `toolCallId` and branches the new answer
+	 * beside the old one, as `/tree` does on that answer (issue #5642); the agent then continues from it.
+	 * The old answer and what followed it stay in the tree. Refused while the agent works, and nothing
+	 * moves unless a new answer was given.
+	 */
+	async changeAskAnswer(toolCallId: string): Promise<void> {
+		if (this.#changingAnswer) return;
+		if (this.ctx.session.isBusyForSnapshot) {
+			this.ctx.showStatus("Stop the turn to change this answer");
+			return;
+		}
+		const branch = this.ctx.sessionManager.getBranch();
+		const at = branch.findLastIndex(
+			e =>
+				e.type === "message" &&
+				e.message.role === "toolResult" &&
+				e.message.toolName === "ask" &&
+				e.message.toolCallId === toolCallId,
+		);
+		if (at < 0) {
+			this.ctx.showStatus("That answer is no longer on this branch");
+			return;
+		}
+		let args: unknown;
+		for (const e of branch.slice(0, at)) {
+			if (e.type !== "message" || e.message.role !== "assistant") continue;
+			const call = e.message.content.find(
+				block => block.type === "toolCall" && block.id === toolCallId && block.name === "ask",
+			);
+			if (call?.type === "toolCall") args = call.arguments;
+		}
+		const html = recoverAskHtml(args);
+		if (html === undefined) {
+			this.ctx.showStatus("This form can no longer be reopened");
+			return;
+		}
+		this.#changingAnswer = true;
+		try {
+			const reanswer = await this.#reanswerAsk(html);
+			if (!reanswer) {
+				this.ctx.showStatus("Re-answer cancelled");
+				return;
+			}
+			const result = await this.ctx.session.navigateTree(branch[at]!.id, {
+				allowAskReopen: true,
+				reanswerAskResult: reanswer,
+				requireIdle: true,
+			});
+			if (result.cancelled) {
+				this.ctx.showStatus("Navigation cancelled");
+				return;
+			}
+			await this.#showNavigation(result, "Answer changed");
+		} catch (error) {
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.#changingAnswer = false;
+		}
+	}
+
+	/**
+	 * Shows a tree move that landed: the transcript rebuilt (a pure rewind `treeRewind` drops its tail in
+	 * place), the todos, the editor's draft, `status`, and, after a new `ask` answer, the agent resumed.
+	 */
+	async #showNavigation(
+		result: NavigateTreeResult,
+		status: string,
+		treeRewind?: { message: AgentMessage; expectedLeafId: string },
+	): Promise<void> {
+		// The context from navigateTree is the LLM context, not the transcript: rebuild the display.
+		const fastRewind =
+			treeRewind !== undefined &&
+			!result.summaryEntry &&
+			!result.askReanswerCommitted &&
+			this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
+			this.ctx.truncateTranscriptFromMessage(treeRewind.message);
+		if (!fastRewind) {
+			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		}
+		await this.ctx.reloadTodos();
+		if (!this.ctx.composer.text().trim()) {
+			if (result.editorRichText) this.ctx.composer.setRichText(result.editorRichText, result.editorImages ?? []);
+			else if (result.editorText) this.ctx.composer.setDraft(result.editorText, result.editorImages);
+		}
+		this.ctx.showStatus(status);
+		// A re-answer commits a new sibling answer but, unlike a live `ask`, leaves the agent idle. Resume it
+		// after the rebuild above, so the resumed turn never renders against the stale transcript (issue #6483).
+		if (result.askReanswerCommitted) {
+			this.ctx.session.resumeAfterAskReanswer();
+		}
 	}
 
 	/**
