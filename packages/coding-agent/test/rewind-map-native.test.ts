@@ -10,10 +10,13 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
 	const fork = manager.appendMessage({ ...createAssistantMessage("first answer"), timestamp: 2 });
 	manager.appendMessage({ role: "user", content: "second", timestamp: 3 });
-	const otherEnd = manager.appendMessage({ ...createAssistantMessage("second answer"), timestamp: 4 });
+	manager.appendMessage({ ...createAssistantMessage("second answer"), timestamp: 4 });
 	manager.branch(fork);
+	manager.appendModelChange("anthropic/claude-sonnet-4-5");
 	manager.appendMessage({ role: "user", content: "other", timestamp: 5 });
 	manager.appendMessage({ ...createAssistantMessage("other answer"), timestamp: 6 });
+	// A live session's leaf is often no turn either (a model or thinking change after the last reply).
+	manager.appendThinkingLevelChange("high");
 	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
 	await fixture.mode.showUserMessageSelector();
 
@@ -21,9 +24,10 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	// Docked above the bar: in sight whatever turns scroll by, and never over them.
 	expect(ui.surface("screen")!.dock[0]!.p.role).toBe("omp.rewind.map");
 	expect(roles().indexOf("omp.rewind.here")).toBe(3);
-	// The branch left behind (`second`) is off the page's turns: a click outlines where it parts from the current
-	// branch, the first answer. A regression ignores the click.
-	ui.click("el", `session-${otherEnd}`);
+	// Only the current line's points, the ones a rewind can reach: the split and the current end, not `second`.
+	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(2);
+	// The split parts after the first answer: a click outlines its turn. A regression ignores the click.
+	ui.click("el", `session-${fork}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(1);
 	// The current branch's end outlines its own turn again.
 	ui.click("el", `session-${manager.getLeafId()}`);

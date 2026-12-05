@@ -1542,6 +1542,8 @@ export class SelectorController {
 							entries,
 							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
 							conversation,
+							leafId: sessionManager.getLeafId() ?? undefined,
+							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
 							branchCount: entryId => leavesUnder.get(entryId) ?? 1,
 							startAt,
 							terminalRows: () => this.ctx.shell.size().rows,
