@@ -209,12 +209,7 @@ impl Win32Ax {
 						None => Err(refusal),
 					};
 				}
-				press.run().map_err(|error| {
-					DesktopError::ax_failed(format!(
-						"UIA coordinate action failed and may already have taken effect; do not replay \
-						 it automatically: {error}"
-					))
-				})?;
+				press.run().map_err(coordinate_failure)?;
 				return Ok(true);
 			}
 			// Only decorative content may inherit a parent's primary click.
@@ -1195,11 +1190,12 @@ fn legacy_window(root: HWND, point: Option<POINT>) -> bool {
 		&& point.is_none_or(|point| shows_at(root, point))
 }
 
-/// Whether a WPF control of `kind` takes its default action for a press, or
-/// for a click: a check box's default action toggles it without raising its
-/// `Click`, so only a button's, which raises it, stands in for a click.
-const fn legacy_kind(kind: ControlType, click: bool) -> bool {
-	matches!(kind, ControlType::Button) || (!click && matches!(kind, ControlType::CheckBox))
+/// A coordinate action's failed send, which may already have taken effect.
+fn coordinate_failure(error: impl std::fmt::Display) -> DesktopError {
+	DesktopError::ax_failed(format!(
+		"UIA coordinate action failed and may already have taken effect; do not replay it \
+		 automatically: {error}"
+	))
 }
 
 /// A WPF button's `Invoke` or check box's `Toggle` through
@@ -1216,14 +1212,16 @@ impl LegacyPress {
 	/// `None` where the window or element does not qualify, so the caller
 	/// keeps its refusal: only a button's or check box's default action is
 	/// that same press (a list item's may be "Double Click", a combo box's
-	/// "Open"), and only a button's that same click ([`legacy_kind`]).
-	/// Nothing is sent here.
+	/// "Open"), and only a button's that same click: a check box's toggles it
+	/// without raising its `Click`. Nothing is sent here.
 	fn prepare(element: &UIElement, root: HWND, point: Option<POINT>) -> Option<Self> {
 		if !legacy_window(root, point) {
 			return None;
 		}
 		let kind = element.get_control_type().ok()?;
-		if !legacy_kind(kind, point.is_some()) || element.get_framework_id().ok()? != "WPF" {
+		if !matches!((kind, point), (ControlType::Button, _) | (ControlType::CheckBox, None))
+			|| element.get_framework_id().ok()? != "WPF"
+		{
 			return None;
 		}
 		let toggle = if kind == ControlType::CheckBox {
@@ -1276,7 +1274,14 @@ impl LegacyPress {
 		}
 		control::check()?;
 		control::dispatching()?;
-		self.action.do_default_action().map_err(ax_error)?;
+		let point = self.point;
+		self.action.do_default_action().map_err(|error| {
+			if point.is_some() {
+				coordinate_failure(error)
+			} else {
+				ax_error(error)
+			}
+		})?;
 		let (Some(toggle), Some(before)) = (self.toggle, before) else {
 			return Ok(());
 		};
@@ -2699,13 +2704,6 @@ public static class Fixture {
 			assert!(error.message.contains("behind a dialog"), "{name}: {error}");
 		}
 		assert_eq!(app.printed(2, 1), Vec::<String>::new());
-	}
-
-	#[test]
-	fn only_a_button_takes_its_default_action_for_a_click() {
-		assert!(legacy_kind(ControlType::Button, true) && legacy_kind(ControlType::CheckBox, false));
-		assert!(!legacy_kind(ControlType::CheckBox, true), "a check box's action skips Click");
-		assert!(!legacy_kind(ControlType::RadioButton, false));
 	}
 
 	#[test]
