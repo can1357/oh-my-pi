@@ -571,12 +571,10 @@ impl PowerAssertion {
 		#[cfg(target_os = "linux")]
 		{
 			let _ = user;
-			let what = match (effective_idle, system) {
-				(true, true) => Some("idle:sleep"),
-				(true, false) => Some("idle"),
-				(false, true) => Some("sleep"),
-				(false, false) => None,
-			};
+			// login1 "idle" is read by desktop shells as a screensaver inhibit;
+			// the macOS PreventIdleSystemSleep meaning maps to "sleep".
+			// Screensaver, lock and monitor power-off stay with `display` only.
+			let what = (effective_idle || system).then_some("sleep");
 			Ok(Self { inners: vec![platform::AssertionInner::start(what, display, reason)?] })
 		}
 		#[cfg(target_os = "windows")]

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed agent turns on Linux blocking the screensaver, screen lock, and monitor power-off; omp now only blocks suspend while it works ([#21909](https://github.com/can1357/oh-my-pi/pull/21909) by [@casualjim](https://github.com/casualjim))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
