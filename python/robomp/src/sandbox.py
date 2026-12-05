@@ -23,8 +23,9 @@ There are four ownership zones on disk; do not let them blur:
    `ensure_workspace` + `_chown_workspace` are the single point of truth for
    this zone — no other helper sets ownership inside `ws_root`.
 2. **Clone pool** (`/data/workspaces/_pool/<owner>__<repo>/`): genuinely
-   multi-slot. Owned by `root:omp` (gid 2000) with setgid `02770`; cross-slot
-   writes are bridged by `_share_git_metadata_with_slots`.
+   multi-slot. Owned by the pool-git user, `omp-git:omp` (uid 1999, gid 2000),
+   with setgid `02770`; cross-slot writes are bridged by
+   `_share_git_metadata_with_slots`.
 3. **Language tool caches** (`/data/cache/{cargo,cargo-target,rustup,bun-cache}`):
    multi-slot. Owned by `root:omp` with setgid `02770`; provisioned by
    `entrypoint.sh`.
@@ -55,9 +56,17 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from robomp.git_ops import (
+    POOL_GIT_GID,
+    POOL_GIT_UID,
     GitCommandError,
     PushResult,
+    check_robomp_root,
+    point_worktree_at_pool,
+    pool_git_identity,
     redact_credentials,
+    reset_shared_origin_url,
+    robomp_git_dir,
+    robomp_git_env,
 )
 from robomp.git_ops import (
     clone as git_clone,
@@ -136,6 +145,45 @@ def _git_env_for_repo(repo_dir: Path) -> dict[str, str]:
     env.update(_safe_directory_env(repo_dir))
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+def _pool_git_kwargs(pool: Path) -> dict[str, Any]:
+    """Return `subprocess` kwargs for robomp's own git in the pool clone ``pool``.
+
+    See `robomp.git_ops.robomp_git_env` and `pool_git_identity`: git reads no
+    config, hooks or attributes that a slot can write, and runs as the
+    pool-git user, not as root.
+    """
+    return {"env": {**os.environ, **robomp_git_env(pool)}, **pool_git_identity()}
+
+
+def _make_checkout_dir_for_pool_git(repo_dir: Path) -> None:
+    """Create the empty ``repo_dir`` that the pool-git user's `git worktree add` fills.
+
+    The pool-git user cannot create entries in the workspace root, so robomp
+    makes the directory and gives it to that user, who owns the new checkout
+    until `_chown_workspace` hands the workspace to the slot. Until then the
+    workspace root is robomp's, open to that user only (group `POOL_GIT_GID`,
+    mode 0750), so no slot can reach a directory that user can write, or lead
+    its writes there with a link; robomp takes it back from a slot that owns
+    it from an earlier run (its checkout is gone), or that user could not
+    reach the new one. A path already there is left as it is: whatever it
+    leads to, the pool-git user writes there only what it could write anyway.
+    """
+    ws_fd = os.open(repo_dir.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        ws_stat = os.fstat(ws_fd)
+        if not stat.S_ISDIR(ws_stat.st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(repo_dir.parent))
+        os.fchown(ws_fd, os.geteuid(), POOL_GIT_GID)
+        os.fchmod(ws_fd, 0o750)
+        try:
+            os.mkdir(repo_dir.name, 0o700, dir_fd=ws_fd)
+        except FileExistsError:
+            return
+        os.chown(repo_dir.name, POOL_GIT_UID, POOL_GIT_GID, dir_fd=ws_fd, follow_symlinks=False)
+    finally:
+        os.close(ws_fd)
 
 
 def make_branch(*, issue_number: int, title: str, seed: str | None = None) -> str:
@@ -396,6 +444,7 @@ def _run(
     *,
     cwd: Path | None = None,
     timeout: float | None = _DEFAULT_SANDBOX_SUBPROCESS_TIMEOUT,
+    **kwargs: Any,
 ) -> subprocess.CompletedProcess[str]:
     """Legacy raising helper (still used by a sandbox test). Forwards to subprocess.run."""
     try:
@@ -406,11 +455,32 @@ def _run(
             capture_output=True,
             text=True,
             timeout=timeout,
+            **kwargs,
         )
     except subprocess.TimeoutExpired as exc:
         raise GitCommandError(cmd, 124, "", f"git timed out after {timeout:.0f}s") from exc
     if proc.returncode != 0:
         raise GitCommandError(cmd, proc.returncode, proc.stdout, proc.stderr)
+    return proc
+
+
+def _unregister_worktree(pool: Path, repo_dir: Path) -> subprocess.CompletedProcess[str]:
+    """Drop the pool's registration of the checkout ``repo_dir``, which robomp has deleted.
+
+    `git worktree remove` finds the registration by that path and, with the
+    checkout gone, only drops it (`--force` twice: also one that a killed
+    `git worktree add` left locked). No registration is nothing to do; git
+    says so only in its stderr, so the call runs in the C locale, where that
+    message is English. Not `git worktree prune`: robomp's pool git runs as
+    the pool-git user, which cannot see the checkouts the slots own, so prune
+    would drop all of theirs.
+    """
+    cmd = ["git", "worktree", "remove", "--force", "--force", str(repo_dir)]
+    kwargs = _pool_git_kwargs(pool)
+    kwargs["env"]["LC_ALL"] = "C"
+    proc = _safe_run(cmd, cwd=pool, **kwargs)
+    if proc.returncode == 128 and "is not a working tree" in proc.stderr:
+        return subprocess.CompletedProcess(cmd, 0, proc.stdout, proc.stderr)
     return proc
 
 
@@ -421,21 +491,24 @@ def _worktree_add(add_cmd: list[str], *, pool: Path, repo_dir: Path) -> None:
     GitCommandError 124, or any nonzero git failure) can leave a partial
     checkout at `repo_dir` and/or a dangling pool worktree registration. Left
     behind, the event retry hits stale metadata and fails again on the same
-    path. Best-effort remove the checkout and prune the pool, then re-raise so the
-    retry starts from a clean path. If the prune itself fails (incl. a 124
-    timeout), raise that instead — chained from the add error — since a
-    dangling registration left behind is exactly what poisons the retry.
+    path. Best-effort remove the checkout and its registration
+    (`_unregister_worktree`), then re-raise so the retry starts from a clean
+    path. If dropping the registration fails (incl. a 124 timeout), raise
+    that instead — chained from the add error — since a dangling registration
+    left behind is exactly what poisons the retry.
     """
+    pool_git = _pool_git_kwargs(pool)
+    if pool_git.get("user") is not None:
+        _make_checkout_dir_for_pool_git(repo_dir)
     try:
-        _run(add_cmd, cwd=pool)
+        _run(add_cmd, cwd=pool, **pool_git)
     except GitCommandError as add_err:
         shutil.rmtree(repo_dir, ignore_errors=True)
-        pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
-        if pruned.returncode != 0:
-            raise GitCommandError(
-                ["git", "worktree", "prune"], pruned.returncode, pruned.stdout, pruned.stderr
-            ) from add_err
+        dropped = _unregister_worktree(pool, repo_dir)
+        if dropped.returncode != 0:
+            raise GitCommandError(dropped.args, dropped.returncode, dropped.stdout, dropped.stderr) from add_err
         raise
+    point_worktree_at_pool(pool, repo_dir)
 
 
 _SHARED_OMP_GID = 2000
@@ -861,6 +934,7 @@ class SandboxManager:
         self.natives_cache = natives_cache
         root.mkdir(parents=True, exist_ok=True)
         self.pool.mkdir(parents=True, exist_ok=True)
+        check_robomp_root(self.root)
         self._repo_locks: dict[str, threading.RLock] = {}
         self._repo_locks_guard = threading.Lock()
 
@@ -906,13 +980,18 @@ class SandboxManager:
 
     @staticmethod
     def _reset_origin_url(repo_dir: Path, clone_url: str) -> None:
-        """`git remote set-url origin <clone_url>` if origin exists and differs.
+        """Point robomp's own `origin` for the pool at `clone_url` if it differs.
 
-        Best-effort: silent no-op on a "no origin" failure (probe `get-url`
-        first so we don't spam logs on first-time clones). A timed-out probe
-        (124) is indeterminate and raises instead — see below.
+        Robomp's config for the pool (`robomp_git_env`) is only robomp's to
+        write, so the new origin is written by robomp itself, not by git. When
+        it changes, the slots' copy in the pool's `.git/config` is set to
+        `clone_url` as well, so a credential an older deploy left there does
+        not stay on disk.
+
+        Best-effort: a failed `get-url` probe is a silent no-op. A timed-out
+        probe (124) is indeterminate and raises instead — see below.
         """
-        probe = _safe_run(["git", "remote", "get-url", "origin"], cwd=repo_dir)
+        probe = _safe_run(["git", "remote", "get-url", "origin"], cwd=repo_dir, **_pool_git_kwargs(repo_dir))
         if probe.returncode == 124:
             # A timed-out probe is indeterminate: we cannot tell whether origin
             # embeds a legacy credential that must be rewritten before fetch.
@@ -923,7 +1002,14 @@ class SandboxManager:
             return
         if probe.stdout.strip() == clone_url:
             return
-        _safe_run(["git", "remote", "set-url", "origin", clone_url], cwd=repo_dir)
+        robomp_git_env(repo_dir, origin_url=clone_url)
+        try:
+            reset_shared_origin_url(repo_dir, clone_url)
+        except (GitCommandError, OSError) as exc:
+            log.warning(
+                "failed to reset origin in the pool's shared config",
+                extra={"repo_dir": str(repo_dir), "err": redact_credentials(str(exc))},
+            )
 
     # ---- per-issue workspace ----
     def workspace_root(self, repo: str, number: int | str) -> Path:
@@ -974,6 +1060,8 @@ class SandboxManager:
             workspace_prepared = False
             slot_git_kwargs = _slot_subprocess_kwargs(slot_uid)
             slot_git_env: dict[str, str] | None = None
+            # The remote branch a new branch starts from, and so tracks.
+            upstream: str | None = None
             if repo_exists:
                 # Existing workspaces are already slot-owned from the previous run.
                 # Refresh pool-side group bits, then hand the tree to the current
@@ -1005,7 +1093,7 @@ class SandboxManager:
                     # lose the PR's current commits if the local pool branch is absent.
                     self.transport.fetch_base_ref(repo=repo, pool_dir=pool, ref=existing_branch or default_branch)
                     probe = ["git", "rev-parse", "--verify", f"refs/heads/{branch}"]
-                    check = _safe_run(probe, cwd=pool)
+                    check = _safe_run(probe, cwd=pool, **_pool_git_kwargs(pool))
                     if check.returncode == 124:
                         # A timed-out probe is indeterminate, not "branch absent".
                         # Falling through would create the worktree from the wrong
@@ -1018,18 +1106,18 @@ class SandboxManager:
                             repo_dir=repo_dir,
                         )
                     else:
-                        start_point = f"origin/{default_branch}"
+                        upstream = default_branch
                         if existing_branch:
                             remote_probe = ["git", "rev-parse", "--verify", f"refs/remotes/origin/{existing_branch}"]
-                            remote = _safe_run(remote_probe, cwd=pool)
+                            remote = _safe_run(remote_probe, cwd=pool, **_pool_git_kwargs(pool))
                             if remote.returncode == 124:
                                 # Same: an indeterminate probe must not silently fall
                                 # back to origin/default and lose the PR's commits.
                                 raise GitCommandError(remote_probe, remote.returncode, remote.stdout, remote.stderr)
                             if remote.returncode == 0:
-                                start_point = f"origin/{existing_branch}"
+                                upstream = existing_branch
                         _worktree_add(
-                            ["git", "worktree", "add", "-b", branch, str(repo_dir), start_point],
+                            ["git", "worktree", "add", "-b", branch, str(repo_dir), f"origin/{upstream}"],
                             pool=pool,
                             repo_dir=repo_dir,
                         )
@@ -1063,7 +1151,16 @@ class SandboxManager:
                 slot_git_env = _git_env_for_repo(repo_dir)
             # Identity is set on the worktree's shared config; idempotent. Run as
             # the slot after the chown so git never trips over safe.directory.
-            for command in (["git", "config", "user.email", author_email], ["git", "config", "user.name", author_name]):
+            commands = [["git", "config", "user.email", author_email], ["git", "config", "user.name", author_name]]
+            if upstream is not None:
+                # The upstream `git worktree add -b` would set from its start
+                # point: robomp's own config, which the pool-git user cannot
+                # write, turns that off (`branch.autoSetupMerge = false`).
+                commands += [
+                    ["git", "config", f"branch.{branch}.remote", "origin"],
+                    ["git", "config", f"branch.{branch}.merge", f"refs/heads/{upstream}"],
+                ]
+            for command in commands:
                 proc = _safe_run(command, cwd=repo_dir, env=slot_git_env, **slot_git_kwargs)
                 if proc.returncode != 0:
                     raise GitCommandError(command, proc.returncode, proc.stdout, proc.stderr)
@@ -1111,7 +1208,7 @@ class SandboxManager:
                 path.mkdir(parents=True, exist_ok=True)
 
             detach = ["git", "checkout", "--detach"]
-            detached = _safe_run(detach, cwd=pool)
+            detached = _safe_run(detach, cwd=pool, **_pool_git_kwargs(pool))
             if detached.returncode != 0:
                 raise GitCommandError(detach, detached.returncode, detached.stdout, detached.stderr)
 
@@ -1210,33 +1307,35 @@ class SandboxManager:
             # dangling, which fails the next `git worktree add` for this path.
             # Only run git in a REAL pool clone: `ensure_clone` mkdir's the pool
             # dir BEFORE cloning, so a failed first clone can leave a non-git dir
-            # here, and `git worktree prune` in it would error. Mirror
-            # `ensure_clone`'s own `.git`/`HEAD` validity check.
+            # here, and git in it would error. Mirror `ensure_clone`'s own
+            # `.git`/`HEAD` validity check.
             if (pool / ".git").exists() or (pool / "HEAD").exists():
-                needs_prune = False
+                needs_unregister = False
                 if repo_dir.exists():
-                    removed = _safe_run(["git", "worktree", "remove", "--force", str(repo_dir)], cwd=pool)
+                    removed = _safe_run(
+                        ["git", "worktree", "remove", "--force", str(repo_dir)], cwd=pool, **_pool_git_kwargs(pool)
+                    )
                     if removed.returncode != 0:
                         shutil.rmtree(repo_dir, ignore_errors=True)
-                        needs_prune = True
+                        needs_unregister = True
                 elif ws_root.exists():
                     # Checkout gone but the workspace root remains -> a prior op
                     # was killed mid-flight and may have left a dangling
                     # registration. A fully-cleaned workspace has no ws_root, so
-                    # a plain repeat close prunes nothing.
-                    needs_prune = True
-                if needs_prune:
-                    pruned = _safe_run(["git", "worktree", "prune"], cwd=pool)
-                    if pruned.returncode != 0:
-                        # Prune is the step that clears the dangling registration.
+                    # a plain repeat close runs no git.
+                    needs_unregister = True
+                if needs_unregister:
+                    dropped = _unregister_worktree(pool, repo_dir)
+                    if dropped.returncode != 0:
+                        # This is the step that clears the dangling registration.
                         # If it fails (incl. a 124 timeout), report it so the
                         # cleanup event retries instead of recording success with
                         # stale metadata still blocking the next add.
-                        raise GitCommandError(
-                            ["git", "worktree", "prune"], pruned.returncode, pruned.stdout, pruned.stderr
-                        )
+                        raise GitCommandError(dropped.args, dropped.returncode, dropped.stdout, dropped.stderr)
             if ws_root.exists():
                 shutil.rmtree(ws_root, ignore_errors=True)
+            # Robomp's own git dir for the checkout (`natives_cache.compute_key`).
+            shutil.rmtree(robomp_git_dir(repo_dir).parent, ignore_errors=True)
 
     def reclaim_workspace_caches(self, *, repo: str, number: int | str) -> bool:
         """Strip re-creatable dependency caches from an idle workspace.
