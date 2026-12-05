@@ -45,7 +45,7 @@ import type {
 	SessionStopEvent,
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { ExtensionToolWrapper, wrapRegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { journalJudgmentUsage, resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import {
@@ -821,6 +821,66 @@ describe("ExtensionRunner", () => {
 			await emission;
 
 			expect(transport.aborted).toBe(true);
+		});
+
+		it("cancels a judge kept by a registered tool with the call that uses it, not the call that kept it", async () => {
+			const { runner } = await setup({
+				"tool.ts": ext(`
+					let kept;
+					pi.registerTool({
+						name: "judged_tool",
+						label: "Judged Tool",
+						description: "Judges its input with a kept judge.",
+						parameters: pi.typebox.Type.Object({}),
+						execute: async (_id, _params, _signal, _onUpdate, ctx) => {
+							kept ??= ctx.judge?.("payload-review");
+							await kept.judge({
+								state: {},
+								questions: { risky: { type: "noul", instructions: "Does this look risky?" } },
+							});
+							return { content: [{ type: "text", text: "judged" }], details: {} };
+						},
+					});`),
+			});
+			preflightJudge(runner);
+			const [registered] = runner.getAllRegisteredTools();
+			if (!registered) throw new Error("expected judged_tool");
+			const tool = wrapRegisteredTool(registered, runner);
+			const sent: AbortSignal[] = [];
+			const secondSent = Promise.withResolvers<void>();
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch((_url, init) => {
+					const signal = init?.signal;
+					if (!signal) throw new Error("judgment sent without a signal");
+					sent.push(signal);
+					if (sent.length === 1) {
+						return Promise.resolve(
+							Response.json({
+								model: "jev-latest",
+								answers: { risky: { type: "noul", noul: 0.1 } },
+								usage: { input_tokens: 8, output_tokens: 2 },
+							}),
+						);
+					}
+					secondSent.resolve();
+					return new Promise((_resolve, reject) => {
+						signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+					});
+				}),
+			);
+			const first = new AbortController();
+			await tool.execute("call-1", {}, first.signal);
+
+			const second = new AbortController();
+			const execution = tool.execute("call-2", {}, second.signal);
+			await secondSent.promise;
+			const transport = sent[1]!;
+			first.abort();
+			expect(transport.aborted).toBe(false);
+			second.abort();
+
+			expect(transport.aborted).toBe(true);
+			await expect(execution).rejects.toBeDefined();
 		});
 
 		it("gives a handler no judge when the session has none", async () => {

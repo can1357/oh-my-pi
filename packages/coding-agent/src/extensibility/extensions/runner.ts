@@ -683,6 +683,8 @@ export class ExtensionRunner {
 	/** Link schemes already reported as claimed by more than one extension. */
 	#warnedLinkSchemes = new Set<string>();
 	#toolRegistrationScope = new AsyncLocalStorage<ToolRegistrationScope>();
+	/** The abort signal of the registered-tool `execute` running in this async context. */
+	#toolInvocationSignal = new AsyncLocalStorage<AbortSignal | undefined>();
 	#toolRegistrationBarrier: Promise<void> | undefined;
 	/** Latest pending delivery per extension; see {@link #reserveDeliveryTurns}. Absent while idle. */
 	#deliveryTails = new Map<Extension, Promise<void>>();
@@ -2124,6 +2126,11 @@ export class ExtensionRunner {
 		return withActiveSettings(this.settings, fn);
 	}
 
+	/** Runs a registered tool's `execute` so the judgments and ephemeral turns it starts cancel with `signal`. */
+	runToolInvocation<T>(signal: AbortSignal | undefined, execute: () => T): T {
+		return this.#toolInvocationSignal.run(signal, execute);
+	}
+
 	/**
 	 * Creates an extension context, optionally scoped to a provider request model.
 	 *
@@ -2159,12 +2166,12 @@ export class ExtensionRunner {
 		const getSessionModes = () => this.#sessionModes;
 		const getSkills = () => this.#skillsView();
 		// The caller's signal plus the running handler's or tool call's, resolved at call time so a
-		// saved context never inherits a completed handler's stale signal.
+		// saved context or judge never inherits a completed handler's or tool call's stale signal.
 		const callSignal = (callerSignal: AbortSignal | undefined): AbortSignal | undefined => {
 			const registrationScope = this.#toolRegistrationScope.getStore();
 			const signals = [
 				callerSignal,
-				delegation?.signal,
+				this.#toolInvocationSignal.getStore(),
 				registrationScope && !registrationScope.closed ? registrationScope.signal : undefined,
 			].filter((signal): signal is AbortSignal => signal !== undefined);
 			return signals.length ? AbortSignal.any(signals) : undefined;
