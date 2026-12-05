@@ -21,6 +21,7 @@ import {
 	type SessionOpened,
 	type SessionViewState,
 } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import { createTestRegistry, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
@@ -433,6 +434,55 @@ it("folds the replaced draft while its rewrite runs, after resume, and only on b
 	expect(
 		reopened.buildSessionContext().messages.some(m => m.role === "assistant" && m.timestamp === draft!.timestamp),
 	).toBe(true);
+});
+
+it("shows the draft before input the user interrupts its rewrite with, live as on rebuild and resume", async () => {
+	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
+	const rewriting = Promise.withResolvers<void>();
+	const { session } = syncEndSession({
+		sessionManager,
+		primary: {
+			responses: [
+				{ content: ["draft answer"] },
+				() => {
+					rewriting.resolve();
+					// Never elapses: the interrupt aborts the rewrite mid-stream.
+					return { content: ["unfinished rewrite"], delayMs: 60_000 };
+				},
+				{ content: ["answer to the new request"] },
+			],
+		},
+		advisor: { responses: [advise("a1", "WRONG_CLAIM", "blocker")], handler: { content: [] } },
+	});
+	/** The user messages and replies of `messages`, as text, without folded drafts. */
+	const conversation = (messages: AgentMessage[]): string[] =>
+		messages.flatMap(message => {
+			if ((message as AgentMessage & ReplacedDraftMarker).replacedDraft) return [];
+			if (message.role !== "user" && (message.role !== "assistant" || message.stopReason !== "stop")) return [];
+			if (typeof message.content === "string") return [message.content];
+			return [message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("")];
+		});
+	/** Every user message and reply, as listeners saw it end. */
+	const live: AgentMessage[] = [];
+	session.subscribe(event => {
+		if (event.type === "message_end") live.push(event.message);
+	});
+	const prompted = session.prompt("answer");
+	await rewriting.promise;
+	await session.steer("a new request");
+	await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+	await prompted;
+	await session.waitForIdle();
+
+	// The rewrite never completed: the draft is the reply to the first request, shown once, in place.
+	const expected = ["answer", "draft answer", "a new request", "answer to the new request"];
+	expect(conversation(live)).toEqual(expected);
+	expect(session.syncEndPhase).toBeUndefined();
+	expect(session.revisingDraftTimestamp).toBeUndefined();
+	await sessionManager.flush();
+	expect(conversation(session.buildTranscriptSessionContext().messages)).toEqual(expected);
+	const reopened = await SessionManager.open(sessionManager.getSessionFile()!);
+	expect(conversation(reopened.buildSessionContext({ transcript: true }).messages)).toEqual(expected);
 });
 
 it("keeps the draft folded in a worker-hosted session's mirror rebuilt while its rewrite runs", async () => {
