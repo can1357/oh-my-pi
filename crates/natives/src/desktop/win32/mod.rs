@@ -1095,7 +1095,7 @@ public static class Pager {
 		assert_eq!(mixed[ACROSS], pinned[ACROSS]);
 		assert_eq!(mixed[OFFSET], pinned[OFFSET] + f64::from(per_notch));
 		assert!(mixed[CALLS] > pinned[CALLS]);
-		scroll(x, y, (0.0, 27_300.0), None).unwrap();
+		scroll(x, y, (0.0, f64::from(273 / per_notch) * 100.0), None).unwrap();
 		let end = list.state();
 		assert!(end[OFFSET] > moved[OFFSET]);
 		let error = scroll(x, y, (0.0, 100.0), None).unwrap_err();

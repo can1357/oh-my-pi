@@ -614,15 +614,7 @@ impl Win32Ax {
 				 has no step size for this scroll; no input was sent",
 			));
 		}
-		let axes = axes.map(|(across, notches, per_notch)| {
-			wheel_amount(notches, per_notch).map(|(amount, steps)| (across, notches, amount, steps))
-		});
-		let [Some(horizontal_axis), Some(vertical_axis)] = axes else {
-			return Err(DesktopError::background_unavailable(
-				"this scroll exceeds 273 UI Automation steps on an axis after applying the Windows \
-				 wheel setting; no input was sent",
-			));
-		};
+		let axes = wheel_axes(axes)?;
 		let mut run =
 			ScrollRun { cutoff: control::reply_deadline(), now: Instant::now, sent: false };
 		if !window::owns_foreground(root) || !shows_at(root, point) {
@@ -631,7 +623,7 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
-		for (across, notches, amount, steps) in [horizontal_axis, vertical_axis] {
+		for (across, notches, amount, steps) in axes {
 			if steps == 0 {
 				continue;
 			}
@@ -699,10 +691,6 @@ impl Win32Ax {
 				}
 				continue;
 			};
-			// A route that cannot serve the point still leaves the wheel to
-			// takeover. Once eligible, validate both axes before the first step.
-			super::input::background_wheel(horizontal)?;
-			super::input::background_wheel(vertical)?;
 			eligible = true;
 			let mut anchor = None;
 			for _ in 0..steps {
@@ -1035,9 +1023,8 @@ fn wheel_setting(action: u32) -> u32 {
 	if read == 0 { 3 } else { value }
 }
 
-/// Limit each axis to 273 UIA steps, the maximum notch count accepted by
-/// `background_wheel`'s signed 16-bit wheel delta. Applying the wheel setting
-/// must not expand that bound into thousands of synchronous provider calls.
+/// Bound expanded steps by the posted wheel's maximum notch count, so wheel
+/// settings cannot multiply one axis into thousands of provider calls.
 const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32)> {
 	let steps = notches.unsigned_abs();
 	let (amount, steps) = match (notches > 0, per_notch == u32::MAX) {
@@ -1046,10 +1033,29 @@ const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32
 		(true, false) => (ScrollAmount::SmallIncrement, steps.saturating_mul(per_notch)),
 		(false, false) => (ScrollAmount::SmallDecrement, steps.saturating_mul(per_notch)),
 	};
-	if steps > 273 {
+	if steps > super::input::MAX_BACKGROUND_WHEEL_STEPS {
 		None
 	} else {
 		Some((amount, steps))
+	}
+}
+
+/// Prepare both axes before dispatch: a rejected second axis must not leave
+/// the first partly applied. Raw wheel range errors retain their hard refusal.
+fn wheel_axes(axes: [(bool, i32, u32); 2]) -> CoreResult<[(bool, i32, ScrollAmount, u32); 2]> {
+	for (_, notches, _) in axes {
+		super::input::background_wheel(notches)?;
+	}
+	let amounts = axes.map(|(across, notches, per_notch)| {
+		wheel_amount(notches, per_notch).map(|(amount, steps)| (across, notches, amount, steps))
+	});
+	match amounts {
+		[Some(horizontal), Some(vertical)] => Ok([horizontal, vertical]),
+		_ => Err(DesktopError::background_unavailable(format!(
+			"this scroll exceeds {} UI Automation steps on an axis after applying the Windows wheel \
+			 setting; no input was sent",
+			super::input::MAX_BACKGROUND_WHEEL_STEPS
+		))),
 	}
 }
 
@@ -1820,6 +1826,17 @@ mod tests {
 		}
 		assert_eq!(wheel_amount(0, 100), Some((ScrollAmount::SmallDecrement, 0)));
 		assert_eq!(wheel_amount(i32::MIN, u32::MAX - 1), None);
+	}
+
+	#[test]
+	fn oversized_second_axis_refuses_the_whole_scroll_plan() {
+		let error = wheel_axes([(true, 1, 3), (false, 3, 100)]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable);
+		// No axis plan is returned for dispatch, including the valid first axis.
+		let error = wheel_axes([(true, 1, 3), (false, 274, 3)]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		let axes = wheel_axes([(true, 1, 3), (false, 91, 3)]).unwrap();
+		assert_eq!((axes[0].3, axes[1].3), (3, 273));
 	}
 
 	#[test]
