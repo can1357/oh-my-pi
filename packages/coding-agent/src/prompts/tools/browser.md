@@ -161,7 +161,7 @@ WebKit (open result: `omp's headless WebKit browser`, or `omp's WebKit browser (
 Relay (`app: "relay"`: the user's Chrome through the omp relay):
 - No `target`: a new name opens omp's own background tab, leaving the user's tab alone (an outdated relay extension selects it instead).
   - `url` navigates that tab.
-- `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
+- `target` borrows an existing tab by URL/title substring. Reopening a name you or a parent opened keeps its tab.
 - With the extension in several Chrome profiles, a relay runs per profile: `targets()` lists the pages of each (only that relay's when `app` is a relay's URL), `target` adopts a page from whichever relay has it, and a new tab opens in the most recently started relay unless `app` is another relay's URL.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.

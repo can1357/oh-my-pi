@@ -392,8 +392,12 @@ describe("shape resolution", () => {
 		// The standard tier bills under its 1,568-token cap on every host, even for a forced 2576px variant.
 		[compat("anthropic/claude-sonnet-4.6"), { frameTokenEstimate: 1521 }],
 		[bedrockHaiku, { frameTokenEstimate: 1521 }],
-		// A built model's identity wins over re-parsing its id.
+		// A built model's identity wins over re-parsing its id, for its shape as for its price.
 		[{ ...compat("house-vision-model"), identity: opus46 }, { frameTokenEstimate: 1521 }],
+		[
+			{ ...compat("house-vision-model"), identity: { class: "gemini", revision: "3.5.0" } },
+			{ cellHeight: 22, frameSize: 2048, frameTokenEstimate: 1120 },
+		],
 		// Unversioned Claude aliases price at the high-res tier: 56² for a 1568px frame.
 		[
 			{ api: "openrouter", provider: "openrouter", id: "~anthropic/claude-opus-latest" },
@@ -443,6 +447,11 @@ describe("shape resolution", () => {
 		// Kimi models resolve to 8on22-bw; GLM keeps 8on16-bw; unmeasured ids keep the API family default.
 		expect(resolveShape(compat("moonshotai/kimi-k2.6"))).toEqual(resolveShape(compat("x"), "8on22-bw"));
 		expect(resolveShape(compat("z-ai/glm-4.6v"))).toEqual(resolveShape(compat("x"), "8on16-bw"));
+		// A GLM row the taxonomy leaves unclassified, on Bedrock's Anthropic-family wire: the residue
+		// rule keeps GLM's grid instead of the wire's `11on16-bw`.
+		const bedrockGlm = getBundledModel("amazon-bedrock", "global.zai.glm-5.3");
+		expect(bedrockGlm.identity?.class).toBe("unknown");
+		expect(resolveShape(bedrockGlm)).toEqual(resolveShape(bedrockGlm, "8on16-bw"));
 		expect(resolveShape(compat("qwen/qwen3-vl"))).toEqual(SHAPES.openai);
 		expect(idealShapeVariant("qwen/qwen3-vl")).toBeUndefined();
 	});
@@ -460,6 +469,19 @@ describe("shape resolution", () => {
 		// An unknown variant leaves the model-line default; an explicit setting wins over the model.
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "nope" } })).toEqual(resolveShape(gemini));
 		expect(resolveShape({ ...gemini, snapcompactShape: { variant: "11on16-bw" } }, "8on22-bw").cellWidth).toBe(8);
+	});
+
+	it("draws Gemini 4 Carbon and Hydrogen on Devin at 1568px, below a configured shape", () => {
+		const devin = (id: string) => ({ api: "devin-agent", provider: "devin", id }) as const;
+		for (const id of ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-hydrogen-xhigh"]) {
+			expect(resolveShape(devin(id))).toMatchObject({ cellWidth: 8, cellHeight: 22, frameSize: 1568 });
+		}
+		expect(resolveShape({ api: "devin-agent", id: "gemini-4-carbon" }).frameSize).toBe(1568);
+		const configured = { ...devin("gemini-4-carbon"), snapcompactShape: { variant: "8on22-bw", frameSize: 1024 } };
+		expect(resolveShape(configured).frameSize).toBe(1024);
+		// Neon on Devin and the same models on other hosts keep Gemini's 2048px frames.
+		expect(resolveShape(devin("gemini-4-neon")).frameSize).toBe(2048);
+		expect(resolveShape(getBundledModel("google", "gemini-4-carbon")).frameSize).toBe(2048);
 	});
 
 	it("renders frames no wider than the host's image edge", async () => {
