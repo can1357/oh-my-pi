@@ -7,6 +7,10 @@
 - Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 - Added the local omp version to `omp auth-broker status`, flagging a broker that runs a different version ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Changed
+
+- Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names the key to add (and `--model` at launch), instead of falling back to the default model ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Fixed
 
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`

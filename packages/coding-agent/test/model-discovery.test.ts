@@ -337,6 +337,659 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
 	});
 
+	test("keeps redirected built-in discovery at its endpoint and filters an aggregate roster by vendor", async () => {
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+			google: { baseUrl: "https://gateway.example/v1beta", ...credentials },
+			moonshot: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const requests: Array<{ host: string; pathname: string }> = [];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				requests.push({ host: url.host, pathname: url.pathname });
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				const headers = new Headers(init?.headers);
+				if (headers.get("x-goog-api-key") === "gateway-key") {
+					return Response.json({
+						models: [
+							{ name: "models/gemini-proxy-model", supportedGenerationMethods: ["generateContent"] },
+							{ name: "models/claude-proxy-model", supportedGenerationMethods: ["generateContent"] },
+						],
+					});
+				}
+				if (headers.get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "gpt-proxy-model" }],
+					});
+				}
+				if (headers.get("authorization") === "Bearer gateway-key") {
+					return Response.json({
+						data: [{ id: "kimi-proxy-model" }, { id: "gemini-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await Promise.all([
+			registry.refreshProvider("anthropic", "online"),
+			registry.refreshProvider("google", "online"),
+			registry.refreshProvider("moonshot", "online"),
+		]);
+
+		expect(
+			requests.every(request => request.host === "catalog.stencil.so" || request.host === "gateway.example"),
+		).toBe(true);
+		expect(
+			requests
+				.filter(request => request.host === "gateway.example")
+				.map(request => request.pathname)
+				.sort(),
+		).toEqual(["/v1/models", "/v1/models", "/v1beta/models"]);
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "gpt-proxy-model")).toBeUndefined();
+		expect(registry.find("google", "gemini-proxy-model")).toBeDefined();
+		expect(registry.find("google", "claude-proxy-model")).toBeUndefined();
+		expect(registry.find("moonshot", "kimi-proxy-model")).toBeDefined();
+		expect(registry.find("moonshot", "gemini-proxy-model")).toBeUndefined();
+	});
+
+	test("drops a built-in provider's own prefix from a redirected discovery id", async () => {
+		// A gateway lists a Claude model both bare and under the `anthropic/`
+		// prefix. The redirected entry must keep only the bare id, so it never
+		// offers a doubled `anthropic/anthropic/...` selector.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({
+						data: [{ id: "claude-proxy-model" }, { id: "anthropic/claude-proxy-model" }],
+					});
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-proxy-model")).toBeDefined();
+		expect(registry.find("anthropic", "anthropic/claude-proxy-model")?.id).toBe("claude-proxy-model");
+		expect(providerIds(registry, "anthropic").filter(id => id.startsWith("anthropic/"))).toEqual([]);
+	});
+
+	test("keeps the bundled catalog row when a gateway lists only the prefixed id", async () => {
+		// The gateway serves a Claude model only under the `anthropic/` prefix.
+		// The manager maps that prefixed id with its id for a name and text-only
+		// input, so a stripped row would override the bundled catalog row and
+		// take image input away. The bundled row's name and input must survive.
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					return Response.json({ data: [{ id: "anthropic/claude-sonnet-4-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		expect(model?.name).toBe(bundled?.name);
+		expect(model?.input).toEqual(bundled?.input);
+		// Requests still carry the id the gateway listed.
+		expect(model?.requestModelId).toBe("anthropic/claude-sonnet-4-5");
+		expect(registry.find("anthropic", "anthropic/claude-sonnet-4-5")?.id).toBe("claude-sonnet-4-5");
+	});
+
+	test("resolves a selector saved doubled under the old behaviour to the model the gateway lists", async () => {
+		// Before the own-prefix rule, a gateway's `anthropic/claude-sonnet-4-5` listing was the
+		// row `anthropic/claude-sonnet-4-5`, saved as `anthropic/anthropic/claude-sonnet-4-5`.
+		// That saved selector still names the model, sent under the id the gateway lists.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "anthropic/claude-sonnet-4-5" }] });
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const saved = registry.find("anthropic", "anthropic/claude-sonnet-4-5");
+		expect(saved?.requestModelId ?? saved?.id).toBe("anthropic/claude-sonnet-4-5");
+	});
+
+	test.each([
+		{ listing: "only the prefixed id", ids: ["sambanova/gpt-oss-120b"] },
+		{ listing: "the prefixed and the bare id", ids: ["sambanova/gpt-oss-120b", "gpt-oss-120b"] },
+	])("keeps a catalog model an authoritative redirected roster lists by $listing", async ({ ids }) => {
+		// SambaNova's roster is authoritative: a refresh prunes every model it does
+		// not list, so the prefixed row must keep the model rather than vanish.
+		const bundled = getBundledModel("sambanova", "gpt-oss-120b");
+		expect(bundled).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			sambanova: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: ids.map(id => ({ id })) });
+			},
+		});
+
+		await registry.refreshProvider("sambanova", "online");
+		const model = registry.find("sambanova", "gpt-oss-120b");
+		expect(model).toBeDefined();
+		// The prefixed row maps as the bare listing does, so it is named as the bundled model.
+		if (ids.length === 1) expect(model?.name).toBe(bundled?.name);
+		expect(providerIds(registry, "sambanova").filter(id => id.startsWith("sambanova/"))).toEqual([]);
+	});
+
+	test("keeps the endpoint's prices and limits for a catalog model listed only prefixed", async () => {
+		// The prefixed row maps as the bare listing does: SambaNova's live prices and
+		// window are authoritative, and the bundled row still names it.
+		const bundled = getBundledModel("sambanova", "gpt-oss-120b");
+		expect(bundled?.contextWindow).not.toBe(65_536);
+		expect(bundled?.cost.input).not.toBe(0.1);
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			sambanova: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const listing = {
+			id: "sambanova/gpt-oss-120b",
+			context_length: 65_536,
+			pricing: { prompt: 0.0000001, completion: 0.0000002 },
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [listing] });
+			},
+		});
+
+		await registry.refreshProvider("sambanova", "online");
+		const model = registry.find("sambanova", "gpt-oss-120b");
+		expect(model?.name).toBe(bundled?.name);
+		expect(model?.contextWindow).toBe(65_536);
+		expect(model?.cost.input).toBe(0.1);
+		expect(model?.cost.output).toBe(0.2);
+		expect(model?.requestModelId).toBe("sambanova/gpt-oss-120b");
+	});
+
+	test.each([
+		{ provider: "coralbricks", id: "deepseek-v4.1-flash-fast", entry: { supports_chat: true } },
+		{ provider: "synthetic", id: "hf:zai-org/GLM-5.3", entry: {} },
+	])("maps a $provider model listed only prefixed with its bundled reference", async ({ provider, id, entry }) => {
+		// The vendor mapper fills what the listing leaves out from the bundled reference:
+		// CoralBricks its authoritative prices (a 0 would make the model free), synthetic
+		// its output limit (an 8192 placeholder otherwise). A prefixed id finds it too.
+		const listed = `${provider}/${id}`;
+		const bundled = getBundledModel(provider, id);
+		expect(bundled).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			[provider]: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: listed, ...entry }] });
+			},
+		});
+
+		await registry.refreshProvider(provider, "online");
+		const model = registry.find(provider, id);
+		expect(model?.cost.input).toBe(bundled?.cost.input);
+		expect(model?.cost.output).toBe(bundled?.cost.output);
+		expect(model?.maxTokens).toBe(bundled?.maxTokens);
+		expect(model?.requestModelId).toBe(listed);
+	});
+
+	test.each([
+		{ listing: "only prefixed", listed: "coralbricks/deepseek-v4.1-flash-fast" },
+		{ listing: "bare", listed: "deepseek-v4.1-flash-fast" },
+	])("keeps the capabilities a CoralBricks listing declares ($listing)", async ({ listed }) => {
+		// The bundled row has image input and reasoning; CoralBricks' live flags are
+		// authoritative, so a listing that declares neither keeps neither, however it is spelled.
+		const bundled = getBundledModel("coralbricks", "deepseek-v4.1-flash-fast");
+		expect(bundled?.input).toContain("image");
+		expect(bundled?.reasoning).toBe(true);
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			coralbricks: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const declared = { supports_chat: true, supports_image_input: false, supports_reasoning: false };
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: listed, ...declared }] });
+			},
+		});
+
+		await registry.refreshProvider("coralbricks", "online");
+		const model = registry.find("coralbricks", "deepseek-v4.1-flash-fast");
+		expect(model?.input).toEqual(["text"]);
+		expect(model?.reasoning).toBe(false);
+		expect(model?.name).toBe(bundled?.name);
+		const doubled = registry.find("coralbricks", "coralbricks/deepseek-v4.1-flash-fast");
+		expect(doubled?.id).toBe("deepseek-v4.1-flash-fast");
+	});
+
+	test.each([
+		{
+			// Yolo's mapper looks the reference up itself: the bare id finds the seed's image input.
+			provider: "yolo-auto",
+			id: "qwen3.8-27b",
+			entry: {},
+			input: "text,image",
+		},
+		{
+			// Wafer maps without bundled references: the listing's vision flag is its input.
+			provider: "wafer-serverless",
+			id: "GLM-5.1",
+			entry: { wafer: { capabilities: { vision: true } } },
+			input: "text,image",
+		},
+		{
+			// OpenAI's filter admits only ids it recognizes (`gpt-`, `o3`, ...): it reads the bare id.
+			provider: "openai",
+			id: "gpt-4o-mini",
+			entry: {},
+			input: undefined,
+		},
+	])("maps a $provider model listed only prefixed as its bare listing", async ({ provider, id, entry, input }) => {
+		const listed = `${provider}/${id}`;
+		expect(getBundledModel(provider, id)).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			[provider]: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const roster = (listingId: string) =>
+			new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async request => {
+					const url = new URL(String(request));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({ data: [{ id: listingId, ...entry }] });
+				},
+			});
+
+		const prefixed = roster(listed);
+		await prefixed.refreshProvider(provider, "online");
+		const model = prefixed.find(provider, id);
+		if (input) expect(model?.input.join(",")).toBe(input);
+		expect(model?.requestModelId).toBe(listed);
+		expect(prefixed.find(provider, listed)?.id).toBe(id);
+
+		// Control: the bare listing at the same gateway maps to the same row.
+		const bare = roster(id);
+		await bare.refreshProvider(provider, "online");
+		expect(bare.find(provider, id)?.input).toEqual(model?.input);
+	});
+
+	test.each([
+		{ listing: "under the provider's prefix", prefix: "moonshot/" },
+		{ listing: "bare", prefix: "" },
+	])("collapses an unbundled thinking pair listed $listing onto the ids the gateway listed", async ({ prefix }) => {
+		// A pair the bundle does not know collapses at discovery: `off` routes to the base
+		// row and the efforts to its `-thinking` row, each under the id the gateway listed.
+		const base = "kimi-k9-preview";
+		expect(getBundledModel("moonshot", base)).toBeUndefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			moonshot: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: `${prefix}${base}` }, { id: `${prefix}${base}-thinking` }] });
+			},
+		});
+
+		await registry.refreshProvider("moonshot", "online");
+		const model = registry.find("moonshot", base);
+		const routes = Object.entries(model?.thinking?.effortRouting ?? {});
+		expect(routes).toContainEqual(["off", `${prefix}${base}`]);
+		expect(routes.some(([effort, wire]) => effort !== "off" && wire === `${prefix}${base}-thinking`)).toBe(true);
+		expect(providerIds(registry, "moonshot").filter(id => id.includes(`${base}-thinking`))).toEqual([]);
+	});
+
+	test.each([
+		{
+			listing: "DeepInfra's TTS runner under the provider's prefix",
+			provider: "deepinfra",
+			id: "Qwen/Qwen3-TTS",
+			listed: "deepinfra/Qwen/Qwen3-TTS",
+			wire: "deepinfra/Qwen/Qwen3-TTS",
+		},
+		{
+			listing: "DeepInfra's TTS runner bare",
+			provider: "deepinfra",
+			id: "Qwen/Qwen3-TTS",
+			listed: "Qwen/Qwen3-TTS",
+			wire: "Qwen/Qwen3-TTS",
+		},
+		{
+			// An authored alias sends another id; under the prefix it sends that id under the prefix.
+			listing: "OpenAI's decisions alias under the provider's prefix",
+			provider: "openai",
+			id: "gpt-6-luna-decisions",
+			listed: "openai/gpt-6-luna-decisions",
+			wire: "openai/gpt-6-luna",
+		},
+	])(
+		"keeps an authored runner, $listing, and sends it as the gateway lists it",
+		async ({ provider, id, listed, wire }) => {
+			// An authored runner (its own speech route, an alias) is not replaced by a chat
+			// listing of its id, but it goes out under the prefix the gateway listed it by,
+			// once: a restart that merges the cached row again does not add it twice.
+			const bundled = getBundledModel(provider, id);
+			expect(bundled).toBeDefined();
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({
+				[provider]: { baseUrl: "https://gateway.example/v1", ...credentials },
+			});
+			const registry = (catalogStatus: number) =>
+				new ModelRegistry(authStorage, modelsJsonPath, {
+					fetch: async input => {
+						const url = new URL(String(input));
+						if (url.host === "catalog.stencil.so") return Response.json({}, { status: catalogStatus });
+						if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+						return Response.json({ data: [{ id: listed, metadata: { tags: ["chat"] } }] });
+					},
+				});
+
+			for (const catalogStatus of [200, 503]) {
+				const current = registry(catalogStatus);
+				await current.refreshProvider(provider, "online");
+				await current.refreshProvider(provider, "online");
+				const model = current.find(provider, id);
+				expect(model?.api).toBe(bundled?.api);
+				expect(model?.requestModelId ?? model?.id).toBe(wire);
+			}
+		},
+	);
+
+	test("keeps a redirected provider's own catalog ids when they classify as no family", async () => {
+		// Inception's bundled ids (`mercury-2`, ...) classify as no family, so only
+		// catalog membership marks them as its own. Its roster is authoritative: the
+		// listed model stays, the unlisted catalog rows go, and the foreign row is dropped.
+		expect(getBundledModel("inception", "mercury-2")?.identity.class).toBe("unknown");
+		expect(getBundledModel("inception", "mercury-2.5")).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			inception: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({
+					data: ["mercury-2", "gpt-proxy-model"].map(id => ({ id, supported_endpoints: ["chat.completions"] })),
+				});
+			},
+		});
+
+		await registry.refreshProvider("inception", "online");
+		expect(registry.find("inception", "mercury-2")).toBeDefined();
+		expect(registry.find("inception", "mercury-2.5")).toBeUndefined();
+		expect(registry.find("inception", "gpt-proxy-model")).toBeUndefined();
+	});
+
+	test("routes a prefixed-only listing's efforts to ids under the same prefix", async () => {
+		// The bundled row routes thinking efforts to the `-thinking` variant by bare
+		// id; a gateway that lists the model only under `aimlapi/` names that
+		// variant the same way, so every routed request keeps the listing's prefix.
+		const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
+		const bundled = getBundledModel("aimlapi", "baidu/ernie-4-5-21b-a3b");
+		expect(bundled?.thinking?.effortRouting?.off).toBe("baidu/ernie-4-5-21b-a3b");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			aimlapi: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: listed }] });
+			},
+		});
+
+		await registry.refreshProvider("aimlapi", "online");
+		const model = registry.find("aimlapi", "baidu/ernie-4-5-21b-a3b");
+		expect(model?.requestModelId).toBe(listed);
+		expect(model?.thinking?.effortRouting?.off).toBe(listed);
+		expect(model?.thinking?.effortRouting?.high).toBe(`${listed}-thinking`);
+	});
+
+	test("keeps a provider's own-prefixed ids when its catalog names them that way", async () => {
+		// NVIDIA's catalog ids carry `nvidia/` themselves, so a redirected roster
+		// listing them is not a doubled selector and keeps the id it listed.
+		const bundled = getBundledModel("nvidia", "nvidia/llama-3.1-nemotron-70b-instruct");
+		expect(bundled).toBeDefined();
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			nvidia: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				return Response.json({ data: [{ id: "nvidia/llama-3.1-nemotron-70b-instruct" }] });
+			},
+		});
+
+		await registry.refreshProvider("nvidia", "online");
+		expect(registry.find("nvidia", "nvidia/llama-3.1-nemotron-70b-instruct")).toBeDefined();
+		expect(registry.find("nvidia", "llama-3.1-nemotron-70b-instruct")).toBeUndefined();
+	});
+
+	test.each([
+		{
+			listing: "only as `google/gemini-2.5-pro`",
+			names: ["models/google/gemini-2.5-pro"],
+			wire: "google/gemini-2.5-pro",
+		},
+		{ listing: "bare", names: ["models/gemini-2.5-pro"], wire: undefined },
+	])(
+		"a redirected Google roster listing a catalog model $listing keeps the wire id it listed",
+		async ({ names, wire }) => {
+			// Google requests `models/<requestModelId ?? id>`, so the listed id must survive as the wire id.
+			expect(getBundledModel("google", "gemini-2.5-pro")).toBeDefined();
+			const credentials = { ["api" + "Key"]: "gateway-key" };
+			writeRawModelsJson({ google: { baseUrl: "https://gateway.example/v1beta", ...credentials } });
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					return Response.json({
+						models: names.map(name => ({ name, supportedGenerationMethods: ["generateContent"] })),
+					});
+				},
+			});
+
+			await registry.refreshProvider("google", "online");
+			expect(registry.find("google", "gemini-2.5-pro")?.requestModelId).toBe(wire);
+			expect(registry.find("google", "google/gemini-2.5-pro")?.id).toBe("gemini-2.5-pro");
+		},
+	);
+
+	test("drops the prefixed duplicate so the bundled row's image input wins", async () => {
+		// The gateway lists a catalog model both bare and under the `anthropic/`
+		// prefix. Dropping the prefixed duplicate (not the bare row) keeps the
+		// bundled row's image input; keeping the stripped prefixed row would make
+		// the model text-only.
+		const bundled = getBundledModel("anthropic", "claude-opus-5-5");
+		expect(bundled).toBeDefined();
+		expect(bundled?.input).toContain("image");
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gateway.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (new Headers(init?.headers).get("x-api-key") === "gateway-key") {
+					// The prefixed id is listed before the bare one, as the gateway sorts them.
+					return Response.json({ data: [{ id: "anthropic/claude-opus-5-5" }, { id: "claude-opus-5-5" }] });
+				}
+				throw new Error(`Unexpected discovery headers for ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		const model = registry.find("anthropic", "claude-opus-5-5");
+		expect(model?.input).toContain("image");
+		expect(registry.find("anthropic", "anthropic/claude-opus-5-5")?.id).toBe("claude-opus-5-5");
+	});
+
+	test("a polluted bare-id cache does not load when the built-in provider is redirected", async () => {
+		// Seed the bare 'anthropic' cache with a foreign model that a gateway
+		// roster would have added before the endpoint-scoped fix.
+		const foreignModel = {
+			...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+			id: "openai/gpt-6-astra",
+			name: "openai/gpt-6-astra",
+		};
+		writeModelCache("anthropic", Date.now(), [foreignModel], true, "", cacheDbPath);
+
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => Response.json({}),
+		});
+
+		// The bare-id cache holds the foreign row, but startup must not read it
+		// because the entry's cache namespace is endpoint-scoped.
+		expect(registry.find("anthropic", "openai/gpt-6-astra")).toBeUndefined();
+	});
+
+	test("a redirected built-in provider reads its shared-catalog rows back after a restart", async () => {
+		// google-vertex has no dynamic fetch: its rows come from the shared catalog.
+		// Redirected, its startup read uses the endpoint-scoped cache id, so its
+		// manager must write under that id too, or the rows vanish on restart.
+		writeRawModelsJson({ "google-vertex": { baseUrl: "https://gateway.example/v1" } });
+		const payload = {
+			"google-vertex": {
+				models: { "gemini-restart-probe": { tool_call: true, provider: { npm: "@ai-sdk/google-vertex" } } },
+			},
+		};
+		let online = true;
+		const fetch: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (online && url.host === "catalog.stencil.so") return Response.json(payload);
+			throw new Error(`Unexpected request: ${url}`);
+		};
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		await registry.refreshProvider("google-vertex", "online");
+		expect(registry.find("google-vertex", "gemini-restart-probe")).toBeDefined();
+
+		online = false;
+		const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+		expect(restarted.find("google-vertex", "gemini-restart-probe")).toBeDefined();
+	});
+
+	test("a redirected provider that pins its own cache id keeps its full roster", async () => {
+		// commandcode is a generated provider whose manager sets its own
+		// cacheProviderId. A redirected vendor is filtered to its families, but a
+		// provider that pins its own namespace keeps every discovered model, live
+		// and after a restart.
+		const credentials = { ["api" + "Key"]: "cc-key" };
+		writeRawModelsJson({
+			// No `/v1`: the manager normalizes its discovery URL, but the cache it
+			// writes must still be the one the startup read finds.
+			commandcode: { baseUrl: "https://cc.example", ...credentials },
+		});
+		let modelsCalls = 0;
+		const makeRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, {
+				fetch: async input => {
+					const url = new URL(String(input));
+					if (url.host === "catalog.stencil.so") return Response.json({});
+					if (url.host !== "cc.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+					modelsCalls += 1;
+					return Response.json({ data: [{ id: "my-finetune" }, { id: "deepseek-ai/deepseek-r1" }] });
+				},
+			});
+
+		const registry = makeRegistry();
+		await registry.refreshProvider("commandcode", "online");
+		expect(registry.find("commandcode", "my-finetune")).toBeDefined();
+		expect(registry.find("commandcode", "deepseek-ai/deepseek-r1")).toBeDefined();
+
+		// Restart: a fresh registry with no network reads the cache the first
+		// registry wrote. The models survive only if the write and the startup
+		// read agree on the cache namespace.
+		modelsCalls = 0;
+		const restarted = makeRegistry();
+		expect(restarted.find("commandcode", "my-finetune")).toBeDefined();
+		expect(modelsCalls).toBe(0);
+	});
+
+	test("a non-generated provider at a custom endpoint keeps its discovered model", async () => {
+		// lm-studio is not a generated provider, so the redirect filter must skip
+		// it (the isGeneratedProvider gate). Removing the gate filters its roster
+		// to the vendor families it does not have and loses the model.
+		writeRawModelsJson({
+			"lm-studio": { baseUrl: "https://gpu.example/v1" },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				if (url.host !== "gpu.example") throw new Error(`Unexpected discovery host: ${url.host}`);
+				if (url.pathname === "/v1/models") {
+					return Response.json({ data: [{ id: "my-finetune" }] });
+				}
+				// Native metadata endpoints: answer 404 so models pass through.
+				return new Response("not found", { status: 404 });
+			},
+		});
+
+		await registry.refreshProvider("lm-studio", "online");
+		expect(registry.find("lm-studio", "my-finetune")).toBeDefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		const response = Promise.withResolvers<Response>();

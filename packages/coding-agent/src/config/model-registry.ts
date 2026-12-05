@@ -35,6 +35,7 @@ import {
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
@@ -73,6 +74,7 @@ import {
 	getBundledModels,
 	getBundledModelSlice,
 	getBundledProviders,
+	isGeneratedProvider,
 } from "@oh-my-pi/pi-catalog/models";
 import {
 	isCredentialScopedModelCacheProvider,
@@ -2528,10 +2530,16 @@ export class ModelRegistry {
 		});
 	}
 
+	/** The `baseUrl` an operator configured for `providerId` (models.yml or a runtime override). */
+	#configuredBaseUrl(providerId: string): string | undefined {
+		return (
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl
+		);
+	}
+
 	#descriptorBaseUrl(providerId: string): string | undefined {
 		return (
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
+			this.#configuredBaseUrl(providerId) ??
 			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
 		);
 	}
@@ -2544,11 +2552,10 @@ export class ModelRegistry {
 	#resolveStartupModelCacheProviderId(providerId: string): string {
 		const gateway = this.#piNativeGateway(providerId);
 		if (gateway) return resolvePiNativeModelCacheProviderId(providerId, gateway);
-		const baseUrl =
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
-		return resolveModelCacheProviderId(providerId, { baseUrl });
+		return resolveModelCacheProviderId(providerId, {
+			baseUrl: this.#descriptorBaseUrl(providerId),
+			endpointBaseUrl: this.#configuredBaseUrl(providerId),
+		});
 	}
 
 	/**
@@ -4002,9 +4009,10 @@ export class ModelRegistry {
 		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
 			credential => credential.access === apiKey,
 		);
+		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrl: providerBaseUrl,
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
@@ -4012,7 +4020,40 @@ export class ModelRegistry {
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
+		// A built-in generated provider an operator redirected away from its own
+		// catalog endpoint (a vendor pointed at a proxy) caches under an
+		// endpoint-scoped id, the one `#resolveStartupModelCacheProviderId` reads,
+		// whether its rows come from a dynamic fetch or only from the shared
+		// catalog; its discovered roster is filtered to the families it owns, so a
+		// proxy's aggregate list cannot pollute the vendor namespace. Only the
+		// configured override counts: a URL the catalog rows carry (an env-based
+		// base URL) is the provider's own and is not known before the first full
+		// catalog read. Only a manager that sets no cacheProviderId of its own is
+		// rescoped here: a provider that pins its own namespace (an aggregator, a
+		// local server) keeps its full roster and its own cache id.
+		const endpointBaseUrl = this.#configuredBaseUrl(descriptor.providerId);
+		const isRedirectedBuiltIn =
+			endpointBaseUrl !== undefined &&
+			managerOptions.cacheProviderId === undefined &&
+			isGeneratedProvider(descriptor.providerId) &&
+			!isProviderCatalogEndpointUrl(descriptor.providerId, endpointBaseUrl);
+		if (isRedirectedBuiltIn) {
+			const fetchVendorModels = managerOptions.fetchDynamicModels;
+			managerOptions = {
+				...managerOptions,
+				cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { endpointBaseUrl }),
+				...(fetchVendorModels && {
+					fetchDynamicModels: async signal => {
+						const models = await fetchVendorModels(signal);
+						return models && models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
+					},
+				}),
+			};
+		}
+		// An extension's `discoverModels` replaces the built-in fetch after this, so
+		// its roster is the extension's own, cached in the same namespace.
+		managerOptions = this.#withRuntimeDiscovery(managerOptions, apiKey);
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
@@ -4172,6 +4213,7 @@ export class ModelRegistry {
 				providerId,
 				cacheProviderId: resolveModelCacheProviderId(providerId, {
 					baseUrl: this.#descriptorBaseUrl(providerId),
+					endpointBaseUrl: this.#configuredBaseUrl(providerId),
 				}),
 				modelsDev,
 			});
@@ -5300,6 +5342,24 @@ export class ModelRegistry {
 		return (
 			this.#discoverableProviders.some(provider => provider.provider === providerId) ||
 			this.#runtimeModelManagers.has(providerId)
+		);
+	}
+
+	/**
+	 * Whether this install still names `providerId`, whether or not it holds rows
+	 * yet: a provider `hasProvider` sees, one the settings disable, a built-in model
+	 * manager, a generated catalog provider, or a configured or runtime override. A
+	 * built-in provider with a cold cache (a key rotation, a cache-namespace bump, a new
+	 * machine) has no rows until it is fetched, but it has not been removed.
+	 */
+	isKnownProvider(providerId: string): boolean {
+		return (
+			this.hasProvider(providerId) ||
+			getDisabledProviderIdsFromSettings(this.#settings).has(providerId) ||
+			BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerId] === true ||
+			isGeneratedProvider(providerId) ||
+			this.#providerOverrides.has(providerId) ||
+			this.#runtimeProviderOverrides.has(providerId)
 		);
 	}
 

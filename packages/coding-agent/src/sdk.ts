@@ -92,7 +92,6 @@ import {
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
-	sessionModelDiscoveryProviders,
 	tryResolveStartupModelRole,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
@@ -273,9 +272,14 @@ import {
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
+import { resolveSavedSessionModel } from "./session/retired-session-model";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import {
+	getReadableCompactionEntry,
+	getRestorableSessionModelRoles,
+	getRestorableSessionModels,
+} from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -2359,9 +2363,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
+	const lastModelChangeRole = sessionManager.getLastModelChangeRole();
 	const sessionModelStrings =
 		!hasExplicitModel && hasExistingSession
-			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+			? getRestorableSessionModels(existingSession.models, lastModelChangeRole)
 			: [];
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
@@ -2430,6 +2435,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelPatternRetryFallbackRole: string | undefined;
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
+	// The level a retired selector's migration entry (or its saved suffix) names
+	// for the model it moves to; it outranks the session's persisted level, as
+	// a session switch through the same migration does.
+	let migratedSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
+	// The roles that saved a retired selector a resume migrated, recorded in the session once it starts.
+	let migratedSessionRoles: Array<string | undefined> | undefined;
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
 		logger.time("restoreSessionModel", () => {
 			let failedSessionModel: string | undefined;
@@ -2464,15 +2475,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const taskDepth = options.taskDepth ?? 0;
 
 	// Resolves the session/agent thinking level using the same precedence we
-	// apply at startup: explicit option → persisted session entry → restored
-	// model selector suffix → default role's explicit selector → selected
+	// apply at startup: explicit option → a retired selector's migration
+	// suffix → persisted session entry → restored model selector suffix →
+	// default role's explicit selector → selected
 	// model's defaultLevel → global settings default. A global `auto` is always
 	// an explicit user choice (the setting defaults to a concrete level), so it
 	// outranks the model's defaultLevel. Run again after extension role reclaim
 	// so the final model's own defaults aren't masked by an earlier fallback
 	// model's.
 	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		let level = options.thinkingLevel;
+		let level = options.thinkingLevel ?? migratedSessionThinkingLevel;
 		if (level === undefined && hasExistingSession && hasThinkingEntry) {
 			level =
 				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
@@ -3461,47 +3473,41 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// honors the last active role in either case.
 		const sessionRetryLimit = restoredSessionModelIndex >= 0 ? restoredSessionModelIndex : sessionModelStrings.length;
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
-			const restoreSessionModel = (): boolean => {
-				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
-					if (restored) {
-						const restoredModel = restored.model;
-						model = restoredModel;
-						modelFallbackMessage = undefined;
-						restoredSessionModelIndex = i;
-						restoredSessionThinkingLevel = restored.thinkingLevel;
-						// Recompute thinking-level from scratch against the reclaimed
-						// model: any value derived from the earlier fallback model's
-						// `thinking.defaultLevel` must not become sticky.
-						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
-						return true;
-					}
-				}
-				return false;
-			};
-			if (!restoreSessionModel()) {
-				// The saved candidates weren't in the static+cached catalog. If any
-				// belongs to a discovery-backed provider that hasn't been fetched
-				// yet (models.yml `discovery:` or extension `fetchDynamicModels`),
-				// trigger a cache-aware, provider-scoped discovery pass and retry
-				// before resume silently downgrades to the default role. The
-				// registry coalesces this with any matching request already running
-				// in the SDK's startup background refresh.
-				const candidateProviders = sessionModelDiscoveryProviders(
-					modelRegistry,
-					sessionModelStrings.slice(0, sessionRetryLimit),
-					disabledProviderIds(settings),
-				);
-				if (candidateProviders.size > 0) {
-					// This skips the static reload and all-other-runtime restore
-					// performed by `refreshProvider`, so unrelated runtime providers
-					// continue independently.
-					await logger.time("restoreSessionModelDiscoveryFallback", () =>
-						modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached"),
-					);
-					restoreSessionModel();
-				}
+			// A saved candidate that isn't in the static+cached catalog may belong
+			// to a discovery-backed provider that hasn't been fetched yet
+			// (models.yml `discovery:` or extension `fetchDynamicModels`), or to a
+			// removed provider whose own `retry.fallbackChains` key names its new
+			// home. The registry coalesces the scoped discovery pass with any
+			// matching request already running in the SDK's startup background
+			// refresh; it skips the static reload and all-other-runtime restore
+			// performed by `refreshProvider`, so unrelated runtime providers
+			// continue independently.
+			const saved = await resolveSavedSessionModel(
+				modelRegistry,
+				settings,
+				sessionModelStrings.slice(0, sessionRetryLimit),
+				providers =>
+					logger.time("restoreSessionModelDiscoveryFallback", () =>
+						modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached"),
+					),
+			);
+			// A retired candidate that neither migrated nor could be skipped refuses
+			// the resume outright, even when a lower-priority candidate restored.
+			if (saved.kind === "refused") throw new SessionModelRestoreError(saved.selector, true);
+			if (saved.kind === "restored") {
+				model = saved.model;
+				modelFallbackMessage = undefined;
+				restoredSessionModelIndex = saved.index;
+				restoredSessionThinkingLevel = saved.thinkingLevel;
+				migratedSessionThinkingLevel = saved.migrated ? saved.thinkingLevel : undefined;
+				migratedSessionRoles = saved.migrated
+					? getRestorableSessionModelRoles(existingSession.models, lastModelChangeRole, saved.index)
+					: undefined;
+				// Recompute thinking-level from scratch against the reclaimed
+				// model: any value derived from the earlier fallback model's
+				// `thinking.defaultLevel` must not become sticky.
+				adoptThinkingForModel(saved.model);
+				void prewarmModelConnection(saved.model);
 			}
 		}
 		// Exhaust persisted candidates (including configured and extension discovery)
@@ -5543,6 +5549,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
 			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			else if (model && migratedSessionRoles !== undefined) {
+				// Record a retired selector's new home under every role that saved it, so a later
+				// resume restores it directly and keeps any thinking level chosen after this one.
+				for (const role of migratedSessionRoles) {
+					sessionManager.appendModelChange(formatModelStringWithRouting(model), role);
+				}
+				if (migratedSessionThinkingLevel !== undefined) {
+					// The concrete level plus the selector, as `setThinkingLevel` writes `auto`.
+					sessionManager.appendThinkingLevelChange(
+						resolveConfiguredThinkingLevel(model, migratedSessionThinkingLevel),
+						migratedSessionThinkingLevel,
+					);
+				}
+			}
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
