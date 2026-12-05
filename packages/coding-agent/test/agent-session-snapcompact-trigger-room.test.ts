@@ -27,6 +27,9 @@ const TARGET = 0.6;
 const NO_ROOM = "could not leave room under the compaction trigger";
 const KEPT_ARCHIVE = "keeping its archive because no later summarizing compaction method is usable";
 const FILLER = "the quick brown fox jumps over the lazy dog. ";
+const CJK_FILLER = "请帮我检查这个函数为什么返回错误的结果并修复它。";
+/** Snapcompact draws with installed fonts; a host without a CJK font (a bare CI image) cannot render CJK frames. */
+const CJK_DRAWABLE = (await snapcompact.scanRenderability(CJK_FILLER)).isSafe;
 /** A 1M window less the default reserve. */
 const WINDOW_FIT = 1_000_000 - 16_384;
 const OPUS = pinnedModel("anthropic", "claude-opus-5-5", 1_000_000);
@@ -393,12 +396,14 @@ describe("snapcompact archive sized by the compaction trigger", () => {
 		expectInTargetBand(session);
 	});
 
-	it.each([
-		{ name: "English", filler: undefined },
-		// CJK tokenizes at several times the chars-per-token estimate, so the cut-back measures the text per frame:
-		// priced at ~4 chars a token the overshoot would cut a 30-frame render to one.
-		{ name: "CJK", filler: "请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(40) },
-	])(
+	it.each(
+		[
+			{ name: "English", filler: undefined },
+			// CJK tokenizes at several times the chars-per-token estimate, so the cut-back measures the text per frame:
+			// priced at ~4 chars a token the overshoot would cut a 30-frame render to one.
+			{ name: "CJK", filler: CJK_FILLER.repeat(40) },
+		].filter(row => CJK_DRAWABLE || row.filler === undefined),
+	)(
 		"cuts a reader of the archive's text back toward 60% by the text each frame holds when a render overshoots: $name",
 		async ({ filler }) => {
 			const { session } = createSession(DEEPSEEK, { "compaction.thresholdTokens": 100_000 }, 500, false, filler);

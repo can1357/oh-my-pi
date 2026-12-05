@@ -28,6 +28,11 @@ import {
 const NO_PROGRESS = "Compaction freed too little context to make progress";
 const IMAGE_REMEDY = "reduce archived image frames (";
 const SEEDED = 16;
+const CJK_QUESTION = "请帮我检查这个函数为什么返回错误的结果并修复它。";
+const CJK_ANSWER = "我查看了代码，问题在于循环边界条件，已经修改并通过测试。";
+/** Snapcompact draws with installed fonts; a host without a CJK font (a bare CI image) cannot render this archive. */
+const CJK_DRAWABLE = (await snapcompact.scanRenderability(`¶user: 第0轮 ${CJK_QUESTION}\n¶ai: 回复0 ${CJK_ANSWER}`))
+	.isSafe;
 const SONNET = pinnedModel("anthropic", "claude-sonnet-4-5");
 /** End a threshold-tripping turn against the 60k trigger; `resume` runs maintenance without extending the branch. */
 function maintain(session: AgentSession, resume = true): Promise<void> {
@@ -252,65 +257,68 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 
 	const promptOf = (lines: number) => "Please keep reviewing the loop bounds.\n".repeat(lines);
 	// `renders`: dense text needs one cut-back; a pending prompt's room is planned before the first render.
-	it.each([
-		{ name: "after a turn", renders: 2 },
-		// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
-		{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
-		// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
-		// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
-		{
-			name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
-			prompt: promptOf(4_000),
-			renders: 2,
-			turns: 1_200,
-			keptLines: 10_000,
-			thresholdTokens: 200_000,
-			contextWindow: 1_000_000,
-		},
-		// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
-		{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
-		// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
-		// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
-		{
-			name: "after a pre-prompt pass commits its own archive",
-			prompt: promptOf(1_500),
-			renders: 1,
-			hook: true,
-			hookLines: 2_500,
-		},
-		// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
-		// 20.7k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
-		// rebuild can shrink a single frame.
-		{
-			name: "after a pre-prompt pass commits a one-frame archive",
-			prompt: promptOf(300),
-			renders: 0,
-			hook: true,
-			frameCount: 1,
-			declined: true,
-		},
-		// A pass inside a running turn commits an archive of 80 full-size frames holding ~190 tokens of text; session
-		// stats rebase the turn's usage onto the rebuilt messages, pricing the frames (~72k of the 48k band), but
-		// DeepSeek reads the text, so the session has headroom and nothing is re-rendered.
-		{
-			name: "after a turn in flight commits an archive whose text is small",
-			renders: 0,
-			hook: true,
-			hookLines: 500,
-			inFlight: true,
-		},
-		// The same, with usage reporting ~60k tokens of the in-flight request past the stored messages: beside the text
-		// DeepSeek reads it is over the band, so the session has no headroom; the rescue's rebuild cannot make any, and
-		// maintenance stops on the dead-end warning.
-		{
-			name: "after a turn in flight commits an archive whose text is small, beside a large request",
-			renders: 1,
-			hook: true,
-			hookLines: 500,
-			inFlight: true,
-			unstoredTokens: 60_000,
-		},
-	])(
+	it.each(
+		[
+			{ name: "after a turn", renders: 2 },
+			// ~11.7k tokens: at the after-turn rebuild's 44.1k the request would reach 55.8k of the 48k band.
+			{ name: "before a prompt that shares the band", prompt: promptOf(1_200), renders: 1 },
+			// A 200k trigger leaves room for enough frames that the planned rebuild still overshoots what the
+			// ~39k-token prompt leaves of the band, so the cut-back must count the prompt too.
+			{
+				name: "before a prompt, when the dense text still overshoots the room the prompt leaves",
+				prompt: promptOf(4_000),
+				renders: 2,
+				turns: 1_200,
+				keptLines: 10_000,
+				thresholdTokens: 200_000,
+				contextWindow: 1_000_000,
+			},
+			// ~17.6k tokens: no rebuild fits beside it, so the rescue (and the dead-end tiers' retry of it) declines.
+			{ name: "before a prompt no rebuild fits beside", prompt: promptOf(1_800), renders: 0, declined: true },
+			// The pass's own (hook-written) archive leaves the session under the band as read (46.1k of 48k), but not
+			// with the ~14.6k-token prompt; the post-commit headroom check and its rescue count it too.
+			{
+				name: "after a pre-prompt pass commits its own archive",
+				prompt: promptOf(1_500),
+				renders: 1,
+				hook: true,
+				hookLines: 2_500,
+			},
+			// The pass's own archive holds one frame in front of the text DeepSeek is sent: with the ~2.9k-token prompt
+			// 20.7k of the 48k band as frames, 51.2k as read, so the post-commit check finds no headroom, and no
+			// rebuild can shrink a single frame.
+			{
+				name: "after a pre-prompt pass commits a one-frame archive",
+				prompt: promptOf(300),
+				renders: 0,
+				hook: true,
+				frameCount: 1,
+				declined: true,
+			},
+			// A pass inside a running turn commits an archive of 80 full-size frames holding ~190 tokens of text; session
+			// stats rebase the turn's usage onto the rebuilt messages, pricing the frames (~72k of the 48k band), but
+			// DeepSeek reads the text, so the session has headroom and nothing is re-rendered.
+			{
+				name: "after a turn in flight commits an archive whose text is small",
+				renders: 0,
+				hook: true,
+				hookLines: 500,
+				inFlight: true,
+			},
+			// The same, with usage reporting ~60k tokens of the in-flight request past the stored messages: beside the text
+			// DeepSeek reads it is over the band, so the session has no headroom; the rescue's rebuild cannot make any, and
+			// maintenance stops on the dead-end warning.
+			{
+				name: "after a turn in flight commits an archive whose text is small, beside a large request",
+				renders: 1,
+				hook: true,
+				hookLines: 500,
+				inFlight: true,
+				unstoredTokens: 60_000,
+			},
+			// A row that commits a rebuilt archive needs the CJK text drawn; declined and in-flight rows never commit one.
+		].filter(row => CJK_DRAWABLE || row.declined || row.inFlight),
+	)(
 		"cuts a reader of the archive's text back under the band when its frames hold more text than their price: $name",
 		async ({
 			prompt,
@@ -329,8 +337,7 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 			// CJK text tokenizes densely, so each frame DeepSeek V4.1 Flash reads as text costs more than its planned price.
 			const text = Array.from(
 				{ length: turns },
-				(_, i) =>
-					`¶user: 第${i}轮 ${"请帮我检查这个函数为什么返回错误的结果并修复它。".repeat(8)}\n¶ai: 回复${i} ${"我查看了代码，问题在于循环边界条件，已经修改并通过测试。".repeat(14)}`,
+				(_, i) => `¶user: 第${i}轮 ${CJK_QUESTION.repeat(8)}\n¶ai: 回复${i} ${CJK_ANSWER.repeat(14)}`,
 			).join("\n");
 			const model = pinnedModel("openrouter", "deepseek/deepseek-v4.1-flash", contextWindow);
 			// A full-size frame, priced as an image far above the text it holds.
