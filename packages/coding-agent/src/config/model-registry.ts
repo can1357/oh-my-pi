@@ -35,6 +35,7 @@ import {
 	hasRuntimeProviderRules,
 	setRuntimeProviderRule,
 } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { collapseBuiltVariants, reviewedCollapseTable } from "@oh-my-pi/pi-catalog/compat/collapse";
 import { readEndpointTypeDetection, writeEndpointTypeDetection } from "@oh-my-pi/pi-catalog/compat/endpoint-detection";
 import {
@@ -73,6 +74,7 @@ import {
 	getBundledModels,
 	getBundledModelSlice,
 	getBundledProviders,
+	isGeneratedProvider,
 } from "@oh-my-pi/pi-catalog/models";
 import {
 	isCredentialScopedModelCacheProvider,
@@ -230,6 +232,31 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
 		).map(providerId => [providerId, true as const]),
 	),
 );
+
+const OWN_DISCOVERY_BY_PROVIDER = new Map<string, boolean>();
+
+/**
+ * Whether a built-in provider's manager can ask an endpoint what it serves once
+ * it holds a key: a property of the provider, not of this install's
+ * credentials, so a provider with discovery and no key yet is not mistaken for
+ * one that has none. A factory that throws on the probe counts as discovery,
+ * the reading under which no bundled row is dropped.
+ */
+function hasOwnDiscovery(providerId: string): boolean {
+	let known = OWN_DISCOVERY_BY_PROVIDER.get(providerId);
+	if (known === undefined) {
+		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
+		try {
+			// Any non-empty key shows whether the factory adds a fetcher; none is sent anywhere.
+			const options = descriptor?.createModelManagerOptions({ apiKey: providerId, authenticated: true });
+			known = typeof options?.fetchDynamicModels === "function";
+		} catch {
+			known = true;
+		}
+		OWN_DISCOVERY_BY_PROVIDER.set(providerId, known);
+	}
+	return known;
+}
 
 /**
  * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
@@ -2181,9 +2208,60 @@ export class ModelRegistry {
 		const cachedStandardModels = this.#getCachedStandardModels(providerFilter);
 		let bundled = this.#applyHardcodedModelPolicies(this.#loadBuiltInModels(this.#providerOverrides, providerFilter));
 		if (this.#cachedAuthoritativeProviders.size > 0) {
-			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, { kind: "chat" });
+			bundled = dropProviderModels(bundled, this.#cachedAuthoritativeProviders, {
+				kind: "chat",
+				keep: model => this.#keepsBundledRowUnderRedirect(model),
+			});
 		}
+		bundled = this.#dropUnservedRedirectedModels(bundled, cachedStandardModels, providerFilter);
 		return this.#mergeResolvedModels(bundled, cachedStandardModels);
+	}
+
+	/**
+	 * Bundled chat rows of a redirected provider that its endpoint does not
+	 * serve. Once that endpoint has listed models the provider owns, its roster
+	 * is that listing plus what the operator declared for it; a bundled row
+	 * beyond those two is the vendor's catalog describing an endpoint this
+	 * install does not call, and the configured one answers it with a refusal —
+	 * after offering it in `omp models`, and after a fallback walk picked it for
+	 * its context window.
+	 *
+	 * Only an answer from the endpoint replaces the bundled rows, so this never
+	 * empties a provider omp has not heard from: every row stays while no
+	 * listing is known (discovery failed, timed out, ran offline with nothing
+	 * cached from that endpoint, or listed no model the provider owns), the
+	 * operator's declaration joining them. A declaration alone is the roster
+	 * only for a provider with no discovery of its own, which nothing can ask.
+	 * Every row the redirect does not move, and every declared row, stays in
+	 * all cases. `endpointModels` are this composition's cached rows, written
+	 * under the endpoint's own cache namespace; a row discovery has already
+	 * replaced stays through `#runtimeDiscoveredModels`.
+	 */
+	#dropUnservedRedirectedModels(
+		bundled: Model<Api>[],
+		endpointModels: readonly Model<Api>[],
+		providerFilter?: ReadonlySet<string>,
+	): Model<Api>[] {
+		const rosters = new Map<string, { override: ProviderOverride; ids: ReadonlySet<string> }>();
+		for (const providerId of new Set(bundled.map(model => model.provider))) {
+			if (providerFilter && !providerFilter.has(providerId)) continue;
+			if (this.#redirectedProviderEndpoint(providerId) === undefined) continue;
+			const override = this.#providerOverride(providerId);
+			if (!override) continue;
+			const listed = new Set<string>();
+			for (const rows of [endpointModels, this.#cachedDiscoverableModels, this.#runtimeDiscoveredModels]) {
+				for (const model of rows) if (model.provider === providerId) listed.add(model.id);
+			}
+			const declared = this.#declaredModelIds(providerId);
+			if (listed.size === 0 && (declared.size === 0 || hasOwnDiscovery(providerId))) continue;
+			rosters.set(providerId, { override, ids: new Set([...listed, ...declared]) });
+		}
+		if (rosters.size === 0) return bundled;
+		return bundled.filter(model => {
+			const roster = rosters.get(model.provider);
+			if (!roster || modelKind(model) !== "chat") return true;
+			return roster.ids.has(model.id) || !this.#redirectMovesModel(model, roster.override);
+		});
 	}
 
 	/**
@@ -2369,7 +2447,10 @@ export class ModelRegistry {
 			? this.#mergeResolvedModels(prewarmedStandard, this.#cachedDiscoverableModels)
 			: this.#composeCachedBaseModels(providerFilter);
 		if (this.#runtimeAuthoritativeProviders.size > 0) {
-			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, { kind: "chat" });
+			resolvedDefaults = dropProviderModels(resolvedDefaults, this.#runtimeAuthoritativeProviders, {
+				kind: "chat",
+				keep: model => this.#keepsBundledRowUnderRedirect(model),
+			});
 		}
 		return this.#mergeResolvedModels(
 			resolvedDefaults,
@@ -2528,10 +2609,124 @@ export class ModelRegistry {
 		});
 	}
 
+	/** The `baseUrl` an operator configured for `providerId` (models.yml or a runtime override). */
+	#configuredBaseUrl(providerId: string): string | undefined {
+		return (
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl
+		);
+	}
+
+	/**
+	 * The endpoint an operator pointed `providerId` at, when that points a
+	 * generated built-in provider away from its own catalog endpoints: a vendor
+	 * id serving a gateway, a proxy or a mirror. Such a provider serves what
+	 * that endpoint serves; its bundled catalog describes the vendor's endpoint,
+	 * which is not where its requests go.
+	 *
+	 * The endpoint-scoped cache namespace is the same decision, so it is the
+	 * test: `undefined` for a provider at one of its own catalog endpoints, for
+	 * a provider id this install does not generate, and for one whose manager
+	 * publishes a single roster at any endpoint (an aggregator, a local server,
+	 * a judge's seed rows), which keeps its bare namespace there. A `pi-native`
+	 * gateway is left out too: `#piNativeGateway` already makes its roster
+	 * authoritative, under a namespace of its own.
+	 */
+	#redirectedProviderEndpoint(providerId: string): string | undefined {
+		const endpointBaseUrl = this.#configuredBaseUrl(providerId);
+		if (endpointBaseUrl === undefined || this.#piNativeGateway(providerId) !== undefined) return undefined;
+		// A provider that names its own namespace at any endpoint keeps its roster.
+		if (resolveModelCacheProviderId(providerId, {}) !== providerId) return undefined;
+		if (resolveModelCacheProviderId(providerId, { endpointBaseUrl }) === providerId) return undefined;
+		return endpointBaseUrl;
+	}
+
+	/** The provider override in force for `providerId`: a runtime registration's, else the configured one. */
+	#providerOverride(providerId: string): ProviderOverride | undefined {
+		return this.#runtimeProviderOverrides.get(providerId) ?? this.#providerOverrides.get(providerId);
+	}
+
+	/**
+	 * The cache namespace of a redirected provider, which the operator's
+	 * `models.yml` declaration under it is part of: for a provider with no
+	 * discovery of its own that declaration decides what the bundled slice may
+	 * still contribute, so a snapshot written under one declaration must not be
+	 * read under another. Only `models.yml` counts: startup reads this namespace
+	 * before any extension registers models, and a refresh after registration
+	 * must write the same one. Without a declaration this is the plain
+	 * endpoint-scoped namespace.
+	 */
+	#redirectedCacheProviderId(providerId: string, endpointBaseUrl: string): string {
+		const namespace = resolveModelCacheProviderId(providerId, { endpointBaseUrl });
+		const declared = new Set<string>();
+		for (const overlay of this.#customModelOverlays) {
+			if (overlay.provider === providerId) declared.add(overlay.id);
+		}
+		if (declared.size === 0) return namespace;
+		return `${namespace}:declared:${Bun.hash([...declared].sort().join("\0")).toString(36)}`;
+	}
+
+	/** Whether the provider `baseUrl` moves any bundled chat row to the configured endpoint. */
+	#redirectMovesChatModels(providerId: string): boolean {
+		const override = this.#providerOverride(providerId);
+		if (!override) return false;
+		return getBundledModelSlice(providerId).some(
+			model => modelKind(model) === "chat" && this.#redirectMovesModel(model, override),
+		);
+	}
+
+	/** Whether the operator declared `modelId` under `providerId`'s `models:`, in config or at runtime. */
+	#isDeclaredModel(providerId: string, modelId: string): boolean {
+		for (const overlay of this.#customModelOverlays) {
+			if (overlay.provider === providerId && overlay.id === modelId) return true;
+		}
+		for (const overlay of this.#runtimeModelOverlays) {
+			if (overlay.provider === providerId && overlay.id === modelId) return true;
+		}
+		return false;
+	}
+
+	/** Ids the operator declared for `providerId` under `models:`, config and runtime. */
+	#declaredModelIds(providerId: string): ReadonlySet<string> {
+		const ids = new Set<string>();
+		for (const overlay of this.#customModelOverlays) {
+			if (overlay.provider === providerId) ids.add(overlay.id);
+		}
+		for (const overlay of this.#runtimeModelOverlays) {
+			if (overlay.provider === providerId) ids.add(overlay.id);
+		}
+		return ids;
+	}
+
+	/**
+	 * Whether a provider `baseUrl` sends `model` to the configured endpoint. An
+	 * override scoped to some apis (`baseUrlApis`) leaves every other row on the
+	 * vendor's address, where the vendor's catalog still describes it — a
+	 * transcription proxy beside direct chat is one configuration, not a
+	 * redirected provider.
+	 */
+	#redirectMovesModel(model: Model<Api>, override: ProviderOverride): boolean {
+		return resolveProviderBaseUrl(model.api, model.baseUrl, override) === override.baseUrl;
+	}
+
+	/**
+	 * Whether a bundled row of a provider whose discovered roster replaced the
+	 * bundled slice must survive that replacement anyway: a row the redirect
+	 * never moved, or one the operator declared, whose bundled row is the
+	 * metadata its declaration inherits. Only for a redirected provider: a
+	 * provider the compiled catalog marks authoritative, or a `pi-native`
+	 * gateway, keeps replacing its whole bundled chat slice.
+	 */
+	#keepsBundledRowUnderRedirect(model: Model<Api>): boolean {
+		if (this.#redirectedProviderEndpoint(model.provider) === undefined) return false;
+		const override = this.#providerOverride(model.provider);
+		if (!override) return false;
+		if (!this.#redirectMovesModel(model, override)) return true;
+		return this.#isDeclaredModel(model.provider, model.id);
+	}
+
 	#descriptorBaseUrl(providerId: string): string | undefined {
 		return (
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
+			this.#configuredBaseUrl(providerId) ??
 			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
 		);
 	}
@@ -2544,11 +2739,12 @@ export class ModelRegistry {
 	#resolveStartupModelCacheProviderId(providerId: string): string {
 		const gateway = this.#piNativeGateway(providerId);
 		if (gateway) return resolvePiNativeModelCacheProviderId(providerId, gateway);
-		const baseUrl =
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined);
-		return resolveModelCacheProviderId(providerId, { baseUrl });
+		const redirected = this.#redirectedProviderEndpoint(providerId);
+		if (redirected !== undefined) return this.#redirectedCacheProviderId(providerId, redirected);
+		return resolveModelCacheProviderId(providerId, {
+			baseUrl: this.#descriptorBaseUrl(providerId),
+			endpointBaseUrl: this.#configuredBaseUrl(providerId),
+		});
 	}
 
 	/**
@@ -2610,7 +2806,13 @@ export class ModelRegistry {
 				startup.observed.set(providerId, `${cacheProviderId}:${member}:${hasKey}`);
 			}
 			const sharedCatalogProvider = MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
-			const additiveSharedCatalogProvider = ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true;
+			// A redirected provider's snapshot is its endpoint's roster, written to a
+			// namespace of that endpoint and that declaration, never shared-catalog
+			// rows laid over the bundled slice. A bundled-catalog upgrade must not
+			// strip its same-id rows: those rows are what the endpoint answered.
+			const additiveSharedCatalogProvider =
+				ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP[providerId] === true &&
+				this.#redirectedProviderEndpoint(providerId) === undefined;
 			// An enabled, authenticated special provider runs its own discovery after startup.
 			const specialDiscovery =
 				SPECIAL_MODEL_MANAGER_PROVIDER_ID_LOOKUP[providerId] === true &&
@@ -2780,7 +2982,10 @@ export class ModelRegistry {
 				if (
 					providersWithAuthoritativeProjectCatalog(models).has(providerId) ||
 					AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS.has(providerId) ||
-					this.#piNativeGateway(providerId) !== undefined
+					this.#piNativeGateway(providerId) !== undefined ||
+					// A fresh authoritative snapshot of a redirected provider is what
+					// its endpoint answered: the bundled slice is the vendor's.
+					this.#redirectedProviderEndpoint(providerId) !== undefined
 				) {
 					this.#cachedAuthoritativeProviders.add(providerId);
 				}
@@ -3446,7 +3651,10 @@ export class ModelRegistry {
 			);
 		}
 		if (authoritativeProviders.size > 0) {
-			baseModels = dropProviderModels(baseModels, authoritativeProviders, { kind: "chat" });
+			baseModels = dropProviderModels(baseModels, authoritativeProviders, {
+				kind: "chat",
+				keep: model => this.#keepsBundledRowUnderRedirect(model),
+			});
 		}
 		this.#baseModels = this.#mergeResolvedModels(baseModels, discoveredModels);
 		this.#unprojectedModels = this.#projectBaseModels(this.#baseModels);
@@ -3993,18 +4201,24 @@ export class ModelRegistry {
 		);
 	}
 
+	/**
+	 * One built-in provider's model manager, or `undefined` when it has none to
+	 * contribute: a redirected provider whose roster the operator declared and
+	 * whose endpoint nothing can ask.
+	 */
 	#createDescriptorModelManagerOptions(
 		descriptor: ProviderDescriptor,
 		apiKey: string | undefined,
-	): ModelManagerOptions<Api> {
+	): ModelManagerOptions<Api> | undefined {
 		// Residency belongs to the token selected for discovery, not another
 		// stored account that happens to appear first in the pool.
 		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
 			credential => credential.access === apiKey,
 		);
+		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrl: providerBaseUrl,
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
@@ -4012,7 +4226,63 @@ export class ModelRegistry {
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		let managerOptions = descriptor.createModelManagerOptions(preparedConfig);
+		// A built-in generated provider an operator redirected away from its own
+		// catalog endpoint (a vendor pointed at a proxy) caches under an
+		// endpoint-scoped id, the one `#resolveStartupModelCacheProviderId` reads,
+		// whether its rows come from a dynamic fetch or only from the shared
+		// catalog; its discovered roster is filtered to the families it owns, so a
+		// proxy's aggregate list cannot pollute the vendor namespace. Only the
+		// configured override counts: a URL the catalog rows carry (an env-based
+		// base URL) is the provider's own and is not known before the first full
+		// catalog read. Only a manager that sets no cacheProviderId of its own is
+		// rescoped here: a provider that pins its own namespace (an aggregator, a
+		// local server) keeps its full roster and its own cache id.
+		const endpointBaseUrl = this.#configuredBaseUrl(descriptor.providerId);
+		const isRedirectedBuiltIn =
+			endpointBaseUrl !== undefined &&
+			managerOptions.cacheProviderId === undefined &&
+			isGeneratedProvider(descriptor.providerId) &&
+			!isProviderCatalogEndpointUrl(descriptor.providerId, endpointBaseUrl);
+		if (isRedirectedBuiltIn) {
+			const fetchVendorModels = managerOptions.fetchDynamicModels;
+			if (!hasOwnDiscovery(descriptor.providerId) && this.#declaredModelIds(descriptor.providerId).size > 0) {
+				// Nothing here can ask this endpoint what it serves, and the operator
+				// wrote down what it serves. Every row this manager would layer —
+				// the bundled slice, the shared catalog, what an earlier pass wrote
+				// to the endpoint's cache from them — describes the vendor's
+				// endpoint, so the manager contributes nothing and the declaration
+				// is the roster.
+				return undefined;
+			}
+			managerOptions = {
+				...managerOptions,
+				cacheProviderId: this.#redirectedCacheProviderId(descriptor.providerId, endpointBaseUrl),
+				...(fetchVendorModels && {
+					// What this endpoint lists is what it serves: a bundled row it
+					// omits is the vendor's catalog, and this endpoint answers it
+					// with a refusal. Only while the redirect carries the chat rows
+					// it would prune; an override scoped to other apis leaves them
+					// at the vendor, whose catalog still describes them.
+					dynamicModelsAuthoritative:
+						managerOptions.dynamicModelsAuthoritative === true ||
+						this.#redirectMovesChatModels(descriptor.providerId),
+					// A listing with no model this provider owns (`{"data": []}`, or
+					// only aliases and other vendors' ids) says nothing about what the
+					// endpoint serves under this provider. It is no answer, as a failed
+					// fetch is, so it cannot replace the bundled rows.
+					fetchDynamicModels: async signal => {
+						const owned = (await fetchVendorModels(signal))?.filter(model =>
+							providerOwnsModelId(descriptor.providerId, model.id),
+						);
+						return owned && owned.length > 0 ? owned : null;
+					},
+				}),
+			};
+		}
+		// An extension's `discoverModels` replaces the built-in fetch after this, so
+		// its roster is the extension's own, cached in the same namespace.
+		managerOptions = this.#withRuntimeDiscovery(managerOptions, apiKey);
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
@@ -4124,7 +4394,11 @@ export class ModelRegistry {
 			const descriptor = standardProviderDescriptors[i];
 			const apiKey = standardProviderKeys[i];
 			if (isAuthenticated(apiKey) || this.#canUseDescriptorWithoutAuth(descriptor)) {
-				options.push(this.#createDescriptorModelManagerOptions(descriptor, apiKey));
+				// A redirected provider whose declaration is its whole roster has no
+				// manager: its namespace carries that declaration, so no snapshot
+				// written under another one is read for it either.
+				const descriptorOptions = this.#createDescriptorModelManagerOptions(descriptor, apiKey);
+				if (descriptorOptions) options.push(descriptorOptions);
 			}
 		}
 
@@ -4172,6 +4446,7 @@ export class ModelRegistry {
 				providerId,
 				cacheProviderId: resolveModelCacheProviderId(providerId, {
 					baseUrl: this.#descriptorBaseUrl(providerId),
+					endpointBaseUrl: this.#configuredBaseUrl(providerId),
 				}),
 				modelsDev,
 			});
@@ -5067,6 +5342,9 @@ export class ModelRegistry {
 			if (table && (table.families.length > 0 || table.templates?.length))
 				return `conservative:reviewed-table:${other}`;
 			const options = this.#createDescriptorModelManagerOptions(descriptor, undefined);
+			// No manager, so no rows but the operator's own declaration, which
+			// `#parseModels` already read: nothing here can collide with a selector.
+			if (!options) continue;
 			// Without a reviewed collapse table the offline roster contributes
 			// only input IDs and recorded wire IDs as aliases. Read persisted
 			// rows directly, not the manager's merge, policies, or landing.
@@ -5300,6 +5578,24 @@ export class ModelRegistry {
 		return (
 			this.#discoverableProviders.some(provider => provider.provider === providerId) ||
 			this.#runtimeModelManagers.has(providerId)
+		);
+	}
+
+	/**
+	 * Whether this install still names `providerId`, whether or not it holds rows
+	 * yet: a provider `hasProvider` sees, one the settings disable, a built-in model
+	 * manager, a generated catalog provider, or a configured or runtime override. A
+	 * built-in provider with a cold cache (a key rotation, a cache-namespace bump, a new
+	 * machine) has no rows until it is fetched, but it has not been removed.
+	 */
+	isKnownProvider(providerId: string): boolean {
+		return (
+			this.hasProvider(providerId) ||
+			getDisabledProviderIdsFromSettings(this.#settings).has(providerId) ||
+			BUILT_IN_MODEL_MANAGER_PROVIDER_IDS[providerId] === true ||
+			isGeneratedProvider(providerId) ||
+			this.#providerOverrides.has(providerId) ||
+			this.#runtimeProviderOverrides.has(providerId)
 		);
 	}
 
@@ -5770,6 +6066,7 @@ export class ModelRegistry {
 			this.authStorage.usage.setProvider(providerName, config.usage, config.apiKey);
 		}
 		const previousGateway = config.models?.length ? this.#piNativeGateway(providerName) : undefined;
+		const previousEndpoint = config.models?.length ? this.#redirectedProviderEndpoint(providerName) : undefined;
 		if (config.apiKey) {
 			// A provider that owns a /login flow must not let its default key
 			// reference shadow the credential that login stores. Its apiKey is
@@ -5808,7 +6105,14 @@ export class ModelRegistry {
 				});
 			}
 			const gateway = this.#piNativeGateway(providerName);
-			if (previousGateway?.baseUrl !== gateway?.baseUrl || previousGateway?.apiKey !== gateway?.apiKey) {
+			if (
+				previousGateway?.baseUrl !== gateway?.baseUrl ||
+				previousGateway?.apiKey !== gateway?.apiKey ||
+				// A roster belongs to the endpoint it came from, including back to
+				// the provider's own: a registration that moves the endpoint must
+				// not leave the previous one's roster governing the new route.
+				previousEndpoint !== this.#redirectedProviderEndpoint(providerName)
+			) {
 				// An offline refresh may find no row for the new bearer. Don't keep
 				// the old gateway's authoritative roster in memory in that case.
 				this.#runtimeDiscoveredModels = this.#runtimeDiscoveredModels.filter(

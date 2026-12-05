@@ -7,6 +7,11 @@
 - Every saved-reset spend attempt, automatic or from `/usage reset` and `omp usage reset`, is now recorded in the omp log, so it shows which process spent an account's reset and why ([#19626](https://github.com/can1357/oh-my-pi/pull/19626) by [@will-bogusz](https://github.com/will-bogusz))
 - Added the local omp version to `omp auth-broker status`, flagging a broker that runs a different version ([#19592](https://github.com/can1357/oh-my-pi/pull/19592) by [@will-bogusz](https://github.com/will-bogusz))
 
+### Changed
+
+- Resuming a session whose provider was removed now walks that model's exact `retry.fallbackChains` key to the same model under its new provider, or refuses with a message that names the key to add (and `--model` at launch), instead of falling back to the default model ([#21054](https://github.com/can1357/oh-my-pi/pull/21054) by [@sjawhar](https://github.com/sjawhar)).
+- A built-in provider pointed at an endpoint of your own (`providers.<id>.baseUrl` at a gateway, a proxy or a mirror) now offers what that endpoint lists plus the models you declared under it, instead of the whole bundled catalog for that vendor, once the endpoint has listed at least one model that provider owns. A model the endpoint does not serve is then no longer listed by `omp models`, chosen by a role, or picked as the widest-context fallback a compaction walks onto. Nothing changes for a provider at its own endpoint, and a redirect the endpoint has not answered — discovery failed, timed out or ran offline with nothing cached, or the listing held no model the provider owns — keeps its bundled catalog, with your declared models added ([#21151](https://github.com/can1357/oh-my-pi/pull/21151) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Fixed
 
 - Fixed the browser `tab.frame()` miss listing a malformed iframe URL with its raw control characters, and log redaction keeping credentials in an unparseable URL whose password holds `/` or `@`

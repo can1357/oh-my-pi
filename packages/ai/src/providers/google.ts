@@ -36,7 +36,8 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 			// `model.baseUrl` already includes the API version segment when set (mirrors the
 			// `apiVersion: ""` reset that the SDK relied on for custom base URLs).
 			const base = model.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;
-			const url = `${base}/models/${model.id}:streamGenerateContent?alt=sse`;
+			// The wire id: a discovered row may keep the id its endpoint listed (`Model.requestModelId`).
+			const url = `${base}/models/${model.requestModelId ?? model.id}:streamGenerateContent?alt=sse`;
 			const headers: Record<string, string> = {
 				"x-goog-api-key": apiKey,
 				...model.headers,

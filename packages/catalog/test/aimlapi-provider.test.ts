@@ -29,6 +29,19 @@ describe("AIML API built-in provider", () => {
 		});
 	});
 
+	test("routes a listing under its own prefix to effort variants under that prefix", async () => {
+		// The bundled row routes thinking to the `-thinking` variant by bare id; a gateway
+		// listing the model as `aimlapi/...` names that variant the same way.
+		const listed = "aimlapi/baidu/ernie-4-5-21b-a3b";
+		const { fetch } = listFetch([{ id: listed }]);
+		const options = aimlApiModelManagerOptions({ apiKey: "aiml-test-key", baseUrl: "https://gw.example/v1", fetch });
+		const models = await options.fetchDynamicModels?.();
+		const model = models?.find(row => (row.requestModelId ?? row.id) === listed);
+
+		expect(model?.thinking?.effortRouting?.off).toBe(listed);
+		expect(model?.thinking?.effortRouting?.high).toBe(`${listed}-thinking`);
+	});
+
 	test.each([
 		["alibaba/qwen-image", false],
 		["gpt-4o-mini-tts", false],
