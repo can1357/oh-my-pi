@@ -387,21 +387,31 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	const currentLeaf = props.leafId ?? props.entries.at(-1)?.id;
 	/**
 	 * The current branch's points of the session's conversation tree: where it parts from the other branches and
-	 * sessions, and where it ends. Only these can be rewound to, so the other branches stay off the map.
+	 * sessions, and where it ends. Only these can be rewound to, so the other branches stay off the map; each
+	 * split notes how many branches part there instead.
 	 */
 	const mapRows = computed((): readonly ConversationRow[] => {
 		const tree = props.conversation?.();
 		if (!tree || currentLeaf === undefined) return [];
+		const parting = new Map<string | undefined, number>();
 		const currentLine = (node: ConversationNode): ConversationNode | undefined => {
 			if (node.kind === "leaf") return node.keys.includes(currentLeaf) ? node : undefined;
 			for (const child of node.children) {
 				const line = currentLine(child);
-				if (line) return { ...node, children: [line] };
+				if (!line) continue;
+				parting.set(node.at, node.children.length);
+				return { ...node, children: [line] };
 			}
 			return undefined;
 		};
 		const line = currentLine(tree);
-		return line ? conversationRows(line) : [];
+		if (!line) return [];
+		return conversationRows(line).map(row => {
+			const count = row.kind === "split" ? (parting.get(row.at) ?? 1) : 1;
+			if (count < 2) return row;
+			const note = `${count} branches`;
+			return { ...row, detail: row.detail ? `${row.detail} · ${note}` : note };
+		});
 	});
 	const entryIndex = new Map(props.entries.map((entry, index) => [entry.id, index]));
 	/**

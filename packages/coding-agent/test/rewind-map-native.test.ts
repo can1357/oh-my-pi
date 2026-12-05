@@ -26,6 +26,8 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	expect(roles().indexOf("omp.rewind.here")).toBe(3);
 	// Only the current line's points, the ones a rewind can reach: the split and the current end, not `second`.
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(2);
+	// The split notes the branches leaving it, so the hidden one still shows: a regression drops the note.
+	expect(ui.node("el", `session-${fork}`).p.title).toContain("2 branches");
 	// The split parts after the first answer: a click outlines its turn. A regression ignores the click.
 	ui.click("el", `session-${fork}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(1);

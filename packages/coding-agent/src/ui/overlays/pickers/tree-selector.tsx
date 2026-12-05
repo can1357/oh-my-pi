@@ -92,8 +92,8 @@ const FILTER_LABELS: Readonly<Record<TreeFilterMode, string>> = {
 	"labeled-only": "[labeled]",
 	all: "[all]",
 };
+/** Keys straight to an entry filter; Alt+B swaps between the graph and the entry list. */
 const FILTER_KEYS: Readonly<Record<string, TreeFilterMode>> = {
-	"alt+b": "branches",
 	"alt+d": "default",
 	"alt+t": "no-tools",
 	"alt+u": "user-only",
@@ -347,6 +347,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	);
 
 	const filter = signal<TreeFilterMode>(props.initialFilterMode ?? "default");
+	/** The entry list's filter the graph swaps back to (Alt+B). */
+	let entryFilter: TreeFilterMode =
+		props.initialFilterMode && props.initialFilterMode !== "branches" ? props.initialFilterMode : "default";
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const labels = signal(new Map(rows.filter(row => row.node.label).map(row => [row.node.entry.id, row.node.label!])));
 	const labelEditor = signal<{ entryId: string; line: LineState } | null>(null);
@@ -422,10 +425,24 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const settle = (): void => {
 		if (visible().length > 0) anchor.set(nearestVisible(anchor()));
 	};
+	const branchIds = new Set(branches.map(row => row.node.entry.id));
+	/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
+	const rowOf = (id: string | null): string | undefined => {
+		for (let at = id === null ? undefined : nodeById.get(id); at; at = orderedChildren(at)[0])
+			if (branchIds.has(at.entry.id)) return at.entry.id;
+		return undefined;
+	};
 	const setFilter = (mode: TreeFilterMode): void => {
-		filter.set(mode);
+		batch(() => {
+			// Into the graph, the selected entry's branch row takes the selection; back out, that row's entry keeps it.
+			if (mode === "branches" && filter() !== "branches") anchor.set(rowOf(anchor()) ?? anchor());
+			if (mode !== "branches") entryFilter = mode;
+			filter.set(mode);
+		});
 		settle();
 	};
+	/** Alt+B: the graph of branches, or back to the entry list as it was filtered. */
+	const swapGraph = (): void => setFilter(filter() === "branches" ? entryFilter : "branches");
 	const setSearch = (line: LineState): void => {
 		search.set(line);
 		settle();
@@ -600,6 +617,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			case "ctrl+o":
 				cycleFilter(1);
 				return true;
+		}
+		if (key.id === "alt+b") {
+			swapGraph();
+			return true;
 		}
 		const mode = FILTER_KEYS[key.id];
 		if (mode) {
@@ -797,13 +818,6 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	 */
 	function graphPane(): JSXNode {
 		if (branches.length === 0 || !conversationGraphShown()) return null;
-		const branchIds = new Set(branches.map(row => row.node.entry.id));
-		/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
-		const rowOf = (id: string | null): string | undefined => {
-			for (let at = id === null ? undefined : nodeById.get(id); at; at = orderedChildren(at)[0])
-				if (branchIds.has(at.entry.id)) return at.entry.id;
-			return undefined;
-		};
 		return (
 			<ConversationGraph
 				rows={() => (filter() === "branches" ? visible() : branches).map(row => row.branch!)}

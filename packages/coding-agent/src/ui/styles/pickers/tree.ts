@@ -76,6 +76,7 @@ function help(theme: Theme): string {
 		`${keyLabels(theme, ["home", "end"])}: first/last item.`,
 		`${keyLabel(theme, "shift+enter")}: summarize & switch.`,
 		`${keyLabel(theme, "shift+l")}: label.`,
+		`${keyLabel(theme, "alt+b")}: graph/entries.`,
 		`${keyLabel(theme, "ctrl+o")}: filter.`,
 		`${keyLabels(theme, ["alt+d", "alt+t", "alt+u", "alt+l", "alt+a"])}: filter.`,
 		"Type to search",
