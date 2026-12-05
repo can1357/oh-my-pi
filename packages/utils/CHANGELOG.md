@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `runAsBun()` flashing a blank console window on Windows when installing on-demand runtimes from a console-less host ([#21597](https://github.com/can1357/oh-my-pi/pull/21597) by [@XYZ1024-alt](https://github.com/XYZ1024-alt)).
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed

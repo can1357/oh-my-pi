@@ -3,12 +3,16 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Writable } from "node:stream";
+import { pathToFileURL } from "node:url";
 import type { BuildAnswer, BuildPatch, Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
 import * as pluginCli from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import * as updateCli from "@oh-my-pi/pi-coding-agent/cli/update-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
+import type { Subprocess } from "bun";
+import * as evalSpawnOptions from "../src/eval/py/spawn-options";
 
 const miseBinary = Bun.env.MISE_BIN ?? $which("mise");
 const npmBinary = $which("npm");
@@ -451,6 +455,260 @@ describe("update-cli package manager commands", () => {
 			const allowed = await spawnText(argv, { ...env, ...updateCli.buildNpmUpdateEnv({}) }, root);
 			expect(allowed.exitCode).toBe(0);
 			expect(allowed.out).toMatch(/add(ed)?\s+\S*omp-age-gate-probe\b[^\n]*2\.0\.0/);
+		},
+	);
+});
+
+describe("update-cli installer and probe console handling", () => {
+	function memorySink(): { stream: Writable; text: () => string } {
+		const chunks: string[] = [];
+		const stream = new Writable({
+			write(chunk: Buffer | string, _encoding, callback) {
+				chunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+				callback();
+			},
+		});
+		return { stream, text: () => chunks.join("") };
+	}
+
+	// Interactive `omp update` and POSIX runs keep stdio inheritance (preserving TTY progress bars and Ctrl+C
+	// on Windows per PR #18874, and piped stdin on POSIX). Headless Windows runs drop stdin and pipe stdout/stderr
+	// with `windowsHide: true` so libuv passes `CREATE_NO_WINDOW` instead of only `SW_HIDE`, preventing a blank
+	// Windows Terminal window from popping up while forwarding output to the log.
+	it.each<[NodeJS.Platform, boolean, updateCli.InstallerSpawnOptions, number]>([
+		["win32", true, { stdin: "inherit", stdout: "inherit", stderr: "inherit", windowsHide: false }, 0],
+		["win32", false, { stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true }, 7],
+		["linux", true, { stdin: "inherit", stdout: "inherit", stderr: "inherit", windowsHide: false }, 0],
+		["linux", false, { stdin: "inherit", stdout: "inherit", stderr: "inherit", windowsHide: false }, 3],
+	])(
+		"spawns runInstaller on %s with inheritableConsole=%p using %j",
+		async (platform, hasConsole, expected, exitCode) => {
+			spyOn(evalSpawnOptions, "hostHasInheritableConsole").mockReturnValue(hasConsole);
+			const stdoutSink = memorySink();
+			const stderrSink = memorySink();
+
+			const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+				const stdout = expected.stdout === "pipe" ? new Response("installer stdout\n").body : undefined;
+				const stderr = expected.stderr === "pipe" ? new Response("installer stderr\n").body : undefined;
+				return { pid: 1, stdout, stderr, exited: Promise.resolve(exitCode) } as Subprocess;
+			}) as typeof Bun.spawn);
+
+			const customEnv = { PATH: process.env.PATH, OMP_INSTALL_TEST: "1" };
+			const actualExit = await withPlatform(platform, () =>
+				updateCli.runInstaller([process.execPath, "install", "-g"], customEnv, {
+					stdout: stdoutSink.stream,
+					stderr: stderrSink.stream,
+				}),
+			);
+
+			expect(actualExit).toBe(exitCode);
+			expect(spawnSpy).toHaveBeenCalledTimes(1);
+			expect(spawnSpy).toHaveBeenCalledWith({
+				cmd: [process.execPath, "install", "-g"],
+				env: customEnv,
+				...expected,
+			});
+			if (expected.stdout === "pipe") {
+				expect(stdoutSink.text()).toBe("installer stdout\n");
+				expect(stderrSink.text()).toBe("installer stderr\n");
+			} else {
+				expect(stdoutSink.text()).toBe("");
+				expect(stderrSink.text()).toBe("");
+			}
+		},
+	);
+
+	it("honors backpressure and waits for pending writes to flush without closing parent stdio", async () => {
+		spyOn(evalSpawnOptions, "hostHasInheritableConsole").mockReturnValue(false);
+		const chunks = ["aaaa1111", "bbbb2222", "cc"];
+		let pulled = 0;
+		const stdoutStream = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				const next = chunks[pulled++];
+				if (next !== undefined) controller.enqueue(new TextEncoder().encode(next));
+				else controller.close();
+			},
+		});
+		const stderrStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode("err-tail\n"));
+				controller.close();
+			},
+		});
+		spyOn(Bun, "spawn").mockImplementation((() => {
+			return { pid: 1, stdout: stdoutStream, stderr: stderrStream, exited: Promise.resolve(0) } as Subprocess;
+		}) as typeof Bun.spawn);
+
+		const written: string[] = [];
+		const pendingWrites: Array<() => void> = [];
+		let writeArrived = Promise.withResolvers<void>();
+		let maxInFlight = 0;
+		let inFlight = 0;
+		const slowStdout = new Writable({
+			highWaterMark: 4,
+			write(chunk: Buffer | string, _encoding, callback) {
+				written.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+				inFlight++;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				pendingWrites.push(() => {
+					inFlight--;
+					callback();
+				});
+				const current = writeArrived;
+				writeArrived = Promise.withResolvers<void>();
+				current.resolve();
+			},
+		});
+		const errChunks: string[] = [];
+		const slowStderr = new Writable({
+			highWaterMark: 4,
+			write(chunk: Buffer | string, _encoding, callback) {
+				errChunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+				queueMicrotask(callback);
+			},
+		});
+
+		const waitForWriteCount = async (count: number): Promise<void> => {
+			while (written.length < count) await writeArrived.promise;
+		};
+
+		let resolved = false;
+		const run = withPlatform("win32", () =>
+			updateCli.runInstaller([process.execPath, "install", "-g"], process.env, {
+				stdout: slowStdout,
+				stderr: slowStderr,
+			}),
+		).then(code => {
+			resolved = true;
+			return code;
+		});
+
+		// Chunk 1 ("aaaa1111", >= highWaterMark 4) applies backpressure; chunk 2 must wait for drain.
+		await waitForWriteCount(1);
+		await Bun.sleep(10);
+		expect(written).toEqual(["aaaa1111"]);
+		expect(pendingWrites).toHaveLength(1);
+		expect(resolved).toBe(false);
+
+		// Releasing chunk 1 lets chunk 2 arrive and pause on backpressure again.
+		pendingWrites.shift()!();
+		await waitForWriteCount(2);
+		await Bun.sleep(10);
+		expect(written).toEqual(["aaaa1111", "bbbb2222"]);
+		expect(pendingWrites).toHaveLength(1);
+		expect(resolved).toBe(false);
+
+		// Releasing chunk 2 lets the final small chunk (< highWaterMark) write; runInstaller must wait for its flush.
+		pendingWrites.shift()!();
+		await waitForWriteCount(3);
+		await Bun.sleep(10);
+		expect(written).toEqual(["aaaa1111", "bbbb2222", "cc"]);
+		expect(pendingWrites).toHaveLength(1);
+		expect(resolved).toBe(false);
+
+		pendingWrites.shift()!();
+		expect(await run).toBe(0);
+		expect(maxInFlight).toBe(1);
+		expect(errChunks.join("")).toBe("err-tail\n");
+		expect(slowStdout.writableEnded).toBe(false);
+		expect(slowStderr.writableEnded).toBe(false);
+	});
+
+	it("runs quiet post-update commands through ptree with windowsHide and piped stdio", async () => {
+		// Regression: Bun Shell (`$`) does not pass CREATE_NO_WINDOW on Windows, so quiet helper probes and
+		// post-update hooks inside the detached auto-update worker still allocated a Windows console host.
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			return {
+				pid: 1,
+				exitCode: 0,
+				signalCode: null,
+				killed: false,
+				stdout: new Response("").body,
+				stderr: new Response("").body,
+				exited: Promise.resolve(0),
+			} as Subprocess;
+		}) as typeof Bun.spawn);
+
+		await updateCli.syncRelayAfterVerifiedUpdate(process.execPath);
+
+		expect(spawnSpy).toHaveBeenCalledTimes(1);
+		expect(spawnSpy).toHaveBeenCalledWith(
+			[process.execPath, "browser-relay", "sync"],
+			expect.objectContaining({
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+				windowsHide: true,
+			}),
+		);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"allocates no Win32 console window across runInstaller, quiet .cmd shims, and runAsBun in a detached worker",
+		async () => {
+			const dir = await makeTempDir();
+			const logPath = path.join(dir, "auto-update.log");
+			const probeScript = path.join(dir, "probe-console.ts");
+			const quietShim = path.join(dir, "quiet-shim.cmd");
+			const quietOutPath = path.join(dir, "quiet-hwnd.txt");
+			const runAsBunOutPath = path.join(dir, "run-as-bun-hwnd.txt");
+			const workerScript = path.join(dir, "headless-worker.ts");
+			const updateCliUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/cli/update-cli.ts")).href;
+			const runtimeInstallUrl = pathToFileURL(
+				path.resolve(import.meta.dir, "../../utils/src/runtime-install.ts"),
+			).href;
+
+			await Bun.write(
+				probeScript,
+				[
+					'import * as fs from "node:fs";',
+					'import { dlopen, FFIType } from "bun:ffi";',
+					'const lib = dlopen("kernel32.dll", { GetConsoleWindow: { args: [], returns: FFIType.ptr } });',
+					"const hwnd = lib.symbols.GetConsoleWindow();",
+					"lib.close();",
+					'const line = process.argv[2] + "=" + String(hwnd);',
+					'if (process.argv[3]) fs.writeFileSync(process.argv[3], line + "\\n");',
+					"console.log(line);",
+					'console.error(process.argv[2] + "_STDERR_OK");',
+				].join("\n"),
+			);
+			await Bun.write(
+				quietShim,
+				`@echo off\r\n"${process.execPath}" "${probeScript}" QUIET_CMD_HWND "${quietOutPath}"\r\n`,
+			);
+			await Bun.write(
+				workerScript,
+				[
+					`import { runInstaller, syncRelayAfterVerifiedUpdate } from ${JSON.stringify(updateCliUrl)};`,
+					`import { runAsBun } from ${JSON.stringify(runtimeInstallUrl)};`,
+					`const installerCode = await runInstaller([process.execPath, ${JSON.stringify(probeScript)}, "INSTALLER_HWND"]);`,
+					`await syncRelayAfterVerifiedUpdate(${JSON.stringify(quietShim)});`,
+					`const bunResult = await runAsBun([${JSON.stringify(probeScript)}, "RUN_AS_BUN_HWND", ${JSON.stringify(runAsBunOutPath)}]);`,
+					"process.exit(installerCode !== 0 ? installerCode : bunResult.exitCode);",
+				].join("\n"),
+			);
+
+			const fd = nodeFs.openSync(logPath, "w");
+			let worker: Subprocess;
+			try {
+				worker = Bun.spawn({
+					cmd: [process.execPath, workerScript],
+					detached: true,
+					stdin: "ignore",
+					stdout: fd,
+					stderr: fd,
+					windowsHide: true,
+				});
+			} finally {
+				nodeFs.closeSync(fd);
+			}
+
+			expect(await worker.exited).toBe(0);
+			const log = await Bun.file(logPath).text();
+			expect(log).toContain("INSTALLER_HWND=null");
+			expect(log).toContain("INSTALLER_HWND_STDERR_OK");
+			expect(await Bun.file(quietOutPath).text()).toContain("QUIET_CMD_HWND=null");
+			expect(await Bun.file(runAsBunOutPath).text()).toContain("RUN_AS_BUN_HWND=null");
 		},
 	);
 });
