@@ -18,6 +18,7 @@ import { ensureManagedVenv } from "../eval/py/venv";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { downloadFile } from "../downloads/file";
 import { ghidraHostSupported, ghidraNativesPlatform } from "./platform";
+import { windowedVenvPython } from "./windowed-python";
 
 /** Pinned release whose PyGhidra and Java APIs are supported by the worker. */
 export const GHIDRA_RELEASE = {
@@ -334,18 +335,6 @@ export async function ensureJdk(): Promise<string> {
 	}
 }
 
-/**
- * Pick the managed venv's `pythonw.exe` on Windows, falling back to `python.exe` when it is absent.
- * The worker logs to a file and talks over a socket, so it needs no console. uv's `Scripts\python.exe`
- * trampoline relaunches the base interpreter without `CREATE_NO_WINDOW`; under the console-less daemon,
- * that child gets a new visible console window (#21895).
- */
-async function consolelessPython(python: string): Promise<string> {
-	if (process.platform !== "win32") return python;
-	const gui = path.join(path.dirname(python), "pythonw.exe");
-	return (await Bun.file(gui).exists()) ? gui : python;
-}
-
 /** Provision a Python 3.10–3.13 venv using only an installation's bundled PyGhidra wheels. */
 export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 	status = "locating PyGhidra wheels";
@@ -383,7 +372,8 @@ export async function ensurePyGhidraVenv(installDir: string): Promise<string> {
 				),
 			{ detail: "waiting for installation lock" },
 		);
-		return await consolelessPython(python);
+		// Windows: run workers without a console (see `windowedVenvPython`).
+		return process.platform === "win32" ? await windowedVenvPython(python) : python;
 	} catch (error) {
 		throw unavailable("PyGhidra", error);
 	} finally {
