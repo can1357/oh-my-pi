@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed remote OpenAI and Anthropic compaction instructions bypassing transport secret transformation ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
 - When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
 - Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
 
