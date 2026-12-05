@@ -6416,6 +6416,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
+			const ownedRootSessionIds = agentKind === "main" ? new Set([sessionManager.getSessionId()]) : undefined;
+			if (ownedRootSessionIds) {
+				session.registerSessionChangeCallback(() => ownedRootSessionIds.add(sessionManager.getSessionId()));
+			}
 			let tinyClientReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
 				try {
@@ -6423,11 +6427,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// begins — the lifecycle await below opens an async gap before
 					// AgentSession.dispose() would otherwise set its guards.
 					session.beginDispose();
-					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+					if (ownedRootSessionIds) {
+						// Release this owner's workers while their shared resources (kernels, MCP, LSP) are still live.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -6439,7 +6440,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						const lifecycle = AgentLifecycleManager.global();
+						if (lifecycle instanceof AgentLifecycleManager) {
+							await lifecycle.releaseRootSessions(ownedRootSessionIds);
+						}
 					}
 					await originalDispose(disposeOptions);
 				} finally {
