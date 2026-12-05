@@ -1111,6 +1111,100 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(bundled!.contextWindow);
 	});
 
+	test.each([
+		["lists only models it does not own", { data: [{ id: "gpt5-prod" }, { id: "azure/gpt-5" }] }],
+		["lists nothing", { data: [] }],
+	])("a redirected provider whose endpoint %s keeps the bundled roster", async (_answer, listing) => {
+		// A 200 that holds no model of this provider's says nothing about what the
+		// endpoint serves under it. It is no answer, as a failed fetch is, so the
+		// bundled rows stay, now and for the next launch that reads the cache.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ anthropic: { baseUrl: "https://gateway.example/v1", ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				return Response.json(listing);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-sonnet-4-5")).toBeDefined();
+		const nextLaunch = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => {
+				throw new Error("offline");
+			},
+		});
+		expect(nextLaunch.find("anthropic", "claude-sonnet-4-5")).toBeDefined();
+	});
+
+	test.each([
+		["fails", () => new Response("upstream is down", { status: 500 })],
+		["lists nothing", () => Response.json({ data: [] })],
+	])("a declared model joins the bundled roster while the endpoint %s", async (_answer, answer) => {
+		// Only a listing from the endpoint replaces the bundled rows. Until one
+		// arrives, a declaration adds to them: a proxy with one extra model of its
+		// own keeps the vendor catalog whenever its model list is unavailable.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({
+			anthropic: { baseUrl: "https://gateway.example/v1", ...credentials, models: [{ id: "claude-sonnet-4-5" }] },
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				return answer();
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-sonnet-4-5")).toBeDefined();
+		expect(registry.find("anthropic", "claude-opus-5-5")).toBeDefined();
+	});
+
+	test("a later launch reads the roster a redirected provider cached after an extension added models", async () => {
+		// Startup reads the cache before any extension registers models, so the
+		// namespace must not depend on them: the refresh after registration has
+		// to write where the next launch reads.
+		const gateway = "https://gateway.example/v1";
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		writeRawModelsJson({ anthropic: { baseUrl: gateway, ...credentials } });
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.host === "catalog.stencil.so") return Response.json({});
+				return Response.json({ data: [{ id: "claude-opus-5-5" }] });
+			},
+		});
+		registry.registerProvider("anthropic", {
+			api: "anthropic-messages",
+			baseUrl: gateway,
+			apiKey: credentials["api" + "Key"],
+			models: [
+				{
+					id: "claude-extension-1",
+					name: "Claude Extension 1",
+					input: ["text"],
+					cost: ZERO_COST,
+					contextWindow: 200_000,
+					maxTokens: 8_192,
+				},
+			],
+		});
+		await registry.refreshProvider("anthropic", "online");
+		expect(registry.find("anthropic", "claude-sonnet-4-5")).toBeUndefined();
+
+		// The next launch reads the endpoint's cached listing under the same
+		// namespace, so the bundled row the listing omits stays out.
+		const nextLaunch = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async () => {
+				throw new Error("offline");
+			},
+		});
+		expect(nextLaunch.find("anthropic", "claude-opus-5-5")).toBeDefined();
+		expect(nextLaunch.find("anthropic", "claude-sonnet-4-5")).toBeUndefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		const response = Promise.withResolvers<Response>();

@@ -236,6 +236,31 @@ const ADDITIVE_MODELS_DEV_CATALOG_PROVIDER_ID_LOOKUP: Readonly<Record<string, tr
 	),
 );
 
+const OWN_DISCOVERY_BY_PROVIDER = new Map<string, boolean>();
+
+/**
+ * Whether a built-in provider's manager can ask an endpoint what it serves once
+ * it holds a key: a property of the provider, not of this install's
+ * credentials, so a provider with discovery and no key yet is not mistaken for
+ * one that has none. A factory that throws on the probe counts as discovery,
+ * the reading under which no bundled row is dropped.
+ */
+function hasOwnDiscovery(providerId: string): boolean {
+	let known = OWN_DISCOVERY_BY_PROVIDER.get(providerId);
+	if (known === undefined) {
+		const descriptor = PROVIDER_DESCRIPTORS.find(candidate => candidate.providerId === providerId);
+		try {
+			// Any non-empty key shows whether the factory adds a fetcher; none is sent anywhere.
+			const options = descriptor?.createModelManagerOptions({ apiKey: providerId, authenticated: true });
+			known = typeof options?.fetchDynamicModels === "function";
+		} catch {
+			known = true;
+		}
+		OWN_DISCOVERY_BY_PROVIDER.set(providerId, known);
+	}
+	return known;
+}
+
 /**
  * Bedrock provider-scoped fields to spread onto a model spec, dropping keys
  * that a provider override left unset so an override never clobbers an
@@ -2197,16 +2222,21 @@ export class ModelRegistry {
 
 	/**
 	 * Bundled chat rows of a redirected provider that its endpoint does not
-	 * serve. The roster of such a provider is what that endpoint lists plus what
-	 * the operator declared for it; a bundled row beyond those two is the
-	 * vendor's catalog describing an endpoint this install does not call, and
-	 * the configured one answers it with a refusal — after offering it in
-	 * `omp models`, and after a fallback walk picked it for its context window.
+	 * serve. Once that endpoint has listed models the provider owns, its roster
+	 * is that listing plus what the operator declared for it; a bundled row
+	 * beyond those two is the vendor's catalog describing an endpoint this
+	 * install does not call, and the configured one answers it with a refusal —
+	 * after offering it in `omp models`, and after a fallback walk picked it for
+	 * its context window.
 	 *
-	 * Kept, so this never empties a provider omp cannot ask: every row of a
-	 * redirect no roster is known for (no discovery answer, none cached from it,
-	 * and nothing declared), every row the redirect does not move, and every
-	 * declared row. `endpointModels` are this composition's cached rows, written
+	 * Only an answer from the endpoint replaces the bundled rows, so this never
+	 * empties a provider omp has not heard from: every row stays while no
+	 * listing is known (discovery failed, timed out, ran offline with nothing
+	 * cached from that endpoint, or listed no model the provider owns), the
+	 * operator's declaration joining them. A declaration alone is the roster
+	 * only for a provider with no discovery of its own, which nothing can ask.
+	 * Every row the redirect does not move, and every declared row, stays in
+	 * all cases. `endpointModels` are this composition's cached rows, written
 	 * under the endpoint's own cache namespace; a row discovery has already
 	 * replaced stays through `#runtimeDiscoveredModels`.
 	 */
@@ -2221,11 +2251,13 @@ export class ModelRegistry {
 			if (this.#redirectedProviderEndpoint(providerId) === undefined) continue;
 			const override = this.#providerOverride(providerId);
 			if (!override) continue;
-			const ids = new Set(this.#declaredModelIds(providerId));
+			const listed = new Set<string>();
 			for (const rows of [endpointModels, this.#cachedDiscoverableModels, this.#runtimeDiscoveredModels]) {
-				for (const model of rows) if (model.provider === providerId) ids.add(model.id);
+				for (const model of rows) if (model.provider === providerId) listed.add(model.id);
 			}
-			if (ids.size > 0) rosters.set(providerId, { override, ids });
+			const declared = this.#declaredModelIds(providerId);
+			if (listed.size === 0 && (declared.size === 0 || hasOwnDiscovery(providerId))) continue;
+			rosters.set(providerId, { override, ids: new Set([...listed, ...declared]) });
 		}
 		if (rosters.size === 0) return bundled;
 		return bundled.filter(model => {
@@ -2617,17 +2649,23 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * The cache namespace of a redirected provider, which the operator's own
-	 * `models:` is part of: the declaration decides what the bundled slice may
+	 * The cache namespace of a redirected provider, which the operator's
+	 * `models.yml` declaration under it is part of: for a provider with no
+	 * discovery of its own that declaration decides what the bundled slice may
 	 * still contribute, so a snapshot written under one declaration must not be
-	 * read under another. Without a declaration this is the plain
+	 * read under another. Only `models.yml` counts: startup reads this namespace
+	 * before any extension registers models, and a refresh after registration
+	 * must write the same one. Without a declaration this is the plain
 	 * endpoint-scoped namespace.
 	 */
 	#redirectedCacheProviderId(providerId: string, endpointBaseUrl: string): string {
 		const namespace = resolveModelCacheProviderId(providerId, { endpointBaseUrl });
-		const declared = [...this.#declaredModelIds(providerId)].sort();
-		if (declared.length === 0) return namespace;
-		return `${namespace}:declared:${Bun.hash(declared.join("\0")).toString(36)}`;
+		const declared = new Set<string>();
+		for (const overlay of this.#customModelOverlays) {
+			if (overlay.provider === providerId) declared.add(overlay.id);
+		}
+		if (declared.size === 0) return namespace;
+		return `${namespace}:declared:${Bun.hash([...declared].sort().join("\0")).toString(36)}`;
 	}
 
 	/** Whether the provider `baseUrl` moves any bundled chat row to the configured endpoint. */
@@ -4228,7 +4266,7 @@ export class ModelRegistry {
 			!isProviderCatalogEndpointUrl(descriptor.providerId, endpointBaseUrl);
 		if (isRedirectedBuiltIn) {
 			const fetchVendorModels = managerOptions.fetchDynamicModels;
-			if (!fetchVendorModels && this.#declaredModelIds(descriptor.providerId).size > 0) {
+			if (!hasOwnDiscovery(descriptor.providerId) && this.#declaredModelIds(descriptor.providerId).size > 0) {
 				// Nothing here can ask this endpoint what it serves, and the operator
 				// wrote down what it serves. Every row this manager would layer —
 				// the bundled slice, the shared catalog, what an earlier pass wrote
@@ -4249,9 +4287,15 @@ export class ModelRegistry {
 					dynamicModelsAuthoritative:
 						managerOptions.dynamicModelsAuthoritative === true ||
 						this.#redirectMovesChatModels(descriptor.providerId),
+					// A listing with no model this provider owns (`{"data": []}`, or
+					// only aliases and other vendors' ids) says nothing about what the
+					// endpoint serves under this provider. It is no answer, as a failed
+					// fetch is, so it cannot replace the bundled rows.
 					fetchDynamicModels: async signal => {
-						const models = await fetchVendorModels(signal);
-						return models && models.filter(model => providerOwnsModelId(descriptor.providerId, model.id));
+						const owned = (await fetchVendorModels(signal))?.filter(model =>
+							providerOwnsModelId(descriptor.providerId, model.id),
+						);
+						return owned && owned.length > 0 ? owned : null;
 					},
 				}),
 			};
