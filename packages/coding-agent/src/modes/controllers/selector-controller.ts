@@ -1549,7 +1549,8 @@ export class SelectorController {
 							...(conversation ? { conversation } : {}),
 							leafId: sessionManager.getLeafId() ?? undefined,
 							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
-							branchCount: entryId => (leavesUnder ??= sessionLeafCounts(forest)).get(entryId) ?? 1,
+							branchCount: entryId =>
+								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
 							startAt,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native

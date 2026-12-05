@@ -137,9 +137,17 @@ function walkEntryTree(roots: readonly SessionTreeLike[]): EntryTreeWalk {
 	return { parentOf, entryOf, leaves };
 }
 
-/** How many leaves of an entry tree each entry has at or under it. */
-export function sessionLeafCounts(roots: readonly SessionTreeLike[]): Map<string, number> {
+/**
+ * How many branch ends of an entry tree each entry has at or under it: its leaves, and the current leaf when the
+ * session moved back onto an entry with descendants (an end of its own, as in {@link sessionConversationPaths}).
+ */
+export function sessionLeafCounts(
+	roots: readonly SessionTreeLike[],
+	currentLeafId: string | null,
+): Map<string, number> {
 	const { parentOf, leaves } = walkEntryTree(roots);
+	if (currentLeafId !== null && parentOf.has(currentLeafId) && !leaves.includes(currentLeafId))
+		leaves.push(currentLeafId);
 	const counts = new Map<string, number>();
 	for (const leaf of leaves)
 		for (let id: string | null | undefined = leaf; id; id = parentOf.get(id))
