@@ -47,11 +47,6 @@ export class PanelHub {
 		send(port, { kind: "event", event });
 	}
 
-	/** Whether any panel is connected. */
-	get connected(): boolean {
-		return this.#ports.size > 0;
-	}
-
 	/** Whether a panel is open in `windowId`. */
 	hasPanel(windowId: number): boolean {
 		for (const panelWindow of this.#ports.values()) if (panelWindow === windowId) return true;

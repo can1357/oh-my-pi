@@ -71,12 +71,13 @@ export class RpcSessions {
 		return () => this.#lineListeners.delete(listener);
 	}
 
-	/** The running session that works in `tabId`, if any. */
-	async forTab(tabId: number): Promise<RpcSessionInfo | undefined> {
+	/** Look up and use the current owner in one worker turn, without yielding between lookup and dispatch. */
+	async withTabOwner<T>(tabId: number, use: (session: RpcSessionInfo) => T): Promise<T | undefined> {
 		const sessions = await this.list();
-		return sessions.find(
+		const owner = sessions.find(
 			session => !session.exited && this.#live.has(session.sessionKey) && session.tabIds.includes(tabId),
 		);
+		return owner === undefined ? undefined : use(owner);
 	}
 
 	/**
