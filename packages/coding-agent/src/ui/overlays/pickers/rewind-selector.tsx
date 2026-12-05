@@ -406,25 +406,20 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			for (const child of node.children) {
 				const line = currentLine(child);
 				if (!line) continue;
-				parting.set(node.at, node.children.length);
+				// A branch ending on the split itself goes on nowhere: it is the split's own row, not a branch leaving.
+				const onward = node.children.filter(other => !(other.kind === "leaf" && other.at === node.at));
+				parting.set(node.at, onward.length);
 				return { ...node, children: [line] };
 			}
 			return undefined;
 		};
 		const line = currentLine(tree);
 		if (!line) return [];
-		const rows = conversationRows(line).map(row => {
+		// A leaf moved back onto a split (a `/tree` switch with no new entry) is that split's row.
+		return conversationRows(line, true).map(row => {
 			const count = row.kind === "split" ? (parting.get(row.at) ?? 1) : 1;
 			return count > 1 ? { ...row, parting: count } : row;
 		});
-		// The leaf moved back onto a split (a `/tree` switch with no new entry) ends the branch at the split itself:
-		// one row for that entry, current, counting only the branches that go on from it.
-		const end = rows.at(-1);
-		const split = rows.at(-2);
-		if (end?.kind !== "leaf" || split?.kind !== "split" || split.at === undefined || split.at !== end.at) return rows;
-		const onward = (split.parting ?? 1) - 1;
-		const { parting: _, ...plain } = split;
-		return [...rows.slice(0, -2), { ...plain, keys: end.keys, ...(onward > 1 ? { parting: onward } : {}) }];
 	});
 	/** Each entry of the main lane's turns, by id, at its turn's index. */
 	const entryTurns = computed((): ReadonlyMap<string, number> => {

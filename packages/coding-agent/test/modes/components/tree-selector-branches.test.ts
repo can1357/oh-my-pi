@@ -39,6 +39,17 @@ describe("/tree Branches tab", () => {
 		expect(rows[at("table-driven")]).toContain("rewrote as a table");
 	});
 
+	it("draws a leaf moved back onto a split as that split's row, opening no lane for it", () => {
+		const { root, answer } = branched();
+		const rows = treeListRows(
+			{ roots: [root], currentLeafId: answer.entry.id, initialFilterMode: "branches" },
+			{ columns: 120, rows: 40 },
+		);
+		// A regression adds a "nothing new yet" end for the current position, and a third lane off the split.
+		expect(rows.some(row => row.includes("nothing new yet"))).toBe(false);
+		expect(rows.find(row => row.includes("after “add tests”"))).not.toContain("┬");
+	});
+
 	it("switches to a branch's end, or to where a split parts", () => {
 		const { root, fork, runThem, table } = branched();
 		const picked: string[] = [];

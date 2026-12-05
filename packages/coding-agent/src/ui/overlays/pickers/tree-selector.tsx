@@ -255,18 +255,12 @@ function branchRows(
 	const tree = sessionConversationTree(roots, leafId);
 	const rows: Row[] = [];
 	const placed = new Set<string>();
-	for (const row of tree ? conversationRows(tree) : []) {
+	// A leaf moved back onto a split (the current leaf, with nothing new after it) is that split's row.
+	for (const row of tree ? conversationRows(tree, true) : []) {
 		// A split before any entry (several roots) has nothing to switch to; a leaf where branches part (the current
 		// leaf, moved back without a new entry) is that split's row.
 		const node = row.at === undefined ? undefined : nodeById.get(row.at);
-		if (!node) continue;
-		if (placed.has(node.entry.id)) {
-			// The split row stands for the branch ending on it too: it takes that leaf's keys (the current one).
-			const index = rows.findIndex(placedRow => placedRow.node === node);
-			const split = rows[index]!;
-			rows[index] = { ...split, branch: { ...split.branch!, keys: [...split.branch!.keys, ...row.keys] } };
-			continue;
-		}
+		if (!node || placed.has(node.entry.id)) continue;
 		placed.add(node.entry.id);
 		rows.push({
 			node,
@@ -831,6 +825,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				currentLeaf={leafId ?? undefined}
 				selected={() => rowOf(selected())}
 				onPick={(id, activate) => {
+					if (labelEditor()) return;
 					anchor.set(id);
 					// The row's own entry, even where the tab's filter hides it.
 					if (activate) props.onSelect(id, { summarize: false });

@@ -18,18 +18,34 @@ export interface ConversationRow {
 	readonly parting?: number;
 }
 
-/** `tree`'s rows top to bottom (pre-order), each split above the branches leaving it, laid out as lanes. */
-export function conversationRows(tree: ConversationNode): ConversationRow[] {
+/**
+ * `tree`'s rows top to bottom (pre-order), each split above the branches leaving it, laid out as lanes.
+ * `foldEnds`: a branch ending on its split's own entry (a leaf moved back there with nothing new) is no row of its
+ * own: the split's row stands for it, taking its keys, and no lane opens for it.
+ */
+export function conversationRows(tree: ConversationNode, foldEnds = false): ConversationRow[] {
+	const childrenOf = new Map<ConversationNode, readonly ConversationNode[]>();
+	const endKeys = new Map<ConversationNode, readonly string[]>();
 	const siblingsOf = new Map<ConversationNode, readonly ConversationNode[]>();
 	const collect = (node: ConversationNode): void => {
 		if (node.kind !== "split") return;
-		for (const child of node.children) {
-			siblingsOf.set(child, node.children);
+		const ends = foldEnds
+			? node.children.filter(child => child.kind === "leaf" && node.at !== undefined && child.at === node.at)
+			: [];
+		const children = ends.length > 0 ? node.children.filter(child => !ends.includes(child)) : node.children;
+		childrenOf.set(node, children);
+		if (ends.length > 0)
+			endKeys.set(
+				node,
+				ends.flatMap(end => (end.kind === "leaf" ? end.keys : [])),
+			);
+		for (const child of children) {
+			siblingsOf.set(child, children);
 			collect(child);
 		}
 	};
 	collect(tree);
-	const layout = layoutForkTree(tree, node => (node.kind === "split" ? node.children : []));
+	const layout = layoutForkTree(tree, node => childrenOf.get(node) ?? []);
 	return layout.order.map((node): ConversationRow => {
 		const shape = layout.shapes.get(node)!;
 		if (node.kind === "split") {
@@ -37,7 +53,7 @@ export function conversationRows(tree: ConversationNode): ConversationRow[] {
 			return {
 				kind: "split",
 				...(node.at !== undefined ? { at: node.at } : {}),
-				keys: [],
+				keys: endKeys.get(node) ?? [],
 				shape,
 				label: text.label,
 				...(text.detail ? { detail: text.detail } : {}),
