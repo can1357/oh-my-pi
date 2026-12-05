@@ -94,10 +94,20 @@ export async function withResetFence<T>(
 				const attemptedAt = Date.now();
 				await Bun.write(lockPath, `pending:${attemptedAt}`);
 				const outcome = await redeem();
-				if (outcome.code === "reset") {
-					await Bun.write(lockPath, `reset:${attemptedAt}`);
-				} else if (outcome.code === "no_credit" || outcome.code === "nothing_to_reset") {
-					await Bun.write(lockPath, "");
+				// The provider has answered: a failed marker write must not turn that answer into an error. The
+				// `pending` marker written above still holds other processes off for the cooldown.
+				try {
+					if (outcome.code === "reset") {
+						await Bun.write(lockPath, `reset:${attemptedAt}`);
+					} else if (outcome.code === "no_credit" || outcome.code === "nothing_to_reset") {
+						await Bun.write(lockPath, "");
+					}
+				} catch (error) {
+					logger.warn("reset marker write failed after redeem", {
+						lockPath,
+						code: outcome.code,
+						error: String(error),
+					});
 				}
 				return { outcome, attemptedAt };
 			});
