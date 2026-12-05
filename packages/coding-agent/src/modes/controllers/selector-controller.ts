@@ -73,7 +73,7 @@ import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-a
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
-	readBranchStarts,
+	readFamilyTree,
 	readSessionInfo,
 	type SessionInfo,
 } from "../../session/session-listing";
@@ -2182,7 +2182,7 @@ export class SelectorController {
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
 				loadAllSessions: () => SessionManager.listAllForPicker(),
-				loadBranchStarts: pairs => readBranchStarts(pairs),
+				loadFamilyTree: paths => readFamilyTree(paths),
 				pinnedIds,
 				// Tolerant of partial contexts and in-memory sessions (undefined file means no marker).
 				currentSessionPath: this.ctx.sessionManager.getSessionFile?.() ?? undefined,

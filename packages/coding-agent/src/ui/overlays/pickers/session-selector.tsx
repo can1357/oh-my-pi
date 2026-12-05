@@ -31,12 +31,17 @@ import * as path from "node:path";
 import type { TspPickerAction, TspPickerItem, TspSpan } from "@oh-my-pi/pi-wire";
 import { excerptAround, wordQuery } from "../../../session/search-query";
 import type { SessionForkTrigger } from "../../../session/session-entries";
-import { foldSessionFamilies } from "../../../modes/view-model/overlays/session-families";
+import {
+	type FamilyTreeLeaf,
+	type FamilyTreeLeafRow,
+	type FamilyTreeNode,
+	type FamilyTreeSplit,
+	foldSessionFamilies,
+} from "../../../modes/view-model/overlays/session-families";
 import { SessionGraph, type SessionGraphRow } from "./session-graph";
 import {
 	SessionSearch,
-	type SessionBranchStart,
-	type SessionBranchStartLoader,
+	type SessionFamilyTreeLoader,
 	type SessionHistoryMatcher,
 	type SessionListing,
 	type SessionSelectorEntry,
@@ -76,7 +81,7 @@ export interface SessionSelectorProps {
 	/** Every project's sessions (Tab); absent: no scope switch. */
 	loadAllSessions?(): Promise<SessionListing>;
 	/** Reads the prompts an unfolded family's forks branched with, which name them in its tree and graph. */
-	readonly loadBranchStarts?: SessionBranchStartLoader;
+	readonly loadFamilyTree?: SessionFamilyTreeLoader;
 	/** The complete folder listing replacing the preliminary `sessions` once it settles. */
 	readonly completeSessions?: Promise<readonly SessionSelectorEntry[]>;
 	/** The matching passage from each session's newest recorded prompt, in prompt-recency order. */
@@ -283,6 +288,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const found = history();
 		return found?.query === query() ? found.excerpts : undefined;
 	});
+	/** Conversation trees of unfolded families, by root path, as {@link SessionSelectorProps.loadFamilyTree} read them. */
+	const familyTrees = signal<ReadonlyMap<string, FamilyTreeNode>>(new Map());
 	/** The unsearched list with its automatic-fork families folded; a search lists every session on its own. */
 	const families = structural(() =>
 		query()
@@ -292,22 +299,9 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 					graphMode() ? NO_FAMILIES : openFamilies(),
 					session => pins().has(session.id),
 					props.currentSessionPath,
+					familyTrees(),
 				),
 	);
-	/** Where family members branch off, by path, as {@link SessionSelectorProps.loadBranchStarts} read them. */
-	const branchStarts = signal<ReadonlyMap<string, SessionBranchStart>>(new Map());
-	/**
-	 * What names a session in its family's tree or graph, where every member shares the family's title: the root's
-	 * first prompt; a fork's branching prompt (what it went back and asked instead), else the turn it goes on
-	 * after (a fork that sent nothing new yet); else its title.
-	 */
-	const branchTitle = (session: SessionSelectorEntry): string => {
-		const line = (text: string | undefined): string => (text ? flattenLine(sanitizeText(text)) : "");
-		if (!families()?.parents.has(session.path)) return line(session.firstMessage) || sessionLabel(session);
-		const start = branchStarts().get(session.path);
-		const after = line(start?.after);
-		return line(start?.prompt) || (after ? `continues after “${after}”` : sessionLabel(session));
-	};
 	/** An unfolded family's row as it reads folded: its title and `N branches · latest …`, by root path. */
 	const familyHeadings = structural(() => {
 		const view = families();
@@ -804,15 +798,12 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	 * its title repeats its parent's, and sibling branches differ there. A retry asks its parent's last prompt
 	 * again, so only its reply tells them apart: it leads alone, the prompt dropped where narrow rows cut it.
 	 */
-	const exchangePassage = (session: SessionSelectorEntry, named?: string): Passage | undefined => {
+	const exchangePassage = (session: SessionSelectorEntry): Passage | undefined => {
 		if (!session.lastPrompt) return undefined;
 		if (session.parentSessionPath === undefined && !families()?.familyOf.has(session.path)) return undefined;
 		const reply = session.lastReply ? sanitizeText(session.lastReply) : undefined;
 		const parent = session.parentSessionPath === undefined ? undefined : byPath()(session.parentSessionPath);
-		// A prompt the row already names it by (its branching prompt in a family's tree) leaves only the reply.
-		const repeated = named !== undefined && flattenLine(sanitizeText(session.lastPrompt)) === named;
-		if (repeated && !reply) return undefined;
-		if (reply && (repeated || parent?.lastPrompt === session.lastPrompt)) {
+		if (reply && parent?.lastPrompt === session.lastPrompt) {
 			const text = `${EXCHANGE_SEPARATOR.trimStart()}${reply}`;
 			return { text, hits: [], spans: [{ t: EXCHANGE_SEPARATOR.trimStart(), s: "dim" }, { t: reply }] };
 		}
@@ -824,6 +815,47 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			spans: [{ t: prompt }, { t: EXCHANGE_SEPARATOR, s: "dim" }, { t: reply, s: "dim" }],
 		};
 	};
+	/** One line of transcript text, as excerpts reach a row. */
+	const line = (text: string): string => flattenLine(sanitizeText(text));
+	/** What a leaf of a family's tree goes by on its own: its first prompt, else its own reply, else nothing new. */
+	const leafOwnName = (leaf: FamilyTreeLeaf): string =>
+		leaf.first ?? (leaf.ownReply !== undefined ? `→ ${leaf.ownReply}` : "nothing new yet");
+	/**
+	 * A leaf row's name and detail. It goes by why its branch split (its first prompt of its own), or by its newest
+	 * reply where a sibling would go by the same name (a retry, an identical edit, two forks that sent nothing).
+	 * The detail says where it ended (its last prompt → reply), whether it left mid-turn, and its copies.
+	 */
+	const leafText = (row: FamilyTreeLeafRow): { name: string; detail: string } => {
+		const { leaf } = row;
+		const own = leafOwnName(leaf);
+		const clash = row.siblings.some(other => other !== leaf && other.kind === "leaf" && leafOwnName(other) === own);
+		const name = clash && leaf.reply !== undefined ? `→ ${leaf.reply}` : own;
+		const reply = leaf.reply !== undefined && name !== `→ ${leaf.reply}` ? leaf.reply : undefined;
+		const prompt = leaf.lastPrompt !== undefined && leaf.lastPrompt !== leaf.first ? leaf.lastPrompt : undefined;
+		const exchange = prompt && reply ? `${prompt}${EXCHANGE_SEPARATOR}${reply}` : (prompt ?? (reply && `→ ${reply}`));
+		const detail = [exchange, leaf.midTurn ? "from mid-turn" : "", row.copies > 1 ? `${row.copies} copies` : ""]
+			.filter(Boolean)
+			.join(FOLDER_SEPARATOR);
+		return { name: line(name), detail: line(detail) };
+	};
+	/** A split row's label (the closest prompt before it) and detail (a nested branch's own first prompt). */
+	const splitText = (split: FamilyTreeSplit): { label: string; detail?: string } => ({
+		label: split.prompt !== undefined ? `after “${line(split.prompt)}”` : "from the start",
+		...(split.from !== undefined ? { detail: `branched with “${line(split.from)}”` } : {}),
+	});
+	/** The first row of each unfolded family in the list, which carries the family's heading. */
+	const familyFirstRows = structural(() => {
+		const view = families();
+		const out = new Set<string>();
+		if (!view) return out;
+		let previous: string | undefined;
+		for (const row of view.rows) {
+			const root = view.shapes.has(row.path) ? view.familyOf.get(row.path) : undefined;
+			if (root !== undefined && root !== previous) out.add(row.path);
+			previous = root;
+		}
+		return out;
+	});
 	/** The window over the list as it is now: a list that shrank under it (deletes) slides it back. */
 	const slice = structural(() => {
 		const list = visible();
@@ -839,10 +871,19 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		const lookupPassage = passageFor();
 		const view = families();
 		return nativeRows().map(session => {
-			const label = truncateToWidth(sessionLabel(session), TRUNCATE_LENGTHS.LINE);
+			const tree = view?.treeRows.get(session.path);
+			const leaf = tree ? leafText(tree) : undefined;
+			const label = truncateToWidth(leaf?.name ?? sessionLabel(session), TRUNCATE_LENGTHS.LINE);
 			const hidden = view?.folded.get(session.path);
 			const passage =
-				lookupPassage(session, label) ?? (hidden ? familyPassage(session, hidden, at) : exchangePassage(session));
+				lookupPassage(session, label) ??
+				(leaf
+					? leaf.detail
+						? { text: leaf.detail, hits: [], spans: [{ t: leaf.detail }] }
+						: undefined
+					: hidden
+						? familyPassage(session, hidden, at)
+						: exchangePassage(session));
 			const folder = withFolder ? folderSpans(sessionFolder(session)) : undefined;
 			const detail =
 				folder && passage
@@ -895,61 +936,85 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			new Set([root]),
 			session => pins().has(session.id),
 			props.currentSessionPath,
+			familyTrees(),
 		);
 		const at = now();
-		return view.rows.flatMap(row => {
+		return view.rows.flatMap((row): SessionGraphRow[] => {
 			const shape = view.shapes.get(row.path);
 			if (!shape || view.familyOf.get(row.path) !== root) return [];
-			const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
-			const named = branchTitle(row);
-			const prompt =
-				row.lastPrompt &&
-				parent?.lastPrompt !== row.lastPrompt &&
-				flattenLine(sanitizeText(row.lastPrompt)) !== named
-					? sanitizeText(row.lastPrompt)
-					: undefined;
+			const badge =
+				row.forkTrigger && row.parentSessionPath !== undefined ? { badge: FORK_BADGES[row.forkTrigger] } : {};
+			const session = {
+				id: row.id,
+				path: row.path,
+				shape,
+				...badge,
+				age: pickerAge(row.modified.getTime(), at),
+				current: row.path === props.currentSessionPath,
+			};
+			const tree = view.treeRows.get(row.path);
+			if (!tree) {
+				// The session tree, until the family's conversation tree is read: each row's own last exchange.
+				const parent = row.parentSessionPath === undefined ? undefined : byPath()(row.parentSessionPath);
+				const prompt = row.lastPrompt && parent?.lastPrompt !== row.lastPrompt ? line(row.lastPrompt) : undefined;
+				const reply = row.lastReply ? `→ ${line(row.lastReply)}` : undefined;
+				const detail = [prompt, reply].filter(Boolean).join(" ");
+				return [
+					{
+						...session,
+						title: truncateToWidth(sessionLabel(row), TRUNCATE_LENGTHS.LINE),
+						...(detail ? { detail } : {}),
+					},
+				];
+			}
+			const leaf = leafText(tree);
 			return [
-				{
-					id: row.id,
-					path: row.path,
-					shape,
-					title: truncateToWidth(named, TRUNCATE_LENGTHS.LINE),
-					...(row.forkTrigger && row.parentSessionPath !== undefined
-						? { badge: FORK_BADGES[row.forkTrigger] }
-						: {}),
-					...(prompt ? { prompt } : {}),
-					...(row.lastReply ? { reply: sanitizeText(row.lastReply) } : {}),
-					age: pickerAge(row.modified.getTime(), at),
-					current: row.path === props.currentSessionPath,
-				},
+				...tree.splits.map(({ split, shape: splitShape }, index): SessionGraphRow => {
+					const text = splitText(split);
+					return {
+						id: `${row.id}:split${index}`,
+						path: `${row.path}#split${index}`,
+						split: true,
+						shape: splitShape,
+						title: text.label,
+						...(text.detail ? { detail: text.detail } : {}),
+						age: "",
+						current: false,
+					};
+				}),
+				{ ...session, title: truncateToWidth(leaf.name, TRUNCATE_LENGTHS.LINE), detail: leaf.detail },
 			];
 		});
 	});
 	/**
-	 * Reads the branching prompts of the families now unfolded (the list's trees, or the graph's family in Tern)
-	 * once per member; rows go by their titles until they arrive.
+	 * Reads the conversation trees of the families now unfolded (the list's, or the graph's family in Tern), again
+	 * when a family gains members; until one arrives its rows show the session tree.
 	 */
-	const requestedPrompts = new Set<string>();
+	const requestedTrees = new Set<string>();
 	effect(() => {
-		const load = props.loadBranchStarts;
+		const load = props.loadFamilyTree;
 		const view = families();
 		const roots = graphMode() ? [graphRoot()] : [...openFamilies()];
 		if (!load || !view) return;
 		untrack(() => {
-			const pairs: { path: string; parentPath: string }[] = [];
-			for (const [member, parentPath] of view.parents) {
-				const root = view.familyOf.get(member);
-				if (root === undefined || !roots.includes(root) || requestedPrompts.has(member)) continue;
-				requestedPrompts.add(member);
-				pairs.push({ path: member, parentPath });
+			for (const root of roots) {
+				if (root === undefined) continue;
+				const created = (session: SessionSelectorEntry): number =>
+					session.path === root ? -Infinity : (session.created ?? session.modified).getTime();
+				const members = [...view.familyOf]
+					.filter(([, family]) => family === root)
+					.flatMap(([path]) => byPath()(path) ?? [])
+					.sort((a, b) => created(a) - created(b));
+				const key = `${root}\0${members.length}`;
+				if (requestedTrees.has(key)) continue;
+				requestedTrees.add(key);
+				load(members.map(member => member.path)).then(
+					tree => {
+						if (tree) familyTrees.set(new Map(familyTrees.peek()).set(root, tree));
+					},
+					err => logger.debug("Family tree unavailable", { root, error: String(err) }),
+				);
 			}
-			if (pairs.length === 0) return;
-			load(pairs).then(
-				found => {
-					if (found.size > 0) branchStarts.set(new Map([...branchStarts.peek(), ...found]));
-				},
-				err => logger.debug("Branch prompts unavailable", { error: String(err) }),
-			);
 		});
 	});
 	const graphShown = computed(() => graphRoot() !== undefined);
@@ -974,7 +1039,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 		if (id === "enter") resume();
 		else if (id === "ctrl+c") (props.onExit ?? props.onCancel)();
 		else if (id === "up" || id === "down") {
-			const rows = graphRows() ?? [];
+			const rows = (graphRows() ?? []).filter(row => !row.split);
 			const root = graphRoot();
 			if (!rows.length || root === undefined) return;
 			const at = rows.findIndex(row => row.path === graphSelected());
@@ -1141,13 +1206,21 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			describe: session => {
 				const hidden = view?.folded.get(session.path);
 				const shape = view?.shapes.get(session.path);
-				// In an unfolded family's tree every member shares the family's title: a row goes by its branch.
-				const named = shape ? branchTitle(session) : undefined;
-				const title = replaceTabs(named ?? sessionLabel(session));
+				// In an unfolded family's conversation tree every member shares the family's title: a leaf goes by
+				// its branch, under the splits it leads out of.
+				const tree = view?.treeRows.get(session.path);
+				const leaf = tree ? leafText(tree) : undefined;
+				const title = replaceTabs(leaf?.name ?? sessionLabel(session));
 				const passage =
 					lookupPassage(session, title) ??
-					(hidden ? familyPassage(session, hidden, at) : exchangePassage(session, named));
-				const root = shape && !view?.parents.has(session.path) ? familyHeadings().get(session.path) : undefined;
+					(leaf
+						? { text: leaf.detail, hits: [], spans: [] }
+						: hidden
+							? familyPassage(session, hidden, at)
+							: exchangePassage(session));
+				const rootPath = familyFirstRows().has(session.path) ? view?.familyOf.get(session.path) : undefined;
+				const root = rootPath === undefined ? undefined : byPath()(rootPath);
+				const members = rootPath === undefined ? undefined : familyHeadings().get(rootPath);
 				const folder = withFolder ? sessionFolder(session) : "";
 				// The passage follows the folder, its hits moved along with it.
 				const shift = folder && passage ? folder.length + FOLDER_SEPARATOR.length : 0;
@@ -1168,12 +1241,20 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 							? undefined
 							: FORK_BADGES[session.forkTrigger ?? "fork"],
 					shape,
-					...(root
+					...(root && members
 						? {
 								heading: {
-									title: replaceTabs(sessionLabel(session)),
-									detail: familyPassage(session, root.count - 1, at).text,
+									title: replaceTabs(sessionLabel(root)),
+									detail: familyPassage(session, members.count - 1, at).text,
 								},
+							}
+						: {}),
+					...(tree?.splits.length
+						? {
+								splits: tree.splits.map(({ split, shape: splitShape }) => ({
+									shape: splitShape,
+									...splitText(split),
+								})),
 							}
 						: {}),
 				};

@@ -1,7 +1,10 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { SessionForkTrigger } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
-import { foldSessionFamilies } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-families";
+import {
+	type FamilyTreeNode,
+	foldSessionFamilies,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-families";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { type MountedSessionSelector, mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 
@@ -62,45 +65,22 @@ describe("session selector automatic-fork families", () => {
 		}
 	});
 
-	it("unfolds the selected family under its heading as a lane graph named by branch, and folds it back", async () => {
-		// Each fork goes by the prompt it branched with, read when its family unfolds; `second` sent nothing new
-		// yet, so it goes by the turn it carries on after.
-		let loaded: Promise<ReadonlyMap<string, { prompt?: string; after?: string }>> | undefined;
-		const loadBranchStarts = (pairs: readonly { path: string }[]) => {
-			loaded = Promise.resolve(
-				new Map(
-					pairs.map(pair => {
-						const id = pair.path.slice("/work/".length, -".jsonl".length);
-						return [pair.path, id === "second" ? { after: "base ask" } : { prompt: `${id} branch` }];
-					}),
-				),
-			);
-			return loaded;
-		};
-		const selector = mountSessionSelector({ sessions: ALL, loadBranchStarts });
+	it("unfolds the selected family under its heading as a lane graph of its sessions until its tree is read", () => {
+		const selector = mountSessionSelector({ sessions: ALL });
 		try {
 			selector.press("down", "alt+e");
-			// The picker's own handler on this promise ran first: it subscribed before the test awaits it.
-			await loaded;
-			const screen = selector.screen();
-			const lines = screen.split("\n");
-			// The family's row stays as its heading; the tree sits under it, the root named by its first prompt.
-			const heading = lines.findIndex(line => line.includes("base title"));
-			expect(lines[heading + 1]).toContain("4 branches · latest");
-			const names = {
-				base: "base prompt",
-				first: "first branch",
-				edited: "edited branch",
-				second: "continues after “base ask”",
-			};
-			const at = (id: keyof typeof names): string => lines.find(line => line.includes(names[id]))!;
-			expect(Object.values(names).map(name => lines.findIndex(line => line.includes(name)))).toEqual(
-				[...Object.values(names)].map((_, index) => heading + 2 + index * 2),
-			);
-			// The graph between the cursor's column plus the tree's indent and the name.
-			const graph = (id: keyof typeof names): string => {
-				const line = at(id);
-				return line.slice(line.indexOf("│") + 6, line.indexOf(names[id]));
+			const lines = selector.screen().split("\n");
+			// The family's row stays as its heading; the sessions sit indented under it.
+			const heading = lines.findIndex(line => line.includes("4 branches · latest"));
+			expect(lines[heading - 1]).toContain("base title");
+			const tree = rows(selector)
+				.filter(row => row.id !== "fresh" && row.id !== "kept")
+				.slice(1);
+			expect(tree.map(row => row.id)).toEqual(["base", "first", "edited", "second"]);
+			// The graph between the cursor's column plus the tree's indent and the title.
+			const graph = (id: string): string => {
+				const line = tree.find(row => row.id === id)!.line;
+				return line.slice(line.indexOf("│") + 6, line.indexOf(`${id} title`));
 			};
 			// `base` forks twice: `first` continues its lane, `second` opens one to the right that runs past
 			// `first` and `edited` (a fork of `first`) down to its node.
@@ -108,14 +88,78 @@ describe("session selector automatic-fork families", () => {
 			expect(graph("first")).toBe("• │ ");
 			expect(graph("edited")).toBe("• │ ");
 			expect(graph("second")).toBe("  • ");
-			// A branch's last exchange follows on its detail line.
-			for (const id of ["base", "first", "edited", "second"]) expect(screen).toContain(`${id} ask → ${id} answer`);
-			expect(screen).not.toContain("fresh ask");
+			for (const id of ["base", "first", "edited", "second"])
+				expect(lines.join("\n")).toContain(`${id} ask → ${id} answer`);
 
 			// Folding from another member lands on the family's row.
 			selector.press("up", "up", "alt+e");
 			expect(rows(selector).map(row => row.id)).toEqual(["fresh", "second", "kept"]);
 			expect(selector.enter()?.id).toBe("second");
+		} finally {
+			selector.term.dispose();
+		}
+	});
+
+	it("draws an unfolded family as its conversation tree: splits as context, each leaf a session to resume", async () => {
+		// `base` went on past the split; `second` asked the same next prompt again, so both go by their reply.
+		const tree: FamilyTreeNode = {
+			kind: "split",
+			prompt: "base ask",
+			children: [
+				{ kind: "leaf", sessions: [base.path], first: "keep going", reply: "base answer", midTurn: false },
+				{
+					kind: "split",
+					prompt: "first ask",
+					from: "first branch",
+					children: [
+						{
+							kind: "leaf",
+							sessions: [first.path],
+							lastPrompt: "first ask",
+							reply: "first answer",
+							midTurn: false,
+						},
+						{ kind: "leaf", sessions: [edited.path], first: "edited ask", reply: "edited answer", midTurn: true },
+					],
+				},
+				{ kind: "leaf", sessions: [second.path], first: "keep going", reply: "second answer", midTurn: false },
+			],
+		};
+		let loaded: Promise<FamilyTreeNode | undefined> | undefined;
+		const loadFamilyTree = (paths: readonly string[]) => {
+			// The family's sessions, root first.
+			expect(paths[0]).toBe(base.path);
+			loaded = Promise.resolve(tree);
+			return loaded;
+		};
+		const selector = mountSessionSelector({ sessions: ALL, loadFamilyTree });
+		try {
+			selector.press("down", "alt+e");
+			// The picker's own handler on this promise ran first: it subscribed before the test awaits it.
+			await loaded;
+			const lines = selector.screen().split("\n");
+			const at = (text: string): number => lines.findIndex(line => line.includes(text));
+			// Top to bottom: heading, each split above the branches leaving it, each leaf named by its branch.
+			const order = [
+				"base title",
+				"4 branches · latest",
+				"after “base ask”",
+				"→ base answer",
+				"after “first ask”",
+				"branched with “first branch”",
+				"nothing new yet",
+				"edited ask",
+				"→ second answer",
+			];
+			const found = order.map(at);
+			expect(found.every(index => index >= 0)).toBe(true);
+			expect([...found].sort((a, b) => a - b)).toEqual(found);
+			// A leaf's detail says where it ended; one that left inside a turn says so.
+			expect(lines[at("edited ask") + 1]).toContain("from mid-turn");
+			expect(lines[at("nothing new yet") + 1]).toContain("→ first answer");
+			// Only leaves take the cursor: from the first leaf, ↓ passes the split to `first`'s leaf.
+			selector.press("up", "up", "up", "down");
+			expect(selector.enter()?.id).toBe("first");
 		} finally {
 			selector.term.dispose();
 		}

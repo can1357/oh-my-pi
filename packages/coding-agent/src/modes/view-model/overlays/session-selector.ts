@@ -1,4 +1,5 @@
 import type { SessionForkTrigger } from "../../../session/session-entries";
+import type { FamilyTreeNode } from "./session-families";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 
 /** Session lifecycle status presented by the picker. */
@@ -41,22 +42,8 @@ export interface SessionListing<T extends SessionSelectorEntry = SessionSelector
 	complete?: Promise<T[]>;
 }
 
-/** A family member of the picker and the session it branches off. */
-export interface SessionBranchPair {
-	path: string;
-	parentPath: string;
-}
-
-/** Where a family member branches off: the first prompt it sent of its own, and the last one it inherited. */
-export interface SessionBranchStart {
-	readonly prompt?: string;
-	readonly after?: string;
-}
-
-/** Reads where family members branch off (see `readBranchStarts`), by path. */
-export type SessionBranchStartLoader = (
-	pairs: readonly SessionBranchPair[],
-) => Promise<ReadonlyMap<string, SessionBranchStart>>;
+/** Reads a fork family's conversation tree from its sessions' paths, root first (see `readFamilyTree`). */
+export type SessionFamilyTreeLoader = (paths: readonly string[]) => Promise<FamilyTreeNode | undefined>;
 
 /** Maps session IDs, best first, to excerpts from their newest matching recorded prompts. */
 export type SessionHistoryMatcher = (query: string, sessionIds?: ReadonlySet<string>) => ReadonlyMap<string, string>;

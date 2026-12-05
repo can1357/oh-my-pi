@@ -3,13 +3,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
-import { textContent } from "./transcript/transcript-entry";
+import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
-import type {
-	SessionBranchPair,
-	SessionBranchStart,
-	SessionListing,
-} from "../modes/view-model/overlays/session-selector";
+import type { SessionListing } from "../modes/view-model/overlays/session-selector";
+import type { FamilyTreeLeaf, FamilyTreeNode } from "../modes/view-model/overlays/session-families";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -20,8 +17,10 @@ import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import {
 	parseSessionForkTrigger,
 	parseSessionOrigin,
+	type SessionEntry,
 	type SessionForkTrigger,
 	type SessionOrigin,
+	sessionEntryLeafId,
 } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
@@ -249,57 +248,167 @@ function recordText(content: unknown): string {
 }
 
 /**
- * Where each session in `pairs` branches off the session it was made from, by path: the first user message it
- * did not inherit (`prompt`: what a rewind or edit sent instead) and the last one it did (`after`: the turn it
- * goes on from), each a one-line excerpt. A fork that sent nothing new yet (a retry, a fresh continuation) has
- * only `after`; a session that cannot be read is left out. Each parent is read once.
+ * A family's conversation read from its members' files: the sessions' current paths merged by entry id (a fork
+ * copies the turns it keeps with their ids), so shared turns meet and each session's leaf ends a branch.
+ * Branches abandoned inside one session are not on its path and stay out.
  */
-export async function readBranchStarts(
-	pairs: readonly SessionBranchPair[],
+interface FamilyEntry {
+	readonly parentId: string | null;
+	/** One-line excerpt of a user request (a prompt). */
+	readonly prompt?: string;
+	/** One-line excerpt of an assistant reply's text. */
+	readonly reply?: string;
+	/** A step inside a turn: a tool call or its result, before the turn's final reply. */
+	readonly midTurn: boolean;
+	readonly children: string[];
+	/** Paths of the sessions whose current leaf this is. */
+	readonly ends: string[];
+}
+
+/**
+ * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first): where its
+ * branches part, each snapped to the user turn it lies in (splits within one turn merge), and where each
+ * session ended. Sessions ending on the same entry share one leaf. A session that cannot be read is left out;
+ * one sharing no entries with the first (a copy that renumbered them) joins the top split as a branch of its own.
+ */
+export async function readFamilyTree(
+	paths: readonly string[],
 	storage: SessionStorage = new FileSessionStorage(),
-): Promise<Map<string, SessionBranchStart>> {
-	const parents = new Map<string, Promise<Set<string>>>();
-	const entryIds = async (file: string): Promise<Set<string>> => {
-		const ids = new Set<string>();
-		await visitEntriesFromFile(file, entry => void ("id" in entry && ids.add(entry.id)), storage);
-		return ids;
-	};
-	const excerpt = (content: unknown): string =>
-		singleLine(stripControl(recordText(content)))
-			.trim()
-			.slice(0, LAST_EXCHANGE_CHARS);
-	const starts = new Map<string, SessionBranchStart>();
-	await Promise.all(
-		pairs.map(async ({ path: file, parentPath }) => {
+): Promise<FamilyTreeNode | undefined> {
+	const excerpt = (text: string): string | undefined =>
+		singleLine(stripControl(text)).trim().slice(0, LAST_EXCHANGE_CHARS) || undefined;
+	const files = await Promise.all(
+		paths.map(async path => {
+			const entries = new Map<string, SessionEntry>();
+			let last: SessionEntry | undefined;
 			try {
-				let inherited = parents.get(parentPath);
-				if (!inherited) parents.set(parentPath, (inherited = entryIds(parentPath)));
-				const known = await inherited;
-				const start: { prompt?: string; after?: string } = {};
-				let own = false;
 				await visitEntriesFromFile(
-					file,
+					path,
 					entry => {
-						if (entry.type === "session") return true;
-						if (known.has(entry.id)) {
-							if (!own && entry.type === "message" && entry.message.role === "user")
-								start.after = excerpt(entry.message.content) || start.after;
-							return true;
-						}
-						own = true;
-						if (entry.type !== "message" || entry.message.role !== "user") return true;
-						start.prompt = excerpt(entry.message.content) || undefined;
-						return !start.prompt;
+						if (entry.type === "session") return;
+						entries.set(entry.id, entry);
+						last = entry;
 					},
 					storage,
 				);
-				if (start.prompt || start.after) starts.set(file, start);
 			} catch (err) {
-				logger.debug("Branch start unreadable", { file, error: String(err) });
+				logger.debug("Family session unreadable", { path, error: String(err) });
+				return undefined;
 			}
+			return { path, entries, leaf: last ? sessionEntryLeafId(last) : null };
 		}),
 	);
-	return starts;
+	const nodes = new Map<string, FamilyEntry>();
+	const roots: string[] = [];
+	for (const file of files) {
+		if (!file) continue;
+		const chain: SessionEntry[] = [];
+		for (let id = file.leaf; id !== null && chain.length <= file.entries.size;) {
+			const entry = file.entries.get(id);
+			if (!entry) break;
+			chain.push(entry);
+			id = entry.parentId;
+		}
+		chain.reverse();
+		let parent: FamilyEntry | undefined;
+		for (const entry of chain) {
+			let node = nodes.get(entry.id);
+			if (!node) {
+				const message = entry.type === "message" ? entry.message : undefined;
+				const request = isUserRequestEntry(entry)
+					? recordText(
+							message
+								? "content" in message
+									? message.content
+									: undefined
+								: "content" in entry
+									? entry.content
+									: undefined,
+						)
+					: undefined;
+				node = {
+					parentId: entry.parentId,
+					prompt: request === undefined ? undefined : excerpt(request),
+					reply: message?.role === "assistant" ? excerpt(recordText(message.content)) : undefined,
+					midTurn:
+						message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
+					children: [],
+					ends: [],
+				};
+				nodes.set(entry.id, node);
+				if (!parent) roots.push(entry.id);
+			}
+			if (parent && !parent.children.includes(entry.id)) parent.children.push(entry.id);
+			parent = node;
+		}
+		parent?.ends.push(file.path);
+	}
+
+	/** The nearest value of `field` at or above `id`: the closest prompt, or the newest reply. */
+	const above = (id: string, field: "prompt" | "reply"): string | undefined => {
+		for (let at: string | null = id; at !== null;) {
+			const node = nodes.get(at);
+			if (!node) return undefined;
+			if (node[field] !== undefined) return node[field];
+			at = node.parentId;
+		}
+		return undefined;
+	};
+	/** Walks a branch down from `start` to where it ends or parts: the first prompt and newest reply on the way. */
+	const follow = (start: string): { end: string; first?: string; ownReply?: string } => {
+		let first: string | undefined;
+		let ownReply: string | undefined;
+		for (let id = start; ;) {
+			const node = nodes.get(id)!;
+			first ??= node.prompt;
+			if (node.reply !== undefined) ownReply = node.reply;
+			if (node.children.length !== 1 || node.ends.length > 0) return { end: id, first, ownReply };
+			id = node.children[0]!;
+		}
+	};
+	const leafAt = (id: string, branch: { first?: string; ownReply?: string }, midTurn: boolean): FamilyTreeLeaf => ({
+		kind: "leaf",
+		sessions: nodes.get(id)!.ends,
+		...(branch.first !== undefined ? { first: branch.first } : {}),
+		...(branch.ownReply !== undefined ? { ownReply: branch.ownReply } : {}),
+		...(above(id, "prompt") !== undefined ? { lastPrompt: above(id, "prompt") } : {}),
+		...(above(id, "reply") !== undefined ? { reply: above(id, "reply") } : {}),
+		midTurn,
+	});
+	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for sessions ending at it. */
+	const branches = (id: string): FamilyTreeNode[] => {
+		const node = nodes.get(id)!;
+		const out: FamilyTreeNode[] = [];
+		for (const child of node.children) {
+			const branch = follow(child);
+			const end = nodes.get(branch.end)!;
+			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.midTurn));
+			else if (branch.first === undefined) out.push(...branches(branch.end));
+			else {
+				const prompt = above(branch.end, "prompt");
+				out.push({
+					kind: "split",
+					...(prompt !== undefined ? { prompt } : {}),
+					...(branch.first !== prompt ? { from: branch.first } : {}),
+					children: branches(branch.end),
+				});
+			}
+		}
+		if (node.ends.length > 0) out.push(leafAt(id, {}, node.midTurn));
+		return out;
+	};
+	const top = (root: string): FamilyTreeNode => {
+		const branch = follow(root);
+		if (nodes.get(branch.end)!.children.length === 0) return leafAt(branch.end, branch, false);
+		const prompt = above(branch.end, "prompt");
+		return { kind: "split", ...(prompt !== undefined ? { prompt } : {}), children: branches(branch.end) };
+	};
+	const [main, ...others] = roots.map(top);
+	if (!main) return undefined;
+	if (others.length === 0) return main;
+	return main.kind === "split"
+		? { ...main, children: [...main.children, ...others] }
+		: { kind: "split", children: [main, ...others] };
 }
 
 /**
