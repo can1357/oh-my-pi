@@ -2788,6 +2788,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: options.getApiKey,
 			getCredentialSourceSessionId: options.getApiKey ? undefined : () => agent.sessionId,
 			obfuscate: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			getObfuscator: () => secrets.obfuscator,
 			get additionalDirectories() {
 				return sessionManager.getAdditionalDirectories();
 			},
@@ -2936,9 +2937,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {
 				const messages = session?.messages ?? [];
-				return buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				const ctx = buildCallContext(messages, toolCallId, source, resolveToolCallIntent(messages, toolCallId));
+				const obfuscator = secrets.obfuscator;
+				if (!obfuscator?.obfuscates()) return ctx;
+				return obfuscator.batch(() => ({
+					task: obfuscator.obfuscate(ctx.task),
+					said: obfuscator.obfuscate(ctx.said),
+					intent: obfuscator.obfuscate(ctx.intent),
+					commands: ctx.commands.map(cmd => obfuscator.obfuscate(cmd)),
+					source: obfuscator.obfuscate(ctx.source),
+				}));
 			},
-			getContextMessages: () => convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator),
+			getContextMessages: () => {
+				const converted = convertToLlm(session?.messages ?? [], session?.model, secrets.obfuscator);
+				return secrets.obfuscator?.obfuscates() ? obfuscateMessages(secrets.obfuscator, converted) : converted;
+			},
 			noteEvalPreludeCall: name => session?.noteEvalPreludeCall(name),
 			setWorkPoolYieldItems: items => session.setWorkPoolYieldItems(items),
 			getCheckpointState: () => session.getCheckpointState(),

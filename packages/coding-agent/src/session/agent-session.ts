@@ -2630,6 +2630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
+						obfuscator: () => this.#obfuscator,
 					},
 					timeoutMs,
 				),
@@ -2721,6 +2722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal,
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
+					obfuscator: () => this.#obfuscator,
 				}),
 		});
 		this.#modelMentions = new ModelMentionRegistry({
@@ -2756,6 +2758,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -2822,6 +2825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -3164,6 +3168,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					telemetry: this.agent.telemetry,
 					cache: sharedJudgmentCache(),
 					costGate: this.#costGate,
+					obfuscator: () => this.#obfuscator,
 				});
 				return {
 					label: chainJudge.label,
@@ -4486,6 +4491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -4505,6 +4511,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -13617,6 +13624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
 			costGate: this.#costGate,
+			obfuscator: () => this.#obfuscator,
 		});
 		const recent = buildTitleDriftTurns(this.agent.state.messages).map(turn => ({
 			...turn,
