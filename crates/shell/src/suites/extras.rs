@@ -947,6 +947,82 @@ async fn timeout_nohup_and_env_pass_over_a_path_entry_of_path_max_bytes_or_more(
 	}
 }
 
+/// A real directory under `root` whose full pathname is longer than
+/// `PATH_MAX` bytes, made with `mkdirat`/`openat` steps so the test process's
+/// own working directory never moves.
+#[cfg(target_os = "linux")]
+fn cwd_past_path_max(root: &Path) -> std::path::PathBuf {
+	use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+	let mut dir: OwnedFd = std::fs::File::open(root).unwrap().into();
+	let mut full = root.to_path_buf();
+	let seg = "d".repeat(200);
+	let c_seg = std::ffi::CString::new(seg.as_str()).unwrap();
+	while full.as_os_str().as_encoded_bytes().len() <= crate::sys::PATH_MAX {
+		// SAFETY: `dir` is an open directory fd and `c_seg` is NUL-terminated.
+		let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+		assert_eq!(rc, 0, "mkdirat failed: {}", io::Error::last_os_error());
+		// SAFETY: `dir` is an open directory fd and `c_seg` is NUL-terminated.
+		let next = unsafe {
+			libc::openat(
+				dir.as_raw_fd(),
+				c_seg.as_ptr(),
+				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+			)
+		};
+		assert!(next >= 0, "openat failed: {}", io::Error::last_os_error());
+		// SAFETY: `next` is a fresh open file descriptor owned here.
+		dir = unsafe { OwnedFd::from_raw_fd(next) };
+		full.push(&seg);
+	}
+	full
+}
+
+/// Under an absolute `cwd` longer than `PATH_MAX` bytes, a relative `PATH`
+/// entry whose candidate reaches `PATH_MAX` only because of `cwd` is passed
+/// over, as `main` passed over it, instead of ending the search at 126:
+/// `env` and `xargs` reach `/bin` and the shell's own `sh`; `timeout` and
+/// `nohup` report a name `PATH` lacks as not found (127), `nohup` falls back
+/// to the engine's own shell, and both run pi's `ps` for an option it defers
+/// to `PATH`. A relative candidate that is itself too long (a name over
+/// `NAME_MAX`) still ends at 126, as `execvp` ends.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrappers_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	let deep = cwd_past_path_max(&root);
+	let mut s = session_in(&deep, &[("LC_ALL", "C")]);
+	let ps = run(&mut s, "PATH=.:/nonexistent ps -eo pid,args --forest").await;
+	assert_eq!(ps.status, 1, "{:?}", ps.stderr);
+	let long = "n".repeat(300);
+	let missing = |tool: &str| {
+		format!("{tool}: failed to run command 'no-such-cmd': No such file or directory\n")
+	};
+	let cases = [
+		("PATH=.:/bin env sh -c :".to_owned(), 0, String::new()),
+		("PATH=.:/bin xargs sh -c :".to_owned(), 0, String::new()),
+		("PATH=.:/nonexistent nohup sh -c :".to_owned(), 0, String::new()),
+		("PATH=.:/nonexistent timeout 5 no-such-cmd".to_owned(), 127, missing("timeout")),
+		("PATH=.:/nonexistent nohup no-such-cmd".to_owned(), 127, missing("nohup")),
+		("PATH=.:/nonexistent timeout 5 ps -eo pid,args --forest".to_owned(), 1, ps.stderr.clone()),
+		("PATH=.:/nonexistent nohup ps -eo pid,args --forest".to_owned(), 1, ps.stderr.clone()),
+		(
+			format!("PATH=. timeout 5 {long}"),
+			126,
+			format!("timeout: failed to run command '{long}': File name too long\n"),
+		),
+	];
+	let mut outcomes = Vec::new();
+	let mut expected = Vec::new();
+	for (command, status, stderr) in cases {
+		let ran = run(&mut s, &command).await;
+		outcomes.push((command.clone(), ran.status, ran.stdout, ran.stderr));
+		expected.push((command, status, String::new(), stderr));
+	}
+	assert_eq!(outcomes, expected, "cwd len {}", deep.as_os_str().as_encoded_bytes().len());
+}
+
 /// A configured pi command whose arguments defer to `PATH` (such as
 /// `ps -eo pid,args --forest`) is treated as a program under `timeout`,
 /// `nohup` and `env`: `set -x` does not trace it a second time, and a
