@@ -94,12 +94,35 @@ export interface UnansweredSend {
 }
 
 /** A message awaiting delivery; local-only sends never fall through to a peer tunnel. */
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	localOnly?: boolean;
+	/**
+	 * A harness notice about a delivery: kept out of the sent and replied bookkeeping, so it answers no ask. Set only by
+	 * the bus itself; the worker link drops it.
+	 */
+	untracked?: boolean;
+};
+
+/**
+ * Whether a message to `id` waits for a revival before it is delivered: the agent is parked or killed, or `lifecycle`
+ * (when it owns `registry`) is already reviving it, its status then reading `running` before its session is ready.
+ */
+export function awaitsRevival(registry: AgentRegistryApi, id: string, lifecycle: AgentLifecycleApi): boolean {
+	const status = registry.get(id)?.status;
+	if (status === "parked" || status === "aborted") return true;
+	return lifecycle.manages(registry) && lifecycle.isReviving(id);
+}
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
 	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	/**
+	 * {@link send} to a recipient that waits for a revival: the receipt when delivery settles within `graceMs`, else
+	 * `undefined` while delivery goes on. A delivery that then fails is reported to the sender by a message from the
+	 * recipient's id. The report is owned by the bus (the main thread), so it outlives a sender's worker.
+	 */
+	sendWithGrace(msg: IrcSend, graceMs: number): Promise<IrcDeliveryReceipt | undefined>;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -196,15 +219,15 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, untracked, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
 		// A parked or killed recipient is revived before delivery, which can take long: count the send at once, so a
 		// `wait` of the sender blocks for its answer meanwhile, and take it back if the delivery fails.
-		const status = this.#registry.get(message.to)?.status;
-		if (status !== "parked" && status !== "aborted") {
+		if (untracked) return this.#deliver(message, { localOnly });
+		if (!awaitsRevival(this.#registry, message.to, this.#lifecycle())) {
 			const receipt = await this.#deliver(message, { localOnly });
 			if (receipt.outcome !== "failed") this.#recordSent(message, mark);
 			return receipt;
@@ -238,6 +261,35 @@ export class IrcBus implements IrcBusApi {
 			if (prior) marks.set(to, prior);
 			else marks.delete(to);
 		}
+	}
+
+	async sendWithGrace(msg: IrcSend, graceMs: number): Promise<IrcDeliveryReceipt | undefined> {
+		const sending = this.send(msg);
+		const grace = Promise.withResolvers<undefined>();
+		const timer = setTimeout(() => grace.resolve(undefined), graceMs);
+		const receipt = await Promise.race([sending, grace.promise]).finally(() => clearTimeout(timer));
+		if (receipt) return receipt;
+		void sending.then(
+			late => {
+				if (late.outcome === "failed")
+					this.#reportUndelivered(msg.from, msg.to, late.error ?? "it could not be revived");
+			},
+			error => this.#reportUndelivered(msg.from, msg.to, error instanceof Error ? error.message : String(error)),
+		);
+		return undefined;
+	}
+
+	/** Tell `senderId` that its message to `to` was not delivered after all; untracked, so it answers no ask. */
+	#reportUndelivered(senderId: string, to: string, error: string): void {
+		logger.warn("Message to a reviving agent was not delivered", { from: senderId, to, error });
+		void this.send({
+			from: to,
+			to: senderId,
+			body: `Your message to ${to} was not delivered: ${error}`,
+			wakeRelay: true,
+			localOnly: true,
+			untracked: true,
+		}).catch(() => {});
 	}
 
 	park(msg: Omit<IrcMessage, "id" | "ts">): IrcMessage {

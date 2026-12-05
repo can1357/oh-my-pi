@@ -9,6 +9,7 @@ import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
+import type { IrcMessage } from "../../src/irc/irc-types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -338,6 +339,37 @@ describe("agent bridging across subagent workers", () => {
 			remote.messages.some(message => message.role === "custom" && message.customType === "irc:incoming"),
 		);
 	});
+
+	it("tells a sender whose worker ended that its message to a reviving agent was not delivered", async () => {
+		const { worker, probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		// The sender's own session is reached through main, as a parked or revived sender's would be.
+		const notices: IrcMessage[] = [];
+		registry.register({
+			id: "Sender",
+			displayName: "Sender",
+			kind: "sub",
+			status: "idle",
+			session: {
+				deliverIrcMessage: async (message: IrcMessage) => {
+					notices.push(message);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		registry.register({ id: "Slow", displayName: "Slow", kind: "sub", session: null, status: "parked" });
+		const revival = Promise.withResolvers<AgentSession>();
+		AgentLifecycleManager.global().adopt("Slow", { idleTtlMs: 0, revive: () => revival.promise });
+
+		// Past the grace window (shortened by the probe) the worker's write answers while the revival goes on.
+		expect(await probe.send("Sender", "Slow", "status?")).toStartWith("Queued for Slow (was parked; reviving).");
+		// The pool ends the idle worker before the revival settles.
+		worker.terminate("idle");
+		revival.reject(new Error("revive exploded"));
+		await waitFor(() => notices.length > 0);
+		expect(notices[0]).toMatchObject({ from: "Slow", to: "Sender", wakeRelay: true });
+		expect(notices[0]?.body).toContain("revive exploded");
+	}, 20_000);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();

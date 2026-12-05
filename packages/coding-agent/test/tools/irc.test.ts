@@ -439,9 +439,10 @@ describe("IRC", () => {
 		/** Longer than any grace window a send gives a revival (the fake clock moves; no real time passes). */
 		const PAST_GRACE_MS = 60_000;
 
-		/** Settle every microtask chain the send started; no clock moves here. */
-		async function drain(): Promise<void> {
-			for (let i = 0; i < 50; i++) await Promise.resolve();
+		/** Settle the microtasks the send started until `done` holds; no clock moves here (the file's `until` sleeps on the clock these tests fake). */
+		async function settleUntil(done: () => boolean, what: string): Promise<void> {
+			for (let i = 0; i < 1_000 && !done(); i++) await Promise.resolve();
+			if (!done()) throw new Error(`Timed out waiting for ${what}`);
 		}
 
 		/** The send's text once it has answered, `undefined` while it still waits. */
@@ -459,13 +460,13 @@ describe("IRC", () => {
 			const revival = parkedSlow();
 			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
 			vi.advanceTimersByTime(PAST_GRACE_MS);
-			await drain();
+			await settleUntil(() => text() !== undefined, "the send's answer");
 			// The caller is free while the revival runs on.
 			expect(text()).toStartWith("Queued for 0-Slow (was parked; reviving).");
 
 			const revived = makeFakeSession();
 			revival.resolve(revived.session);
-			await drain();
+			await settleUntil(() => revived.delivered.length > 0, "the delivery to the revived session");
 			expect(revived.delivered.map(msg => msg.body)).toEqual(["status?"]);
 		});
 
@@ -476,7 +477,7 @@ describe("IRC", () => {
 			const revival = parkedSlow();
 			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
 			vi.advanceTimersByTime(PAST_GRACE_MS);
-			await drain();
+			await settleUntil(() => text() !== undefined, "the send's answer");
 			expect(text()).toStartWith("Queued for 0-Slow");
 
 			const session = {
@@ -492,12 +493,16 @@ describe("IRC", () => {
 				settled = true;
 			};
 			void waiting.then(mark, mark);
-			await drain();
+			await settleUntil(
+				() => settled || registry.awaits.waitersOn("0-Slow").length > 0,
+				"the wait to hold on 0-Slow",
+			);
 			// The agent asked is being revived, not finished: the wait blocks for its answer.
 			expect(settled).toBe(false);
 
-			revival.resolve(makeFakeSession().session);
-			await drain();
+			const revived = makeFakeSession();
+			revival.resolve(revived.session);
+			await settleUntil(() => settled || revived.delivered.length > 0, "the delivery to the revived session");
 			// Revived, it is working on the message: still blocking.
 			expect(settled).toBe(false);
 			interrupt.abort(TOOL_INTERRUPT_ABORT_REASON);
@@ -510,14 +515,62 @@ describe("IRC", () => {
 			const revival = parkedSlow();
 			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
 			vi.advanceTimersByTime(PAST_GRACE_MS);
-			await drain();
+			await settleUntil(() => text() !== undefined, "the send's answer");
 			expect(text()).toStartWith("Queued for 0-Slow");
 
 			revival.reject(new Error("revive exploded"));
-			await drain();
+			await settleUntil(() => main.delivered.length > 0, "the failure notice");
 			expect(main.delivered).toHaveLength(1);
 			expect(main.delivered[0]).toMatchObject({ from: "0-Slow", wakeRelay: true });
 			expect(main.delivered[0]?.body).toContain("revive exploded");
+		});
+
+		it("keeps an earlier ask open when the notice of a failed send arrives", async () => {
+			vi.useFakeTimers();
+			const main = registerFake("Main", "main");
+			const revival = parkedSlow();
+			// An ask of Main's that 0-Slow has not answered yet.
+			bus.park({ from: "Main", to: "0-Slow", body: "earlier ask" });
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await settleUntil(() => text() !== undefined, "the send's answer");
+			const sends = vi.spyOn(bus, "send");
+			revival.reject(new Error("revive exploded"));
+			await settleUntil(() => sends.mock.calls.some(([msg]) => msg.wakeRelay === true), "the failure notice");
+			// Its send settles (and would be recorded) after the delivery itself.
+			await sends.mock.results.at(-1)?.value;
+			expect(main.delivered.map(msg => msg.from)).toEqual(["0-Slow"]);
+			// The notice comes from 0-Slow's id but is not its answer.
+			expect(bus.unansweredSends("Main", 0).map(send => send.to)).toEqual(["0-Slow"]);
+		});
+
+		it("answers past the grace window while a revival that already marked the agent running is under way", async () => {
+			vi.useFakeTimers();
+			registerFake("Main", "main");
+			registry.register({ id: "0-Slow", displayName: "task", kind: "sub", session: null, status: "parked" });
+			const gate = Promise.withResolvers<void>();
+			const revived = makeFakeSession();
+			AgentLifecycleManager.global().adopt("0-Slow", {
+				idleTtlMs: 0,
+				revive: async ref => {
+					// As a persisted revival does: the session attaches and runs before the reviver returns.
+					registry.attachSession("0-Slow", revived.session, ref.sessionFile, ref);
+					registry.setStatus("0-Slow", "running", ref);
+					await gate.promise;
+					return revived.session;
+				},
+			});
+			const reviving = AgentLifecycleManager.global().ensureLive("0-Slow");
+			await settleUntil(() => registry.get("0-Slow")?.status === "running", "the revival to mark the agent running");
+			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
+			vi.advanceTimersByTime(PAST_GRACE_MS);
+			await settleUntil(() => text() !== undefined, "the send's answer");
+			expect(text()).toStartWith("Queued for 0-Slow (was parked; reviving).");
+
+			gate.resolve();
+			await reviving;
+			await settleUntil(() => revived.delivered.length > 0, "the delivery to the revived session");
+			expect(revived.delivered.map(msg => msg.body)).toEqual(["status?"]);
 		});
 
 		it.each([
@@ -541,11 +594,11 @@ describe("IRC", () => {
 			vi.spyOn(bus, "send").mockImplementationOnce(() => late.promise);
 			const text = answered(executeSend({ registry, senderId: "Main" }, { to: "0-Slow", message: "status?" }));
 			vi.advanceTimersByTime(PAST_GRACE_MS);
-			await drain();
+			await settleUntil(() => text() !== undefined, "the send's answer");
 			expect(text()).toStartWith("Queued for 0-Slow");
 
 			settle(late);
-			await drain();
+			await settleUntil(() => main.delivered.length > 0, "the failure notice");
 			expect(main.delivered).toHaveLength(1);
 			expect(main.delivered[0]).toMatchObject({ from: "0-Slow", wakeRelay: true });
 			expect(main.delivered[0]?.body).toContain(reason);

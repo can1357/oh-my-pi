@@ -1,8 +1,8 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { logger } from "@oh-my-pi/pi-utils";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
-import { IrcBus, type IrcBusApi } from "./bus";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
+import { awaitsRevival, IrcBus } from "./bus";
 import type { IrcDeliveryReceipt } from "./irc-types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { ToolSession } from "../tools/registry";
@@ -16,24 +16,9 @@ function coordinationErrorResult(text: string, details: CoordinationDetails): Ag
 }
 
 /**
- * How long a send to a parked or killed recipient waits for its revival before answering that the message is
- * queued. A revival can take long (a fresh worker on a loaded host); refusals and ordinary revivals land within it.
+ * How long a send to a recipient that waits for a revival waits before answering that the message is queued. A revival can take long (a fresh worker on a loaded host); refusals and ordinary revivals land within it.
  */
 const REVIVE_SEND_GRACE_MS = 5_000;
-
-/** Tell `senderId` that its message to the recipient being revived was not delivered after all. */
-function reportUndelivered(bus: IrcBusApi, senderId: string, to: string, error: string): void {
-	logger.warn("Message to a reviving agent was not delivered", { from: senderId, to, error });
-	void bus
-		.send({
-			from: to,
-			to: senderId,
-			body: `Your message to ${to} was not delivered: ${error}`,
-			wakeRelay: true,
-			localOnly: true,
-		})
-		.catch(() => {});
-}
 
 /**
  * Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able
@@ -59,7 +44,13 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
-	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
+	deps: {
+		registry: AgentRegistryApi;
+		senderId: string;
+		sessionFileHint?: string | null;
+		/** How long a send to a recipient being revived waits before answering that it is queued; tests shorten it. */
+		reviveGraceMs?: number;
+	},
 	params: { to: string; message: string; progress?: boolean; remote?: boolean },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
@@ -86,33 +77,16 @@ export async function executeSend(
 
 	const targets = isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to];
 	const bus = IrcBus.global();
-	const status = isBroadcast || params.remote ? undefined : registry.get(to)?.status;
-	const sends = targets.map(target =>
-		bus.send({
-			from: senderId,
-			to: target,
-			body: message,
-			localOnly: !params.remote,
-			...(isBroadcast ? { broadcast: true } : {}),
-			...(params.progress ? { progress: true } : {}),
-		}),
-	);
+	const reviving = !isBroadcast && !params.remote && awaitsRevival(registry, to, AgentLifecycleManager.global());
 	let receipts: IrcDeliveryReceipt[];
-	if (status === "parked" || status === "aborted") {
+	if (reviving) {
 		// The recipient is revived before delivery. Past the grace window the caller gets on with its work and the
-		// send goes on; a delivery that fails after all comes back to the caller as a message.
-		const sending = sends[0]!;
-		const grace = Promise.withResolvers<undefined>();
-		const timer = setTimeout(() => grace.resolve(undefined), REVIVE_SEND_GRACE_MS);
-		const receipt = await Promise.race([sending, grace.promise]).finally(() => clearTimeout(timer));
+		// send goes on; a delivery that fails after all comes back to the caller as a message, sent by the bus.
+		const receipt = await bus.sendWithGrace(
+			{ from: senderId, to, body: message, localOnly: true, ...(params.progress ? { progress: true } : {}) },
+			deps.reviveGraceMs ?? REVIVE_SEND_GRACE_MS,
+		);
 		if (!receipt) {
-			void sending.then(
-				late => {
-					if (late.outcome === "failed")
-						reportUndelivered(bus, senderId, to, late.error ?? "it could not be revived");
-				},
-				error => reportUndelivered(bus, senderId, to, error instanceof Error ? error.message : String(error)),
-			);
 			return {
 				content: [
 					{
@@ -125,7 +99,18 @@ export async function executeSend(
 		}
 		receipts = [receipt];
 	} else {
-		receipts = await Promise.all(sends);
+		receipts = await Promise.all(
+			targets.map(target =>
+				bus.send({
+					from: senderId,
+					to: target,
+					body: message,
+					localOnly: !params.remote,
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				}),
+			),
+		);
 	}
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
 	let text: string;
