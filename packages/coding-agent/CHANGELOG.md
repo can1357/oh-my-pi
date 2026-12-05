@@ -20,7 +20,6 @@
 ### Fixed
 
 - Fixed the browser's in-page dialog watcher renewing the page's user activation twice a second during runs, which let pages open popups and pass other activation checks no one made
-- Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
 - Fixed a PDF a link opened in a relay tab not being saved as the tab's download when Chrome's viewer took longer than 1.5s to show it
 - Fixed `pty` commands and services ended by a signal exiting before the programs they ended were gone
 - Fixed eval cells on a slow machine dropping file changes from their result while the change tracker was still starting

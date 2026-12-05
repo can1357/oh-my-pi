@@ -188,12 +188,17 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 									// Chrome may still commit the navigation it had in flight (the other extension's page, or
 									// its error page) after the blank document, and the frame then shows it again with no
 									// refusal left to sweep it. The blank document is the parent's origin, so a load the parent
-									// cannot read is that late commit. A sandbox without `allow-same-origin` makes every
-									// document unreadable, the blank one too: such a frame keeps only the first emptying.
+									// cannot read is that late commit. A sandbox, the frame's own or one it inherits, can make
+									// the blank document unreadable too: a load right after an emptying that is still
+									// unreadable is that, and the frame keeps the emptying it has instead of reloading forever.
+									let reemptied = false;
 									element.addEventListener("load", () => {
-										if (element.contentDocument !== null) return;
-										const sandbox = element.getAttribute("sandbox");
-										if (sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox)) return;
+										if (element.contentDocument !== null) {
+											reemptied = false;
+											return;
+										}
+										if (reemptied) return;
+										reemptied = true;
 										element.setAttribute(attribute, blank);
 									});
 									swept.emptied.push(src);

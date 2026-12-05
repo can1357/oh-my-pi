@@ -382,22 +382,22 @@ describe.skipIf(process.platform === "win32")("shell process on a pseudo-termina
 	}, 60_000);
 
 	it("goes on after an interrupt its foreground program handles", async () => {
-		// The program takes the interrupt itself, as a REPL or an editor does, and never ends on
-		// its own: an interrupt that ended the command would end it (status 130). A shell that
-		// went on is still running whenever it judged the interrupt, so terminating it ends the
-		// command with 143. The program's report a second after it caught the interrupt only
-		// times that termination; it cannot change the status of a shell that went on.
-		const handler = `/bin/sh -c 'trap "echo caught; got=1" INT; echo ready; while [ -z "$got" ]; do sleep 0.05; done; sleep 1; echo outlived; while :; do sleep 0.05; done'`;
+		// The program takes the interrupt itself, as a REPL or an editor does, and ends only once the
+		// test lets it: an interrupt that ended the command would end it first (status 130). A shell
+		// that went on is still running whenever it judged the interrupt, so the list runs on to
+		// `after`. The program's report a second after it caught the interrupt only gives a shell that
+		// wrongly stopped time to show it; it cannot change the outcome for one that went on.
+		using tempDir = TempDir.createSync("@omp-shell-process-interrupt-");
+		const gate = path.join(tempDir.path(), "gate");
+		const handler = `/bin/sh -c 'trap "echo caught; got=1" INT; echo ready; while [ -z "$got" ]; do sleep 0.05; done; sleep 1; echo outlived; while [ ! -e "${gate}" ]; do sleep 0.05; done'`;
 		const shell = onTerminal(`${handler}; echo after`, os.tmpdir());
 		await shell.seen("ready");
 
 		shell.session.write("\x03");
 		await Promise.race([shell.seen("outlived"), shell.done]);
-		const pid = shell.session.pid();
-		if (pid !== null && shell.output().includes("outlived")) process.kill(pid, "SIGTERM");
+		if (shell.output().includes("outlived")) await Bun.write(gate, "");
 
-		expect(await shell.done).toBe(143);
-		expect(shell.output()).toContain("caught\noutlived\n");
-		expect(shell.output()).not.toContain("after");
+		expect(await shell.done).toBe(0);
+		expect(shell.output()).toContain("caught\noutlived\nafter\n");
 	}, 60_000);
 });
