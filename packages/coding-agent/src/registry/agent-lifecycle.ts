@@ -206,6 +206,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	static #global: AgentLifecycleManager | undefined;
 	/** Lifecycle installed by a worker bootstrap; takes precedence over the local manager. */
 	static #installed: AgentLifecycleApi | undefined;
+	static #exitCleanupRegistered = false;
 
 	/** The installed lifecycle; lazily a local manager bound to {@link AgentRegistry.global}. */
 	static global(): AgentLifecycleApi {
@@ -225,6 +226,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			current.#retire();
 		}
 		AgentLifecycleManager.#global = new AgentLifecycleManager();
+		if (!AgentLifecycleManager.#exitCleanupRegistered) {
+			AgentLifecycleManager.#exitCleanupRegistered = true;
+			postmortem.register("agent-lifecycle", () => AgentLifecycleManager.#global?.dispose(), { exitOnly: true });
+		}
 		return AgentLifecycleManager.#global;
 	}
 
@@ -669,7 +674,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			// The id may have been reused while the factory was reading the transcript.
 			// Never overwrite the replacement's adoption with the stale reviver.
-			if (this.#registry.get(id) !== ref) {
+			if (this.#registry.get(id) !== ref || this.#releasing.get(ref)?.removals) {
 				throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 			}
 			if (built !== undefined && typeof built !== "function") {
@@ -819,32 +824,58 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
+	/** Release only the adopted, parking, or reviving agents of these conversations. Main-thread owner only. */
+	async releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void> {
+		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, rootSessionIds);
+	}
+
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
 	async dispose(deadlineAt: number = Date.now() + AGENT_RELEASE_GRACE_MS): Promise<void> {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
+		await this.#releaseForShutdown(deadlineAt);
+		this.#revivals.clear();
+		this.#parks.clear();
+		this.#persistedReviverFactory = undefined;
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	async #releaseForShutdown(deadlineAt: number, rootSessionIds?: ReadonlySet<string>): Promise<void> {
+		const refs = new Set<AgentRef>();
+		const sources =
+			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
+		for (const source of sources) {
+			for (const { ref } of source.values()) {
+				const rootId = ref.history?.rootSessionId;
+				if (rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId))) refs.add(ref);
+			}
+		}
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
 		// them asked for, when that dispose's own deadline fires. The waits below end on the same
-		// signal, so the holds drop in the dispatch that ends them.
-		this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
+		// signal, so the holds drop in the dispatch that ends them. A scoped release must not abort
+		// the shared teardown signal other sessions' agents are still using, so only a full
+		// dispose arms it.
 		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
-		deadline.addEventListener(
-			"abort",
-			() => {
-				if (deadlineAt === this.#teardownAt) this.#teardown.abort();
-			},
-			{ once: true },
-		);
+		if (rootSessionIds === undefined) {
+			this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
+			deadline.addEventListener(
+				"abort",
+				() => {
+					if (deadlineAt === this.#teardownAt) this.#teardown.abort();
+				},
+				{ once: true },
+			);
+		}
 		await Promise.all(
-			ids.map(async id => {
-				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
+			Array.from(refs, async ref => {
+				if (this.#releasing.get(ref)?.removals) return;
+				const id = ref.id;
+				const release = this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {
@@ -858,15 +889,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}),
 		);
-		this.#revivals.clear();
-		this.#parks.clear();
-		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
 		const session = await revive(ref, this.#teardown.signal);
-		if (this.#disposed) {
+		if (this.#disposed || this.#releasing.get(ref)?.removals) {
 			// The owning lifecycle tore down while the reviver was in flight; dispose
 			// the freshly built session instead of attaching it, and fail the waiter.
 			await session.dispose(undefined, this.#teardown.signal);
