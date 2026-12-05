@@ -10,6 +10,7 @@
 ### Changed
 
 - Devin's Gemini 4 Carbon and Hydrogen now get 1568px snapcompact frames instead of Gemini's 2048px, which they read back more exactly ([#21623](https://github.com/can1357/oh-my-pi/pull/21623) by [@will-bogusz](https://github.com/will-bogusz))
+- Devin's Gemini 4 Neon now gets 1568px snapcompact frames as well; it reads the dense middle pages of a long archive far more exactly at that size ([#21880](https://github.com/can1357/oh-my-pi/pull/21880) by [@will-bogusz](https://github.com/will-bogusz))
 ### Fixed
 
 - Explicitly dated model IDs no longer inherit intelligence or speed scores from a different dated snapshot ([#21816](https://github.com/can1357/oh-my-pi/pull/21816) by [@yyydddkkk](https://github.com/yyydddkkk))
