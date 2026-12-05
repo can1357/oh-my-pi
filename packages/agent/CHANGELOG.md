@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote compaction through Amazon Bedrock keeps retrying a connection dropped before any response, under the new upload-progress error ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes
@@ -90,10 +94,6 @@
 ### Fixed
 
 - Fixed OpenAI remote compaction missing the prompt cache: it now sends the same history and system prompt as a normal turn, including the date/working-directory note, no forced `tool_choice`, and replayed history cleaned the same way ([#14923](https://github.com/can1357/oh-my-pi/issues/14923), [#22025](https://github.com/can1357/oh-my-pi/pull/22025) by [@H4vC](https://github.com/H4vC))
-
-### Fixed
-
-- Remote compaction through Amazon Bedrock still retries when its connection drops before any response, now that the error says how far the compaction request had uploaded ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.4] - 2026-12-04
 
