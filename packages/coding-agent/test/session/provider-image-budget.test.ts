@@ -281,6 +281,7 @@ describe("provider context image budgets", () => {
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 80],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
+		["Gemini Flash on Devin", devinModel("gemini-3-8-flash"), 60],
 		["GPT on Devin", devinModel("gpt-5-5"), 60],
 	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
 		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
