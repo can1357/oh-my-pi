@@ -689,7 +689,7 @@ async fn wait_for_output(
 	output: &mut Vec<u8>,
 	suffix: &str,
 ) -> io::Result<()> {
-	tokio::time::timeout(Duration::from_secs(5), async {
+	tokio::time::timeout(omp_shell::testkit::wait::WAIT_BOUND, async {
 		while !output.ends_with(suffix.as_bytes()) {
 			let chunk = chunks
 				.recv_async()
@@ -735,9 +735,8 @@ async fn virtual_follow_observes_append_same_size_rotation_and_truncation() {
 	}
 	.await;
 	abort.abort(AbortReason::Signal);
-	tokio::time::timeout(Duration::from_secs(5), runner)
+	omp_shell::testkit::wait::within("cancelled tail exits", runner)
 		.await
-		.expect("cancelled tail exits")
 		.expect("tail worker")
 		.expect("tail command");
 	updates.expect("each provider transition reaches stdout");
@@ -772,7 +771,7 @@ async fn virtual_follow_stops_once_stdout_reader_is_gone() {
 		sinks,
 		cancel,
 	));
-	let stopped = tokio::time::timeout(Duration::from_secs(5), runner).await;
+	let stopped = tokio::time::timeout(omp_shell::testkit::wait::WAIT_BOUND, runner).await;
 	abort.abort(AbortReason::Signal);
 	let result = stopped
 		.expect("tail -f kept following after its reader exited")
@@ -1050,7 +1049,7 @@ fn timeout_stops_a_utility_reading_stalled_provider_stdin() {
 	});
 
 	let (status, stderr) = result
-		.recv_timeout(Duration::from_secs(5))
+		.recv_timeout(omp_shell::testkit::wait::WAIT_BOUND)
 		.expect("`timeout` waited for the stalled read");
 	assert_eq!(status, Some(124), "{stderr}");
 }
@@ -1064,15 +1063,14 @@ fn timeout_stops_a_utility_reading_stalled_provider_stdin() {
 async fn url_spawn_and_output_pumps_run_on_a_current_thread_runtime() {
 	let directory = tempfile::tempdir().expect("isolated provider filesystem");
 	fs::write(directory.path().join("a.txt"), b"alpha\n").expect("document");
-	let run = tokio::time::timeout(
-		Duration::from_secs(5),
+	let run = omp_shell::testkit::wait::within(
+		"a URL spawn and its output pump progress on the only runtime thread",
 		run_virtual(
 			directory.path(),
 			"/bin/sh -c 'printf \"%s\\n\" \"$0\"; sleep 0.05; echo late' virtual://a.txt | /bin/cat",
 		),
 	)
-	.await
-	.expect("a URL spawn and its output pump progress on the only runtime thread");
+	.await;
 	assert_eq!(run.status, Some(0), "{}", run.stderr);
 	assert!(run.stdout.ends_with("a.txt\nlate\n"), "{}", run.stdout);
 }
