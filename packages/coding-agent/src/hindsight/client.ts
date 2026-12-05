@@ -22,6 +22,8 @@ const DEFAULT_RETAIN_TIMEOUT_MS = 60_000;
 const MENTAL_MODEL_PAGE_SIZE = 1000;
 /** Cap on server-supplied error text copied into `HindsightError.message` (logged unconditionally). */
 const MAX_ERROR_DETAIL_CHARS = 2000;
+/** Statuses that refuse the request body itself; every other failure is retried. */
+export const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
 export type Budget = "low" | "mid" | "high" | string;
 export type TagsMatch = "any" | "all" | "any_strict" | "all_strict";
@@ -728,17 +730,25 @@ export function createHindsightClient(config: HindsightConfig & { hindsightApiUr
 }
 
 /**
+ * The server `url` names: `url` without its userinfo, query, fragment, and trailing `/`, so neither a
+ * credential nor a slash changes it. `url` itself is left as it is.
+ */
+export function hindsightServerUrl(url: URL): string {
+	const server = new URL(url);
+	server.username = "";
+	server.password = "";
+	server.search = "";
+	server.hash = "";
+	return server.href.replace(/\/+$/, "");
+}
+
+/**
  * The server `config` names, as a record written to the session names it: `hindsight.apiUrl`
- * parsed, without its userinfo, query and fragment, where a key can sit, and without one
- * trailing `/`. Null without `hindsight.apiUrl` or when it does not parse.
+ * parsed, as {@link hindsightServerUrl} gives it. Null without `hindsight.apiUrl` or when it does
+ * not parse.
  */
 export function hindsightRecordedServer(config: HindsightConfig): string | null {
 	if (config.hindsightApiUrl === null) return null;
 	const url = URL.parse(config.hindsightApiUrl);
-	if (!url) return null;
-	url.username = "";
-	url.password = "";
-	url.search = "";
-	url.hash = "";
-	return url.href.endsWith("/") ? url.href.slice(0, -1) : url.href;
+	return url && hindsightServerUrl(url);
 }

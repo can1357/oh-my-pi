@@ -7,7 +7,7 @@ import type { MemoryPromptPreparation } from "../memory-backend/types";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import { type BankScope, ensureBankExists, type HindsightBankSet } from "./bank";
-import { type HindsightClientApi, hindsightRecordedServer } from "./client";
+import { type HindsightClientApi, HindsightError, hindsightRecordedServer, REJECTED_PAYLOAD_STATUSES } from "./client";
 import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
@@ -24,6 +24,7 @@ import {
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
 import {
+	cutParts,
 	findRetainedThrough,
 	findUnfinishedRetain,
 	newestRetainPending,
@@ -54,6 +55,20 @@ const RETAIN_KIND_RANK: Record<RetainKind, number> = { auto: 0, remaining: 1, fo
 interface RecallOutcome {
 	context: string | null;
 	ok: boolean;
+}
+
+interface RetainOwnership {
+	headerId: string | undefined;
+	sessionFile: string | undefined;
+	scope: string;
+}
+
+interface RetainRequest {
+	documentId: string;
+	transcript: string;
+	timestamp: Date;
+	metadataSessionId: string;
+	signal?: AbortSignal;
 }
 /**
  * What a subagent alias reads from its parent state: the routing it copies and the
@@ -469,21 +484,40 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		this.#lastRetainedMessageIndex = messages.length;
 	}
 
-	async #sendRetain({
-		documentId,
-		transcript,
-		timestamp,
-		metadataSessionId,
-		signal,
-	}: {
-		documentId: string;
-		transcript: string;
-		timestamp: Date;
-		metadataSessionId: string;
-		signal?: AbortSignal;
-	}): Promise<void> {
+	async #sendPendingRetain(
+		sessionManager: SessionManager,
+		ownership: RetainOwnership,
+		pendingEntryId: string,
+		request: RetainRequest,
+	): Promise<"sent" | "refused" | "stale"> {
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
-		signal?.throwIfAborted();
+		request.signal?.throwIfAborted();
+		if (!this.#ownsPending(sessionManager, ownership, pendingEntryId)) return "stale";
+		try {
+			await this.#postRetain(request);
+			return "sent";
+		} catch (err) {
+			if (err instanceof HindsightError && REJECTED_PAYLOAD_STATUSES.has(err.statusCode ?? 0)) {
+				logger.warn("Hindsight: retain refused by bank; passing over window", {
+					providerSessionId: this.sessionId,
+					bankId: this.bankId,
+					documentId: request.documentId,
+					status: err.statusCode,
+					error: String(err),
+				});
+				return "refused";
+			}
+			throw err;
+		}
+	}
+
+	async #sendRetain(request: RetainRequest): Promise<void> {
+		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
+		request.signal?.throwIfAborted();
+		await this.#postRetain(request);
+	}
+
+	async #postRetain({ documentId, transcript, timestamp, metadataSessionId, signal }: RetainRequest): Promise<void> {
 		await this.client.retain(this.bankId, transcript, {
 			documentId,
 			context: this.config.retainContext,
@@ -650,7 +684,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * The marker that completes a record ends it. That marker is written only while the record
 	 * is still the newest record of its scope that counts and no marker names a later entry
 	 * than its window's last; otherwise another retain has moved the position on, and this one
-	 * stops.
+	 * stops. A window that the bank refuses with a definitive answer (400, 413 or 422) is
+	 * logged and completed with a marker that says `refused`, so the messages after it still go.
 	 */
 	async #retainSinceMarker(
 		kind: RetainKind,
@@ -659,7 +694,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		signal?: AbortSignal,
 	): Promise<void> {
 		const sessionManager = this.session.sessionManager;
-		const scope = this.#retainScope();
+		const ownership: RetainOwnership = {
+			headerId: sessionManager.getHeader?.()?.id,
+			sessionFile: sessionManager.getSessionFile?.(),
+			scope: this.#retainScope(),
+		};
+		const { scope } = ownership;
 		this.#lastRetainedMessageIndex = 0;
 		this.#cachedTranscript = "";
 		this.#lastRetainedPrefixKey = "";
@@ -670,15 +710,16 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			let unfinished = findUnfinishedRetain(entries, scope, start);
 			while (unfinished) {
 				if (signal?.aborted) return;
-				if (!(await this.#durable(sessionManager, unfinished.pendingEntryId))) return;
-				await this.#sendRetain({
+				if (!(await this.#durable(sessionManager, ownership, unfinished.pendingEntryId))) return;
+				const outcome = await this.#sendPendingRetain(sessionManager, ownership, unfinished.pendingEntryId, {
 					documentId: unfinished.documentId,
 					transcript: unfinished.transcript,
 					timestamp: new Date(unfinished.sourceTime),
 					metadataSessionId: unfinished.sessionId,
 					signal,
 				});
-				if (!this.#completeRetain(sessionManager, scope, unfinished)) return;
+				if (outcome === "stale") return;
+				if (!this.#completeRetain(sessionManager, ownership, unfinished, outcome === "refused")) return;
 				entries = sessionManager.getEntries();
 				start = retentionStart(entries, sessionManager.getHeader?.());
 				unfinished = findUnfinishedRetain(entries, scope, start);
@@ -703,26 +744,33 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					scopeCodes: toCodes(scope),
 					firstEntryCodes: toCodes(window.firstEntryId),
 					lastEntryCodes: toCodes(window.lastEntryId),
-					transcript,
+					transcriptParts: cutParts(transcript),
 					documentTime,
 					sourceTime,
 					sessionIdCodes: toCodes(sendingId),
 				});
-				if (!(await this.#durable(sessionManager, pendingEntryId))) return;
-				await this.#sendRetain({
+				if (!(await this.#durable(sessionManager, ownership, pendingEntryId))) return;
+				const outcome = await this.#sendPendingRetain(sessionManager, ownership, pendingEntryId, {
 					documentId: `${sendingId}-r-${documentTime}`,
 					transcript,
 					timestamp: new Date(sourceTime),
 					metadataSessionId: sendingId,
 					signal,
 				});
-				const completed = this.#completeRetain(sessionManager, scope, {
-					pendingEntryId,
-					lastEntryId: window.lastEntryId,
-					documentTime,
-				});
+				if (outcome === "stale") return;
+				const completed = this.#completeRetain(
+					sessionManager,
+					ownership,
+					{
+						pendingEntryId,
+						lastEntryId: window.lastEntryId,
+						documentTime,
+						firstEntryId: window.firstEntryId,
+					},
+					outcome === "refused",
+				);
 				if (!completed) return;
-				sentMessages = window.messages.length;
+				if (outcome === "sent") sentMessages = window.messages.length;
 			}
 			this.lastRetainedTurn = userTurns;
 			if (this.config.debug) {
@@ -747,7 +795,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		}
 	}
 
-	async #durable(sessionManager: SessionManager, entryId: string): Promise<boolean> {
+	#ownsPending(sessionManager: SessionManager, ownership: RetainOwnership, pendingEntryId: string): boolean {
+		return (
+			sessionManager.getHeader?.()?.id === ownership.headerId &&
+			sessionManager.getSessionFile?.() === ownership.sessionFile &&
+			sessionManager.getEntry(pendingEntryId) !== undefined
+		);
+	}
+
+	async #durable(sessionManager: SessionManager, ownership: RetainOwnership, entryId: string): Promise<boolean> {
 		try {
 			await sessionManager.flush();
 		} catch (err) {
@@ -758,19 +814,24 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			});
 			return false;
 		}
-		return sessionManager.getEntry(entryId) !== undefined;
+		return this.#ownsPending(sessionManager, ownership, entryId);
 	}
 
 	#completeRetain(
 		sessionManager: SessionManager,
-		scope: string,
-		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number },
+		ownership: RetainOwnership,
+		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number; firstEntryId?: string },
+		refused = false,
 	): boolean {
+		if (!this.#ownsPending(sessionManager, ownership, pending.pendingEntryId)) return false;
 		const entries = sessionManager.getEntries();
-		if (newestRetainPending(entries, scope) !== pending.pendingEntryId) return false;
+		if (newestRetainPending(entries, ownership.scope) !== pending.pendingEntryId) return false;
 		const lastIndex = entries.findIndex(entry => entry.id === pending.lastEntryId);
-		if (lastIndex === -1 || lastIndex < findRetainedThrough(entries, scope)) return false;
-		persistRetainedThrough(sessionManager, scope, pending.lastEntryId, pending.documentTime);
+		if (lastIndex === -1 || lastIndex < findRetainedThrough(entries, ownership.scope)) return false;
+		persistRetainedThrough(sessionManager, ownership.scope, pending.lastEntryId, pending.documentTime, {
+			refused,
+			firstEntryId: pending.firstEntryId,
+		});
 		return true;
 	}
 
