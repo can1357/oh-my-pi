@@ -231,40 +231,55 @@ describe("ProcessTerminalInput keyboard negotiation", () => {
 		const enterAlt = fallback ? "\x1b[>4;2m" : "";
 		expect(h.out().includes("\x1b[>4;2m")).toBe(fallback);
 		expect(h.input.capabilities.kittyKeyboard).toBe(false);
-		expect(h.input.keyboardScreenModes()).toEqual({ enterAlt, leaveAltBefore: "", leaveAltAfter: "" });
+		expect(h.input.switchScreen(true)).toEqual({ before: "", after: enterAlt });
+		expect(h.input.switchScreen(false)).toEqual({ before: "", after: "" });
 	});
 
 	it("gives the writer per-screen kitty bytes and pops the single push on stop", async () => {
 		const h = begin();
 		h.feed("\x1b[?1u", DA1, DA1, DA1);
-		expect(h.input.keyboardScreenModes()).toEqual({
-			enterAlt: "\x1b[>5u",
-			leaveAltBefore: "\x1b[<u",
-			leaveAltAfter: "\x1b[=5;1u",
-		});
+		expect(h.input.switchScreen(true)).toEqual({ before: "", after: "\x1b[>5u" });
+		expect(h.input.switchScreen(false)).toEqual({ before: "\x1b[<u", after: "\x1b[=5;1u" });
 		await h.input.stop();
 		expect(h.writes.filter(write => write.includes("\x1b[>5u"))).toHaveLength(1);
 		expect(h.out().match(/\x1b\[<u/g)).toHaveLength(1);
 	});
 
 	it.each([
-		// iTerm2's default: reset. Its OSC 133;A prompt marks reset it again, so every alt entry and mouse-off re-asserts.
+		// iTerm2's default: reset. Its OSC 133;A prompt marks reset it again, so every alt entry and mouse-off there re-asserts.
 		["reset", 2, true],
 		// The user's own setting: never touched, never switched off on exit.
 		["already set", 1, false],
-	])("alternate scroll reported %s", async (_name, status, owned) => {
+	])("alternate scroll reported %s is set only while the alternate screen is up", async (_name, status, owned) => {
+		const on = "\x1b[?1007h";
+		const off = "\x1b[?1007l";
 		const h = await started();
 		h.input.setMouse("any");
 		h.writes.length = 0;
 		h.bytes(`\x1b[?1007;${status}$y`);
-		const on = owned ? "\x1b[?1007h" : "";
-		expect(h.out()).toBe(on);
-		expect(h.input.keyboardScreenModes().enterAlt.includes("\x1b[?1007h")).toBe(owned);
+		h.input.setMouse("off");
+		// Normal screen: some terminals (Kaku) honor 1007 there too, turning the wheel into arrow keys.
+		expect(h.out()).not.toContain(on);
+		expect(h.input.switchScreen(true).after.includes(on)).toBe(owned);
+		h.input.setMouse("any");
 		h.writes.length = 0;
 		h.input.setMouse("off");
-		expect(h.out().includes("\x1b[?1007h")).toBe(owned);
+		expect(h.out().includes(on)).toBe(owned);
+		expect(h.input.switchScreen(false).before.includes(off)).toBe(owned);
+		h.input.setMouse("any");
+		h.writes.length = 0;
+		h.input.setMouse("off");
+		expect(h.out()).not.toContain(on);
 		await h.input.stop();
-		expect(h.out().includes("\x1b[?1007l")).toBe(owned);
+		expect(h.out().includes(off)).toBe(owned);
+	});
+
+	it("sets alternate scroll when its reset report lands while the alternate screen is up", async () => {
+		const h = await started();
+		h.input.switchScreen(true);
+		h.writes.length = 0;
+		h.bytes("\x1b[?1007;2$y");
+		expect(h.out()).toBe("\x1b[?1007h");
 	});
 
 	it("enables win32-input-mode on a native console and decodes its key records", async () => {
@@ -370,8 +385,9 @@ describe("ProcessTerminalInput probe replies", () => {
 		});
 		expect(h.input.identity.version).toBe("kitty(0.39.1)");
 		const out = h.out();
-		// Alternate scroll reset (iTerm2's default): set, so wheel scrolls pages on the alternate screen.
-		for (const mode of ["\x1b[?2048h", "\x1b[?2031h", "\x1b[?1010l", "\x1b[?1007h"]) expect(out).toContain(mode);
+		// Alternate scroll reset (iTerm2's default): owned, but set only on alternate-screen entry.
+		for (const mode of ["\x1b[?2048h", "\x1b[?2031h", "\x1b[?1010l"]) expect(out).toContain(mode);
+		expect(out).not.toContain("\x1b[?1007h");
 		expect(out).not.toContain("\x1b[?1011l");
 		h.writes.length = 0;
 		await h.input.stop();
