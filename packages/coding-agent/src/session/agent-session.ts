@@ -8525,6 +8525,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.reconcileBuiltinTools(options);
 	}
 
+	/** Snapshots the startup tool signature after SDK session closures finish binding. */
+	captureInitialToolSignature(): void {
+		this.#tools.captureInitialToolSignature();
+	}
+
 	/** Updates source provenance when a live registry entry is replaced or restored. */
 	setToolBuiltIn(name: string, builtIn: boolean): void {
 		this.#tools.setToolBuiltIn(name, builtIn);
