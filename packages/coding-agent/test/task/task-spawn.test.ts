@@ -621,6 +621,54 @@ describe("task spawn routing", () => {
 			await Promise.all(jobs.map(job => job.promise));
 		});
 
+		it("runs a mixed batch's agent types side by side, each within its cap", async () => {
+			const started: string[] = [];
+			const running = new Map<string, number>();
+			const peak = new Map<string, number>();
+			const gates = new Map<string, PromiseWithResolvers<void>>();
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const id = options.id ?? "?";
+				const agent = options.agent.name;
+				started.push(id);
+				running.set(agent, (running.get(agent) ?? 0) + 1);
+				peak.set(agent, Math.max(peak.get(agent) ?? 0, running.get(agent)!));
+				const gate = Promise.withResolvers<void>();
+				gates.set(id, gate);
+				await gate.promise;
+				running.set(agent, running.get(agent)! - 1);
+				return makeResult(id);
+			});
+			const { tool } = await setup({
+				"async.enabled": false,
+				"task.maxConcurrency": 8,
+				"task.maxConcurrencyPerAgent": 2,
+				"task.agentConcurrencyOverrides": { scout: 4 },
+			});
+			const names = ["T1", "T2", "T3", "T4", "T5", "S1", "S2", "S3", "S4", "S5"];
+			const call = tool.execute("tc-mixed", {
+				context: "Mixed batch.",
+				tasks: names.map(name => ({ agent: name.startsWith("S") ? "scout" : "task", name, task: `Work ${name}.` })),
+			} as never);
+			const isScout = (id: string) => id.startsWith("S");
+			await pollUntil(() => started.length === 6);
+			await Bun.sleep(20);
+			expect(started.filter(isScout)).toHaveLength(4);
+			expect(started.filter(id => !isScout(id))).toHaveLength(2);
+
+			// Finishing one of each type admits the next of that type at once.
+			gates.get(started.find(isScout)!)!.resolve();
+			gates.get(started.find(id => !isScout(id))!)!.resolve();
+			await pollUntil(() => started.length === 8);
+			while (started.length < names.length || [...running.values()].some(count => count > 0)) {
+				for (const gate of gates.values()) gate.resolve();
+				await Bun.sleep(5);
+			}
+			await call;
+			expect(started.toSorted()).toEqual(names.toSorted());
+			expect(peak.get("task")).toBe(2);
+			expect(peak.get("scout")).toBe(4);
+		});
+
 		it("frees the agent and global slots of a running spawn that is cancelled", async () => {
 			const runs = mockGatedRuns();
 			// The real executor ends a run when its signal aborts; the gate alone would hold the slot.
