@@ -201,7 +201,7 @@ export class ResetCredits implements ResetsApi {
 				) {
 					this.#pendingClaudeResets.delete(accountKey);
 					this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, {
-						resetSpentCredentialId: access.credentialId,
+						credentialId: access.credentialId,
 					});
 					return { ...identity, ok: false, code: "already_redeemed", creditId };
 				}
@@ -259,7 +259,8 @@ export class ResetCredits implements ResetsApi {
 		}
 		if (result.ok) {
 			this.#deps.usageCache.invalidateAfterReset(provider, options.baseUrl, {
-				resetSpentCredentialId: access.credentialId,
+				credentialId: access.credentialId,
+				cleared: result.cleared,
 			});
 			if (this.#deps.store.invalidateUsageCache) {
 				await this.#deps.store.invalidateUsageCache(provider, options.signal).catch(err => {
