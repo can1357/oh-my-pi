@@ -1316,7 +1316,7 @@ describe("AgentSession TTSR resume gate", () => {
 		}
 	});
 
-	it("labels aborted tool placeholders with the TTSR rule reason", async () => {
+	it("refuses the matching tool call with the TTSR rule reason", async () => {
 		collapseSchedulerSettleDelays();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCallCount = 0;
@@ -1336,8 +1336,15 @@ describe("AgentSession TTSR resume gate", () => {
 			name: "mock_edit",
 			arguments: { snippet: "let val = result.unwrap(" },
 		};
+		const mockEditTool: AgentTool = {
+			name: "mock_edit",
+			label: "Mock Edit",
+			description: "Applies a snippet",
+			parameters: type({ snippet: "string" }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "edit applied" }] }),
+		};
 
-		const makeToolCallMsg = (stopReason: "toolUse" | "aborted" = "toolUse"): AssistantMessage => ({
+		const makeToolCallMsg = (): AssistantMessage => ({
 			role: "assistant",
 			content: [toolCallContent],
 			api: "anthropic-messages",
@@ -1351,33 +1358,19 @@ describe("AgentSession TTSR resume gate", () => {
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason,
+			stopReason: "toolUse",
 			timestamp: Date.now(),
 		});
 
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: (_model, _context, options) => {
+			initialState: { model, systemPrompt: ["Test"], tools: [mockEditTool] },
+			streamFn: () => {
 				streamCallCount++;
 				const stream = new AssistantMessageEventStream();
-				const signal = options?.signal;
 				if (streamCallCount === 1) {
 					queueMicrotask(() => {
 						const partial = makeToolCallMsg();
-						if (signal) {
-							signal.addEventListener(
-								"abort",
-								() => {
-									stream.push({
-										type: "error",
-										reason: "aborted",
-										error: makeToolCallMsg("aborted"),
-									});
-								},
-								{ once: true },
-							);
-						}
 						stream.push({ type: "start", partial });
 						stream.push({ type: "toolcall_start", contentIndex: 0, partial });
 						stream.push({
@@ -1386,11 +1379,8 @@ describe("AgentSession TTSR resume gate", () => {
 							delta: 'let val = result.unwrap("oops")',
 							partial,
 						});
-						// The TTSR abort placeholder is only minted for tool calls that reached
-						// `toolcall_end`: the agent loop drops incomplete tool calls from an
-						// aborted turn (partial args are unsafe to replay). Complete the call
-						// before the rule-driven abort fires so the labeled placeholder survives.
 						stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: toolCallContent, partial });
+						stream.push({ type: "done", reason: "toolUse", message: makeToolCallMsg() });
 					});
 				} else {
 					pushContinuationStream(stream, () => {});
@@ -1420,25 +1410,24 @@ describe("AgentSession TTSR resume gate", () => {
 				? (toolResult.message.content.find((part): part is { type: "text"; text: string } => part.type === "text")
 						?.text ?? "")
 				: "";
-		expect(text).toContain("Tool execution was aborted: TTSR matched rule: no-unwrap");
+		// The match refuses this call with the rule and its correction; it is not
+		// a synthetic abort of the assistant turn.
+		expect(text).toContain("TTSR matched rule: no-unwrap");
+		expect(text).toContain("Do not use .unwrap()");
+		expect(text).not.toContain("Tool execution was aborted");
 		expect(text).not.toContain("Request was aborted");
 
-		// The persisted aborted assistant turn must not render as an error on
-		// resume/`/tree`/rebuild: TTSR interruption is control flow, so AgentSession
-		// stamps the SilentAbort flag and `shouldRenderAbortReason` returns false.
 		const abortedAssistant = sessionManager
 			.getEntries()
 			.find(
 				entry =>
-					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "aborted",
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.stopReason === "aborted",
 			);
-		expect(abortedAssistant?.type).toBe("message");
-		if (abortedAssistant?.type === "message" && abortedAssistant.message.role === "assistant") {
-			expect(shouldRenderAbortReason(abortedAssistant.message)).toBe(false);
-		}
+		expect(abortedAssistant).toBeUndefined();
 	});
-
-	it("labels only the matching aborted tool placeholder with the TTSR rule reason", async () => {
+	it("refuses only the matching tool call, so the sibling tool call runs", async () => {
 		collapseSchedulerSettleDelays();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		let streamCallCount = 0;
@@ -1464,8 +1453,22 @@ describe("AgentSession TTSR resume gate", () => {
 			name: "mock_edit",
 			arguments: { snippet: "let val = result.unwrap(" },
 		};
+		const readTool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Reads a path",
+			parameters: type({ path: "string" }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "read content" }] }),
+		};
+		const mockEditTool: AgentTool = {
+			name: "mock_edit",
+			label: "Mock Edit",
+			description: "Applies a snippet",
+			parameters: type({ snippet: "string" }),
+			execute: async () => ({ content: [{ type: "text" as const, text: "edit applied" }] }),
+		};
 
-		const makeToolCallMsg = (stopReason: "toolUse" | "aborted" = "toolUse"): AssistantMessage => ({
+		const makeToolCallMsg = (): AssistantMessage => ({
 			role: "assistant",
 			content: [readToolCallContent, matchedToolCallContent],
 			api: "anthropic-messages",
@@ -1479,33 +1482,19 @@ describe("AgentSession TTSR resume gate", () => {
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason,
+			stopReason: "toolUse",
 			timestamp: Date.now(),
 		});
 
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: (_model, _context, options) => {
+			initialState: { model, systemPrompt: ["Test"], tools: [readTool, mockEditTool] },
+			streamFn: () => {
 				streamCallCount++;
 				const stream = new AssistantMessageEventStream();
-				const signal = options?.signal;
 				if (streamCallCount === 1) {
 					queueMicrotask(() => {
 						const partial = makeToolCallMsg();
-						if (signal) {
-							signal.addEventListener(
-								"abort",
-								() => {
-									stream.push({
-										type: "error",
-										reason: "aborted",
-										error: makeToolCallMsg("aborted"),
-									});
-								},
-								{ once: true },
-							);
-						}
 						stream.push({ type: "start", partial });
 						stream.push({ type: "toolcall_start", contentIndex: 1, partial });
 						stream.push({
@@ -1514,12 +1503,9 @@ describe("AgentSession TTSR resume gate", () => {
 							delta: 'let val = result.unwrap("oops")',
 							partial,
 						});
-						// The abort placeholder is only minted for tool calls that reached
-						// `toolcall_end`: the agent loop drops incomplete tool calls from an
-						// aborted turn (partial args are unsafe to replay). Complete the
-						// innocent read before the rule-driven abort fires so its placeholder
-						// survives and can carry the neutral sibling label.
 						stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: readToolCallContent, partial });
+						stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: matchedToolCallContent, partial });
+						stream.push({ type: "done", reason: "toolUse", message: makeToolCallMsg() });
 					});
 				} else {
 					pushContinuationStream(stream, () => {});
@@ -1545,16 +1531,18 @@ describe("AgentSession TTSR resume gate", () => {
 				.find(message => message.toolCallId === toolCallId)
 				?.content.find((part): part is { type: "text"; text: string } => part.type === "text")?.text ?? "";
 
-		const readText = toolResultText(readToolCallContent.id);
-		expect(readText).toContain("Tool execution was aborted: TTSR interrupt on another tool call");
-		expect(readText).not.toContain("TTSR matched rule: no-unwrap");
-		// The matching call never reached `toolcall_end`, so the loop drops it from
-		// the aborted turn (partial args are unsafe to replay) and no placeholder is
-		// minted. The rule label for a completed matching call is covered by the
-		// single-call test above.
-		expect(toolResultText(matchedToolCallContent.id)).toBe("");
-	});
+		// The sibling executes and returns its own content, not a synthetic abort.
+		const readResult = toolResults.find(message => message.toolCallId === readToolCallContent.id);
+		expect(readResult).toBeDefined();
+		expect((readResult?.details as { __synthetic?: boolean } | undefined)?.__synthetic).not.toBe(true);
+		expect(toolResultText(readToolCallContent.id)).toBe("read content");
 
+		// Only the matching call is refused, with the rule and its correction.
+		const matchedText = toolResultText(matchedToolCallContent.id);
+		expect(matchedText).toContain("TTSR matched rule: no-unwrap");
+		expect(matchedText).not.toContain("Tool execution was aborted");
+		expect(matchedText).not.toContain("Tool was not executed");
+	});
 	it("does not join text across an assistant message boundary while a message_start handler stalls", async () => {
 		// Two assistant responses inside ONE agent turn: a Harmony leak in the first
 		// response makes the loop abort it and stream again without a new turn_start
@@ -2198,11 +2186,20 @@ describe("AgentSession TTSR resume gate", () => {
 			expect(toolResults).toHaveLength(1);
 			for (const id of toolCalls) expect(toolResults.filter(result => result.toolCallId === id)).toHaveLength(1);
 			if (interruptMode === "always") {
-				const aborted = agent.state.messages.find(
-					message => message.role === "assistant" && message.stopReason === "aborted",
-				);
-				if (aborted?.role !== "assistant") throw new Error("Expected aborted assistant turn");
-				expect(isUserInterruptAbort(aborted)).toBe(false);
+				// The write is refused as a per-call block; the assistant turn is not aborted.
+				const blocked = toolResults[0];
+				if (!blocked) throw new Error("Expected a blocked tool result");
+				const blockedText = blocked.content
+					.filter((part): part is { type: "text"; text: string } => part.type === "text")
+					.map(part => part.text)
+					.join("\n");
+				expect(blockedText).toContain("TTSR matched rule: no-console");
+				expect(blockedText).not.toContain("Tool execution was aborted");
+				expect(
+					agent.state.messages.some(
+						message => message.role === "assistant" && message.stopReason === "aborted",
+					),
+				).toBe(false);
 			}
 
 			expect(await Bun.file(target).exists()).toBe(interruptMode === "never");
