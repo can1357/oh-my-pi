@@ -1213,7 +1213,8 @@ describe("native stylesheets", () => {
 		const h = await mount(() => ({ main: () => (shown() ? <el tag="div" class="g" /> : null) }), {
 			features: ["blobs", "styles"],
 		});
-		const sheets = () => (h.tern.sent("s") as { name: string }[]).filter(sheet => sheet.name === "test-graph");
+		const sheets = () =>
+			(h.tern.sent("s") as { sf: string; name: string; css: string }[]).filter(sheet => sheet.name === "test-graph");
 		expect(sheets()).toEqual([{ sf: "s:t", name: "test-graph", css: ".g{color:red}" }]);
 		h.run(() => shown.set(true));
 		expect(sheets()).toHaveLength(1);
