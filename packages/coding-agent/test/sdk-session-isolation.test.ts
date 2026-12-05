@@ -15,7 +15,6 @@ import * as secrets from "@oh-my-pi/pi-coding-agent/secrets";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { getSessionsDir, removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getActiveProfile, getConfigRootDir, setProfile } from "@oh-my-pi/pi-utils/dirs";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -238,22 +237,55 @@ describe("createAgentSession session storage isolation", () => {
 		expect(registry.get("revived-worker")).toBeUndefined();
 	});
 
-	it("suspends the exact Vibe owner scope before global lifecycle teardown", async () => {
-		VibeSessionRegistry.resetGlobalForTests();
-		const { options } = setup();
-		const { session } = await createAgentSession(options());
-		const suspend = vi.spyOn(VibeSessionRegistry.global(), "suspendScope");
-		const lifecycleDispose = vi.spyOn(AgentLifecycleManager.global(), "dispose");
-		const parentSessionId = session.sessionManager.getSessionId();
-		const parentSessionFile = session.sessionManager.getSessionFile();
+	it("closing one SDK session releases its adopted workers without closing another project's workers", async () => {
+		const a = setup();
+		const b = setup();
+		const registry = AgentRegistry.global();
+		const lifecycle = AgentLifecycleManager.global();
+		const sessions: AgentSession[] = [];
+		async function open(project: typeof a, opts: Partial<CreateAgentSessionOptions>) {
+			const { session } = await createAgentSession(
+				project.options({
+					bindProcessState: false,
+					sessionManager: SessionManager.inMemory(project.cwd),
+					...opts,
+				}),
+			);
+			sessions.push(session);
+			return session;
+		}
+		async function adopt(project: typeof a, parent: AgentSession, parentId: string, id: string) {
+			const worker = await open(project, {
+				...subagent(registry, id, id),
+				parentAgentId: parentId,
+				rootSessionId: parent.sessionId,
+			});
+			registry.setStatus(id, "idle", worker);
+			lifecycle.adopt(id, { idleTtlMs: 0 }, worker);
+			expect(await lifecycle.ensureLive(id)).toBe(worker);
+			return worker;
+		}
+		try {
+			const aSession = await open(a, { agentId: "sdk-close-a" });
+			const bSession = await open(b, { agentId: "sdk-close-b" });
+			const aWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-worker");
+			const bWorker = await adopt(b, bSession, "sdk-close-b", "sdk-close-b-worker");
+			expect(await aSession.newSession()).toBe(true);
+			const currentAWorker = await adopt(a, aSession, "sdk-close-a", "sdk-close-a-current-worker");
 
-		await session.dispose();
+			await aSession.dispose();
 
-		expect(suspend).toHaveBeenCalledWith(
-			{ ownerId: "Main", parentSessionId, parentSessionFile },
-			session.asyncJobManager,
-		);
-		expect(suspend.mock.invocationCallOrder[0]).toBeLessThan(lifecycleDispose.mock.invocationCallOrder[0]);
+			expect(aWorker.isDisposed).toBe(true);
+			expect(currentAWorker.isDisposed).toBe(true);
+			expect(bSession.isDisposed).toBe(false);
+			expect(bWorker.isDisposed).toBe(false);
+			expect(await lifecycle.ensureLive("sdk-close-b-worker")).toBe(bWorker);
+
+			await bSession.dispose();
+			expect(bWorker.isDisposed).toBe(true);
+		} finally {
+			for (const session of sessions.reverse()) await session.dispose();
+		}
 	});
 
 	it("wires the discovered TTSR manager into the created session", async () => {
