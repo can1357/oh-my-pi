@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Lexer, Marked, type Token, type TokenizerExtension, type TokenizerThis } from "../src/marked";
+import { listMayContinueAt } from "../src/marked-list";
 import goldens from "./fixtures/marked/goldens.json";
 
 type Shaped = { type: string; raw: string; tokens?: Shaped[]; loose?: boolean; href?: string; text?: string };
@@ -73,6 +74,18 @@ describe("marked compatibility", () => {
 		["lead\n   \n     deeper code\n", "paragraph(lead\n   \n) code(     deeper code\n)"],
 	])("keeps the block boundary shape for %j", (source, expected) => {
 		expect(ser(Lexer.lex(source), false)).toBe(expected);
+	});
+
+	test.each([
+		["- a\n\n", "  + b", true],
+		["  1. a\n\n", "  2) b", false],
+	] as const)("only freezes %j before %j when incremental lexing preserves the list", (prefix, tail, mayContinue) => {
+		const source = prefix + tail;
+		const head = Lexer.lex(prefix);
+		const continuation = listMayContinueAt(source, prefix.length, head[0]!.raw);
+		expect(continuation).toBe(mayContinue);
+		if (!continuation) expect([...head, ...Lexer.lex(tail)]).toEqual([...Lexer.lex(source)]);
+		else expect(Lexer.lex(source).map(token => token.type)).toEqual(["list"]);
 	});
 
 	test("runs block and inline tokenizer/renderer extensions", () => {

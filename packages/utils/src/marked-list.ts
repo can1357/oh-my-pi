@@ -1,33 +1,25 @@
 /**
- * List-continuation grammar of `@oh-my-pi/pi-utils/marked`, for streaming
- * renderers that freeze a lexed prefix at blank-line boundaries (TUI and
- * collab web).
+ * List-continuation guard for streaming Markdown renderers that freeze a
+ * lexed prefix at blank-line boundaries (TUI and collab web).
  *
- * marked's list tokenizer (Tokenizer.list, marked v18) continues a list across
- * blank lines only when the remaining source matches
- * `listItemRegex(marker)` = `^( {0,3}${marker})((?:[\t ][^\n]*)?(?:\n|$))`,
- * where `marker` is the exact bullet char for unordered lists (`\${char}`) or
- * 1-9 digits plus the exact delimiter for ordered lists (`\d{1,9}\${delim}`).
- * The marker is derived from the list's FIRST item (`n = t[1].trim()`), which
- * sits at the start of a top-level list token's raw.
+ * The block lexer may absorb an indented line into the last list item,
+ * regardless of its marker. At or below the indentation of the first item,
+ * only a compatible marker (the same bullet or ordered delimiter) can
+ * continue the list.
  */
 
-/** A list's marker, read from the start of its raw: bullet in group 1, ordered delimiter in group 2. */
-const LIST_MARKER_RE = /^ {0,3}(?:([*+-])|\d{1,9}([.)]))/;
+/** The list's first item's indentation and either its bullet or its ordered delimiter. */
+const LIST_MARKER_RE = /^( {0,3})(?:([*+-])|\d{1,9}([.)]))/;
 
 /**
- * Whether a same-marker item could still continue the list `listRaw` at
- * `tailStart` (directly after the blank line ending the list), now or after
- * any append to `text`.
+ * Whether the normalized source at `tailStart` (after the blank line ending
+ * `listRaw`) could still continue that list, now or after any append.
  *
  * Streaming-freeze equivalence invariant: lex(prefix) ++ lex(tail) must equal
  * lex(full text) for the current text and every append-only extension of it,
- * because a frozen prefix is sticky. At a blank-line cut directly after a
- * top-level `list` token, the only construct that can straddle the cut is a
- * continuation item of that list: marked consumed the blank line into the last
- * item's raw and re-ran `listItemRegex` at exactly `tailStart`, merging a
- * same-marker item into one renumbered loose list. The cut is safe only when
- * that regex can NEVER match at `tailStart`, no matter what is appended later.
+ * because a frozen prefix is sticky. For a list, an append could extend its
+ * final item with indented content or add another compatible item, turning
+ * what looked like a block separator into part of a single loose list.
  *
  * Append-only growth means "closed" may only be concluded from a present
  * character that contradicts every possible continuation (tail "1x" can never
@@ -44,10 +36,10 @@ export function listMayContinueAt(text: string, tailStart: number, listRaw: stri
 	if (marker === null) return true; // unrecognized list shape — stay conservative
 	const n = text.length;
 	let i = tailStart;
-	// `listItemRegex` allows up to 3 leading spaces.
-	while (i < n && i - tailStart < 3 && text.charCodeAt(i) === 0x20 /* space */) i++;
-	if (i >= n) return true;
-	const bullet = marker[1];
+	const parentIndent = marker[1]!.length;
+	while (i - tailStart < parentIndent && text.charCodeAt(i) === 0x20 /* space */) i++;
+	if (i >= n || text.charCodeAt(i) === 0x20 /* more indented than the list */) return true;
+	const bullet = marker[2];
 	if (bullet !== undefined) {
 		if (text[i] !== bullet) return false; // wrong marker char — closed forever
 		i++;
@@ -62,7 +54,7 @@ export function listMayContinueAt(text: string, tailStart: number, listRaw: stri
 		}
 		if (digits === 0 || digits > 9) return false; // no digit run / too long — closed forever
 		if (i >= n) return true; // delimiter (or more digits) may still arrive
-		if (text[i] !== marker[2]) return false; // wrong delimiter — closed forever
+		if (text[i] !== marker[3]) return false; // wrong delimiter — closed forever
 		i++;
 	}
 	// After the marker: `(?:[\t ][^\n]*)?(?:\n|$)` — tab/space + anything, a

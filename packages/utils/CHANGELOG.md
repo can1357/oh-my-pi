@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the streaming Markdown freeze guard misclassifying nested lists with different markers ([#21627](https://github.com/can1357/oh-my-pi/pull/21627) by [@dogac-fal](https://github.com/dogac-fal)).
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
