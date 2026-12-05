@@ -44,6 +44,8 @@ export interface SessionGraphProps {
 	readonly selected: () => string | undefined;
 	/** A click picks the session, a double-click resumes it. */
 	readonly onPick: (path: string, activate: boolean) => void;
+	/** Split rows take clicks too (a split is a point to go to, as in `/tree` and `/rewind`). */
+	readonly pickSplits?: boolean;
 }
 
 /** The lane pieces of one row: rails past it, its node with the line into and out of it, and the forks it opens. */
@@ -86,9 +88,9 @@ export function SessionGraph(props: SessionGraphProps): JSXNode {
 						<el
 							key={`session-${row.id}`}
 							tag="div"
-							class={`sg-row c${node % GRAPH_COLORS}${row.split ? " split" : row.path === selected ? " sel" : ""}`}
+							class={`sg-row c${node % GRAPH_COLORS}${row.split ? " split" : ""}${row.split && props.pickSplits ? " pick" : ""}${row.path === selected ? " sel" : ""}`}
 							title={row.detail ? `${row.title} · ${row.detail}` : row.title}
-							{...(row.split
+							{...(row.split && !props.pickSplits
 								? {}
 								: {
 										actions: { click: PICK_ACT, dblclick: RESUME_ACT },

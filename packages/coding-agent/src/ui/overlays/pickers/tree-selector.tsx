@@ -785,20 +785,29 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				}}
 				onAction={(act, event) => onAction(act, event.value)}
 			>
+				{graphPane}
 				{preview}
 			</picker>
 		</col>
 	);
 
 	/**
-	 * The Branches tab in Tern: the conversation's lane graph (as `/resume`'s fork graph draws it), the selected
-	 * row highlighted; a click selects a row, a double click switches to it.
+	 * In Tern, above the preview on every tab: the conversation's lane graph (as `/resume`'s fork graph draws it),
+	 * the row of the selected entry's branch highlighted; a click selects a row, a double click switches to it.
 	 */
-	function branchGraph(): JSXNode {
+	function graphPane(): JSXNode {
+		if (branches.length < 2 || !nativeSupports("el") || !nativeFeature("styles")) return null;
+		const branchIds = new Set(branches.map(row => row.node.entry.id));
+		/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
+		const rowOf = (id: string | null): string | undefined => {
+			for (let at = id === null ? undefined : nodeById.get(id); at; at = orderedChildren(at)[0])
+				if (branchIds.has(at.entry.id)) return at.entry.id;
+			return undefined;
+		};
 		return (
 			<SessionGraph
 				rows={() =>
-					visible().map(row => {
+					(filter() === "branches" ? visible() : branches).map(row => {
 						const facts = row.branch!;
 						return {
 							id: row.node.entry.id,
@@ -812,7 +821,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 						};
 					})
 				}
-				selected={() => selected() ?? undefined}
+				selected={() => (filter() === "branches" ? (selected() ?? undefined) : rowOf(selected()))}
+				pickSplits
 				onPick={(id, activate) => {
 					anchor.set(id);
 					if (activate) confirm(false);
@@ -830,7 +840,6 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				<text spans={[{ t: "Empty to remove", s: "muted" }]} />,
 				<input text={editor.line.text} cursor={editor.line.cursor} prompt="> " sendable={false} />,
 			];
-		if (filter() === "branches" && nativeSupports("el") && nativeFeature("styles")) return branchGraph();
 		const id = selected();
 		const row = rows.find(r => r.node.entry.id === id);
 		if (!row) return null;

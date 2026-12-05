@@ -1,0 +1,24 @@
+/*
+ * The rewind page's map of branches (`session-graph.css` draws its rows): a card held at the right edge over
+ * the transcript, so the map stays in sight while the turns scroll under it. A click outlines a point of the
+ * current branch, a double click rewinds there.
+ */
+.rw-map {
+	position: fixed;
+	top: 56px;
+	right: 16px;
+	z-index: 5;
+	width: min(440px, 36vw);
+	max-height: calc(100vh - 220px);
+	overflow: auto;
+	padding: 6px 4px;
+	border-radius: 10px;
+	background: var(--bg, Canvas);
+	border: 1px solid rgb(127 127 127 / 22%);
+	box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+}
+.rw-map-head {
+	padding: 2px 10px 4px;
+	font-size: 12px;
+	color: var(--t3, inherit);
+}

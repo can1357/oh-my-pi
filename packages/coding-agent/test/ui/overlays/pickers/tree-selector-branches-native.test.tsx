@@ -28,7 +28,13 @@ test("in a Tern with program stylesheets, the Branches tab draws the conversatio
 	);
 	// One graph row per split and branch end: a regression shows only the picker's own tree rails.
 	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(3);
-	// A double click on a branch end switches to it.
+	// A double click on a branch end switches to it; a split takes clicks too, switching to where it parts.
 	ui.click("el", `session-${table.entry.id}`, "dblclick");
 	expect(picked).toHaveBeenLastCalledWith(table.entry.id, { summarize: false });
+	ui.click("el", `session-${fork.entry.id}`, "dblclick");
+	expect(picked).toHaveBeenLastCalledWith(fork.entry.id, { summarize: false });
+	// The entry tabs keep the graph beside their list: a regression shows it on Branches only.
+	ui.type("\x1bd");
+	expect(ui.node("picker").p.tab).toBe("default");
+	expect(ui.children(ui.node("el", "graph-rows"))).toHaveLength(3);
 });
