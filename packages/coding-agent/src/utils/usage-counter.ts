@@ -19,7 +19,8 @@ import { AgentStorage, frecencyWeight, type UsageKind, type UsageStat } from "..
 
 /** Process-wide usage stats for one {@link UsageKind}, keyed by `Name`. */
 export class UsageCounter<Name extends string = string> {
-	#stats: Record<string, UsageStat> = {};
+	// A Map, not an object: command names come from extensions, and `__proto__` must stay an ordinary key.
+	#stats = new Map<string, UsageStat>();
 	#storage: AgentStorage | undefined;
 	#loadPromise: Promise<void> | undefined;
 
@@ -32,11 +33,14 @@ export class UsageCounter<Name extends string = string> {
 				const opened = await AgentStorage.open();
 				const persisted = opened.listUsage(this.kind);
 				// Keep hits recorded while the load was in flight.
-				for (const name in this.#stats) {
-					const hits = this.#stats[name]!;
-					const stat = (persisted[name] ??= { count: 0, frecency: 0 });
-					stat.count += hits.count;
-					stat.frecency += hits.frecency;
+				for (const [name, hits] of this.#stats) {
+					const stat = persisted.get(name);
+					if (stat) {
+						stat.count += hits.count;
+						stat.frecency += hits.frecency;
+					} else {
+						persisted.set(name, hits);
+					}
 				}
 				this.#stats = persisted;
 				this.#storage = opened;
@@ -49,19 +53,24 @@ export class UsageCounter<Name extends string = string> {
 
 	/** Total uses of `name`. */
 	get(name: Name): number {
-		return this.#stats[name]?.count ?? 0;
+		return this.#stats.get(name)?.count ?? 0;
 	}
 
 	/** Recency-weighted uses of `name`; only meaningful compared against other names. */
 	frecency(name: Name): number {
-		return this.#stats[name]?.frecency ?? 0;
+		return this.#stats.get(name)?.frecency ?? 0;
 	}
 
 	/** Record one use; persists when the counter is loaded. */
 	record(name: Name): void {
-		const stat = (this.#stats[name] ??= { count: 0, frecency: 0 });
-		stat.count++;
-		stat.frecency += frecencyWeight(Date.now() / 1000);
+		const weight = frecencyWeight(Date.now() / 1000);
+		const stat = this.#stats.get(name);
+		if (stat) {
+			stat.count++;
+			stat.frecency += weight;
+		} else {
+			this.#stats.set(name, { count: 1, frecency: weight });
+		}
 		this.#storage?.recordUsage(this.kind, name);
 	}
 }

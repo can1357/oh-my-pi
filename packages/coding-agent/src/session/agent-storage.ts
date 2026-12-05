@@ -164,7 +164,10 @@ export type UsageKind = (typeof USAGE_KINDS)[number];
 const USAGE_KINDS = ["command", "hint"] as const;
 
 /** Prepared statements for one `<kind>_usage` table. */
-type UsageStatements = { upsert: Statement; list: Statement };
+type UsageStatements = { record: (name: string, weight: number) => void; list: Statement };
+
+/** Persisted `<kind>_usage` row. `count - frecency_count` uses came from pre-v7 writers and are missing from `frecency`. */
+type UsageRow = { count: number; last_used_at: number; frecency: number; frecency_count: number };
 
 /** One counter key's persisted usage. */
 export interface UsageStat {
@@ -187,6 +190,11 @@ const FRECENCY_EPOCH_SEC = 1_767_225_600;
  */
 export function frecencyWeight(epochSec: number): number {
 	return 2 ** ((epochSec - FRECENCY_EPOCH_SEC) / FRECENCY_HALF_LIFE_SEC);
+}
+
+/** Frecency of the uses pre-v7 writers counted without weighting, treated as happening at the last use. */
+function uncountedFrecency(row: UsageRow): number {
+	return row.count > row.frecency_count ? (row.count - row.frecency_count) * frecencyWeight(row.last_used_at) : 0;
 }
 
 type AgentConnection = {
@@ -337,8 +345,8 @@ ON CONFLICT(model_key) DO UPDATE SET
 					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
 				),
 				usage: {
-					command: this.#prepareUsageStatements(prepare, "command"),
-					hint: this.#prepareUsageStatements(prepare, "hint"),
+					command: this.#prepareUsageStatements(db, prepare, "command"),
+					hint: this.#prepareUsageStatements(db, prepare, "hint"),
 				},
 				releaseRegistration: registerSqliteQuarantineRelease(this.#dbPath, () => this.#detach(false)),
 			};
@@ -353,14 +361,23 @@ ON CONFLICT(model_key) DO UPDATE SET
 		}
 	};
 
-	#prepareUsageStatements(prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
+	#prepareUsageStatements(db: Database, prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
 		const table = `${kind}_usage`;
+		const select = prepare(`SELECT count, last_used_at, frecency, frecency_count FROM ${table} WHERE name = ?`);
+		const fold = prepare(`UPDATE ${table} SET frecency = frecency + ?, frecency_count = count WHERE name = ?`);
+		const upsert = prepare(
+			`INSERT INTO ${table} (name, count, last_used_at, frecency, frecency_count) VALUES (?, 1, ${SQLITE_NOW_EPOCH}, ?, 1)
+ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}, frecency = ${table}.frecency + excluded.frecency, frecency_count = ${table}.frecency_count + 1`,
+		);
+		// Fold uses from pre-v7 writers in before this write moves `last_used_at` past them.
+		const record = db.transaction((name: string, weight: number) => {
+			const row = select.get(name) as UsageRow | null;
+			if (row && row.count > row.frecency_count) fold.run(uncountedFrecency(row), name);
+			upsert.run(name, weight);
+		});
 		return {
-			upsert: prepare(
-				`INSERT INTO ${table} (name, count, last_used_at, frecency) VALUES (?, 1, ${SQLITE_NOW_EPOCH}, ?)
-ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}, frecency = ${table}.frecency + excluded.frecency`,
-			),
-			list: prepare(`SELECT name, count, frecency FROM ${table}`),
+			record: (name, weight) => record.immediate(name, weight),
+			list: prepare(`SELECT name, count, last_used_at, frecency, frecency_count FROM ${table}`),
 		};
 	}
 
@@ -517,16 +534,22 @@ CREATE TABLE settings (
 		}
 	}
 
-	/** v6 → v7: add `frecency` to the usage tables, seeding each row as if every use happened at its last use. */
+	/**
+	 * v6 → v7: add frecency to the usage tables, seeding each row as if every use happened
+	 * at its last use. Uses a still-running v6 window records afterwards stay outside
+	 * `frecency_count` and are folded in later; see {@link uncountedFrecency}.
+	 */
 	#migrateUsageFrecency(db: Database): void {
 		const migrate = db.transaction(() => {
 			for (const kind of USAGE_KINDS) {
 				const table = `${kind}_usage`;
 				db.run(`ALTER TABLE ${table} ADD COLUMN frecency REAL NOT NULL DEFAULT 0`);
-				using rowsStmt = db.prepare(`SELECT name, count, last_used_at FROM ${table}`);
-				using updateStmt = db.prepare(`UPDATE ${table} SET frecency = ? WHERE name = ?`);
-				const rows = rowsStmt.all() as Array<{ name: string; count: number; last_used_at: number }>;
-				for (const row of rows) updateStmt.run(row.count * frecencyWeight(row.last_used_at), row.name);
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_count INTEGER NOT NULL DEFAULT 0`);
+				using rowsStmt = db.prepare(`SELECT name, count, last_used_at, frecency, frecency_count FROM ${table}`);
+				using foldStmt = db.prepare(`UPDATE ${table} SET frecency = ?, frecency_count = count WHERE name = ?`);
+				for (const row of rowsStmt.all() as Array<{ name: string } & UsageRow>) {
+					foldStmt.run(uncountedFrecency(row), row.name);
+				}
 			}
 		});
 		migrate();
@@ -728,7 +751,7 @@ FROM model_usage_legacy
 	 */
 	recordUsage(kind: UsageKind, name: string): void {
 		try {
-			this.#connection.usage[kind].upsert.run(name, frecencyWeight(Date.now() / 1000));
+			this.#connection.usage[kind].record(name, frecencyWeight(Date.now() / 1000));
 		} catch (error) {
 			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
 		}
@@ -757,15 +780,17 @@ FROM model_usage_legacy
 	 * Gets usage stats of one kind; empty when the read fails.
 	 * @returns Counter key → use count and frecency
 	 */
-	listUsage(kind: UsageKind): Record<string, UsageStat> {
+	listUsage(kind: UsageKind): Map<string, UsageStat> {
 		try {
-			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageStat>;
-			const stats: Record<string, UsageStat> = {};
-			for (const row of rows) stats[row.name] = { count: row.count, frecency: row.frecency };
+			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageRow>;
+			const stats = new Map<string, UsageStat>();
+			for (const row of rows) {
+				stats.set(row.name, { count: row.count, frecency: row.frecency + uncountedFrecency(row) });
+			}
 			return stats;
 		} catch (error) {
 			logger.warn("AgentStorage failed to list usage", { kind, error: String(error) });
-			return {};
+			return new Map();
 		}
 	}
 
