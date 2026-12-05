@@ -7,6 +7,7 @@ import {
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -22,6 +23,7 @@ import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types"
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { isCustomMessageContent } from "./transcript/messages";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -67,19 +69,27 @@ function correctedPromptTokens(assistant: AssistantMessage): number {
 export const kRequestImagePlaceholder = Symbol("request-image-placeholder");
 
 /**
- * Whether `message` holds an image: in its content, a `!` run's terminal output, an `@file` mention or a
- * snapcompact archive.
+ * Whether `message` holds an image its request sends: in its content, a `!` run's terminal output, an `@file`
+ * mention or a snapcompact archive. A row `convertToLlm` leaves out of the request, kept out of context or with
+ * content that is not text or blocks, holds none.
  */
 function holdsImage(message: AgentMessage): boolean {
 	switch (message.role) {
-		case "user":
-		case "developer":
 		case "custom":
 		case "hookMessage":
+			// The guards `convertToLlm` applies before it sends such a row.
+			if (message.role === "custom" && message.excludeFromContext) return false;
+			return (
+				isCustomMessageContent(message.content) &&
+				typeof message.content !== "string" &&
+				message.content.some(isImageBlock)
+			);
+		case "user":
+		case "developer":
 		case "toolResult":
-			return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+			return Array.isArray(message.content) && message.content.some(isImageBlock);
 		case "bashExecution":
-			return (message.images?.length ?? 0) > 0;
+			return !message.excludeFromContext && (message.images?.length ?? 0) > 0;
 		case "fileMention":
 			return message.files.some(file => file.image !== undefined);
 		case "compactionSummary":

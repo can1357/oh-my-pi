@@ -11,6 +11,7 @@ import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
 import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" with { type: "text" };
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
+import fileMentionPrompt from "./prompts/file-mention.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
 export interface CustomMessage<T = unknown> {
@@ -132,7 +133,7 @@ export function renderHandoffSummaryContext(summary: string): string {
  * count follows the wrapper the request carries.
  */
 export function wrapFileMention(path: string, content: string): string {
-	return `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
+	return prompt.render(fileMentionPrompt, { path, content });
 }
 
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {

@@ -14,7 +14,12 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { Agent } from "../src/agent";
 import type { SessionMessageEntry } from "../src/compaction/entries";
-import { convertMessageToLlm, type CustomMessage, createCompactionSummaryMessage } from "../src/compaction/messages";
+import {
+	convertMessageToLlm,
+	type CustomMessage,
+	createCompactionSummaryMessage,
+	wrapFileMention,
+} from "../src/compaction/messages";
 import { applyShakeRegions, collectShakeRegions, RESCUE_SHAKE_CONFIG } from "../src/compaction/shake";
 import { Tokenizer, tokenizerEncodingForModel } from "../src/tokenizer";
 import type { AgentMessage } from "../src/types";
@@ -283,6 +288,25 @@ describe("countMessage of what the request carries instead", () => {
 
 		expect(tokenizer.countMessage(withImage)).toBe(tokenizer.countMessage(asSent));
 		expect(tokenizer.countMessage(archived)).toBe(tokenizer.countMessage(summary) + tokenizer.countTokens(NOTICE));
+	});
+});
+
+// Contract: an `@file` mention sends each file's path and content, unchanged, in a
+// `<file>` wrapper with the content on the lines between its tags; `countMessage`
+// counts the same text. A wrapper that escaped, trimmed or re-laid either value
+// changed what the model read of the file.
+describe("wrapFileMention", () => {
+	test.each([
+		["text content", "src/a.ts", "export const a = 1;", '<file path="src/a.ts">\nexport const a = 1;\n</file>'],
+		["empty content", "empty.txt", "", '<file path="empty.txt">\n</file>'],
+		[
+			"template syntax, markup and blank edge lines",
+			'docs/{{ x }}{% if y %}<b>"\n',
+			"\n{% raw %}<tag>{{ x }}  \n\n",
+			'<file path="docs/{{ x }}{% if y %}<b>"\n">\n\n{% raw %}<tag>{{ x }}  \n\n\n</file>',
+		],
+	])("sends %s verbatim", (_case, path, content, sent) => {
+		expect(wrapFileMention(path, content)).toBe(sent);
 	});
 });
 

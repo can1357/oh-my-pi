@@ -23,6 +23,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import {
 	type BashExecutionMessage,
+	type CustomMessage,
 	convertToLlm,
 	type FileMentionMessage,
 	type PythonExecutionMessage,
@@ -185,7 +186,7 @@ describe("the session's token count follows its image policy", () => {
 	 */
 	async function createImagePolicySession(
 		vision: Model = getBundledModel("anthropic", "claude-sonnet-4-5"),
-		saved: Message[] = [],
+		saved: Array<Message | CustomMessage | BashExecutionMessage> = [],
 	) {
 		const tempDir = TempDir.createSync("@pi-image-policy-count-");
 		cleanups.push(() => tempDir.removeSync());
@@ -391,6 +392,54 @@ describe("the session's token count follows its image policy", () => {
 		cfgImagesBlockImages.override(textOnly.settings, true);
 		expect(textOnly.session.getContextUsage()?.tokens).toBeGreaterThanOrEqual(providerPrompt);
 	}, 30_000);
+
+	// The request leaves out a row kept out of context, and a stored custom row
+	// whose content is neither text nor blocks, so none of them sends an image.
+	// Read as holding one, it replaced the reply's usage with the local count
+	// once `images.blockImages` changed; a custom row with null content threw.
+	it.each<[string, CustomMessage | BashExecutionMessage]>([
+		[
+			"a stored custom message with null content",
+			JSON.parse('{"role":"custom","customType":"note","content":null,"display":false,"timestamp":1}'),
+		],
+		[
+			"a custom message kept out of context",
+			{
+				role: "custom",
+				customType: "note",
+				content: [{ type: "text", text: "A screenshot shown to the user, never sent to the model." }, PIXEL],
+				display: true,
+				excludeFromContext: true,
+				timestamp: 1,
+			},
+		],
+		["a ! run kept out of context", bashRun({ images: [PIXEL], excludeFromContext: true, timestamp: 1 })],
+	])(
+		"keeps anchoring on provider usage under another image policy past %s",
+		async (_case, row) => {
+			const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const providerPrompt = 50_000;
+			const { session, settings, countedLocally } = await createImagePolicySession(vision, [
+				row,
+				{ role: "user", content: "What is in this file?", timestamp: 2 },
+				{
+					...providerReply(vision, providerPrompt),
+					contextSnapshot: {
+						promptTokens: providerPrompt,
+						nonMessageTokens: 0,
+						compactionEpoch: 0,
+						imagePlaceholder: null,
+					},
+				},
+			]);
+
+			expect(convertToLlm([row])).toEqual([]);
+			cfgImagesBlockImages.override(settings, true);
+			expect(countedLocally()).toBeLessThan(providerPrompt);
+			expect(session.getContextUsage()?.tokens).toBeGreaterThanOrEqual(providerPrompt);
+		},
+		30_000,
+	);
 
 	// The reply was saved under the setting read then, not the one its request
 	// was converted under: turned on while the request was in flight, it marked
