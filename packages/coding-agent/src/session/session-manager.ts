@@ -978,12 +978,24 @@ export type ReadonlySessionManager = Pick<
 >;
 
 /**
- * This process's ownership claim on one session (file storage only). `release` is unset while
- * another live process holds the session, and once the claim was given up.
+ * Opaque handle for an ownership claim detached during a transactional switch (see
+ * {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
+ * and {@link SessionManager.restoreSessionClaim}).
  */
 export interface SessionClaimHandle {
 	readonly sessionId: string;
+}
+
+/**
+ * This process's ownership claim on one session (file storage only). `release` is unset while
+ * another live process holds the session, and once the claim was given up. `refs` counts
+ * `#sessionClaim` plus every unsettled switch handle in `#switchClaims` that shares it, so a
+ * nested switch leaving a reloaded session keeps the lease alive across the outer reload's commit.
+ */
+interface OwnedSessionClaim {
+	readonly sessionId: string;
 	release: (() => void) | undefined;
+	refs: number;
 }
 
 interface SessionManagerStateSnapshot {
@@ -1288,14 +1300,15 @@ export class SessionManager {
 	 * `release` is unset while another live process holds the session, and
 	 * after {@link close} gave the claim up.
 	 */
-	#sessionClaim: SessionClaimHandle | undefined;
+	#sessionClaim: OwnedSessionClaim | undefined;
 	/**
 	 * The outgoing sessions' claims that switches in flight hold, one handle per switch (see
 	 * {@link takeSessionClaim}), each until {@link commitSessionClaim} or {@link restoreSessionClaim}
-	 * settles it; a switch started while another runs holds its own. {@link close} gives them all up,
-	 * so a manager closed in the middle of a switch keeps no lease.
+	 * settles it; a switch started while another runs holds a handle of its own, sharing the live
+	 * claim when it leaves a session an outer switch already detached. {@link close} gives them all
+	 * up, so a manager closed in the middle of a switch keeps no lease.
 	 */
-	readonly #switchClaims = new Set<SessionClaimHandle>();
+	readonly #switchClaims = new Map<SessionClaimHandle, OwnedSessionClaim>();
 	/**
 	 * The background artifact copy a move or branch to `sessionFile` started (see
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
@@ -1401,13 +1414,14 @@ export class SessionManager {
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
 		const current = this.#sessionClaim;
 		if (current?.sessionId === sessionId && current.release) return;
-		if (current && current.sessionId !== sessionId) current.release?.();
+		SessionManager.#releaseClaimRef(current);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
 		// moves this session to a sibling instead of appending into that journal.
 		this.#sessionClaim = {
 			sessionId,
 			release: this.#storage.claimSession(sessionId, sessionFile, options) ?? undefined,
+			refs: 1,
 		};
 	}
 
@@ -2719,35 +2733,54 @@ export class SessionManager {
 	/**
 	 * Detach the current session's ownership lease without releasing its OS lock, so a
 	 * transactional switch (`AgentSession.switchSession`) can hold the outgoing lease until
-	 * commit and restore it on rollback with no gap another process could claim. The switch
-	 * passes the returned handle back to {@link commitSessionClaim} or {@link restoreSessionClaim}.
+	 * commit and restore it on rollback with no gap another process could claim. When an outer
+	 * switch already detached a live claim for the current session (for example, a nested switch
+	 * started from a same-session reload), this switch shares that claim via a handle of its own.
+	 * The switch passes the returned handle back to {@link commitSessionClaim} or
+	 * {@link restoreSessionClaim}.
 	 */
 	takeSessionClaim(): SessionClaimHandle | undefined {
-		const claim = this.#sessionClaim;
-		this.#sessionClaim = undefined;
-		if (claim) this.#switchClaims.add(claim);
-		return claim;
+		let claim = this.#sessionClaim;
+		if (claim) {
+			this.#sessionClaim = undefined;
+			if (!claim.release) {
+				SessionManager.#releaseClaimRef(claim);
+				claim = undefined;
+			}
+		}
+		if (!claim && !this.#released) {
+			for (const active of this.#switchClaims.values()) {
+				if (active.sessionId === this.#sessionId && active.release) {
+					active.refs++;
+					claim = active;
+					break;
+				}
+			}
+		}
+		if (!claim) return undefined;
+		const handle: SessionClaimHandle = { sessionId: claim.sessionId };
+		this.#switchClaims.set(handle, claim);
+		return handle;
 	}
 
 	/**
-	 * Finalize a claim {@link takeSessionClaim} detached once its switch commits: releases the
-	 * previous session's lease when switching to another session, or retains it across a
-	 * same-session reload without duplicating its holder count. On a sealed manager (a dispose
-	 * ran during the switch) it is released either way: nothing would close it again.
+	 * Finalize a claim {@link takeSessionClaim} detached once its switch commits: releases this
+	 * switch's reference when switching to another session (releasing the OS lock once no other
+	 * holder remains), or retains the claim across a same-session reload without duplicating its
+	 * holder count. On a sealed manager (a dispose ran during the switch) this reference is
+	 * released either way: nothing would close it again.
 	 */
 	commitSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
 		if (!previousClaim) return;
+		const claim = this.#switchClaims.get(previousClaim);
+		if (!claim) return;
 		this.#switchClaims.delete(previousClaim);
-		if (
-			!this.#released &&
-			previousClaim.release &&
-			previousClaim.sessionId === this.#sessionId &&
-			!this.#sessionClaim?.release
-		) {
-			this.#sessionClaim = previousClaim;
+		if (!this.#released && claim.release && claim.sessionId === this.#sessionId && !this.#sessionClaim?.release) {
+			SessionManager.#releaseClaimRef(this.#sessionClaim);
+			this.#sessionClaim = claim;
 			return;
 		}
-		SessionManager.#giveUpClaim(previousClaim);
+		SessionManager.#releaseClaimRef(claim);
 	}
 
 	/**
@@ -2756,15 +2789,30 @@ export class SessionManager {
 	 * manager (a dispose ran during the switch) the outgoing claim is released, not restored.
 	 */
 	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
+		const claim = previousClaim ? this.#switchClaims.get(previousClaim) : undefined;
 		if (previousClaim) this.#switchClaims.delete(previousClaim);
-		SessionManager.#giveUpClaim(this.#sessionClaim);
-		if (this.#released) SessionManager.#giveUpClaim(previousClaim);
-		this.#sessionClaim = previousClaim;
+		SessionManager.#releaseClaimRef(this.#sessionClaim);
+		this.#sessionClaim = undefined;
+		if (!claim) return;
+		if (this.#released) {
+			SessionManager.#releaseClaimRef(claim);
+			return;
+		}
+		this.#sessionClaim = claim;
 	}
 
-	/** Release `claim`'s lease and mark it given up, so no later path releases it again. */
-	static #giveUpClaim(claim: SessionClaimHandle | undefined): void {
+	/** Drop one reference to `claim`, releasing its OS lease once the last holder settles. */
+	static #releaseClaimRef(claim: OwnedSessionClaim | undefined): void {
+		if (!claim || claim.refs <= 0) return;
+		if (--claim.refs > 0) return;
+		claim.release?.();
+		claim.release = undefined;
+	}
+
+	/** Release `claim`'s OS lease at once regardless of remaining references (used by {@link close}). */
+	static #giveUpClaim(claim: OwnedSessionClaim | undefined): void {
 		if (!claim) return;
+		claim.refs = 0;
 		claim.release?.();
 		claim.release = undefined;
 	}
@@ -2836,7 +2884,7 @@ export class SessionManager {
 
 		// A switch gives up the previous file only once the target has loaded with a valid header.
 		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
-		this.#sessionClaim?.release?.();
+		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
@@ -3426,7 +3474,8 @@ export class SessionManager {
 		// Closing gives up this process's ownership claims, those that switches in flight hold
 		// included; a later write reclaims the session.
 		SessionManager.#giveUpClaim(this.#sessionClaim);
-		for (const claim of this.#switchClaims) SessionManager.#giveUpClaim(claim);
+		this.#sessionClaim = undefined;
+		for (const claim of this.#switchClaims.values()) SessionManager.#giveUpClaim(claim);
 		this.#switchClaims.clear();
 		// A prior `flushSync` can self-conflict with this manager's own
 		// unconfirmed deferred publish; drain despite the latch so that
