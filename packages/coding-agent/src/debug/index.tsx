@@ -279,6 +279,7 @@ export class DebugTools {
 					agents: await snapshotAgents(),
 					cpuProfile,
 					workProfile: getWorkProfile(30),
+					obfuscator: this.#host.session.obfuscator,
 				});
 			});
 			this.#present(reportLines("Performance report saved", result));
@@ -310,6 +311,7 @@ export class DebugTools {
 					sessionFile: await this.#viewSessionFile(),
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
+					obfuscator: this.#host.session.obfuscator,
 				}),
 			);
 			this.#present(reportLines("Report bundle saved", result));
@@ -328,6 +330,7 @@ export class DebugTools {
 					settings: this.#resolvedSettings(),
 					agents: await snapshotAgents(),
 					memoryStats,
+					obfuscator: this.#host.session.obfuscator,
 				});
 			});
 			this.#present([

@@ -572,7 +572,9 @@ export class CommandController {
 		if (customShare) {
 			const tmpFile = path.join(os.tmpdir(), `${Snowflake.next()}.html`);
 			try {
-				await this.ctx.session.exportToHtml(tmpFile);
+				await this.ctx.session.exportToHtml(tmpFile, false, {
+					obfuscator: cfgShareRedactSecrets.get(this.ctx.settings) ? this.ctx.session.obfuscator : undefined,
+				});
 				const result = await customShare.fn(tmpFile);
 				if (loader.signal.aborted) return;
 				restoreEditor();
