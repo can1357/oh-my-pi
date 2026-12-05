@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as os from "node:os";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -241,18 +242,54 @@ describe("InputController keybinding setup", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
-		const t = createContext();
-		deliverPastesToComposer(t);
-		const pasted = nextCall(t.fn.shell.paste);
-		const controller = new InputController(t.ctx);
-		const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
-		controller.setupKeyHandlers();
+	it("attaches an image path an enhanced text paste delivers to the composer, as pasted", async () => {
+		// Lookup (`resolveReadPath`) tries each as written first, then shell-unescaped: in the Windows
+		// paths a `\` before `#`, `,` or `(` is a separator, not an escape.
+		for (const pasted of [
+			"/tmp/Screenshot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png",
+			"~/Desktop/Shot\\,\\ 1.png",
+			"C:\\Photos\\#2026\\,draft\\shot.png",
+			"C:/Photos\\#2026\\shot.png",
+			"\\\\server\\share\\(old)\\shot.png",
+			"//server/share\\#2026\\shot.png",
+			"C:\\\\Photos\\\\My\\ Shot.png",
+			".\\shots\\,draft\\image.png",
+			"..\\shots\\#draft\\image.png",
+			"./shots\\,draft\\image.png",
+			"/shots\\#draft\\image.png",
+			"shots\\,draft\\image.png",
+			"\\shots\\,draft\\image.png",
+			"shots\\,draft.png",
+		]) {
+			const t = createContext();
+			deliverPastesToComposer(t);
+			const delivered = nextCall(t.fn.shell.paste);
+			const controller = new InputController(t.ctx);
+			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+			controller.setupKeyHandlers();
 
-		enhancedTextPaste(t, "/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png");
-		await pasted;
-		expect(attach).toHaveBeenCalledWith("/tmp/Screenshot 2026-10-19 at 14.25.32.png");
-		expect(t.editor.text()).toBe("");
+			enhancedTextPaste(t, pasted);
+			await delivered;
+			expect(attach).toHaveBeenCalledWith(pasted);
+			expect(t.editor.text()).toBe("");
+		}
+	});
+
+	it("keeps a bare shell-escaped name an enhanced text paste delivers as text", async () => {
+		// Only shell-metacharacter escapes here: no `\` stays behind to mark a Windows separator.
+		for (const pasted of ["Shot\\ 1.png", "Shot\\ \\(1\\).png"]) {
+			const t = createContext();
+			deliverPastesToComposer(t);
+			const delivered = nextCall(t.fn.shell.paste);
+			const controller = new InputController(t.ctx);
+			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+			controller.setupKeyHandlers();
+
+			enhancedTextPaste(t, pasted);
+			await delivered;
+			expect(attach).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe(pasted);
+		}
 	});
 
 	it("collapses a large enhanced text paste into the chip a bracketed paste makes", async () => {
@@ -574,13 +611,18 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		await new InputController(byPath.ctx).handleImagePathPaste(imagePath);
 		expect(byPath.attachedSource()).toBe(imagePath);
 
+		const commaPath = await writePng("Shot 2026-12-02, at 1.28.04 PM.png");
+		const byEscapedPath = createPrompt({ acceptImages: true });
+		await new InputController(byEscapedPath.ctx).handleImagePathPaste(commaPath.replace(/[ ,]/g, "\\$&"));
+		expect(byEscapedPath.attachedSource()).toBe(commaPath);
+
 		const enhanced = createPrompt({ acceptImages: true });
 		const attached = nextCall(enhanced.attachImage);
 		new InputController(enhanced.ctx).setupKeyHandlers();
 		enhancedImagePaste(enhanced);
 		await attached;
 
-		for (const t of [clip, byPath, enhanced]) {
+		for (const t of [clip, byPath, byEscapedPath, enhanced]) {
 			expect(t.editor.pendingImages).toHaveLength(0);
 			expect(t.editor.text()).toBe("");
 		}
@@ -641,6 +683,11 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(t.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
 		// The missing path is never pasted as text.
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringMatching(/^Image not found at /));
+		// A missing shell-escaped path reads as pasted, not with its escapes turned into `/`.
+		await controller.handleImagePathPaste(`${os.homedir()}/Desktop/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png`);
+		expect(t.ctx.showStatus).toHaveBeenLastCalledWith(
+			"Image not found at ~/Desktop/Shot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png",
+		);
 		expect(t.fn.shell.paste).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages).toHaveLength(0);
 	});

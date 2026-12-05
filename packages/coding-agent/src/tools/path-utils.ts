@@ -56,9 +56,22 @@ function tryCurlyQuoteVariant(filePath: string): string {
 	return filePath.replace(/'/g, "\u2019");
 }
 
+/**
+ * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
+ * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
+ */
+const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
+
+/**
+ * Shell-unescaped form of the raw `filePath` (`\\Shot\,draft.png` → `\Shot,draft.png`), read before
+ * resolution collapses a doubled `\\`. It is tried only after the literal path, so a `\` that is a Windows
+ * separator (`shots\,draft\image.png`) still names the literal file when that exists. A spelling that
+ * unescapes into an internal URL (`local\:/image.png` → `local:/image.png`) has no filesystem form to try.
+ */
 function tryShellEscapedPath(filePath: string): string {
-	if (!filePath.includes("\\") || !filePath.includes("/")) return filePath;
-	return filePath.replace(/\\([ \t"'(){}[\]])/g, "$1");
+	if (!filePath.includes("\\")) return filePath;
+	const unescaped = filePath.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
+	return isInternalUrlPath(unescaped) ? filePath : unescaped;
 }
 
 function fileExistsSync(filePath: string): boolean {
@@ -1298,17 +1311,19 @@ export async function partitionExistingPaths(
 }
 
 /**
- * Paths {@link resolveReadPath} tries, in order: the cwd-resolved path and its
- * shell-unescaped form, then each one's macOS filename variants (AM/PM narrow
- * no-break space, NFD, curly quote, NFD + curly quote).
+ * Paths {@link resolveReadPath} tries, in order: `filePath` and its shell-unescaped form, each resolved
+ * with `resolve`, then each one's macOS filename variants (AM/PM narrow no-break space, NFD, curly quote,
+ * NFD + curly quote).
  *
  * The variants apply on every platform: a file copied from macOS keeps its
  * NFD/curly bytes wherever it lands.
  */
-function* readPathCandidates(resolved: string): Generator<string> {
-	const shellEscapedVariant = tryShellEscapedPath(resolved);
-	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
-	yield* baseCandidates;
+export function* readPathCandidates(filePath: string, resolve: (filePath: string) => string): Generator<string> {
+	const resolved = resolve(filePath);
+	yield resolved;
+	const shellEscapedVariant = tryShellEscapedPath(filePath);
+	const baseCandidates = shellEscapedVariant !== filePath ? [resolved, resolve(shellEscapedVariant)] : [resolved];
+	if (baseCandidates.length > 1) yield baseCandidates[1];
 	for (const baseCandidate of baseCandidates) {
 		const amPmVariant = tryMacOSScreenshotPath(baseCandidate);
 		if (amPmVariant !== baseCandidate) yield amPmVariant;
@@ -1331,20 +1346,20 @@ function* readPathCandidates(resolved: string): Generator<string> {
  * server died) stalls this call, not the event loop and the TUI's input.
  */
 export async function resolveReadPath(filePath: string, cwd: string): Promise<string> {
-	const resolved = resolveToCwd(filePath, cwd);
-	for (const candidate of readPathCandidates(resolved)) {
+	const resolve = (candidate: string) => resolveToCwd(candidate, cwd);
+	for (const candidate of readPathCandidates(filePath, resolve)) {
 		if (await fileExists(candidate)) return candidate;
 	}
-	return resolved;
+	return resolve(filePath);
 }
 
 /** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
 function resolveReadPathSync(filePath: string, cwd: string): string {
-	const resolved = resolveToCwd(filePath, cwd);
-	for (const candidate of readPathCandidates(resolved)) {
+	const resolve = (candidate: string) => resolveToCwd(candidate, cwd);
+	for (const candidate of readPathCandidates(filePath, resolve)) {
 		if (fileExistsSync(candidate)) return candidate;
 	}
-	return resolved;
+	return resolve(filePath);
 }
 
 const WORKSPACE_SUFFIX_TIMEOUT_MS = 5000;
