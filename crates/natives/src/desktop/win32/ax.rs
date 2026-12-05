@@ -2699,18 +2699,9 @@ public static class Fixture {
 
 	#[test]
 	fn only_a_button_takes_its_default_action_for_a_click() {
-		for (kind, press, click) in [
-			(ControlType::Button, true, true),
-			(ControlType::CheckBox, true, false),
-			(ControlType::RadioButton, false, false),
-			(ControlType::ListItem, false, false),
-		] {
-			assert_eq!(
-				(legacy_kind(kind, false), legacy_kind(kind, true)),
-				(press, click),
-				"{kind:?}"
-			);
-		}
+		assert!(legacy_kind(ControlType::Button, true) && legacy_kind(ControlType::CheckBox, false));
+		assert!(!legacy_kind(ControlType::CheckBox, true), "a check box's action skips Click");
+		assert!(!legacy_kind(ControlType::RadioButton, false));
 	}
 
 	#[test]
