@@ -2,6 +2,101 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `DesktopCapabilities.displayCount` is now `displayCount?: number`, absent while the backend cannot tell how many displays it can use; it was always a number ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed stale native addon caches never being reclaimed on Linux hosts running a systemd user session, such as most desktops and WSL
+- Fixed Wayland `capabilities()` reporting zero displays before the first capture; the count is now absent until known ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` takeovers starting while you type, so your keys went into the target: a takeover now waits until the session has had no input for 5 s (pointer moves included) and you hold no mouse button or modifier, and returns `UserIntervened` with nothing sent if that does not come before the call's deadline; once started, a takeover still runs to the end if you type ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Wayland window screenshots on Hyprland and wlroots cropping the wrong pixels after a monitor was moved or rescaled while the screen share stayed open, and a coordinate check there swapping in a new share that could time out the next still-screen screenshot
+- Fixed Wayland screenshots of a still screen failing after 5 s with `PipeWire frame timed out` on Hyprland and the wlroots compositors sway, river, labwc and wayfire: on those compositors the screen share now stays open between screenshots and closes after 120 s without a screenshot or coordinate input. Other compositors, GNOME and KDE included, still open and close a share for each screenshot ([#19615](https://github.com/can1357/oh-my-pi/pull/19615) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `setValue` to set a WPF slider to a number in its range (at most 15 significant digits) or a combo box/list to the exact name of an exposed item, then read it back. The app must already be in front; these writes are refused behind other windows ([#20178](https://github.com/can1357/oh-my-pi/pull/20178) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows WPF `scroll` silently dropping posted wheel input: a WPF window in front with no Chromium/WebView2 child window scrolls the UI Automation scroll container under the point; other WPF scrolls throw `BackgroundUnavailable` with nothing sent, which the default background fallback reruns in takeover; a sent step whose movement cannot be read back throws `AxUnconfirmed`, and one that left the content in place throws `InputFailed` ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed non-finite desktop scroll deltas reaching platform input; WPF UI Automation scrolls now refuse requests outside the posted wheel's signed 16-bit range before sending any input ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` `press()` on a WPF button or check box behind other windows being refused: it now requests the control's default action without bringing the window forward; a check box changes state without running its `Click` handler ([#20179](https://github.com/can1357/oh-my-pi/pull/20179) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal no longer describes the text ([#21671](https://github.com/can1357/oh-my-pi/pull/21671) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+- Upgrading omp no longer removes extracted native addons still in use by older sessions. Idle caches are reclaimed on a later startup ([#21596](https://github.com/can1357/oh-my-pi/issues/21596)).
+
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
+
+### Added
+
+- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
+
+### Fixed
+
+- Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
+- Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- `TouchOwner` now receives file reports directly from `TouchSession`. `reportTouch()` and the JSON touch socket protocol have been removed.
+- `TouchSession` and `ShellFilesystem.onFileChange` now use the destination Git worktree’s ignore rules rather than the launch directory’s and skip writes outside Git worktrees. `resolveTouchScope()` and `TouchScope` have been removed; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
+- `resolveSnapcompactFont()` now returns a promise. Font lookup no longer blocks the caller, and the first lookup reads less font data ([#21366](https://github.com/can1357/oh-my-pi/issues/21366)).
+
+### Added
+
+- Windows native addons for x64 and ARM64, including the addon embedded in standalone `omp.exe`, now carry timestamped Authenticode signatures from Stencil Labs, Inc.
+- `PI_DISABLE_TIMEOUT_BUILTIN` makes the shell's `timeout` run the system binary instead of the built-in, like `PI_DISABLE_NOHUP_BUILTIN` does for `nohup` ([#21503](https://github.com/can1357/oh-my-pi/pull/21503) by [@koeria](https://github.com/koeria))
+- Hosts can pass a `ShellDeadline` as the `deadline` option to `Shell.run` and pause or resume it without counting paused time against the run.
+- `ShellFilesystem.onFileChange` now reports file changes made by programs launched from the shell: the entire process tree on Linux when seccomp tracking is available, and Python, Node.js, and Bun processes on other platforms via `PI_TOUCH_SOCK`. Hosts can use `TouchSession` to receive reports and `hasSeccompTracking()` to check availability.
+
+### Changed
+
+- Unlabeled edges in Mermaid flowcharts and state diagrams now take a straighter route when one is available at the same length ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed SIXEL table charts and other images with a transparent top edge appearing blank in Zellij ([#21524](https://github.com/can1357/oh-my-pi/issues/21524)).
+- The commit helper now honors `GIT_CONFIG_GLOBAL` for commit identity and hook configuration and runs hooks with the same `GIT_EXEC_PATH` and Git executable search order as `git commit`. This prevents affected formatter hooks from staging unselected files during selective commits ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926), [#21464](https://github.com/can1357/oh-my-pi/issues/21464)).
+- Fixed crashes and corrupted superscripts or subscripts after emphasized punctuation in `renderHtml` and `Reader` ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat)).
+- The built-in `sed` now treats escaped dollar signs and carets in regular expressions as literal characters rather than anchors ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
+- For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
+- On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
+- `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.4.1] - 2026-12-01
+
+### Breaking Changes
+
+- x64 platforms now ship one native addon built for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` to match the arm64 addons. The separate AVX2 build and the `PI_NATIVE_VARIANT` environment variable have been removed. This halves the linux-x64 package size.
+
+### Added
+
+- Added `ShellFilesystem.onAccess`, which reports how a shell run escalates its access: `read` (files read or directories listed), `write` (entries created, changed or removed) and `execute` (a program launched). Each kind is reported at most once.
+- Added `HighlightStream.preview()`, which highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Changed
+
+- `highlightCode` now supports about 220 grammars, covering bat's full set plus Stencil's. New languages include Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly.
+- Shell reads now keep at most 256 MiB. Reads of input that never ends, such as `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read`, now fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed sloppy-mode edit matcher digests starting with an internal marker when an edit uses `*** Find` headers. Rules that match an edit's content now see only the edit text.
+- Fixed `highlightCode` hanging and freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it. This could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as locked worktrees or ones whose relative `gitdir` points to an existing checkout ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree contains a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

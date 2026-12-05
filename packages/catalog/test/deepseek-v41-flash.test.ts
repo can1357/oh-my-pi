@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { resolveCascade } from "../src/compat/cascade";
+import { resolveCatalogPolicy } from "../src/compat/catalog-policy";
 import { Effort } from "../src/effort";
 import { getBundledModel } from "../src/models";
 
@@ -26,6 +27,15 @@ describe("DeepSeek V4.1 Flash", () => {
 		// Hosts serving the same id still run text-only V4.0 Flash weights.
 		expect(bundled("fireworks", "deepseek-v4-flash").compat.stripImageInput).toBe(true);
 		expect(bundled("deepseek", "deepseek-v4-pro").compat.stripImageInput).toBe(true);
+	});
+
+	test("DeepSeek's V4.0 Flash aliases read a snapcompact archive as text, as V4.1 Flash does", () => {
+		const textArchive = (provider: "deepseek" | "fireworks", id: string) =>
+			resolveCatalogPolicy(bundled(provider, id)).snapcompactTextArchive;
+		expect(textArchive("deepseek", "deepseek-v4-flash")).toBe(true);
+		expect(textArchive("deepseek", "deepseek-v4-flash-vision-exp")).toBe(true);
+		// The same id on a host still serving V4.0 Flash weights.
+		expect(textArchive("fireworks", "deepseek-v4-flash")).toBeUndefined();
 	});
 
 	test("publisher-namespaced ids keep the exemption", () => {

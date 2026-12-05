@@ -623,6 +623,40 @@ describe("buildOpenAiNativeHistory", () => {
 		]);
 		expect(JSON.stringify(items[0]?.content)).toContain("</thinking");
 	});
+
+	test("skips Chat Completions opaque reasoning envelopes when building Responses compaction history", () => {
+		const copilotModel: Model = {
+			...makeOpenAiModel({
+				id: "gemini-4-neon",
+				provider: "github-copilot",
+				baseUrl: "https://api.githubcopilot.com",
+				remoteCompaction: { enabled: true, api: "openai-responses" },
+			}),
+			api: "openai-completions",
+		};
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			content: [
+				{
+					type: "thinking",
+					thinking: "Check the file.",
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state" }),
+				},
+				{ type: "text", text: "Done." },
+			],
+			timestamp: Date.now(),
+			provider: copilotModel.provider,
+			model: copilotModel.id,
+			api: copilotModel.api,
+			usage: ZERO_USAGE,
+			stopReason: "stop",
+		};
+
+		const items = buildOpenAiNativeHistory([assistant], copilotModel);
+		expect(items).toHaveLength(1);
+		expect(items[0]).toMatchObject({ type: "message", role: "assistant" });
+		expect(items.every(item => typeof item.type === "string")).toBe(true);
+	});
 });
 
 describe("buildOpenAiNativeHistory call-id tracking", () => {
@@ -1421,6 +1455,55 @@ describe("Responses Lite remote compaction", () => {
 			expect(body.reasoning?.effort).toBe("none");
 		},
 	);
+
+	test("V2 compaction replays native Codex calls with a normal turn's statuses", async () => {
+		const model = makeCodexLiteModel({ useResponsesLite: false });
+		const systemPrompt = ["base instructions"];
+		const sessionId = "codex-status-session";
+		const callId = "call_status|fc_status";
+		const items = [
+			{ type: "reasoning", id: "rs_status", summary: [], encrypted_content: "enc_status" },
+			{
+				type: "function_call",
+				id: "fc_status",
+				call_id: "call_status",
+				name: "read",
+				arguments: "{}",
+				status: "completed",
+			},
+		];
+		const turn = assistantMsg([{ type: "toolCall", id: callId, name: "read", arguments: {} }], {
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			providerPayload: { type: "openaiResponsesHistory", provider: model.provider, dt: true, items },
+		});
+		const messages: Array<UserMessage | AssistantMessage | ToolResultMessage> = [
+			{ role: "user", content: "first user request", timestamp: 1 },
+			turn,
+			toolResultMsg(callId, [{ type: "text", text: "result" }]),
+			{ role: "user", content: "second user request", timestamp: 2 },
+		];
+		const normalBody = await buildTransformedCodexRequestBody(
+			model,
+			{ systemPrompt, messages },
+			{ sessionId, forceReasoningOff: true },
+		);
+		const { fetch, requests } = recordFetch();
+
+		await compact(
+			v2Preparation({ messagesToSummarize: messages.slice(0, 3), recentMessages: messages.slice(3) }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{ fetch, remoteSystemPrompt: systemPrompt, sessionId, thinkingLevel: ThinkingLevel.Off },
+		);
+
+		const { body } = requests[0]!;
+		expect(body.input).toContainEqual(expect.objectContaining({ type: "function_call", status: "completed" }));
+		expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
+	});
 
 	test("V2 compaction isolates its Lite WebSocket from the full Responses session", async () => {
 		const respond: CodexSocketResponder = (emit, request) => {

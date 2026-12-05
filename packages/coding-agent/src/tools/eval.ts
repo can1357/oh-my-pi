@@ -3,10 +3,11 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { ImageContent, ToolExample } from "@oh-my-pi/pi-ai";
 import { formatBackgroundNotice, formatExitCodeNotice, formatTimeoutClampNotice } from "./details/bash";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { deriveEvalJobSlug, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { jsBackend, pythonBackend } from "../eval";
 import type { ExecutorBackend, ExecutorBackendResult } from "../eval/backend";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
@@ -25,8 +26,16 @@ import {
 	type StatusEventLog,
 } from "./details/eval";
 import evalDescription from "../prompts/tools/eval.md" with { type: "text" };
+import evalLogOmittedNotice from "../prompts/tools/eval-log-omitted.md" with { type: "text" };
 import { type EvalToolDescriptionOptions, evalTemplateContext, getEvalDocTopics } from "./eval-doc-topics";
-import { DEFAULT_MAX_BYTES, findColumnCapped, OutputSink, type OutputSummary, TailBuffer } from "./streaming-output";
+import {
+	DEFAULT_MAX_BYTES,
+	findColumnCapped,
+	OutputSink,
+	type OutputSummary,
+	TailBuffer,
+	truncateTail,
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { canSpawnAtDepth } from "../task/types";
 import { webpExclusionForModel } from "../utils/image-input";
@@ -41,6 +50,7 @@ import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
+import { FileChanges } from "./file-changes";
 
 import {
 	cfgEvalAutoBackgroundEnabled,
@@ -60,6 +70,11 @@ const EVAL_LANGUAGES: Record<EvalLanguageToken, { runtime: string; name: string 
 	py: { runtime: '"py": Python', name: "Python" },
 	js: { runtime: '"js": Bun', name: "JavaScript" },
 };
+
+/** Whether a cell of the call read the session archive: the `archive` prelude leaves a status event per call. */
+function readsArchive(details: EvalToolDetails | undefined): boolean {
+	return details?.cells?.some(cell => cell.statusEvents?.some(event => event.op === "archive")) ?? false;
+}
 
 /** Join names as an English "or" list: ["A"]→"A", ["A","B"]→"A or B", 3+→"A, B, or C". */
 function joinWithOr(items: readonly string[]): string {
@@ -83,12 +98,12 @@ function evalTimeoutSchema(maxTimeout?: number) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	// The deadline an omitted `timeout` resolves to, after any configured ceiling.
 	const defaultTimeout = clampTimeout("eval", undefined, maxTimeout);
-	const configured =
+	const disabled =
 		maxTimeout !== undefined && maxTimeout > 0
-			? ` Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
-			: "";
+			? `0 means the ceiling. Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
+			: "0 disables it.";
 	return type("number").describe(
-		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; 0 disables it.${configured}`,
+		`Cell deadline in seconds (default ${defaultTimeout}); nonzero values clamp to ${min}–${max}; ${disabled}`,
 	);
 }
 
@@ -211,7 +226,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly approval = "exec" as const;
 	readonly loadMode = "essential";
 	readonly label = "Eval";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
@@ -341,13 +355,23 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		onUpdate?: AgentToolUpdateCallback,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<EvalToolDetails | undefined>> {
+		// Like a shell command, a cell follows the batch's earlier writes; it also follows earlier cells, since one
+		// kernel runs one foreground cell at a time in the order the model wrote them.
+		const earlier = earlierCalls(ctx, signal, call => call.name === "eval" || OBSERVED_BY.exec(call));
+		if (earlier) await earlier;
 		const result = await this.#execute(toolCallId, params, signal, onUpdate, ctx);
 		if (!this.session) return result;
 		// Output shaped by the session's Spotlight experiment no longer matches the sink's line ranges.
 		return shapeToolResult(
 			this.session,
 			toolCallId,
-			{ tool: "eval", command: params.code, source: params.code, exitCode: result.isError ? 1 : 0 },
+			{
+				tool: "eval",
+				command: params.code,
+				source: params.code,
+				exitCode: result.isError ? 1 : 0,
+				archive: readsArchive(result.details),
+			},
 			result,
 			signal,
 			{ dropTruncation: true },
@@ -373,8 +397,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
 		const language: EvalLanguage = params.language === "py" ? "python" : params.language;
 		// Bound backend discovery by the cell timeout too: a hung probe would otherwise wedge the turn (#9466).
+		// `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` caps it (#21164).
+		const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
 		const timeoutSec =
-			params.timeout === 0 ? 0 : clampTimeout("eval", params.timeout, cfgToolsMaxTimeout.get(session.settings));
+			params.timeout === 0 && !(maxTimeout > 0)
+				? 0
+				: clampTimeout("eval", params.timeout === 0 ? maxTimeout : params.timeout, maxTimeout);
 		const notice =
 			params.timeout !== undefined && params.timeout !== timeoutSec
 				? formatTimeoutClampNotice(params.timeout, timeoutSec)
@@ -480,6 +508,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 			},
 			{
+				slug: deriveEvalJobSlug(params.title, language),
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: !startBackgrounded,
 				intent: session.getToolCallIntent?.(toolCallId),
@@ -547,6 +576,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let liveChars: number | undefined = 0;
 		let updateTimer: NodeJS.Timeout | undefined;
 
+		const changes = new FileChanges();
 		/** Live snapshots copy the mutable parts; the final details hand them over. */
 		const buildDetails = (live: boolean): EvalToolDetails => {
 			const details: EvalToolDetails = {
@@ -631,6 +661,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						pushUpdate();
 						flushUpdate();
 					},
+					onFileChange: change => changes.add(change),
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
@@ -649,6 +680,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const cellStatus: StatusEventLog = {};
 			const cellViews: EvalViewEntry[] = [];
 			const imageNotes: string[] = [];
+			let loggedLines = 0;
 			for (const output of result.displayOutputs) {
 				if (output.type === "view") {
 					// Views only restyle text already in stdout; dropped ones still show as that text.
@@ -676,6 +708,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const dimensionNote = formatDimensionNote(resized);
 					if (dimensionNote) imageNotes.push(`image ${imageNotes.length + 1}: ${dimensionNote}`);
 				} else if (output.type === "status") {
+					if (output.event.op === "log") loggedLines++;
 					// Kept on the cell only: a call-level copy doubled every persisted event.
 					recordStatusEvent(cellStatus, resolveStatusEvent(output.event));
 				}
@@ -699,18 +732,32 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const { exitCode } = result;
 			const failed = result.cancelled || (exitCode !== 0 && exitCode !== undefined);
+			const aborted = failed && (result.cancelled || exitCode === undefined);
+			// The text around the log block: the timeout clamp notice and a cancelled cell's raw output (or "[aborted]")
+			// open the result, a nonzero exit's notice closes it.
+			const leading = aborted ? cellOutput || result.output || "[aborted]" : cellOutput;
+			const trailing = failed && !aborted && exitCode !== undefined ? formatExitCodeNotice(exitCode) : "";
+			// The log block gets what that text, and the blank line joining it to each side, leaves of the inline budget.
+			const logText =
+				loggedLines > 0
+					? formatLogLines(
+							cellStatus.statusEvents ?? [],
+							loggedLines,
+							DEFAULT_MAX_BYTES -
+								(notice ? Buffer.byteLength(notice, "utf-8") + 2 : 0) -
+								(leading ? Buffer.byteLength(leading, "utf-8") + 2 : 0) -
+								(trailing ? Buffer.byteLength(trailing, "utf-8") + 2 : 0),
+						)
+					: "";
 			let outputText: string;
 			if (failed) {
 				cellResult.status = "error";
-				outputText =
-					result.cancelled || exitCode === undefined
-						? cellOutput || result.output || "[aborted]"
-						: [cellOutput, formatExitCodeNotice(exitCode)].filter(Boolean).join("\n\n");
+				outputText = [leading, logText, trailing].filter(Boolean).join("\n\n");
 			} else {
 				if (cell.environmentChange && cell.environment) this.#environmentModes[backend.id] = cell.environment;
 				cellResult.status = "complete";
 				outputText =
-					cellOutput ||
+					[cellOutput, logText].filter(Boolean).join("\n\n") ||
 					(images.length > 0
 						? `(${images.length} image${images.length === 1 ? "" : "s"}; no text output)`
 						: "(no output)");
@@ -719,6 +766,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const summary = summarizeFinal(cellOutput, await finalizeOutput());
 			const details = buildDetails(false);
+			// Transcripts draw changed files only after the settled cell.
+			const changed = await changes.dispatches();
+			if (changed) details.changes = changed;
 			if (failed) details.isError = true;
 			return toolResult(details)
 				.content([{ type: "text", text: notice ? `${notice}\n\n${outputText}` : outputText }, ...images])
@@ -791,4 +841,26 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 		columnTruncatedRange: raw.columnTruncatedRange,
 		columnMax: raw.columnMax,
 	};
+}
+
+const LOG_BLOCK_HEADER = "log():";
+const LOG_BLOCK_OMITTED = prompt.render(evalLogOmittedNotice);
+
+/**
+ * The cell's `log()` lines, so the model reads what the user's status display shows, held to `budgetBytes`. When the
+ * budget or the bounded status log ({@link recordStatusEvent}) left lines out, the block keeps the newest that fit
+ * and says so. Printed text that leaves no room for that line leaves the lines on the user's display only, as on
+ * `main`.
+ */
+function formatLogLines(events: readonly EvalStatusEvent[], logged: number, budgetBytes: number): string {
+	const messages = events.filter(event => event.op === "log").map(event => sanitizeText(String(event.message ?? "")));
+	const body = messages.join("\n");
+	const whole = `${LOG_BLOCK_HEADER}\n${body}`;
+	if (messages.length === logged && Buffer.byteLength(whole, "utf-8") <= budgetBytes) return whole;
+	const marked = `${LOG_BLOCK_HEADER}\n${LOG_BLOCK_OMITTED}`;
+	// Room for kept lines after the newline that would precede them.
+	const room = budgetBytes - Buffer.byteLength(marked, "utf-8") - 1;
+	if (room < -1) return "";
+	const content = room > 0 ? truncateTail(body, { maxBytes: room, maxLines: Number.MAX_SAFE_INTEGER }).content : "";
+	return content ? `${marked}\n${content}` : marked;
 }

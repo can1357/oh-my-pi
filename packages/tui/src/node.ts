@@ -44,6 +44,8 @@ export interface UiHandlers {
 	onToggle?: (collapsed: boolean, event: Extract<UiEvent, { type: "toggle" }>) => void;
 	onSelect?: (item: string, event: Extract<UiEvent, { type: "select" }>) => void;
 	onActivate?: (item: string, event: Extract<UiEvent, { type: "activate" }>) => void;
+	/** A windowed picker asks for entries `from … to - 1` of its list (see `TspPickerProps.window`). */
+	onRange?: (from: number, to: number, event: Extract<UiEvent, { type: "range" }>) => void;
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
@@ -62,6 +64,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onToggle: true,
 	onSelect: true,
 	onActivate: true,
+	onRange: true,
 	onAction: true,
 	onChange: true,
 	onEdit: true,

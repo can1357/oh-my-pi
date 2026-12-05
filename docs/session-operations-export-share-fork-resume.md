@@ -392,7 +392,7 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
-- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
+- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), rebuilt agent messages, then `session_branch` with reason `"fork"`.
 - The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
 - `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
@@ -539,14 +539,17 @@ session's turn and every running subagent, foreground or background, are cut off
 rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
 the CLI. `restartArgv()` preserves launch configuration flags but strips original
 prompts/`@file` positionals and one-shot session selectors (`--session`,
-`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). It adds
-`--restore <session-file>` only when the session actually exists on disk, so the
+`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). The relaunch
+puts `--restore <session-file>` right after the command, only when the session
+actually exists on disk, so the
 new process goes on with what the teardown cut off exactly as it would after a
 crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
 session restarts fresh.
 
-POSIX uses process-image replacement when available. Windows or a failed exec
-falls back to spawning the replacement with inherited terminal streams.
+POSIX uses process-image replacement when available. On Windows, a launcher
+keeps the terminal attached and starts each replacement after the old
+interactive process exits. It returns the final process's exit status. A failed
+POSIX exec falls back to spawning with inherited terminal streams.
 
 ## How session switching actually mutates runtime state
 

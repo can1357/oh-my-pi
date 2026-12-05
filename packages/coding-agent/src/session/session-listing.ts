@@ -2,9 +2,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
-import { textContent } from "./transcript/transcript-entry";
+import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isUserRequestEntry, textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
+import type { FamilyTreeLeaf, FamilyTreeNode } from "../modes/view-model/overlays/session-families";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
@@ -12,10 +14,22 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
-import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
+import {
+	parseSessionForkTrigger,
+	parseSessionOrigin,
+	type SessionEntry,
+	type SessionForkTrigger,
+	type SessionOrigin,
+	resolveSessionLeafId,
+} from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
-import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
@@ -46,6 +60,14 @@ export interface SessionInfo {
 	origin?: SessionOrigin;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** What created this session from its parent (header `forkTrigger`). */
+	forkTrigger?: SessionForkTrigger;
+	/** Id of the session a rewind, edit or retry branches off in the conversation (header `branchOf`). */
+	branchOf?: string;
+	/** One-line excerpt of the last prompt in the tail window, when a status scan read it. */
+	lastPrompt?: string;
+	/** One-line excerpt of the text the last prompt got back, when a status scan read it. */
+	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
 	created: Date;
@@ -62,6 +84,12 @@ export interface SessionInfo {
 	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
 	 */
 	status?: SessionStatus;
+	/**
+	 * `provider/model` of the session's last persisted assistant reply. Unset
+	 * when the session never replied, when the listing read no tail window, or
+	 * when the reply lies outside it.
+	 */
+	model?: string;
 }
 
 export interface ResolvedSessionMatch {
@@ -117,7 +145,7 @@ function createSessionScanCache(): SessionScanCache {
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
 				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
-				chars += info.firstMessage.length;
+				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
 			// Approximate object, map, date and string overhead plus UTF-16 payloads.
@@ -193,14 +221,234 @@ export function sessionDisplayName(info: SessionInfo): string {
 	return `Untitled · ${time}`;
 }
 
+interface SessionTail {
+	status: SessionStatus;
+	model?: string;
+	lastPrompt?: string;
+	lastReply?: string;
+}
+
+/** Characters of the last prompt and reply a listing keeps: enough to tell sibling branches apart. */
+const LAST_EXCHANGE_CHARS = 240;
+
 /**
- * Derive a {@link SessionStatus} from a tail window of a session file. Entries are
- * newline-terminated on write, so within the window only the first line can be a
- * partial fragment — it simply fails to parse and is skipped. We walk backwards to
- * the last `message` entry and classify by its role / stop reason.
+ * The text of a message record's `content`, blocks joined by a space. Records are read unvalidated, so a
+ * malformed one (content missing, an object, non-text or null blocks) yields what text it has, or "", rather
+ * than throwing and hiding the whole session from the listing.
  */
-function deriveSessionStatus(suffix: string): SessionStatus {
-	if (!suffix) return "unknown";
+function recordText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return textContent(
+		content.filter(
+			(block): block is { type: "text"; text: string } => block?.type === "text" && typeof block.text === "string",
+		),
+		" ",
+	);
+}
+
+/**
+ * A family's conversation read from its members' files: the sessions' current paths merged by entry id (a fork
+ * copies the turns it keeps with their ids), so shared turns meet and each session's leaf ends a branch.
+ * Branches abandoned inside one session are not on its path and stay out.
+ */
+interface FamilyEntry {
+	readonly parentId: string | null;
+	/** One-line excerpt of a user request (a prompt). */
+	readonly prompt?: string;
+	/** One-line excerpt of an assistant reply's text. */
+	readonly reply?: string;
+	/** A step inside a turn: a tool call or its result, before the turn's final reply. */
+	readonly midTurn: boolean;
+	readonly children: string[];
+	/** Paths of the sessions whose current leaf this is. */
+	readonly ends: string[];
+}
+
+/**
+ * The conversation tree of a fork family (`paths`: its sessions, root first, then oldest first): where its
+ * branches part, each snapped to the user turn it lies in (splits within one turn merge), and where each
+ * session ended. Sessions ending on the same entry share one leaf. A session that cannot be read is left out;
+ * those sharing no turn with the first (a fork back to the start, a copy that renumbered its entries) part from it
+ * at a split before any prompt.
+ */
+export async function readFamilyTree(
+	paths: readonly string[],
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<FamilyTreeNode | undefined> {
+	const excerpt = (text: string): string | undefined =>
+		singleLine(stripControl(text)).trim().slice(0, LAST_EXCHANGE_CHARS) || undefined;
+	const files = await Promise.all(
+		paths.map(async path => {
+			const ordered: SessionEntry[] = [];
+			try {
+				await visitEntriesFromFile(
+					path,
+					entry => {
+						if (entry.type !== "session") ordered.push(entry);
+					},
+					storage,
+				);
+			} catch (err) {
+				logger.debug("Family session unreadable", { path, error: String(err) });
+				return undefined;
+			}
+			// The leaf a resume continues from, by the same rule as the session manager's load.
+			return {
+				path,
+				entries: new Map(ordered.map(entry => [entry.id, entry])),
+				leaf: resolveSessionLeafId(ordered),
+			};
+		}),
+	);
+	const nodes = new Map<string, FamilyEntry>();
+	const roots: string[] = [];
+	/** Sessions that went back before the first entry and sent nothing since: their path is empty. */
+	const empty: string[] = [];
+	for (const file of files) {
+		if (!file) continue;
+		if (file.leaf === null) {
+			empty.push(file.path);
+			continue;
+		}
+		const chain: SessionEntry[] = [];
+		for (let id: string | null = file.leaf; id !== null && chain.length <= file.entries.size;) {
+			const entry = file.entries.get(id);
+			if (!entry) break;
+			chain.push(entry);
+			id = entry.parentId;
+		}
+		chain.reverse();
+		let parent: FamilyEntry | undefined;
+		for (const entry of chain) {
+			let node = nodes.get(entry.id);
+			if (!node) {
+				const message = entry.type === "message" ? entry.message : undefined;
+				const request = isUserRequestEntry(entry)
+					? recordText(
+							message
+								? "content" in message
+									? message.content
+									: undefined
+								: "content" in entry
+									? entry.content
+									: undefined,
+						)
+					: undefined;
+				node = {
+					parentId: entry.parentId,
+					prompt: request === undefined ? undefined : excerpt(request),
+					reply: message?.role === "assistant" ? excerpt(recordText(message.content)) : undefined,
+					midTurn:
+						message?.role === "toolResult" || (message?.role === "assistant" && message.stopReason === "toolUse"),
+					children: [],
+					ends: [],
+				};
+				nodes.set(entry.id, node);
+				if (!parent) roots.push(entry.id);
+			}
+			if (parent && !parent.children.includes(entry.id)) parent.children.push(entry.id);
+			parent = node;
+		}
+		parent?.ends.push(file.path);
+	}
+
+	/** The closest prompt at or above `id`. */
+	const above = (id: string): string | undefined => exchangeAt(id).prompt;
+	/** The last exchange at `id`: the closest prompt at or above it, and the reply to it, if one came yet. */
+	const exchangeAt = (id: string): { prompt?: string; reply?: string } => {
+		let reply: string | undefined;
+		for (let at: string | null = id; at !== null;) {
+			const node = nodes.get(at);
+			if (!node) break;
+			if (node.prompt !== undefined) return { prompt: node.prompt, ...(reply !== undefined ? { reply } : {}) };
+			reply ??= node.reply;
+			at = node.parentId;
+		}
+		return reply !== undefined ? { reply } : {};
+	};
+	/** Walks a branch down from `start` to where it ends or parts: the first prompt and newest reply on the way. */
+	const follow = (start: string): { end: string; first?: string; ownReply?: string } => {
+		let first: string | undefined;
+		let ownReply: string | undefined;
+		for (let id = start; ;) {
+			const node = nodes.get(id)!;
+			first ??= node.prompt;
+			if (node.reply !== undefined) ownReply = node.reply;
+			if (node.children.length !== 1 || node.ends.length > 0) return { end: id, first, ownReply };
+			id = node.children[0]!;
+		}
+	};
+	const leafAt = (id: string, branch: { first?: string; ownReply?: string }, midTurn: boolean): FamilyTreeLeaf => {
+		// A leaf ending on a pending prompt has no reply yet: never the turn's before it.
+		const last = exchangeAt(id);
+		return {
+			kind: "leaf",
+			sessions: nodes.get(id)!.ends,
+			...(branch.first !== undefined ? { first: branch.first } : {}),
+			...(branch.ownReply !== undefined ? { ownReply: branch.ownReply } : {}),
+			...(last.prompt !== undefined ? { lastPrompt: last.prompt } : {}),
+			...(last.reply !== undefined ? { reply: last.reply } : {}),
+			midTurn,
+		};
+	};
+	/** The branches leaving `id`, splits later in the same turn folded in, and a leaf for sessions ending at it. */
+	const branches = (id: string): FamilyTreeNode[] => {
+		const node = nodes.get(id)!;
+		const out: FamilyTreeNode[] = [];
+		for (const child of node.children) {
+			const branch = follow(child);
+			const end = nodes.get(branch.end)!;
+			if (end.children.length === 0) out.push(leafAt(branch.end, branch, node.midTurn));
+			else if (branch.first === undefined) out.push(...branches(branch.end));
+			else {
+				const prompt = above(branch.end);
+				out.push({
+					kind: "split",
+					...(prompt !== undefined ? { prompt } : {}),
+					...(branch.first !== prompt ? { from: branch.first } : {}),
+					children: branches(branch.end),
+				});
+			}
+		}
+		if (node.ends.length > 0) out.push(leafAt(id, {}, node.midTurn));
+		return out;
+	};
+	const top = (root: string): FamilyTreeNode => {
+		const branch = follow(root);
+		if (nodes.get(branch.end)!.children.length === 0) return leafAt(branch.end, branch, false);
+		const prompt = above(branch.end);
+		return { kind: "split", ...(prompt !== undefined ? { prompt } : {}), children: branches(branch.end) };
+	};
+	const [main, ...others] = [
+		...roots.map(top),
+		...(empty.length > 0 ? [{ kind: "leaf", sessions: empty, midTurn: false } satisfies FamilyTreeLeaf] : []),
+	];
+	if (!main) return undefined;
+	// Branches sharing no turn with the first (a fork back to the start, a copy that renumbered its entries)
+	// part from it before any prompt.
+	return others.length === 0 ? main : { kind: "split", children: [main, ...others] };
+}
+
+/**
+ * Derive {@link SessionStatus}, the newest assistant reply's `provider/model`, and the last
+ * prompt with the text of its reply (each a {@link LAST_EXCHANGE_CHARS} excerpt) from
+ * a tail window of a session file. Entries are newline-terminated on write, so within
+ * the window only the first line can be a partial fragment — it fails to parse and is
+ * skipped. An assistant reply without an identity leaves the model unknown; nothing
+ * older stands in for it.
+ */
+function deriveSessionTail(suffix: string): SessionTail {
+	const tail: SessionTail = { status: "unknown" };
+	let statusFound = false;
+	let modelFound = false;
+	if (!suffix) return tail;
+	// Transcript text reaches the terminal row and the search haystack: strip controls
+	// whole (C1 and escape payloads included), not just C0 as sanitizeSessionName does.
+	const excerpt = (content: unknown): string | undefined => {
+		const text = singleLine(stripControl(recordText(content))).trim();
+		return text ? text.slice(0, LAST_EXCHANGE_CHARS) : undefined;
+	};
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
@@ -208,22 +456,51 @@ function deriveSessionStatus(suffix: string): SessionStatus {
 		// cheaply rejects blank lines and the leading partial fragment without
 		// attempting to parse a multi-KB tail of a truncated line.
 		if (line.charCodeAt(0) !== 123) continue;
+		// Past the newest reply only the last prompt (and a text reply, when the newest had none) is wanted:
+		// skip tool results and the like unparsed.
+		if (
+			modelFound &&
+			!line.includes('"role":"user"') &&
+			(tail.lastReply !== undefined || !line.includes('"role":"assistant"'))
+		)
+			continue;
 		let entry: { type?: string; message?: TailMessage };
 		try {
 			entry = JSON.parse(line);
 		} catch {
 			continue;
 		}
-		if (entry.type === "message" && entry.message) {
-			return statusFromTailMessage(entry.message);
+		const message = entry.type === "message" ? entry.message : undefined;
+		if (!message) continue;
+		if (!statusFound) {
+			tail.status = statusFromTailMessage(message);
+			statusFound = true;
 		}
+		if (message.role === "user") {
+			tail.lastPrompt ??= excerpt(message.content);
+			if (tail.lastPrompt && modelFound) break;
+			continue;
+		}
+		if (message.role !== "assistant") continue;
+		// Only a reply to the last prompt: a pending prompt has none.
+		if (!tail.lastPrompt) tail.lastReply ??= excerpt(message.content);
+		if (modelFound) continue;
+		modelFound = true;
+		const { provider, model } = message;
+		if (typeof provider === "string" && provider && typeof model === "string" && model) {
+			const label = singleLine(stripControl(`${provider}/${model}`)).trim();
+			if (label) tail.model = label;
+		}
+		if (tail.lastPrompt) break;
 	}
-	return "unknown";
+	return tail;
 }
 
 interface TailMessage {
 	role?: string;
 	stopReason?: string;
+	provider?: string;
+	model?: string;
 	content?: unknown;
 }
 
@@ -401,6 +678,8 @@ interface SessionListHeader {
 	title?: string;
 	origin?: SessionOrigin;
 	parentSession?: string;
+	forkTrigger?: SessionForkTrigger;
+	branchOf?: string;
 	continuationOf?: string;
 	timestamp?: string;
 }
@@ -425,6 +704,8 @@ function sessionListHeaderFromRecord(
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
+		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
+		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
@@ -441,6 +722,8 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		origin: parseSessionOrigin(extractStringProperty(line, "origin")),
 		title: titleOverride === null ? undefined : (titleOverride ?? extractStringProperty(line, "title")),
 		parentSession: extractStringProperty(line, "parentSession"),
+		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
+		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
@@ -563,7 +846,7 @@ async function scanSessionFile(
 				if (entry.message.role === "assistant") assistantTurns++;
 
 				if (entry.message.role === "user" || entry.message.role === "assistant") {
-					const messageText = textContent(entry.message.content, " ");
+					const messageText = recordText(entry.message.content);
 
 					if (messageText) {
 						allMessages.push(messageText);
@@ -599,7 +882,7 @@ async function scanSessionFile(
 					needTurn = false;
 				} else if (message?.role === "user" && needPrompt) {
 					// Cap at what a prompt read from the prefix could hold.
-					const prompt = textContent(message.content, " ");
+					const prompt = recordText(message.content);
 					// A substring can retain the whole backing string in the scan cache.
 					const text =
 						prompt.length <= SESSION_LIST_PREFIX_BYTES
@@ -640,6 +923,8 @@ async function scanSessionFile(
 			origin: header.origin,
 			title: header.title ?? shortSummary,
 			parentSessionPath: header.parentSession,
+			forkTrigger: header.forkTrigger,
+			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
@@ -648,7 +933,7 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			status: withStatus ? deriveSessionStatus(suffix) : undefined,
+			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -1133,7 +1418,7 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		let reachedHeader = false;
 		for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
 			const line = lines[i];
-			// Same cheap rejection as deriveSessionStatus: blank lines and the leading partial fragment.
+			// Same cheap rejection as deriveSessionTail: blank lines and the leading partial fragment.
 			if (line.charCodeAt(0) !== 123) continue;
 			let entry: {
 				type?: unknown;
@@ -1279,7 +1564,9 @@ export async function findSessionContinuation(
 	let newestTime = newest ? (await activityOf(newest)).time : Number.NEGATIVE_INFINITY;
 	for (const copy of copies) {
 		const { time } = await activityOf(copy);
-		if (time <= newestTime) continue;
+		// Each copy after the first holds its parent's newest turn, so a copy whose last
+		// turn landed in the same millisecond still went on from it and wins the tie.
+		if (time < newestTime) continue;
 		newest = copy;
 		newestTime = time;
 	}
@@ -1868,6 +2155,50 @@ export async function findSessionFiles(idPrefix: string, sessionsRoot: string = 
 	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+}
+
+/** The one form a caller-chosen session id may take: a lowercase UUID. */
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
+export class SessionIdError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionIdError";
+	}
+}
+
+/**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
+ */
+export async function resolveExplicitSessionId(
+	sessionId: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<"resume" | "create"> {
+	assertSessionIdFormat(sessionId);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+		if (resume !== "never") return "resume";
+	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**

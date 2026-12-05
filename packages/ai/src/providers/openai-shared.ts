@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	$env,
 	classifyJsonPrefix,
@@ -528,6 +529,28 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 		usage.cost.cacheWrite = 0;
 	}
 	usage.cost.total = reportedCost;
+}
+
+/** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
+export interface ResponsesCacheWriteTtlDetails {
+	ttl_30m_tokens?: number | null;
+	ttl_12h_tokens?: number | null;
+}
+
+/**
+ * Cache writes reported by OpenAI Responses-family usage: the scalar
+ * `input_tokens_details.cache_write_tokens` wins; otherwise the TTL buckets sum.
+ */
+function responsesCacheWriteTokens(
+	cacheWriteTokens: number | null | undefined,
+	ttlDetails: ResponsesCacheWriteTtlDetails | null | undefined,
+): number | undefined {
+	if (typeof cacheWriteTokens === "number") return cacheWriteTokens;
+	// The Responses payload is unvalidated JSON: a non-number bucket counts as absent.
+	const ttl30m = ttlDetails?.ttl_30m_tokens;
+	const ttl12h = ttlDetails?.ttl_12h_tokens;
+	const total = (typeof ttl30m === "number" ? ttl30m : 0) + (typeof ttl12h === "number" ? ttl12h : 0);
+	return total > 0 ? total : undefined;
 }
 
 export interface OpenAIUsageAccountingInput {
@@ -1226,7 +1249,10 @@ function encodeChatCompletionsDisabledReasoning(
 			params.chat_template_kwargs = { ...params.chat_template_kwargs, enable_thinking: false };
 			break;
 		case "chat-template-thinking-false":
-			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false };
+			// Engine chat-template dialect (vLLM/SGLang): DeepSeek templates read
+			// `thinking`, Qwen-style templates read `enable_thinking`; templates
+			// ignore kwargs they do not declare, so both ride together.
+			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false, enable_thinking: false };
 			break;
 		case "openrouter-enabled-false":
 		case "cline-enabled-false":
@@ -1274,7 +1300,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 		// `qwen` dialect rides the top-level field (the only place
 		// llama.cpp's `--jinja` hook AND Alibaba Cloud Model Studio's
 		// compatible-mode look) while the `qwen-chat-template` dialect
-		// (NVIDIA NIM, vLLM/SGLang's chat-template-kwargs path) MUST
+		// (NVIDIA NIM) and the vLLM/SGLang `chat-template` dialect MUST
 		// ride only the kwargs copy — NIM's request schema is
 		// `additionalProperties: false` and rejects every unknown
 		// top-level field, the very reason `enable_thinking` is
@@ -1314,8 +1340,8 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				// Twin emission mirrors `preserve_thinking` above: newer
 				// llama.cpp builds map the top-level OpenAI field into the
 				// template, older builds and Alibaba-style local servers read
-				// only the kwargs copy. The `qwen-chat-template` dialect (NIM,
-				// vLLM/SGLang) rides kwargs alone — NIM's request schema
+				// only the kwargs copy. The kwargs dialects (NIM `qwen-chat-template`,
+				// vLLM/SGLang `chat-template`) ride kwargs alone — NIM's request schema
 				// rejects unknown top-level fields (#2299).
 				if (policy.compat.qwenTemplateReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort;
@@ -1341,7 +1367,10 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				params.chat_template_kwargs = {
 					...params.chat_template_kwargs,
 					thinking: true,
-					...(reasoning.wireEffort !== undefined ? { reasoning_effort: reasoning.wireEffort } : {}),
+					enable_thinking: true,
+					...(!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined
+						? { reasoning_effort: reasoning.wireEffort }
+						: {}),
 				};
 				break;
 			case "openrouter-enabled-false":
@@ -1399,13 +1428,6 @@ export function applyChatCompletionsReasoningParams(
 	if (budget === undefined) return;
 	delete params.reasoning_effort;
 	params.reasoning = { ...params.reasoning, max_tokens: budget };
-}
-
-export function disableChatCompletionsReasoningForDialect(
-	params: OpenAICompletionsParams,
-	compat: ResolvedOpenAICompat,
-): void {
-	encodeChatCompletionsDisabledReasoning(params, compat.reasoningDisableMode);
 }
 
 /**
@@ -1652,16 +1674,6 @@ function responseInputCallId(item: ResponseInput[number]): string | undefined {
 	return typeof item.call_id === "string" ? item.call_id : undefined;
 }
 
-export function collectKnownCallIds(messages: ResponseInput): Set<string> {
-	const knownCallIds = new Set<string>();
-	for (const item of messages) {
-		if (responsesToolCallKind(item.type) === undefined) continue;
-		const callId = responseInputCallId(item);
-		if (callId) knownCallIds.add(callId);
-	}
-	return knownCallIds;
-}
-
 /**
  * Recover executable tool-call blocks omitted from a turn's stored native Responses items.
  *
@@ -1700,28 +1712,6 @@ export function pickUnrecordedResponsesToolCalls(
 		missing.push(block);
 	}
 	return missing;
-}
-
-/** Scan replay items for call_ids that were originally custom tool calls. */
-export function collectCustomCallIds(messages: ResponseInput): Set<string> {
-	const customCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "custom_tool_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) customCallIds.add(callId);
-	}
-	return customCallIds;
-}
-
-/** Scan replay items for call_ids that were originally native computer calls. */
-export function collectComputerCallIds(messages: ResponseInput): Set<string> {
-	const computerCallIds = new Set<string>();
-	for (const item of messages) {
-		if (item.type !== "computer_call") continue;
-		const callId = responseInputCallId(item);
-		if (callId) computerCallIds.add(callId);
-	}
-	return computerCallIds;
 }
 
 /**
@@ -4438,12 +4428,13 @@ type CommonSamplingOptions = Pick<
 export function applyCommonResponsesSamplingParams<P extends CommonResponsesParams>(
 	params: P,
 	options: CommonSamplingOptions | undefined,
-	model: Pick<Model, "provider" | "api" | "id" | "omitMaxOutputTokens" | "maxTokens" | "identity"> & {
-		compat: Pick<
-			ResolvedOpenAISharedCompat,
-			"supportsSamplingParams" | "supportsPenaltyAndStopParams" | "clampOutputToModelMax"
-		>;
-	},
+	model: CatalogPolicyInputs &
+		Pick<Model, "omitMaxOutputTokens" | "maxTokens" | "identity"> & {
+			compat: Pick<
+				ResolvedOpenAISharedCompat,
+				"supportsSamplingParams" | "samplingParameters" | "supportsPenaltyAndStopParams" | "clampOutputToModelMax"
+			>;
+		},
 ): void {
 	if (options?.maxTokens && !model.omitMaxOutputTokens) {
 		params.max_output_tokens = Math.min(
@@ -4455,9 +4446,13 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 	// OpenAI proprietary reasoning models (o-series, gpt-5+) reject explicit
 	// sampling params with a 400 on every serving host (#5606).
 	if (model.compat.supportsSamplingParams) {
-		if (options?.temperature !== undefined) params.temperature = options.temperature;
-		if (options?.topP !== undefined) params.top_p = options.topP;
-		if (options?.topK !== undefined) params.top_k = options.topK;
+		if (options?.temperature !== undefined || options?.topP !== undefined || options?.topK !== undefined) {
+			const allowed = resolveOpenAISamplingParameters(model, model.compat.samplingParameters);
+			if (options.temperature !== undefined && allowed.includes("temperature"))
+				params.temperature = options.temperature;
+			if (options.topP !== undefined && allowed.includes("top_p")) params.top_p = options.topP;
+			if (options.topK !== undefined && allowed.includes("top_k")) params.top_k = options.topK;
+		}
 		if (options?.minP !== undefined) params.min_p = options.minP;
 		if (model.compat.supportsPenaltyAndStopParams) {
 			if (options?.presencePenalty !== undefined) params.presence_penalty = options.presencePenalty;
@@ -4600,9 +4595,11 @@ export function populateResponsesUsageFromResponse(
 				input_tokens_details?: {
 					cached_tokens?: number | null;
 					cache_write_tokens?: number | null;
+					cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 					orchestration_input_tokens?: number | null;
 					orchestration_input_cached_tokens?: number | null;
 				} | null;
+				cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 				output_tokens_details?: {
 					reasoning_tokens?: number | null;
 					orchestration_output_tokens?: number | null;
@@ -4636,7 +4633,10 @@ export function populateResponsesUsageFromResponse(
 		outputTokens: Math.max(0, reportedOutputTokens - (primaryIncludesOrchestration ? orchestrationOutputTokens : 0)),
 		cachedTokens: Math.max(0, reportedCachedTokens - (primaryIncludesOrchestration ? orchestrationInputCached : 0)),
 		reasoningTokens: outputDetails?.reasoning_tokens ?? 0,
-		cacheWriteOpenRouter: details?.cache_write_tokens ?? undefined,
+		cacheWriteOpenRouter: responsesCacheWriteTokens(
+			details?.cache_write_tokens,
+			details?.cache_write_tokens_details ?? usage.cache_write_tokens_details,
+		),
 		cacheWriteDeepSeek: usage.prompt_cache_miss_tokens ?? undefined,
 		hasDeepSeekCacheHitAndMiss:
 			usage.prompt_cache_hit_tokens !== undefined && usage.prompt_cache_miss_tokens !== undefined,
@@ -4787,14 +4787,15 @@ export function isOpenAIResponsesStalePreviousResponseError(error: unknown): boo
  * The server refused a replayed `encrypted_content` blob it no longer honors:
  * issued under another key or credential (Meta: "reasoning `encrypted_content`
  * was not issued to this caller", also behind gateways that prefix their own
- * wording), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
+ * wording, and Bedrock with "encrypted reasoning was created for a different
+ * account or provider"), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
  * Resending the same history fails the same way; one without the blobs does not.
  */
 export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	if ("code" in error && error.code === "invalid_encrypted_content") return true;
 	if (!("message" in error) || typeof error.message !== "string") return false;
-	return /encrypted[ _]content\b.*?\b(?:was not issued to this caller|has expired|could not be verified)/i.test(
+	return /encrypted[ _](?:content|reasoning)\b.*?\b(?:was not issued to this caller|has expired|could not be verified|was created for a different account or provider)/i.test(
 		error.message,
 	);
 }

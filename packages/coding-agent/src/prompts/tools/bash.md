@@ -3,7 +3,7 @@ Each call starts in the session cwd with `set -e` off{% if hasPty %}; `pty` = in
 Internal URIs work as paths for builtins/coreutils, redirects, globs.
 In-process builtins, ahead of PATH: {{ builtins | join(", ") }}.
 {% if asyncEnabled %}
-`async` defers finite results but keeps the deadline (default {{defaultTimeoutSec}}s); `timeout: 0` for watchers and long jobs.
+`async` defers finite results but keeps the deadline (default {{defaultTimeoutSec}}s); `timeout: 0` = no deadline for long jobs, unless `tools.maxTimeout` caps it; watchers SHOULD set a finite `timeout`.
 `notify` (regex; implies `async`) sends each matching output line as a follow-up while the job runs, ahead of its result. Match only lines you'd act on: too many matches switch it off.
 {% endif %}
 Don't trunc output by habit, result will be summarized and saved as an artifact.
@@ -24,7 +24,7 @@ MCP servers (ephemeral, this session):
 - `o2ctl mcp mount <name>` connects a configured but disabled server; `o2ctl mcp unmount|status|reconnect <name>`, `o2ctl mcp list`.
 {% endif %}
 {% if autoBackgroundEnabled %}
-Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to background job `bg_N` and keep running to `timeout`.
+Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to a background job (named from the command, e.g. `cargo-test`) and keep running to `timeout`.
 No backgrounding when the client terminal runs the command or the job cap is reached.
 The result arrives automatically as a follow-up message. NEVER poll.
 {% endif %}

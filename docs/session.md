@@ -83,7 +83,10 @@ Session files are JSONL: one JSON object per line. Current files physically begi
 	"previousSessionFiles": ["/old/location/session.jsonl"],
 	"providerPromptCacheKey": "optional inherited cache identity",
 	"taskPromptCacheKey": "optional local-only Task sibling family key",
-	"parentSession": "optional lineage marker"
+	"parentSession": "optional lineage marker",
+	"forkTrigger": "optional: what made this session from parentSession",
+	"forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
+	"branchOf": "optional (rewind/edit/retry): session id it branches off"
 }
 ```
 
@@ -99,6 +102,8 @@ Notes:
    - Each request decides consumption against its own model: an explicit session key wins; otherwise the family key applies only on opted-in models.
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
+- `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `collab`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
 
@@ -598,7 +603,7 @@ The underlying model is append-only tree + mutable leaf pointer:
 
 `getEntries()` returns all non-header entries in insertion order. There is no separate persisted leaf field: loading rebuilds the leaf from the last physical entry. Pointer-only `branch()`/`resetLeaf()` changes therefore need a subsequent append to survive reload. `discardEntryDurably()` appends a metadata branch marker and rewrites the journal to make a discarded path durable.
 
-`createBranchedSession(leafId, { copyArtifacts? })` creates a new identity containing only the selected root-to-leaf path. It drops old label records and recreates the resolved labels for retained entries. Like a full fork, it inherits the source's provider prompt-cache key (the source's own key, else its session id); a task sibling candidate is not carried. With `copyArtifacts` (used by `AgentSession.fork(entryId)`), the artifacts directory is copied in the background and the new artifact manager waits for the copy before allocating ids or resolving spills (`local://N.log`), as for a move to a sibling file.
+`createBranchedSession(leafId, { trigger?, origin?, copyArtifacts? })` creates a new identity containing only the selected root-to-leaf path. It drops old label records and recreates the resolved labels for retained entries. Like a full fork, it inherits the source's provider prompt-cache key (the source's own key, else its session id); a task sibling candidate is not carried. With `copyArtifacts` (used by `AgentSession.fork(entryId)`), the artifacts directory is copied in the background and the new artifact manager waits for the copy before allocating ids or resolving spills (`local://N.log`), as for a move to a sibling file. `trigger` becomes the branch's `forkTrigger` (none when omitted); an automatic trigger also records `forkedAt` and `branchOf`, from `origin` when given: `await resolveBranchOrigin(leafId)` walks the ancestors' headers through any storage. Without it, the branch goes off this session or the one it copied `leafId` from, reading no files. `forkFrom(..., { trigger? })` records `fork` unless told otherwise.
 
 ## Context Reconstruction (`buildSessionContext`)
 

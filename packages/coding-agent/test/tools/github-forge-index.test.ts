@@ -8,6 +8,7 @@ import {
 	getCached,
 	getForgeIndexFreshnessSync,
 	getOrFetchView,
+	invalidateAllForNumber,
 	invalidateAllForRepo,
 	invalidatePullRequestsForRepo,
 	openDb,
@@ -172,6 +173,18 @@ describe("github_forge_index invalidation and eviction", () => {
 		expect(keys(TEST_REPO)).toEqual([]);
 		expect(keys(OTHER_REPO)).toEqual(["pr#3"]);
 		clearAll();
+		expect(keys(OTHER_REPO)).toEqual([]);
+	});
+
+	it("drops a renamed item's autocomplete entry on invalidateAllForNumber, scoped to its repo", () => {
+		const at = "2026-05-01T00:00:00Z";
+		upsertForgeIndex(TEST_REPO, [entry("pr", 1, at), entry("pr", 2, at)]);
+		upsertForgeIndex(OTHER_REPO, [entry("pr", 1, at)]);
+
+		invalidateAllForNumber(1, "github.com/owner/example");
+		expect(keys(TEST_REPO)).toEqual(["pr#2"]);
+		expect(keys(OTHER_REPO)).toEqual(["pr#1"]);
+		invalidateAllForNumber(1);
 		expect(keys(OTHER_REPO)).toEqual([]);
 	});
 
