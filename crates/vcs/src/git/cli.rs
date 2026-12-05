@@ -64,6 +64,9 @@ struct OutputCapture {
 	retained:  Vec<u8>,
 	truncated: bool,
 	closed:    bool,
+	/// Set only when the reader observed EOF: a patch cut short by the drain
+	/// deadline or a read error is not a complete replayable patch.
+	complete:  bool,
 }
 
 impl OutputCapture {
@@ -93,6 +96,9 @@ impl OutputCapture {
 	/// introduced by decoding or be returned with a truncated tail.
 	fn take_patch(&mut self, limit: usize) -> Result<String> {
 		self.closed = true;
+		if !self.complete {
+			return Err(Error::backend("git diff", "stdout drain incomplete; patch is not replayable"));
+		}
 		if self.truncated {
 			return Err(Error::OutputTooLarge { operation: "diffText", limit });
 		}
@@ -609,7 +615,11 @@ fn read_capped_sync(
 		}
 		let n = match stream.read(&mut buf) {
 			Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-			Ok(0) | Err(_) => break,
+			Ok(0) => {
+				output.lock().unwrap().complete = true;
+				break;
+			},
+			Err(_) => break,
 			Ok(n) => n,
 		};
 		if !output.lock().unwrap().append(&buf[..n], limit) {
