@@ -12,11 +12,10 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { shareHelp as commandHelp } from "../cli/command-help";
 import { Settings } from "../config/settings";
 import { shareSession } from "../export/share";
-import { buildSecretObfuscator } from "../secrets";
+import { buildBranchSecretObfuscator } from "../secrets";
 import { resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
 
-import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "./settings";
 
 export default class Share extends Command {
@@ -61,15 +60,14 @@ export default class Share extends Command {
 		// share.redactSecrets/secrets.enabled policy governs, not the invoking cwd's.
 		const cwd = sm.getCwd();
 		const settings = await Settings.loadReadOnly({ cwd });
-		const mode = cfgSecretsEnabled.get(settings);
-		const obfuscator =
-			cfgShareRedactSecrets.get(settings) && isSecretsPasteEnabled(mode)
-				? await buildSecretObfuscator({
-						cwd,
-						agentDir: getAgentDir(),
-						includeScanner: isSecretsScannerEnabled(mode),
-					})
-				: undefined;
+		const obfuscator = cfgShareRedactSecrets.get(settings)
+			? await buildBranchSecretObfuscator({
+					branch: sm.getEntries(),
+					cwd,
+					agentDir: getAgentDir(),
+					settings,
+				})
+			: undefined;
 
 		const result = await shareSession(sm, {
 			serverUrl: cfgShareServerUrl.get(settings),
