@@ -549,11 +549,21 @@ export function frameDataBytes(frames: readonly Pick<Frame, "data">[]): number {
  *  (strictest mainstream measured: Groq ~5). */
 export const DEFAULT_PROVIDER_IMAGE_BUDGET = 5;
 
+let fallbackProviderImageBudget = DEFAULT_PROVIDER_IMAGE_BUDGET;
+
+/** Set the budget for a deployment no catalog rule or model entry budgets (models.yml
+ *  `fallbackImageCountBudget`): a positive count, `"off"` for no count clamp, or
+ *  `undefined` for {@link DEFAULT_PROVIDER_IMAGE_BUDGET}. */
+export function setFallbackProviderImageBudget(budget: number | "off" | undefined): void {
+	fallbackProviderImageBudget =
+		budget === "off" ? Number.POSITIVE_INFINITY : (budget ?? DEFAULT_PROVIDER_IMAGE_BUDGET);
+}
+
 /** Most images one request to `model`'s deployment may carry, archive,
  *  system-prompt and tool-result imaging combined. */
 export function providerImageBudget(model: Model | undefined): number {
 	return (
-		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? DEFAULT_PROVIDER_IMAGE_BUDGET
+		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? fallbackProviderImageBudget
 	);
 }
 
