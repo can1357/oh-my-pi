@@ -16292,7 +16292,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					const previousSessionId = this.sessionManager.getSessionId();
 					// Copied artifacts carry the subagent tree into the new session; without them it starts empty.
 					const subagentTree = options.copyArtifacts ? this.getSubagentTreeSpend() : { cost: 0 };
-					this.sessionManager.createBranchedSession(leafId, options.trigger, {
+					this.sessionManager.createBranchedSession(leafId, {
+						trigger: options.trigger,
 						copyArtifacts: options.copyArtifacts,
 						subagentTree,
 					});
@@ -16425,7 +16426,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
 				// No artifacts are copied, so no subagent spend is carried into the branch.
-				this.sessionManager.createBranchedSession(leafId, "btw", { subagentTree: { cost: 0 } });
+				this.sessionManager.createBranchedSession(leafId, { trigger: "btw", subagentTree: { cost: 0 } });
 				await this.#secrets.load(this.sessionManager.getBranch());
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();

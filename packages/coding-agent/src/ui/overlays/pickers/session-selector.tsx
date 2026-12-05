@@ -929,8 +929,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			}}
 			actions={{ outside: "back" }}
 			onAction={act => {
-				if (act === "resume") resume();
-				else if (act === "back") closeGraph();
+				if (act === "back") closeGraph();
+				else if (act === "resume" && !props.locked?.()) resume();
 			}}
 		>
 			<SessionGraph

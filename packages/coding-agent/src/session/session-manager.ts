@@ -175,6 +175,12 @@ const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
  * inside every read-to-publish window exhausts them.
  */
 const MAX_WRITE_CONFLICT_RECOVERIES = 3;
+/**
+ * Links of {@link SessionHeader.branchLineage} a fork keeps: enough to place a rewind into any recent branch,
+ * small enough that a header stays inside the listing's 4 KB prefix. A rewind past the oldest kept link
+ * branches off that link's session.
+ */
+const BRANCH_LINEAGE_LIMIT = 16;
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -1561,10 +1567,6 @@ export class SessionManager {
 			id: _id,
 			timestamp: _timestamp,
 			parentSession: _parent,
-			forkTrigger: _trigger,
-			forkedAt: _forkedAt,
-			branchOf: _branchOf,
-			branchLineage: _lineage,
 			continuationOf: _of,
 			...carried
 		} = this.#header;
@@ -2903,7 +2905,11 @@ export class SessionManager {
 			if (!copied) break;
 			at++;
 		}
-		return { forkedAt: leafId, branchOf: lineage[at]!.id, branchLineage: lineage.slice(at) };
+		return {
+			forkedAt: leafId,
+			branchOf: lineage[at]!.id,
+			branchLineage: lineage.slice(at, at + BRANCH_LINEAGE_LIMIT),
+		};
 	}
 
 	/**
@@ -4644,13 +4650,15 @@ export class SessionManager {
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new spill manager waits for it before allocating ids or resolving
 	 * spills, so kept references stay valid and new ids cannot collide.
+	 * `trigger` records what made the branch ({@link SessionHeader.forkTrigger}); without it the
+	 * branch records none, as branches did before triggers were recorded.
 	 * Returns the new file path, or undefined when not persisting.
 	 */
 	createBranchedSession(
 		leafId: string,
-		trigger: SessionForkTrigger,
-		options?: { copyArtifacts?: boolean; subagentTree?: SubagentTreeSpend },
+		options?: { trigger?: SessionForkTrigger; copyArtifacts?: boolean; subagentTree?: SubagentTreeSpend },
 	): string | undefined {
+		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
@@ -4684,7 +4692,7 @@ export class SessionManager {
 			title: this.#sessionName,
 			titleSource: this.#titleSource,
 			parentSession: this.#persist ? sourceSessionFile : undefined,
-			forkTrigger: this.#persist ? trigger : undefined,
+			...(this.#persist && trigger ? { forkTrigger: trigger } : {}),
 			...(this.#persist && isAutomaticForkTrigger(trigger) ? this.#branchOrigin(leafId) : {}),
 			// Keep the source's cache affinity, as full forks do; a Task sibling candidate is
 			// discarded on partial sessions (see the catalog rules README).
@@ -4820,11 +4828,11 @@ export class SessionManager {
 	static async forkFrom(
 		sourcePath: string,
 		cwd: string,
-		sessionDir: string | undefined,
+		sessionDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
-		options: {
-			/** What made the copy (see {@link SessionHeader.forkTrigger}). */
-			trigger: SessionForkTrigger;
+		options?: {
+			/** What made the copy (see {@link SessionHeader.forkTrigger}); default `fork`. */
+			trigger?: SessionForkTrigger;
 			copyArtifacts?: boolean;
 			suppressBreadcrumb?: boolean;
 			sessionFile?: string;
@@ -4834,10 +4842,9 @@ export class SessionManager {
 			sessionId?: string;
 		},
 	): Promise<SessionManager> {
-		storage ??= new FileSessionStorage();
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#suppressBreadcrumb = options.suppressBreadcrumb === true;
+		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 
 		// A missing source must fail instead of forking an empty parentless session:
 		// the loader swallows ENOENT by default for fresh-session opens, so fork opts out.
@@ -4858,7 +4865,7 @@ export class SessionManager {
 		manager.#resetToNewSession(
 			{
 				parentSession: sourceHeader?.id,
-				forkTrigger: options.trigger,
+				forkTrigger: options?.trigger ?? "fork",
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
 				sessionId: options?.sessionId,

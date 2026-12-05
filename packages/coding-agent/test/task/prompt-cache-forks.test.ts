@@ -120,8 +120,6 @@ it.each([false, true])(
 			manager.getSessionFile()!,
 			h.dir.path(),
 			h.dir.join("terminal"),
-			undefined,
-			{ trigger: "fork" },
 		);
 		const child = await h.create({
 			sessionManager: childManager,

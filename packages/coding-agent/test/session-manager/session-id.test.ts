@@ -19,7 +19,7 @@ describe("SessionManager session ids", () => {
 		const ids = [uuidV7SessionId(session)];
 		await session.newSession();
 		ids.push(uuidV7SessionId(session));
-		session.createBranchedSession(session.appendMessage({ role: "user", content: "hello", timestamp: 1 }), "rewind");
+		session.createBranchedSession(session.appendMessage({ role: "user", content: "hello", timestamp: 1 }));
 		ids.push(uuidV7SessionId(session));
 		expect(new Set(ids).size).toBe(3);
 	});

@@ -27,11 +27,7 @@ function firstUsage(session: SessionManager): AssistantMessage["usage"] | undefi
 describe("assistant messages persisted without usage", () => {
 	it.each([
 		["open", (file: string, dir: string) => SessionManager.open(file, dir)],
-		[
-			"forkFrom",
-			(file: string, dir: string) =>
-				SessionManager.forkFrom(file, dir, path.join(dir, "forks"), undefined, { trigger: "fork" }),
-		],
+		["forkFrom", (file: string, dir: string) => SessionManager.forkFrom(file, dir, path.join(dir, "forks"))],
 	])("%s loads them as zero usage instead of crashing the transcript", async (_name, load) => {
 		using tempDir = TempDir.createSync("@pi-missing-usage-");
 		const file = await writeAssistantSession(tempDir.path(), { content: [{ type: "text", text: "hi" }] });
