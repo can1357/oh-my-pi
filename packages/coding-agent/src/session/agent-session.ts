@@ -2630,6 +2630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
+						obfuscator: () => this.#obfuscator,
 					},
 					timeoutMs,
 				),
@@ -2721,6 +2722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal,
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
+					obfuscator: () => this.#obfuscator,
 				}),
 		});
 		this.#modelMentions = new ModelMentionRegistry({
@@ -2756,6 +2758,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -2822,6 +2825,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			obfuscator: () => this.#obfuscator,
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -3164,6 +3168,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					telemetry: this.agent.telemetry,
 					cache: sharedJudgmentCache(),
 					costGate: this.#costGate,
+					obfuscator: () => this.#obfuscator,
 				});
 				return {
 					label: chainJudge.label,
@@ -3336,6 +3341,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			yieldQueue: this.yieldQueue,
 			obfuscator: () => this.#obfuscator,
+			sideStreamFn: this.#sideStreamFn,
+			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			transformToolCallArguments: config.transformToolCallArguments,
+			prepareToolExecutionArguments: config.prepareToolExecutionArguments,
+			transformToolResult: config.transformToolResult,
+			sanitizeToolText: config.sanitizeToolText,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
@@ -3499,6 +3510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
+			obfuscator: () => this.#obfuscator,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
@@ -4479,6 +4491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -4498,6 +4511,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
+			obfuscator: () => this.#obfuscator,
 		});
 	}
 
@@ -13610,6 +13624,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
 			costGate: this.#costGate,
+			obfuscator: () => this.#obfuscator,
 		});
 		const recent = buildTitleDriftTurns(this.agent.state.messages).map(turn => ({
 			...turn,
@@ -17748,7 +17763,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param outputPath Optional output path
 	 * @param useUserThemes Bundle the dark and light TUI themes selected in settings
 	 */
-	async exportToHtml(outputPath?: string, useUserThemes = false): Promise<string> {
+	async exportToHtml(
+		outputPath?: string,
+		useUserThemes = false,
+		options?: { obfuscator?: SecretObfuscator },
+	): Promise<string> {
 		// Lazy import: the export module embeds the HTML template and pre-built
 		// tool renderers as text; only `/export` should pay that load.
 		const { exportSessionToHtml } = await import("../export/html");
@@ -17761,6 +17780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						light: cfgThemeLight.get(this.settings),
 					}
 				: undefined,
+			obfuscator: options?.obfuscator,
 		});
 	}
 

@@ -35,6 +35,10 @@
 - Fixed a subagent's `browser.open` taking over a tab another agent opened under the same name: it drove the other agent's page, or, on another browser, was told to close it. The open is now refused and names the agent that holds the tab; a subagent can still reuse a tab its parent opened, as it is ([#21676](https://github.com/can1357/oh-my-pi/pull/21676) by [@will-bogusz](https://github.com/will-bogusz))
 - The `computer` tool's guidance now says `UserIntervened` also comes from Windows takeovers, which wait for you to pause before they start ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed quitting printing the "Resume this session with" hint before omp finished handing the terminal back, so the last screen update and terminal resets landed after the hint; `/restart` likewise waits for the hand-back before starting the new process ([#21829](https://github.com/can1357/oh-my-pi/pull/21829) by [@oshinop](https://github.com/oshinop))
+- Fixed secret obfuscation missing replay-only assistant metadata, image URLs, and computer-use replay items across conversation history ([#21857](https://github.com/can1357/oh-my-pi/pull/21857) by [@asuffield](https://github.com/asuffield))
+- Fixed secrets leaking in shared session model-usage records, custom HTML share uploads, CLI `omp share`, and debug report bundles ([#21858](https://github.com/can1357/oh-my-pi/pull/21858) by [@asuffield](https://github.com/asuffield))
+- Fixed auto-compaction, native compaction instructions, and advisor loops bypassing secret obfuscation and credential redaction ([#21859](https://github.com/can1357/oh-my-pi/pull/21859) by [@asuffield](https://github.com/asuffield))
+- Fixed judge requests and Spotlight Cloud ranking payloads sending unredacted session content ([#21860](https://github.com/can1357/oh-my-pi/pull/21860) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.4] - 2026-12-04
 

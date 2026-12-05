@@ -7,9 +7,11 @@ import type { CalledToolShaper } from "../spotlight";
 
 export interface ToolSecretBoundary {
 	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
+	prepareEvalBridgeArguments?(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
 	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
 	sanitizeText(text: string): string;
+	streamPrefixEnd?(text: string, from?: number): number;
 }
 
 declare module "@oh-my-pi/pi-agent-core" {

@@ -26,7 +26,7 @@ import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-s
 import { $which, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { DEFAULT_SHARE_URL } from "@oh-my-pi/pi-wire";
 import { $ } from "bun";
-import { obfuscateToolArguments } from "../secrets/message-transform";
+import { mapToolResultBlock, mapToolResultMetadata, obfuscateToolArguments } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
 import { type SessionEntry, type SessionHeader, TITLE_CHANGE_ENTRY_TYPE } from "../session/session-entries";
@@ -221,6 +221,11 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				add(entry.previousTitle);
 				add(entry.trigger);
 				return;
+			case "model_usage":
+				add(entry.errorMessage);
+				add(entry.completion?.prompt);
+				add(entry.completion?.reply);
+				return;
 			default:
 				return;
 		}
@@ -259,8 +264,8 @@ function redactShareHeader(
 	};
 }
 
-function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+export function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
+	return o.withOutputRedaction(() => o.batch(() => redactSessionDataBatch(o, data)));
 }
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {
@@ -354,6 +359,25 @@ function redactShareEntry(
 						: o.obfuscate(entry.previousTitle, sharedRegexSecretValues),
 				trigger: entry.trigger === undefined ? undefined : o.obfuscate(entry.trigger, sharedRegexSecretValues),
 			};
+		case "model_usage":
+			return {
+				...entry,
+				errorMessage:
+					entry.errorMessage === undefined ? undefined : o.obfuscate(entry.errorMessage, sharedRegexSecretValues),
+				completion: entry.completion
+					? {
+							...entry.completion,
+							prompt:
+								entry.completion.prompt === undefined
+									? undefined
+									: o.obfuscate(entry.completion.prompt, sharedRegexSecretValues),
+							reply:
+								entry.completion.reply === undefined
+									? undefined
+									: o.obfuscate(entry.completion.reply, sharedRegexSecretValues),
+						}
+					: entry.completion,
+			};
 		default:
 			return entry;
 	}
@@ -365,9 +389,7 @@ function redactShareContent(
 	sharedRegexSecretValues: ReadonlySet<string>,
 ): string | (TextContent | ImageContent)[] {
 	if (typeof content === "string") return o.obfuscate(content, sharedRegexSecretValues);
-	return content.map(block =>
-		block.type === "text" ? { ...block, text: o.obfuscate(block.text, sharedRegexSecretValues) } : block,
-	);
+	return content.map(block => mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues)));
 }
 
 /** Redact freeform strings in tool output metadata (source path/URL, diagnostics, minimizer filter); numeric truncation info is preserved. */
@@ -418,6 +440,9 @@ function redactShareMessage(
 			return {
 				...message,
 				details: undefined,
+				providerMetadata: message.providerMetadata
+					? mapToolResultMetadata(message.providerMetadata, text => o.obfuscate(text, sharedRegexSecretValues))
+					: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
 			};
 		case "assistant":
@@ -430,10 +455,37 @@ function redactShareMessage(
 			return {
 				...message,
 				providerPayload: undefined,
+				fallbackCreditHandle: undefined,
+				stopDetails: message.stopDetails
+					? {
+							...message.stopDetails,
+							explanation:
+								message.stopDetails.explanation == null
+									? message.stopDetails.explanation
+									: o.obfuscate(message.stopDetails.explanation, sharedRegexSecretValues),
+						}
+					: undefined,
 				errorMessage:
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
+				errorClassificationMessage:
+					message.errorClassificationMessage === undefined
+						? undefined
+						: o.obfuscate(message.errorClassificationMessage, sharedRegexSecretValues),
+				toolCallAbortMessages: message.toolCallAbortMessages
+					? Object.fromEntries(
+							Object.entries(message.toolCallAbortMessages).map(([k, v]) => [
+								k,
+								o.obfuscate(v, sharedRegexSecretValues),
+							]),
+						)
+					: undefined,
+				inputTransformations: message.inputTransformations?.map(change => ({
+					...change,
+					path: change.path === undefined ? undefined : o.obfuscate(change.path, sharedRegexSecretValues),
+					reason: change.reason === undefined ? undefined : o.obfuscate(change.reason, sharedRegexSecretValues),
+				})),
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
@@ -457,8 +509,28 @@ function redactShareMessage(
 										block.rawBlock === undefined
 											? undefined
 											: o.obfuscate(block.rawBlock, sharedRegexSecretValues),
+									providerMetadata: block.providerMetadata
+										? {
+												...block.providerMetadata,
+												actions: block.providerMetadata.actions?.map(action =>
+													action.type === "type" && typeof action.text === "string"
+														? { ...action, text: o.obfuscate(action.text, sharedRegexSecretValues) }
+														: action,
+												),
+												pendingSafetyChecks: block.providerMetadata.pendingSafetyChecks?.map(check => ({
+													...check,
+													message:
+														check.message == null
+															? check.message
+															: o.obfuscate(check.message, sharedRegexSecretValues),
+												})),
+											}
+										: undefined,
 								},
 							];
+						}
+						if (block.type === "image") {
+							return [mapToolResultBlock(block, text => o.obfuscate(text, sharedRegexSecretValues))];
 						}
 						return [block];
 					}),

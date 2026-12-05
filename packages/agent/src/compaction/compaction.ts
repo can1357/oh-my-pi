@@ -34,7 +34,7 @@ import {
 	calculateOpenAIUsageAccounting,
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isSurvivingAssistant, redactSensitiveCredentials } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	stripOpenAIResponsesInternalMetadataForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
@@ -2027,7 +2027,9 @@ export async function compact(
 		// too, so pick the user's own messages before serialization erases that,
 		// then serialize each one exactly as the request does.
 		const isUserAuthored = summaryOptions.isUserAuthored ?? ((message: AgentMessage) => message.role === "user");
-		const remoteSystemPrompt = summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT];
+		const remoteSystemPrompt = (summaryOptions.remoteSystemPrompt ?? [SUMMARIZATION_SYSTEM_PROMPT]).map(
+			redactSensitiveCredentials,
+		);
 		const buildV2Input = async (includeTail: boolean): Promise<RemoteCompactionV2Input> => {
 			const messages = convertToLlm(includeTail ? remoteMessages : remotePrefixMessages);
 			const userMessages = convertToLlm(
@@ -2221,7 +2223,9 @@ export async function compact(
 						model,
 						key,
 						remoteHistory,
-						summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
+						redactSensitiveCredentials(
+							summaryOptions.remoteSystemPrompt?.join("\n\n") ?? SUMMARIZATION_SYSTEM_PROMPT,
+						),
 						signal,
 						{
 							fetch: summaryOptions.fetch,
@@ -2376,7 +2380,7 @@ export async function compact(
 			const context = summaryOptions.buildProviderContext
 				? await summaryOptions.buildProviderContext(summarizedMessages, allMessages.slice(safeCut), signal, model)
 				: {
-						systemPrompt: summaryOptions.remoteSystemPrompt ?? [],
+						systemPrompt: (summaryOptions.remoteSystemPrompt ?? []).map(redactSensitiveCredentials),
 						messages: (summaryOptions.convertToLlm ?? defaultConvertToLlm)(summarizedMessages),
 						tools: summaryOptions.tools,
 					};
