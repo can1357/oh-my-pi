@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory when `PATH` is unset (`env -u PATH timeout 5 getconf PATH`): they now search `execvp`'s default search path (`/bin:/usr/bin` on Linux, `/usr/bin:/bin` on macOS) without setting `PATH` in the child, while an explicitly empty `PATH=` still searches the current directory ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's `timeout`, `nohup` and `time` searching only the current directory when `PATH` is unset (`env -u PATH timeout 5 getconf PATH`): they now search `execvp`'s default search path (`/bin:/usr/bin` on Linux, `/usr/bin:/bin` on macOS) without setting `PATH` in the child, while an explicitly empty `PATH=` still searches the current directory ([#21808](https://github.com/can1357/oh-my-pi/pull/21808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.4] - 2026-12-04
 
