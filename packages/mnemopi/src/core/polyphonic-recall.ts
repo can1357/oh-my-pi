@@ -126,11 +126,8 @@ const NEAR_DUPLICATE_JACCARD = 0.8;
  * to candidates with no keyword match. Without it the voice's nearest neighbours pad
  * every result list with unrelated memories. Configurable via `MNEMOPI_DENSE_MIN_COSINE`
  * because cosine scales differ per embedding model; defaults to the historical 0.65.
+ * Resolved once per call by the vector voice.
  */
-function vectorVoiceMinCosine(env: Env = process.env): number {
-	return denseMinCosine(env);
-}
-
 /**
  * Graph voice bounds. Proactive linking makes banks dense (every memory sharing an
  * entity links to every other), so an unbounded walk grows with the cube of the bank.
@@ -348,6 +345,7 @@ export class PolyphonicRecallEngine {
 		if (queryUnit === null) return [];
 		const now = new Date().toISOString();
 		const model = currentEmbeddingModel();
+		const minCosine = denseMinCosine();
 		const working = this.#visibility("wm", options.channelId);
 		const episodic = this.#visibility("em", options.channelId);
 		let rows: EmbeddingRow[] = [];
@@ -385,7 +383,7 @@ export class PolyphonicRecallEngine {
 				continue;
 			}
 			const cosine = cosineAgainstUnit(queryUnit, parsed);
-			if (cosine === null || cosine < vectorVoiceMinCosine()) continue;
+			if (cosine === null || cosine < minCosine) continue;
 			const similarity = (cosine + 1) / 2;
 			const existing = byId.get(row.memory_id);
 			if (existing === undefined || similarity > existing.score) {
