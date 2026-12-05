@@ -42,6 +42,7 @@ The tree is rendered from session-entry parent pointers (`id` / `parentId`).
 - Active branch (root-to-leaf path) is marked with a bullet
 - Labels render as `[label]` before node text
 - Missing parents, self-parent entries, and explicit null parents become roots; multiple roots share a virtual branching root
+- Bookkeeping-only paths do not count as branches, but their entries are still available in `all`.
 
 ```text
 Example tree view (active path marked with •):

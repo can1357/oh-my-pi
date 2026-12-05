@@ -83,6 +83,8 @@ import {
 	buildConversationTree,
 	type ConversationNode,
 	type ConversationPath,
+	indexSessionConversation,
+	type SessionConversationIndex,
 	sessionConversationPaths,
 	sessionLeafCounts,
 } from "../../session/conversation-tree";
@@ -1512,12 +1514,15 @@ export class SelectorController {
 		}
 		const sessionManager = this.ctx.sessionManager;
 		const forest = sessionManager.getTree();
+		const leafId = sessionManager.getLeafId();
+		let index: SessionConversationIndex | undefined;
+		const ownBranches = () => (index ??= indexSessionConversation(forest, leafId));
 		// The map of branches, only where Tern draws it: the session's own at once, then the sessions forked from
 		// it once read from disk.
 		let closed = false;
 		let conversation: Accessor<ConversationNode | undefined> | undefined;
 		if (this.ctx.shell.native() && conversationGraphShown()) {
-			const ownPaths = sessionConversationPaths(forest, sessionManager.getLeafId());
+			const ownPaths = sessionConversationPaths(ownBranches());
 			const tree = signal(buildConversationTree(ownPaths));
 			conversation = tree;
 			void this.#forkFamilyPaths(() => closed).then(
@@ -1547,10 +1552,9 @@ export class SelectorController {
 							entries,
 							siblingPaths: entryId => this.#siblingBranchPaths(entryId),
 							...(conversation ? { conversation } : {}),
-							leafId: sessionManager.getLeafId() ?? undefined,
+							leafId: leafId ?? undefined,
 							parentOf: entryId => sessionManager.getEntry(entryId)?.parentId,
-							branchCount: entryId =>
-								(leavesUnder ??= sessionLeafCounts(forest, sessionManager.getLeafId())).get(entryId) ?? 1,
+							branchCount: entryId => (leavesUnder ??= sessionLeafCounts(ownBranches())).get(entryId) ?? 1,
 							startAt,
 							terminalRows: () => this.ctx.shell.size().rows,
 							...(native

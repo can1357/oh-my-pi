@@ -26,7 +26,13 @@ import {
 	type TreeToolCall,
 } from "../../../modes/view-model/overlays/tree-entry-labels";
 import { isUserRequestEntry, type TranscriptEntryLike } from "../../../session/transcript/transcript-entry";
-import { sessionConversationTree } from "../../../session/conversation-tree";
+import {
+	buildConversationTree,
+	type ConversationNode,
+	indexSessionConversation,
+	isBookkeepingEntry,
+	sessionConversationPaths,
+} from "../../../session/conversation-tree";
 import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
 import { TREE_FILTER_MODES, type TreeFilterMode } from "../../../modes/view-model/overlays/tree-selector";
 import { resolveAssistantErrorPresentation } from "../../../session/transcript/transcript-render-helpers";
@@ -99,22 +105,6 @@ const FILTER_KEYS: Readonly<Record<string, TreeFilterMode>> = {
 	"alt+u": "user-only",
 	"alt+l": "labeled-only",
 	"alt+a": "all",
-};
-/** Bookkeeping entries the default view hides. */
-const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
-	label: true,
-	custom: true,
-	model_change: true,
-	model_usage: true,
-	thinking_level_change: true,
-	service_tier_change: true,
-	sampling_change: true,
-	title_change: true,
-	credential_pin: true,
-	session_init: true,
-	ttsr_injection: true,
-	mode_change: true,
-	reset_boundary: true,
 };
 
 /** A part of an entry's row text. */
@@ -243,16 +233,10 @@ interface Row {
 }
 
 /**
- * The session's branches as its conversation tree (the Branches tab): every leaf of the session tree, the current
- * branch first, merged (`buildConversationTree`) into splits snapped to their turn and leaves named by why
- * they split. Each row stands on the entry Enter switches to: a split's last shared entry, or a leaf's last entry.
+ * The conversation's branches, merged into splits snapped to their turn and ends named by why they split.
+ * Each row stands on the entry Enter switches to: a split's last shared entry, or a branch's last entry.
  */
-function branchRows(
-	roots: readonly TreeSelectorNode[],
-	nodeById: ReadonlyMap<string, TreeSelectorNode>,
-	leafId: string | null,
-): Row[] {
-	const tree = sessionConversationTree(roots, leafId);
+function branchRows(tree: ConversationNode | undefined, nodeById: ReadonlyMap<string, TreeSelectorNode>): Row[] {
 	const rows: Row[] = [];
 	const placed = new Set<string>();
 	// A leaf moved back onto a split (the current leaf, with nothing new after it) is that split's row.
@@ -279,16 +263,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const leafId = props.currentLeafId;
 	const toolCalls = collectToolCalls(props.roots);
 	const partsOf = (entry: SessionTreeEntry): EntryPart[] => entryParts(entry, toolCalls);
-	// Iterative walks throughout: a long linear session nests thousands of entries deep.
-	const parentOf = new Map<string, string | null>();
-	for (const root of props.roots) parentOf.set(root.entry.id, null);
-	const unvisited = [...props.roots];
-	for (let node = unvisited.pop(); node; node = unvisited.pop()) {
-		for (const child of node.children) {
-			parentOf.set(child.entry.id, node.entry.id);
-			unvisited.push(child);
-		}
-	}
+	const conversation = indexSessionConversation(props.roots, leafId);
+	const { nodes: nodeById, parentOf, bookkeepingOnly } = conversation;
 	const activePath = new Set<string>();
 	for (let id: string | null | undefined = leafId; id; id = parentOf.get(id)) activePath.add(id);
 	/** `nodes` with the branch holding the current leaf first. */
@@ -296,6 +272,13 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		nodes.length < 2
 			? nodes
 			: [...nodes].sort((a, b) => Number(activePath.has(b.entry.id)) - Number(activePath.has(a.entry.id)));
+	const withConversation = (nodes: readonly TreeSelectorNode[]): readonly TreeSelectorNode[] =>
+		nodes.some(node => bookkeepingOnly.has(node.entry.id))
+			? nodes.filter(node => !bookkeepingOnly.has(node.entry.id))
+			: nodes;
+	const roots = activeFirst(props.roots);
+	const branchRoots = withConversation(roots);
+	const branchChildren = new Map<string, readonly TreeSelectorNode[]>();
 
 	// Structural rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
 	const rows: Row[] = [];
@@ -303,22 +286,28 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	/** Push `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
 	const pushSiblings = (
 		nodes: readonly TreeSelectorNode[],
+		count: number,
 		depth: number,
 		parent: string | undefined,
 		guides: readonly boolean[],
 	): void => {
-		const ordered = activeFirst(nodes);
-		for (let index = ordered.length - 1; index >= 0; index--) {
-			const lastSibling = index === ordered.length - 1;
-			pending.push({ node: ordered[index]!, depth, parent, siblings: ordered.length, lastSibling, guides });
+		let lastSibling = true;
+		for (let index = nodes.length - 1; index >= 0; index--) {
+			const node = nodes[index]!;
+			const hasConversation = !bookkeepingOnly.has(node.entry.id);
+			pending.push({ node, depth, parent, siblings: hasConversation ? count : 0, lastSibling, guides });
+			if (hasConversation) lastSibling = false;
 		}
 	};
-	pushSiblings(props.roots, 0, undefined, []);
+	pushSiblings(roots, branchRoots.length, 0, undefined, []);
 	for (let row = pending.pop(); row; row = pending.pop()) {
 		rows.push(row);
 		const { node, depth, parent, siblings, lastSibling, guides } = row;
+		const children = activeFirst(node.children);
+		const continuations = withConversation(children);
+		if (continuations.length > 0) branchChildren.set(node.entry.id, continuations);
 		const childDepth =
-			node.children.length > 1 || (props.roots.length > 1 && parent === undefined) ? depth + 1 : depth;
+			continuations.length > 1 || (branchRoots.length > 1 && parent === undefined) ? depth + 1 : depth;
 		// A branch head keeps its fork's guide running down its own branch while siblings follow it:
 		// whatever the filter hides, the rows under it show where they hang.
 		const forkGuide = siblings > 1 && depth > 0;
@@ -328,20 +317,9 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			if (forkGuide) fresh[depth - 1] = !lastSibling;
 			below = fresh;
 		}
-		pushSiblings(node.children, childDepth, node.entry.id, below);
+		pushSiblings(children, continuations.length, childDepth, node.entry.id, below);
 	}
-	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
-	const branches = branchRows(props.roots, nodeById, leafId);
-	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
-	/** `node`'s children as rendered (the branch holding the current leaf first). */
-	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
-		let ordered = childOrder.get(node);
-		if (!ordered) childOrder.set(node, (ordered = activeFirst(node.children)));
-		return ordered;
-	};
-	const branchPoints = new Set(
-		rows.filter(row => row.parent !== undefined && row.siblings > 1).map(row => row.parent!),
-	);
+	const branches = branchRows(buildConversationTree(sessionConversationPaths(conversation)), nodeById);
 	const maxVisible = Math.max(
 		1,
 		Math.min(Math.max(5, Math.floor(props.terminalHeight / 2)), props.terminalHeight - 8),
@@ -368,7 +346,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
 			if (!joinTextContent(message.content).trim() && !stopped) return false;
 		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
+		const settings = isBookkeepingEntry(entry.type);
 		switch (filter()) {
 			case "user-only":
 				if (!isUserRequestEntry(entry)) return false;
@@ -434,8 +412,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const branchIds = new Set(branches.map(row => row.node.entry.id));
 	/** The graph row of `id`'s branch: its own, else the next split or end down its branch. */
 	const rowOf = (id: string | null): string | undefined => {
-		for (let at = id === null ? undefined : nodeById.get(id); at; at = orderedChildren(at)[0])
-			if (branchIds.has(at.entry.id)) return at.entry.id;
+		let start = id;
+		while (start !== null && bookkeepingOnly.has(start)) start = parentOf.get(start) ?? null;
+		for (let at = start ?? undefined; at !== undefined; at = branchChildren.get(at)?.[0]?.entry.id)
+			if (branchIds.has(at)) return at;
 		return undefined;
 	};
 	const setFilter = (mode: TreeFilterMode): void => {
@@ -500,9 +480,11 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		for (let at = rows.length - 1; at >= 0; at--) {
 			const node = rows[at]!.node;
 			let target = visibleIndex.has(node.entry.id) ? node : undefined;
-			for (const child of target ? [] : orderedChildren(node)) {
-				target = firstVisible.get(child.entry.id);
-				if (target) break;
+			if (!target) {
+				for (const child of branchChildren.get(node.entry.id) ?? []) {
+					target = firstVisible.get(child.entry.id);
+					if (target) break;
+				}
 			}
 			if (target) firstVisible.set(node.entry.id, target);
 		}
@@ -517,8 +499,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				else byTarget.set(target.entry.id, { heads: [branch.entry.id], target });
 			}
 		};
-		addFork(activeFirst(props.roots));
-		for (const row of rows) addFork(orderedChildren(row.node));
+		addFork(branchRoots);
+		for (const children of branchChildren.values()) addFork(children);
 		const ordered = [...byTarget.values()].sort(
 			(a, b) => visibleIndex.get(a.target.entry.id)! - visibleIndex.get(b.target.entry.id)!,
 		);
@@ -530,8 +512,8 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const branchHeadOf = (id: string): string | undefined => {
 		let head = id;
 		for (let parent = parentOf.get(head); parent !== undefined; parent = parentOf.get(head)) {
-			const siblings = parent === null ? props.roots.length : (nodeById.get(parent)?.children.length ?? 0);
-			if (siblings > 1) return head;
+			const fork = parent === null ? branchRoots.length > 1 : (branchChildren.get(parent)?.length ?? 0) > 1;
+			if (fork && !bookkeepingOnly.has(head)) return head;
 			if (parent === null) return undefined;
 			head = parent;
 		}
@@ -661,7 +643,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				depth: row.depth,
 				node: kind,
 				...(role ? { role } : {}),
-				...(branchPoints.has(entry.id) ? { open: true } : {}),
+				...((branchChildren.get(entry.id)?.length ?? 0) > 1 ? { open: true } : {}),
 				...(label ? { badges: [{ text: rowText(label), tone: "warning" as const }] } : {}),
 				...(activePath.has(entry.id) ? { dot: "accent" as const } : {}),
 			};

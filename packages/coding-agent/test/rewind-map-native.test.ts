@@ -14,7 +14,13 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	manager.branch(fork);
 	manager.appendModelChange("anthropic/claude-sonnet-4-5");
 	manager.appendMessage({ role: "user", content: "other", timestamp: 5 });
-	manager.appendMessage({ ...createAssistantMessage("other answer"), timestamp: 6 });
+	const reply = { ...createAssistantMessage("other answer"), timestamp: 6 };
+	const end = manager.appendMessage(reply);
+	const { api, provider, model, usage } = reply;
+	manager.appendModelUsage(
+		{ purpose: "composer-prediction", api, provider, model, usage, stopReason: "stop" },
+		{ sessionId: manager.getSessionId(), parentId: fork },
+	);
 	// A live session's leaf is often no turn either (a model or thinking change after the last reply).
 	manager.appendThinkingLevelChange("high");
 	await using ui = await nativeShell(fixture.mode.shell, { features: ["styles"] });
@@ -38,7 +44,7 @@ it("in a Tern with program stylesheets, the rewind page docks the branch map abo
 	expect(roles().indexOf("omp.rewind.here")).toBe(1);
 	expect(highlighted()).toBe(0);
 	// The current branch's end outlines its own turn again.
-	ui.click("el", `session-${manager.getLeafId()}`);
+	ui.click("el", `session-${end}`);
 	expect(roles().indexOf("omp.rewind.here")).toBe(3);
 });
 
