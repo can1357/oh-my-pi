@@ -475,8 +475,10 @@ fn overlong_dir(root: &Path) -> std::path::PathBuf {
 /// Under an absolute `cwd` longer than `PATH_MAX` bytes, a relative `PATH`
 /// entry whose joined candidate reaches `PATH_MAX` only because of `cwd` is
 /// passed over rather than ending the search at 126, so `env` and `xargs`
-/// reach `/bin` and the shell's own `sh`, as on `main`. A relative candidate
-/// that is itself too long (a component over `NAME_MAX`) still ends at 126.
+/// reach `/bin` and the shell's own `sh`, as on `main`; a relative name with a
+/// slash that only `cwd` makes too long is missing (127), as on `main`. A
+/// relative candidate that is itself too long (a component over `NAME_MAX`)
+/// still ends at 126.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_and_xargs_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
@@ -489,6 +491,19 @@ async fn env_and_xargs_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 		("PATH=.:/bin env sh -c :".to_owned(), 0, "", String::new()),
 		("PATH=:/bin env sh -c :".to_owned(), 0, "", String::new()),
 		("PATH=.:/bin xargs sh -c :".to_owned(), 0, "", String::new()),
+		(
+			"env ./missing".to_owned(),
+			127,
+			"",
+			"env: './missing': No such file or directory\n".to_owned(),
+		),
+		("env bin/foo".to_owned(), 127, "", "env: 'bin/foo': No such file or directory\n".to_owned()),
+		(
+			"xargs ./missing".to_owned(),
+			127,
+			"",
+			"xargs: ./missing: No such file or directory\n".to_owned(),
+		),
 		(
 			format!("PATH=. env {long_name}"),
 			126,

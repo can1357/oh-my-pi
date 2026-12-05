@@ -560,7 +560,9 @@ impl Lookup {
 	/// candidate was a file that cannot be executed. A candidate whose error
 	/// `execvp` does not pass over (`EPERM`, `ELOOP`, `ENAMETOOLONG`) ends the
 	/// search at once. A name with a slash is not searched: its own error is
-	/// the answer, as `execve`'s.
+	/// the answer, as `execve`'s, except where only the joined `cwd` makes it
+	/// too long ([`crate::sys::cwd_overlong`]): `execve` would resolve the
+	/// short relative name itself, so the name counts as missing (`ENOENT`).
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
 		if command.source().is_some() {
 			return Ok(Program::Line);
@@ -576,7 +578,19 @@ impl Lookup {
 		}
 		let cwd = command.dir().unwrap_or(&self.cwd);
 		if has_separator(name) {
-			return match executable(cwd.join(name), cwd) {
+			let path = cwd.join(name);
+			// Split after the last `/`, so `dir` and `file` make up `name`.
+			let bytes = name.as_encoded_bytes();
+			let at = bytes
+				.iter()
+				.rposition(|&b| b == b'/')
+				.map_or(0, |slash| slash + 1);
+			let (dir, file) = bytes.split_at(at);
+			let joined_len = path.as_os_str().as_encoded_bytes().len();
+			if crate::sys::cwd_overlong(dir, file, joined_len) {
+				return Err(io::ErrorKind::NotFound.into());
+			}
+			return match executable(path, cwd) {
 				Some(Candidate::Runs(file)) => Ok(Program::Path(file)),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				Some(Candidate::Refused(errno) | Candidate::Missing(errno)) => {
